@@ -177,7 +177,7 @@ def test_seed_cannot_invent_saved_work_or_override_stop(host, monkeypatch, block
         with pytest.raises(Crash):
             bp.enter_cold_sleep(limit)
     if blocker == "no_checkpoint":
-        working_checkpoint.discard(host.root, "head")
+        working_checkpoint.discard(host.root, "head", ctx.task_attempt)
     else:
         request_cancel(host.root, "head", reason="owner_stop", source="http_single")
     registry.unregister("head")

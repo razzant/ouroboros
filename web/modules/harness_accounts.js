@@ -11,6 +11,7 @@
 // PER FACET and outranks the aggregate: `daemonAnswered` is the one predicate, and the status line asks the facets
 // before it repeats any runtime claim. Pure helpers up top are node-tested without a DOM.
 
+import { writeText } from './kept_rows.js';
 import { bindAccountAction, paintAccountFamilies } from './harness_account_rows.js';
 import { capabilityMarkup, createAccountResourcesController, resourcePanelId, resourceReadGap,
     resourceSummary, targetFor } from './account_resources.js';
@@ -1014,9 +1015,8 @@ export function renderAgentsServiceBanner() {
 function paintServiceDiagnostics(line) {
     const version = document.getElementById('agents-service-version');
     if (version) {
-        const text = line.version || '';
-        if (version.textContent !== text) version.textContent = text;
-        version.hidden = !text;
+        writeText(version, line.version || '');
+        version.hidden = !line.version;
     }
     const toggle = document.getElementById('agents-service-diagnostics-toggle');
     const list = document.getElementById('agents-service-diagnostics');
@@ -1034,8 +1034,7 @@ function paintServiceDiagnostics(line) {
             term.textContent = label;
             row.append(term, document.createElement('dd'));
         }
-        const dd = row.lastElementChild;
-        if (dd.textContent !== value) dd.textContent = value;
+        writeText(row.lastElementChild, value);
         if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
     });
     list.hidden = !facts.length || toggle.getAttribute('aria-expanded') !== 'true';
@@ -1150,7 +1149,7 @@ function paintServiceBanner() {
         wakeBusy: state.wakeBusy,
         programProblem: state.maintenance?.inspectionProblem,
     });
-    banner.textContent = line.text;
+    writeText(banner, line.text);
     banner.dataset.tone = line.tone;
     paintServiceDiagnostics(line);
 }
@@ -1191,9 +1190,9 @@ function paintRows(host, control) {
     const refreshEl = document.getElementById('btn-harness-refresh');
     if (refreshEl) {
         const resourceBusy = state.store.resourceAction?.(null).busy;
-        refreshEl.textContent = state.wakeBusy
+        writeText(refreshEl, state.wakeBusy
             ? 'Starting the agent daemon…'
-            : resourceBusy ? 'Refreshing…' : refreshActionLabel(state.store.snapshot);
+            : resourceBusy ? 'Refreshing…' : refreshActionLabel(state.store.snapshot));
         refreshEl.disabled = Boolean(state.wakeBusy || resourceBusy);
     }
     state.restart?.paint(document.getElementById('btn-claudexor-restart'), state.store.snapshot, state.wakeBusy);
@@ -1202,7 +1201,7 @@ function paintRows(host, control) {
     if (errorBox) {
         const text = state.removeError || state.removeNotice || state.restart?.note?.text || '';
         errorBox.hidden = !text;
-        errorBox.textContent = text;
+        writeText(errorBox, text);
         errorBox.dataset.tone = state.removeError ? 'error' : state.removeNotice ? 'warn' : state.restart?.note?.tone || 'warn';
     }
     const payload = state.store.snapshot || {};
@@ -1210,8 +1209,8 @@ function paintRows(host, control) {
     if (marksNote) {
         const failedAt = capabilityMarksReadFailedAt(payload);
         marksNote.hidden = !failedAt;
-        marksNote.textContent = failedAt
-            ? `Temporary model marks could not be read \u00b7 checked ${formatRelativeAge(Date.parse(failedAt), 'just now')}` : '';
+        writeText(marksNote, failedAt
+            ? `Temporary model marks could not be read \u00b7 checked ${formatRelativeAge(Date.parse(failedAt), 'just now')}` : '');
     }
     const accountsRead = state.store.facet(FACET_ACCOUNTS);
     const quotaRead = state.store.facet(FACET_QUOTA);

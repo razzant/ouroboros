@@ -16,6 +16,7 @@ from ouroboros.observability import _json_bytes
 from ouroboros.request_wire_contract import physical_candidate_bytes
 from ouroboros.shared_values import SharedValueMissing, token_digests
 from ouroboros.task_results import write_task_result
+from ouroboros.working_checkpoint_encoding import _list_working_parts
 from tests._budget_pause_exact_helpers import _loop_ctx
 from tests import _legacy_packs as legacy
 from tests._cases import chosen_rows
@@ -53,8 +54,13 @@ def _files(root: pathlib.Path) -> dict:
 
 
 def _manifest(root, task_id="pause-task", attempt=1) -> dict:
-    path = obs.call_manifest_path(root, task_id, f"working-a{attempt}")
-    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    prefix = f"working-a{attempt}"
+    paths = obs.call_manifest_directory(root, task_id).glob(f"{prefix}*.json")
+    for path in sorted(paths, key=lambda p: p.name == f"{prefix}.json"):
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if (manifest["task_id"], manifest["task_attempt"]) == (task_id, attempt):
+            return manifest
+    return {}
 
 
 def _file(root, task_id="pause-task", attempt=1):
@@ -130,6 +136,45 @@ def test_a_tasks_checkpoint_parts_live_in_its_private_call_container(tmp_path):
         assert part["task_id"] == "pause-task"
         raw = obs.container_blob_bytes(tmp_path, part)
         assert hashlib.sha256(raw).hexdigest() == part["sha256"] and raw == _json_bytes(json.loads(raw))
+
+
+@pytest.mark.parametrize("tasks", [("report", "report_"), ("report_", "report")])
+def test_checkpoints_in_a_shared_call_directory_recover_each_tasks_own_parts(tmp_path, tasks):
+    first, second = tasks
+    assert obs.call_manifest_directory(tmp_path, first) == obs.call_manifest_directory(tmp_path, second)
+    for tid in tasks:
+        _, ctx = _state_fixture(tmp_path, tid, rounds=4)
+        assert wc.save_round(ctx, "post_batch")
+    for tid in tasks:
+        _, state = wc.read_working(tmp_path, tid, 1)
+        assert state["task_id"] == tid and state["messages"] == _transcript(4)
+        manifest = _manifest(tmp_path, tid)
+        assert manifest["task_id"] == tid and manifest["shared_parts"]
+        assert all(ref["task_id"] == tid for ref in manifest["shared_parts"])
+    assert _manifest(tmp_path, first)["call_id"] != _manifest(tmp_path, second)["call_id"]
+
+
+def test_legacy_working_parts_seed_binds_the_exact_identity_on_a_case_insensitive_address(tmp_path, monkeypatch):
+    directory = obs.call_manifest_directory
+    monkeypatch.setattr(obs, "call_manifest_directory", lambda root, tid: directory(root, tid.lower()))
+    one, two = "Report", "report"
+    ctx1, _ = _state_fixture(tmp_path, one, rounds=1)
+    ctx2, _ = _state_fixture(tmp_path, two, rounds=1)
+    raw1, raw2 = b'{"proof":1}', b'{"proof":2}'
+    p1, p2 = hashlib.sha256(raw1).hexdigest(), hashlib.sha256(raw2).hexdigest()
+    mine = obs.write_parts(tmp_path, {p1: raw1}, task_id=one)[p1]
+    foreign = {**mine, "sha256": p2, "task_id": two}
+    legacy_ref = obs.write_call_manifest(tmp_path, task_id=one, call_id="working-a1", manifest={
+        "call_type": wc.WORKING_PARTS_CALL_TYPE, "task_attempt": 1, "shared_parts": [mine, foreign]})
+    old_path = pathlib.Path(legacy_ref["path"])
+    old = old_path.read_bytes()
+    assert _list_working_parts(ctx2, tmp_path, {p1: raw1}) == 1
+    assert _list_working_parts(ctx1, tmp_path, {p1: raw1, p2: raw2}) == 1  # own old ref reused, foreign one replaced
+    assert old_path.read_bytes() == old  # neither writer changes the legacy archive
+    assert {ref["sha256"]: ref["task_id"] for ref in _manifest(tmp_path, one)["shared_parts"]} == {p1: one, p2: one}
+    assert _manifest(tmp_path, one)["call_id"] != _manifest(tmp_path, two)["call_id"]
+    rejoined, _ = _state_fixture(tmp_path, one, rounds=1)
+    assert _list_working_parts(rejoined, tmp_path, {p1: raw1, p2: raw2}) == 0
 
 
 def test_a_checkpoint_expands_without_a_task_hint_from_the_task_its_state_names(tmp_path):
@@ -330,7 +375,7 @@ def test_a_manifest_write_that_failed_is_written_by_the_same_contexts_next_save(
     assert wc.save_round(limit_ctx, "post_batch") is True
     named = set(token_digests(_file(tmp_path).read_bytes()))
     listed = {p["sha256"] for p in _manifest(tmp_path)["shared_parts"]}
-    assert calls == (["working-a1"] * (2 if failure == "manifest" else 1)) and named and named <= listed
+    assert calls == ([_manifest(tmp_path)["call_id"]] * (2 if failure == "manifest" else 1)) and named and named <= listed
     assert {sha for _kind, sha, _size in legacy._manifest_refs(tmp_path, "pause-task")} == listed, "the packer's walk sees every part"
 
 
@@ -696,7 +741,7 @@ def test_manifest_read_failure_does_not_seed_an_empty_union(tmp_path, monkeypatc
     assert wc.save_round(initial, "post_batch")
     prior = _manifest(tmp_path)
     original = _file(tmp_path).read_bytes()
-    manifest_path = obs.call_manifest_path(tmp_path, "pause-task", "working-a1")
+    manifest_path = obs.call_manifest_path(tmp_path, "pause-task", prior["call_id"])
     read = pathlib.Path.read_text
     ctx, retry = _state_fixture(tmp_path, rounds=4)
     retry.messages = [retry.messages[0]] + _transcript(1, start=50)[2:]

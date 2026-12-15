@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import errno
 import gc
 import gzip
 import hashlib
@@ -56,13 +57,12 @@ def _result(root, task_id, status="completed", **fields):
 def _task(root, task_id, *, status="completed", blobs=3, payloads=None, handle=b"# focus\n" + b"y" * 3000, **fields):
     """A settled-shaped task: manifests referencing gzip blobs plus one context-checkpoint handle
     (``status=None``: the evidence folder alone, of a task the store has no row for)."""
-    calls = root / "observability" / "calls" / task_id
-    calls.mkdir(parents=True, exist_ok=True)
     refs = []
     for i in range(blobs):
         raw = payloads[i] if payloads else json.dumps({"message": {"content": f"answer {task_id} {i} " + "x" * 4000 * (i + 1)}}).encode()
         ref = _blob(root, raw)
-        (calls / f"llm_{i}_response.json").write_text(json.dumps({"call_id": f"llm_{i}", "full_payload_ref": ref}), encoding="utf-8")
+        obs.write_call_manifest(root, task_id=task_id, call_id=f"llm_{i}_response",
+                                manifest={"call_type": "llm_response", "full_payload_ref": ref})
         refs.append(ref)
     handle_ref = store_actor_source_bytes(root, task_id, category="context_checkpoints",
                                           source_id=f"focus_source_{task_id}", data=handle, extension="md")
@@ -160,11 +160,21 @@ def test_a_read_a_pack_answers_counts_in_its_window_and_a_loose_read_does_not(ro
 
 
 def test_salvage_and_task_finalization_selectors_read_packed_evidence(root):
-    refs, handle = _task(root, "task-a", blobs=2)
-    _run(root)
-    assert not _loose(refs[1])
-    from ouroboros.observability import latest_llm_response_text
-    assert latest_llm_response_text(root, "task-a").startswith("answer task-a")
+    expected = "archived answer from task-a"
+    refs, handle = _task(root, "task-a", blobs=2,
+                         payloads=[json.dumps({"message": {"content": text}}).encode() for text in ("", expected)])
+    assert _run(root)["packed"] == 1
+    assert not any(_loose(ref) for ref in refs)
+    assert obs.latest_llm_response_text(root, "task-a") == expected
+
+    own = obs.call_manifest_path(root, "task-a", "llm_1_response")
+    assert obs.call_manifest_path(root, "task-a_", "llm_1_response") == own
+    assert obs.latest_llm_response_text(root, "task-a_") == ""
+
+    own.rename(own.with_name("llm_wrong_response.json"))
+    assert obs.read_blob_ref(root, refs[1], task_id="task-a")["message"]["content"] == expected
+    assert obs.latest_llm_response_text(root, "task-a") == ""
+
     from ouroboros.task_finalization import focus_source_projection
     projection = focus_source_projection(root, "task-a", {"focus": None}, sha256=handle["sha256"])
     assert projection.get("status") != "unavailable", projection
@@ -265,6 +275,110 @@ def test_a_kept_miss_or_damage_never_keeps_the_read_alive(root, case):
 
 
 # ---- damage, index cache --------------------------------------------
+
+@pytest.mark.parametrize("code", [5, 6, 517, 262, 10, None],
+                         ids=["busy", "locked", "busy-snapshot", "locked-shared", "io", "os-io"])
+def test_call_blob_keeps_pack_diagnostic_and_observed_contention(root, monkeypatch, code):
+    from ouroboros.review_seat_outcome import raise_review_read_contention
+    from ouroboros.store import StoreBusy
+
+    task = "task-a"
+    raw = b'{"answer": "intact"}'
+    ref = obs.write_blob_bytes(root, raw, task_id=task)
+    assert obs.container_blob_bytes(root, ref) == raw
+    assert not _loose(ref)
+    pack, _ = legacy.write_pack(root, task, 1, [legacy.member(raw)])
+    packed = pack.read_bytes()
+    pack.unlink()  # a proven absent pack copy, to be named beside the index trouble
+    (packs.packs_dir(root) / packs.DAMAGED_MARK).touch()
+
+    def unavailable(*args, **kwargs):
+        if code is None:
+            raise OSError(errno.EIO, "read failed under /locked/path")
+        error = sqlite3.OperationalError("database is locked" if code == 10 else "source did not answer")
+        error.sqlite_errorcode = code  # even on the bundled Python 3.10, exercise numeric precedence
+        raise error
+
+    with monkeypatch.context() as fault:
+        fault.setattr(obs, "container_blob_bytes", unavailable)
+        with pytest.raises(packs.EvidenceUnavailable, match="a known pack copy is absent") as caught:
+            obs.read_blob_ref(root, ref)
+        error = caught.value
+        assert type(error) is packs.EvidenceUnavailable and (error.reason, error.copy) == ("damaged", "absent")
+        assert error.__cause__.reason == "damaged" and str(root) not in str(error)
+        raise_review_read_contention(error, enabled=False)
+        if code in {5, 6, 517, 262}:
+            with pytest.raises(StoreBusy) as retry:
+                raise_review_read_contention(error)
+            assert retry.value.__cause__ is error and retry.value.reason == "contention"
+        else:
+            raise_review_read_contention(error)
+        pack.write_bytes(packed)
+        assert obs.read_blob_ref(root, ref, raw_bytes=True) == raw  # a verified fallback wins even during contention
+
+
+def test_call_blob_keeps_first_io_with_contention_in_a_nested_part_in_a_retained_root(root, monkeypatch):
+    from ouroboros.task_source_store import ContainerLockBusy
+
+    task = "task-a"
+    child = root / "task_drives" / task
+    child.mkdir(parents=True)
+    payload = {"messages": [{"role": "user", "content": "A retained request"}]}
+    parts = {}
+    ref = obs.write_shared_blob(child, payload, parts)
+    assert packs.shared_placement_path(child, ref["sha256"]).is_file() and len(parts) == 1
+    (part,) = parts
+    primary = root / "observability" / "blobs" / f"{ref['sha256']}.json.gz"
+    part_file = child / "observability" / "blobs" / f"{part}.json.gz"
+    first_error = OSError(errno.EIO, "primary loose read failed")
+    read = packs.read_loose_gzip
+
+    def read_loose(path, max_bytes):
+        if path == primary:
+            raise first_error
+        if path == part_file:
+            raise ContainerLockBusy(errno.EAGAIN, "nested part unavailable")
+        return read(path, max_bytes)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(packs, "read_loose_gzip", read_loose)
+        with pytest.raises(OSError, match="primary loose read failed") as caught:
+            obs.read_blob_ref(root, ref)
+        assert caught.value is first_error and packs.evidence_read_contended(caught.value)
+        obs.write_blob(child, payload)  # the child's healthy whole is still tried after the first root's error
+        assert obs.read_blob_ref(root, ref) == payload
+
+
+@pytest.mark.parametrize(("reason", "diagnostic"), [("contention", "busy"), ("uninspectable", "unreadable")])
+def test_index_refusal_preserves_the_cause_and_only_retries_contention(root, monkeypatch, reason, diagnostic):
+    from ouroboros.store import StoreBusy
+
+    failure = StoreBusy("cannot read the index", reason=reason)
+
+    def refused(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(packs, "open_index", refused)
+    with pytest.raises(packs.EvidenceUnavailable) as caught:
+        packs._indexed_placements(root, "SELECT 1", ())
+    assert caught.value.__cause__ is failure and caught.value.reason == diagnostic
+    assert packs.evidence_read_contended(caught.value) is (reason == "contention")
+
+
+def test_blob_index_does_not_classify_io_containing_locked_as_contention(root, monkeypatch):
+    ref = _blob(root, b'"answer"')
+    pathlib.Path(ref["path"]).unlink()
+    packs.packs_dir(root).mkdir()
+
+    def io_failure(*args, **kwargs):
+        raise OSError(errno.EIO, "unable to open /locked/index.sqlite")
+
+    monkeypatch.setattr(packs, "open_index", io_failure)
+    with pytest.raises(packs.EvidenceUnavailable) as caught:
+        packs.blob_bytes(root, ref)
+    assert caught.value.reason == "unreadable" and not packs.evidence_read_contended(caught.value)
+    assert "/locked/" not in str(caught.value)
+
 
 def test_damaged_pack_is_explicit_evidence_corrupt_and_neighbours_unaffected(root):
     refs_a, handle_a = _task(root, "task-a")

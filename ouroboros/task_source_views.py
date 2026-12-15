@@ -98,18 +98,16 @@ def _packed_checkpoint_names(root: pathlib.Path, task_id: str) -> Dict[str, str]
 
 
 def _translate_container_error(exc: BaseException, label: str) -> BaseException:
-    from ouroboros import store
     from ouroboros.evidence_packs import EvidenceCorrupt, EvidenceUnavailable, _damaged
+    from ouroboros.store import busy
 
     if isinstance(exc, (EvidenceCorrupt, EvidenceUnavailable)):
         return exc
-    if isinstance(exc, tss.ContainerLockBusy):
+    if isinstance(exc, tss.ContainerLockBusy) or busy(exc, exact=True):
         return EvidenceUnavailable(f"evidence_unavailable: container busy ({label}): {exc}", reason="busy")
     if isinstance(exc, (OSError, tss.SourceContainerUnreadable)):
         return EvidenceUnavailable(f"evidence_unavailable: container unreadable ({label}): {exc}", reason="unreadable")
     if isinstance(exc, sqlite3.Error):
-        if store.busy(exc):
-            return EvidenceUnavailable(f"evidence_unavailable: container busy ({label}): {exc}", reason="busy")
         if _damaged(exc):
             return EvidenceCorrupt(f"evidence_corrupt: container damaged ({label}): {exc}")
         return EvidenceUnavailable(f"evidence_unavailable: container unreadable ({label}): {exc}", reason="unreadable")
@@ -197,11 +195,12 @@ def store_checkpoint_if_absent(
     identical active container row without reading it back (one container open per write).
     As for a refused loose write, a native I/O failure (including unavailable stat during the SQLite open) can
     satisfy the save only if these exact bytes are already held (loose, a container row or a legacy pack, verified
-    through ``evidence_packs.handle_bytes``). A SQLite transaction error is not such a readback opportunity.
+    through ``evidence_packs.handle_bytes``). After a refused lock that verification does not wait again. A SQLite
+    transaction error is not a readback opportunity, even when its error code says the source container is busy.
     """
     from ouroboros import evidence_packs as packs
     from ouroboros.source_retention import source_handle_digest
-    from ouroboros.store import StoreOpenUnavailable
+    from ouroboros.store import StoreBusy, StoreOpenUnavailable, acquisition_budget, busy
 
     if file_path is not None:
         hasher, in_size = hashlib.sha256(), 0
@@ -226,10 +225,18 @@ def store_checkpoint_if_absent(
                            source_id=source_id)
     except (OSError, sqlite3.Error) as exc:
         if isinstance(exc, (OSError, StoreOpenUnavailable)):
-            with contextlib.suppress(Exception):
-                raw = packs.handle_bytes(drive_root, task_id, rel_path)
+            immediate = acquisition_budget(0) if isinstance(exc, tss.ContainerLockBusy) else contextlib.nullcontext()
+            try:
+                with immediate:
+                    raw = packs.handle_bytes(drive_root, task_id, rel_path)
+            except (OSError, ValueError, sqlite3.Error, StoreBusy) as readback_error:
+                if isinstance(exc, tss.ContainerLockBusy):
+                    raise exc from readback_error  # the exact fallback can carry a distinct, harder refusal
+            else:
                 if len(raw) == in_size and hashlib.sha256(raw).hexdigest() == in_sha:
                     return
+        if busy(exc, exact=True):
+            raise _translate_container_error(exc, rel_path) from exc
         if isinstance(exc, sqlite3.Error):
             raise OSError(errno.EIO, f"source container write failed: {exc}") from exc
         raise
@@ -292,12 +299,18 @@ def merge_virtual_tree_entries(
     return False
 
 
-def verify_parent_source_race(parent: Any, task_id: str, ref: Dict[str, Any], raw: bytes) -> bool:
-    """Confirm whether a concurrent publisher already persisted exact bytes for ``ref`` on ``parent``."""
+def verify_parent_source_race(parent: Any, task_id: str, ref: Dict[str, Any], raw: bytes, *, write_error: OSError) -> bool:
+    """Confirm a winning publisher on the exact parent, without re-waiting on a refused container."""
     from ouroboros import artifacts
+    from ouroboros.evidence_packs import EvidenceUnavailable
+    from ouroboros.store import acquisition_budget
 
+    if isinstance(write_error, tss.ContainerLockBusy):
+        return False  # this refusal already took the immediate readback in store_checkpoint_if_absent
+    busy = isinstance(write_error, EvidenceUnavailable) and write_error.reason == "busy"
     try:
-        return bool(artifacts.read_actor_source_bytes(parent, task_id, ref, retained=False) == raw)
+        with acquisition_budget(0) if busy else contextlib.nullcontext():
+            return artifacts.read_actor_source_bytes(parent, task_id, ref, retained=False) == raw
     except (OSError, sqlite3.Error, ValueError):
         return False
 
@@ -479,12 +492,14 @@ def _scan_virtual_bytes(virtual_path: pathlib.Path, raw: bytes, pattern: "re.Pat
     return False
 
 
-def _busy_at_deadline(exc: BaseException, deadline: Optional[float]) -> bool:
+def _busy_at_deadline(exc: BaseException, deadline: Optional[float], wait_end: Optional[float]) -> bool:
     """A container held by a writer when the search's own deadline is about to pass: the search ends there."""
     from ouroboros import store
 
     busy = isinstance(exc, tss.ContainerLockBusy) or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc))
-    return busy and deadline is not None and time.monotonic() + 0.005 >= deadline
+    return busy and deadline is not None and (
+        time.monotonic() + 0.005 >= deadline or (wait_end is not None and time.perf_counter() >= wait_end)
+    )
 
 
 def search_container_sources(
@@ -521,9 +536,14 @@ def search_container_sources(
         if len(matches) >= max_results:
             break
         task_dir = db_path.parent.parent
+        wait_end = None
         try:
             retired = retired_keys(task_dir.parents[2], task_dir.name)
             rem = max(0.0, deadline - time.monotonic()) if deadline is not None else 30.0
+            # A coarse monotonic tick can still show time left after a timed lock has used all of it.
+            # Measure that same remaining allowance once across the open and its rows.
+            if deadline is not None:
+                wait_end = time.perf_counter() + rem
             with tss._ro_conn(None, task_dir.name, db_path, timeout_sec=rem) as (conn, _db, _rel):
                 rows = [] if conn is None else tss._list_rows(conn, db_path)
                 for row in rows:
@@ -566,7 +586,7 @@ def search_container_sources(
                             dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
                         continue
                     except (OSError, sqlite3.Error, ValueError) as exc:
-                        if _busy_at_deadline(exc, deadline):
+                        if _busy_at_deadline(exc, deadline, wait_end):
                             deadline_hit = True
                             break
                         if dropped is not None:
@@ -584,7 +604,7 @@ def search_container_sources(
                         truncated = True
                         break
         except (OSError, sqlite3.Error, ValueError) as exc:
-            if _busy_at_deadline(exc, deadline):
+            if _busy_at_deadline(exc, deadline, wait_end):
                 deadline_hit = True
                 break
             if dropped is not None:

@@ -60,13 +60,26 @@ function fieldWords(main, alone) {
 /** Write into `room`'s field the first of its words that shows whole there, and say whether any does. The words keep
  *  to the part of the field that shows (Main's field runs under a docked Project's panel); each is tried on one line
  *  and then in two small lines (style.css draws both where the placeholder stands, and one small line beside a typed
- *  draft). Measured as rendered, lit or not: another interface language's words are as long as they are. */
-function say({ hint, main }, alone) {
-    const box = hint.parentElement.getBoundingClientRect();
+ *  draft). An empty field whose placeholder's column cannot hold even the compact words (a narrow room beside the
+ *  mic's Transcribing… and Cancel) gives them the small line a typed draft gives them, across its whole text row
+ *  (`data-row`); `spill` false keeps them to that column (whether Main is covered reads its field as it stands).
+ *  Measured as rendered, lit or not: another interface language's words are as long as they are. */
+function say({ hint, main }, alone, spill = true) {
+    hint.toggleAttribute('data-row', false);
+    if (place(hint, main, alone, [false, true])) return true;
+    if (!spill || !hint.previousElementSibling?.matches?.(':placeholder-shown')) return false;
+    hint.toggleAttribute('data-row', true);
+    return place(hint, main, alone, [false]);
+}
+
+// The first of the words that shows whole where the hint stands, in each of the forms given (`small`: two small lines).
+function place(hint, main, alone, forms) {
+    // The box they stand in: the draft's column over an empty field, the whole text row beside a draft (style.css).
+    const box = (hint.offsetParent || hint.parentElement).getBoundingClientRect();
     const panel = main ? document.querySelector('#project-panel.open')?.getBoundingClientRect() : null;
     hint.style.setProperty('--file-drop-covered', `${panel ? Math.max(0, box.right - Math.max(box.left, panel.left)) : 0}px`);
     for (const words of fieldWords(main, alone)) {
-        for (const small of [false, true]) {
+        for (const small of forms) {
             if (hint.textContent !== words) hint.textContent = words;
             hint.toggleAttribute('data-wraps', small);
             if (hint.scrollWidth <= hint.clientWidth && hint.scrollHeight <= hint.clientHeight) return true;
@@ -82,7 +95,7 @@ function receiver(at) {
     if (modalSurfaces(document).length) return {};
     const live = [...rooms].filter(onScreen);
     // Beside a docked Project, a Main whose field cannot say even its compact words is covered.
-    const shown = live.length > 1 ? live.filter((room) => !room.main || say(room, false)) : live;
+    const shown = live.length > 1 ? live.filter((room) => !room.main || say(room, false, false)) : live;
     const aimed = [...rooms].filter((room) => room.reach.contains(at));
     const room = aimed.length ? aimed.find((each) => shown.includes(each))
         : (at.closest?.('#project-panel-backdrop') && shown.find((each) => each.main)) || shown.find((each) => !each.main) || shown[0];

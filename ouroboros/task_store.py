@@ -1048,10 +1048,12 @@ def _classify_collection(root: Any, column: str, predicate: Callable[[dict], boo
 
 
 def _collection_candidates(root: Any, column: str, predicate: Callable[[dict], bool],
-                           stop: Optional[Callable[[], bool]]) -> Iterable[str]:
+                           stop: Optional[Callable[[], bool]],
+                           on_unavailable: Optional[Callable[[store.StoreError], None]] = None) -> Iterable[str]:
     """Known work first, then bounded legacy classification through the existing maintenance owner.
     Column/predicate belong to the two callers below. No transaction spans a yield;
-    every candidate's authority is re-read by its collector."""
+    every candidate's authority is re-read by its collector. A store error that ends the scan
+    stays soft, but a caller can observe it to distinguish an interrupted scan from exhaustion."""
     stopped = stop or (lambda: False)
     try:
         with open_store(root, write=False) as txn:
@@ -1067,8 +1069,9 @@ def _collection_candidates(root: Any, column: str, predicate: Callable[[dict], b
                     break
                 after = identities[-1]
                 yield from identities if pending == 1 else _classify_collection(root, column, predicate, identities, stopped)
-    except store.StoreError:
-        return  # failed acquisition/classification leaves the same candidates owed
+    except store.StoreError as exc:
+        if on_unavailable is not None:
+            on_unavailable(exc)
 
 
 def reclassify_review_collection(root: Any, task_id: str) -> bool:
@@ -1101,12 +1104,13 @@ def review_collection_candidates(root: Any, *, stop: Optional[Callable[[], bool]
     yield from _collection_candidates(root, "review_collection_pending", review_collection_pending, stop)
 
 
-def plan_collection_candidates(root: Any, *, stop: Optional[Callable[[], bool]] = None) -> Iterable[str]:
-    """Possible pending plan seats; their record and ended-task reader keep authority."""
+def plan_collection_candidates(root: Any, *, stop: Optional[Callable[[], bool]] = None,
+                               on_unavailable: Optional[Callable[[store.StoreError], None]] = None) -> Iterable[str]:
+    """Possible pending plan seats; an optional observer gets the store error that ended a scan."""
     from ouroboros.plan_record import PLAN_RECORD_KEY, collection_pending
 
     yield from _collection_candidates(root, "plan_collection_pending",
-                                     lambda row: collection_pending(row.get(PLAN_RECORD_KEY)), stop)
+                                     lambda row: collection_pending(row.get(PLAN_RECORD_KEY)), stop, on_unavailable)
 
 
 def inventory(root: Any) -> List[Dict[str, Any]]:

@@ -27,6 +27,7 @@ test('a file\'s recipient is taken at Send, before the room\'s pending settings 
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
+import { SETTINGS_NOT_SAVED } from '../modules/composer.js';
 import { WS } from '../modules/ws.js';
 import { ElementStub, installDom, PREVIEW_SCOPE, restoreDom, roomKey } from './chat_dom_fixture.js';
 
@@ -284,7 +285,8 @@ test('Send waits for a pending effort-range save; a refused save keeps the draft
         assert.equal(frames[0].content, 'use the new level');
         assert.equal(send.disabled, false);
         assert.equal(control.dataset.saving, 'false');
-        // A refusal: the sentence goes to the toast, the field keeps the draft.
+        // A refusal: its reason goes to the control's toast; the field keeps the draft and says at once that nothing
+        // was sent, whatever room the page's notices have.
         document.body = new ElementStub('body', document);  // the toast stack's host
         for (const listener of rec.listeners.get('keydown')) listener({ key: 'ArrowLeft', currentTarget: rec, preventDefault() {} });
         input.value = 'still here';
@@ -297,6 +299,7 @@ test('Send waits for a pending effort-range save; a refused save keeps the draft
         assert.equal(input.value, 'still here');
         assert.equal(send.disabled, false);
         assert.equal(rec.getAttribute('aria-valuetext'), 'High', 'the control shows the server value again');
+        assert.equal(document.byId.get('chat-send-failure').textContent, SETTINGS_NOT_SAVED, 'the field says nothing was sent');
     } finally { instance.destroy(); restoreDom(env.prior); }
 });
 
@@ -406,6 +409,22 @@ test('an accepted Panic during the settings save stops the pending send before i
         await f.settle();
         assert.equal(f.frames.length, 0, 'no chat frame follows an accepted Panic');
         assert.equal(f.input.value, 'check the schedule', 'the newer draft stays untouched');
+    } finally { f.close(); restoreBus(); }
+});
+
+test('a save refused after an accepted Panic ends the pending send without a word on the field', async () => {
+    const restoreBus = panicBus();
+    const f = deferredSaveRoom();
+    try {
+        f.beginSave();
+        f.type('check the schedule');
+        f.press();
+        f.firePanic();
+        f.resolveSave(false);
+        await f.settle();
+        assert.equal(f.frames.length, 0, 'no chat frame follows an accepted Panic');
+        assert.equal(f.input.value, 'check the schedule', 'the draft stays');
+        assert.equal(document.byId.get('chat-send-failure').textContent, '', 'the Panic, not the refusal, ended this message');
     } finally { f.close(); restoreBus(); }
 });
 

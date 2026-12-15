@@ -562,10 +562,10 @@ composer caps at a quarter of the visible height, keeps a line and 60 px of
 feed; a shorter room sheds air and the capsule row, then feed. A docked room too short for its bar
 and one line of its field stays as tall as the window and leaves the typed line to the browser. The composer never rises over the
 bar: its staged files give way and scroll, in one sideways row in a short room, where a staged
-reply scrolls with them above the field's line. A taller room whose composer cannot hold a staged
-reply and staged files with a line and those 60 px is short for them while they stay, and keeps the
-60 px, so what floats above the composer stays clear. A short room whose bar and composer leave no band
-for what floats above the composer shows none of it until the band returns or the keyboard goes down. Reading back puts the keyboard
+reply scrolls with them above the field's line. A taller room whose composer cannot hold its staged
+files (and reply), a line and those 60 px is short for them while they stay and keeps the 60 px.
+What floats above the composer stays below the bar: a voice offer too tall for the band keeps to it;
+where the band cannot hold ↓, none shows until the band returns or the keyboard goes down. Reading back puts the keyboard
 away; it asks for prose (capitals, autocorrection, spelling), which may correct code too. Every
 other multiline field — file editors, JSON, settings and widget forms — keeps
 Enter as a line break.
@@ -860,14 +860,14 @@ Status, owner action, and urgent notification are separate product concepts:
   product's explicit incident/notification seam, not a red status or a failed
   task as a proxy.
 
-A status names who or what ends it; needed facts stay in their owning view. Events speak through the toast; a
-state of a place is shown by the place: news (a read failed, a restore landed inexactly) is the one toast, never a chip
-or row of its own, while a place's state (a gap, an upgrade in progress) stays in that place. A toast announces news
-once: its words are read and selected and ignore presses, its visible keyboard-reachable × only hides it, an action
-(Open, a way back) is its own button under the words, and hover or focus pauses its timer. The page's stack stands at
-the room's top corner, top right in a left-to-right interface, and in a docked room the notice and its scroll column
-clear the sidebar; a blocking surface (the document reader, a file dialog,
-the Model sheet) shows its own notices, and the page's wait behind it, their time held. A toast wears the shared float
+A status names who or what ends it; needed facts stay in their owning view. News (a read failed, a restore landed
+inexactly) is the one toast, never a chip or row of its own; a place's state (a gap, an upgrade in progress) stays
+there. A toast announces news once: its words are read and selected and ignore presses, its visible
+keyboard-reachable × only hides it, an action (Open, a way back) is its own button under the words, and its time runs
+only while it shows whole, without hover or focus. The page's stack stands at the room's top corner, top right in a
+left-to-right interface, clears a docked room's sidebar and ends above a composer it crosses, scrolling there; a
+blocking surface (the document reader, a file dialog, the Model sheet) shows its own notices; the page's wait, their
+time held, behind it or where a notice's close and first line cannot fit. A toast wears the shared float
 material without a rim; its tone is its words' ink; its × is small and plain, no plate, in its top corner, one line of
 words centred on it, and under a finger the ×'s reach and the action's never meet.
 The problem, needed restart or unconfirmed outcome stays in its authoritative view (a card, Updates record or
@@ -4029,14 +4029,14 @@ place. In Accounts, More stays put through release, updates and close, even at t
 
 ### Haptics
 
-Inside Telegram, and only there (its HapticFeedback; a browser and the
+Inside Telegram (its HapticFeedback; a browser and the
 desktop app have none), a few moments are felt, one meaning each: the drawer,
 released, latches open or closed (a light impact); a level steps or a mode is chosen (a
 selection tick); a long press opens a row's menu, a swipe on a message reaches its
 reply point (again after pulling back under it) or a widget is picked up to be moved
 (a medium impact); Stop on a work is pressed (a rigid impact, once); the owner's own
-action does not go through (its error toast: the error notification; a notice he did
-not cause stays silent). Sending, copying and other toggles stay silent, as in
+action does not go through (its error toast or Send's line: the error notification; a
+notice he did not cause stays silent). Sending, copying and other toggles stay silent, as in
 Telegram, and nothing depends on a haptic (`web/modules/haptics.js`).
 
 ### Layers and dismissal

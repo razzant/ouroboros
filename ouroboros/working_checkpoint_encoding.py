@@ -3,11 +3,12 @@
 The checkpoint owns boundaries and recovery; this writer owns just the physical
 representation. Repeated observation/inspection copies, including fold capsules,
 need not run the sorted JSON encoder again when the ordered redaction identity is
-unchanged. The reader, persisted identities and boundary ordering are unchanged.
+unchanged. The checkpoint format, reader and boundary ordering are unchanged.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Dict
@@ -16,33 +17,66 @@ WORKING_SHARED_FORMAT = "working_shared_v1"  # the rolling file: a skeleton over
 WORKING_PARTS_CALL_TYPE = "working_parts"  # the per-attempt manifest listing the parts the checkpoint names
 
 
+def _working_parts_call_ids(task_id: str, attempt: int) -> tuple[str, str]:
+    legacy = f"working-a{attempt}"
+    return f"{legacy}-{hashlib.sha256(task_id.encode('utf-8')).hexdigest()}", legacy
+
+
+def _working_parts_seed(root: Path, task_id: str, attempt: int, call_id: str, legacy: str) -> dict:
+    """The call directory can be shared by different task ids. An old slot is only a seed, never a write target."""
+    from ouroboros.observability import call_manifest_path
+
+    for name in (call_id, legacy):
+        path = call_manifest_path(root, task_id, name)
+        try:
+            if path.is_symlink():
+                raise ValueError("linked working-parts manifest")
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except ValueError:
+            if name == call_id:
+                raise  # do not replace unreadable data at the exact address
+            return {}
+        if (isinstance(manifest, dict) and (manifest.get("task_id"), manifest.get("call_id"),
+                manifest.get("call_type"), manifest.get("task_attempt")) == (task_id, name, WORKING_PARTS_CALL_TYPE, attempt)
+                and type(manifest.get("task_attempt")) is int):
+            return manifest
+        if name == call_id:
+            raise ValueError("working-parts manifest identity mismatch")
+    return {}
+
+
 def _list_working_parts(ctx: Any, root: Path, parts: Dict[str, bytes]) -> int:
     """Write the parts new to this attempt into the task's call container and list them in the attempt's manifest.
 
-    The manifest holds the union of every part this attempt's checkpoints ever named (a part a
-    later state drops is still a listed blob the packer retires with the task, never an orphan);
-    the union is seeded from the manifest on disk once per process, so a resumed attempt keeps
-    the earlier listings. A part counts as listed only once a manifest naming it landed, so a
-    failed write is written again by the next save. Returns the number of parts written.
+    A later state dropping a part leaves it listed. The task-qualified manifest (or a matching
+    legacy seed) restores the union once per process. A part counts as listed only once a manifest
+    naming it lands, so a failed write is retried by the next save. Returns the number of parts written.
     """
-    from ouroboros.observability import call_manifest_path, write_call_manifest, write_parts
+    from ouroboros.evidence_packs import blob_ref_fields
+    from ouroboros.observability import write_call_manifest, write_parts
 
     task_id = str(ctx.task_id)
     attempt = int(getattr(ctx, "task_attempt", None) or 1)
-    call_id = f"working-a{attempt}"
+    call_id, legacy = _working_parts_call_ids(task_id, attempt)
+    scope = (root, task_id, attempt)
     listed = getattr(ctx, "_working_parts_listed", None)
-    created_at = None
-    if listed is None:
-        path = call_manifest_path(root, task_id, call_id)
-        try:
-            manifest = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            manifest = {}
-        created_at = manifest.get("created_at")
-        listed = {ref["sha256"]: ref for ref in manifest.get("shared_parts") or [] if isinstance(ref, dict)}
-        ctx._working_parts_created_at = created_at
+    if listed is None or getattr(ctx, "_working_parts_scope", None) != scope:
+        manifest = _working_parts_seed(root, task_id, attempt, call_id, legacy)
+        listed = {}
+        for ref in manifest.get("shared_parts") or []:
+            try:
+                digest, kind, size = blob_ref_fields(ref)
+            except ValueError:
+                continue
+            if kind == "json" and size >= 0 and ref.get("task_id") in (None, task_id):
+                listed[digest] = ref  # untagged legacy parts are content-addressed loose/packed blobs
+        ctx._working_parts_created_at = manifest.get("created_at")
+        ctx._working_parts_scope = scope
         ctx._working_parts_listed = listed
-    new = {digest: raw for digest, raw in parts.items() if digest not in listed}
+    new = {digest: raw for digest, raw in parts.items() if digest not in listed
+           or int(listed[digest]["size"]) != len(raw)}
     if not new:
         return 0
     union = dict(listed)

@@ -259,17 +259,14 @@ def run(root, should_stop):
         root, should_stop=lambda: should_stop() or arrived()))
     wire_notes = {}
     wire_waiting = _wire_waiting(before)
-    steps = [review] if owed or not wire_waiting or _review_owed(before) else []
-    if not owed and wire_waiting:
-        steps.insert(0, ("call_wire", lambda root: _retry_wire(
-            root, before, wire_notes, lambda: should_stop() or arrived())))
     if owed:
         steps = [("delegate_state", sweep_settled_delegate_state),
                  ("skill_state", sweep_uninstalled_skill_state), ("code_intel", prune_stale_code_intel_roots),
                  ("failed_reconcile", prune_failed_reconcile_markers), ("agent_media", prune_agent_media_uploads),
                  ("call_wire", lambda root: prune_call_wire_journals(
-                     root, should_stop=should_stop, notes=wire_notes, previous=_wire_waiting(before))),
-                 ("worked_copies", prune_worked_copies), review, ("bytecode", prune_stale_bytecode)]
+                     root, should_stop=should_stop, notes=wire_notes, previous=wire_waiting)),
+                 ("worked_copies", lambda root: prune_worked_copies(root, should_stop=should_stop)),
+                 review, ("bytecode", prune_stale_bytecode)]
         # Read the durable gate again immediately before source retirement. A fresh child
         # must never substitute its empty memory for the server's recovery result.
         with store.open_store(root, write=False) as txn:
@@ -283,6 +280,10 @@ def run(root, should_stop):
             elif hold is None:
                 hold = {"class": RECOVERY_HOLD, "count": None,
                         "example": f"recovery links unreadable: {link}"[:maintenance_jobs.HOLD_EXAMPLE_CHARS]}
+    else:
+        steps = [review] if not wire_waiting or _review_owed(before) else []
+        if wire_waiting:
+            steps.insert(0, ("call_wire", lambda root: _retry_wire(root, before, wire_notes, lambda: should_stop() or arrived())))
     errors, changed_errors = before.get("errors") or [], False
     try:
         for name, retire in steps:
@@ -295,8 +296,7 @@ def run(root, should_stop):
                     raise  # leave the pass owed and report the actual refusal to maintenance.run
                 reports[name] = {"exception_class": type(exc).__name__}
         stopped = should_stop()
-        changes = _retirement_facts(before, reports, wire_notes, owed=owed, stopped=stopped)
-        if owed or _new_facts(before, changes):
+        if owed or _new_facts(before, changes := _retirement_facts(before, reports, wire_notes, stopped=stopped)):
             with store.open_store(root, write=True) as txn:
                 current = txn.meta(maintenance_jobs.PREFIX + JOB) or {}
                 changes = _retirement_facts(current, reports, wire_notes, owed=owed, stopped=stopped)

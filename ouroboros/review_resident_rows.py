@@ -653,6 +653,7 @@ def own_reach(ctx: Any, task_id: str) -> Any:
     (``core_file_tools.read_admission``: profile, binding, Presence, protected paths, availability), resolving to that
     retained file at its size (no body is read). Another task's source, the ledger reader or no tool context: none."""
     from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.review_history import note_read_gap
     from ouroboros.review_history_view import _reader
     from ouroboros.tools.arg_feedback import repair_call_available
     from ouroboros.tools.core_file_tools import read_admission
@@ -670,7 +671,8 @@ def own_reach(ctx: Any, task_id: str) -> Any:
         try:
             if not repair_call_available(ctx, "read_file"):
                 return False
-            _root, binding, refusal = read_admission(ctx, "artifact_store", ref["path"], allow_virtual=True)
+            _root, binding, refusal = read_admission(ctx, "artifact_store", ref["path"], allow_virtual=True,
+                                                     on_read_error=note_read_gap)
             if refusal is not None or binding is None:
                 return False
             target = binding.target_path.resolve()
@@ -682,7 +684,8 @@ def own_reach(ctx: Any, task_id: str) -> Any:
             from ouroboros.evidence_packs import handle_info
             info = handle_info(matched, task_id, ref["path"])
             return isinstance(info, dict) and info.get("size") == ref["size"]
-        except Exception:  # noqa: BLE001 -- an address whose admission cannot be read opens nothing
+        except Exception as exc:  # noqa: BLE001 -- an address whose admission cannot be read opens nothing
+            note_read_gap(exc)
             return False
     return reach
 

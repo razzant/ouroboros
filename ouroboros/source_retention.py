@@ -10,6 +10,7 @@ never write into a published inode. Every link failure keeps the copy path.
 from __future__ import annotations
 
 import contextvars
+import errno
 import gzip
 import hashlib
 import heapq
@@ -21,11 +22,12 @@ import sqlite3
 import uuid
 import zlib
 from collections import deque
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from typing import Any
 
 from ouroboros import evidence_packs as packs, store
+from ouroboros.utils import file_identity
 
 _WALK = contextvars.ContextVar("immutable_source_retention", default=None)
 # The maintenance job whose row keeps the promotion retry's durable observations (``RetentionMemo``).
@@ -33,16 +35,25 @@ MEMO_JOB = "child_ref_promotion"
 
 
 class InvalidRetainedSource(ValueError):
-    """A captured source whose own bytes fail a retention contract: unchanged bytes fail again.
+    """A deterministic retention refusal at captured bytes or a publication slot.
 
-    ``paths`` names the files the verdict also read (an attachment's placement). The
+    ``paths`` names the files the verdict also read (an attachment's placement, an absent destination). The
     retry memo watches them beside the source, so only a change reopens the walk;
     transient I/O and store contention keep their own, retryable exceptions.
     """
 
-    def __init__(self, message: str, *paths: Any):
+    def __init__(self, message: str, *paths: Any, observed=None):
         super().__init__(message)
         self.paths = tuple(str(path) for path in paths if str(path or ""))
+        self.observed = observed
+
+    def retry_facts(self) -> dict:
+        facts = {"failure_kind": "invalid_source", "watched_paths": sorted(set(self.paths))}
+        if self.observed is not None:
+            path, info = self.observed
+            stamp = file_identity(info) if info is not None else ("FileNotFoundError", errno.ENOENT)
+            facts.update(failed_path=str(path), failed_stamp=stamp)
+        return facts
 
 
 def active_walk():
@@ -98,8 +109,6 @@ def retained_task_roots(canonical: pathlib.Path, task_id: str, *, strict: bool =
     """Read-only source candidates for the task's own retained execution bytes. With ``strict=True``, unreadable
     placements or retry lookups raise (or report via ``on_error(path, exc)`` and stop before staler fallbacks);
     otherwise a ``gaps`` list receives each unreadable path while the same candidates are returned."""
-    from ouroboros.confined_files import physical_path, root_spellings
-    from ouroboros.task_custody import child_drive_candidates
     from ouroboros.task_store import read_document
 
     strict = bool(strict or on_error is not None)
@@ -114,37 +123,89 @@ def retained_task_roots(canonical: pathlib.Path, task_id: str, *, strict: bool =
             gaps.append(str(path))
         return False
 
+    def _row(path, owner):
+        try:
+            return read_document(path, owner) or {}
+        except Exception as exc:
+            _fail(path, exc)
+            return None
+
+    return list(_retained_task_roots(canonical, task_id, _row, _fail, strict=strict or gaps is not None))
+
+
+def _retained_task_roots(canonical, task_id, read_row, on_error, *, strict):
+    """Yield the task's fixed layouts before asking its row for additional placements."""
+    from ouroboros.confined_files import physical_path, root_spellings
+    from ouroboros.task_custody import child_drive_candidates
+
     try:
         spellings = root_spellings(canonical)
     except Exception as exc:
-        _fail(pathlib.Path(canonical), exc)
-        return []
-    root, found, seen = spellings[0], [], set()
+        on_error(pathlib.Path(canonical), exc)
+        return
+    root, seen = spellings[0], set()
     for path in (root / "state" / "headless_tasks" / task_id / "data", root / "task_drives" / task_id):
         seen.add(path)
         try:
-            if retained_child_root(canonical, path, task_id, strict=strict or gaps is not None):
-                found.append(path)
+            if retained_child_root(canonical, path, task_id, strict=strict):
+                yield path
         except Exception as exc:
-            if _fail(path, exc):
-                return found
-    try:
-        row = read_document(root, task_id) or {}
-    except Exception as exc:
-        _fail(root, exc)
-        return found
+            if on_error(path, exc):
+                return
+    row = read_row(root, task_id)
+    if row is None:
+        return
     for candidate in child_drive_candidates(row):  # configured spelling, matching the retry proof
         path = physical_path(spellings, candidate)
         if path in seen:
             continue
         seen.add(path)
         try:
-            if retained_child_root(canonical, path, task_id, strict=strict or gaps is not None, _canonical_row=row):
-                found.append(path)
+            if retained_child_root(canonical, path, task_id, strict=strict, _canonical_row=row):
+                yield path
         except Exception as exc:
-            if _fail(path, exc):
-                return found
-    return found
+            if on_error(path, exc):
+                return
+
+
+@contextmanager
+def _exact_source_locations(root, task_id, *, anchor=None):
+    """A refused placement stays unknown only if no admitted exact copy answers this read."""
+    unavailable = None
+    with ExitStack() as scope:
+        def refused(exc):
+            nonlocal unavailable
+            if unavailable is None:
+                scope.enter_context(store.acquisition_budget(0))  # remaining exact-copy probes do not wait again
+            if unavailable is None or unavailable.reason == "contention":
+                unavailable = exc
+
+        def placement_failure(exc):
+            reason = "busy" if exc.reason == "contention" else "unreadable"
+            return packs.EvidenceUnavailable(f"evidence_unavailable: retained source placement ({reason}): {exc}",
+                                             reason=reason)
+
+        def locations():
+            try:
+                yield from _source_locations(root, task_id, anchor=anchor, on_refusal=refused)
+            except store.StoreBusy as exc:
+                if unavailable is None:
+                    raise  # authoritative row reads already report a typed refusal to their callers
+                refused(exc)
+            if unavailable is not None:
+                raise placement_failure(unavailable) from unavailable
+
+        try:
+            yield locations()
+        except (store.StoreBusy, packs.EvidenceUnavailable, packs.SidecarCorrupt) as exc:
+            # An unreadable sidecar can carry a busy index fallback as its explicit cause.
+            cause = exc.__cause__ if isinstance(exc, packs.SidecarCorrupt) else exc
+            if unavailable is not None and unavailable.reason != "contention" and (
+                isinstance(exc, store.StoreBusy) and exc.reason == "contention"
+                or isinstance(cause, packs.EvidenceUnavailable) and cause.reason == "busy"
+            ):
+                raise placement_failure(unavailable) from unavailable
+            raise
 
 
 def read_retained_task_source(root, task_id, ref, *, anchor=None, admit_target=None):
@@ -153,13 +214,14 @@ def read_retained_task_source(root, task_id, ref, *, anchor=None, admit_target=N
     from ouroboros.saved_state_retirement import retired_message
 
     tried = []
-    for source_root, owner in _source_locations(root, task_id, anchor=anchor):
-        tried.append((source_root, owner))
-        try:  # loose or packed at this placement; damage is explicit, absence tries the next one
-            return read_actor_source_bytes(source_root, owner, ref, retained=False, anchor=anchor,
-                                           admit_target=admit_target)
-        except FileNotFoundError:
-            continue
+    with _exact_source_locations(root, task_id, anchor=anchor) as locations:
+        for source_root, owner in locations:
+            tried.append((source_root, owner))
+            try:  # loose or packed at this placement; damage is explicit, absence tries the next one
+                return read_actor_source_bytes(source_root, owner, ref, retained=False, anchor=anchor,
+                                               admit_target=admit_target)
+            except FileNotFoundError:
+                continue
     name = pathlib.PurePosixPath(str(ref["path"])).name
     for source_root, owner in tried:  # a retired saved state's record says when and why it went (its work ended or moved on) and where its content is
         note = retired_message(source_root, owner, name)
@@ -168,29 +230,44 @@ def read_retained_task_source(root, task_id, ref, *, anchor=None, admit_target=N
     raise FileNotFoundError(f"actor source unavailable: {ref['path']}")
 
 
-def _source_locations(root, task_id, *, anchor=None):
+def _source_locations(root, task_id, *, anchor=None, on_refusal=None):
     """Own sources first, then the reaper's exact, reciprocal retry links; no scan/copy."""
     from ouroboros.confined_files import physical_path, root_spellings
     from ouroboros.task_results import load_task_result, validate_task_id
 
     root, owner, seen = pathlib.Path(root), validate_task_id(task_id), set()
-    start = (load_task_result(root, owner, strict=True) or {}) if anchor is None else {}
+    start = (load_task_result(root, owner, strict=True) or {}) if anchor is None else None
     canonical = pathlib.Path(anchor if anchor is not None else start.get("budget_drive_root") or root)
     # An anchor stays as configured for its row facts; one physical root is read once.
     spellings = root_spellings(anchor) if anchor is not None else ()
+    separate = physical_path(spellings, root) != physical_path(spellings, canonical)
+    row = None if separate else start
+
+    def read_row(_root, task):
+        nonlocal row
+        if row is None:
+            row = load_task_result(canonical, task, strict=True) or {}
+        return row
+
+    def placement_error(_path, exc):
+        if on_refusal is not None and isinstance(exc, store.StoreBusy):
+            on_refusal(exc)
+        return False  # a different independently proven placement can still hold the exact bytes
+
     while owner not in seen:
         seen.add(owner)
-        if physical_path(spellings, root) != physical_path(spellings, canonical):
+        if separate:
             yield root, owner
         yield canonical, owner
-        yield from ((child, owner) for child in retained_task_roots(canonical, owner))
-        row = load_task_result(canonical, owner, strict=True) or {}
-        predecessor = row.get("timeout_retry_from")
-        if not predecessor or row.get("original_task_id") != predecessor:
+        for child in _retained_task_roots(canonical, owner, read_row, placement_error, strict=on_refusal is not None):
+            yield child, owner
+        canonical_row = read_row(canonical, owner)
+        predecessor = canonical_row.get("timeout_retry_from")
+        if not predecessor or canonical_row.get("original_task_id") != predecessor:
             return
         predecessor = validate_task_id(predecessor)
-        previous = load_task_result(canonical, predecessor, strict=True) or {}
-        if previous.get("retry_task_id") != owner:
+        row = load_task_result(canonical, predecessor, strict=True) or {}
+        if row.get("retry_task_id") != owner:
             return
         owner = predecessor
 
@@ -222,26 +299,27 @@ def retained_actor_source_read_target(root, task_id, relative, *, target_refused
     if not digest:
         return None
     retired = None
-    for source_root, owner in _source_locations(root, task_id):
-        path = task_artifact_dir_path(source_root, owner, create=False) / relative
-        target = path.resolve(strict=False)
-        if target_refused is not None and target_refused(target):
-            return target  # let the file-admission owner publish the refusal; no materialization
-        loose = path.exists() or path.is_symlink()
-        if defer_reads is not None:
-            if loose or packs.has_packed_handle(source_root, owner, relative):
-                defer_reads.setdefault(target, {}).setdefault(
-                    digest, partial(_verify_retained_handle, source_root, owner, relative, digest, path,
-                                    restore=not loose, exact=target))
-                return target
-        elif not loose and not materialize:
-            virtual = verify_virtual_retained_handle(source_root, owner, relative, digest, target)
-            if virtual is not None:
-                return virtual
-        elif loose or packs.materialize_handle(source_root, owner, relative) is not None:
-            _verify_retained_handle(source_root, owner, relative, digest, path)
-            return path.resolve(strict=True)
-        retired = retired or (path if retired_message(source_root, owner, pathlib.PurePosixPath(relative).name) else None)
+    with _exact_source_locations(root, task_id) as locations:
+        for source_root, owner in locations:
+            path = task_artifact_dir_path(source_root, owner, create=False) / relative
+            target = path.resolve(strict=False)
+            if target_refused is not None and target_refused(target):
+                return target  # let the file-admission owner publish the refusal; no materialization
+            loose = path.exists() or path.is_symlink()
+            if defer_reads is not None:
+                if loose or packs.has_packed_handle(source_root, owner, relative):
+                    defer_reads.setdefault(target, {}).setdefault(
+                        digest, partial(_verify_retained_handle, source_root, owner, relative, digest, path,
+                                        restore=not loose, exact=target))
+                    return target
+            elif not loose and not materialize:
+                virtual = verify_virtual_retained_handle(source_root, owner, relative, digest, target)
+                if virtual is not None:
+                    return virtual
+            elif loose or packs.materialize_handle(source_root, owner, relative) is not None:
+                _verify_retained_handle(source_root, owner, relative, digest, path)
+                return path.resolve(strict=True)
+            retired = retired or (path if retired_message(source_root, owner, pathlib.PurePosixPath(relative).name) else None)
     return retired
 
 
@@ -279,6 +357,33 @@ def memo_epoch() -> str:
     from ouroboros import __version__
 
     return str(__version__)
+
+
+def _inventory_manifest(directory, path, task_id):
+    """Validate who owns this entry before queuing its closure. Never infer from the folder or coerce ids."""
+    from ouroboros import observability as obs
+    from ouroboros.confined_files import open_regular_file
+
+    handle, info = open_regular_file(directory, path.name)
+    with handle:
+        raw = handle.read()
+    try:
+        manifest = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise InvalidRetainedSource("unreadable call inventory manifest", observed=(path, info)) from exc
+    owner, call = (manifest.get("task_id"), manifest.get("call_id")) if isinstance(manifest, dict) else (None, None)
+    if not isinstance(owner, str) or not owner or call != path.stem:
+        raise InvalidRetainedSource("unproven call inventory identity", observed=(path, info))
+    address = obs.call_manifest_path(directory.parents[2], owner, call)
+    if address.name != path.name:
+        raise InvalidRetainedSource("call inventory identity does not match its address", observed=(path, info))
+    if owner != task_id:
+        # A sibling identity is legitimate here only if its own physical address is this directory.
+        sibling = address.parent
+        if sibling == directory or (not sibling.is_symlink() and sibling.exists() and sibling.samefile(directory)):
+            return None
+        raise InvalidRetainedSource("call inventory identity does not match its address", observed=(path, info))
+    return {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest(), "call_id": call}
 
 
 def _vouches(read, data, node) -> bool:
@@ -495,12 +600,12 @@ class RetentionWalk:
                 source_id=source_id, data=raw, extension=extension)
         except PublicationClosed:
             raise
-        except OSError:
+        except OSError as exc:
             # Another publisher may have won a Windows create/replace race.
             # Check the actual destination, never the retained-child fallback.
             if rel.parts[1] == "context_checkpoints":
                 from ouroboros.task_source_views import verify_parent_source_race
-                if not verify_parent_source_race(self.parent, task, ref, raw):
+                if not verify_parent_source_race(self.parent, task, ref, raw, write_error=exc):
                     raise
                 stored = ref
             else:
@@ -653,15 +758,35 @@ class RetentionWalk:
 
     def _manifest(self, node, data):
         from ouroboros import observability as obs
+        from ouroboros.confined_files import open_regular_file
 
         raw, manifest = data
         ref, task = node["ref"], node["task_id"]
-        target = self.parent / "observability" / "calls" / task / f"{ref['call_id']}.json"
+        call = ref["call_id"]
+        target = obs.call_manifest_path(self.parent, task, call)
         same_store = (self.parent / "observability").resolve() == (self.child / "observability").resolve()
         if same_store:
             _check_open()
             return {**ref, "path": str(target.resolve())}
+        if target.parent.resolve() != obs.call_manifest_directory(self.parent.resolve(), task):
+            raise InvalidRetainedSource("linked call inventory destination", target.parent)
         _check_open()
+        try:
+            handle, info = open_regular_file(target.parent, target.name)
+        except FileNotFoundError:
+            previous = None
+        else:
+            with handle:
+                previous = handle.read()
+            try:
+                previous_manifest = json.loads(previous)
+            except (ValueError, RecursionError) as exc:
+                raise InvalidRetainedSource("unreadable call inventory destination", target,
+                                            observed=(target, info)) from exc
+            if not isinstance(previous_manifest, dict) or (previous_manifest.get("task_id"),
+                    previous_manifest.get("call_id")) != (task, call):
+                raise InvalidRetainedSource("different or unproven call owns the destination", target,
+                                            observed=(target, info))
         version = obs.write_blob(self.parent, raw.decode("utf-8"), kind="txt")
         if version["sha256"] != ref["sha256"]:
             raise ValueError("retained manifest identity changed")
@@ -687,10 +812,8 @@ class RetentionWalk:
             # real unaccounted seal behind an imported-projection marker.
             return dict(ref)
         projection["promoted_call_manifest"] = True
-        if target.exists():
-            previous = target.read_bytes()
+        if previous is not None:
             obs.write_blob(self.parent, previous.decode("utf-8"), kind="txt")
-            previous_manifest = json.loads(previous)
             if not previous_manifest.get("promoted_call_manifest"):
                 # An imported version must not hide a native seal from the
                 # monetary auditor. Its exact version is already held in CAS.
@@ -700,7 +823,15 @@ class RetentionWalk:
                 return {"path": str(target), "call_id": ref["call_id"],
                         "sha256": hashlib.sha256(previous).hexdigest()}
         _check_open()
-        result = obs.write_call_manifest(self.parent, task_id=task, call_id=ref["call_id"], manifest=projection)
+        try:
+            result = obs.write_call_manifest(self.parent, task_id=task, call_id=call, manifest=projection,
+                                             create_only=previous is None)
+        except obs.CallManifestPublicationUnsupported as exc:
+            try:
+                target.lstat()
+            except FileNotFoundError:
+                raise InvalidRetainedSource(str(exc), target, target.parent, observed=(target, None)) from exc
+            raise FileExistsError(errno.EEXIST, "call inventory destination appeared during publication", target) from exc
         self.state["promoted_ref_count"] += 1
         return result
 
@@ -719,8 +850,7 @@ class RetentionWalk:
                                                        node["task_id"] / pending_ref["path"])}
         fact = obs._promotion_fact(pending_ref, f"{type(exc).__name__}: {exc}")
         if isinstance(exc, InvalidRetainedSource):
-            # Deterministic: remembered by basis until a watched file changes.
-            fact.update(failure_kind="invalid_source", watched_paths=sorted(set(exc.paths)))
+            fact.update(exc.retry_facts())
         obs._append_promotion_fact(self.state["pending_refs"], fact)
         self.state["status"] = "incomplete"
         node["result"] = dict(node["ref"])
@@ -772,32 +902,44 @@ class RetentionWalk:
     def inventory(self, task_id):
         from ouroboros import observability as obs
 
-        directory = self.child / "observability" / "calls" / task_id
-        if directory.resolve() == (self.parent / "observability" / "calls" / task_id).resolve():
+        directory = obs.call_manifest_directory(self.child, task_id)
+        if self.child.resolve() == self.parent.resolve():
             self.state["call_inventory_preserved"] = True
             return
-        before = directory.stat().st_mtime_ns if directory.is_dir() else None
-        inventory_ok = True
-        if directory.is_dir():
-            for path in sorted(directory.glob("*.json")):
-                _check_open()
-                try:
-                    if (path.is_symlink() or path.resolve().parent != directory.resolve()
-                            or not path.resolve().is_relative_to((self.child / "observability").resolve())):
-                        raise ValueError("physical call inventory source is outside its task store")
-                    raw = path.read_bytes()
-                except (OSError, ValueError) as exc:
-                    inventory_ok = False
-                    self.state["status"] = "incomplete"
-                    obs._append_promotion_fact(self.state["pending_refs"], {
-                        "kind": "call_inventory", "path": str(path), "reason": f"{type(exc).__name__}: {exc}"})
-                    continue
-                self.reference({"path": str(path), "sha256": hashlib.sha256(raw).hexdigest(),
-                                "call_id": path.stem}, task_id)
+
+        def failed(path, exc):
+            fact = {"kind": "call_inventory", "path": str(path), "reason": f"{type(exc).__name__}: {exc}"}
+            if isinstance(exc, InvalidRetainedSource):
+                fact.update(exc.retry_facts())
+            obs._append_promotion_fact(self.state["pending_refs"], fact)
+
+        before, after, inventory_ok = None, None, True
+        try:
+            if directory.resolve() != obs.call_manifest_directory(self.child.resolve(), task_id):
+                raise InvalidRetainedSource("linked call inventory source")
+            before = obs.call_inventory_mtime(directory)
+            paths = sorted(path for path in directory.iterdir() if path.suffix == ".json") if before is not None else ()
+        except (OSError, ValueError) as exc:
+            failed(directory, exc)
+            paths, inventory_ok = (), False
+        for path in paths:
+            _check_open()
+            try:
+                ref = _inventory_manifest(directory, path, task_id)
+            except (OSError, ValueError) as exc:
+                inventory_ok = False
+                failed(path, exc)
+                continue
+            if ref is not None:
+                self.reference(ref, task_id)
         self.drain()
-        after = directory.stat().st_mtime_ns if directory.is_dir() else None
+        try:
+            after = obs.call_inventory_mtime(directory)
+        except OSError as exc:
+            failed(directory, exc)
+            inventory_ok = False
         remaining = [key for key, node in self.nodes.items() if node["kind"] == "manifest"
-                     and pathlib.Path(node["ref"]["path"]).parent == directory]
+                     and node["task_id"] == task_id and pathlib.Path(node["ref"]["path"]).parent == directory]
         seen, complete, unavailable = set(), inventory_ok and before == after, False
         while remaining:
             _check_open()

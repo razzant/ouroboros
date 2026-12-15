@@ -587,12 +587,10 @@ def _disclose_exhausted_delivery(
     log.error("Terminal message %s (task %s) dropped with no confirmed send (%s); disclosing", did, tid, detail)
     preserved = ""
     try:
-        from ouroboros.observability import preserve_salvaged_output
+        from ouroboros.observability import preserve_undelivered_output
 
         if tid and text:
-            preserved = preserve_salvaged_output(
-                pathlib.Path(drive_root), f"{tid}.undelivered", text,
-            )
+            preserved = preserve_undelivered_output(pathlib.Path(drive_root), tid, text)
     except Exception:
         log.debug("exhausted-delivery preservation failed for %s", did, exc_info=True)
     if preserved and did:

@@ -25,7 +25,6 @@ export const HOST_NOTICE_PREFIXES = new Map(Object.entries({
     evolution_notice: ['🧬 Evolution stayed OFF: ', '🧬 Evolution stayed off: ',
         '🧬 Evolution: ', '🧬 Evolution campaigns are self-modification work',
         '🛑 Stopped evolution task(s): ', '⚠️ Evolution stop INCOMPLETE — still live: '],
-    promotion_notice: ['❌ Evolution promotion refused: '],
     managed_update_notice: ['🔒 An update is using the repository.'],
     supervisor_failure: ['🛑 The event-bus process of this server exited', '🛑 The task loop failed three times in a row'],
     retired_settings_notice: ['⚙️ Settings: '],
@@ -71,7 +70,7 @@ export const RETIRED_HOST_NOTICE_PREFIXES = new Map(Object.entries({
     // Producers that now write a host notice (ouroboros/host_notice.py): a phrase without a mark, its raw facts behind Details.
     restart_notice: ['🧬 Body adoption: '],
     evolution_cycle_outcome: ['🧬 Evolution cycle absorbed ', '⚠️ Evolution cycle abandoned '],
-    promotion_notice: ['❌ Failed to promote to stable: ', '✅ Promoted: '],
+    promotion_notice: ['❌ Evolution promotion refused: ', '❌ Failed to promote to stable: ', '✅ Promoted: '],
     managed_update_notice: ['📦 Managed update: '],
     deep_self_review_queued: ['🔎 Deep self-review queued: '],
     terminal_incident: ['🔌 Task ', '⚠️ Sending a message for task '],
@@ -146,20 +145,20 @@ export function agentNoteSignature(evt) {
     return fmt('Agent note from {author}', { author: who });
 }
 
-/** The receiver's mailbox delivery names its program, host or task source. The live block names a task source by
- * value and localizes its labels; the Logs tab says "another task" and leaves the sending task's id (`task`) to its
- * opened row (owner 27.11.2026: ids leave the collapsed line), and says a place's event (`place_event` provenance: an
- * arrival the task that took it hands on, or a peer's answer to a letter, which no task sent) came from a place. */
+/** The receiver's mailbox delivery names its program, host or task source. Both the live block and Logs say a place's
+ * event (`place_event` provenance: an arrival the task that took it hands on, or a peer's answer to a letter, which no
+ * task sent) came from a place. The live block names a sending task by value and localizes its labels; the Logs tab
+ * says "another task" and leaves the sending task's id (`task`) to its opened row (owner 27.11.2026: ids leave the
+ * collapsed line). Without a sending task both say the whole "another task" sentence, never the mailbox's sentinel. */
 export function taskMessagePresentation(evt, { localized = false } = {}) {
-    const source = evt.source_task_id ? String(evt.source_task_id)
-        : localized ? tr('task.progress.another_task', 'another task') : 'another task';
+    const sender = sendingTask(evt);
     const note = agentNoteSignature(evt), host = hostTaskMessage(evt), place = evt?.provenance === 'place_event';
     const headline = note || (host
         ? (localized ? tr('task.progress.system_message', 'System message') : 'System message')
-        : localized ? fmt('Message from task {source}', { source })
-            : place ? tr('logs.message.from_place', 'Message received from a place')
+        : place ? tr('logs.message.from_place', 'Message received from a place')
+            : localized && sender ? fmt('Message from task {source}', { source: sender })
                 : tr('logs.message.from_another_task', 'Message from another task'));
-    return { headline, senderKey: note || source, task: note || host ? '' : sendingTask(evt) };
+    return { headline, senderKey: note || String(evt?.source_task_id || ''), task: note || host ? '' : sender };
 }
 
 /** A host notice's line, the one its server assembled for every reader (`notice.line`); '' for any other row. */
