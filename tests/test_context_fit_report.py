@@ -110,6 +110,106 @@ def test_view_counts_name_todays_forms_by_the_law_of_forms():
     assert 'F6w' not in result['emergency']  # those rows are swallowed by the count
 
 
+def test_told_reply_cost_measures_the_rendered_pair_and_preserves_other_words(tmp_path, monkeypatch):
+    from devtools import _context_fit_accounting as accounting
+    from devtools.context_fit_report import ordinary_route, start_text
+    from ouroboros import context_fit as cf, memory_floor as mf
+    from tests import _memory_view_synthetic as syn
+
+    texts = ['TOLD `with escapes` "quoted" \\ and 日本語.\n' * 41,
+             'ALREADY ADDRESSED. ' * 19, 'EXACT OWNER.', 'EXACT UNREAD.', 'EXACT UNTOLD.']
+    remote = syn.place(8, [('ouroboros', 'Ouroboros', body, 1) for body in texts])
+    words = remote['rooms'][0]['words']
+    for i, word in enumerate(words[:2]):
+        word.update(rank=0, task_id=f'known-{i}', gist={
+            'address': word['address'], 'summary': f'Recorded telling {i}. Longer continuation.', 'ts': word['ts']})
+    words[2].update(kind='human', owner_side=True, task_id='known-0', gist=words[0]['gist'])
+    words[3].update(kind='human', rank=2, task_id='known-0', gist=words[0]['gist'])
+    hidden = syn.place(9, [('ouroboros', 'Ouroboros', 'GROUP-HIDDEN REPLY.', 0)])
+    hidden['rooms'][0]['words'][0].update(task_id='hidden', gist=words[1]['gist'])
+    snap = syn.snapshot(room_facts=syn.room('1'), conversations=[remote, hidden])
+    core = cf.ContextCore(base_prompt='SYSTEM', bible_md='BIBLE', memory_view=snap, body_map='',
+                          development_md='', semi_stable_text='', dynamic_text='',
+                          user_content_json=json.dumps('Current assignment.'))
+    schemas = scale.tools()
+
+    # Start from a real plan with two preexisting floor choices. Leave the row
+    # and group in the capture so a selector using gist alone overcounts.
+    build = cf.build_context_fit_plan
+
+    def with_prior_choices(*args, **kwargs):
+        plan = build(*args, **kwargs)
+        return mf.select_view(plan, plan.initial_mode, [f"F6w:{words[1]['id']}", f"F6g:{hidden['key']}"])
+
+    monkeypatch.setattr(cf, 'build_context_fit_plan', with_prior_choices)
+    calls = []
+    physical_fit = accounting.physical_fit
+
+    def record(plan, messages, sent, **kwargs):
+        calls.append((plan, messages, sent))
+        return physical_fit(plan, messages, sent, **kwargs)
+
+    monkeypatch.setattr(accounting, 'physical_fit', record)
+    facts, limit = ordinary_route(10_000)
+    result = measure_core(core, schemas, root=tmp_path, window=100_000, reserve=10_000, ratio=1.5,
+                          route_facts=facts, response_limit=limit, told_reply_cost=True)
+    baseline, control, alternate = calls
+    assert baseline[1:] == control[1:]
+    assert control[1][1:] == alternate[1][1:]
+    assert baseline[2] == alternate[2] == schemas
+    before, after = (start_text(frame[1]) for frame in (control, alternate))
+    assert texts[0] in before and texts[0] not in after
+    assert 'Recorded telling 0.' not in before and 'Recorded telling 0.' in after
+    assert '### Physical floor' in before and '### Physical floor' in after
+    for word in words[2:]:
+        assert word['line'] in before and word['line'] in after
+    assert texts[1] not in before and texts[1] not in after
+    assert 'GROUP-HIDDEN REPLY.' not in before and 'GROUP-HIDDEN REPLY.' not in after
+    expected = []
+    for plan, messages, sent in (control, alternate):
+        raw = cf.estimate_context_prompt_tokens(messages, sent, provider=plan.provider)
+        used = (3 * raw + 1) // 2
+        expected.append(dict(raw_input_tokens=raw, input_tokens=used, total_tokens=used + 10_000,
+                             margin_tokens=result['window'] - 10_000 - used))
+    cost = result['told_reply_cost']
+    assert cost == dict(eligible_replies=1, control=expected[0], alternate=expected[1], alternate_verdict='fits',
+                        input_tokens_saved=expected[0]['input_tokens'] - expected[1]['input_tokens'])
+    assert cost['input_tokens_saved'] > 0
+    assert before.split('### Physical floor')[1] != after.split('### Physical floor')[1]
+    assert result['input_tokens'] == cost['control']['input_tokens']
+
+
+def test_told_reply_cost_noop_and_refusal(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from devtools.context_fit_report import Unmeasurable
+    from ouroboros import memory_floor as mf
+    from ouroboros.context_fit import ContextCore
+    from tests import _memory_view_synthetic as syn
+
+    remote = syn.place(8, [('ouroboros', 'Ouroboros', 'No recorded telling.', 1)])
+    snap = syn.snapshot(room_facts=syn.room('1'), conversations=[remote])
+    core = ContextCore(base_prompt='SYSTEM', bible_md='BIBLE', memory_view=snap, body_map='',
+                       development_md='', semi_stable_text='', dynamic_text='',
+                       user_content_json=json.dumps('Current assignment.'))
+    args = dict(root=tmp_path, reserve=10_000, told_reply_cost=True)
+    result = measure_core(core, [], window=100_000, **args)
+    cost = result['told_reply_cost']
+    assert cost['eligible_replies'] == cost['input_tokens_saved'] == 0
+    assert cost['control'] == cost['alternate']
+    with pytest.raises(Unmeasurable, match='needs a fitting ordinary first-request candidate'):
+        measure_core(core, [], window=1000, **args)
+
+    select = mf.select_view
+
+    def different_control(plan, mode, addresses):
+        redrawn = select(plan, mode, addresses)
+        projection = replace(redrawn.projection(mode), user_content_json=json.dumps('Different assignment.'))
+        return replace(redrawn, **{f'{mode}_projection': projection})
+
+    monkeypatch.setattr(mf, 'select_view', different_control)
+    with pytest.raises(Unmeasurable, match='could not reproduce the original request'):
+        measure_core(core, [], window=100_000, **args)
+
 
 @pytest.mark.parametrize('stored_tail', [False, True])
 def test_real_scale_root_read_only_report(tmp_path, monkeypatch, capsys, stored_tail):

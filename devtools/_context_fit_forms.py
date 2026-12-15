@@ -1,5 +1,26 @@
 """Counts for the report from the same visible forms as the floor receipt."""
 
+def whole_told_reply_ids(snapshot, level):
+    """Exact F6w candidates from the renderer's whole rows and captured source kinds."""
+    from ouroboros import memory_view_conversation_forms as forms
+
+    groups = list(snapshot.conversations)
+    index = forms.source_index(snapshot)
+    told = {word['id'] for data in index.values() for word in data['words']
+            if word['kind'] == 'ouroboros' and data['kinds'][word['id']] == 'told'}
+    whole = set()
+
+    def observe(lines, kind='framing', sources=(), form='whole', room_id=None):
+        if kind == 'conversation_row' and form == 'whole':
+            whole.update(word['id'] for word in sources if word['id'] in told)
+        return lines
+
+    if told:
+        # The renderer handles individual F6w, group/count hiding and event-only forms.
+        forms.pieces(groups, dict(level.addressed), lambda _key, draw: draw(), index=index, part=observe)
+    return whole
+
+
 def view_counts(snapshot, level):
     """Whole source forms and the floor's final visible replacements, without counting swallowed rungs."""
     from ouroboros import memory_form_facts, memory_view_conversations as conv

@@ -13,6 +13,34 @@ Rules:
 - This is not an immune-system bypass: touched files are reviewed normally.
 - Promote code out of `devtools` only through a separate reviewed runtime plan.
 
+## Measure the cost of already-told replies
+
+Run the ordinary first-request report on a disposable data copy. Use the room
+ID and the window, reply ceiling and cold density you want to measure.
+
+```sh
+python -B devtools/context_fit_report.py --data /path/to/disposable-data --room 1 \
+  --window 250000 --reserve 65536 --mode max --ratio 1.0 --told-reply-cost --json
+```
+
+The `told_reply_cost` object gives the number of whole, already-told Ouroboros
+replies still visible in other conversations, the two requests' raw and
+density-adjusted input estimates, input plus reserve, remaining room, and signed
+input savings (control minus alternate). Both requests use one capture, the
+rendered mode, route geometry and selected tools of that start, and the ordinary
+memory renderer and estimator. The alternate takes only those replies' existing
+`F6w` forms. It accounts for the rendered tellings and floor note. Owner words,
+unread and untold rows, and forms already taken by the fitter keep their places.
+Zero eligible replies gives equal totals.
+
+Use `--caller root` to measure a queued root's start. Use `--snapshot` when the
+disposable copy needs private WAL recovery. The comparison refuses with a reason
+if the control lacks a fitting ordinary candidate or its redraw cannot be
+reproduced. This option emits aggregate estimates and is incompatible with
+`--dump` and `--session-provider`. It measures one offline start with a
+standalone tool registry. Provider acceptance, historical usage, and billing
+require separate evidence.
+
 ## Test-retirement instruments
 
 DEVELOPMENT "Retiring and merging tests" retires a class of tests by a re-runnable rule. Each tool
