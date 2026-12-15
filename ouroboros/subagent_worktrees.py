@@ -1317,6 +1317,7 @@ def remove_execution_snapshot(
     entry = find_execution_snapshot(snapshot_id, data_dir)
     if entry is None or worktree_removal.unchanged(entry):
         return False
+    reasons = {} if reasons is None else reasons
     wt_path = Path(str(entry.get("path") or ""))
     root = _resolve_root(worktree_root, wt_path)
     with _record_lock(wt_path, data_dir, op="remove", task_id=str(entry.get("task_id") or "")):
@@ -1325,13 +1326,11 @@ def remove_execution_snapshot(
             return False
         with owner_keep.gate(_data_dir(data_dir), entry.get("task_id")) as why:
             if why:
-                if reasons is not None:
-                    reasons[str(wt_path)] = why
+                reasons[str(wt_path)] = why
                 return False
             if _deletable(wt_path, root) and work_domain.exists(wt_path):
                 checkpoint()
-                if reasons is not None:
-                    reasons[str(wt_path)] = "other"
+                reasons[str(wt_path)] = "other"
                 work_domain.remove_tree(wt_path, local=_force_rmtree)
             if work_domain.exists(wt_path) if _deletable(wt_path, root) else work_domain.lexists(wt_path):
                 checkpoint()  # Stop during removal: keep the survivor and its pins retryable.
@@ -1346,6 +1345,7 @@ def remove_execution_snapshot(
                     return False  # no failure stamp: these pins are still addressable on the next pass
             _drop_record(wt_path, data_dir)
     worktree_removal.retired(entry, _data_dir(data_dir))
+    reasons.pop(str(wt_path), None)  # A completed removal is no longer a possible partial effect.
     return True
 
 
@@ -1449,19 +1449,18 @@ def _retire_worktree(match: Dict[str, Any], root: Path, data_dir: Any, branch: s
     from ouroboros.work_domain_commands import checkpoint
     if worktree_removal.unchanged(match):
         return False
+    reasons = {} if reasons is None else reasons
     wt_path = Path(match.get("path") or "")
     if work_domain.is_work(wt_path):
         root = _resolve_root(root, wt_path)
     with _record_lock(wt_path, data_dir, op="remove_worktree", task_id=str(match.get("task_id") or ""),
                       timeout_sec=lock_wait_sec):
         if _record_at(wt_path, data_dir, op="remove_worktree") != match:
-            if reasons is not None:
-                reasons[str(wt_path)] = "changed"
+            reasons[str(wt_path)] = "changed"
             return False  # another writer changed ownership since the decision
         with owner_keep.gate(_data_dir(data_dir), match.get("task_id")) as why:
             if why:
-                if reasons is not None:
-                    reasons[str(wt_path)] = why
+                reasons[str(wt_path)] = why
                 return False
             branch = holds(match, branch) if holds else branch
             if branch is None:
@@ -1478,8 +1477,7 @@ def _retire_worktree(match: Dict[str, Any], root: Path, data_dir: Any, branch: s
                     _put_record(match, data_dir, fsync=True)
                 raise
             if remove:
-                if reasons is not None:
-                    reasons[str(wt_path)] = "other"
+                reasons[str(wt_path)] = "other"
                 work_domain.remove_tree(wt_path, local=_force_rmtree)
                 checkpoint()  # Stop inside the attempt, before touching the sibling or returning a refusal.
             from ouroboros import body_candidate
@@ -1490,6 +1488,7 @@ def _retire_worktree(match: Dict[str, Any], root: Path, data_dir: Any, branch: s
                 return False
             _drop_record(wt_path, data_dir)
     worktree_removal.retired(match, _data_dir(data_dir))
+    reasons.pop(str(wt_path), None)
     return True
 
 
