@@ -75,8 +75,10 @@ _WRITES = frozenset({"written", "refreshed", "recovered", "confirmed", "none", "
 # ---- the count -----------------------------------------------------------------------------------------------------
 
 def verification_failed(status: Any) -> bool:
-    """The Accounts rule (``web/modules/harness_accounts.js`` ``verificationBadge``'s error tone, which ``needsSignIn``
-    reads): a reported verification that is neither ``passed`` nor ``not_run``."""
+    """The engine's word read literally: a reported verification that is neither ``passed`` nor ``not_run``. It is
+    judged first, so such an account never counts with room whatever its quota says. It is not the Accounts page's
+    sign-in rule (``web/modules/harness_accounts.js`` ``needsSignIn``): there an account Google refuses where it runs
+    (a typed ``unsupported_location`` reason, Claudexor #793) is signed in and warns, and no sign-in is asked."""
     value = status.get("verification") if isinstance(status, Mapping) else None
     return isinstance(value, str) and bool(value) and value not in ("passed", "not_run")
 
@@ -100,9 +102,9 @@ def build_census(payload: Mapping[str, Any], now: float) -> Optional[Dict[str, D
 
     Counted: the roster's subscription profiles (``_subscription_profiles``), each judged on its subscription-route
     rows and absences alone, so a paid key never gives a subscription account room. In this order: verification failed
-    (the Accounts rule), the engine's verdict at the limit or with room, then the engine's unknowns by cause. Profiles
-    with room add each window length's highest fresh measured share; model-scoped blocks still ahead count once per
-    profile and model list. The result is JSON-safe: dicts keyed by family, lists, strings and numbers.
+    (``verification_failed``), the engine's verdict at the limit or with room, then the engine's unknowns by cause.
+    Profiles with room add each window length's highest fresh measured share; model-scoped blocks still ahead count
+    once per profile and model list. The result is JSON-safe: dicts keyed by family, lists, strings and numbers.
     """
     scope = payload.get("availability_scope")
     if not scope_honored({"availability_scope": scope}, None, "text"):
@@ -364,6 +366,10 @@ def _refresh(stop: Callable[[], bool], root: Any) -> str:
     if stop():
         return "stopped"
     now, reads = time.time(), _mapping(payload.get("reads"))
+    # The accounts revision moved during the read (``claudexor_accounts``): its roster answer was discarded, and so is
+    # this pass, which records, confirms and requests nothing. A confirmed account change asked for its own pass; a
+    # sign-in job seen settled asks for none, and the next pass keeps the cadence or a separate request, as after a
+    # failed read. Neither is taken as a sign-in that succeeded or as access to an account.
     if (claudexor_accounts.account_read_revision() != revision
             and reads.get("accounts") == "not_read"
             and reads.get("quota") == "ok"
@@ -412,9 +418,9 @@ def _record_failure(code: str, started: float, root: Any) -> str:
 def _publish(families: Dict[str, Any], now: float, revision: int, current_revision: Callable[[], int],
              stop: Callable[[], bool], root: Any) -> str:
     """Accept the read and write the census when what it states changed (or a pending or failed file awaits it);
-    never over a confirmed account change that crossed this read (the accounts module's revision), which requested
-    its own pass. Only an accepted read that is stored (or already was) confirms: ``confirmed_at`` and the end of a
-    failed streak."""
+    never over a move of the accounts module's revision that crossed this read, discarded as in ``_refresh``: a
+    confirmed account change requested its own pass, a sign-in job seen settled none. Only an accepted read that is
+    stored (or already was) confirms: ``confirmed_at`` and the end of a failed streak."""
     body = body_text(families)
     with _LOCK:
         if current_revision() != revision:

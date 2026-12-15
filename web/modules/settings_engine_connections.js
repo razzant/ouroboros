@@ -174,7 +174,8 @@ export function accountsThere(catalog) {
         const own = accounts.filter((account) => account.harness_id === harness);
         return { harness, label: harnessLabel(harness), enabled: own.some((account) => account.enabled !== false),
             accounts: own.map((account) => [account.label || account.profile_id,
-                account.enabled === false ? 'disabled' : '', account.verification !== 'passed' ? 'login not verified' : '']
+                account.enabled === false ? 'disabled' : '', account.location_refused === true ? 'unavailable in that location'
+                    : account.verification !== 'passed' ? 'login not verified' : '']
                 .filter(Boolean).join(', ')) };
     }) };
 }

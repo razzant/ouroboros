@@ -901,7 +901,10 @@ def _catalog(name: str) -> Dict[str, Any]:
 
 def _roster(client: Any) -> Dict[str, Any]:
     """The remote engine's own accounts (``GET /v2/credential-profiles``, judged by the reader the local roster uses):
-    ``accounts_state`` ``ok`` with the rows, or ``unread`` with the engine's code, never an empty list for unread."""
+    ``accounts_state`` ``ok`` with the rows, or ``unread`` with the engine's code, never an empty list for unread.
+    A row carries ``location_refused`` only where that engine types Google's refusal of a signed-in Antigravity account
+    where it runs on a status it does not call ``stale`` (Claudexor #793, the reader the browser applies to its own
+    rows); its words stay with that engine."""
     from ouroboros.gateway.claudexor_passive import roster_error
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
@@ -914,11 +917,16 @@ def _roster(client: Any) -> Dict[str, Any]:
     accounts = []
     for wrapper in roster["profiles"]:
         profile, status = wrapper["profile"], wrapper.get("status") if isinstance(wrapper.get("status"), dict) else {}
+        refused = (profile["harness_id"] == "agy" and bool(profile["profile_id"]) and status.get("harness_id") == "agy"
+                   and status.get("profile_id") == profile["profile_id"] and status.get("availability") == "available"
+                   and status.get("verification") == "failed" and status.get("verification_source") == "vendor"
+                   and status.get("verification_reason") == "unsupported_location" and status.get("stale") is not True)
         accounts.append({"harness_id": profile["harness_id"], "profile_id": profile["profile_id"],
                          "label": str(profile.get("display_name") or profile["profile_id"]),
                          "enabled": profile.get("enabled") is not False,
                          "verification": str(status.get("verification") or "unknown"),
-                         "availability": str(status.get("availability") or "unknown")})
+                         "availability": str(status.get("availability") or "unknown"),
+                         **({"location_refused": True} if refused else {})})
     return {"accounts_state": "ok", "accounts": accounts}
 
 

@@ -352,6 +352,7 @@ class EngineCatalogAccount(TypedDict):
     enabled: bool
     verification: str
     availability: str
+    location_refused: NotRequired[bool]  # only true: that engine types Google refusing this Antigravity account (#793)
 
 
 class EngineCatalogError(TypedDict):

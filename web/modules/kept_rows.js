@@ -15,6 +15,8 @@ function put(node, part, value) {
 /** Write a node's words unless they are the ones it was last given; true when they changed. */
 export const writeText = (node, text) => put(node, 'textContent', text);
 export const writeHtml = (node, html) => put(node, 'innerHTML', html);
+/** `node` was just made from markup, before the overlay saw it: what it holds is what it was given. */
+export const wroteHtml = (node) => { written.set(node, node.innerHTML); };
 
 /** The one element `html` describes (a table's own rows are made as elements instead). */
 export function rowFrom(html) {

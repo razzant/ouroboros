@@ -24,8 +24,9 @@ import {
     READ_OK,
     READ_TRANSPORT,
     READ_UNREAD,
+    LOCATION_REFUSAL_SENTENCE,
     accountCapabilityMarks,
-    accountLoginConfirmed,
+    accountLoginOutcome,
     accountRows,
     capabilityMarksReadFailedAt,
     bindStatusSurface,
@@ -830,7 +831,7 @@ test('subscribers are notified with the settled view, and one broken listener ca
 // The payload projection lives with the payload.
 // ---------------------------------------------------------------------------
 
-test('accountRows and accountLoginConfirmed read the wire shape from ONE place', () => {
+test('accountRows and accountLoginOutcome read the wire shape from ONE place', () => {
     // Every account is a named registry row (#244): an old client's
     // `harnessAccounts` carrier beside them is never projected, so no row
     // with an empty id exists to confirm a login.
@@ -840,10 +841,76 @@ test('accountRows and accountLoginConfirmed read the wire shape from ONE place',
     } };
     const rows = accountRows(payload);
     assert.deepEqual(rows.map((r) => [r.harness, r.profile_id, r.kind]), [['claude', 'work', 'profile']]);
-    assert.equal(accountLoginConfirmed(payload, 'codex', ''), false);
-    assert.equal(accountLoginConfirmed(payload, 'claude', 'work'), true);
-    assert.equal(accountLoginConfirmed(payload, 'claude', 'other'), false);
-    assert.equal(accountLoginConfirmed({}, 'codex', ''), false);
+    assert.equal(accountLoginOutcome(payload, 'codex', ''), '');
+    assert.equal(accountLoginOutcome(payload, 'claude', 'work'), 'passed');
+    assert.equal(accountLoginOutcome(payload, 'claude', 'other'), '');
+    assert.equal(accountLoginOutcome({}, 'codex', ''), '');
+});
+
+// Claudexor #793 (synthetic rows shaped like its pair capture): Google refuses a signed-in Antigravity account where the
+// engine runs. Only the typed reason on the account's OWN status says so; the row carries Google's fixed words.
+const refusedStatus = (over = {}) => ({ profile_id: 'abroad', harness_id: 'agy', availability: 'available',
+    verification: 'failed', verification_source: 'vendor', verification_reason: 'unsupported_location',
+    detail: `${LOCATION_REFUSAL_SENTENCE} Last checked 2026-12-10T09:00:00Z.`, last_verified_at: null, ...over });
+const agyRoster = (status, profile = {}) => ({ profiles: { profiles: [{ profile: { harness_id: 'agy', profile_id: 'abroad',
+    display_name: 'Agy abroad', credential_kind: 'config_dir_login', enabled: true, ...profile }, status, identity: null }] } });
+
+test('an Antigravity row says Google refused it where it runs only from the typed reason on its own status (#793)', () => {
+    const [row] = accountRows(agyRoster(refusedStatus()));
+    // The fixed sentence, never the detail that grows the check time as the observation ages.
+    assert.equal(row.location_refusal, LOCATION_REFUSAL_SENTENCE);
+    assert.equal(accountLoginOutcome(agyRoster(refusedStatus()), 'agy', 'abroad'), 'refused');
+    // Dated when Google was asked (the engine's probe start), and not stale: the same refusal, never a confirmed login.
+    const dated = agyRoster(refusedStatus({ last_verified_at: '2026-12-13T08:00:00.000Z', stale: false }));
+    assert.equal(accountRows(dated)[0].location_refusal, LOCATION_REFUSAL_SENTENCE);
+    assert.equal(accountLoginOutcome(dated, 'agy', 'abroad'), 'refused');
+    for (const [why, payload] of [
+        ['a stale observation is no current answer', agyRoster(refusedStatus({ stale: true, last_verified_at: '2026-12-13T08:00:00.000Z' }))],
+        ['an older engine: no reason, the same words', agyRoster(refusedStatus({ verification_reason: undefined, detail: LOCATION_REFUSAL_SENTENCE }))],
+        ['another reason', agyRoster(refusedStatus({ verification_reason: 'unsupported_region' }))],
+        ['failed alone', agyRoster(refusedStatus({ verification_reason: null }))],
+        ['unavailable', agyRoster(refusedStatus({ availability: 'unavailable' }))],
+        ['the local store', agyRoster(refusedStatus({ verification_source: 'local_store' }))],
+        ['passed', agyRoster(refusedStatus({ verification: 'passed' }))],
+        ['another profile\'s status', agyRoster(refusedStatus({ profile_id: 'home' }))],
+        ['a status without its address', agyRoster(refusedStatus({ profile_id: undefined, harness_id: undefined }))],
+        ['another harness', agyRoster(refusedStatus({ harness_id: 'codex' }), { harness_id: 'codex' })],
+        ['an empty profile id', agyRoster(refusedStatus({ profile_id: '' }), { profile_id: '' })],
+    ]) {
+        assert.deepEqual(accountRows(payload).map((r) => r.location_refusal), [''], why);
+    }
+    // The re-check's outcome is the addressed row's: a sibling's refusal or a passed login elsewhere decides nothing.
+    const mixed = { profiles: { profiles: [...agyRoster(refusedStatus()).profiles.profiles,
+        { profile: { harness_id: 'agy', profile_id: 'home', enabled: true },
+            status: { profile_id: 'home', harness_id: 'agy', availability: 'available', verification: 'passed', verification_source: 'vendor' } }] } };
+    assert.deepEqual(['abroad', 'home', 'gone', ''].map((id) => accountLoginOutcome(mixed, 'agy', id)), ['refused', 'passed', '', '']);
+});
+
+test('the store dates the roster by its own dispatch: newer() counts only an accepted read begun after the ticket', async () => {
+    // The sign-in re-check (#793) takes a ticket when the job is seen settled. A read already on its way, a failed one
+    // and one the host discarded as crossing (`not_read` from a running engine over a held roster) never answer it.
+    const answers = [];
+    const store = createClaudexorStatusStore({ doc: fakeDoc(), fetchImpl: () => new Promise((resolve) => { answers.push(resolve); }) });
+    const status = (accounts) => okResponse({ ...RUNNING, reads: { catalog: 'ok', accounts, quota: 'ok' } });
+    const first = store.refresh();
+    await flush();
+    const since = store.ticket();
+    answers.shift()(status('ok'));
+    await first;
+    assert.equal(store.newer('accounts', since), false, 'a read begun before the ticket');
+    for (const accounts of ['failed', 'not_read']) {
+        const read = store.refresh({ afterCurrent: true });
+        await flush();
+        answers.shift()(status(accounts));
+        await read;
+        assert.equal(store.newer('accounts', since), false, accounts);
+    }
+    const read = store.refresh({ afterCurrent: true });
+    await flush();
+    answers.shift()(status('ok'));
+    await read;
+    assert.equal(store.newer('accounts', since), true);
+    store.dispose();
 });
 
 test('a unified payload gets every row from profiles — no synthetic natives', () => {
@@ -865,8 +932,8 @@ test('a unified payload gets every row from profiles — no synthetic natives', 
             [['codex', 'codex-default', 'profile', true], ['codex', 'work', 'profile', false]]);
         // The verify-race addresses the migrated row by its REAL id; the empty
         // address resolves nothing.
-        assert.equal(accountLoginConfirmed(payload, 'codex', 'codex-default'), true);
-        assert.equal(accountLoginConfirmed(payload, 'codex', ''), false);
+        assert.equal(accountLoginOutcome(payload, 'codex', 'codex-default'), 'passed');
+        assert.equal(accountLoginOutcome(payload, 'codex', ''), '');
     }
 });
 
