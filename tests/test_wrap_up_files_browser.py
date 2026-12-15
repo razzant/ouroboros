@@ -517,6 +517,7 @@ def test_files_details_explains_a_retired_capture_source_even_when_no_files_rema
     from ouroboros.task_finalization import prepare_terminal_send_event
     from ouroboros.task_results import write_task_result
     from supervisor import events_chat_delivery, message_bus
+    from tests._store_shared import release_store_handles
 
     root, task_id = tmp_path.resolve(), "lost-workspace-capture"
     page = subscription_ui["page"]
@@ -532,8 +533,13 @@ def test_files_details_explains_a_retired_capture_source_even_when_no_files_rema
     assert headless.adopt_child_drive(root, child, task_id)["artifact_status"] == "finalizing"
     promotion = headless.retry_child_task_refs(root, child, task_id)["child_ref_promotion"]
     assert promotion["status"] == "complete" and not promotion["pending_refs"], promotion
-    retired = task_custody.settle_child_drive(root, task_id, child, live=lambda _: False)
-    assert retired["status"] == "removed" and not child.exists(), retired
+    held = task_custody.settle_child_drive(root, task_id, child, live=lambda _: False)
+    assert (held["status"], held["reason"]) == ("retained", "post_work_open"), held
+    assert child.is_dir()
+    # Recreate an older installation that lost its source before the first capture.
+    release_store_handles(child.parent)
+    child.parent.rename(root / "retired-before-upgrade")
+    assert not child.exists()
     patch = headless.task_artifacts_dir(root, task_id) / "workspace.patch"
     patch.write_bytes(b"old file without a manifest")
     assert recover_terminal_task_files(root, set())["recovered"] == [task_id]
