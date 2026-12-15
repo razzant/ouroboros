@@ -143,11 +143,14 @@ def _assert_strip_geometry(facts: dict) -> None:
     assert abs(facts["minCap"]["left"] - band["left"]) <= 0.6 and abs(facts["maxCap"]["right"] - band["right"]) <= 0.6, facts
 
 
-def _launch(pw, engine: str, **context):
+def _launch(pw, engine: str, *, layout_scrollbars: bool = False, **context):
     from playwright.sync_api import Error as PlaywrightError
 
+    options = {"headless": True}
+    if layout_scrollbars and engine == "chromium":
+        options["ignore_default_args"] = ["--hide-scrollbars"]
     try:
-        browser = getattr(pw, engine).launch(headless=True)
+        browser = getattr(pw, engine).launch(**options)
     except PlaywrightError as exc:
         pytest.skip(f"{engine} is not installed: {exc}")
     return browser, browser.new_page(**context)
