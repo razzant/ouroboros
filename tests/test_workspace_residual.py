@@ -411,15 +411,19 @@ def test_body_candidate_captures_files_the_patch_rules_exclude_and_releases_igno
     seed_result(data, "t-body", {"id": "t-body", "task_id": "t-body", "status": "completed"})
     row = {"path": str(cand), "repo_dir": str(repo), "task_id": "t-body", "branch": "cand-b", "candidate_id": "c1"}
 
-    # A failed capture of the non-ignored excluded file keeps the candidate, and writes nothing.
-    with monkeypatch.context() as failing:
-        failing.setattr(wr, "capture_workspace_to_container", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk")))
-        held = body_candidate.retention_verdict(row, expired=True, data_dir=data)
-    assert held["remove"] is False and held["reason"] == "unproven_excluded_inputs"
-
-    # Captured: scratch.tmp reads back byte-exact from the task's container; the ignored file is listed, not captured.
+    # A preview only prepares the Git commit. The body copy lock owns both publications.
     verdict = body_candidate.retention_verdict(row, expired=True, data_dir=data)
     assert verdict["remove"] is True and verdict["reason"] == "preserved_on_pin" and "ignored" not in verdict
+    assert not tss.list_sources(data, "t-body", category="workspace_residual")
+    with monkeypatch.context() as failing:
+        failing.setattr(wr, "capture_workspace_to_container", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk")))
+        with sw._record_lock(cand, data, op="test-body-residual"):
+            assert not body_candidate.verdict_holds(row, held := dict(verdict), data_dir=data)
+    assert held["refusal"] == "unproven_excluded_inputs"
+
+    # Captured: scratch.tmp reads back byte-exact from the task's container; the ignored file is listed, not captured.
+    with sw._record_lock(cand, data, op="test-body-residual"):
+        assert body_candidate.verdict_holds(row, verdict, data_dir=data)
     sources = tss.list_sources(data, "t-body", category="workspace_residual")
     blobs = {tss.get_source_bytes(data, "t-body", s["path"]) for s in sources if "/blobs/" in s["path"]}
     assert b"excluded but not ignored\n" in blobs and b"ignored notes\n" not in blobs
@@ -441,6 +445,8 @@ def test_body_candidate_captures_an_excluded_file_beside_a_named_pipe_and_goes(t
     row = {"path": str(cand), "repo_dir": str(repo), "task_id": "t-body-fifo", "branch": "cand-fifo", "candidate_id": "c-fifo"}
     verdict = body_candidate.retention_verdict(row, expired=True, data_dir=data)
     assert verdict["remove"] is True and verdict["reason"] == "no_unique_work"
+    with sw._record_lock(cand, data, op="test-body-residual"):
+        assert body_candidate.verdict_holds(row, verdict, data_dir=data)
     blobs = {tss.get_source_bytes(data, "t-body-fifo", s["path"])
              for s in tss.list_sources(data, "t-body-fifo", category="workspace_residual") if "/blobs/" in s["path"]}
     assert b"excluded but not ignored\n" in blobs
@@ -1351,17 +1357,17 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
             wd_events.append(f"copy_file:{Path(source).name}")
             shutil.copy2(source, target)
 
-        def _wd_discard(p):
-            wd_events.append(f"discard:{Path(p).name}")
-            shutil.rmtree(p, ignore_errors=True)
+        def _wd_remove(p):
+            wd_events.append(f"remove_tree:{Path(p).name}")
+            shutil.rmtree(p)
 
         mp.setattr(work_domain, "is_work", lambda p: Path(p) == wt_f1)
         mp.setattr(work_domain, "private_dir", _wd_private)
         mp.setattr(work_domain, "copy_file", _wd_copy)
-        mp.setattr(work_domain, "discard", _wd_discard)
+        mp.setattr(work_domain, "remove_tree", _wd_remove)
         assert trail in wr.safe_checkout_work(wt_f1)["untracked"]
     assert wd_events[0] == f"private_dir:{wt_f1.name}" and wd_events[1] == "copy_file:index"
-    assert wd_events[-1].startswith("discard:obo-residual-index-")
+    assert wd_events[-1].startswith("remove_tree:obo-residual-index-")
 
 
 def test_remote_ignored_post_receipt_tamper_work_domain_batch_and_posix_bytes(tmp_path: Path, monkeypatch):

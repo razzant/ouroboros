@@ -98,8 +98,9 @@ def _interrupted_check(ended: BaseException, timeout: Any, *, started_ts: float,
                 for b in (getattr(ended, "stdout", None), getattr(ended, "stderr", None))])
     out, err = (str(s or "") for s in streams)
     output = None if not stopped and streams == [None, None] else (out, err)  # each stream masked on its own
-    facts = publish_process_facts(started_ts=started_ts, resolved_runtime=resolved_runtime,
-                                  timed_out=not stopped, killed_by_host=not stopped or ended.exit_observed, memory_oom=getattr(ended, "memory_oom", None))  # kernel OOM count beside the host kill
+    killed = (not stopped or ended.exit_observed) and getattr(ended, "kill_requested", None) is not False
+    facts = publish_process_facts(started_ts=started_ts, resolved_runtime=resolved_runtime, timed_out=not stopped,
+                                  killed_by_host=killed, memory_oom=getattr(ended, "memory_oom", None))
     return why, output, facts
 
 

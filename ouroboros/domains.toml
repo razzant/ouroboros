@@ -599,6 +599,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/headless.py" = "D17"
 "ouroboros/headless_status.py" = "D17"
 "ouroboros/drive_pruning.py" = "D17"
+"ouroboros/drive_use.py" = "D17"
 "ouroboros/history_retention.py" = "D17"
 "ouroboros/i18n_memory.py" = "D12"
 "ouroboros/workspace_patch_capture.py" = "D17"
@@ -1213,6 +1214,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/storage_deleted.py" = "D16"  # Dashboard Storage: the folders deleted Projects left behind, as one count saw them
 "ouroboros/payload_release.py" = "D16"  # Dashboard Storage: the mind's proposals of a finished task's heavy files, released only by the owner's exact choice
 "ouroboros/storage_free_view.py" = "D16"  # Temporary space pool and paged item views over the held plan
+"ouroboros/storage_free_receipts.py" = "D16"
 "ouroboros/storage_free.py" = "D16"  # Dashboard Storage: the owner's free-space preview and run over the existing retirers
 "ouroboros/storage_removers.py" = "D16"  # Dashboard Storage: each place's removers and how their last pass ended
 "ouroboros/tools/control_storage.py" = "D16"  # Dashboard Storage: the mind's Free tool over the same storage_free owner
@@ -1231,6 +1233,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/workspace_executor_paths.py" = "D17"
 "ouroboros/execution_domain.py" = "D17"  # a deployment's execution domain: its pinned executor, work engine and Panic
 "ouroboros/work_domain.py" = "D17"  # file effects inside a deployment's work domain: the confined intake, never a followed link
+"ouroboros/work_domain_commands.py" = "D17"
 "ouroboros/work_skill_payloads.py" = "D17"  # a managed deployment's verified work copy of a reviewed skill payload
 "ouroboros/docker_process_observer.py" = "D17"
 "ouroboros/workspace_patch_rules.py" = "D17"
@@ -1725,6 +1728,7 @@ lazy_only = [
   "D16->D11",
   "D16->D14",
   "D16->D15",
+  "D16->D20",
   "D17->D02",
   "D17->D03",
   "D17->D13",

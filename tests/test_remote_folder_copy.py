@@ -2692,6 +2692,7 @@ def test_a_forked_runs_readers_find_the_returned_files_at_their_one_home_and_its
     from ouroboros import delegate_folder_results as results
     from ouroboros.delegate_readonly_inputs import copy_selection, resolve_selection
     from ouroboros.result_material import produced_material
+    from ouroboros.task_results import write_task_result
     from tests._task_file_http import task_file_client
     from tests.test_result_review import _loop_call
 
@@ -2751,6 +2752,9 @@ def test_a_forked_runs_readers_find_the_returned_files_at_their_one_home_and_its
         headless.copy_child_task_result(data, {"id": "child", "drive_root": str(drive)})
         offers("copied_back", {**returned, **at_home})
         observability.retry_pending_child_ref_promotions(data)  # the maintenance pass before a settlement
+        assert task_custody.settle_child_drive(data, "child", drive, live=lambda _: False)["reason"] == "related_work_active"
+        assert drive.is_dir()
+        write_task_result(data, "parent", "completed", result="The parent finished reading the child files.")
         settled = task_custody.settle_child_drive(data, "child", drive, live=lambda _task: False)
         assert settled["status"] == "removed" and not drive.exists(), settled
         offers("settled", {**returned, **at_home})

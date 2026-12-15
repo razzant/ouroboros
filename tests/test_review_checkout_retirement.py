@@ -1671,13 +1671,17 @@ def test_windows_checkout_stop_is_not_an_ordinary_git_exit(subject, monkeypatch,
     requests, tracked = [], set()
 
     class Add:
+        pid = 2**31 - 2
         returncode = stdin = stdout = stderr = None
 
         def poll(self):
             return self.returncode
 
         def communicate(self, **_kwargs):
-            shell_process._end_tree(self)
+            with monkeypatch.context() as native:
+                for module in (shell_process, platform_layer):
+                    native.setattr(module, "IS_WINDOWS", True)
+                shell_process._end_tree(self)
             return b"", b"interrupted fixture"
 
     child = Add()
@@ -1712,12 +1716,129 @@ def test_windows_checkout_stop_is_not_an_ordinary_git_exit(subject, monkeypatch,
         fault.setattr(shell_process, "tracked_start", publish)
         fault.setattr(shell_process, "_active_subprocesses", tracked)
         fault.setattr(shell_process, "job_has_running_member", lambda _job: child.returncode is None)
-        fault.setattr(shell_process, "terminate_job", stop_job)
-        fault.setattr(shell_process, "_kill_process_group", stop_root)
-        fault.setattr(platform_layer, "kill_process_tree", unexpected)
+        fault.setattr(platform_layer, "terminate_job", stop_job)
+        fault.setattr(platform_layer, "kill_process_tree", stop_root)
+        fault.setattr(platform_layer, "kill_pid_tree", unexpected)
+        fault.setitem(sys.modules, "_winapi", SimpleNamespace(TerminateProcess=unexpected))
         with pytest.raises(review_checkout.StagedDiffUnavailable, match="interrupted fixture") as error:
             _wave(subject)
     assert requests == ([("fake Git Job", review_checkout._OWNED_STOP_EXIT)] if contained else [("root", 1)])
     assert tracked == (set() if contained else {child})
     assert entry.exists() is (not contained) and (checkout in _registered(subject.repo)) is (not contained)
     assert isinstance(error.value, review_checkout.CheckoutPreparationUnconfirmed) is (not contained)
+
+
+@pytest.mark.parametrize("phase", ["before_remove", "nonstart", "stopped_and_measured", "stopped_unknown",
+                                   "recheck_nonstart", "recheck_unconfirmed"])
+def test_manual_stop_preserves_the_exact_checkout_writer_evidence(subject, monkeypatch, phase):
+    """The recheck and removal use the real marker/Keep path, with separate simulated command exits."""
+    from ouroboros import work_domain
+    from ouroboros.storage_free import FreeSpace, _Stopped
+    from ouroboros.tools import review_checkout
+    from ouroboros.tools.shell_process import CommandStopped
+    from ouroboros.work_domain_commands import CommandOwner, own_commands
+
+    entry = _retain(subject)
+    marker = review_checkout._checkout_marker(entry)
+    owner = FreeSpace(live=lambda _task: False)
+    owner._operation = "review-checkout-removal"
+    outcome, attempted = {}, []
+    during_recheck = phase.startswith("recheck_")
+
+    def checkpoint():
+        if phase == "before_remove" and review_checkout._checkout_marker(entry).get("removal_unconfirmed"):
+            raise _Stopped()
+
+    def write(_repo, argv, **_kwargs):
+        attempted.append(argv)
+        assert outcome == {}  # the durable marker records intent; it is not proof that Git started
+        assert review_checkout._checkout_marker(entry)["removal_registration"]
+        if phase == "nonstart":
+            stopped = CommandStopped(argv, "", "", exit_observed=True)
+            stopped.process_not_started = True
+            raise stopped
+        if during_recheck:
+            (entry / "repo.noindex" / "a.txt").unlink()
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        stopped = CommandStopped(argv, "", "", exit_observed=phase == "stopped_and_measured")
+        stopped.tree_ended = stopped.exit_observed
+        raise stopped
+
+    read_git = review_checkout._git_run
+
+    def read(repo, argv, **kwargs):
+        if during_recheck and attempted:
+            assert argv[-4:] == ["worktree", "list", "--porcelain", "-z"]
+            if phase == "recheck_unconfirmed":
+                with owner._watch_command():
+                    owner._cancel.set()
+                    raise CommandStopped(argv, "", "", exit_observed=False)
+            stopped = _Stopped()
+            stopped.process_not_started = True
+            raise stopped
+        return read_git(repo, argv, **kwargs)
+
+    error = _Stopped if phase == "before_remove" or during_recheck else CommandStopped
+    with monkeypatch.context() as fault:
+        fault.setattr(review_checkout, "_checkout_git", write)
+        fault.setattr(review_checkout, "_git_run", read)
+        with own_commands(CommandOwner(checkpoint, owner._closed, subprocess.run, work_domain.run_in_work)):
+            with pytest.raises(error) as raised:
+                rp.retire_orphan_checkouts(subject.data, [entry], owner._probe(), owner._closed, outcome=outcome)
+    seen = review_checkout._checkout_marker(entry)
+    if phase == "before_remove":
+        assert seen == marker and outcome == {} and not attempted
+    elif phase == "nonstart":
+        assert seen == marker and outcome == {} and len(attempted) == 1
+    elif phase == "stopped_and_measured" or during_recheck:
+        assert len(attempted) == 1 and outcome == {entry: "other"}
+        assert seen["removal_ended"] and not seen.get("removal_unconfirmed")
+    else:
+        assert len(attempted) == 1 and outcome == {entry: "other"}
+        assert seen["removal_unconfirmed"] and not seen.get("removal_ended")
+    assert bool(getattr(raised.value, "interrupted", False)) is bool(outcome)
+    file = entry / "repo.noindex" / "a.txt"
+    if during_recheck:
+        assert not file.exists()
+    else:
+        assert file.read_bytes() == b"two\n"
+    if phase == "recheck_unconfirmed":
+        assert raised.value.unconfirmed and owner._unconfirmed_exits == 1
+        owner._stop_finished("running")
+        assert owner._last_stop == {"operation": "review-checkout-removal", "phase": "running",
+                                    "state": "exit_unconfirmed"}
+        # A later operation can finish that exact checkout without treating the unfinished read as a writer.
+        assert rp.retire_orphan_checkouts(subject.data, [entry], lambda _task: False,
+                                          lambda: False) == {entry: ""}
+        assert not entry.exists() and len(_registered(subject.repo)) == 1
+
+
+def test_a_late_storage_stop_keeps_the_unconfirmed_local_review_remover(subject, monkeypatch):
+    from ouroboros import work_domain
+    from ouroboros.storage_free import FreeSpace
+    from ouroboros.tools import review_checkout
+    from ouroboros.work_domain_commands import CommandOwner, own_commands
+    from supervisor import git_ops
+
+    entry = _retain(subject)
+    owner, seen = FreeSpace(live=lambda _task: False), []
+
+    def unresolved(argv, **options):
+        assert argv[-4:-1] == ["worktree", "remove", "--force"]
+        assert options["require_settled"] and options["stop_code"] == review_checkout._OWNED_STOP_EXIT
+        assert options["stop"] == owner._closed and not owner._closed()
+        seen.append(argv[-1])
+        error = subprocess.SubprocessError("normal process tree exit not proven")
+        error.tree_ended = False
+        raise error
+
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", unresolved)
+    with own_commands(CommandOwner(owner._checkpoint, owner._closed, subprocess.run, work_domain.run_in_work,
+                                   owner._watch_command)):
+        assert rp.retire_orphan_checkouts(subject.data, [entry], owner._probe(), owner._closed) == {entry: "other"}
+    assert seen == [str(entry / "repo.noindex")]
+    assert review_checkout._checkout_marker(entry)["removal_unconfirmed"]
+    owner._operation = "test-removal"
+    owner._cancel.set()
+    owner._stop_finished("running")
+    assert owner._last_stop == {"operation": "test-removal", "phase": "running", "state": "exit_unconfirmed"}

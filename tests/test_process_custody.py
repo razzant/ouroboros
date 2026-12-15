@@ -71,6 +71,9 @@ _SPAWN_ALLOWLIST = {
     "ouroboros/tools/github.py",
     # Bounded Git read: waits, kills/reaps on timeout, then joins both pipe readers.
     "ouroboros/tools/vcs_read.py",
+    # Listing's one Git at a time: Free holds the bounded Popen before waiting; its cancel and shutdown own it.
+    # Keep an unconfirmed exit in Free's census, without writing a durable child row for every passive read.
+    "ouroboros/storage_free.py",
     "ouroboros/tools/skill_exec.py",      # bounded skill run (waited + tracked)
     "ouroboros/tools/skill_preflight.py", # waited preflight child
     "ouroboros/marketplace/isolated_deps.py",  # waited installer child
@@ -196,8 +199,8 @@ _PROCESS_KINDS = {
     "ouroboros/peer_ssh.py::PeerSshHolder._spawn_master": "peer ssh",
     "ouroboros/peer_ssh_exec.py::_run_ssh_subproc": "peer ssh",
     "ouroboros/storage.py::StorageCounter._run": "storage count",
-    "ouroboros/storage_free.py::FreeSpace._sizes": "free space sizing",
-    "ouroboros/storage_free.py::FreeSpace._pins_size": "free space sizing",  # one Git read of a result's pins
+    "ouroboros/storage_free.py::FreeSpace._sizes": "free space",
+    "ouroboros/storage_free.py::FreeSpace._read_git.local": "free space",  # bounded listing reads and supervised pin counts
     "ouroboros/startup_historical_audit.py::HistoricalAudit._run": "historical audit",
     "ouroboros/server_control.py::restart_current_process": "restart successor",
     "supervisor/worker_process.py::spawn_worker_process": "pool worker",
@@ -292,10 +295,10 @@ _STOPPERS = {
         "panic": ("panic: storage_count.stop",),
         "fault": ("cleanup: stop_background_children", "lifeline: under a launcher, as at Quit"),
     },
-    "free space sizing": {
+    "free space": {
         "quit": ("lifeline: not asked; on POSIX its parent lifeline, under a Windows launcher the launcher's Job",
-                 "next start: a direct Windows server leaves it to finish; the next start reaps its session row",
-                 "exits: the Git read of a result's pins has no lifeline and ends by itself"),
+                 "next start: a direct Windows server leaves a supervised child to finish; boot reaps its session row",
+                 "exits: bounded listing and pin Git reads normally end by themselves; listing reads publish to Free, not the ledger"),
         "restart": ("cleanup: stop_background_children",),
         "panic": ("panic: storage_free.stop",),
         "fault": ("cleanup: stop_background_children", "lifeline: under a launcher, as at Quit"),

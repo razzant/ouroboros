@@ -154,6 +154,12 @@ class StorageFreeRun(TypedDict):
     error: Optional[str]
 
 
+class StorageFreeStop(TypedDict):
+    operation: str
+    phase: Literal["listing", "measuring", "running"]
+    state: Literal["requested", "stopped", "exit_unconfirmed"]
+
+
 class StorageFree(TypedDict):
     state: Literal["idle", "listing", "ready", "measuring", "running", "done", "failed", "stopped"]
     plan: Optional[str]
@@ -164,8 +170,10 @@ class StorageFree(TypedDict):
     operation: Optional[str]
     started_at: Optional[str]
     finished_at: Optional[str]
-    done: int  # objects counted so far (measuring) or attempted (running)
-    total: int
+    done: int  # checked within the current listing stage, counted (measuring), or attempted (running)
+    total: int  # 0 when the current listing stage has not established a total
+    stage: NotRequired[Literal["work_folders", "copy_records", "working_copies", "other_folders", "names"]]
+    stop: NotRequired[StorageFreeStop]  # addressed Stop request or its end, never a new operation's state
     groups: List[StorageFreeGroup]
     pool: Optional[StorageFreePool]  # the ordinary action's pool: null until a plan exists
     run: Optional[StorageFreeRun]
@@ -218,9 +226,26 @@ def _availability(item: Any) -> str:
     return "manual_discard" if item.manual else "none" if item.reason else "saved_group"
 
 
-def _ordinary(plan: Dict[str, Any]) -> List[Any]:
-    found = [item for group in plan["groups"] for item in group["candidates"] if item.ordinary]
-    return sorted(found, key=lambda item: (item.bytes is None, -(item.bytes or 0), item.key))
+def rank_plan(plan: Dict[str, Any]) -> Dict[str, Any]:
+    """Order the ordinary rows once, before publishing a new revision. This is not the removal membership proof."""
+    plan["pool_order"] = sorted((item for group in plan["groups"] for item in group["candidates"] if item.ordinary),
+                                key=lambda item: (item.bytes is None, -(item.bytes or 0), item.key))
+    return plan
+
+
+def counted_plan(plan: Dict[str, Any], sizes: Dict, parts: Dict) -> Dict[str, Any]:
+    """A fresh revision with the same ids and groups; published rows and their discard offers stay immutable."""
+    def twin(item):
+        sized = item.sized(*sizes.get(id(item), (None, 0)))
+        if id(item) in parts:
+            whole = {rel: sizes.get(id(part), (None, 1)) for rel, part in parts[id(item)]}
+            sized.manual = {**item.manual, "nested": {rel: None if unread else size for rel, (size, unread) in whole.items()}}
+        return sized
+
+    return rank_plan({**plan, "revision": plan["revision"] + 1, "groups": [
+        {**group, "candidates": [twin(item) for item in group["candidates"]],
+         "excluded": [twin(item) if item.manual and item.layout != "payload" else item for item in group["excluded"]]}
+        for group in plan["groups"]]})
 
 
 def _excluded(plan: Dict[str, Any]) -> List[Any]:
@@ -235,7 +260,7 @@ def _manual(plan: Dict[str, Any]) -> List[Any]:
 
 
 def ordinary_ids(plan: Dict[str, Any]) -> set:
-    return {item.key for item in _ordinary(plan)}
+    return {item.key for group in plan["groups"] for item in group["candidates"] if item.ordinary}
 
 
 def manual_ids(plan: Dict[str, Any]) -> set:
@@ -300,7 +325,7 @@ def _manual_entry(item: Any) -> StorageFreeEntry:
 
 
 def pool(plan: Dict[str, Any]) -> StorageFreePool:
-    items, kinds, excluded = _ordinary(plan), {}, {}
+    items, kinds, excluded = plan["pool_order"], {}, {}
     for item in items:
         kinds[item.kind] = kinds.get(item.kind, 0) + 1
     by_hand: Dict[str, int] = {}
@@ -377,7 +402,11 @@ def _counted(size: Any, whole: Any) -> str:
 def request_sentence(receipt: Dict[str, Any]) -> str:
     """One plain English sentence for Main about a request the mind made; the client renders it as a system row."""
     who = str(receipt.get("actor") or "the mind")
+    stop = receipt.get("stop") if isinstance(receipt.get("stop"), dict) else {}
+    unseen = "a cleanup command may still be running after Stop" if stop.get("state") == "exit_unconfirmed" else ""
     if receipt.get("refusal"):
+        if unseen:
+            return f"Free space ({who}): removal did not start; {unseen}."
         return f"Free space ({who}): not run, {str(receipt['refusal']).replace('_', ' ')}."
     outcome = receipt.get("outcome")
     if not isinstance(outcome, dict):
@@ -393,9 +422,18 @@ def request_sentence(receipt: Dict[str, Any]) -> str:
     if outcome.get("stuck"):
         parts.append(f"moved {outcome['stuck']} aside but deletion stalled; maintenance will retry")
     if not parts:
-        parts.append("nothing removed")
+        if outcome.get("failed") or outcome.get("error"):
+            parts.append("no full removals confirmed; some files may have been deleted")
+        else:
+            parts.append("no removals confirmed" if unseen else "nothing removed")
     if outcome.get("stopped"):
-        parts.append("run stopped before all selected items were processed")
+        if outcome.get("not_started") == 0:
+            parts.append("Stop interrupted an item")
+        else:
+            parts.append("Stop came before all selected items were processed" if unseen else
+                         "run stopped before all selected items were processed")
+    if unseen:  # the tray's own fact, after what was removed: never a clean stop
+        parts.append(unseen)
     if outcome.get("error"):
         parts.append("run failed")
     if kept:
@@ -424,10 +462,14 @@ def outcomes(run: Optional[Dict[str, Any]], settled: Any) -> List[StorageFreeEnt
 
 def page(plan: Dict[str, Any], view: str, rows: Optional[List[StorageFreeEntry]], cursor: int, limit: int) -> StorageFreeItemsResponse:
     """One page of one view; ``rows`` are the run's outcomes for that view."""
-    counts: Dict[str, int] = {}
+    end = cursor + limit
     if view == "pool":
-        listed = [entry(item) for item in _ordinary(plan)]
-    elif view == "manual":
+        ordinary = plan["pool_order"]
+        return {"plan": plan["id"], "view": "pool", "version": version_of(plan), "total": len(ordinary),
+                "counts": {}, "next_cursor": end if end < len(ordinary) else None,
+                "items": [entry(item) for item in ordinary[cursor:end]]}
+    counts: Dict[str, int] = {}
+    if view == "manual":
         listed = [_manual_entry(item) for item in _manual(plan)]
     elif view == "excluded":
         listed = [entry(item, reason=reason) for reason, item in _excluded(plan)]
@@ -440,6 +482,5 @@ def page(plan: Dict[str, Any], view: str, rows: Optional[List[StorageFreeEntry]]
     version = version_of(plan)
     if view == "outcomes":
         version = hashlib.sha256("\n".join(f"{row['id']}\0{row['outcome']}" for row in listed).encode()).hexdigest()[:16]
-    end = cursor + limit
     return {"plan": plan["id"], "view": view, "version": version, "total": len(listed), "counts": counts,  # type: ignore[typeddict-item]
             "next_cursor": end if end < len(listed) else None, "items": listed[cursor:end]}

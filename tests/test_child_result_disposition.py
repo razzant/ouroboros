@@ -661,6 +661,9 @@ def test_cancellation_wins_and_late_scratch_result_is_deleted(tmp_path):
         trace_summary="late trace",
     )
 
+    assert not remove_subagent_task_drive(tmp_path, child_id, live=lambda _task: False)
+    assert scratch.is_dir()  # no durable end of the parent yet
+    write_task_result(tmp_path, "parent1", "completed")
     assert remove_subagent_task_drive(tmp_path, child_id, live=lambda _task: False) is True
     assert not scratch.parent.exists()
     raw = load_task_result(tmp_path, child_id) or {}

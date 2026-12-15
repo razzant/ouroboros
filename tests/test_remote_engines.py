@@ -1636,18 +1636,28 @@ def test_a_panic_boot_without_a_remote_engine_never_reads_anything_remote(tmp_pa
     for name in ("record_owed_stops", "panic_stop_work", "cancel_open_model_operations"):
         monkeypatch.setattr(remote_stops, name, broken)
     monkeypatch.setattr(remote_engines, "panic_close", broken)
+    monkeypatch.setattr(remote_stops, "close_forwards", lambda _root: {"requested": True, "remote_engines": 0})
     workers.PENDING.clear()
     q.restore_pending_from_snapshot()
-    monkeypatch.setattr(current, "open_held_runs", broken)  # the custody store itself cannot be read
+    reads = []
+
+    def unreadable(root):
+        reads.append(root)
+        raise OSError("custody unreadable")
+
+    monkeypatch.setattr(current, "open_held_and_pending", unreadable)
     reached = tmp_path.joinpath(*remote_stops.TUNNEL_HOME)
     (reached / "removed").mkdir(parents=True)  # a connection this installation once reached, since removed
     worker_chat_lane.auto_resume_after_restart()
     assert PANIC_RECEIPT not in state.load_state() and installation_panic(tmp_path)
+    assert reads and set(reads) == {tmp_path}
+    reads.clear()
     shutil.rmtree(reached)  # as an installation that never reached a remote engine
     worker_chat_lane.auto_resume_after_restart()
     assert state.load_state().get(PANIC_RECEIPT) and not installation_panic(tmp_path)
     assert _remote_panic_step(tmp_path) == _remote_panic_step(tmp_path, settle=True) == {
         "requested": True, "remote_engines": 0}
+    assert not reads
 
 
 def test_every_re_adoption_of_a_remote_run_carries_out_its_owed_stop_first(host, tmp_path):

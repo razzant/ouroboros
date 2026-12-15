@@ -157,30 +157,32 @@ def _run_check(cmd: List[str], cwd: pathlib.Path) -> Dict[str, Any]:
     except CommandAdmissionClosed as exc:  # refused before any child existed: no process facts to publish
         return {"returncode": None, "stdout": "", "stderr": str(exc), "timeout": False,
                 "pre_exec_failure": type(exc).__name__}
+    stop_by = None
     try:
         try:
             stdout, stderr = proc.communicate(timeout=_PREFLIGHT_TIMEOUT_SEC)
         except subprocess.TimeoutExpired:
+            stop_by, requested = time.monotonic() + 2, False
             try:
-                _kill_process_group(proc)
+                requested = _kill_process_group(proc, deadline=stop_by)
             except Exception:  # pragma: no cover
                 log.debug("kill_process_tree failed", exc_info=True)
             try:
-                stdout, stderr = proc.communicate(timeout=2)
+                stdout, stderr = proc.communicate(timeout=max(0.0, stop_by - time.monotonic()))
             except Exception:
                 stdout, stderr = b"", b""
             publish_process_facts(
-                started_ts=_check_started_ts, timed_out=True, killed_by_host=True,
+                started_ts=_check_started_ts, timed_out=True, killed_by_host=requested is True,
             )
             return {
                 "returncode": None,
                 "stdout": stdout.decode("utf-8", errors="replace")[:_PREFLIGHT_MAX_OUTPUT_BYTES],
                 "stderr": stderr.decode("utf-8", errors="replace")[:_PREFLIGHT_MAX_OUTPUT_BYTES],
                 "timeout": True,
-                "killed_by_host": True,
+                "killed_by_host": requested is True,
             }
     finally:
-        retire_tracked(proc)  # a running root, or a dead root's live or unknown tree, stays named
+        retire_tracked(proc, deadline=stop_by)  # a running root, or a dead root's live or unknown tree, stays named
     returncode = int(proc.returncode or 0)
     if returncode < 0:
         # A validator killed by something OTHER than our deadline (the macOS
