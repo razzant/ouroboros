@@ -609,15 +609,10 @@ def _retain_selection(ctx, entries, folder, receiving=None):
 
 def start_inputs(ctx: Any, authority: Any, invocation_id: str, input_files: Any, prepared: Any,
                  thread_folder: Optional[str] = None, *, configured_order: bool = False, scope_paths: Any = None):
-    """``(inputs, refusal)`` for one new start: the explicit selection, else the default lineage staging.
-
-    Only a read-only run (readonly access or an evidence-only investigation) stages inputs; a
-    nonempty selection for a writable run refuses typed, while omission and [] never gate it.
-    ``thread_folder``: a plan-thread turn's, the folder its engine thread keeps (``prepare_readonly_inputs``).
-    An investigation whose ``scope_paths`` narrow its copy carries only an explicit selection there
-    (``delegate_directory.prepare_directory_execution``), so its instructions then promise no automatic copies.
-    Every refusal follows engine discovery and precedes the request row, and says whose it is: the folder its run
-    works in (``workspace_unprepared``, ``_folder_step``), else this start's inputs (``inputs_unprepared``)."""
+    """Validate scope and selection before staging and recording the request.
+    Omission/[] never gates a writer; plan turns keep ``thread_folder`` (``prepare_readonly_inputs``).
+    Failures distinguish folder (``_folder_step``) and input preparation."""
+    from ouroboros.delegate_directory import folderless_scope_refusal
     from ouroboros.delegate_evidence import record_start_blocked
     from ouroboros.delegate_shared import _fail
 
@@ -634,9 +629,11 @@ def start_inputs(ctx: Any, authority: Any, invocation_id: str, input_files: Any,
                 return refuse("input_files_readonly_only", "input_files prepares inputs for a read-only run; "
                               "this start can write. Omit input_files, or start it read-only.")
             return NO_INPUTS._replace(selected=[] if asked else None), None
+        if authority.investigation and thread_folder is None and (blocked := folderless_scope_refusal(ctx, scope_paths)):
+            return NO_INPUTS, blocked
         inputs = prepare_readonly_inputs(ctx, invocation_id, entries, prepared, thread_folder=thread_folder)
         if authority.investigation and inputs.scope_root and not inputs.selected and _narrowed(scope_paths):
-            inputs = inputs._replace(instruction=SCOPED_OUT)  # the copy's scope leaves the automatic copies out
+            inputs = inputs._replace(instruction=SCOPED_OUT, selection_note=SCOPED_OUT)
         bootstrap = getattr(ctx, "_configured_actor_bootstrap", None) or {}
         if configured_order and entries is not None and bootstrap.get("prepared_input_files"):
             note = ("\nThis start's explicit input_files replaces the original schedule-time selection. "
@@ -650,8 +647,8 @@ def start_inputs(ctx: Any, authority: Any, invocation_id: str, input_files: Any,
     return inputs._replace(selected=inputs.selected if asked else None), None
 
 
-SCOPED_OUT = ("\nREADONLY INPUTS: this start's scope_paths leave out its automatic input copies and their manifest "
-              "(inputs.json), so none of them is in this run's folder.\n")
+SCOPED_OUT = ("\nREADONLY INPUTS: this scope may omit automatic lineage copies or inputs.json. "
+              "Check the run's working folder for what was carried.\n")
 
 
 def _narrowed(scope_paths: Any) -> bool:
