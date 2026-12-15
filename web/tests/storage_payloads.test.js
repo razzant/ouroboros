@@ -77,9 +77,36 @@ test('the confirm dialog names exactly what goes and what stays', () => {
     const items = [proposal('t1')];
     const copyText = payloadConfirmCopy({ complete: true, items }, new Set([items[0].id]));
     assert.equal(copyText.title, 'Release these files?');
-    assert.match(copyText.body, /1 file \(7\.4 GB\) of 1 finished task for good[\s\S]*Reports, methods, results and history stay/);
+    assert.match(copyText.body, /1 file of 1 finished task for good[\s\S]*Reports, methods, results and history stay/);
+    assert.match(copyText.body, /File size 7\.4 GB · On-disk size unknown/);
     assert.equal(copyText.confirmLabel, 'Release 1 file');
     assert.ok(copyText.danger);
+});
+
+test('only the whole selection has an allocation total, and a known zero counts', () => {
+    const sparse = proposal('sparse');
+    const first = { ...sparse.manual.files[0], path: 'sparse.img', allocated_bytes: 1e6 };
+    sparse.manual.files = [first, { ...first, path: 'empty-blocks.img', allocated_bytes: 0 }];
+    const other = proposal('other');
+    other.manual.files[0].allocated_bytes = 2e6;
+    const mixed = proposal('mixed');
+    mixed.manual.files.push({ ...first, path: 'unknown.img', allocated_bytes: null });
+    const items = [sparse, other, mixed];
+    const list = { complete: true, items };
+    const ready = free({ count: 3, bytes: 5 * 7.4 * GB, bytes_complete: true, retained: 0, payloads: 3 });
+    const picked = new Set([sparse.id, other.id]);
+    assert.equal(payloadFacts(list, picked).allocated_bytes, 3e6);
+    assert.match(payloadConfirmCopy(list, picked).body, /File size 22 GB · On disk 3\.0 MB/);
+    const html = trayHtml(ready, ui(items, { payloadChosen: picked }));
+    assert.match(html, /2 of 3 chosen · File size 22 GB · On disk 3\.0 MB/);
+    assert.match(html, /File size 15 GB · On disk 1\.0 MB/);
+    assert.match(html, /empty-blocks\.img[\s\S]*?File size 7\.4 GB · On disk 0 bytes/);
+    assert.match(html, /unknown\.img[\s\S]*?File size 7\.4 GB · On-disk size unknown/);
+
+    picked.add(mixed.id);
+    assert.equal(payloadFacts(list, picked).allocated_bytes, null);
+    assert.match(payloadConfirmCopy(list, picked).body, /File size 37 GB · On-disk size unknown/);
+    assert.equal(payloadFacts({ ...list, complete: false }, picked).files, 0);
 });
 
 test('every hold of a proposal reads its own words', () => {

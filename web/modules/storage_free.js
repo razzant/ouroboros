@@ -801,7 +801,7 @@ function manualHtml(free, ui) {
     const go = goWith(facts.count ? button(discardLabel(facts), 'data-free-manual-go', sendHeld(ui) ? 'btn-default' : 'btn-danger', 'storage.free.manual.go', inert(sendHeld(ui))) : '');
     const back = ui.postUnknown ? '' : button('Back', 'data-free-manual-back', 'btn-default', '', inert(ui.sending));
     if (ui.manualKind === 'payload') {  // the proposals' own screen, built from this form's pieces
-        return payloadHtml(free, { ...ui, manual: list }, { rows, held, button, inert, sizeCell, head: headHtml, attempt: attemptHtml(ui, free), back,  // proposals are sized: only a running count shows
+        return payloadHtml(free, { ...ui, manual: list }, { rows, held, button, inert, head: headHtml, attempt: attemptHtml(ui, free), back,  // proposals are sized: only a running count shows
             status: (ui.outdated || ui.postUnknown ? '' : status) + (free.state === 'measuring' ? sizesHtml(free, ui) : ''), go: goWith });
     }
     const scratch = list.complete ? list.items.filter(retainedOf).length : Math.min(free.pool?.manual?.retained || 0, total);

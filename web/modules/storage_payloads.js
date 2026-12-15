@@ -23,23 +23,41 @@ export const payloadKnown = (item) => payloadOf(item) && item.availability === '
 
 const ROLES = { report: 'Report', method: 'Method', result: 'Result' };
 const STAYS = 'History, model requests and answers, reviews, memory, manifests, summaries and patches stay.';
+const DISK_NOTE = 'The space freed can differ.';
 export const filesWord = (n) => plural(n, '{n} file', '{count} files');
 
-/** What is chosen, over the whole list read: proposals, files and their size. */
+const hasAllocation = (size) => isSize(size) && size >= 0;
+
+function fileSizes(files) {
+    return {
+        bytes: files.reduce((sum, file) => sum + file.bytes, 0),
+        allocated_bytes: files.every((file) => hasAllocation(file.allocated_bytes))
+            ? files.reduce((sum, file) => sum + file.allocated_bytes, 0) : null,
+    };
+}
+
+function sizeWords({ bytes, allocated_bytes }) {
+    const size = formatBytes(bytes);
+    return hasAllocation(allocated_bytes)
+        ? fmt('File size {size} · On disk {allocated}', { size, allocated: formatBytes(allocated_bytes) })
+        : fmt('File size {size} · On-disk size unknown', { size });
+}
+
+/** What is chosen, over the whole list read: proposals, files and both sizes. */
 export function payloadFacts(list, picked) {
     const rows = (list?.complete ? list.items : []).filter((item) => picked?.has(item.id) && payloadKnown(item));
-    const files = rows.reduce((sum, row) => sum + row.manual.files.length, 0);
-    return { rows, count: rows.length, files, bytes: rows.reduce((sum, row) => sum + row.manual.files.reduce((s, f) => s + f.bytes, 0), 0) };
+    const files = rows.flatMap((row) => row.manual.files);
+    return { rows, count: rows.length, files: files.length, ...fileSizes(files) };
 }
 
 // A row's focus and open disclosures are keyed by its id, never its place: a list read again holds them on the same proposal.
-function filesList(item) {
+function filesList(item, complete) {
     const files = item.manual.files;
     return `<details class="activity-history storage-largest storage-free-paths" data-key="payload-files-${attr(item.id)}">
         <summary data-key="payload-files-${attr(item.id)}-open" data-i18n-fmt="storage.free.payload.files"><span class="ui-caret" aria-hidden="true"></span>${text(plural(files.length, 'Show the file that goes', 'Show the {count} files that go'))}</summary>
         <ul class="storage-largest-list">${files.map((row) => `<li class="storage-largest-item">
             <span class="storage-largest-name storage-free-path" data-i18n-authored>${text(row.path)}</span>
-            <span class="storage-largest-size" data-i18n-fmt="storage.size">${text(formatBytes(row.bytes))}</span>
+            ${complete ? `<span class="storage-free-why" data-i18n-fmt="storage.free.payload.size">${text(sizeWords(row))}</span>` : ''}
             <span class="storage-free-why" data-i18n-authored>${text(`${row.role} · ${row.loss}`)}</span>
         </li>`).join('')}</ul></details>`;
 }
@@ -56,17 +74,19 @@ function staysList(item) {
 }
 
 /** One proposal: the task's title, its size, the author's consequence, then its files and what stays on request. */
-export function payloadRow(item, index, picked, held, sizeCell) {
+export function payloadRow(item, index, picked, held, complete) {
     const choosable = payloadKnown(item);
     const files = choosable ? item.manual.files.length : 0;
     const when = item.manual?.proposed_at ? whenLabel(item.manual.proposed_at) : '';
     return `<li class="storage-free-group" data-free-payload-item="${attr(item.id)}">
         <input type="checkbox" class="ui-checkbox" id="storage-payload-${index}" data-free-manual-pick="${index}" data-key="payload-${attr(item.id)}"${picked.has(item.id) && choosable ? ' checked' : ''}${held || !choosable ? ' disabled' : ''}>
         <label class="storage-free-label" for="storage-payload-${index}" data-i18n-authored>${text(item.name)}</label>
-        ${sizeCell(item)}
-        <p class="storage-free-why" data-i18n-fmt="storage.free.payload.item">${text([fmt('Stored files of finished work'), files ? filesWord(files) : '', when ? fmt('proposed {when}', { when }) : ''].filter(Boolean).join(' · '))}</p>
+        <p class="storage-free-why" data-i18n-fmt="storage.free.payload.item">${text([
+            files && complete ? sizeWords(fileSizes(item.manual.files)) : '',
+            files ? filesWord(files) : '', when ? fmt('proposed {when}', { when }) : '',
+        ].filter(Boolean).join(' · '))}</p>
         <p class="storage-free-why storage-free-risk" data-i18n-authored>${text(choosable ? item.manual.consequence : fmt('What it would lose could not be read, so it cannot be chosen here.'))}</p>
-        ${choosable ? filesList(item) + staysList(item) : ''}
+        ${choosable ? filesList(item, complete) + staysList(item) : ''}
     </li>`;
 }
 
@@ -79,19 +99,19 @@ export function payloadHtml(free, ui, parts) {
     const held = parts.held;
     const rows = parts.rows.map((item, index) => [item, index]).filter(([item]) => payloadOf(item));
     const count = rows.filter(([item]) => picked.has(item.id) && payloadKnown(item)).length;
-    const sum = count ? `${plural(count, '{n} chosen', '{count} chosen')}${list.complete ? ` · ${formatBytes(facts.bytes)}` : ''}` : '';
+    const pickedWords = fmt('{chosen} of {total} chosen', { chosen: number(count), total: number(rows.length) });
     const body = list.complete || parts.rows.length ? `<div class="storage-free-picks">
-            <p class="storage-meta" data-i18n-fmt="storage.free.picked">${text(fmt('{chosen} of {total} chosen', { chosen: number(count), total: number(rows.length) }))}</p>
+            <p class="storage-meta" data-i18n-fmt="storage.free.picked">${text(facts.count ? `${pickedWords} · ${sizeWords(facts)}` : pickedWords)}</p>
             ${count ? parts.button('Choose none', 'data-free-manual-none', 'btn-ghost', '', parts.inert(held)) : ''}
         </div>
-        <ul class="storage-free-groups storage-free-list">${rows.map(([item, index]) => payloadRow(item, index, picked, held, list.complete ? parts.sizeCell : () => '')).join('')}</ul>` : '';
+        <ul class="storage-free-groups storage-free-list">${rows.map(([item, index]) => payloadRow(item, index, picked, held, list.complete)).join('')}</ul>` : '';
     const go = parts.go(facts.count ? parts.button(plural(facts.files, 'Release {n} file', 'Release {count} files'), 'data-free-payload-go', ui.sending || ui.waiting ? 'btn-default' : 'btn-danger', 'storage.free.payload.go', parts.inert(ui.sending || ui.waiting)) : '');
-    return `${parts.head(fmt('Heavy files of finished work'), sum)}
+    return `${parts.head(fmt('Heavy files of finished work'))}
         ${parts.attempt}
         <p class="storage-tray-text">Files finished tasks kept as evidence, such as database snapshots, disks and run data, that the mind proposed releasing. Nothing here starts chosen.</p>
         <p class="ui-status storage-status" data-tone="warn">Releasing deletes exactly the listed files for good: what each could still prove is said beside it. Their reports, methods, results and every task’s history stay.</p>
         ${parts.status}${ui.outdated || ui.postUnknown ? '' : body}
-        <p class="storage-meta">Gone for good. Sizes are the files’ own; space shared with other files is not freed.</p>
+        <p class="storage-meta" data-i18n-fmt="storage.free.payload.disk">${text(fmt('On-disk sizes are from this check.'))} ${text(fmt(DISK_NOTE))}</p>
         <div class="storage-actions">${parts.back}${go}</div>`;
 }
 
@@ -100,8 +120,8 @@ export function payloadConfirmCopy(list, picked) {
     const facts = payloadFacts(list, picked);
     return {
         title: fmt('Release these files?'),
-        body: `${fmt('This deletes {files} ({size}) of {tasks} for good; they cannot be checked again.', {
-            files: filesWord(facts.files), size: formatBytes(facts.bytes), tasks: plural(facts.count, '{n} finished task', '{count} finished tasks') })} ${fmt('Reports, methods, results and history stay.')}`,
+        body: `${fmt('This deletes {files} of {tasks} for good; they cannot be checked again.', {
+            files: filesWord(facts.files), tasks: plural(facts.count, '{n} finished task', '{count} finished tasks') })} ${fmt('Reports, methods, results and history stay.')} ${sizeWords(facts)}. ${fmt(DISK_NOTE)}`,
         details: {
             summary: fmt('Show what goes'),
             rows: facts.rows.map((item) => ({ label: item.name, value: `${filesWord(item.manual.files.length)} · ${item.manual.consequence}` })),

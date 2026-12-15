@@ -1853,8 +1853,8 @@ test('Storage flow keeps a proposal chosen, focused and its files open while the
     await settle();
     assert.ok(tray().querySelector('[data-key="payload-files-payload:t1"]').hasAttribute('open'));
     assert.equal(document.activeElement?.getAttribute('data-key'), 'payload-payload:t1');
-    assert.equal(tray().querySelector('.storage-tray-sum').textContent, '1 chosen', 'nothing is summed from the rows read before the count');
-    assert.equal(tray().querySelector('.storage-free-size'), null, 'no old size beside the proposal');
+    assert.match(tray().textContent, /1 of 1 chosen/, 'the choice survives the reread');
+    assert.doesNotMatch(tray().textContent, /File size \d|On disk \d|On-disk size unknown/, 'no old size for the choice, the proposal or its files');
     assert.equal(trayButton(mount, 'data-free-payload-go'), null);
     assert.equal(trayButton(mount, 'data-free-manual-go').getAttribute('aria-disabled'), 'true', 'Release waits for the whole list');
     reread.resolve(manualPage([proposalEntry('t1')], { version: 'p1.2' }));
@@ -1862,7 +1862,7 @@ test('Storage flow keeps a proposal chosen, focused and its files open while the
     assert.equal(document.activeElement?.getAttribute('data-key'), 'payload-payload:t1');
     assert.ok(tray().querySelector('[data-key="payload-files-payload:t1"]').hasAttribute('open'));
     assert.ok(tray().querySelector('[data-key="payload-payload:t1"]').hasAttribute('checked'));
-    assert.match(tray().textContent, /1 chosen · 7\.4 GB[\s\S]*Release 1 file/);
+    assert.match(tray().textContent, /1 of 1 chosen · File size 7\.4 GB · On-disk size unknown[\s\S]*Release 1 file/);
 });
 
 test('Storage flow keeps the copy being read where it was drawn when a count moves it to the server\'s last page; rows not drawn yet follow the new order, and no old size shows meanwhile', async (t) => {

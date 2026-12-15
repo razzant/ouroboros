@@ -384,7 +384,8 @@ def offered(root: Any) -> Dict[str, Dict[str, Any]]:
         return {}
 
 
-def _verify(store: pathlib.Path, document: Dict[str, Any], record: Dict[str, Any], pid: str, offer: Dict[str, Any]) -> str:
+def _verify(store: pathlib.Path, document: Dict[str, Any], record: Dict[str, Any], pid: str, offer: Dict[str, Any],
+            *, verified: Optional[Dict[str, os.stat_result]] = None) -> str:
     """Each file and retained ref still the one proposed, none protected, none another offer's to keep, the
     retained answer the same text. This compares directory metadata and the answer's hash."""
     if (not isinstance(offer.get("files"), list) or not offer["files"]
@@ -424,6 +425,8 @@ def _verify(store: pathlib.Path, document: Dict[str, Any], record: Dict[str, Any
                 return "payload_changed"
         except OSError:
             return "payload_unreadable"
+        if verified is not None:
+            verified[path] = info
     for ref in offer.get("retained") or ():
         if ref.get("role") == "result" and ref["path"] == TASK_RESULT_REF:
             if _answer(document) != ref.get("sha256"):
@@ -461,6 +464,7 @@ def holds(root: Any, task_id: str, document: Any, live: Callable[[str], Any], *,
 def candidates(root: Any, live: Callable[[str], Any]) -> List[Dict[str, Any]]:
     """Every open proposal, with what holds it (``hold``) or what the owner would choose (``manual``), and every
     staging an operation could not explain (held, never offered)."""
+    from ouroboros.storage import allocated_bytes
     from ouroboros.task_store import read_document
 
     found: List[Dict[str, Any]] = []
@@ -478,8 +482,9 @@ def candidates(root: Any, live: Callable[[str], Any]) -> List[Dict[str, Any]]:
         for pid, offer in sorted(record["offers"].items()):
             if not isinstance(offer, dict) or offer.get("state") != "open":
                 continue
+            verified: Dict[str, os.stat_result] = {}
             try:
-                why = hold or _verify(store, document, record, pid, offer)
+                why = hold or _verify(store, document, record, pid, offer, verified=verified)
                 sizes = [int(row["identity"][2]) for row in offer["files"]]
             except (KeyError, TypeError, ValueError, IndexError, OSError):
                 why, sizes = "proposal_unreadable", []
@@ -490,8 +495,9 @@ def candidates(root: Any, live: Callable[[str], Any]) -> List[Dict[str, Any]]:
                     "signature": None, "unsaved_count": 0, "unsaved_bytes": 0, "unsaved": [], "keep_branch": False,
                     "payload_release": True, "consequence": offer.get("consequence", ""), "proposed_at": offer.get("proposed_at"),
                     "proposed_by": offer.get("proposed_by", ""), "root_task_id": str(document.get("root_task_id") or task_id),
-                    "files": [{"path": row["path"], "bytes": size, "role": row["role"], "loss": row["loss"]}
-                              for row, size in zip(offer["files"], sizes)],
+                    "files": [{"path": row["path"], "bytes": verified[row["path"]].st_size,
+                               "allocated_bytes": allocated_bytes(verified[row["path"]]),
+                               "role": row["role"], "loss": row["loss"]} for row in offer["files"]],
                     "retained": [{"role": ref["role"], "path": ref["path"],
                                   "bytes": ref["identity"][2] if ref.get("identity") else None} for ref in offer["retained"]]},
             })
@@ -507,7 +513,7 @@ def candidates(root: Any, live: Callable[[str], Any]) -> List[Dict[str, Any]]:
 def free_group(root: Any, live: Callable[[str], Any], group: Dict[str, Any], make: Callable[..., Any]) -> Dict[str, Any]:
     """Storage -> Free's group of proposals: each one object of the manual form (``make(key, path, task)`` builds
     the preview's candidate), never in the pool, a saved group or the mind's request; a held one is named with
-    its reason and offers nothing. Sized here from the proposal's own identities (no walk)."""
+    its reason and offers nothing. The manual preview reads allocation from the stats already used to verify the files."""
     from ouroboros.storage_free import _KEPT_REASONS, _reason
 
     for found in candidates(root, live):

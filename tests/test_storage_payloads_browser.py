@@ -24,26 +24,29 @@ LONG = ("Compare sample catalog snapshots from two benchmark runs using a detail
 
 def _proposal(ident, name, files):
     return {"id": f"payload:{ident}+payload-p1", "group": "stored_payloads", "kind": "payload", "name": name,
-            "path": f"/data/task_results/artifacts/{ident}", "task_id": ident, "bytes": sum(size for _p, size, _r in files),
+            "path": f"/data/task_results/artifacts/{ident}", "task_id": ident,
+            "bytes": sum(size for _path, size, _blocks, _role in files),
             "bytes_complete": True, "eligible_after": None, "reason": "payload_offer", "outcome": None,
             "availability": "manual_discard", "manual": {
                 "not_proven_saved_count": 0, "not_proven_saved_bytes": 0, "not_proven_saved": [], "omitted_count": 0,
                 "keeps_commits": False, "payload_release": True, "proposed_at": "2024-02-03T12:00:00Z", "root_task_id": ident,
                 "consequence": "The original sample dataset cannot be measured again; a fresh database is a different case.",
-                "files": [{"path": path, "bytes": size, "role": role, "loss": "the measurement cannot be rerun on these bytes"}
-                          for path, size, role in files],
+                "files": [{"path": path, "bytes": size, "allocated_bytes": allocated, "role": role,
+                           "loss": "the measurement cannot be rerun on these bytes"}
+                          for path, size, allocated, role in files],
                 "retained": [{"role": "report", "path": f"delegated_runs/r/evidence-{ident}/files/REPORT.md", "bytes": 9_000},
                              {"role": "method", "path": f"delegated_runs/r/evidence-{ident}/files/compare_catalogs.py", "bytes": 4_000},
                              {"role": "result", "path": "task_result", "bytes": None}]}}
 
 
 PROPOSALS = [
-    _proposal("fixture-task-a", LONG, [("delegated_runs/fixture-run-a/evidence-fixture-generation-a/files/catalog/before.sqlite", 12_300_000_000,
-                                  "frozen copy of before.sqlite taken for the measurement"),
-                                 ("delegated_runs/fixture-run-a/evidence-fixture-generation-a/files/catalog/after.sqlite", 14_100_000_000,
-                                  "frozen copy of after.sqlite taken for the measurement")]),
-    _proposal("fixture-task-b", "VM smoke of the macOS lab image", [("source_handles/test-evidence/run-7/disk.img", 9_900_000_000,
-                                                                 "the lab VM's disk after the smoke run")]),
+    _proposal("fixture-task-a", LONG, [
+        ("delegated_runs/fixture-run-a/evidence-fixture-generation-a/files/catalog/before.sqlite",
+         12_300_000_000, 1_203_200_000, "frozen copy of before.sqlite taken for the measurement"),
+        ("delegated_runs/fixture-run-a/evidence-fixture-generation-a/files/catalog/after.sqlite",
+         14_100_000_000, 0, "frozen copy of after.sqlite taken for the measurement")]),
+    _proposal("fixture-task-b", "VM smoke of the macOS lab image", [
+        ("source_handles/test-evidence/run-7/disk.img", 9_900_000_000, None, "the lab VM's disk after the smoke run")]),
 ]
 
 
@@ -121,6 +124,9 @@ def drive(page, url, stub, evidence, errors):
         item.locator('details[data-key^="payload-stays-"] > summary').click()
     expect(tray).to_contain_text("frozen copy of before.sqlite taken for the measurement")
     expect(tray).to_contain_text("compare_catalogs.py")
+    expect(tray).to_contain_text("File size 26 GB · On disk 1.2 GB")
+    expect(tray).to_contain_text("File size 14 GB · On disk 0 bytes")
+    expect(tray).to_contain_text("File size 9.9 GB · On-disk size unknown")
     for width, height, scheme in ((1232, 880, "dark"), (1232, 880, "light"), (390, 844, "dark"), (390, 844, "light")):
         page.set_viewport_size({"width": width, "height": height})
         page.emulate_media(color_scheme=scheme)
@@ -128,15 +134,24 @@ def drive(page, url, stub, evidence, errors):
         _no_overflow(page, f"{width}x{height} {scheme}")
         tray.scroll_into_view_if_needed()
         page.screenshot(path=str(evidence / f"payload-list-{width}-{scheme}.png"), full_page=True)
-    page.set_viewport_size({"width": 1232, "height": 880})
-
-    tray.locator("[data-free-manual-pick]").first.check()  # the first proposal (its index is the whole list's)
+    first, second = (tray.locator("[data-free-manual-pick]").nth(i) for i in range(2))
+    first.check()  # the first proposal (its index is the whole list's)
+    expect(tray).to_contain_text("1 of 2 chosen · File size 26 GB · On disk 1.2 GB")
     go = tray.locator("[data-free-payload-go]")
     expect(go).to_have_text("Release 2 files")
-    go.click()
     dialog = page.get_by_role("dialog")
-    expect(dialog).to_contain_text("This deletes 2 files (26 GB) of 1 finished task for good")
-    page.screenshot(path=str(evidence / "payload-dialog.png"))
+    second.check()
+    expect(tray).to_contain_text("2 of 2 chosen · File size 36 GB · On-disk size unknown")
+    go.click()
+    expect(dialog).to_contain_text("File size 36 GB · On-disk size unknown")
+    page.screenshot(path=str(evidence / "payload-dialog-phone.png"))
+    dialog.get_by_role("button", name="Cancel").click()
+    second.uncheck()
+    page.set_viewport_size({"width": 1232, "height": 880})
+    go.click()
+    expect(dialog).to_contain_text("This deletes 2 files of 1 finished task for good")
+    expect(dialog).to_contain_text("File size 26 GB · On disk 1.2 GB")
+    page.screenshot(path=str(evidence / "payload-dialog-desktop.png"))
     dialog.get_by_role("button", name="Cancel").click()
     assert stub.posts == []
     go.click()

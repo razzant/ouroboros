@@ -44,7 +44,7 @@ class StorageFreeManual(TypedDict):
     paths: NotRequired[List[str]]  # a marked handoff's scratch folders: what it holds and what its size counts
     payload_release: NotRequired[bool]  # heavy files of a finished task the mind proposed (``payload_release``)
     consequence: NotRequired[str]  # the author's words: what can no longer be checked again once they go
-    files: NotRequired[List[Dict[str, Any]]]  # every file that goes: ``{path, bytes, role, loss}``, store-relative
+    files: NotRequired[List[Dict[str, Any]]]  # store-relative ``{path, bytes, allocated_bytes, role, loss}``; allocation may be null
     retained: NotRequired[List[Dict[str, Any]]]  # the refs that stay and carry the rest: ``{role, path, bytes}``
     proposed_at: NotRequired[str]
     root_task_id: NotRequired[str]

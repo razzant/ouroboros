@@ -309,6 +309,46 @@ def test_the_proposal_is_one_unchecked_manual_object_with_every_file_and_what_st
     assert [ref["path"] for ref in manual["retained"]] == [REPORT, SCRIPT, "task_result"]
 
 
+def test_preview_uses_the_current_verified_stat_without_persisting_allocation(finished, monkeypatch):
+    root, store_dir, _ = finished
+    with (store_dir / SNAP).open("wb") as stream:
+        stream.truncate(8 * 1024 * 1024)
+    offer = _propose(root, files=[{"path": path, "role": "frozen input", "loss": "Cannot repeat the measurement."}
+                                  for path in (SNAP, SECOND)])
+    assert offer["ok"], offer
+    before = read_document(root, TASK)[release_state.KEY]
+    [original] = pr.candidates(root, lambda _: False)
+    files = {file["path"]: file for file in original["manual"]["files"]}
+    for path, file in files.items():
+        info = (store_dir / path).stat()
+        blocks = getattr(info, "st_blocks", None)
+        assert file["bytes"] == info.st_size
+        assert file["allocated_bytes"] == (None if blocks is None else blocks * 512)
+
+    regular_file = pr.regular_file
+
+    def allocation_only_changed(store, path, **kwargs):
+        info, why = regular_file(store, path, **kwargs)
+        if not why and path in (SNAP, SECOND):
+            info = SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino, st_size=info.st_size,
+                                   st_mtime_ns=info.st_mtime_ns, st_mode=info.st_mode)
+            if path == SNAP:
+                info.st_blocks = 0
+        return info, why
+
+    monkeypatch.setattr(pr, "regular_file", allocation_only_changed)
+    owner = _owner()
+    _preview(owner, root, root.parent, measure=False)
+    [row] = _manual(owner, root)
+    current = {file["path"]: file for file in row["manual"]["files"]}
+    assert current[SNAP]["allocated_bytes"] == 0 and current[SECOND]["allocated_bytes"] is None
+    assert row["bytes"] == sum(file["bytes"] for file in files.values())
+    [observed] = pr.candidates(root, lambda _: False)
+    assert observed["row"] == original["row"]
+    assert read_document(root, TASK)[release_state.KEY] == before
+    assert all("allocated_bytes" not in file for offer in before["offers"].values() for file in offer["files"])
+
+
 def test_cancel_no_accept_loss_an_ordinary_press_and_the_minds_free_never_release(finished):
     root, store_dir, _ = finished
     _propose(root)
@@ -436,6 +476,7 @@ def test_a_held_proposal_is_named_with_its_reason_and_offers_nothing(finished):
     owner = _ready(root)
     [row] = owner.items(root, owner.projection(root)["plan"], "excluded", 0, 500, None)["items"]
     assert row["cause"] == "review_custody_active" and row["availability"] == "none"
+    assert row.get("manual") is None
     assert owner.projection(root)["pool"]["manual"]["count"] == 0
 
 
