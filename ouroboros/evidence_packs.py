@@ -256,7 +256,7 @@ def _index_valid(path: pathlib.Path, tier: str, *, wait_sec: float = INDEX_WAIT_
     except sqlite3.Error as exc:
         if isinstance(exc, store.StoreOpenUnavailable):
             raise  # a failed identity probe gives neither a schema verdict nor a journal conversion decision
-        if store.busy(exc):
+        if store.busy(exc, exact=True):
             raise store.StoreBusy("evidence index validation busy", reason="contention") from exc
         if _damaged(exc) or isinstance(exc, sqlite3.OperationalError) and str(exc) in _UNUSABLE:
             return False
@@ -546,7 +546,7 @@ def _indexed_placements(root: pathlib.Path, query: str, params: tuple, *, blob_l
         raise  # its own reason (another lock tier above all) reaches the caller as it was
     except (store.StoreError, sqlite3.Error, OSError, ValueError) as exc:
         if exc is not hint_error:  # a failed hint alone leaves the resolved placements usable
-            reason = ("busy" if isinstance(exc, store.StoreBusy) or store.busy(exc) else
+            reason = ("busy" if isinstance(exc, store.StoreBusy) and exc.reason == "contention" or store.busy(exc, exact=True) else
                       "damaged" if _damaged(exc) or isinstance(exc, ValueError) else "unreadable")  # a ValueError: its own fault row
             raise EvidenceUnavailable(f"evidence_unavailable: the evidence index cannot answer now ({reason}); "
                                       "the address stays good", reason=reason) from exc
@@ -579,10 +579,12 @@ def _placements(root: pathlib.Path, *, sha256: str = "", kind: str = "", task_id
         else (_HANDLES_SQL, (task_id, CHECKPOINT)))
     try:
         indexed = _indexed_placements(root, query, params, blob_lookup=not handles, seek=seek)
-    except (EvidenceUnavailable, SidecarCorrupt):
+    except (EvidenceUnavailable, SidecarCorrupt) as exc:
         if not errors:
             raise
-        indexed = []
+        if not found:
+            raise errors[0] from exc  # the failed index fallback is part of this unresolved placement
+        return found
     known = {(pack, member.get("path")) for pack, member in found}
     found += [row for row in indexed if (row[0], row[1].get("path")) not in known]
     if found or not errors:
@@ -597,6 +599,23 @@ def _task_handles(root: pathlib.Path, task_id: str, rel_path: str = "") -> List[
 
 def _locate(root: pathlib.Path, *, seek: bool = False, **identity: str) -> Optional[Tuple[pathlib.Path, Dict[str, Any]]]:
     return next(iter(_placements(root, seek=seek, **identity)), None)
+
+
+@contextlib.contextmanager
+def _after_container_lookup(failure: Optional[BaseException]):
+    """Try an exact pack copy after a busy container but do not spend another lock wait.
+
+    If the alternate cannot answer either, the container is still unreadable now; keep the alternate's cause.
+    A read with no container contention reports the alternate's own error unchanged.
+    """
+    if not (isinstance(failure, EvidenceUnavailable) and failure.reason == "busy"):
+        yield
+        return
+    with store.acquisition_budget(0):
+        try:
+            yield
+        except (OSError, ValueError, store.StoreBusy) as exc:
+            raise EvidenceUnavailable(str(failure), reason="busy") from exc
 
 
 def read_position(root: Any, *, sha256: str = "", kind: str = "", task_id: str = "",
@@ -866,7 +885,6 @@ def _confined_handle(root: Any, task_id: str, rel_path: str, anchor: Any, *, inf
     Such retained sources use confined sidecars without granting store authority.
     """
     from ouroboros.confined_files import (
-        confined_directory,
         open_confined_file,
         physical_path,
         relative_parts,
@@ -902,7 +920,19 @@ def _confined_handle(root: Any, task_id: str, rel_path: str, anchor: Any, *, inf
     c_res, c_err = tsv.try_container_lookup(tsv.confined_container_handle, anchor, root, task_id, rel_path, info_only=info_only)
     if c_res is not None:
         return c_res
-    failure = c_err if isinstance(c_err, EvidenceUnavailable) else (failure or c_err)
+    with _after_container_lookup(c_err):
+        alternate = _confined_packed_handle(root, task_id, rel_path, anchor, spellings, info_only=info_only)
+    if alternate is not None:
+        return alternate
+    if failure := c_err if isinstance(c_err, EvidenceUnavailable) else (failure or c_err):
+        raise failure
+    if info_only:
+        return None
+    raise FileNotFoundError(str(loose))
+
+
+def _confined_packed_handle(root, task_id, rel_path, anchor, spellings, *, info_only):
+    from ouroboros.confined_files import confined_directory
     from ouroboros.task_custody import recorded_execution_drive
     from ouroboros.task_store import read_document
 
@@ -911,11 +941,7 @@ def _confined_handle(root: Any, task_id: str, rel_path: str, anchor: Any, *, inf
         if located is not None:
             return ({"size": int(located[1]["size"]), "sha256": located[1]["sha256"], "loose": False}
                     if info_only else member_bytes(*located, anchor=anchor))
-        if failure is not None:
-            raise failure
-        if info_only:
-            return None
-        raise FileNotFoundError(str(loose))
+        return None
     try:
         held = confined_directory(anchor, packs_dir(root).relative_to(anchor).parts)
         directory = held.__enter__()
@@ -948,11 +974,7 @@ def _confined_handle(root: Any, task_id: str, rel_path: str, anchor: Any, *, inf
                 raise min(errors, key=lambda item: item[0])[1]
         finally:
             held.__exit__(None, None, None)
-    if failure is not None:
-        raise failure
-    if info_only:
-        return None
-    raise FileNotFoundError(str(loose))
+    return None
 
 
 def handle_bytes(root: Any, task_id: str, rel_path: str, *, anchor: Any = None) -> bytes:
@@ -974,11 +996,11 @@ def handle_bytes(root: Any, task_id: str, rel_path: str, *, anchor: Any = None) 
     c_raw, c_err = tsv.try_container_lookup(tsv.container_handle_bytes, root, task_id, rel.as_posix())
     if c_raw is not None:
         return c_raw
+    with _after_container_lookup(c_err):
+        if (located := _locate(pathlib.Path(root), task_id=str(task_id), rel_path=rel.as_posix(), seek=True)) is not None:
+            return member_bytes(*located)
     failure = c_err if isinstance(c_err, EvidenceUnavailable) else (failure or c_err)
-    located = _locate(pathlib.Path(root), task_id=str(task_id), rel_path=rel.as_posix(), seek=True)
-    if located is None:
-        raise failure or FileNotFoundError(str(loose))
-    return member_bytes(*located)
+    raise failure or FileNotFoundError(str(loose))
 
 
 def handle_info(root: Any, task_id: str, rel_path: str, *, anchor: Any = None) -> Optional[Dict[str, Any]]:
@@ -1002,8 +1024,9 @@ def handle_info(root: Any, task_id: str, rel_path: str, *, anchor: Any = None) -
         if c_info is not None:
             return c_info
         failure = c_err if isinstance(c_err, EvidenceUnavailable) else (failure or c_err)
-        if (located := _locate(pathlib.Path(root), task_id=str(task_id), rel_path=rel.as_posix())) is not None:
-            return {"size": int(located[1]["size"]), "sha256": located[1]["sha256"], "loose": False}
+        with _after_container_lookup(c_err):
+            if (located := _locate(pathlib.Path(root), task_id=str(task_id), rel_path=rel.as_posix())) is not None:
+                return {"size": int(located[1]["size"]), "sha256": located[1]["sha256"], "loose": False}
     if failure is not None:
         raise failure
     return None
@@ -1072,8 +1095,9 @@ def has_packed_handle(root: Any, task_id: str, rel_path: str) -> bool:
     if rel.parts[:2] != CHECKPOINTS_REL.parts:
         return False
     c_info, c_err = tsv.try_container_lookup(tsv.container_handle_info, root, str(task_id), rel.as_posix())
-    if c_info is not None or _locate(pathlib.Path(root), task_id=str(task_id), rel_path=rel.as_posix()) is not None:
-        return True
+    with _after_container_lookup(c_err):
+        if c_info is not None or _locate(pathlib.Path(root), task_id=str(task_id), rel_path=rel.as_posix()) is not None:
+            return True
     if c_err is not None:
         raise c_err
     return False
@@ -1093,8 +1117,9 @@ def materialize_handle(root: Any, task_id: str, rel_path: str) -> Optional[pathl
     if c_info is not None:
         raw, c_err = tsv.try_container_lookup(tsv.container_handle_bytes, root, str(task_id), rel.as_posix())
         sha = c_info["sha256"]
-    if raw is None and (located := _locate(pathlib.Path(root), task_id=str(task_id), rel_path=rel.as_posix(), seek=True)) is not None:
-        raw, sha = member_bytes(*located), located[1]["sha256"]
+    with _after_container_lookup(c_err):
+        if raw is None and (located := _locate(pathlib.Path(root), task_id=str(task_id), rel_path=rel.as_posix(), seek=True)) is not None:
+            raw, sha = member_bytes(*located), located[1]["sha256"]
     if raw is None or sha is None:
         if c_err is not None:
             raise c_err

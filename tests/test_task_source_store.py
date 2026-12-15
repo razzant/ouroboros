@@ -567,6 +567,78 @@ def test_a_refused_checkpoint_write_is_satisfied_only_when_its_exact_bytes_are_a
     assert artifacts.read_actor_source_bytes(data, tid, held_ref) == held
 
 
+def test_immediate_checkpoint_readback_keeps_the_hard_pack_refusal(tmp_path, monkeypatch):
+    from ouroboros import store
+
+    tid, fields = "task-refused-pack", dict(category="context_checkpoints", source_id="r", data=b"{}",
+                                           extension="json")
+    ref = artifacts.store_actor_source_bytes(tmp_path, tid, **fields)
+    lock = tss.ContainerLockBusy("synthetic write lock")
+    hard = store.StoreBusy("synthetic pack index cannot be inspected", reason="uninspectable")
+
+    def refuse_write(*args, **kwargs):
+        raise lock
+
+    def refuse_read(*args, **kwargs):
+        raise tss.ContainerLockBusy("synthetic read lock")
+
+    def refuse_pack(*args, **kwargs):
+        assert kwargs["rel_path"] == ref["path"] and store.bounded_wait(10) == 0
+        raise hard
+
+    monkeypatch.setattr(tss, "put_source", refuse_write)
+    monkeypatch.setattr(tss, "_ro_conn", refuse_read)
+    monkeypatch.setattr(evidence_packs, "_locate", refuse_pack)
+    with pytest.raises(tss.ContainerLockBusy) as caught:
+        artifacts.store_actor_source_bytes(tmp_path, tid, **fields)
+    assert caught.value is lock and isinstance(caught.value.__cause__, evidence_packs.EvidenceUnavailable)
+    assert caught.value.__cause__.__cause__ is hard
+
+
+@pytest.mark.parametrize(("kind", "exact", "waits"), [
+    ("container", False, [0]), ("sqlite", False, [0]), ("sqlite", True, [0]), ("race", True, [10, 10]),
+])
+def test_checkpoint_promotion_confirms_only_its_exact_parent_without_another_lock_wait(
+        tmp_path, monkeypatch, kind, exact, waits):
+    from ouroboros import source_retention, store
+
+    parent, child, tid = tmp_path / "parent", tmp_path / "child", "task-promote-source"
+    fields = dict(category="context_checkpoints", source_id="short", data=b"{}", extension="json")
+    ref = artifacts.store_actor_source_bytes(child, tid, **fields)
+    if exact and kind != "race":
+        artifacts.store_actor_source_bytes(parent, tid, loose=True, **fields)
+    before = {"promoted_source_handle_count": 0}
+    walk = source_retention.RetentionWalk(parent, child, before)
+    node = {"ref": ref, "task_id": tid}
+    blocked = {"container": tss.ContainerLockBusy("source lock refused"),
+               "sqlite": sqlite3.OperationalError("database is locked"),
+               "race": PermissionError("Windows sharing violation")}[kind]
+    observed, real_handle = [], evidence_packs.handle_bytes
+
+    def refuse_write(*args, **kwargs):
+        raise blocked
+
+    def readback(root, task, path, **kwargs):
+        assert (Path(root), task, path) == (parent, tid, ref["path"]), "a child copy proves nothing about the parent"
+        observed.append(store.bounded_wait(10))
+        try:
+            return real_handle(root, task, path, **kwargs)
+        except FileNotFoundError:
+            if kind == "race" and len(observed) == 1:
+                artifacts.store_actor_source_bytes(parent, task, loose=True, **fields)  # another publisher won
+            raise
+
+    monkeypatch.setattr(tss, "put_source", refuse_write)
+    monkeypatch.setattr(evidence_packs, "handle_bytes", readback)
+    if exact:
+        assert walk._source(node, fields["data"]) == ref and before["promoted_source_handle_count"] == 1
+    else:
+        with pytest.raises(tss.ContainerLockBusy if kind == "container" else evidence_packs.EvidenceUnavailable):
+            walk._source(node, fields["data"])
+        assert before["promoted_source_handle_count"] == 0
+    assert observed == waits
+
+
 @pytest.mark.skipif(os.name == "nt", reason="the native open's inode stat is POSIX-only")
 @pytest.mark.parametrize("existing", ["loose", "packed", "wrong", "missing"])
 def test_checkpoint_save_can_reuse_only_exact_bytes_after_open_stat_refusal(tmp_path, monkeypatch, existing):

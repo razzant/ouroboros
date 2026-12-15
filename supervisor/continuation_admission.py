@@ -271,7 +271,7 @@ def _durable_admission(parent: Dict[str, Any], child: Dict[str, Any], predecesso
     return admission
 
 
-def continuation_ancestry(drive_root: Any, task_id: str, gaps: Optional[list] = None) -> tuple[str, ...]:
+def continuation_ancestry(drive_root: Any, task_id: str, gaps: Optional[list] = None, *, on_read_error=None) -> tuple[str, ...]:
     """``task_id`` and the roots it continues, nearest first: what an account that follows a Continue chain reads.
 
     Backward only, to the origin: one stored result an episode, never a look at any other root, no family bound
@@ -309,7 +309,9 @@ def continuation_ancestry(drive_root: Any, task_id: str, gaps: Optional[list] = 
                 break
             chain.append(predecessor)
             row = parent
-    except Exception:
+    except Exception as exc:
+        if on_read_error is not None:
+            on_read_error(exc)
         log.debug("Continue ancestry of %s ends at %s", task_id, chain[-1], exc_info=True)
         if gaps is not None:
             gaps.append(chain[-1])
