@@ -1230,8 +1230,12 @@ OFFER_LINES = r"""id => {
     const body = offer.querySelector('.voice-offer-text'), words = offer.querySelector('.voice-offer-words');
     const room = area.closest('.project-panel') || document.getElementById('page-chat');
     const range = document.createRange(), seen = body.getBoundingClientRect();
-    const left = seen.left + body.clientLeft;
-    const right = left + body.clientWidth;
+    // WebKit may omit a left scrollbar from clientLeft. Measure the unpadded inline span independently of the words.
+    const ruler = document.createElement('div');
+    ruler.style.height = '0px';
+    body.append(ruler);
+    const {left, right} = ruler.getBoundingClientRect();
+    ruler.remove();
     const text = words.firstChild;
     const lines = new Map();
     for (const token of text.data.matchAll(/\S+/gu)) {
