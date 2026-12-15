@@ -631,6 +631,51 @@ def test_a_real_remote_operation_consumes_its_exact_decision_and_a_closed_one_is
     assert dead.status_code == 409
 
 
+@pytest.mark.parametrize("off_at", ["source", "catalog"])
+def test_a_sibling_disabling_auto_continue_keeps_the_reviewer_waiting(env, monkeypatch, off_at):
+    """Another seat can drain this reviewer's command before or during an availability read."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    wait = review_operation._OperationWait(task={"id": TASK, "model_wait_owner_id": "panel"},
+        drive_root=env.root, event_queue=env.events, worker_slot_held=False)
+    role = "reviewer:one"
+    requests = []
+    put, catalog = env.events.put, env.model.claudexor_model_catalog
+    env.model.ready.set()
+
+    def turn_off():
+        [wait_id] = wait.waits
+        action = {"action": "auto_continue", "auto_continue": False, "request_id": "off"}
+        wait.mutate_row(wait_id, lambda row: {**row, "pending_action": action})
+        sibling.submit(wait._drain_controls).result(timeout=10)
+        assert wait.read_rows()[wait_id]["applied_request_id"] == "off"
+
+    def report(event):
+        put(event)
+        if off_at == "source" and event.get("credential_harness") and event.get("state") == "waiting" and event["auto_continue"]:
+            turn_off()
+
+    def observe(*args, **kwargs):
+        requests.append(args)
+        if off_at == "catalog":
+            turn_off()
+        return catalog(*args, **kwargs)
+
+    class StopAfterOnePoll(threading.Event):
+        def wait(self, timeout=None):
+            self.set()  # reaching the idle wait means no retry was dispatched
+
+    monkeypatch.setattr(env.events, "put", report)
+    monkeypatch.setattr(env.model, "claudexor_model_catalog", observe)
+    with ThreadPoolExecutor(max_workers=1) as sibling, pytest.raises(model_wait.ModelWaitInterrupted) as stopped:
+        wait.wait(env.model, _quota_error(role), {"model": MODEL, "model_role": role}, StopAfterOnePoll())
+    assert stopped.value.control_reason == "caller_cancelled"
+    assert len(requests) == (1 if off_at == "catalog" else 0)
+    [stored] = wait.read_rows().values()
+    assert stored["resolution"] == "caller_cancelled" and stored["auto_continue"] is False
+    assert stored["applied_request_id"] == "off"
+
+
 @pytest.mark.parametrize("initial", [False, True])
 @pytest.mark.parametrize("withdrawn", [False, True])
 def test_a_review_toggle_takes_effect_only_with_its_own_receipt(env, monkeypatch, initial, withdrawn):
