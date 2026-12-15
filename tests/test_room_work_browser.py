@@ -717,7 +717,10 @@ def press_pill_once(page, passage, *, offline=False):
     passage.evaluate("el => el.scrollIntoView({block:'center'})")
     settle_frames(page)
     expect(pill.locator(".chat-question-nav-count")).to_have_text("3")
-    pill.click()
+    if offline:
+        pill.press("Enter")
+    else:
+        pill.click()
     row = page.locator(f"#chat-messages :is(.owner-action, {CATALOG_CARD}):focus-within")
     task_id = row.evaluate("el => el.dataset.ownerAction || el.dataset.taskId")
     if task_id == "catalog":
@@ -729,6 +732,9 @@ def press_pill_once(page, passage, *, offline=False):
             expect(section).to_be_focused()
             expect(section).to_have_attribute("aria-label", "Model access")
             capture(page, "native-wait-disconnected")
+            expect(section).to_have_css("outline-style", "solid")
+            expect(section).to_have_css("outline-width", "2px")
+            expect(section).to_have_css("outline-offset", "2px")
         else:
             expect(wait).not_to_have_attribute("inert", "")
             expect(wait).to_be_focused()
