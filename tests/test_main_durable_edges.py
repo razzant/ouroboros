@@ -56,13 +56,13 @@ def _consume_payload(root, payload, pattern):
     import shutil
     from tests.group_run import run_in_group
     path = root / 'main-consumer-history.json'
-    path.write_text(json.dumps(payload))
+    path.write_text(json.dumps(payload), encoding="utf-8")
     node = shutil.which('node')
     assert node, 'Node is required for the actual Main consumer regression'
     result = run_in_group([node, '--test', '--test-force-exit', f'--test-name-pattern={pattern}', 'web/tests/main_durable_edges.test.js'],
         cwd=pathlib.Path(__file__).resolve().parents[1], env={**os.environ, 'MAIN_REVIEW_HISTORY_PAYLOAD': str(path)},
         timeout=30)
-    (root / 'consumer.log').write_text(result.stdout + result.stderr)
+    (root / 'consumer.log').write_text(result.stdout + result.stderr, encoding="utf-8")
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -244,21 +244,28 @@ def test_child_wait_projects_real_owner_and_control_without_expanding_census(gat
             'model': 'claudexor::codex=test-model', 'source': 'codex', 'credential_harness': 'codex',
             'credential_profile_id': 'test-profile', 'auto_continue': True, 'requires_owner_action': True,
             'worker_slot_held': True}
+    # Sign-in and timed recovery have different controls. The second wait has no
+    # proven alternative account, so its watched route still needs the owner.
+    quota = {**wait, 'wait_id': 'quota', 'revision': 4, 'reason': 'quota', 'credential_profile_id': ''}
     mutate_wait(gateway.root, 'child', 'login', lambda _: wait)
+    mutate_wait(gateway.root, 'child', 'quota', lambda _: quota)
     ctx = SimpleNamespace(DRIVE_ROOT=gateway.root, RUNNING=gateway.running, append_jsonl=append_jsonl,
                           bridge=SimpleNamespace(push_log=lambda *_a, **_kw: None))
     handle_task_model_wait({'type': 'task_model_wait', 'task_id': 'child', **wait}, ctx)
+    handle_task_model_wait({'type': 'task_model_wait', 'task_id': 'child', **quota}, ctx)
     payload = _state(gateway)
     assert {row['activity_id'] for row in payload['active_chat_activities']} == {'root'}
     [attention] = payload['main_attention']
     assert attention['task_id'] == 'child' and attention['root_task_id'] == 'root'
-    assert attention['project_id'] == project['id'] and attention['model_waits'] == {'login': wait}
+    assert attention['project_id'] == project['id'] and attention['model_waits'] == {'login': wait, 'quota': quota}
     _consume_payload(gateway.root, payload, 'Main child wait')
-    reply = _decide(gateway.root, {'request_id': 'child-auto-off', 'decision_id': 'model_wait:child:login',
-                                 'revision': 3, 'action': 'auto_continue', 'auto_continue': False})
+    reply = _decide(gateway.root, {'request_id': 'child-auto-off', 'decision_id': 'model_wait:child:quota',
+                                 'revision': quota['revision'], 'action': 'auto_continue', 'auto_continue': False})
     assert reply.status_code == 202, reply.body
     [entry] = drain_owner_entries(gateway.root, 'child', kinds={KIND_MODEL_WAIT})
-    assert json.loads(entry['text'])['auto_continue'] is False
+    control = json.loads(entry['text'])
+    assert (control['wait_id'], control['task_attempt'], control['request_id']) == ('quota', 3, 'child-auto-off')
+    assert control['auto_continue'] is False
     assert not drain_owner_entries(gateway.root, 'root', kinds={KIND_MODEL_WAIT})
 
 

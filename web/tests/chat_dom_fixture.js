@@ -100,9 +100,9 @@ export class ElementStub {
             }
             stack.at(-1).appendChild(node);
             if (node.id) this.ownerDocument.byId.set(node.id, node);
-            // Card templates stay flat in this stub. A media figure needs its
-            // real descendants: its actions are bound to that item, not the bubble.
-            if ((stack.length > 1 || node.tagName === 'FIGURE') && !/\/\s*$/.test(attrs)
+            // Keep figures and labels intact: actions belong to the media item,
+            // and hiding a checkbox label must not hide the whole wait row.
+            if ((stack.length > 1 || ['FIGURE', 'LABEL'].includes(node.tagName)) && !/\/\s*$/.test(attrs)
                 && !['AREA', 'BASE', 'BR', 'COL', 'EMBED', 'HR', 'IMG', 'INPUT', 'LINK', 'META',
                     'PARAM', 'SOURCE', 'TRACK', 'WBR'].includes(node.tagName)) stack.push(node);
         }
