@@ -99,8 +99,7 @@ def _fallback_rows(source, model, slot=None):
 def _run_cross_model_fallback_chain(
     *, llm, ctx, tools, messages, active_model, active_use_local, tool_schemas,
     active_effort, max_retries, drive_logs, task_id, round_idx, event_queue,
-    accumulated_usage, task_type, emit_progress, context_fit_plan,
-    active_context_mode,
+    accumulated_usage, task_type, emit_progress, context_fit_plan, active_context_mode,
 ) -> tuple:
     """Try the configured routes other than the acting binding ahead of any further wait. An eligible unknown
     outcome moves on with facts-only recovery input (a real, possibly charged generation); an ineligible

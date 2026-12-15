@@ -42,7 +42,10 @@ def public_model_name(value: Any) -> str:
 def _request_answer(arguments: Any) -> str:
     """The literal answer of one completion request, given as its arguments or their JSON text."""
     if isinstance(arguments, str):
-        if not arguments.lstrip().startswith("{"):
+        from ouroboros.observability import strip_protocol_fence  # a fenced request is still the request
+
+        arguments = strip_protocol_fence(arguments)
+        if not arguments.startswith("{"):
             return ""
         try:
             arguments = json.loads(arguments)

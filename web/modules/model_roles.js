@@ -74,8 +74,7 @@ export const MAIN_FOLLOW_NOTE = 'Running work that follows Main switches at its 
  *  `askUltrafast` is the question before Main's draft takes Ultrafast, which only Main's page offers. A host that
  *  supplies the sources and the general catalog (setup's draft discovery) reads them again with
  *  `readHostCatalog({ sources, catalog })` when a row's Read again finds one of them failed. `accounts: false`: a host
- *  that stores a route alone (Auto in Main) offers no account to pin; `autoSources`: which of its
- *  routes this editor holds, offering that route's sources alone (autoSourceGroups); '' for every other host. */
+ *  that stores a route alone (Auto in Main) offers no account to pin; `autoSources`: which of its routes this editor holds, offering that route's sources alone (autoSourceGroups); '' for every other host. */
 export function createModelRolesEditor({ hostId, store = claudexorStatus,
     doc = () => document, onChange = () => {}, catalogFetch = fetchJson, supportsScopes, legacyCatalog = () => modelCatalog.catalog(), readApiCatalog = null, apiCatalogAllowed = () => true, showContext = true, accounts: pinsAccounts = true, autoSources = '', mainNote = false, only = null,
     tierStore = modelCatalog, askUltrafast = confirmMainUltrafast, localSlot = () => false, readHostCatalog = null, responseHold = null, onOptionsMoved = () => {} } = {}) {

@@ -506,10 +506,12 @@ def staged_selection(ctx: Any, checked: dict, *, source: str, reply_later: bool)
     from copy import deepcopy
 
     from ouroboros import mermaid_check, mermaid_repair
+    from ouroboros.reply_model import note_answer_call
 
     staged = {**checked, "source": source, "reply_later": reply_later,
               **({"_staged_by": by} if type(by := getattr(ctx, "authoring_attempt", None)) is int else {}),
               "observation": deepcopy(getattr(ctx, "_completion_observation", {}))}
+    note_answer_call(ctx, "literal", "")  # this reply wrote the literal, also when a later start consumes it
     if (source == "finish_task" and mermaid_check.names_mermaid(checked.get("answer"))
             and not fixed_arguments(ctx, source, {"answer"}) and (route := mermaid_repair.authoring_route(ctx))):
         staged["_answer_route"] = route

@@ -382,24 +382,9 @@ def test_an_answer_that_followed_main_has_no_auto_basis(tmp_path):
     assert "reply_basis" not in event["progress_meta"]
 
 
-def test_an_answer_auto_chose_the_model_for_says_so_live_stored_and_redelivered(room):
-    """CLIENT_CONTRACT basis ``auto`` on the answer itself: ``reply_basis`` beside ``reply_model``."""
-    usage = _two_authors(room.root)
-    lead = {"source": "auto", "model": "gpt-6.2-astra", "use_local": False}
-    event = _final(room.root, usage, "The answer.", metadata={"lead": lead})
-    assert event["progress_meta"]["reply_basis"] == "auto"
-    _send(event)
-    [live] = [frame for frame in room.frames if frame.get("content") == "The answer."]
-    rows = {row["text"]: row for row in room.history()}
-    assert live["reply_basis"] == rows["The answer."]["reply_basis"] == "auto"
-    assert not validate_ingress(live, ChatOutbound) and not validate_ingress(rows["The answer."], ChatHistoryMessage)
-    stored = {"result": "The answer.", **terminal_result_fields(usage)}
-    again = build_completed_result_event(room.root, {"id": "t1", "chat_id": 1}, "t1", stored)
-    assert again["progress_meta"]["reply_basis"] == "auto"
+def test_a_fenced_completion_request_still_names_its_literal_answer():
+    from ouroboros.reply_model import _digest, reply_attribution
 
-
-def test_an_answer_that_followed_main_has_no_auto_basis(tmp_path):
-    usage = {**_accepted(_call(_ctx(tmp_path), _say("Words."), reported_model="writer")), "terminal_origin": "model_final"}
-    event = _final(tmp_path, usage, "Words.", metadata={"lead": {"source": "main"}})
-    assert event["progress_meta"]["reply_model"] == "writer"
-    assert "reply_basis" not in event["progress_meta"]
+    body = '```json\n{"delivery_control": {"action": "finish"}, "answer": "Fenced words."}\n```'
+    fields = reply_attribution({"content": body}, {})
+    assert _digest("Fenced words.") in fields["answer_digests"]

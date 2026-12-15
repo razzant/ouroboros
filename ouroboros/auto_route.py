@@ -132,6 +132,16 @@ def _evaluator_route(value: Any) -> Tuple[str, str]:
                          "<vendor>/<model> on OpenRouter, <provider>::<model> or <provider>@<connection>::<model>.") from None
 
 
+def auto_route_body_error(body: dict) -> str:
+    """Canonicalize a settings save's Auto value in place; ``''``, else what is wrong with it."""
+    if AUTO_ROUTE_KEY in body:
+        try:
+            body[AUTO_ROUTE_KEY] = normalize_auto_route(body[AUTO_ROUTE_KEY])[1]
+        except ValueError as exc:
+            return str(exc)
+    return ""
+
+
 def normalize_auto_route(raw: Any) -> Tuple[dict, str]:
     """``(object, canonical JSON text)`` of the setting; ``ValueError`` says what is wrong. Blank means off."""
     if isinstance(raw, str):
