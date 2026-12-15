@@ -68,63 +68,111 @@ def _open_files(page, task_id):
     return files
 
 
-def _check_files_overview(files, hidden_label, export_name):
-    # One layout sample: independent viewport waits can report different scroll positions.
-    measured = files.evaluate("""(files, [hiddenLabel, exportName]) => {
-        // Viewport-space boxes throughout, including the inner timeline and outer feed.
-        const clip = {left: 0, top: 0, right: innerWidth, bottom: innerHeight};
-        for (let node = files.parentElement; node && node !== document.documentElement; node = node.parentElement) {
-            const style = getComputedStyle(node);
-            if (style.overflowX === 'visible' && style.overflowY === 'visible') continue;
-            const r = node.getBoundingClientRect();
-            // client{Left,Top,Width,Height} are layout sizes, not zoomed DOMRect sizes.
-            const sx = r.width / (node.offsetWidth || 1), sy = r.height / (node.offsetHeight || 1);
-            const left = r.left + node.clientLeft * sx, top = r.top + node.clientTop * sy;
-            if (style.overflowX !== 'visible') {
-                clip.left = Math.max(clip.left, left);
-                clip.right = Math.min(clip.right, left + node.clientWidth * sx);
-            }
-            if (style.overflowY !== 'visible') {
-                clip.top = Math.max(clip.top, top);
-                clip.bottom = Math.min(clip.bottom, top + node.clientHeight * sy);
-            }
-        }
-        const inspect = (node, text = false) => {
-            if (!node || getComputedStyle(node).visibility !== 'visible') return [];
-            let rects = [node.getBoundingClientRect()];
-            if (text) {
-                const range = document.createRange();
-                range.selectNodeContents(node);
-                rects = [...range.getClientRects()];
-            }
-            return rects.map(rect => {
-                const l = Math.max(rect.left, clip.left), t = Math.max(rect.top, clip.top);
-                const w = Math.max(0, Math.min(rect.right, clip.right) - l);
-                const h = Math.max(0, Math.min(rect.bottom, clip.bottom) - t);
-                const ratio = rect.width && rect.height ? w * h / (rect.width * rect.height) : 0;
-                // Check the row's inside edges, and each text line where the ink actually lies.
-                // Hit-testing also catches a covering control that intersection geometry misses.
-                const points = text ? [[.1, .5], [.5, .5], [.9, .5]]
-                    : [[.5, .02], [.02, .5], [.5, .5], [.98, .5], [.5, .98]];
-                const blocked = ratio ? points.flatMap(([x, y]) => {
-                    const hit = document.elementFromPoint(l + x * w, t + y * h);
-                    return node.contains(hit) ? [] : [hit?.getAttribute('class') || hit?.tagName || 'outside'];
-                }) : ['clipped'];
-                return {rect: rect.toJSON(), ratio, blocked};
-            });
+_FILES_GEOMETRY = """async (target, [place, hiddenLabel, exportName]) => {
+    const timeline = target.closest('[data-live-timeline]'), feed = timeline.closest('#chat-messages');
+    const {readBand} = await import('/modules/project_read_state.js');
+    const room = feed.closest('#page-chat');
+    const band = () => readBand(feed, room.querySelector('.chat-page-header'), room.querySelector('#chat-input-area'));
+    const px = value => parseFloat(value) || 0;
+    const port = node => {
+        const rect = node.getBoundingClientRect();
+        // Client/offset sizes are in layout CSS pixels, DOMRect is in viewport pixels at 110%.
+        const sx = rect.width / (node.offsetWidth || 1), sy = rect.height / (node.offsetHeight || 1);
+        const left = rect.left + node.clientLeft * sx, top = rect.top + node.clientTop * sy;
+        return {left, top, right: left + node.clientWidth * sx, bottom: top + node.clientHeight * sy, sy};
+    };
+    const scroller = node => {
+        const css = getComputedStyle(node), box = port(node), rect = node.getBoundingClientRect();
+        const mask = css.maskImage || css.webkitMaskImage || 'none';
+        const above = node.hasAttribute('data-scroll-above'), below = node.hasAttribute('data-scroll-below');
+        const token = name => px(css.getPropertyValue('--scroll-fade-' + name));
+        const inset = above ? Math.min(node.offsetHeight, token('top-clear')) : 0;
+        const depth = Math.min(token('edge'), (node.offsetHeight - inset) * token('limit')) * box.sy;
+        // The gradient is drawn on the border box, not the scrollport. At a settled edge
+        // the corresponding fade is absent. Focus can also turn the computed mask off.
+        return {box, mask, above, below, scroll: node.scrollTop, max: node.scrollHeight - node.clientHeight,
+            fadeTop: mask !== 'none' && above ? rect.top + inset * box.sy + depth : null,
+            fadeBottom: mask !== 'none' && below ? rect.bottom - depth : null};
+    };
+    const snapshot = () => ({target: target.getBoundingClientRect().toJSON(), band: band(),
+        timeline: scroller(timeline), feed: scroller(feed),
+        order: [timeline, feed].map(box => [...box.children].map(node => ({key: node.dataset.liveLineKey
+            || node.dataset.historyId || node.dataset.taskId || node.className, top: node.getBoundingClientRect().top})))});
+    if (place) {
+        // This is download coverage, not a wheel-gesture test. Center the same target in each
+        // actual scrollport in turn. Clamping can leave it at an end without a fade on that side.
+        const center = (node, pane) => {
+            const {top, bottom} = target.getBoundingClientRect();
+            node.scrollTo({top: node.scrollTop + (top + bottom - pane.top - pane.bottom) / (2 * port(node).sy),
+                behavior: 'instant'});
         };
-        const rows = [...files.querySelectorAll(':scope > .chat-live-line-body > .md-li')];
-        const title = files.querySelector(':scope > .chat-live-line-head > .chat-live-line-title');
-        return {clip, row: inspect(files),
-                title: title?.textContent === 'Files' ? inspect(title, true) : [],
-                overflow: inspect(rows.find(node => node.textContent.trim() === hiddenLabel), true),
-                ...(exportName ? {export: inspect(rows.find(node => node.textContent.includes(exportName)), true)} : {})};
-    }""", [hidden_label, export_name])
-    for name, fragments in measured.items():
-        if name == "clip":
-            continue
-        minimum = 0.98 if name == "row" else 0.95
-        assert fragments and all(part["ratio"] >= minimum and not part["blocked"] for part in fragments), measured
+        const before = snapshot();
+        center(timeline, port(timeline));
+        await new Promise(requestAnimationFrame);
+        center(feed, band());
+        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+        return {before, after: snapshot()};
+    }
+
+    // One layout sample: the clip, live fades, hit testing and all ink use the same coordinates.
+    const current = snapshot();
+    const clip = {left: 0, top: Math.max(0, current.band.top), right: innerWidth,
+        bottom: Math.min(innerHeight, current.band.bottom)};
+    for (let node = target.parentElement; node && node !== document.documentElement; node = node.parentElement) {
+        const css = getComputedStyle(node), box = port(node);
+        if (css.overflowX !== 'visible') {
+            clip.left = Math.max(clip.left, box.left);
+            clip.right = Math.min(clip.right, box.right);
+        }
+        if (css.overflowY !== 'visible') {
+            clip.top = Math.max(clip.top, box.top);
+            clip.bottom = Math.min(clip.bottom, box.bottom);
+        }
+    }
+    const faded = rect => [current.timeline, current.feed].some(({fadeTop, fadeBottom}) =>
+        (fadeTop !== null && rect.top < fadeTop - .5) || (fadeBottom !== null && rect.bottom > fadeBottom + .5));
+    const inspect = (node, text = true) => {
+        if (!node || getComputedStyle(node).visibility !== 'visible') return [];
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const rects = text ? [...range.getClientRects()].filter(r => r.width && r.height) : [node.getBoundingClientRect()];
+        return rects.map(rect => {
+            const l = Math.max(rect.left, clip.left), t = Math.max(rect.top, clip.top);
+            const w = Math.max(0, Math.min(rect.right, clip.right) - l);
+            const h = Math.max(0, Math.min(rect.bottom, clip.bottom) - t);
+            const ratio = rect.width && rect.height ? w * h / (rect.width * rect.height) : 0;
+            const points = text ? [[.1, .5], [.5, .5], [.9, .5]]
+                : [[.5, .02], [.02, .5], [.5, .5], [.98, .5], [.5, .98]];
+            const blocked = ratio ? points.flatMap(([x, y]) => {
+                const hit = document.elementFromPoint(l + x * w, t + y * h);
+                return node.contains(hit) ? [] : [hit?.getAttribute('class') || hit?.tagName || 'outside'];
+            }) : ['clipped'];
+            return {rect: rect.toJSON(), ratio, blocked, faded: text && faded(rect)};
+        });
+    };
+    const rows = [...target.querySelectorAll(':scope > .chat-live-line-body > .md-li')];
+    const title = target.querySelector(':scope > .chat-live-line-head > .chat-live-line-title');
+    const fragments = hiddenLabel ? {row: inspect(target, false),
+        title: title?.textContent === 'Files' ? inspect(title) : [],
+        overflow: inspect(rows.find(node => node.textContent.trim() === hiddenLabel)),
+        ...(exportName ? {export: inspect(rows.find(node => node.textContent.includes(exportName)))} : {})}
+        : {text: inspect(target)};
+    return {...current, clip, fragments};
+}"""
+
+
+def _show_files_in_read_band(page, target, out, prefix, *, hidden_label=None, export_name=None):
+    trace = {}
+    try:
+        trace["position"] = target.evaluate(_FILES_GEOMETRY, [True, None, None])
+        page.screenshot(path=str(out / f"{prefix}.png"), animations="disabled")
+        trace["read"] = target.evaluate(_FILES_GEOMETRY, [False, hidden_label, export_name])
+        for name, fragments in trace["read"]["fragments"].items():
+            minimum = 0.98 if name == "row" else 0.95
+            assert fragments and all(part["ratio"] >= minimum and not part["blocked"] and not part["faded"]
+                                     for part in fragments), (name, trace["read"])
+    finally:
+        (out / f"{prefix}-scroll.json").write_text(json.dumps(trace), encoding="utf-8")
 
 
 @pytest.mark.parametrize("theme", ["light", "dark"])
@@ -231,6 +279,7 @@ def test_startup_history_download_survives_real_chat_reload(subscription_ui, tmp
     page.add_init_script("addEventListener('DOMContentLoaded', () => { document.documentElement.style.zoom = '1.1'; }, {once: true})")
     mounted, frames, sender, client = _files_ui(subscription_ui, root, monkeypatch, theme, task_id,
                                                 viewport=(1000, 681))
+    expect(page.locator("#chat-messages")).to_have_attribute("data-history-hydrated", "true")
     workspace.mkdir()
     (workspace / "answer.txt").write_text("Another task now writes here.", encoding="utf-8")
     base = headless.task_artifacts_dir(root, task_id)
@@ -321,6 +370,17 @@ def test_startup_history_download_survives_real_chat_reload(subscription_ui, tmp
         relpath = member.relative_to(base).as_posix()
         assert historic[relpath]["sha256"] == sha256(data).hexdigest()
 
+    # Hold the actual read, not its debounce timer and not a substitute history response.
+    # A completion can start a read while the live card is being inspected or clicked.
+    history_pattern = "**/api/chat/history**"
+    held = []
+
+    def hold_history(route):
+        held.append(route)
+
+    page.route(history_pattern, hold_history)
+    saved_reply = page.locator(f'#chat-messages .chat-bubble[data-task-id="{task_id}"][data-history-id]').filter(
+        has=page.get_by_text(reply, exact=True))
     message_bus.send_with_budget(1, "Restoring saved files.", is_progress=True, task_id=task_id, narration=True)
     sent = _push(mounted, frames)
     turn = {"id": task_id, "chat_id": 1}
@@ -382,16 +442,11 @@ def test_startup_history_download_survives_real_chat_reload(subscription_ui, tmp
         expect(link).to_have_attribute("href", f"/api/tasks/{task_id}/artifacts/{archive.name}")
         expect(link.locator("xpath=..")).to_contain_text("earlier capture, checked on download")
 
-        files.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
-        page.evaluate(FRAMES)
-        page.screenshot(path=str(out / f"{prefix}.png"), animations="disabled")
-        _check_files_overview(files, hidden_label, export_name if export_fails else None)
-        link.scroll_into_view_if_needed()
-        page.evaluate(FRAMES)
+        _show_files_in_read_band(page, files, out, prefix, hidden_label=hidden_label,
+                                 export_name=export_name if export_fails else None)
         expect(gap).to_be_in_viewport(ratio=0.95)
         expect(link).to_be_in_viewport(ratio=0.95)
         expect(missing_row).to_be_in_viewport(ratio=0.95)
-        page.screenshot(path=str(out / f"{prefix}-links.png"), animations="disabled")
 
         with page.expect_download() as download:
             link.click()
@@ -401,12 +456,24 @@ def test_startup_history_download_survives_real_chat_reload(subscription_ui, tmp
         assert manifest_response.status == 200 and manifest_response.body() == original_manifest
         return files
 
-    check("live")
+    try:
+        check("live")
+        assert saved_reply.count() == 0, "the WS reply has not yet been adopted by saved history"
+    finally:
+        page.unroute(history_pattern, hold_history)
+        for route in held:
+            route.fallback()
+    # A received HTTP response is not enough: replay stamps this exact live bubble
+    # only when applying the canonical row. It draws the affected cards in the same batch.
+    expect(saved_reply).to_have_count(1)
+    saved_id = saved_reply.get_attribute("data-history-id")
+    assert saved_id
+    check("synced")
     ui = subscription_ui
     ui["errors"].watch(page)
     page.reload(wait_until="domcontentloaded")
     page.wait_for_function("() => window.__ouroWs?.ws?.readyState === WebSocket.OPEN")
-    page.get_by_text(reply, exact=True).wait_for()
+    expect(saved_reply).to_have_attribute("data-history-id", saved_id)
     files = check("replay")
     (broken, before), (intact, intact_bytes) = versions
     broken.write_bytes(bytes([before[0] ^ 1]) + before[1:])  # stat still agrees; the digest does not
@@ -418,21 +485,17 @@ def test_startup_history_download_survives_real_chat_reload(subscription_ui, tmp
     summary = disclosure.locator("summary")
     expect(summary).to_have_text("Files from earlier captures")
     expect(disclosure.locator("[download]").first).to_be_hidden()
-    summary.scroll_into_view_if_needed()
-    page.evaluate(FRAMES)
-    expect(summary).to_be_in_viewport(ratio=0.95)
     prefix = f"earlier-files-{engine}-{theme}-{case}-members"
-    page.screenshot(path=str(out / f"{prefix}-closed.png"), animations="disabled")
+    _show_files_in_read_band(page, summary, out, f"{prefix}-closed")
+    expect(summary).to_be_in_viewport(ratio=0.95)
     summary.press("Enter")
     relpath = intact.relative_to(base).as_posix()
     member_link = disclosure.get_by_role("link", name=relpath, exact=True)
     expect(member_link).to_be_visible()
     expect(member_link).to_have_attribute("href", f"/api/tasks/{task_id}/artifacts/{intact.name}?relpath={quote(relpath, safe='')}")
     expect(member_link.locator("xpath=..")).to_contain_text("earlier capture, checked on download")
-    member_link.scroll_into_view_if_needed()
-    page.evaluate(FRAMES)
+    _show_files_in_read_band(page, member_link, out, f"{prefix}-open")
     expect(member_link).to_be_in_viewport(ratio=0.95)
-    page.screenshot(path=str(out / f"{prefix}-open.png"), animations="disabled")
     with page.expect_download() as member_download:
         member_link.click()
     assert member_download.value.failure() is None

@@ -279,13 +279,12 @@ def child_layout_owner(parts: tuple[str, ...]) -> str:
 
 def own_child_drives(canonical_root: Any, task_id: str, *, store_row: Optional[Dict[str, Any]] = None,
                      strict: bool = False, spellings=()) -> List[pathlib.Path]:
-    """TASK's physical child layouts, never created; no row widens the layouts.
+    """Discover the task's existing child drives; never create or widen those layouts.
 
-    ``store_row`` (the HTTP artifact view) keeps only layouts its canonical row
-    records, before any directory IO: there, scratch existence does not authorize
-    a SQLite read. Other callers keep discovering the layouts that exist. ``strict``
-    is for a reader whose only source these layouts are: a layout that could not be opened
-    raises, unknown and never absent, unless its path is missing or is no directory itself.
+    For the HTTP artifact view, filter by the canonical ``store_row`` before opening
+    directories: scratch existence alone does not authorize a SQLite read.
+    Without ``store_row``, discover existing layouts. In strict mode, failure to
+    open a real directory raises rather than treating it as absent.
     """
     from ouroboros.confined_files import confined_directory, real_directory, root_spellings
 
@@ -697,16 +696,12 @@ def _conflicting(first: Dict[str, Any], second: Dict[str, Any]) -> bool:
 
 def store_artifact_view(canonical_root: Any, task_id: str, recorded: List[Dict[str, Any]],
                         child_rows: Optional[Dict[pathlib.Path, List[Dict[str, Any]]]] = None) -> List[Dict[str, Any]]:
-    """The artifact rows a read shows: ``recorded`` canonical rows, own child stores'
-    recorded rows, every own store's registrations (a registration whose file is gone still
-    shows its identity) and unmeasured listings (size from stat, ``measured: False``). One
-    relpath is one row. Its IDENTITY is the highest-ranked claim wherever it was recorded
-    (immutable capture > measured record > listing); two claims that name different bytes
-    are a refusal (``status: failed``, the conflict in ``errors``), never a downgrade to the
-    weaker one. Its LOCATION is the canonical store's copy when one is listed there, else
-    the child's. A returned file or an earlier capture recorded at its canonical address is
-    that store's alone: a child's file of its name is another, shown once home beside it.
-    Pure: nothing is hashed, copied or registered."""
+    """Project canonical and own-child records, registrations (even without files), and unmeasured stat listings.
+    Per relpath, identity ranks immutable capture > measured record > listing; conflicts yield ``status: failed``.
+    Canonical returns and history exclude child namesakes; canonical history takes identity precedence.
+    Prefer the canonical listed location, then a child listing, else the identity's recorded path.
+    No hashing, copying or registration.
+    """
     from ouroboros.artifacts import collect_task_artifact_records, merge_artifact_records
     from ouroboros.confined_files import confined_directory, read_confined_json
     from ouroboros.delegate_folder_results import RESULT_KIND
@@ -852,10 +847,9 @@ def _collision(dest: pathlib.Path, digest: str) -> pathlib.Path:
 
 
 def _obligations(source: pathlib.Path, current: Dict[str, Any], child: Dict[str, Any], spellings) -> Dict[str, Dict[str, Any]]:
-    """Every recorded deliverable inside the child store SOURCE, by relpath, derived from the
-    canonical row, the child's result and the store's registrations BEFORE the store is
-    looked at; the highest-ranked identity wins, two immutable captures that disagree are a
-    conflict."""
+    """Derive child-store obligations by relpath from registrations and both result rows, not the file listing.
+    Keep the highest-ranked claim; refuse conflicting identities if either is immutable.
+    """
     recorded: Dict[str, Dict[str, Any]] = {}
     registrations = [{**row, "path": str(source / name)} for name, row in _registrations(source).items()] \
         if source.is_dir() else []
