@@ -143,9 +143,10 @@ export function createModelControl({
 
     const follows = () => state.choice.kind === 'main';
     // Auto in Main as saved (store.autoRoute: null until a settings document is read) and whether it judges new work
-    // here: only a scope that follows Main is judged (auto_route.choose_lead). `autoModel` is the model Auto chose for
-    // this room's last answer that said so (chat_text_bubble.js `ouro:auto-reply`).
-    const autoSaved = () => store.autoRoute?.() || null;
+    // here: only the Main chat following Main is judged (auto_route.request_words), so a Project room is never offered
+    // Auto, whose pick there would only drop the room's own model. `autoModel` is the model Auto chose for this room's
+    // last answer that said so (chat_text_bubble.js `ouro:auto-reply`).
+    const autoSaved = () => (isMain ? store.autoRoute?.() || null : null);
     const autoJudges = () => follows() && autoSaved()?.enabled === true;
     let autoModel = '', autoAt = '';
     // The model a saved choice means now: following Main is Main's model, wherever Main went.

@@ -326,7 +326,7 @@ test('a Pin chooses nothing: it writes the pins alone, keeps the sheet open, and
     assert.deepEqual([r.name(), r.el.dataset.own], ['Main', 'false']);
     assert.deepEqual(r.outline(), ['main *', LEAD, '§ Pinned', `route|${GLM} +pin`, '§ Recent', `route|${ASTRA} -pin`, 'sources'],
         'a model listed once: under Pinned');
-    assert.equal(r.rows()[0].key, 'auto', 'Auto in Main was read: its row stands first, off here');
+    assert.equal(r.rows()[0].key, 'main', 'a Project room is never offered Auto, which judges the Main chat alone');
     await r.pin(`route|${GLM}`);
     await flush();
     assert.deepEqual(r.pinWrites.at(-1), { model_pins: { unpin: [route(GLM)] } });
@@ -1944,10 +1944,10 @@ test('Auto\'s routes in the owner\'s words: the evaluator decides between the an
         complex: 'subscription:codex::gpt-6.2-astra' }), 'Luna decides: Sol / Astra');
 });
 
-test('with Auto on, a room that follows Main reads Auto; a pinned room keeps its own model and its sheet says Auto does not apply', async () => {
+test('with Auto on, the Main chat following Main reads Auto; a pinned one keeps its own model and its sheet says Auto does not apply', async () => {
     const AUTO = { enabled: true, evaluator: 'subscription:codex::gpt-6.2-luna', routine: 'subscription:codex::gpt-6.2-sol',
         complex: 'subscription:codex::gpt-6.2-astra' };
-    const r = room({ storeOptions: { settings: { OUROBOROS_AUTO_ROUTE: AUTO } } });
+    const r = room({ projectId: '', chatId: 1, storeOptions: { settings: { OUROBOROS_AUTO_ROUTE: AUTO } } });
     assert.equal(r.name(), 'Main', 'nothing of Auto is read for a closed capsule');
     await r.store.readConnections();
     await flush();
@@ -1959,11 +1959,25 @@ test('with Auto on, a room that follows Main reads Auto; a pinned room keeps its
     assert.match(r.list().innerHTML, /Luna decides: Sol \/ Astra/);
     assert.doesNotMatch(r.list().innerHTML, /Auto does not apply/);
     closeModelSheet();
-    // A pinned room: its source names it, Auto judges nothing here, and the sheet says so in one line.
-    r.controls.syncState({ main_route: route(ASTRA), projects: [{ id: 'p7', cognition: COGNITION, model_choice: { kind: 'model', model: GLM, use_local: false } }] });
+    // A pinned Main chat: its source names it, Auto judges nothing here, and the sheet says so in one line.
+    r.controls.syncState({ ...COGNITION, main_route: route(ASTRA), main_chat: { model_choice: { kind: 'model', model: GLM, use_local: false }, processing_choice: '' }, projects: [] });
     assert.deepEqual([r.name(), r.el.dataset.auto], ['OpenRouter', 'false']);
     await r.open();
     assert.match(r.list().innerHTML, /Auto does not apply/);
+    closeModelSheet();
+    r.controls.destroy();
+});
+
+test('Auto judges the Main chat alone: a Project room that follows Main is never offered Auto, so its pin is never dropped for it', async () => {
+    const AUTO = { enabled: true, evaluator: 'subscription:codex::gpt-6.2-luna', routine: 'subscription:codex::gpt-6.2-sol',
+        complex: 'subscription:codex::gpt-6.2-astra' };
+    const r = room({ storeOptions: { settings: { OUROBOROS_AUTO_ROUTE: AUTO } } });
+    await r.store.readConnections();
+    await flush();
+    assert.deepEqual([r.name(), r.el.dataset.auto], ['Main', 'false']);
+    await r.open();
+    assert.equal(r.rows().find((entry) => entry.key === 'auto'), undefined, 'no Auto row in a Project');
+    assert.doesNotMatch(r.list().innerHTML, /Auto does not apply|Luna decides/);
     closeModelSheet();
     r.controls.destroy();
 });
