@@ -30,8 +30,6 @@ def _handle_deep_self_review_request(evt: Dict[str, Any], ctx: Any) -> None:
 
 
 def _handle_promote_to_stable(evt: Dict[str, Any], ctx: Any) -> None:
-    import subprocess as sp
-
     from ouroboros.deployment_policy import body_replacement_refusal
     from supervisor.git_ops import promote_branch_exact
 
@@ -47,7 +45,7 @@ def _handle_promote_to_stable(evt: Dict[str, Any], ctx: Any) -> None:
         release_update_lock,
     )
 
-    target = ctx.BRANCH_DEV
+    commit_sha = ""
     evolution_claim = evt.get("evolution_claim")
     if isinstance(evolution_claim, dict):
         commit_sha = str(evolution_claim.get("commit_sha") or "").strip()
@@ -71,26 +69,6 @@ def _handle_promote_to_stable(evt: Dict[str, Any], ctx: Any) -> None:
                     progress_meta=fields("promotion_claim_invalid", details=authority.get("reason") or "unknown"),
                     role="system", system_type="promotion_notice")
             return
-        try:
-            dev_sha = sp.run(
-                ["git", "rev-parse", ctx.BRANCH_DEV],
-                cwd=str(ctx.REPO_DIR), capture_output=True, text=True, check=True,
-            ).stdout.strip()
-        except Exception:
-            dev_sha = ""
-        if dev_sha != commit_sha:
-            st = ctx.load_state()
-            if st.get("owner_chat_id"):
-                ctx.send_with_budget(
-                    int(st["owner_chat_id"]),
-                    "❌ Evolution promotion refused: the development branch no longer "
-                    "matches the reviewed commit receipt.",
-                    role="system", system_type="promotion_notice")
-            return
-        # Promote the exact reviewed SHA (TOCTOU-safe: the dev branch may move
-        # between the check above and the ref update inside promote_branch_exact).
-        target = commit_sha
-
     lock_fh = None
     try:
         lock_fh = acquire_update_lock()
@@ -98,8 +76,8 @@ def _handle_promote_to_stable(evt: Dict[str, Any], ctx: Any) -> None:
             ok, result = False, {"error": "a managed update transaction is still active"}
         else:
             ok, result = promote_branch_exact(
-                target, ctx.BRANCH_STABLE, push_remote=True,
-                repo_dir=str(ctx.REPO_DIR),
+                ctx.BRANCH_DEV, ctx.BRANCH_STABLE, push_remote=True,
+                repo_dir=str(ctx.REPO_DIR), expected_source_sha=commit_sha,
             )
     except RuntimeError as exc:
         ok, result = False, {"error": str(exc)}

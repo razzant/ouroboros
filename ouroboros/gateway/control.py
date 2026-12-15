@@ -20,7 +20,7 @@ from ouroboros.gateway import update_progress
 from ouroboros.git_observation import local_git_objects
 from ouroboros.server_control import request_owner_restart, restart_consumer_is_live
 from ouroboros.utils import utc_now_iso
-from supervisor.git_ops_updates import fetching_update_check
+from supervisor.git_ops_updates import boot_checkout_refusal, fetching_update_check
 
 if TYPE_CHECKING:
     from ouroboros.update_letter import CheckedReplacement
@@ -48,7 +48,7 @@ def _managed_update_payload(*, fetch: bool, include_tags: bool,
     from ouroboros.update_channels import get_managed_update_fetch_timeout_sec
     from supervisor import update_source as _update_source
     from supervisor.git_ops import compute_managed_update_status, list_official_update_tags
-    from supervisor.update_merge import UPDATE_TX_SCHEMA_VERSION, active_update_tx
+    from supervisor.update_merge import UPDATE_TX_SCHEMA_VERSION, active_update_tx, assisted_recovery_held
 
     deadline = time.monotonic() + get_managed_update_fetch_timeout_sec() if fetch else None
     with local_git_objects():  # Pins/status stay local; the explicit fetch controls its own transport.
@@ -64,7 +64,6 @@ def _managed_update_payload(*, fetch: bool, include_tags: bool,
         letter = None
         status["letter_unavailable"] = True
         log.debug("update letter projection failed", exc_info=True)
-    # An active transaction lets a reopened panel say "resolution in progress" (a second apply would 409).
     try:
         tx = active_update_tx()
     except Exception:
@@ -76,6 +75,7 @@ def _managed_update_payload(*, fetch: bool, include_tags: bool,
             "task_id": str(tx.get("task_id") or ""),
             "restart_required": bool(tx.get("restart_required")),
             **({"attempt_id": str(tx["attempt_id"])} if tx.get("attempt_id") else {}),
+            **({"assisted_recovery_held": True} if read_schema_version(tx) <= UPDATE_TX_SCHEMA_VERSION and assisted_recovery_held(tx) else {}),
             **({"local_work_recovery": True} if tx.get("stash_restore")
                or tx.get("gate_blocked_reason") == "rollback_restart_pending" else {}),
             # Its own check before the restart as the lanes write it; a newer release's marker proves nothing here.
@@ -293,33 +293,20 @@ async def api_command(request: Request) -> JSONResponse:
 async def api_git_log(_request: Request) -> JSONResponse:
     """Return recent commits, tags, and current branch/sha."""
     try:
-        from supervisor.git_ops import git_capture, list_commits, list_versions
+        from supervisor.update_recovery import recovery_git_log
 
-        with local_git_objects():
-            commits = list_commits(max_count=30)
-            tags = list_versions(max_count=20)
-            rc, branch, _ = git_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"])
-            rc2, sha, _ = git_capture(["git", "rev-parse", "--short", "HEAD"])
-        return JSONResponse({
-            "commits": commits,
-            "tags": tags,
-            "branch": branch.strip() if rc == 0 else "unknown",
-            "sha": sha.strip() if rc2 == 0 else "",
-        })
+        status, payload = await asyncio.to_thread(recovery_git_log)
+        return JSONResponse(payload, status_code=status)
     except Exception as exc:
         return json_exception(exc)
-
-
-_ROLLBACK_REASONS = {"ui_rollback": "ui_rollback", "vcs_rollback": "agent_rollback_tool"}
 
 
 def _body_refusal() -> dict:
     """A managed deployment's typed refusal of a door that would replace the serving program, before any lock,
     fetch, writer fence or restart (``deployment_policy.body_replacement_refusal``); ``{}`` unmanaged."""
-    from ouroboros.deployment_policy import body_replacement_refusal
     from ouroboros.gateway.owner_settings import MANAGED_BY_DEPLOYMENT
 
-    refusal = body_replacement_refusal()
+    refusal = _deployment_policy.body_replacement_refusal()
     return {"error": refusal, "code": MANAGED_BY_DEPLOYMENT} if refusal else {}
 
 
@@ -332,12 +319,14 @@ def rollback_through_door(target: str, *, door: str, request_restart: Callable[[
     from supervisor.git_ops_reset import IndexLockRefusal, refusal_parts
     from ouroboros.store_switch import HistoryHandoff, reset_profile_refusal, switch_or_reset
 
-    reason = _ROLLBACK_REASONS[door]
+    reason = {"ui_rollback": "ui_rollback", "vcs_rollback": "agent_rollback_tool"}[door]
     if managed := _body_refusal():
         return 403, managed
-    refusal = _index_lock_precondition()
-    if refusal is not None:
+    if (refusal := _index_lock_precondition()) is not None:
         return refusal.status_code, json.loads(refusal.body)
+    if detail := boot_checkout_refusal(REPO_DIR):
+        return 409, {"error": f"Restore was not applied: {detail}. No work was stopped.",
+                     "reason": "git_checkout_unverified", "outcome": "not_applied"}
     lock_fh, lock_error = _acquire_repo_mutation_lock()
     if lock_error is not None:
         return lock_error.status_code, json.loads(lock_error.body)
@@ -410,7 +399,8 @@ async def api_git_promote(request: Request) -> JSONResponse:
 
             ok, result = promote_branch_exact(branch_dev, branch_stable, push_remote=False)
             if not ok:
-                return json_error(str(result.get("error") or "promotion failed"), 400)
+                return json_error(str(result.get("error") or "promotion failed"), 400,
+                                  **({"reason": result["reason"]} if result.get("reason") else {}))
             return JSONResponse({"status": "ok", "sha": result["sha"],
                                  "message": f"{branch_stable} updated to {result['sha'][:8]}"})
         finally:
@@ -1159,6 +1149,10 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
     except Exception:
         log.debug("live conflict inventory refresh failed; keeping the plan's list", exc_info=True)
     write_update_tx(tx)
+    # This is a new, owner-applied merge, proved under the lock above; an earlier unbound boot refusal held only old work.
+    from supervisor.update_merge import _clear_assisted_hold
+
+    _clear_assisted_hold({})
     if not enqueue_assisted_resolution_task(tx):
         return _rollback_fenced_update(
             "assisted_worker_start_failed",

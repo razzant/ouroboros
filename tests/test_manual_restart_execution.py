@@ -181,8 +181,10 @@ def test_a_restart_whose_flag_cannot_be_written_reopens_admission(owners, restar
 
 
 def test_assisted_update_refusal_still_refuses_before_any_stop(owners, restart_root, monkeypatch):
-    from supervisor import update_merge
+    from supervisor import git_ops, update_merge
+    from tests._workspace_git import git_repository
 
+    monkeypatch.setattr(git_ops, "REPO_DIR", git_repository(restart_root / "repo"))
     monkeypatch.setattr(update_merge, "acquire_update_lock", lambda **_kw: object())
     monkeypatch.setattr(update_merge, "release_update_lock", lambda _lock: None)
     monkeypatch.setattr(update_merge, "read_update_tx_strict",

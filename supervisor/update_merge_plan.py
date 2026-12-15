@@ -153,6 +153,8 @@ def plan_managed_update_merge(
 
     from ouroboros.update_channels import get_update_channel
     from supervisor.update_merge_policy import classify_conflicts
+    if reason := _g._update_checkout.boot_checkout_refusal(_g.current_repo_dir()):
+        return {"available": False, "kind": "unavailable", "error": reason, "reason": "git_checkout_unverified"}
     branch_dev = branch or _g.BRANCH_DEV
     update_channel = get_update_channel()
     remote_name, remote_branch, branch_ref = _g._managed_update_target(update_channel)
@@ -409,7 +411,7 @@ def plan_managed_update_merge(
 
 
 def materialize_assisted_merge_live(
-    branch: str, local_snapshot: str, target_sha: str, pre_update_sha: str
+    branch: str, local_snapshot: str, target_sha: str, pre_update_sha: str, *, recovering: bool = False,
 ) -> Tuple[bool, str, str]:
     """Stage a REAL ``git merge --no-commit --no-ff target`` into the LIVE worktree (MERGE_HEAD +
     a conflicted index + markers) for the agent to resolve and the unmodified ``commit_reviewed``
@@ -447,10 +449,13 @@ def materialize_assisted_merge_live(
     )
     if rc_m not in (0, 1):
         return False, f"merge failed before conflict resolution: {merge_error or rc_m}", ""
-    mh = _uc._merge_head_sha()
+    read_merge_head = _um()._assisted_boot_merge_head if recovering else _uc._merge_head_sha
+    mh = read_merge_head()
     if not mh:
         return False, "merge produced no MERGE_HEAD (nothing to merge or fatal error)", ""
     if mh != target_sha:
+        if recovering:
+            raise ValueError("The re-staged MERGE_HEAD does not belong to this update")
         return False, f"MERGE_HEAD {mh[:12]} != target {target_sha[:12]}", ""
     # Carrier engine insertion point 3 of 3 (spec §1.9-10, owner batch №8
     # answer 6=A): the live materializer, applied BEFORE the Q8 projection and
@@ -478,18 +483,25 @@ def materialize_assisted_merge_live(
     # carrier tokens synced for non-conflicted files. MANDATORY: a failed
     # projection aborts materialization — a half-projected tree must never be
     # frozen as the M0 baseline (the caller rolls back and the owner retries).
-    ok_p, projected_note, projection_error = _uc.project_version_carriers(target_sha)
-    if not ok_p:
-        return False, f"carrier projection failed: {projection_error}", ""
+    if not recovering:
+        ok_p, projected_note, projection_error = _uc.project_version_carriers(target_sha)
+        if not ok_p:
+            return False, f"carrier projection failed: {projection_error}", ""
     # CAS: expected-old = the snapshot we just checked out; a concurrently moved
     # ref (late human commit) must fail the re-parent instead of being clobbered.
-    rc_r, _ro, e_r = _g.git_capture(
-        ["git", "update-ref", f"refs/heads/{branch}", pre_update_sha, local_snapshot]
-    )
+    rc_r, _ro, e_r = _g.git_capture(["git", "update-ref", f"refs/heads/{branch}", pre_update_sha, local_snapshot])
     if rc_r != 0:
         return False, f"update-ref {branch} -> {pre_update_sha[:12]} failed: {e_r}", ""
-    if _uc._merge_head_sha() != target_sha:
+    if read_merge_head() != target_sha:
+        if recovering:
+            raise ValueError("Could not confirm MERGE_HEAD after re-parenting the branch")
         return False, "MERGE_HEAD lost after re-parenting the branch", ""
+    if recovering:
+        # If inventory stops projection here, the next boot can continue on the proved parents
+        # without replaying the reset/merge, including for a legacy snapshot on a different SHA.
+        ok_p, projected_note, projection_error = _uc.project_version_carriers(target_sha, recovering=True)
+        if not ok_p:
+            return False, f"carrier projection failed: {projection_error}", ""
     m0_tree, m0_error = _uc.worktree_snapshot_tree(pre_update_sha)
     if not m0_tree:
         return False, f"could not pin the mechanical merge baseline (M0): {m0_error}", ""

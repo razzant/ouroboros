@@ -26,6 +26,7 @@ import sys
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
+from ouroboros.git_observation import local_git_objects, merge_head_record
 from ouroboros.utils import append_jsonl, utc_now_iso
 from supervisor import git_ops as _g, git_ops_updates as _checkout
 from supervisor.git_ops_updates import UPDATE_TX_MARKER_NAME as UPDATE_TX_MARKER_NAME
@@ -44,12 +45,15 @@ from supervisor.update_candidate import (  # noqa: F401
     quarantine_corrupt_update_tx_marker, StashRestoreResult,
     RESOLVER_POOL, ensure_assisted_resolver_ready, refuse_unready_boot_resolver, resolver_slot_owed,
 )
-# The planner, the clean-plan commit builder and the live materializer — the
-# carrier engine's three insertion points — live in supervisor.update_merge_plan
-# (module-size split, re-cut from the redesign's two-module form); re-exported:
-# every caller and test reaches them via this module (F401 intended).
+# Re-export the planner's three carrier insertion points through the same facade.
 from supervisor.update_merge_plan import (  # noqa: F401
     _build_clean_merge_commit, materialize_assisted_merge_live, plan_managed_update_merge,
+)
+from supervisor.update_recovery import (
+    ABANDON_INTENT_CLEANUP as _ABANDON_INTENT_CLEANUP, boot_outcome_notice as boot_outcome_notice,
+    cleanup_observed as _cleanup_observed, observed as _observed, rollback_incomplete as _rollback_incomplete,
+    ProjectionInventoryUnavailable, assisted_owner_control, observe_assisted_checkout as _observe_assisted_checkout,
+    reestablish_merge_head as reestablish_merge_head,
 )
 
 # Strict readers accept legacy unstamped/schema-1 transactions. Stash restoration
@@ -147,6 +151,20 @@ _ASSISTED_AUTHORITY_FIELDS = (
 )
 _PRE_RESTART_SMOKE_PENDING = "pending"
 _PRE_RESTART_SMOKE_PASSED = "passed"
+_unrecorded_assisted_hold: tuple[str, str, str] | None = None
+_server_assisted_authority: tuple[int, str, str, str] | None = None
+
+
+def set_assisted_admission_generation(*, serving: bool) -> None:
+    """Before serving, require current resolver proof; workers keep their durable commit checks."""
+    global _server_assisted_authority
+    _server_assisted_authority = (os.getpid(), "", "", "") if serving else None
+
+
+def _authorize_assisted_admission(tx: dict) -> None:
+    global _server_assisted_authority
+    if _server_assisted_authority is not None:
+        _server_assisted_authority = (os.getpid(), *_assisted_hold_identity(tx))
 
 
 def assisted_authority_fingerprint(tx: Dict[str, Any]) -> str:
@@ -159,10 +177,23 @@ def assisted_authority_fingerprint(tx: Dict[str, Any]) -> str:
 def assisted_task_metadata_authorizes(
     tx: Dict[str, Any], task_metadata: Optional[Dict[str, Any]]
 ) -> bool:
+    authority = _server_assisted_authority  # a forked worker cannot inherit this server-only gate
     return bool(
-        assisted_writer_gate_reason_from_metadata(task_metadata)
+        (authority is None or authority[0] != os.getpid() or authority[1:] == _assisted_hold_identity(tx))
+        and not assisted_recovery_held(tx) and assisted_writer_gate_reason_from_metadata(task_metadata)
         == assisted_writer_gate_reason(tx)
     )
+
+
+def _assisted_hold_identity(tx: Dict[str, Any]) -> tuple[str, str, str]:
+    repo = str(_g.current_repo_dir())
+    return (repo, str(tx.get("attempt_id") or ""), assisted_authority_fingerprint(tx)) if tx else (repo, "", "")
+
+
+def assisted_recovery_held(tx: Dict[str, Any]) -> bool:
+    """Boot could not authorize this recovery. This read runs no Git, including during admission."""
+    return tx.get("phase") in _ASSISTED_PHASES and bool(tx.get("assisted_recovery_hold") or (
+        _unrecorded_assisted_hold and _unrecorded_assisted_hold in (_assisted_hold_identity({}), _assisted_hold_identity(tx))))
 
 
 def assisted_writer_gate_reason_from_metadata(
@@ -351,37 +382,28 @@ def create_rescue_local_ref(local_snapshot: str) -> str:
     return ""
 
 
+@local_git_objects()
 def _assisted_head_state(tx: Dict[str, Any]) -> str:
-    """Classify the live HEAD vs the assisted tx for boot recovery — keyed on MERGE STATE. During
-    resolution HEAD == pre_update_sha (the merge result is staged but uncommitted); the reviewed
-    merge commit has pre_update_sha as its FIRST parent and target_sha as its second:
-      - ``committed``  : HEAD is a 2-parent commit whose 2nd parent is target_sha (descends from
-                         pre_update_sha), or tx.merge_commit is in HEAD.
-      - ``in_progress``: HEAD == pre_update_sha (no commit yet — re-materialize/resume).
-      - ``diverged``   : HEAD descends from pre_update_sha but is NOT the target merge (a real
-                         reviewed commit landed on top — keep it, never reset over it).
-      - ``unknown``    : cannot resolve (fail safe: keep)."""
+    """Classify HEAD: known merge, original base, other descendant, or unknown."""
     pre = str(tx.get("pre_update_sha") or "")
     target_sha = str(tx.get("target_sha") or "")
     merge_commit = str(tx.get("merge_commit") or "")
-    rc_h, head, _he = _g.git_capture(["git", "rev-parse", "--verify", "HEAD"])
+    rc_h, head, _he = _g.rescue_git_capture(["git", "rev-parse", "--verify", "HEAD"])
     if rc_h != 0 or not head:
         return "unknown"
-    if merge_commit and (
-        head == merge_commit
-        or _g.git_capture(["git", "merge-base", "--is-ancestor", merge_commit, "HEAD"])[0] == 0
-    ):
+    if head == merge_commit:
         return "committed"
     if pre and head == pre:
         return "in_progress"
-    # A merge commit whose 2nd parent is the target and which descends from pre_update_sha.
+    if merge_commit:
+        rc = _g.rescue_git_capture(["git", "merge-base", "--is-ancestor", merge_commit, "HEAD"])[0]
+        if rc != 1:
+            return "committed" if rc == 0 else "unknown"
     if pre and target_sha:
-        rc_p, parents, _pe = _g.git_capture(["git", "rev-list", "--parents", "-n", "1", "HEAD"])
-        descends = _g.git_capture(["git", "merge-base", "--is-ancestor", pre, "HEAD"])[0] == 0
-        if rc_p == 0 and target_sha in parents.split()[1:] and descends:
-            return "committed"
-        if descends:
-            return "diverged"
+        rc_p, parents, _pe = _g.rescue_git_capture(["git", "rev-list", "--parents", "-n", "1", "HEAD"])
+        descends = _g.rescue_git_capture(["git", "merge-base", "--is-ancestor", pre, "HEAD"])[0] == 0
+        if rc_p == 0 and parents.split()[:1] == [head] and descends:
+            return "committed" if target_sha in parents.split()[1:] else "diverged"
     return "unknown"
 
 
@@ -512,14 +534,14 @@ def rollback_managed_update(
     with _before_rollback_tree_effects():
         status, tx = read_update_tx_strict()
     if status == "future":
-        return UnappliedCheckout(False,
-            "update tx marker was recorded by a newer version of Ouroboros; "
-            "rollback refuses to interpret it — marker left untouched for the owner"
-        )
+        return UnappliedCheckout(False, "update tx marker was recorded by a newer version of Ouroboros; "
+                               "rollback refuses to interpret it — marker left untouched for the owner")
     pre = str(tx.get("pre_update_sha") or "")
     branch = str(tx.get("pre_update_branch") or _g.BRANCH_DEV)
     if not pre:
         return UnappliedCheckout(False, "no pre_update_sha in update tx marker")
+    if detail := _checkout.boot_checkout_refusal(_g.current_repo_dir()):
+        return UnappliedCheckout(False, f"Git could not verify the checkout for rollback: {detail}")
     # Read the write-ahead fact BEFORE phase writes or any reset. A restore
     # may have changed files even when its final marker never reached disk.
     if tx.get("stash_restore"):
@@ -810,6 +832,8 @@ def enqueue_assisted_resolution_task(tx: Dict[str, Any]) -> str:
             elif admitted is None:
                 admitted = enqueue_task({**task, "admitted_dispatch": "possible"}, front=True)
             refusal = str(admitted.get("_admission_blocked") or "") if isinstance(admitted, dict) else "refused"
+        if not refusal:
+            _authorize_assisted_admission(tx)  # before the queue can hand off this exact task id
     if refusal:
         _log_supervisor({"type": "managed_update_assisted_resolver_unadmitted", "task_id": task_id, "reason": refusal})
         return ""
@@ -901,44 +925,6 @@ def _log_supervisor(payload: Dict[str, Any]) -> bool:
     except Exception:
         _g.log.warning("managed update event could not be saved", exc_info=True)
         return False
-
-
-def _observed(tx: Dict[str, Any], outcome: str) -> Dict[str, Any]:
-    """The transaction and commit this boot processed, for attempt display and exact recovery-point corroboration
-    (``git_ops_updates.advance_colab_recovery_point`` on Colab, ``advance_recovery_point`` elsewhere)."""
-    commit = tx.get("merge_commit") if outcome == "applied" else tx.get("pre_update_sha")
-    return {"observed": {"outcome": outcome, "attempt_id": str(tx.get("attempt_id") or ""),
-                         "commit": str(commit or "")}}
-
-
-def _rollback_incomplete(tx: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
-    """A boot branch's own report that its rollback did not finish becomes that transaction's known
-    failure, naming no checkout; its ``msg``/``stash_note`` stay the cause and recovery detail."""
-    if result.get("rolled_back") is not False or "observed" in result:
-        return result
-    return {**result, "observed": {"outcome": "failed", "attempt_id": str(tx.get("attempt_id") or ""),
-                                   "reason": "rollback_incomplete"}}
-
-
-def _cleanup_observed(tx: Dict[str, Any]) -> Dict[str, Any]:
-    """Recover only meanings the completed branch already established before cleanup failed."""
-    restore = tx.get("stash_restore") or {}
-    context = restore.get("context")
-    if context == "boot_restore_resume":
-        # The restore owner preserves its one interrupted marker under this edge.
-        context = ((restore.get("evidence") or {}).get("interrupted") or {}).get("context")
-    if context == "boot_finalize":
-        return _observed(tx, "applied")
-    if context == "boot_stash_recovery":
-        return _observed(tx, "not_applied")
-    reason = tx.get("gate_blocked_reason")
-    if reason == "rollback_restart_pending":
-        return _observed(tx, tx.get("rollback_outcome") or "rolled_back")
-    if reason in ("replace_abandon_tx_cleanup_failed", _ABANDON_INTENT_CLEANUP):
-        return _observed(tx, "not_applied")
-    if reason == "stash_marker_cleanup_failed" and tx.get("gate_blocked_from_phase") == "pending_boot_smoke":
-        return _observed(tx, "applied")
-    return {}
 
 
 def _complete_stash_recovery(
@@ -1060,45 +1046,72 @@ def _finalize_pending_boot_smoke(tx: Dict[str, Any], supervisor_ready: bool) -> 
     return {"finalized": False, "boot_attempts": attempts}
 
 
+@local_git_objects()
+def _assisted_boot_merge_head() -> str:
+    from ouroboros.update_channels import get_rescue_git_timeout_sec
+
+    repo = _g.current_repo_dir()
+    rc, path, _ = _g._run_git_process_bounded(["git", "rev-parse", "--git-path", "MERGE_HEAD"],
+        cwd=repo, env=_g.host_git_env(), text=False, timeout=get_rescue_git_timeout_sec())
+    if rc:
+        raise ValueError(f"Git could not locate MERGE_HEAD (exit {rc})")
+    return merge_head_record(repo, path)
+
+
+def _hold_assisted_boot(tx: Dict[str, Any], detail: str, *, record: bool = True,
+                        cause: str = "git_unverified") -> Dict[str, Any]:
+    global _unrecorded_assisted_hold
+    _unrecorded_assisted_hold = _assisted_hold_identity(tx)
+    if record:
+        tx.setdefault("assisted_recovery_hold", cause)
+        try:
+            write_update_tx(tx)
+        except (OSError, RuntimeError, ValueError):
+            _g.log.warning("Could not persist the assisted recovery hold; keeping this process fenced", exc_info=True)
+    _log_supervisor({"type": "managed_update_assisted_unknown_state", "cause": cause, "detail": detail})
+    return {"finalized": False, "reason": "unknown_assisted_state", "msg": "Could not verify that update recovery can continue."}
+
+
+@local_git_objects()
 def _recover_assisted_on_boot(tx: Dict[str, Any], supervisor_ready: bool) -> Dict[str, Any]:
-    """Recover an in-flight assisted merge after a restart/rescue — re-keyed on MERGE STATE
-    (during resolution HEAD == pre_update_sha, the reviewed base) and strictly non-destructive:
-    a real reviewed commit that landed on top is NEVER reset away."""
-    state = _assisted_head_state(tx)
-    if state == "diverged" and str(tx.get("phase") or "") == "materializing_assisted":
-        rc_h, head, _error = _g.git_capture(["git", "rev-parse", "--verify", "HEAD"])
-        snapshot = str(tx.get("local_snapshot") or "")
-        pre = str(tx.get("pre_update_sha") or "")
-        if rc_h == 0 and snapshot and snapshot != pre and head == snapshot:
-            ok, msg = rollback_managed_update_on_boot("assisted_materialization_interrupted")
-            _log_supervisor({"type": "managed_update_assisted_materialization_interrupted",
-                             "ok": ok, "msg": msg})
-            return {"finalized": False, "rolled_back": ok, "msg": msg, "stash_note": msg}
-    if state == "committed" and tx.get("postcommit_resume"):
-        # An explicit Pause retained the exact commit and its unfinished gates.
-        # The resolver's normal Resume/rejoin rechecks SHA/binding and reruns the
-        # gates. Boot grants neither success nor rollback for this owner hold.
-        saved = tx["postcommit_resume"]
-        binding = ((saved.get("post_fingerprint") or {}).get("binding") or {}) if isinstance(saved, dict) else {}
-        sha = str(tx.get("merge_commit") or "")
-        tree_rc, tree, _error = _g.git_capture(["git", "rev-parse", f"{sha}^{{tree}}"])
-        unchanged = (sha and _rev_parse("HEAD") == sha and tree_rc == 0
-                     and tree == binding.get("tree_sha"))
-        return {"finalized": False, "reason": "assisted_postcommit_paused" if unchanged
-                else "assisted_postcommit_changed"}
-    if state == "committed":
-        # Only pending_boot_smoke proves that exact-binding verification, post-commit
-        # tests, and the pre-restart smoke all passed. A commit found under an assisted
-        # phase died inside those gates, so preserve it on failed-update-* and roll back.
-        ok, msg = rollback_managed_update_on_boot("assisted_commit_gates_interrupted")
-        _log_supervisor({"type": "managed_update_assisted_commit_unproven",
-                         "ok": ok, "msg": msg})
+    """Classify before rolling back, abandoning or granting a new resolution attempt."""
+    try:
+        state, merge_head, conflicts = _observe_assisted_checkout(tx)
+        try:
+            owner = assisted_owner_control(_g.DRIVE_ROOT, str(tx.get("task_id") or ""))
+        except (OSError, ValueError, RuntimeError) as exc:
+            # No attempt can be made until the resolver's own Stop/Pause and result are readable.
+            return _hold_assisted_boot(tx, str(exc) or type(exc).__name__, cause="resolver_authority_unavailable")
+        rollback_owed = owner == "stop" or tx.get("assisted_recovery_hold") == "orphan_rollback_pending"
+        if state == "committed" and not rollback_owed and (saved := tx.get("postcommit_resume")):
+            # Pause keeps the exact commit and its unfinished gates; Resume rechecks the binding.
+            binding = ((saved.get("post_fingerprint") or {}).get("binding") or {}) if isinstance(saved, dict) else {}
+            sha = str(tx.get("merge_commit") or "")
+            git = _g.rescue_git_capture
+            if (not sha or git(["git", "rev-parse", "--verify", "HEAD"])[:2] != (0, sha)
+                    or git(["git", "rev-parse", f"{sha}^{{tree}}"])[:2] != (0, binding.get("tree_sha"))):
+                raise ValueError("Git could not verify the paused update commit")
+            _clear_assisted_hold(tx)
+            _authorize_assisted_admission(tx)
+            return {"finalized": False, "reason": "assisted_postcommit_paused"}
+        if owner == "pause" and not rollback_owed and not merge_head:
+            return _hold_assisted_boot(tx, "The paused resolver's merge marker is absent", record=False)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        return _hold_assisted_boot(tx, str(exc) or type(exc).__name__)
+    if rollback_owed and state != "diverged":
+        ok, msg = rollback_managed_update_on_boot("assisted_resolution_orphaned")
+        return {"finalized": False, "rolled_back": ok, "msg": msg, "stash_note": msg}
+    if state in {"interrupted", "committed"}:
+        # Only pending_boot_smoke proves binding, post-commit tests and pre-restart smoke. Preserve
+        # an unverified assisted commit on failed-update-* and roll back, like interrupted materialization.
+        reason, event = (("assisted_materialization_interrupted", "managed_update_assisted_materialization_interrupted")
+                         if state == "interrupted" else
+                         ("assisted_commit_gates_interrupted", "managed_update_assisted_commit_unproven"))
+        ok, msg = rollback_managed_update_on_boot(reason)
+        _log_supervisor({"type": event, "ok": ok, "msg": msg})
         return {"finalized": False, "rolled_back": ok, "msg": msg, "stash_note": msg}
     if state == "diverged":
-        # A real reviewed commit landed; keep it (never reset over reviewed work), abandon
-        # this update — it is re-planned fresh later. The tx is the ONLY pointer that a
-        # stash restore is owed: bring the owner's stashed work back (a conflicting
-        # restore keeps the entry and the note discloses it) BEFORE dropping the marker.
+        # Keep the newer commit; restore the stash before clearing its only pointer.
         return _complete_stash_recovery(
             tx, "boot_diverged_abandon",
             {"finalized": False, "abandoned": True, "reason": "head_diverged"},
@@ -1106,31 +1119,22 @@ def _recover_assisted_on_boot(tx: Dict[str, Any], supervisor_ready: bool) -> Dic
         )
     if state == "in_progress":
         attempts = int(tx.get("resolution_attempts") or 0) + 1
-        if attempts > _ASSISTED_BOOT_ATTEMPT_CAP:
-            ok, msg = rollback_managed_update_on_boot("assisted_resolution_expired")
-            _log_supervisor({"type": "managed_update_assisted_expired", "ok": ok, "msg": msg})
-            return {"finalized": False, "rolled_back": ok, "msg": msg, "stash_note": msg}
-        # Re-establish the merge state if the restart/rescue wiped it; preserve partial
-        # progress when MERGE_HEAD + a dirty tree already survived.
-        rc_d, dirty, _de = _g.git_capture(["git", "status", "--porcelain"])
-        has_progress = bool(_merge_head_sha()) and rc_d == 0 and bool(dirty.strip())
+        has_progress = bool(merge_head)  # accepting "ours" can leave a clean status with a valid merge
         if has_progress:
-            if not tx.get("m0_tree"):
-                if str(tx.get("phase") or "") == "materializing_assisted":
-                    # The resolver never ran (it is enqueued only after the
-                    # materializing phase completes): the live tree IS still the
-                    # mechanical merge output. The crash may have hit BETWEEN the
-                    # merge and the mandatory projection — re-run the typed
-                    # projection (idempotent) before pinning, and fail closed to
-                    # a rollback rather than freeze a half-projected baseline.
-                    ok_bp, _bp_note, bp_error = project_version_carriers(
-                        str(tx.get("target_sha") or "")
-                    )
+            projecting = tx.get("assisted_recovery_hold") == "projection_pending"
+            if projecting or not tx.get("m0_tree"):
+                if projecting or tx.get("phase") == "materializing_assisted":
+                    try:
+                        ok_bp, _, bp_error = project_version_carriers(str(tx.get("target_sha") or ""), recovering=True)
+                    except ProjectionInventoryUnavailable as exc:
+                        return _hold_assisted_boot(tx, f"Conflict inventory unavailable during VERSION projection: {exc}")
                     if not ok_bp:
                         rb_ok, rb_msg = rollback_managed_update_on_boot("backfill_projection_failed")
                         _log_supervisor({"type": "managed_update_backfill_projection_failed",
                                          "error": bp_error, "rollback": rb_msg})
                         return {"finalized": False, "rolled_back": rb_ok, "msg": bp_error, "stash_note": rb_msg}
+                    if (conflicts := live_unmerged_paths()) is None:  # projection can stage VERSION
+                        return _hold_assisted_boot(tx, "Git could not reread unresolved paths after projecting VERSION")
                     m0_backfill, m0_err = worktree_snapshot_tree("HEAD")
                     if m0_backfill:
                         tx["m0_tree"] = m0_backfill
@@ -1138,58 +1142,74 @@ def _recover_assisted_on_boot(tx: Dict[str, Any], supervisor_ready: bool) -> Dic
                         tx["m0_tree"] = ""
                         tx["m0_missing_reason"] = f"backfill_snapshot_failed: {m0_err}"
                 else:
-                    # Resumed after the resolver may have edited: the mechanical
-                    # baseline is unrecoverable post-edit — represent the gap
-                    # (P1), never fill it in.
+                    # After resolver edits the original mechanical baseline cannot be reconstructed.
                     tx["m0_tree"] = ""
                     tx["m0_missing_reason"] = "resumed_with_progress_before_m0_pin"
-            refreshed_conflicts = live_unmerged_paths()
-            if refreshed_conflicts is not None:
-                tx["conflict_paths"] = refreshed_conflicts
-        rescue_info: Dict[str, Any] = {}
-        boot_gate = ""
-        if not has_progress:
-            from supervisor import workers
-            from supervisor.worker_chat_lane import preload_owner_control_path
-            boot_gate = assisted_writer_gate_reason(tx)
-            workers.close_repo_writer_admission(boot_gate)
-            if refused := refuse_unready_boot_resolver():
-                return refused
-            preload_owner_control_path()
-            # Rescue surviving work before the hard reset; preserve its pointer in the tx.
-            rescue_info = _g.rescue_into_tx(
-                tx, key="progress_rescue", reason="assisted_rematerialize",
-                context="rematerialize", writer=write_update_tx)
-            ok, msg, m0_tree = materialize_assisted_merge_live(
-                str(tx.get("pre_update_branch") or _g.BRANCH_DEV),
-                str(tx.get("local_snapshot") or ""),
-                str(tx.get("target_sha") or ""),
-                str(tx.get("pre_update_sha") or ""),
-            )
-            if ok:
-                # Re-materialization recomputes the mechanical baseline; the refresh
-                # is disclosed via the resumed-event log below (same merge inputs +
-                # rerere-neutral flags make it byte-stable in practice).
-                tx["m0_tree"] = m0_tree
-            if not ok:
-                # Could not re-stage the merge — fail closed to a clean pre-update state.
-                rb_ok, rb_msg = rollback_managed_update_on_boot("assisted_rematerialize_failed")
-                _log_supervisor({"type": "managed_update_assisted_rematerialize_failed",
-                                 "materialize_msg": msg, "rollback": rb_msg})
-                return {"finalized": False, "rolled_back": rb_ok, "msg": msg, "stash_note": rb_msg}
+            tx["conflict_paths"] = conflicts
+        if owner != "pause" and attempts > _ASSISTED_BOOT_ATTEMPT_CAP:
+            ok, msg = rollback_managed_update_on_boot("assisted_resolution_expired")
+            _log_supervisor({"type": "managed_update_assisted_expired", "ok": ok, "msg": msg})
+            return {"finalized": False, "rolled_back": ok, "msg": msg, "stash_note": msg}
+        if not has_progress and (refused := _rematerialize_assisted_on_boot(tx)):
+            return refused
         tx["phase"] = "assisted_resolution"
+        if owner == "pause":
+            _clear_assisted_hold(tx, write=True)
+            _authorize_assisted_admission(tx)
+            return {"finalized": False, "reason": "assisted_precommit_paused"}
         tx["resolution_attempts"] = attempts
-        write_update_tx(tx)
-        if boot_gate:  # the durable gate now owns the window, including any resolver re-key at enqueue
-            workers.open_repo_writer_admission(expected_reason=boot_gate)
+        _clear_assisted_hold(tx, write=True)
         resumed = bool(enqueue_assisted_resolution_task(tx))  # unadmitted: tx waits for the next boot
         _log_supervisor({"type": "managed_update_assisted_resumed" if resumed else "managed_update_assisted_resume_unadmitted",
                          "resolution_attempts": attempts, "preserved_progress": has_progress,
-                         **({"progress_rescue_error": rescue_info["error"]} if rescue_info.get("error") else {})})
+                         **({"progress_rescue_error": tx["progress_rescue_error"]} if tx.get("progress_rescue_error") else {})})
         return {"finalized": False, "resumed": resumed, "resolution_attempts": attempts}
-    # unknown: do not touch the tree; leave the tx for the owner / a later boot.
-    _log_supervisor({"type": "managed_update_assisted_unknown_state"})
-    return {"finalized": False, "reason": "unknown_assisted_state"}
+
+
+def _clear_assisted_hold(tx: Dict[str, Any], *, write: bool = False) -> None:
+    global _unrecorded_assisted_hold
+    if tx.pop("assisted_recovery_hold", None) or write:
+        write_update_tx(tx)
+    if _unrecorded_assisted_hold in (_assisted_hold_identity({}), _assisted_hold_identity(tx)):
+        _unrecorded_assisted_hold = None
+
+
+def _rematerialize_assisted_on_boot(tx: Dict[str, Any]) -> Dict[str, Any]:
+    from supervisor import workers
+    from supervisor.worker_chat_lane import preload_owner_control_path
+
+    gate = assisted_writer_gate_reason(tx)
+    workers.close_repo_writer_admission(gate)
+    try:
+        if refused := refuse_unready_boot_resolver():
+            return refused
+        preload_owner_control_path()
+        # Keep the old M0 and its rescue pointer until the new baseline is actually captured.
+        tx["assisted_recovery_hold"] = "projection_pending"
+        try:
+            write_update_tx(tx)  # the hold must survive interruption before touching the checkout
+        except (OSError, ValueError, RuntimeError) as exc:
+            return _hold_assisted_boot(tx, f"Could not retain the re-materialization hold: {exc}", record=False)
+        _g.rescue_into_tx(tx, key="progress_rescue", reason="assisted_rematerialize",
+                          context="rematerialize", writer=write_update_tx)
+        try:
+            ok, msg, m0_tree = materialize_assisted_merge_live(
+                str(tx.get("pre_update_branch") or _g.BRANCH_DEV), str(tx.get("local_snapshot") or ""),
+                str(tx.get("target_sha") or ""), str(tx.get("pre_update_sha") or ""), recovering=True)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return _hold_assisted_boot(tx, f"Could not verify the re-staged merge: {exc}")
+        if not ok:
+            rb_ok, rb_msg = rollback_managed_update_on_boot("assisted_rematerialize_failed")
+            _log_supervisor({"type": "managed_update_assisted_rematerialize_failed",
+                             "materialize_msg": msg, "rollback": rb_msg})
+            return {"finalized": False, "rolled_back": rb_ok, "msg": msg, "stash_note": rb_msg}
+        tx.update(m0_tree=m0_tree, assisted_recovery_hold="git_unverified")  # no need to project this merge again
+        if (conflicts := live_unmerged_paths()) is None:
+            return _hold_assisted_boot(tx, "Git could not read unresolved paths in the re-staged merge")
+        tx["conflict_paths"] = conflicts
+        return {}
+    finally:
+        workers.open_repo_writer_admission(expected_reason=gate)  # only the durable transaction owns the hold now
 
 
 def managed_assisted_tx_for(
@@ -1229,15 +1249,20 @@ def managed_assisted_tx_for(
 def managed_assisted_precommit_verify(tx: Dict[str, Any]) -> Tuple[bool, str]:
     """Verify the live merge state matches the tx before the reviewed commit: on the expected
     branch, MERGE_HEAD == tx.target_sha, HEAD == tx.pre_update_sha (the reviewed first parent)."""
+    if detail := _checkout.boot_checkout_refusal(_g.current_repo_dir()):
+        return False, f"⚠️ MANAGED_UPDATE_ERROR: could not verify Git checkout: {detail}"
     branch = str(tx.get("pre_update_branch") or _g.BRANCH_DEV)
     target = str(tx.get("target_sha") or "")
     pre = str(tx.get("pre_update_sha") or "")
     rc_b, cur, _e = _g.git_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"])
     if rc_b != 0 or cur != branch:
         return False, f"⚠️ MANAGED_UPDATE_ERROR: on branch {cur!r}, expected {branch!r}"
-    mh = _merge_head_sha()
-    if mh != target:
-        return False, f"⚠️ MANAGED_UPDATE_ERROR: MERGE_HEAD {(mh[:12] or 'absent')} != target {target[:12]}"
+    try:
+        mh = _assisted_boot_merge_head()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False, "⚠️ MANAGED_UPDATE_ERROR: could not verify MERGE_HEAD"
+    if not target or target == pre or mh != target:
+        return False, f"⚠️ MANAGED_UPDATE_ERROR: expected distinct merge parent {target[:12]}; MERGE_HEAD is {mh[:12] or 'absent'}"
     rc_h, head, _he = _g.git_capture(["git", "rev-parse", "--verify", "HEAD"])
     if rc_h != 0 or head != pre:
         return False, f"⚠️ MANAGED_UPDATE_ERROR: HEAD {head[:12]} != reviewed base {pre[:12]}"
@@ -1269,18 +1294,6 @@ def restore_assisted_resolution_after_commit_error(tx: Dict[str, Any]) -> bool:
     current["phase"] = "assisted_resolution"
     write_update_tx(current)
     return True
-
-
-def reestablish_merge_head(target_sha: str) -> None:
-    """Recover the parent needed by ``managed_assisted_precommit_verify`` for older
-    interrupted attempts whose pathless index reset cleared merge state. Current
-    review unstaging preserves it; this managed recovery remains best-effort."""
-    if not target_sha:
-        return
-    try:
-        (_g._git_dir() / "MERGE_HEAD").write_bytes((target_sha + "\n").encode("utf-8"))
-    except Exception:
-        _g.log.warning("reestablish_merge_head failed", exc_info=True)
 
 
 def managed_assisted_postcommit(tx: Dict[str, Any], commit_sha: str) -> Tuple[bool, str]:
@@ -1340,33 +1353,43 @@ def abort_orphaned_assisted_tx(
     immediately (no starvation until a restart). A task ending in the commit crash-window is
     rolled back too because its post-commit tests and smoke were never proven."""
     status, tx = read_update_tx_strict()
-    orphan_phases = ("materializing_assisted", "assisted_resolution", "committing_assisted")
-    if status != "valid" or str(tx.get("phase") or "") not in orphan_phases:
+    if status != "valid" or tx.get("phase") not in _ASSISTED_PHASES:
         return {"acted": False}
     if str(tx.get("task_id") or "") != str(task_id or ""):
         return {"acted": False}
     if not assisted_task_metadata_authorizes(tx, task_metadata):
         return {"acted": False, "reason": "resolver authority mismatch"}
-    lock_fh = None
     try:
-        try:
-            lock_fh = acquire_update_lock()
-        except RuntimeError:
-            return {"acted": False, "reason": "lock held by an active apply"}
+        lock_fh = acquire_update_lock()
+    except RuntimeError:
+        return {"acted": False, "reason": "lock held by an active apply"}
+    try:
         s2, tx2 = read_update_tx_strict()  # re-read under the lock (it may have just committed)
-        if s2 != "valid" or str(tx2.get("phase") or "") not in orphan_phases:
+        if s2 != "valid" or tx2.get("phase") not in _ASSISTED_PHASES:
             return {"acted": False}
         if str(tx2.get("task_id") or "") != str(task_id or ""):
             return {"acted": False}
         if not assisted_task_metadata_authorizes(tx2, task_metadata):
             return {"acted": False, "reason": "resolver authority mismatch"}
-        if str(tx2.get("phase") or "") == "committing_assisted":
-            commit_state = _assisted_head_state(tx2)
-            if commit_state not in {"in_progress", "committed"}:
-                mark_update_tx_gate_blocked(
-                    "assisted_commit_orphan_state_unknown", commit_state
-                )
-                return {"acted": True, "gate_blocked": True, "state": commit_state}
+        if detail := _checkout.boot_checkout_refusal(_g.current_repo_dir()):
+            return {"acted": False, **_hold_assisted_boot(tx2, detail, record=False)}
+        try:
+            owner = assisted_owner_control(_g.DRIVE_ROOT, task_id)
+        except (OSError, ValueError, RuntimeError) as exc:
+            _hold_assisted_boot(tx2, str(exc), cause="resolver_authority_unavailable")
+            return {"acted": False, "reason": "resolver_authority_unavailable"}
+        if owner == "pause":
+            return {"acted": False, "reason": "resolver paused"}
+        try:
+            if tx2.get("stash_restored"):  # a legacy completed checkout needs no destructive Git
+                if (_g.rescue_git_capture(["git", "rev-parse", "--verify", "HEAD"])[:2] != (0, tx2.get("pre_update_sha"))
+                        or _g.rescue_git_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"])[:2] != (0, tx2.get("pre_update_branch"))):
+                    raise ValueError("Could not verify the checkout that already restored its stash")
+            elif _observe_assisted_checkout(tx2)[0] == "diverged":
+                raise ValueError("The assisted update's checkout has diverged")
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            tx2["assisted_recovery_hold"] = "orphan_rollback_pending"
+            return {"acted": False, **_hold_assisted_boot(tx2, str(exc))}
         ok, msg = rollback_managed_update("assisted_resolution_orphaned")
         _log_supervisor({"type": "managed_update_assisted_orphaned_rollback", "ok": ok, "msg": msg})
         try:
@@ -1380,11 +1403,7 @@ def abort_orphaned_assisted_tx(
             _g.log.warning("abort_orphaned_assisted_tx: worker pool start failed", exc_info=True)
         return {"acted": True, "rolled_back": ok, "msg": msg, "stash_note": msg}
     finally:
-        if lock_fh is not None:
-            release_update_lock(lock_fh)
-
-
-_ABANDON_INTENT_CLEANUP = "replace_abandon_intent_cleanup_failed"
+        release_update_lock(lock_fh)
 
 
 def abandon_unapplied_replace(tx: Dict[str, Any], **event: Any) -> Dict[str, Any]:
@@ -1447,34 +1466,6 @@ def _recover_replace_on_boot(tx: Dict[str, Any], supervisor_ready: bool) -> Dict
     return {"finalized": False, "rolled_back": ok, "msg": msg, "stash_note": msg}
 
 
-def boot_outcome_notice(result: Dict[str, Any]) -> Dict[str, Any]:
-    """The owner's row for a boot finalization that left a note: one phrase chosen from the outcome its branch observed
-    (a deferred rollback has only recorded its switch) and from its stash restore's verified status, with the note
-    (Git's facts) as the notice's details. A kept stash (Q1=C) adds the step and, as the one-line instruction, the exact
-    command; an ``incomplete`` restore stays the next start's to finish, so it sends nobody to Git by hand."""
-    from ouroboros.host_notice import fields
-
-    outcome = str((result.get("observed") or {}).get("outcome") or "")
-    if result.get("rollback_deferred") is True:
-        lead, code = "The last update will be rolled back as the app restarts", "managed_update_rollback_recorded"
-    elif result.get("rolled_back") is True or outcome == "rolled_back":
-        lead, code = "The last update was rolled back", "managed_update_rolled_back"
-    elif outcome == "not_applied":
-        lead, code = "The last update was not applied", "managed_update_not_applied"
-    elif result.get("finalized") is True and outcome in ("", "applied"):
-        lead, code = "The update is in place", "managed_update_finalized"
-    else:
-        lead, code = "The last update did not finish cleanly", "managed_update_unfinished"
-    status = str(result.get("stash_restore_status") or "")
-    tail = {"restored": ", and your local changes were put back.", "": ".", "not_needed": ".",
-            "preserved": "; Git kept your local changes aside, so they are not lost."}.get(
-        status, "; your local changes have not been put back yet.")
-    command = str(result.get("stash_command") or "") if status == "preserved" else ""
-    step = ("inspect_then_restore_kept_changes" if result.get("stash_interrupted") else "restore_kept_changes") if command else ""
-    return {"text": lead + tail, "progress_meta": fields(code, step=step, details=str(result.get("stash_note") or ""),
-                                                         instruction=command)}
-
-
 def finalize_managed_update_on_boot(supervisor_ready: bool = True, *, boot_source: Optional[Tuple[pathlib.Path, str]] = None) -> Dict[str, Any]:
     """Finish boot recovery under one update lock, never raising.
 
@@ -1486,11 +1477,16 @@ def finalize_managed_update_on_boot(supervisor_ready: bool = True, *, boot_sourc
     try:
         try:
             lock_fh = acquire_update_lock()
-        except RuntimeError:
+        except (OSError, RuntimeError) as exc:
+            if not _UPDATE_LOCK_HELD:
+                _hold_assisted_boot({}, str(exc), record=False, cause="update_lock_unavailable")
             return {"finalized": False, "reason": "managed update lock unavailable"}
         if boot_source is not None and not _checkout.colab_boot_source_matches(*boot_source):
+            _hold_assisted_boot({}, "The current Colab source did not match its launch witness", record=False)
             return {"finalized": False, "reason": "colab_boot_source_mismatch"}
         result = _finalize_managed_update_locked(supervisor_ready)
+        if result.get("finalized") or result.get("reason") == "no pending update":
+            _clear_assisted_hold({})
         if boot_source is not None and supervisor_ready:
             _checkout.advance_colab_recovery_point(*boot_source, result)
         return result
@@ -1505,6 +1501,7 @@ def finalize_managed_update_on_boot(supervisor_ready: bool = True, *, boot_sourc
 def _finalize_managed_update_locked(supervisor_ready: bool) -> Dict[str, Any]:
     """Dispatch the strict marker under the caller's existing update lock."""
     if _checkout.colab_checkout_kind(_g.current_repo_dir()) == "foreign":
+        _hold_assisted_boot({}, _checkout.FOREIGN_COLAB_CHECKOUT, record=False)
         return {"finalized": False, "reason": "foreign_colab_checkout", "message": _checkout.FOREIGN_COLAB_CHECKOUT}
     status, tx = read_update_tx_strict()
     if status == "absent":
@@ -1513,14 +1510,8 @@ def _finalize_managed_update_locked(supervisor_ready: bool) -> Dict[str, Any]:
 
     if refusal := body_replacement_refusal():  # neither finalized nor rolled back here: the administrator's tree
         return {"finalized": False, "reason": "managed_by_deployment", "message": refusal}
-    if status == "corrupt":  # set aside byte-intact unless a live merge holds MERGE_HEAD (its docstring: #447)
-        return quarantine_corrupt_update_tx_marker()
     if status == "future":
-        # Recorded by a NEWER release (this process is the rollback
-        # target). This version cannot interpret the transaction; rolling
-        # it back could destroy work the newer form protects — leave the
-        # marker untouched for the owner. It is not corrupt, so it is not
-        # quarantined either: the newer binary must still find it.
+        # The newer body must find its marker byte-intact; this one cannot interpret its recovery.
         from ouroboros.contracts.schema_versions import SCHEMA_VERSION_KEY
 
         _log_supervisor({
@@ -1530,6 +1521,13 @@ def _finalize_managed_update_locked(supervisor_ready: bool) -> Dict[str, Any]:
         })
         return {"finalized": False,
                 "reason": "update tx recorded by a newer version — left for owner"}
+    if refusal := _checkout.boot_checkout_refusal(_g.current_repo_dir()):
+        if status == "valid" and tx.get("phase") in _ASSISTED_PHASES:
+            _hold_assisted_boot(tx, refusal, record=False)  # an unverified checkout cannot receive marker writes
+        _log_supervisor({"type": "managed_update_boot_checkout_unverified", "detail": refusal})
+        return {"finalized": False, "reason": "git_checkout_unverified", "msg": refusal}
+    if status == "corrupt":
+        return quarantine_corrupt_update_tx_marker()
     phase = str(tx.get("phase") or "")
     if tx.get("stash_restore") and phase != "rolling_back":
         # Restoration is the final repository operation in these phases.

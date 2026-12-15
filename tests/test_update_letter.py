@@ -742,12 +742,16 @@ def test_official_update_projection_never_raises(tmp_path):
     assert fact["status"] == "unchecked"
 
 
-def test_boot_check_records_the_facts_before_the_readiness_broadcast(monkeypatch):
+def test_boot_check_records_the_facts_before_the_readiness_broadcast(monkeypatch, tmp_path):
     import server
     import supervisor.git_ops as git_ops
     import supervisor.update_merge as update_merge
+    from tests._workspace_git import git_repository
 
     calls = []
+    repo = git_repository(tmp_path / "repo")
+    monkeypatch.setattr(server, "REPO_DIR", repo)
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(server, "_wait_for_supervisor_update_finalize", lambda: False)
     monkeypatch.setattr(update_merge, "finalize_managed_update_on_boot",
                         lambda supervisor_ready, **_kwargs: {"finalized": False, "rolled_back": False})

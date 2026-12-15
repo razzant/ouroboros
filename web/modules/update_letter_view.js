@@ -1,11 +1,10 @@
-// The Updates panel's description section: one saved text, one offer and one writer, projected from the status
-// payload alone, plus the words of a check that did not complete. This is the panel's pure projection — `updates.js`
-// (the controller) owns the read, the presses, the timers and the section's DOM, and hands this module the status
-// verdict it paints (`updateVerdict`), so the dependency runs one way; every decision here is a function of the facts
-// it is handed, so it is testable and re-renderable without a page.
+// One update description and its range evidence, projected for the panel and the Apply confirmation. The panel's
+// status carries one saved text, one offer and one writer, or a check that did not complete. Apply only shows prose
+// and evidence pinned to the confirmed range. `updates.js` owns reads, presses, timers and the DOM; this module only
+// interprets the facts it is handed (including the panel's status verdict), so it can render without a page.
 
 import { fmt } from './i18n.js';
-import { attemptTime, checkFailureReason, relativeAge, statusReadFailed, updateOverReview } from './update_status.js';
+import { attemptTime, checkFailureReason, relativeAge, statusReadFailed } from './update_status.js';
 
 /** What kind of failure it was, from structure alone (the error's own kind, the warning's code); never from its words:
  * a timeout, a full disk or a damaged Git index do not prove the official channel is down. An error ANSWER from
@@ -47,6 +46,140 @@ export const shortRange = (key) => (key?.base_sha && key?.target_sha
     ? `${String(key.base_sha).slice(0, 8)} → ${String(key.target_sha).slice(0, 8)}` : '');
 export const sameRange = (a, b) => Boolean(a?.base_sha && a?.target_sha
     && a.base_sha === b?.base_sha && a.target_sha === b?.target_sha);
+
+/** Only the saved Markdown for the confirmation's exact pins. The panel follows its own status reads. */
+export function preflightDescription(preflight) {
+    const letter = preflight?.letter;
+    return sameRange(preflight?.merge_plan, letter?.key) && letter?.description_current && letter.text
+        ? String(letter.text) : '';
+}
+
+// The receipt's review keys this reader words; any other key is shown verbatim, never dropped.
+const REVIEW_KEYS = new Set(['observed', 'declared', 'state', 'relation']);
+
+/** One commit's review line: its observed verdict beside its record state and the subject relation its merge
+ *  request saw, bound to this commit; a receipt that predates them says they were not recorded. */
+function reviewLine(review) {
+    const seen = 'state' in review || 'relation' in review
+        ? `record ${review.state || 'not recorded'}, subject relation at the merge request ${review.relation || 'not recorded'}`
+        : 'record state and subject relation at the merge request not recorded';
+    const other = Object.entries(review).filter(([key]) => !REVIEW_KEYS.has(key))
+        .map(([key, value]) => `; ${key} ${typeof value === 'string' ? value : JSON.stringify(value)}`).join('');
+    return `Review observed ${review.observed || 'unknown'}, author declared ${review.declared || 'unknown'}; ${seen}${other}.`;
+}
+
+// A receipt's observed verdict that says its merge went in over a review FAIL or with no verdict. PASS, an absent
+// or an unrecognized value is not counted: what is unknown names nothing.
+const OVER_REVIEW = new Set(['FAIL', 'NOT_PERFORMED', 'QUORUM_FAILED', 'NOT_DISPATCHED', 'unknown']);
+const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
+// Said wherever this install's own landed rows were not read for a range: unknown, never "none".
+const NOT_READ = 'Not read for this range: whether its commits landed over a review FAIL or no verdict is unknown.';
+
+/**
+ * A range's review history, from its qualification, said once. `line` counts what it brings over a review FAIL or no
+ * verdict: this install's own commits recorded so (`landed_over_review`, written when the check collected the range)
+ * and the first-parent merges whose receipt observed it; a commit that is both counts once, as a commit. `made` and
+ * `merges` name those items, one Details row each; `notes` say what was not read (older receipts behind the body bound;
+ * this install's own rows, for a range checked before they were collected). Both surfaces keep it in Details only, the
+ * description first (DESIGN "What's new"). All empty when nothing is named or unread: absent is unknown, never "clean".
+ * @returns {{line: string, made: Array<{label: string, value: string}>, merges: Array<{label: string, value: string}>, notes: string[]}}
+ */
+export function updateOverReview(facts) {
+    const listed = Array.isArray(facts?.commits) ? facts.commits : [];
+    const landed = Array.isArray(facts?.landed_over_review) ? facts.landed_over_review.filter((row) => row?.sha) : [];
+    const own = new Set(landed.map((row) => row.sha));
+    const merged = listed.filter((commit) => !own.has(commit.sha) && OVER_REVIEW.has(commit.receipt?.review?.observed));
+    const unread = listed.filter((commit) => !commit.receipt && commit.body_read === false).length;
+    const parts = [...(merged.length ? [plural(merged.length, 'merge')] : []),
+        ...(landed.length ? [`${plural(landed.length, 'commit')} Ouroboros made on this computer`] : [])];
+    // The short SHA names the row; the subject leads its value.
+    const item = (row, what) => ({ label: String(row.sha).slice(0, 8), value: `${row.subject ? `${row.subject}\n` : ''}${what}` });
+    return {
+        line: parts.length ? `Went in over a review FAIL or no verdict: ${parts.join(', ')}.` : '',
+        made: landed.map((row) => item(row, `Ouroboros made it on this computer; ${row.outcome}${/[.!?]"?$/.test(row.outcome) ? '' : '.'}`)),
+        merges: merged.map((commit) => item(commit, commit.receipt.review.observed === 'FAIL'
+            ? 'Merged over a review FAIL.' : 'Merged with no review verdict recorded.')),
+        notes: [unread ? `The review receipts of ${plural(unread, 'older commit')} were not read.` : '',
+            facts && !Array.isArray(facts.landed_over_review) ? `Made on this computer: ${NOT_READ}` : ''].filter(Boolean),
+    };
+}
+
+/**
+ * The exact range's evidence as the confirmation's detail rows: its review history counted once (updateOverReview),
+ * this install's own commits recorded over a review outcome (or that they were not read), every first-parent commit's receipt
+ * (declarations stay labelled as such; each observed verdict keeps its own record state and request-time
+ * relation), the post-merge read and each observed run. Missing, unread and non-green stay distinct;
+ * nothing here becomes a verdict.
+ * @returns {Array<{label: string, value: string}>}
+ */
+export function preflightEvidenceRows(preflight) {
+    const plan = preflight?.merge_plan || {};
+    const facts = preflight?.qualification;
+    // The range's commits lead its Details, known checks or not: the dialog's title says the versions (updateTarget).
+    const range = { label: 'Commits', value: `${String(plan.base_sha || '').slice(0, 8)} → ${String(plan.target_sha || '').slice(0, 8)}` };
+    if (!facts || facts.base_sha !== plan.base_sha || facts.target_sha !== plan.target_sha) {
+        return [range, { label: 'Checks', value: 'Qualification for this range is unknown.' }];
+    }
+    // The range's review history once: its count, then this install's own commits by name; each counted merge is named
+    // by its own receipt row below, and the rows for its commits and for this install's say what was not read.
+    const history = updateOverReview(facts);
+    const rows = [range, ...(history.line ? [{ label: 'Review history', value: history.line }] : []), ...history.made];
+    if (!Array.isArray(facts.landed_over_review)) {
+        rows.push({ label: 'Made on this computer', value: NOT_READ });
+    }
+    const listed = facts.commits || [];
+    const receipts = listed.filter((commit) => commit.receipt).length;
+    const unread = listed.filter((commit) => !commit.receipt && commit.body_read === false).length;
+    if (receipts < listed.length) {
+        rows.push({ label: 'Review receipts', value: `${receipts} of the ${plural(listed.length, 'commit')} listed here carry one${
+            unread ? `; ${unread} commit ${unread === 1 ? 'body was' : 'bodies were'} not read` : ''}. Without a receipt the review is unknown.` });
+    }
+    for (const commit of listed) {
+        // The short SHA names the row; the subject leads its value, where a long one has room.
+        const label = String(commit.sha).slice(0, 8);
+        const lines = commit.subject ? [String(commit.subject)] : [];
+        if (!commit.receipt) {
+            lines.push(commit.body_read === false ? 'Commit body not read; qualification unknown.' : 'No qualification receipt.');
+            rows.push({ label, value: lines.join('\n') });
+            continue;
+        }
+        for (const check of commit.receipt.checks || []) {
+            const line = `${check.name} ${check.status} (${check.source || 'unknown source'})${check.detail ? `; ${check.detail}` : ''}`;
+            lines.push(/[.!?]$/.test(line) ? line : `${line}.`);
+        }
+        lines.push(reviewLine(commit.receipt.review || {}));
+        rows.push({ label, value: lines.join('\n') });
+    }
+    const github = facts.github || {};
+    rows.push({ label: 'GitHub checks', value: `${github.status || 'unknown'}${github.reason ? `; ${github.reason}` : ''}.` });
+    for (const run of github.runs || []) {
+        const covers = run.covered_shas?.length
+            ? `\nThis run also covers: ${run.covered_shas.map((sha) => sha.slice(0, 8)).join(', ')}.` : '';
+        // run_id is the identifier in the run's URL, not the sequential run number GitHub shows as #N, so the label says ID.
+        const exact = Number.isSafeInteger(run.run_id) && run.run_id > 0
+            && Number.isSafeInteger(run.attempt) && run.attempt > 0;
+        const identity = exact ? ` · run ID ${run.run_id}, attempt ${run.attempt}` : '';
+        const link = exact ? exactPostMergeAttemptUrl(run) : run.url;
+        // A kept observation of an attempt that had not settled says what was last seen, never what it is now.
+        const unsettled = run.retained === true && !run.conclusion && run.status && run.status !== 'completed';
+        const outcome = unsettled ? `final outcome unknown, last seen ${run.status}` : run.conclusion || run.status || 'unknown';
+        rows.push({ label: `${String(run.sha).slice(0, 8)} post-merge${identity}`,
+            value: `${outcome}${run.retained === true ? ' (previously observed)' : ''}${link ? ` ${link}` : ''}${covers}` });
+    }
+    if (github.missing_shas?.length) {
+        rows.push({ label: 'No matching run observed', value: github.missing_shas.map((sha) => sha.slice(0, 8)).join(', ') });
+    }
+    return rows;
+}
+
+// The run URL supplies the existing GitHub repository; only the observed numeric identity selects the attempt.
+function exactPostMergeAttemptUrl(run) {
+    const match = typeof run.url === 'string' && run.url.match(
+        /^https:\/\/github\.com\/([A-Za-z0-9-]+\/[A-Za-z0-9._-]+)\/actions\/runs\/([1-9]\d*)(?:\/attempts\/[1-9]\d*)?$/);
+    if (!match || match[2] !== String(run.run_id)) return '';
+    return `https://github.com/${match[1]}/actions/runs/${run.run_id}/attempts/${run.attempt}`;
+}
+
 const fitsFeed = (key, seen) => ['update_channel', 'target_ref'].every((field) =>
     !key?.[field] || !seen?.[field] || key[field] === seen[field]);
 // One release line: its channel, and a branch channel's ref; Stable names each release by its own tag ref

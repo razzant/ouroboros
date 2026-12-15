@@ -1264,12 +1264,14 @@ def test_replace_resumes_only_its_own_confirmed_continuation(continuing_switch, 
 
 
 @pytest.mark.parametrize("outcome", ["confirmed", "not_applied", "unknown", "exit_follows"])
-def test_boot_smoke_rollback_pairs_history_with_its_actual_exit(continuing_switch, monkeypatch, outcome):
+def test_boot_smoke_rollback_pairs_history_with_its_actual_exit(continuing_switch, monkeypatch, tmp_path, outcome):
     import server
     from ouroboros import store_switch
     from supervisor import git_ops, update_merge
+    from tests._workspace_git import git_repository
 
     world = continuing_switch
+    repo = git_repository(tmp_path / "repo")
     expected = world.get()
     tx = {"pre_update_sha": "1" * 40}
     exits = []
@@ -1282,6 +1284,7 @@ def test_boot_smoke_rollback_pairs_history_with_its_actual_exit(continuing_switc
         return {"rolled_back": ok, **facts}
 
     monkeypatch.setattr(server, "DATA_DIR", world.root)
+    monkeypatch.setattr(server, "REPO_DIR", repo)
     monkeypatch.setattr(server, "_wait_for_supervisor_update_finalize", lambda: True)
     monkeypatch.setattr(server.body_adoption, "settle_on_boot", lambda *a, **kw: None)
     monkeypatch.setattr(server, "_request_restart_exit", lambda: exits.append(True))
@@ -1292,7 +1295,7 @@ def test_boot_smoke_rollback_pairs_history_with_its_actual_exit(continuing_switc
     monkeypatch.setattr(update_merge, "finalize_managed_update_on_boot", finalizer)
     monkeypatch.setattr(update_merge, "rollback_managed_update_on_boot", lambda _why: results[outcome])
     monkeypatch.setattr(update_merge._g, "DRIVE_ROOT", world.root)
-    monkeypatch.setattr(update_merge._g, "REPO_DIR", world.root)
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(git_ops, "advance_recovery_point", lambda _ready: None)
     monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda **_kw: {})
     monkeypatch.setattr(store_switch, "_hand_off_stores", lambda _root: "")

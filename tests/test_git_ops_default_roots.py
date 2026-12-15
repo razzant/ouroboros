@@ -140,10 +140,15 @@ def test_record_checkout_facts_and_state_respect_split_git_ops_drive_root(monkey
     assert not (root_uninit / "state" / "state.json").exists()
 
 
-def _launch(tmp_path, monkeypatch=None):
+def _launch(tmp_path, monkeypatch=None, *, git=False):
     """Synthetic launch tuple: ``app/repo`` and ``app/data`` exported, plus an unrelated repository and data root."""
     roots = {name: tmp_path / rel for name, rel in (("repo", "app/repo"), ("data", "app/data"),
                                                       ("other_repo", "master"), ("other_data", "elsewhere/data"))}
+    if git:
+        from tests._workspace_git import git_repository
+
+        git_repository(roots["repo"])
+        git_repository(roots["other_repo"])
     for path in roots.values():
         (path / "state").mkdir(parents=True)
     env = {"OUROBOROS_APP_ROOT": str(tmp_path / "app"), "OUROBOROS_REPO_DIR": str(roots["repo"]),
@@ -196,7 +201,7 @@ def test_checkout_bookkeeping_follows_one_decision_on_the_operation_pair(monkeyp
     import ouroboros.startup_migrations as migrations
     from supervisor import git_ops_reset
 
-    roots, _env = _launch(tmp_path, monkeypatch)
+    roots, _env = _launch(tmp_path, monkeypatch, git=True)
     repo, drive = roots[pair[0]], roots[pair[1]]
     monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", drive)
@@ -215,8 +220,10 @@ def test_checkout_bookkeeping_follows_one_decision_on_the_operation_pair(monkeyp
     monkeypatch.setattr(git_ops_reset, "_SMOKED", {})
     snapshot = {"repo": str(repo), "head": "6" * 40, "branch": "master", "dependencies": {}}
     monkeypatch.setattr(git_ops_reset, "_bootstrap_snapshot", lambda: dict(snapshot))
-    monkeypatch.setattr(git_ops_reset.subprocess, "run",
-                        lambda cmd, **_kw: sp.CompletedProcess(cmd, smoke["rc"], "", ""))
+    subprocess_run = sp.run
+    monkeypatch.setattr(git_ops_reset.subprocess, "run", lambda cmd, **kw:
+                        sp.CompletedProcess(cmd, smoke["rc"], "", "") if cmd[1:2] == ["-c"]
+                        else subprocess_run(cmd, **kw))
     receipt, sentinel = drive / "state" / "git_bootstrap.json", b'{"sentinel": "the launch receipt"}'
     facts = {"current_branch": "master", "current_sha": "6" * 40}
 

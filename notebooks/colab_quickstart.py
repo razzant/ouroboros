@@ -142,13 +142,68 @@ def _bootstrap_stable_ref(repo_dir):
 
 
 def _bootstrap_git_dir(repo):
-    git_dir = repo / ".git"
-    if git_dir.is_file():  # a linked checkout keeps its adoption pointer in its own Git directory
-        rc, path, error = _bootstrap_capture(repo, ["rev-parse", "--absolute-git-dir"])
-        if rc or not path:
-            raise RuntimeError(error or "Cannot locate the checkout's Git directory.")
-        git_dir = pathlib.Path(path)
+    return _checkout_guard["_checked_git_dir"](repo, os, subprocess)
+
+
+# The notebook and its recovery child both run before they can rely on a helper
+# from the selected (possibly older) checkout. Keep one guard for those two entries.
+_COLAB_CHECKOUT_PROOF = '''def _checked_git_dir(repo, os, subprocess):
+    from pathlib import Path
+    import stat
+
+    overrides = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_NAMESPACE", "GIT_SHALLOW_FILE")
+    refusal = "Stopped before starting: the Colab Git checkout could not be verified"
+    if present := [key for key in overrides if key in os.environ]:
+        raise RuntimeError(f"{refusal} (Git repository overrides: {', '.join(present)}).")
+    marker = repo / ".git"
+    try:
+        mode = marker.lstat().st_mode
+    except FileNotFoundError:
+        return marker  # the first cell may make a fresh clone, but never through a broken gitfile
+
+    def read_path(args, *, optional=False):
+        result = subprocess.run(["git", *args], cwd=str(repo), capture_output=True, check=False, timeout=5,
+                                env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""})
+        if optional and result.returncode == 1:
+            return ""
+        if result.returncode or not result.stdout.endswith(b"\\n"):
+            raise ValueError(f"Git could not answer {args[0]} (exit {result.returncode})")
+        return os.fsdecode(result.stdout.removesuffix(b"\\n").removesuffix(b"\\r") if os.name == "nt"
+                           else result.stdout.removesuffix(b"\\n"))
+
+    try:
+        regular, directory = stat.S_ISREG(mode), stat.S_ISDIR(mode)
+        if not (regular or directory) or marker.resolve() != repo.resolve() / ".git":
+            raise ValueError(".git is not a local directory or gitfile")
+        if directory and any(os.path.lexists(marker / name) for name in
+                             ("commondir", "ouroboros-source-bootstrap-pending")):
+            raise ValueError("the local Git metadata redirects or its setup is incomplete")
+        if not Path(read_path(["rev-parse", "--show-toplevel"])).samefile(repo):
+            raise ValueError("Git found another worktree")
+        git_dir = Path(read_path(["rev-parse", "--absolute-git-dir"]))
+        if directory and not git_dir.samefile(marker):
+            raise ValueError("Git found another administrative directory")
+        if regular:
+            backlink = git_dir / "gitdir"
+            if os.path.lexists(backlink):
+                if not stat.S_ISREG(backlink.lstat().st_mode):
+                    raise ValueError("the Git backlink is not a regular file")
+                with backlink.open("rb") as stream:
+                    raw = stream.read(65537)
+                bound = bool(0 < len(raw) <= 65536 and (git_dir / os.fsdecode(raw.removesuffix(b"\\n")
+                                                           .removesuffix(b"\\r"))).samefile(marker))
+            else:
+                worktree = read_path(["config", "--local", "--path", "--get", "core.worktree"], optional=True)
+                bound = bool(worktree and (git_dir / worktree).samefile(repo))
+            if not bound:
+                raise ValueError("the gitfile does not bind back to this checkout")
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"{refusal}: {exc}.") from exc
     return git_dir
+'''
+_checkout_guard = {}
+exec(_COLAB_CHECKOUT_PROOF, _checkout_guard)  # the same bundled source the recovery child executes before imports
 
 
 _UPDATE_MARKERS = ("ouroboros-update-tx.json", "ouroboros-update-intent.json")
@@ -285,10 +340,12 @@ def _launch_channel(document):
 
 def _bootstrap_checkout(channel):
     # Select importable bytes before loading the runtime helper. Caller holds Apply's lock.
-    if not (REPO_DIR / ".git").exists():
+    if not os.path.lexists(REPO_DIR / ".git"):
         _bootstrap_git(
             ["clone", "--no-checkout", "https://github.com/razzant/ouroboros.git", str(REPO_DIR)],
         )
+        if not _bootstrap_git_dir(REPO_DIR).is_dir():
+            raise RuntimeError("The Colab clone did not create its own Git metadata.")
         _initial_source_ref = f"origin/{_bootstrap_branches[channel]}"
         if channel == "stable":
             _bootstrap_git(
@@ -613,16 +670,18 @@ def _check_confirmed_copy_target(repo, slug):
 _COLAB_RECOVERY_CHILD = """import json, os, sys
 from hashlib import sha256
 from pathlib import Path
+import subprocess
 repo, data, settings = map(Path, sys.argv[1:4])
 choice, digest, origin, local_confirmation, keep_local = sys.argv[4:9]
 current = sha256(settings.read_bytes()).hexdigest() if settings.exists() else "absent"
 if current != digest:
     raise RuntimeError("Stopped before starting: settings changed. Rerun this cell.")
+if not _checked_git_dir(repo, os, subprocess).is_dir():
+    raise RuntimeError("Stopped before starting: the Colab Git checkout has disappeared. Rerun this cell.")
 sys.path.insert(0, str(repo))
 from ouroboros.colab_bootstrap import export_colab_env, server_command
 export_colab_env(repo, data, settings)
 if choice or keep_local:
-    import subprocess
     from ouroboros.config import DATA_DIR, SETTINGS_PATH, load_settings
     from ouroboros.gateway.owner_settings import _owner_update_settings
     if (DATA_DIR.resolve(), SETTINGS_PATH.resolve()) != (data.resolve(), settings.resolve()):
@@ -715,7 +774,7 @@ def _colab_launch(secrets, initial_pending):
                 local_confirmation = _LOCAL_COPY_CONFIRMED if keep_local and not warn_legacy else ""
                 if recovering:
                     confirmed_origin = json.dumps(_check_confirmed_copy_target(REPO_DIR, approved)) if approved else ""
-                    launch = [sys.executable, "-c", _COLAB_RECOVERY_CHILD, str(REPO_DIR), str(DATA_DIR),
+                    launch = [sys.executable, "-c", _COLAB_CHECKOUT_PROOF + _COLAB_RECOVERY_CHILD, str(REPO_DIR), str(DATA_DIR),
                               str(_settings_file), approved, digest, confirmed_origin, local_confirmation,
                               "local_only" if keep_local else ""]
                     # The historical helper imports config before export_colab_env can run.

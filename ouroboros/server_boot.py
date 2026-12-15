@@ -602,29 +602,42 @@ def colab_boot_gate(server: Any, finalize: Callable[..., dict]) -> Optional[tupl
 
 
 def publish_boot_update_status(update_status: dict, broadcast_ws_sync: Callable[[dict], Any]) -> None:
-    """The boot's update verdict: the letter's check record, then the one event a restarting Updates panel settles on
-    (``web/modules/updates.js`` ``restartStatusCanSettle``)."""
-    try:
-        from ouroboros.update_letter import refresh_after_check, runtime_status
+    """Record a successful check before invalidating the panel, even when no feed could be checked."""
+    if update_status.get("check_ok") is True:
+        try:
+            from ouroboros.update_letter import refresh_after_check, runtime_status
 
-        refresh_after_check(runtime_status(update_status))
-    except Exception:
-        log.debug("boot update letter refresh failed", exc_info=True)
+            refresh_after_check(runtime_status(update_status))
+        except Exception:
+            log.debug("boot update letter refresh failed", exc_info=True)
     broadcast_ws_sync({"type": "update_status_ready", "available": bool(update_status.get("available")),
                        "check_ok": update_status.get("check_ok")})
 
 
-def run_boot_update_check(fetch: bool, broadcast_ws_sync: Callable[[dict], Any]) -> None:
+def run_boot_update_check(fetch: bool, broadcast_ws_sync: Callable[[dict], Any], *, checkout_refusal: str = "",
+                          on_verified: Callable[[], Any] | None = None) -> None:
     """Run the one-shot boot update check, marking a fetching check in flight for the 6 h probe."""
     from supervisor import git_ops
-    from supervisor.git_ops_updates import fetching_update_check
+    from supervisor.git_ops_updates import boot_checkout_refusal, fetching_update_check, record_boot_checkout_refusal
 
+    repo = git_ops.current_repo_dir()
+    if reason := checkout_refusal or boot_checkout_refusal(repo):
+        record_boot_checkout_refusal(repo, reason)
+        log.warning("Boot update check skipped: %s", reason)
+        publish_boot_update_status({"check_ok": False}, broadcast_ws_sync)
+        return
+    if on_verified is not None:
+        on_verified()
     if fetch:
         with fetching_update_check():
             status = git_ops.compute_managed_update_status(fetch=True)
             publish_boot_update_status(status, broadcast_ws_sync)
         return
-    publish_boot_update_status(git_ops.compute_managed_update_status(fetch=False), broadcast_ws_sync)
+    from ouroboros.git_observation import local_git_objects
+
+    with local_git_objects():
+        status = git_ops.compute_managed_update_status(fetch=False)
+    publish_boot_update_status(status, broadcast_ws_sync)
 
 
 _head_start: Optional[Future] = None  # the latest provider-ready lifespan's (prepare_event_queue); a done one is inert
