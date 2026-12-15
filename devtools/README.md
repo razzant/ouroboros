@@ -13,6 +13,42 @@ Rules:
 - This is not an immune-system bypass: touched files are reviewed normally.
 - Promote code out of `devtools` only through a separate reviewed runtime plan.
 
+## Measure the cost of already-told replies
+
+Run the ordinary first-request report on a disposable data copy. Use the room
+ID and the window, reply ceiling and cold density you want to measure.
+
+```sh
+python -B devtools/context_fit_report.py --data /path/to/disposable-data --room 1 \
+  --window 250000 --reserve 65536 --mode max --ratio 1.0 --told-reply-cost --json
+```
+
+The `told_reply_cost` object counts whole, already-told Ouroboros replies still
+visible in other conversations. It gives the two requests' raw and
+density-adjusted input estimates, input plus reserve, remaining room, and signed
+input savings (control minus alternate). Both requests use one capture, the
+rendered mode, route geometry and selected tools of that start, and the ordinary
+memory renderer and estimator. The alternate takes the existing `F6w` form only
+for replies whose summary stays visible (`eligible_replies`). A previous attempt's
+fold can hide the newer summary. Replies that would lose their summary stay
+whole and count as `excluded_replies`. The estimate includes the rendered
+tellings and floor note. Owner words, unread and untold rows, and forms already
+taken by the fitter keep their places.
+If no replies qualify, both totals come from the original measurement.
+
+“Told” means a summary is available for the work. Several replies can share it;
+the report does not check how well it covers each reply. `input_tokens_saved`
+can be negative if the replacement costs more. The fitter does not spend any
+freed space on restoring other text in this comparison.
+
+Use `--caller root` to measure a queued root's start. Use `--snapshot` when the
+disposable copy needs private WAL recovery. The comparison refuses with a reason
+if there is no fitting ordinary start or, when replies qualify, the control
+redraw differs from that start. It emits aggregate estimates and is incompatible with
+`--dump` and `--session-provider`. It measures one offline start with a
+standalone tool registry. Provider acceptance, historical usage, and billing
+require separate evidence.
+
 ## Test-retirement instruments
 
 DEVELOPMENT "Retiring and merging tests" retires a class of tests by a re-runnable rule. Each tool
