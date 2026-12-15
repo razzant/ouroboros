@@ -475,7 +475,7 @@ def test_no_history_sized_duty_runs_in_the_server_and_the_child_spawns_under_cus
     monkeypatch.setattr(temp_sweep, "sweep_stale_temp_files", lambda root, **kw: (
         refuse("atomic temp walk")() if kw.get("atomic_temps", True) else sweep(root, **kw)))
     started, start = [], threading.Thread.start
-    monkeypatch.setattr(threading.Thread, "start", lambda thread: started.append(thread) or start(thread))
+    monkeypatch.setattr(threading.Thread, "start", lambda thread: start(thread) or started.append(thread))
     spawned = []
     report = json.dumps({"status": "completed", "jobs": {}}).encode()
     monkeypatch.setattr(process_custody, "spawn_supervised", lambda cmd, **kw: spawned.append((cmd, kw)) or _FakeChild(report))
@@ -490,7 +490,22 @@ def test_no_history_sized_duty_runs_in_the_server_and_the_child_spawns_under_cus
     _archive(data, 2)
     (data / "state" / "custody_trash" / "moved-0123456789ab").mkdir(parents=True)
 
-    sm._periodic_supervisor_maintenance([0.0], [0.0])  # the 600 s and 300 s cadences are due too
+    # A zero-wait look may defer while the two sweeps commit to a rollback journal.
+    # Let them finish before the actual dispatch thread reads its due jobs.
+    settled, dispatch = threading.Event(), unit._run
+
+    def after_sweeps(*args):
+        assert settled.wait(20)
+        dispatch(*args)
+
+    monkeypatch.setattr(unit, "_run", after_sweeps)
+    try:
+        sm._periodic_supervisor_maintenance([0.0], [0.0])  # the 600 s and 300 s cadences are due too
+        for thread in started:
+            if thread is not unit._thread:
+                thread.join(20)
+    finally:
+        settled.set()
     while any(thread.is_alive() for thread in started):  # every pass and the dispatch it ends with
         for thread in list(started):
             thread.join(20)
@@ -498,8 +513,7 @@ def test_no_history_sized_duty_runs_in_the_server_and_the_child_spawns_under_cus
     assert ran == []
     names = {thread.name for thread in started}
     assert "maintenance-child" in names and "evidence-packer" not in names
-    # The process's first look and the reconcile pass's look each spawn while the scheduled job
-    # stays due (this stub child does no work); every spawn is the custodied one.
+    # Overlapping looks share a slot. Every actual spawn must be the custodied one.
     assert 1 <= len(spawned) <= 2
     for cmd, kwargs in spawned:
         assert cmd[1:3] == ["-m", "ouroboros.maintenance"] and cmd[cmd.index("--data-root") + 1] == str(data)

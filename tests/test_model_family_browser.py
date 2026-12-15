@@ -22,6 +22,16 @@ FAMILY = "family/gemini-4-neon"
 SOME_UNREAD = f"{FAMILY}: some accounts' lists are not read yet · reopen this page to read again"
 
 
+def _catalog_text(form, expected):
+    """A visible editor can still be waiting for this row's own model catalog."""
+    from playwright.sync_api import expect
+
+    expect(form).to_contain_text(expected, use_inner_text=True)
+    text = form.inner_text()
+    assert expected in text, text
+    return text
+
+
 def _serve(ui, *, families=True, declaration=None):
     """An agy program whose two accounts list their models (and, on a newer engine, their families)."""
     _serve_program(ui, "agy", "Antigravity", families=families, declaration=declaration)
@@ -80,7 +90,7 @@ def test_a_family_is_chosen_with_the_effort_control_saved_and_reopened(role_ui):
     row = roles.open_agent(ui, "neon")
     assert row.locator('[data-subagent-field="model"]').input_value() == FAMILY
     assert row.locator('[data-subagent-effort-facet] [data-subagent-field="effort"]').input_value() == "low"
-    assert "Listed levels: low, high" in row.inner_text()
+    _catalog_text(row, "Listed levels: low, high")
     roles.capture(page, "model-family-3-reopened-pinned-low")
     page.set_viewport_size({"width": 390, "height": 844})
     row.locator('[data-subagent-field="model"]').scroll_into_view_if_needed()
@@ -97,8 +107,8 @@ def test_an_older_engine_keeps_a_saved_family_and_says_why_it_cannot_list_it(rol
     field = row.locator('[data-subagent-field="model"]')
     assert field.input_value() == FAMILY, "never reverted or replaced by another model"
     # The popup never lists a saved value it cannot offer (as for any unlisted model); the row says why instead.
+    _catalog_text(row, f"agy · {FAMILY}: model families need a newer Claudexor")
     assert row.locator("[data-model-custom]").is_visible()
-    assert f"agy · {FAMILY}: model families need a newer Claudexor" in row.inner_text()
     roles.capture(page, "model-family-4-older-engine")
     assert roles.press_editor_save(page).startswith("Saved")
     assert roles.saved_catalog(ui)["items"][0]["route"]["target_id"] == f"agy={FAMILY}", "saved as it was"
@@ -120,8 +130,7 @@ def test_an_unread_catalog_says_a_saved_family_is_not_checked(role_ui, theme):
     page = ui["page"]
     page.evaluate("theme => { document.documentElement.dataset.theme = theme; }", theme)
     assert row.locator('[data-subagent-field="model"]').input_value() == FAMILY
-    text = row.inner_text()
-    assert f"{FAMILY}: model list not read · reopen this page to read again" in text, text
+    text = _catalog_text(row, f"{FAMILY}: model list not read · reopen this page to read again")
     assert "newer Claudexor" not in text and "not listed" not in text
     roles.capture(page, f"model-family-5-{theme}-unread-not-checked")
     page.set_viewport_size({"width": 390, "height": 844})
@@ -238,7 +247,7 @@ def test_a_single_listed_level_is_said_as_listed_and_the_effort_stays_choosable(
     page = ui["page"]
     assert row.locator('[data-subagent-field="model"]').input_value() == "family/grok-4.7"
     assert row.locator('[data-subagent-effort-facet] [data-subagent-field="effort"]').input_value() == "low"
-    assert "Listed level: high only" in row.inner_text(), "the listed level, no promise of what a run gets"
+    _catalog_text(row, "Listed level: high only")  # A listed level makes no promise about a run.
     roles.capture(page, "model-family-r3-cursor-singleton")
 
 
@@ -270,8 +279,8 @@ def test_mixed_account_answers_keep_an_offer_and_never_claim_absence_everywhere(
         form = roles.open_agent(ui, agent)
         page.evaluate("theme => { document.documentElement.dataset.theme = theme; }", theme)
         page.set_viewport_size({"width": 1280, "height": 900})
-        text = form.inner_text()
-        assert expected in text and absent not in text, text
+        text = _catalog_text(form, expected)
+        assert absent not in text, text
         form.locator('[data-subagent-field="model"]').scroll_into_view_if_needed()
         roles.capture(page, f"model-family-6-{theme}-{frame}")
         page.set_viewport_size({"width": 390, "height": 844})
@@ -300,8 +309,7 @@ def test_mixed_answers_off_the_usable_accounts_never_say_no_account(role_ui, the
     page.evaluate("theme => { document.documentElement.dataset.theme = theme; }", theme)
     for width, height, suffix in ((1280, 900, ""), (390, 844, "-narrow")):
         page.set_viewport_size({"width": width, "height": height})
-        text = form.inner_text()
-        assert SOME_UNREAD in text, text
+        text = _catalog_text(form, SOME_UNREAD)
         assert "no usable account" not in text and "Listed level" not in text, text
         form.locator('[data-subagent-field="model"]').scroll_into_view_if_needed()
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), "no sideways scroll"
@@ -332,7 +340,7 @@ def test_a_usable_carrier_offers_its_own_levels_in_the_open_menu(role_ui, theme)
     page = ui["page"]
     form = roles.open_agent(ui, "neon")
     page.evaluate("theme => { document.documentElement.dataset.theme = theme; }", theme)
-    assert "Listed level: high only" in form.inner_text(), form.inner_text()
+    _catalog_text(form, "Listed level: high only")
     menu = _open_menu(page, form.locator('[data-subagent-field="model"]'), "neon", FAMILY,
                       f"model-family-7d-{theme}-usable-carrier-menu")
     offer = menu.locator(f'[data-model-value="{FAMILY}"]').inner_text()
@@ -383,8 +391,7 @@ def test_mixed_a_usable_account_missing_from_the_held_catalog_is_not_checked(rol
     page.evaluate("theme => { document.documentElement.dataset.theme = theme; }", theme)
     for width, height, suffix in ((1280, 900, ""), (390, 844, "-narrow")):
         page.set_viewport_size({"width": width, "height": height})
-        text = form.inner_text()
-        assert SOME_UNREAD in text, text
+        text = _catalog_text(form, SOME_UNREAD)
         assert "not listed by any account" not in text and "Unavailable" not in text, text
         form.locator('[data-subagent-field="model"]').scroll_into_view_if_needed()
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), "no sideways scroll"
@@ -414,8 +421,7 @@ def test_auto_absence_names_the_usable_accounts_it_judged(role_ui, theme):
     page.evaluate("theme => { document.documentElement.dataset.theme = theme; }", theme)
     for width, height, suffix in ((1280, 900, ""), (390, 844, "-narrow")):
         page.set_viewport_size({"width": width, "height": height})
-        text = form.inner_text()
-        assert f"{FAMILY} is not listed by any usable account now" in text, text
+        text = _catalog_text(form, f"{FAMILY} is not listed by any usable account now")
         assert "by any account" not in text and "not checked" not in text, text
         form.locator('[data-subagent-field="model"]').scroll_into_view_if_needed()
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), "no sideways scroll"

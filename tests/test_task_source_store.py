@@ -567,6 +567,78 @@ def test_a_refused_checkpoint_write_is_satisfied_only_when_its_exact_bytes_are_a
     assert artifacts.read_actor_source_bytes(data, tid, held_ref) == held
 
 
+def test_immediate_checkpoint_readback_keeps_the_hard_pack_refusal(tmp_path, monkeypatch):
+    from ouroboros import store
+
+    tid, fields = "task-refused-pack", dict(category="context_checkpoints", source_id="r", data=b"{}",
+                                           extension="json")
+    ref = artifacts.store_actor_source_bytes(tmp_path, tid, **fields)
+    lock = tss.ContainerLockBusy("synthetic write lock")
+    hard = store.StoreBusy("synthetic pack index cannot be inspected", reason="uninspectable")
+
+    def refuse_write(*args, **kwargs):
+        raise lock
+
+    def refuse_read(*args, **kwargs):
+        raise tss.ContainerLockBusy("synthetic read lock")
+
+    def refuse_pack(*args, **kwargs):
+        assert kwargs["rel_path"] == ref["path"] and store.bounded_wait(10) == 0
+        raise hard
+
+    monkeypatch.setattr(tss, "put_source", refuse_write)
+    monkeypatch.setattr(tss, "_ro_conn", refuse_read)
+    monkeypatch.setattr(evidence_packs, "_locate", refuse_pack)
+    with pytest.raises(tss.ContainerLockBusy) as caught:
+        artifacts.store_actor_source_bytes(tmp_path, tid, **fields)
+    assert caught.value is lock and isinstance(caught.value.__cause__, evidence_packs.EvidenceUnavailable)
+    assert caught.value.__cause__.__cause__ is hard
+
+
+@pytest.mark.parametrize(("kind", "exact", "waits"), [
+    ("container", False, [0]), ("sqlite", False, [0]), ("sqlite", True, [0]), ("race", True, [10, 10]),
+])
+def test_checkpoint_promotion_confirms_only_its_exact_parent_without_another_lock_wait(
+        tmp_path, monkeypatch, kind, exact, waits):
+    from ouroboros import source_retention, store
+
+    parent, child, tid = tmp_path / "parent", tmp_path / "child", "task-promote-source"
+    fields = dict(category="context_checkpoints", source_id="short", data=b"{}", extension="json")
+    ref = artifacts.store_actor_source_bytes(child, tid, **fields)
+    if exact and kind != "race":
+        artifacts.store_actor_source_bytes(parent, tid, loose=True, **fields)
+    before = {"promoted_source_handle_count": 0}
+    walk = source_retention.RetentionWalk(parent, child, before)
+    node = {"ref": ref, "task_id": tid}
+    blocked = {"container": tss.ContainerLockBusy("source lock refused"),
+               "sqlite": sqlite3.OperationalError("database is locked"),
+               "race": PermissionError("Windows sharing violation")}[kind]
+    observed, real_handle = [], evidence_packs.handle_bytes
+
+    def refuse_write(*args, **kwargs):
+        raise blocked
+
+    def readback(root, task, path, **kwargs):
+        assert (Path(root), task, path) == (parent, tid, ref["path"]), "a child copy proves nothing about the parent"
+        observed.append(store.bounded_wait(10))
+        try:
+            return real_handle(root, task, path, **kwargs)
+        except FileNotFoundError:
+            if kind == "race" and len(observed) == 1:
+                artifacts.store_actor_source_bytes(parent, task, loose=True, **fields)  # another publisher won
+            raise
+
+    monkeypatch.setattr(tss, "put_source", refuse_write)
+    monkeypatch.setattr(evidence_packs, "handle_bytes", readback)
+    if exact:
+        assert walk._source(node, fields["data"]) == ref and before["promoted_source_handle_count"] == 1
+    else:
+        with pytest.raises(tss.ContainerLockBusy if kind == "container" else evidence_packs.EvidenceUnavailable):
+            walk._source(node, fields["data"])
+        assert before["promoted_source_handle_count"] == 0
+    assert observed == waits
+
+
 @pytest.mark.skipif(os.name == "nt", reason="the native open's inode stat is POSIX-only")
 @pytest.mark.parametrize("existing", ["loose", "packed", "wrong", "missing"])
 def test_checkpoint_save_can_reuse_only_exact_bytes_after_open_stat_refusal(tmp_path, monkeypatch, existing):
@@ -1227,6 +1299,42 @@ def test_packed_copy_answers_every_reader_while_the_container_is_contended(tmp_p
         mp.setattr(tss, "_read_snapshot_chunks", lambda *_a, **_k: (_ for _ in ()).throw(tss.ContainerLockBusy("busy")))
         matches, *_rest = tsv.search_virtual_sources(art_dir, "XZ_ANSWERS", regex=False)
         assert [m.path for m in matches] == [vpath]
+
+    # The same coarse tick can be sampled after 110 or 120 ms. Only the latter used the full
+    # search allowance. Early contention still lets the real packed copy answer.
+    from types import SimpleNamespace
+
+    for failure in ("open", "row"):
+        for spent, expired in ((0.110, False), (0.012, False), (0.120, True)):
+            elapsed, grants = 0.0, []
+
+            def busy_read(*_a, **_kw):
+                nonlocal elapsed
+                elapsed = spent
+                raise sqlite3.OperationalError("database is locked")
+
+            def opening(*args, **kwargs):
+                nonlocal elapsed
+                if not grants:
+                    grants.append(kwargs["timeout_sec"])
+                    if failure == "row":
+                        elapsed = 0.040 if spent > 0.040 else 0.0
+                        return read(*args, **kwargs)
+                    elapsed = spent
+                raise tss.ContainerLockBusy("container held by a writer")
+
+            with monkeypatch.context() as mp:
+                read = tss._ro_conn
+                mp.setattr(tss, "_ro_conn", opening)
+                mp.setattr(tss, "_read_snapshot_chunks", busy_read)
+                mp.setattr(tsv, "time", SimpleNamespace(monotonic=lambda: 10 + int(elapsed * 64) / 64,
+                                                         perf_counter=lambda: 25 + elapsed))
+                dropped = {}
+                matches, _, _, hit, count = tsv.search_virtual_sources(
+                    art_dir, "XZ_ANSWERS", regex=False, deadline=10.120, dropped=dropped)
+                assert grants == [pytest.approx(0.120)] and elapsed == spent
+                assert hit is expired and [m.path for m in matches] == ([] if expired else [vpath])
+                assert count == dropped.get("read_error", 0) == (0 if expired else 1)
 
     def _busy(*_a, **_k):
         raise tss.ContainerLockBusy("container held by a writer")

@@ -25,7 +25,6 @@ export const HOST_NOTICE_PREFIXES = new Map(Object.entries({
     evolution_notice: ['🧬 Evolution stayed OFF: ', '🧬 Evolution stayed off: ',
         '🧬 Evolution: ', '🧬 Evolution campaigns are self-modification work',
         '🛑 Stopped evolution task(s): ', '⚠️ Evolution stop INCOMPLETE — still live: '],
-    promotion_notice: ['❌ Evolution promotion refused: '],
     managed_update_notice: ['🔒 An update is using the repository.'],
     supervisor_failure: ['🛑 The event-bus process of this server exited', '🛑 The task loop failed three times in a row'],
     retired_settings_notice: ['⚙️ Settings: '],
@@ -71,7 +70,7 @@ export const RETIRED_HOST_NOTICE_PREFIXES = new Map(Object.entries({
     // Producers that now write a host notice (ouroboros/host_notice.py): a phrase without a mark, its raw facts behind Details.
     restart_notice: ['🧬 Body adoption: '],
     evolution_cycle_outcome: ['🧬 Evolution cycle absorbed ', '⚠️ Evolution cycle abandoned '],
-    promotion_notice: ['❌ Failed to promote to stable: ', '✅ Promoted: '],
+    promotion_notice: ['❌ Evolution promotion refused: ', '❌ Failed to promote to stable: ', '✅ Promoted: '],
     managed_update_notice: ['📦 Managed update: '],
     deep_self_review_queued: ['🔎 Deep self-review queued: '],
     terminal_incident: ['🔌 Task ', '⚠️ Sending a message for task '],
