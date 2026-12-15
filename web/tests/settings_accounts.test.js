@@ -7,9 +7,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import { claudexorStatus } from '../modules/claudexor_status_store.js';
+import { LOCATION_REFUSAL_SENTENCE, claudexorStatus } from '../modules/claudexor_status_store.js';
 import { accountGroups, destroyHarnessAccounts, familyAction, harnessFamilyMarkup } from '../modules/harness_accounts.js';
-import { otherKeyRows, providerPending, providerRowFacts, quotaBars, quotaLeft } from '../modules/settings_accounts.js';
+import { otherKeyRows, providerLead, providerPending, providerRowFacts, quotaBars, quotaLeft } from '../modules/settings_accounts.js';
 import { editorLine, keyHeads, keyPath, keyTitle, parseKeyPath, referencesLine, setKeyEnabled } from '../modules/settings_connections.js';
 import { forgetSettingRows, readSettings } from '../modules/settings_controls.js';
 import { isQwenCloudUrl, qwenCloudDraftProblem } from '../modules/qwencloud_preset.js';
@@ -477,6 +477,46 @@ test('an unsettled press of the owner\'s own outranks the newest read of the pro
         { meta: 'Not installed where Claudexor runs', chip: null, action: { label: 'Install & connect', connect: true } });
 });
 
+test('an account Google refuses where it runs takes no turn: the provider\'s head and bars count it apart (#793)', () => {
+    // Claudexor #793, synthetic projections: one account in rotation, one Google refuses where it runs, one switched off.
+    const row = (id, over = {}) => ({ harness: 'agy', profile_id: id, display_name: id, enabled: true, identity: {},
+        status: { availability: 'available', verification: 'passed', verification_source: 'vendor' }, ...over });
+    const abroad = row('abroad', { location_refusal: LOCATION_REFUSAL_SENTENCE, status: { availability: 'available',
+        verification: 'failed', verification_source: 'vendor', verification_reason: 'unsupported_location' } });
+    const rows = [abroad, row('off', { enabled: false }), row('home')];
+    assert.deepEqual(providerRowFacts({ harness: 'agy', rows }), { meta: '1 of 3 in rotation', chip: null, action: null },
+        'no turn, and no sign-in asked');
+    const glance = quotaBars(rows, { quota: [] });
+    assert.deepEqual(glance.bars.map((bar) => bar.state), ['ok', 'away', 'off']);
+    assert.equal(glance.bars[1].left, null, 'its bar draws no height');
+    assert.equal(glance.words, '1 in rotation · 1 unavailable in this location · 1 out of rotation');
+    // Switched off, it is the owner's switch first; unread, a remembered refusal still asks for nothing.
+    assert.deepEqual(quotaBars([{ ...abroad, enabled: false }], { quota: [] }).bars.map((bar) => bar.state), ['off']);
+    assert.deepEqual(quotaBars([abroad], { quota: [] }, { accountsRead: 'failed' }).bars.map((bar) => bar.state), ['away']);
+});
+
+test('a provider page\'s lead promises turns only to accounts that take them, by its head\'s own count (#793)', () => {
+    // Synthetic projections: healthy accounts keep the benefit of taking turns; a switched-off account, one waiting for
+    // a sign-in and one Google refuses where it runs are counted apart, as the head in the list counts them.
+    const row = (harness, id, over = {}) => ({ harness, profile_id: id, display_name: id, enabled: true, identity: {},
+        status: { availability: 'available', verification: 'passed', verification_source: 'vendor' }, ...over });
+    const abroad = row('agy', 'abroad', { location_refusal: LOCATION_REFUSAL_SENTENCE, status: { availability: 'available',
+        verification: 'failed', verification_source: 'vendor', verification_reason: 'unsupported_location' } });
+    const signedOut = row('agy', 'signed-out', { status: { availability: 'available', verification: 'failed',
+        verification_source: 'vendor' } });
+    const off = row('agy', 'off', { enabled: false });
+    assert.equal(providerLead([row('codex', 'work')]), 'One account. Add a second one and they take turns.');
+    assert.equal(providerLead([abroad]), 'One account, not in rotation now.', 'a refused account is offered no turn');
+    assert.equal(providerLead(['a', 'b', 'c'].map((id) => row('codex', id))),
+        '3 accounts take turns, so a spent quota does not stop the work.');
+    assert.equal(providerLead([row('agy', 'home'), row('agy', 'home-2'), abroad, off]),
+        '2 of 4 accounts take turns, so a spent quota does not stop the work.');
+    assert.equal(providerLead([row('agy', 'home'), abroad, signedOut, off]), '4 accounts, 1 in rotation now.');
+    assert.equal(providerLead([abroad, signedOut, off]), '3 accounts, none in rotation now.');
+    assert.equal(providerLead([]), 'No account yet.');
+    assert.equal(providerLead([row('codex', 'work')], false), '', 'accounts not read say nothing');
+});
+
 test('the glance is one bar per account from windows that were read; the accounts that need sign-in stand first on the page', () => {
     const payload = statusAnswer();
     const rows = accountGroups(payload, { accountsRead: 'ok' })[0].rows;
@@ -660,6 +700,8 @@ test('a program the engine reads as absent stands in the list with its one press
     handles.push(settingsPageFor('accounts/agy').mount(page, { path: 'accounts/agy', row: '', ctx: world.ctx }));
     await settle();
     assert.equal(logins().length, before);
+    // Its one account failed its check: the lead promises it no turn, nor one a second account would bring (#793).
+    assert.equal(page.querySelector('[data-provider-lead]').textContent, 'One account, not in rotation now.');
 
     // Install on a program alone runs the program row's Install, once.
     await press('opencode');

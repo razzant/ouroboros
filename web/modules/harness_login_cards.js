@@ -16,18 +16,35 @@
 // proven (`loginReleaseProven`) — a 2xx cancel alone is not proof. Full mode adds paste-code input and
 // the delayed Advanced fallback; compact mode exposes any available attach command directly; an
 // explicit external terminal continuation is direct in both. Both report authentication only. Pure
-// helpers up top are node-tested without a DOM.
+// helpers up top are node-tested without a DOM; the facts a card reads off its job (its face, live line,
+// verdict words and offers) are harness_login_facts.js's.
 
 import { restoreFocusWithoutReveal } from './scroll_fade.js';
 import { apiFetch } from './api_client.js';
 import { harnessAccountIdentityMarkup } from './harness_presentation.js';
 import {
-    accountLoginConfirmed,
+    accountLoginOutcome,
     accountRows,
     claudexorPreparationLine,
     claudexorStatus,
     familyLabel,
 } from './claudexor_status_store.js';
+import {
+    LOCATION_UNAVAILABLE_SIGNIN_NOTE,
+    UNCONFIRMED_ROW_TEXT,
+    UNCONFIRMED_TEXT,
+    attachFallbackDue,
+    attachShellLabel,
+    deviceCodeDisclosure,
+    externalTerminalActionAvailable,
+    failureText,
+    jobDetail,
+    jobStateSummary,
+    loginCardFace,
+    loginInputSupport,
+    loginRetryAvailable,
+    loginStatusLine,
+} from './harness_login_facts.js';
 import { copyTextWithToast, openExternalViaHostBridge } from './ui_helpers.js';
 import { showToast } from './toast.js';
 import { escapeHtmlAttr as escapeHtml, safeExternalHrefAttr } from './utils.js';
@@ -42,9 +59,6 @@ export const LOGIN_CARD_COMPACT = 'compact';
 export const SIGN_IN_SCOPE_NOTE = 'Sign-in does not verify main-chat support or agent execution.';
 // Volatile-word masks of a standing card (paintCard): control characters, spelled as escapes (see begin()'s note).
 const SLOT_MASKS = { deviceCode: '\u0001device-code\u0002', state: '\u0001state-line\u0002' };
-
-const TERMINAL_TRANSPORT_ERRORS = new Set(['terminal_transport_unavailable', 'terminal_transport_unsupported',
-    'terminal_transport_probe_failed', 'terminal_transport_failed']);
 
 // ---------------------------------------------------------------------------
 // Pure helpers.
@@ -70,96 +84,26 @@ export function nextJobPollDelay(consecutiveFailures) {
 // established import path stays valid.
 export { normalizeProfileName, profileNameSubmission };
 
-export function attachShellLabel(shell) {
-    if (shell === 'powershell') return 'PowerShell';
-    if (shell === 'posix') return 'POSIX shell';
-    return 'your terminal shell';
-}
-
-export function deviceCodeDisclosure(envelope) {
-    // The transient read-time projection is canonical and envelope-level:
-    // {job, cursor, sequence, deviceCode?}. It is never journaled by the daemon
-    // and therefore must be read from the latest whole envelope, not recovered
-    // recursively from an accidental double-wrap.
-    const disclosure = envelope?.deviceCode;
-    if (!disclosure || typeof disclosure !== 'object'
-        || !disclosure.flow || !disclosure.verificationUrl) return null;
-    return {
-        url: String(disclosure.verificationUrl),
-        code: String(disclosure.userCode || ''),
-        flow: String(disclosure.flow),
-    };
-}
-
-// Which face the login card shows, in priority order. STRUCTURED WINS: when
-// the engine surfaces an OAuth device/link disclosure on ANY job the card
-// renders it (link-first). There is deliberately NO attach face any more: the
-// copy-paste command is a demoted, collapsed Advanced affordance under the
-// waiting face (attachFallbackDue below), never a primary card body — the
-// owner rejected terminal-first login outright. Pure for node tests.
-export function loginCardFace(active) {
-    if (!active) return 'none';
-    if (active.needsProfile) return 'name';
-    if (active.error) return 'error';
-    if (active.verdict?.kind === 'recovery') return 'recovery';
-    if (active.verdict?.kind === 'reconciled') return 'reconciled';
-    if (active.verdict?.kind === 'unavailable') return 'unavailable';
-    if (deviceCodeDisclosure(active.envelope || {})) return 'device';
-    return 'progress';
-}
-
-function durableTerminalTransportError(active) {
-    const code = active?.envelope?.job?.nativeCommand?.errorCode;
-    return typeof code === 'string' && TERMINAL_TRANSPORT_ERRORS.has(code) ? code : '';
-}
-
-const requiredActionsOf = (active) => (Array.isArray(active?.requiredActions) ? active.requiredActions : []);
-
-export function externalTerminalActionAvailable(active) {
-    if (!active || active.transport === 'client_pty' || active.attachCommand) return false;
-    const problemCode = String(active.problemCode || '');
-    if (TERMINAL_TRANSPORT_ERRORS.has(problemCode)) return requiredActionsOf(active).includes('use_external_terminal');
-    return Boolean(durableTerminalTransportError(active));
-}
-
-export function loginRetryAvailable(active) {
-    const code = String(active?.problemCode || '') || durableTerminalTransportError(active);
-    if (code !== 'terminal_transport_unavailable'
-        && code !== 'terminal_transport_unsupported') return true;
-    return requiredActionsOf(active).includes('retry_setup_login');
-}
-
-// How long the card waits for the engine to disclose a sign-in link before
-// offering the collapsed Advanced attach fallback.
-export const ATTACH_FALLBACK_MS = 20000;
-
-export function attachFallbackDue(active, nowMs) {
-    // The demoted fallback: only for a job that HAS a copy-paste command (the
-    // create answer issues one exactly for client_pty jobs — the POLL route's
-    // per-job attach_command is deliberately never read), and only when the
-    // primary path has nothing better: the engine predates the disclosure
-    // modes (engineDegraded — the create answer said so, or the input route
-    // 404'd), or no disclosure arrived within the window. A rendered
-    // disclosure keeps the fallback hidden unless the engine is degraded:
-    // link-first, always.
-    if (!active || !active.attachCommand) return false;
-    if (active.engineDegraded) return true;
-    if (deviceCodeDisclosure(active.envelope || {})) return false;
-    const started = Number(active.startedAtMs) || 0;
-    return started > 0 && (Number(nowMs) - started) >= ATTACH_FALLBACK_MS;
-}
-
-export function loginInputSupport(envelope) {
-    // Card shape 2 discriminator: can the user paste the browser's code back
-    // into this job? The engine's typed disclosure FLOW is the structural
-    // marker (3.3.7 final contract): `oauth_url_input` = sign-in link plus an
-    // optional paste-code the daemon forwards (claude's manual-callback
-    // path); `oauth_url`/`chatgpt` stay link-only. No boolean sidecar and no
-    // harness-name fallback — the enum decides. The input is OPTIONAL by
-    // design: claude's localhost callback may complete the login with no code
-    // ever shown, so the field's presence never implies obligation.
-    return deviceCodeDisclosure(envelope)?.flow === 'oauth_url_input';
-}
+// The facts a card reads off its job are defined once, in harness_login_facts.js.
+// This module stays the entry point in use for them (its tests and the card
+// gallery import them from here), so they are re-exported, never redefined.
+export {
+    ATTACH_FALLBACK_MS,
+    LOCATION_UNAVAILABLE_SIGNIN_NOTE,
+    UNCONFIRMED_ROW_TEXT,
+    UNCONFIRMED_TEXT,
+    attachFallbackDue,
+    attachShellLabel,
+    deviceCodeDisclosure,
+    externalTerminalActionAvailable,
+    failureText,
+    jobDetail,
+    jobStateSummary,
+    loginCardFace,
+    loginInputSupport,
+    loginRetryAvailable,
+    loginStatusLine,
+} from './harness_login_facts.js';
 
 // Job-failure reasons a stale post-login verification read can fabricate:
 // codex clears its auth store when a login STARTS, so a probe in that window
@@ -192,47 +136,6 @@ export function loginVerdict(envelope) {
         return { kind: 'recheck', reason: verdictReason };
     }
     return { kind: 'failure', reason: verdictReason };
-}
-
-export function failureText(reason) {
-    return `Sign-in failed — ${String(reason || 'unknown reason').replace(/_/g, ' ')}.`;
-}
-
-// A bounded re-check that RAN OUT is not a failure. The verdict it re-checks
-// was already judged unproven (a verification race), and the account row it
-// waits for routinely lands a tick after the window closes — so the honest
-// answer is "not confirmed yet", pointing at the two places the truth appears,
-// never a hard "Sign-in failed" for a login that may well have succeeded.
-export const UNCONFIRMED_TEXT =
-    'Could not confirm the sign-in yet — check the account row above, or press Refresh.';
-
-export function jobDetail(envelope) {
-    // The engine's own SENTENCE about a settled job, beside the typed reason:
-    // `message` on the canonical envelope's one bare job. The card used to
-    // drop it entirely: a codex
-    // login that ended `auth_not_ready` rendered only the fixed
-    // UNCONFIRMED_TEXT, while the daemon had already said exactly what was
-    // wrong ("native Codex session is not logged in") and that text was
-    // sitting in the snapshot the card was holding. A typed reason names a
-    // CATEGORY; this names the thing that happened, so it is the half the
-    // owner needs and the half that reached no reader.
-    const value = envelope?.job?.message;
-    return typeof value === 'string' ? value.trim() : '';
-}
-
-export function loginStatusLine(envelope) {
-    // The live state line for a non-terminal job — plain words mapped from
-    // the typed state/phase, never raw enum spellings glued together (the old
-    // "Login failed · completed" contradiction is structurally impossible
-    // now: a terminal job renders a verdict, never this line).
-    const summary = jobStateSummary(envelope);
-    if (summary.terminal) return '';
-    if (summary.phase === 'verifying') return 'Checking the sign-in…';
-    if (deviceCodeDisclosure(envelope)) return 'Waiting for you to finish signing in in the browser…';
-    if (summary.phase === 'awaiting_user' || summary.state === 'waiting_for_input') {
-        return 'Waiting for the sign-in link…';
-    }
-    return 'Starting the sign-in…';
 }
 
 export async function submitLoginInput(jobId, value, { fetchImpl = apiFetch } = {}) {
@@ -273,18 +176,21 @@ export async function confirmLoginLive(harness, profileId, {
     isStale = () => false,
     // The read seam. It goes through the SHARED store by default, so the
     // account rows this re-check consults are the very rows on screen — one
-    // request, one truth. Tests inject a direct reader.
-    readStatus = null,
+    // request, one truth: a roster read begun after `since` (the store ticket
+    // taken when the job was seen settled), never a held, failed or discarded
+    // one that may predate the sign-in (#793). Tests inject a direct reader.
+    readStatus = null, since = 0,
 } = {}) {
     // The verify-race re-check: briefly re-poll live account status and let
     // IT decide, instead of declaring failure off the job's one stale
-    // verification read. Bounded; answers with the last payload so the caller
-    // can refresh the rows from the same reads.
+    // verification read. A login ('passed') or Google's refusal of the account
+    // where it runs ('refused') answers; bounded, it returns the last payload
+    // so the caller can refresh the rows from the same reads.
     const read = typeof readStatus === 'function'
         ? readStatus
         : async () => {
-            await store.refresh();
-            return store.error ? null : store.snapshot;
+            await store.refresh({ afterCurrent: true });
+            return store.newer?.('accounts', since) ? store.snapshot : null;
         };
     let payload = null;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -294,13 +200,12 @@ export async function confirmLoginLive(harness, profileId, {
             const data = await read();
             if (data) {
                 payload = data;
-                if (accountLoginConfirmed(data, harness, profileId)) {
-                    return { confirmed: true, stale: false, payload };
-                }
+                const outcome = accountLoginOutcome(data, harness, profileId);
+                if (outcome) return { confirmed: outcome === 'passed', outcome, stale: false, payload };
             }
         } catch (err) { /* transient; the next attempt retries */ }
     }
-    return { confirmed: false, stale: false, payload };
+    return { confirmed: false, outcome: '', stale: false, payload };
 }
 
 export function resolvedJobProfileId(envelope) {
@@ -325,19 +230,6 @@ export function pollResponseApplies(captured, current) {
     // Pure so the ordering rule is asserted without a DOM or a timer.
     return Boolean(captured) && captured === current
         && !captured.verdict && !captured.confirming;
-}
-
-export function jobStateSummary(envelope) {
-    // Every operation now returns the same browser envelope {job, ...metadata}.
-    // There is deliberately no bare-job or nested-envelope compatibility read:
-    // accepting both is what hid an accidental double-wrap and lost the
-    // envelope-level device-code projection when the backend was corrected.
-    const job = envelope?.job;
-    const state = String(job?.state || '');
-    const phase = String(job?.phase || '');
-    const terminal = ['succeeded', 'failed', 'cancelled', 'timed_out',
-        'interrupted_unknown', 'not_supported'].includes(state);
-    return { state, phase, terminal, succeeded: state === 'succeeded' };
 }
 
 export const LOGIN_CUSTODY_RELEASED = 'released';
@@ -428,15 +320,31 @@ export async function reconcileLoginJob(jobId, fetchImpl = apiFetch) {
     }
 }
 
-export function loginCardHtml(active, nowMs = Date.now(), { mode = LOGIN_CARD_FULL, statusPayload = null, slotMask = false } = {}) {
+export function loginCardHtml(active, nowMs = Date.now(), {
+    mode = LOGIN_CARD_FULL, statusPayload = null, slotMask = false, refused = false,
+} = {}) {
     // The card's whole body as a STRING — pure, so every face is asserted in
     // node without a DOM: the unsafe-URL refusal, the unconfirmed re-check,
     // and the rule that a verdict silences the live status line.
+    //
+    // `refused`: a roster read begun after the verdict was first shown types
+    // Google refusing this account where it runs (#793). No sign-in changes
+    // that, so the card offers none (Try again, Connect again, the external
+    // terminal) and drops its Refresh advice, saying why where it withheld an
+    // offer; the verdict keeps its own words and gains no claim.
     if (!active) return '';
     const compact = mode === LOGIN_CARD_COMPACT;
     const summary = jobStateSummary(active.envelope || {});
     const disclosure = deviceCodeDisclosure(active.envelope || {});
     const face = loginCardFace(active);
+    // A settled verdict that proved no sign-in: the job failed, or its re-check ran out.
+    const unproven = active.verdict?.kind === 'failure' || active.verdict?.kind === 'unconfirmed';
+    const retry = !refused && loginRetryAvailable(active);
+    // Beside a verdict the card no longer follows its job (it settled, polling lost contact or stopped, or the job is
+    // gone): the job's sign-in instructions are its last snapshot's, and with that refusal no next step: no link or
+    // code, no code to paste, no terminal command. The card's own refused verdict says so before any later read can.
+    // A cancel-failure note keeps them while the job may still be live.
+    const lapsed = (refused && Boolean(active.verdict)) || active.verdict?.kind === 'refused';
     // NOT .panel-card: that class lives in onboarding.css, which the settings
     // pages never load — the card rendered with no frame at all (finding #4).
     const bits = [`<div class="harness-login-card" data-login-card data-login-mode="${escapeHtml(compact ? LOGIN_CARD_COMPACT : LOGIN_CARD_FULL)}">`,
@@ -446,7 +354,7 @@ export function loginCardHtml(active, nowMs = Date.now(), { mode = LOGIN_CARD_FU
         for (const action of active.maintenanceProblem ? active.requiredActions || [] : []) {
             bits.push(`<div class="settings-inline-note" data-login-required-action>${escapeHtml(action)}</div>`);
         }
-        if (loginRetryAvailable(active)) {
+        if (retry) {
             bits.push('<button type="button" class="btn btn-primary" data-login-retry>Try again</button>');
         }
     } else if (face === 'name') {
@@ -466,7 +374,7 @@ export function loginCardHtml(active, nowMs = Date.now(), { mode = LOGIN_CARD_FU
             </div>
             <details class="harness-advanced" data-login-engine-said><summary>Details</summary><p>${escapeHtml(active.needsProfile.message)}</p></details>
         `);
-    } else if (face === 'device') {
+    } else if (face === 'device' && !lapsed) {
         // LINK-FIRST: the prominent action is opening the disclosed sign-in URL, with an explicit copy
         // affordance. That link is a PRIMARY click target built from engine-supplied text, so it goes
         // through the house helper: http/https only, escaped by the helper itself. Anything else —
@@ -514,7 +422,7 @@ export function loginCardHtml(active, nowMs = Date.now(), { mode = LOGIN_CARD_FU
     // is unconditional while the job awaits the user, with the hint carrying
     // both the "if" and the optionality (no code is needed when the callback
     // completes on its own).
-    if (!compact && face === 'device' && loginInputSupport(active.envelope || {}) && !summary.terminal) {
+    if (!compact && face === 'device' && !lapsed && loginInputSupport(active.envelope || {}) && !summary.terminal) {
         const busy = active.inputBusy || active.inputSent;
         bits.push(`
             <div class="harness-code-entry" data-code-entry>
@@ -546,12 +454,16 @@ export function loginCardHtml(active, nowMs = Date.now(), { mode = LOGIN_CARD_FU
             bits.push('<button type="button" class="btn btn-primary" data-login-reconcile>Check again</button>');
         }
     } else if (face === 'reconciled') {
-        bits.push('<div class="settings-inline-status" data-tone="ok" data-login-verdict>The previous sign-in process is no longer blocking a new sign-in.</div>');
-        if (!compact) {
+        // Beside Google's refusal no new sign-in is offered, so nothing is said to be unblocked (#793).
+        const words = refused ? 'The previous sign-in process has stopped.'
+            : 'The previous sign-in process is no longer blocking a new sign-in.';
+        bits.push(`<div class="settings-inline-status" data-tone="ok" data-login-verdict>${words}</div>`);
+        if (!compact && !refused) {
             bits.push('<button type="button" class="btn btn-primary" data-login-retry>Connect again</button>');
         }
     } else if (face === 'unavailable') {
-        bits.push('<div class="settings-inline-status" data-tone="muted" data-login-verdict>This sign-in job is no longer available. Refresh the account status before trying again.</div>');
+        const advice = refused ? '' : ' Refresh the account status before trying again.';
+        bits.push(`<div class="settings-inline-status" data-tone="muted" data-login-verdict>This sign-in job is no longer available.${advice}</div>`);
     } else if (active.verdict?.kind === 'success') {
         bits.push(`<div class="settings-inline-status" data-tone="ok" data-login-verdict>Signed in.</div>
             <div class="settings-inline-note" data-login-scope>${SIGN_IN_SCOPE_NOTE}</div>`);
@@ -560,37 +472,39 @@ export function loginCardHtml(active, nowMs = Date.now(), { mode = LOGIN_CARD_FU
     } else if (active.verdict?.kind === 'unconfirmed') {
         // The re-check window closed without the row appearing. Unknown, not
         // failed — worded so the owner looks where the answer actually lands.
-        bits.push(`<div class="settings-inline-status" data-tone="warn" data-login-verdict>${escapeHtml(UNCONFIRMED_TEXT)}</div>`);
+        bits.push(`<div class="settings-inline-status" data-tone="warn" data-login-verdict>${escapeHtml(refused ? UNCONFIRMED_ROW_TEXT : UNCONFIRMED_TEXT)}</div>`);
+    } else if (active.verdict?.kind === 'refused') {
+        // What the read after this sign-in said, in the past tense: the account row says what holds now (#793).
+        bits.push('<div class="settings-inline-status" data-tone="warn" data-login-verdict>Signed in, but Google refused this account in this location.</div>');
     }
     // A settled non-success verdict in COMPACT mode still offers the retry the
     // mode promises; in full mode the account row's own Connect button is the
-    // retry, exactly as today.
-    if (compact && loginRetryAvailable(active)
-        && (active.verdict?.kind === 'failure' || active.verdict?.kind === 'unconfirmed')) {
+    // retry, exactly as today. Google's refusal of the account (the refused
+    // verdict, or a later read) leaves nothing to retry (#793).
+    if (compact && unproven && retry) {
         bits.push('<button type="button" class="btn btn-primary" data-login-retry>Try again</button>');
     }
     // …and beside that verdict, the engine's own explanation. The two verdict
     // texts above are FIXED constants (deliberately: one is a category, the
     // other an honest "unknown"), so without this line a settled login says
     // nothing about WHY — the daemon's sentence lived in the snapshot and was
-    // rendered nowhere. Only for a settled non-success verdict: beside
-    // "Signed in." a stale message would contradict the outcome, and while the
-    // job is pending the live status line already owns the card.
-    if (!compact && (active.verdict?.kind === 'failure' || active.verdict?.kind === 'unconfirmed')) {
+    // rendered nowhere. Only for a settled failure or unconfirmed verdict:
+    // beside "Signed in." a stale message would contradict the outcome, beside
+    // Google's refusal the account row already says its words (#793), and
+    // while the job is pending the live status line already owns the card.
+    if (!compact && unproven) {
         // #125: a verdict minted client-side (the poll give-up) carries its own
         // sentence; a daemon-settled verdict keeps the engine's own message.
-        const detail = String(active.verdict?.detail || '').trim() || jobDetail(active.envelope || {});
-        if (detail) {
+        const own = String(active.verdict?.detail || '').trim();
+        const detail = own || jobDetail(active.envelope || {});
+        // A later read typing that refusal (#793) leaves the engine's sentence whole as the job's record, collapsed under
+        // a past-tense summary: it may still advise a recheck or another sign-in, which no longer helps, and it is never
+        // parsed for that.
+        if (detail && refused && !own) {
+            bits.push(`<details class="harness-advanced" data-login-engine-said><summary>Earlier sign-in details</summary><p>${escapeHtml(detail)}</p></details>`);
+        } else if (detail) {
             bits.push(`<div class="settings-inline-note" data-login-detail>${escapeHtml(detail)}</div>`);
         }
-    }
-    if (externalTerminalActionAvailable(active)) {
-        bits.push(`
-            <div class="settings-inline-note" data-login-external-action>
-                This sign-in cannot use the in-app terminal transport on this host.
-            </div>
-            <button type="button" class="btn btn-primary" data-login-external-terminal>Continue in external terminal</button>
-        `);
     }
     // An explicit external-terminal continuation exposes its usable command
     // immediately in both render modes; compact also exposes any attach-capable
@@ -598,7 +512,24 @@ export function loginCardHtml(active, nowMs = Date.now(), { mode = LOGIN_CARD_FU
     // text for the labelled shell, never an embedded terminal.
     const directExternal = !!active.attachCommand && !summary.terminal
         && (active.transport === 'client_pty' || compact);
-    if (directExternal) {
+    // The demoted attach fallback: a collapsed Advanced affordance, only when
+    // due (engine predates the disclosure modes, or no link within the
+    // window) and only while the job can still be attached.
+    const advanced = !compact && !directExternal && !summary.terminal && attachFallbackDue(active, nowMs);
+    const external = externalTerminalActionAvailable(active);
+    if (external && !refused && active.verdict?.kind !== 'refused') {
+        bits.push(`
+            <div class="settings-inline-note" data-login-external-action>
+                This sign-in cannot use the in-app terminal transport on this host.
+            </div>
+            <button type="button" class="btn btn-primary" data-login-external-terminal>Continue in external terminal</button>
+        `);
+    } else if (refused && active.verdict?.kind !== 'refused' && (face === 'error' || face === 'reconciled' || external
+        || (compact && unproven) || (lapsed && (face === 'device' || directExternal || advanced)))) {
+        // Where a later read withheld an offer the card says why; the refused verdict says it itself.
+        bits.push(`<div class="settings-inline-note" data-tone="warn" data-login-refusal-reason>${LOCATION_UNAVAILABLE_SIGNIN_NOTE}</div>`);
+    }
+    if (directExternal && !lapsed) {
         const commandLabel = attachShellLabel(active.attachShell);
         bits.push(`
             <div class="harness-external-terminal" data-login-external-command>
@@ -609,10 +540,7 @@ export function loginCardHtml(active, nowMs = Date.now(), { mode = LOGIN_CARD_FU
             </div>
         `);
     }
-    // The demoted attach fallback: a collapsed Advanced affordance, only when
-    // due (engine predates the disclosure modes, or no link within the
-    // window) and only while the job can still be attached.
-    if (!compact && !directExternal && !summary.terminal && attachFallbackDue(active, nowMs)) {
+    if (advanced && !lapsed) {
         const commandLabel = attachShellLabel(active.attachShell);
         bits.push(`
             <details class="harness-advanced" data-login-advanced>
@@ -763,9 +691,14 @@ export function createLoginCardController({
     // runtime moved through installing -> starting -> serving; the phase line
     // froze on its first words. A BARE subscription (no visibility predicate)
     // cannot by itself make the store poll — it rides whatever reads the
-    // visible surfaces and the login hold cause.
+    // visible surfaces and the login hold cause. A settled verdict or a
+    // cancel-failure note follows the rows too: a roster read typing Google's
+    // refusal of the account (#793) changes what the card may offer.
     const releasePhaseFollow = store?.subscribe
-        ? store.subscribe(() => { captureRoster(); if (ctl.active?.preparingRuntime) render(); })
+        ? store.subscribe(() => {
+            captureRoster();
+            if (ctl.active?.preparingRuntime || ctl.active?.verdict || ctl.active?.error) render();
+        })
         : () => {};
 
     function render() {
@@ -773,9 +706,14 @@ export function createLoginCardController({
     }
 
     function paintCard() {
+        const active = ctl.active;
+        // A verdict or a cancel-failure note is dated at its first paint: it learns of Google's
+        // refusal of the account only from roster reads begun after it (#793).
+        if (active && (active.verdict || active.error) && active.verdictTicket === undefined) {
+            active.verdictTicket = store?.ticket?.() ?? 0;
+        }
         const hostEl = getHost();
         if (!hostEl) return;
-        const active = ctl.active;
         if (!active) { emptyHost(hostEl); return; }
         // Resolve at paint time: only a proven current catalog read may lend
         // its display name; a retained snapshot after a gap stays untrusted.
@@ -788,13 +726,18 @@ export function createLoginCardController({
         // positive "Installing…" claim alive off a dead read.
         const nowMs = now();
         const statusPayload = store?.error ? null : (store?.snapshot || null);
-        const markup = loginCardHtml(active, nowMs, { mode, statusPayload });
+        // The card's own row, as the same predicate the re-check uses reads it (#793).
+        const refused = Boolean(active.verdict || active.error)
+            && Boolean(store?.newer?.('accounts', active.verdictTicket))
+            && accountLoginOutcome(store.snapshot, active.harness,
+                active.profile || resolvedJobProfileId(active.envelope || {})) === 'refused';
+        const markup = loginCardHtml(active, nowMs, { mode, statusPayload, refused });
         // An answer that changes nothing leaves the DOM alone; one re-wording only this job's volatile slots
         // (SLOT_MASKS) leaves every control node alone too, so a held press survives the poll and its release
         // is one real click. Anything structural — another job, face or verdict — repaints the card instead.
         const same = painted.card && painted.card === hostEl.firstElementChild && painted.active === active;
         if (same && painted.markup === markup) { writeInPlace(hostEl, active, statusPayload); return; }
-        const masked = loginCardHtml(active, nowMs, { mode, statusPayload, slotMask: true });
+        const masked = loginCardHtml(active, nowMs, { mode, statusPayload, refused, slotMask: true });
         if (same && painted.masked === masked) { painted.markup = markup; writeInPlace(hostEl, active, statusPayload); return; }
         // The swap wires the card too: an Advanced this job's owner opened is open again before focus returns into it.
         const swap = () => { hostEl.innerHTML = markup; writeInPlace(hostEl, active, statusPayload); wireLoginCard(hostEl, active); };
@@ -818,9 +761,10 @@ export function createLoginCardController({
     }
 
     // A settled card repaints, asks the shared store for the rows it changed, and tells its host.
+    // The roster it asks for begins after any read already in flight, which may predate the sign-in (#793).
     function announceSettled() {
         render();
-        store?.refresh?.();
+        store?.refresh?.({ afterCurrent: true });
         onSettled();
     }
 
@@ -915,11 +859,19 @@ export function createLoginCardController({
         });
     }
 
+    // A face that replaces a cancel-failure note is dated afresh: a roster read
+    // between the two proves nothing after it (#793). Every path that drops the
+    // note drops it here.
+    function dropError(active) {
+        if (active.error) delete active.verdictTicket;
+        active.error = '';
+    }
+
     function showRecovery(active, result, fallbackDetail = '') {
         if (result.envelope) active.envelope = result.envelope;
         active.absent = false;
         active.custodyStatus = result.status;
-        active.error = '';
+        dropError(active);
         active.confirming = false;
         active.verdict = {
             kind: 'recovery',
@@ -1059,7 +1011,7 @@ export function createLoginCardController({
 
         stopAllPolling();
         if (!shuttingDown && result.absent) {
-            active.error = '';
+            dropError(active);
             active.confirming = false;
             active.verdict = { kind: 'unavailable', reason: 'job_absent' };
             announceSettled();
@@ -1119,7 +1071,7 @@ export function createLoginCardController({
             if (result.envelope) active.envelope = result.envelope;
             if (result.absent) active.absent = true;
             if (result.status === LOGIN_CUSTODY_RELEASED) {
-                active.error = '';
+                dropError(active);
                 active.custodyStatus = LOGIN_CUSTODY_RELEASED;
                 active.verdict = result.absent
                     ? { kind: 'unavailable', reason: 'job_absent' }
@@ -1290,7 +1242,7 @@ export function createLoginCardController({
                 if (result.status === LOGIN_CUSTODY_UNKNOWN) {
                     prev.custodyStatus = LOGIN_CUSTODY_UNKNOWN;
                     prev.error = 'Could not cancel the active sign-in — it may still be running. '
-                        + 'Retry from its card, or dismiss it first.';
+                        + 'Wait for it to finish, or dismiss it once the daemon is reachable.';
                 }
                 answer(render);
                 return;
@@ -1454,7 +1406,7 @@ export function createLoginCardController({
             if (absent) {
                 active.absent = true;
                 active.custodyStatus = LOGIN_CUSTODY_RELEASED;
-                active.error = '';
+                dropError(active);
                 active.verdict = { kind: 'unavailable', reason: 'job_absent' };
                 stopAllPolling();
                 announceSettled();
@@ -1471,7 +1423,7 @@ export function createLoginCardController({
                 // face forever — a recovered daemon + succeeded login used to leave the card stuck on the
                 // cancel-error face while the account row said connected. Fatal START errors never
                 // reach this line: a job that failed to create has no jobId and is never polled.
-                active.error = '';
+                dropError(active);
                 active.custodyStatus = '';
             }
             const verdict = loginVerdict(active.envelope || {});
@@ -1490,9 +1442,14 @@ export function createLoginCardController({
                 active.verdict = {
                     kind: 'unconfirmed',
                     reason: 'job_poll_lost_contact',
-                    detail: 'Lost contact with the sign-in job — the sign-in may '
-                        + 'still have completed. Press Refresh to re-check the account.',
+                    // Its verdict line already advises Refresh, unless Google's
+                    // refusal of the account makes that moot (#793).
+                    detail: 'Lost contact with the sign-in job — the sign-in may still have completed.',
                 };
+                // …nor may a cancel-failure note mask this verdict with its own
+                // Try again. The custody that note proved unknown stays, so a
+                // later Close repeats the DELETE.
+                dropError(active);
                 releaseStatusPolling();
                 announceSettled();
                 return;
@@ -1517,7 +1474,9 @@ export function createLoginCardController({
         // The verify-race: never declare failure off one stale verification read
         // (the owner's codex login SUCCEEDED while the card said "Login failed ·
         // completed"). Live account status — the truth the rows themselves render
-        // — briefly re-polled, is the judge.
+        // — briefly re-polled, is the judge: only roster reads begun after the job
+        // was seen settled (the host discards older ones crossing it, #793).
+        const since = store?.ticket?.() ?? 0;
         active.confirming = true;
         render();
         // The row address: the profile the card started with, upgraded to the
@@ -1527,7 +1486,7 @@ export function createLoginCardController({
         const rowAddress = active.profile
             || resolvedJobProfileId(active.envelope || {}) || '';
         const check = await confirmLoginLive(active.harness, rowAddress, {
-            store,
+            store, since,
             isStale: () => ctl.active !== active,
         });
         if (ctl.active !== active || ctl.disposed) return;
@@ -1537,15 +1496,18 @@ export function createLoginCardController({
         // before the account row lands, while a reading that arrived meanwhile
         // (the held status poll, an owner wake) already shows the login — so
         // the newest committed snapshot is judged with the same predicate
-        // before "unconfirmed" may be said.
-        const confirmed = check.confirmed
-            || accountLoginConfirmed(store?.snapshot, active.harness, rowAddress);
+        // before "unconfirmed" may be said, when a roster read begun after
+        // `since` produced it (#793).
+        const outcome = check.outcome || accountLoginOutcome(store?.newer?.('accounts', since) ? store.snapshot : null,
+            active.harness, rowAddress);
         // An exhausted window is not a failure verdict: the job's own read was
         // already judged unproven, and the account row often appears a tick after
-        // the bounded re-poll gives up. Say that, and say where to look.
-        active.verdict = confirmed
+        // the bounded re-poll gives up. Say that, and say where to look. Google's
+        // refusal of the account where it runs is its own fact (#793): the
+        // sign-in happened, and no new one changes the refusal.
+        active.verdict = outcome === 'passed'
             ? { kind: 'success', reason: '' }
-            : { kind: 'unconfirmed', reason: verdict.reason };
+            : { kind: outcome === 'refused' ? 'refused' : 'unconfirmed', reason: verdict.reason };
         releaseStatusPolling();
         render();
         onSettled();

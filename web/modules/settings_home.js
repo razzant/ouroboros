@@ -22,7 +22,7 @@ import { PLACES_CHANGED_EVENT, normalizeConsciousness, parseRoster } from './con
 import { headlineView } from './consciousness_dashboard.js';
 import { consciousnessMark } from './consciousness_words.js';
 import { getContributions } from './contributions.js';
-import { refreshActionKind, verificationBadge } from './harness_accounts.js';
+import { needsSignIn, refreshActionKind } from './harness_accounts.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { getHostModules, pageModuleCases } from './host_modules.js';
 import { LIVE_PAGES, liveAnswer, watchLivePage } from './live_pages.js';
@@ -64,8 +64,6 @@ const NOT_CHECKED = 'Not checked';
 const truthy = (value) => value === true || /^(true|1|yes|on)$/i.test(String(value ?? '').trim());
 const count = (n, one, many) => fmt(n === 1 ? one : many, { n });
 
-/** An account that needs sign-in again: enabled, and its login was checked and did not pass (harness_accounts.js). */
-const needsSignIn = (row) => row.enabled !== false && verificationBadge(row).tone === 'error';
 const serverName = (server) => String(server?.name || server?.label || server?.id || server?.slug || '');
 
 /**
@@ -89,7 +87,7 @@ export function needRows(facts = {}) {
     // concerns (its answer on the home or its page), never as a line of the card with a Check.
     if (accounts?.read === READ_OK) {
         const byHarness = new Map();
-        for (const row of accounts.rows.filter(needsSignIn)) byHarness.set(row.harness, [...(byHarness.get(row.harness) || []), row]);
+        for (const row of accounts.rows.filter((row) => needsSignIn(row))) byHarness.set(row.harness, [...(byHarness.get(row.harness) || []), row]);
         for (const [harness, list] of byHarness) {
             const label = familyLabel(harness, accounts.snapshot);
             rows.push({ kind: 'sign-in', id: harness, owner: true, action: 'Sign in', open: `accounts/${harness}`,
@@ -161,7 +159,7 @@ function accountsWords(accounts, settings) {
     if (!read && keys === null) return undefined;
     const known = read ? count(accounts.rows.length, '{n} account', '{n} accounts') : '';
     // An account that needs sign-in again is the owner's move, as its line of the card says.
-    return { text: [known, apiWords, membershipWords].filter(Boolean).join(', '), owner: read && accounts.rows.some(needsSignIn) };
+    return { text: [known, apiWords, membershipWords].filter(Boolean).join(', '), owner: read && accounts.rows.some((row) => needsSignIn(row)) };
 }
 
 function toolsWords(tools) {
@@ -559,9 +557,12 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
 
     // The accounts store as it stands: this subscriber is never a visible surface, so it arms no poll and asks it nothing.
     // Until a page has read the accounts there, the home's own passive roster says them (`roster`), so the Accounts row
-    // and the card say the same beside every page.
+    // and the card say the same beside every page. The store's read retires that roster and any answer still on its way
+    // (`rosterEra`): a later failed store read leaves the store's own memory, never an older roster's sign-in line.
+    let rosterEra = 0;
     const storeRead = () => store.reads?.accounts === READ_OK;
     const readAccounts = (view = { reads: store.reads, snapshot: store.snapshot, everSettled: store.everSettled }) => {
+        if (view.reads?.accounts === READ_OK) { facts.roster = null; rosterEra += 1; }
         const own = view.reads?.accounts !== READ_OK && facts.roster;
         facts.accounts = own ? { read: facetReadState(facts.roster, 'accounts'), snapshot: facts.roster, rows: accountRows(facts.roster), kind: 'refresh' }
             : { read: view.reads?.accounts, snapshot: view.snapshot, rows: accountRows(view.snapshot),
@@ -588,8 +589,13 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         autostart: (signal) => apiClient.desktopAutostart({ signal }),
         // The roster and the windows the engine last observed, as Costs reads them: it starts and refreshes nothing.
         // It ends within the status reads' lifetime, so a request that never answers frees the next roster read.
-        roster: async (signal) => (storeRead() ? facts.roster : withinRequestLifetime((transport) => fetchJson(
-            '/api/claudexor/status?view=quota', { cache: 'no-store', signal: transport }), { signal, lifetimeMs: STATUS_READ_LIFETIME_MS })),
+        roster: async (signal) => {
+            if (storeRead()) return null;
+            const era = rosterEra;
+            const answer = await withinRequestLifetime((transport) => fetchJson('/api/claudexor/status?view=quota',
+                { cache: 'no-store', signal: transport }), { signal, lifetimeMs: STATUS_READ_LIFETIME_MS });
+            return era === rosterEra ? answer : null;
+        },
         // The app's state snapshot, through the page's one sequencer: a read in flight is waited for, not doubled, and
         // its order keeps an older body from replacing a newer one.
         state: async () => {

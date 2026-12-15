@@ -2076,6 +2076,52 @@ def test_login_job_success_envelopes_are_single_and_operation_specific(monkeypat
     ]
 
 
+@pytest.mark.parametrize("op", ["snapshot", "cancel", "input", "reconcile"])
+def test_a_sign_in_seen_settled_dates_every_later_account_read(monkeypatch, tmp_path, op):
+    """Claudexor #793: a settled sign-in can change the engine's verdict on its account (Google refusing it where it
+    runs), so its answer moves the account revision once; a running job's does not, and no held roster is edited."""
+    from ouroboros import claudexor_daemon as owned
+    from ouroboros.gateway import claudexor_accounts as accounts
+    from ouroboros.gateways import claudexor as gw
+
+    states = iter(["running", "failed"])
+    held = {("cfg", "accounts", False): {"value": {"profiles": {"profiles": []}}, "observed_at": 1.0}}
+
+    class FakeGateway:
+        def __init__(self, endpoint):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def handshake(self, **_kw):
+            return {}
+
+        def setup_job_call(self, job_id, actual_op, *, value=""):
+            job = {"id": job_id, "state": next(states)}
+            return {"job": job, "cursor": "cur"} if actual_op == "snapshot" else job
+
+    monkeypatch.setattr(owned, "owned_config_dir", lambda: tmp_path / "cfg")
+    monkeypatch.setattr(gw, "discover_daemon_at", lambda _path: object())
+    monkeypatch.setattr(gw, "ClaudexorGateway", FakeGateway)
+    monkeypatch.setattr(accounts, "_ACCOUNTS_REVISION", 0)
+    monkeypatch.setattr(accounts, "_FACET_MEMORY", held)
+
+    value = " code " if op == "input" else ""
+    assert accounts._login_job_call("j1", op, value=value)["job"]["state"] == "running"
+    assert accounts.account_read_revision() == 0
+    assert accounts._login_job_call("j1", op, value=value)["job"]["state"] == "failed"
+    assert accounts.account_read_revision() == 1
+    assert accounts._FACET_MEMORY is held and held == {
+        ("cfg", "accounts", False): {"value": {"profiles": {"profiles": []}}, "observed_at": 1.0}}
+    for unsettled in ({"job": {"state": "queued"}}, {"job": None}, {"ok": True}, None):
+        assert accounts._login_seen(unsettled) is unsettled
+    assert accounts.account_read_revision() == 1
+
+
 def test_control_problem_required_actions_are_top_level_and_bounded():
     """The typed continuation follows the daemon's exact ControlProblem field."""
     import httpx
