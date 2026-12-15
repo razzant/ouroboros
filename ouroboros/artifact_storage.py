@@ -387,7 +387,33 @@ def _write_sparse_chunk(sink, chunk: bytes) -> bool:
     return data_at == len(chunk)
 
 
-def stream_artifact_file(path: Any, sink: Any = None, *, expected: Any = None, _sparse: bool = False) -> Dict[str, Any]:
+class _SparseFileSink:
+    def __init__(self, handle):
+        self.handle = handle
+        self.name = handle.name
+        self.trailing_hole = False
+
+    def write(self, chunk: bytes) -> int:
+        self.trailing_hole = _write_sparse_chunk(self.handle, chunk)
+        return len(chunk)
+
+
+@contextlib.contextmanager
+def sparse_file_sink(handle):
+    """Write logical bytes to a fresh, empty binary file, skipping zero blocks on POSIX.
+
+    The caller owns the file and publishes it only after this context exits successfully.
+    """
+    if os.name != "posix":
+        yield handle
+        return
+    sink = _SparseFileSink(handle)
+    yield sink
+    if sink.trailing_hole:
+        handle.truncate()  # seeking through the last hole leaves EOF at the last write
+
+
+def stream_artifact_file(path: Any, sink: Any = None, *, expected: Any = None) -> Dict[str, Any]:
     """Hash/copy regular bytes in bounded chunks; prove descriptor/path stability
     through EOF and ``expected`` identity before publication. Missing/changing bytes
     fail. Borrowed binary regular handles (completed spools included) read from zero,
@@ -408,18 +434,13 @@ def stream_artifact_file(path: Any, sink: Any = None, *, expected: Any = None, _
         if not isinstance(handle.read(0), bytes):
             raise OSError("artifact source must be a binary file")
         handle.seek(0)
-        trailing_hole = False
         for chunk in iter(lambda: handle.read(_COPY_CHUNK), b""):
-            if _sparse:
-                trailing_hole = _write_sparse_chunk(sink, chunk)
-            elif sink is not None:
+            if sink is not None:
                 sink.write(chunk)
             digest.update(chunk)
             size += len(chunk)
             if size > before.st_size:
                 raise OSError(f"artifact source size changed during read: {path}")
-        if trailing_hole:
-            sink.truncate(size)  # a seek through a trailing hole does not extend the file
         if (file_identity(before) != file_identity(os.fstat(handle.fileno()))
                 or (source_path is not None and file_identity(before) != file_identity(source_path.stat()))):
             raise OSError(f"artifact source changed during read: {path}")
@@ -474,7 +495,8 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
         else:
             with temporary.open("xb") as sink:
                 owned = os.fstat(sink.fileno())
-                measured = stream_artifact_file(source, sink, expected=expected, _sparse=os.name == "posix")
+                with sparse_file_sink(sink) as output:
+                    measured = stream_artifact_file(source, output, expected=expected)
         if mode is not None:
             os.chmod(temporary, mode)  # a clone carries the source's mode; the clone seam set its own times
         elif source_path is not None:

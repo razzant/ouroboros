@@ -515,11 +515,13 @@ def check_delayed_failure_retry(ctx, base, hits, root, navigate, check_download,
 ])
 def test_receipt_only_recommends_applicable_readers(tmp_path, name, mime, reader):
     path = tmp_path / 'completed-browser-file'
-    path.write_bytes(TEXT)
+    body = TEXT if reader else TEXT + bytes(8192)
+    path.write_bytes(body)
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path / 'data', task_id='a4018002')
-    candidate = browser_download.Candidate(None, ('fixture',), 200, mime, len(TEXT), None)
+    candidate = browser_download.Candidate(None, ('fixture',), 200, mime, len(body), None)
     report, ref = browser_download.retain(ctx, path, candidate, name, time.monotonic() + 5, lambda: True)
-    assert 'Absolute path:' in report and hashlib.sha256(TEXT).hexdigest() == ref['sha256']
+    assert 'Absolute path:' in report and hashlib.sha256(body).hexdigest() == ref['sha256']
+    assert (ctx.drive_root / 'task_results' / 'artifacts' / ctx.task_id / ref['path']).read_bytes() == body
     suggestions = [line for line in report.splitlines() if line.startswith(('read_', 'extract_'))]
     if reader:
         assert len(suggestions) == 1 and suggestions[0].startswith(reader)

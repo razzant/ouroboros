@@ -68,9 +68,9 @@ def test_an_unavailable_clone_falls_back_to_the_streamed_copy_with_the_same_iden
     source.write_bytes(os.urandom(300_000))
     streamed, original = [], artifact_storage.stream_artifact_file
 
-    def observed(path, sink=None, **kwargs):
+    def observed(path, sink=None, *, expected=None):
         streamed.append(sink is not None)
-        return original(path, sink, **kwargs)
+        return original(path, sink, expected=expected)
 
     def refused(src, dst):
         if refusal == "oserror":

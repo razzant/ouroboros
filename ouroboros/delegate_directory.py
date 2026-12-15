@@ -10,6 +10,7 @@ captured result is ``delegate_folder_delivery``'s.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from functools import partial
 import errno
 import json
@@ -22,7 +23,7 @@ from posixpath import normpath
 import subprocess
 
 from ouroboros import delegate_custody as custody, task_source_store as tss
-from ouroboros.artifact_storage import temporary_sibling
+from ouroboros.artifact_storage import sparse_file_sink, temporary_sibling
 from ouroboros.configured_subagents import SESSION_ACCESS_PROFILES
 from ouroboros.artifacts import stream_artifact_file, task_artifact_dir_path
 from ouroboros.delegate_folder_delivery import (  # noqa: F401 - the folder-copy apply and discard, named here too
@@ -385,8 +386,8 @@ def _download(gateway, run_id, source, destination, expected=None, *, secrets=()
     temporary = temporary_sibling(destination)  # the atomic signature: no deliverable, and reaped after a hard kill
     try:
         from ouroboros.secret_masking import SecretScan
-        with temporary.open("xb") as sink:
-            scan = SecretScan(secrets, sink)
+        with temporary.open("xb") as sink, (sparse_file_sink(sink) if local else nullcontext(sink)) as output:
+            scan = SecretScan(secrets, output)
             stream = scan
             if budget is not None:
                 from ouroboros.remote_returns import ArtifactSink

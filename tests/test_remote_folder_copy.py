@@ -1932,6 +1932,48 @@ def test_identical_results_stage_one_copy_and_need_room_for_it_once(tmp_path, mo
     assert _root_files(ctx) == [TABLE_NAME] and (_store(ctx) / TABLE_NAME).read_bytes() == TABLE
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX sparse fallback")
+def test_folder_result_publication_stays_sparse_when_the_clone_is_refused(tmp_path, monkeypatch):
+    from ouroboros import artifact_storage, artifacts
+
+    scratch, metadata = _folderless(tmp_path)
+    ctx, engine, start, _sent = _remote(tmp_path, monkeypatch, "workspace_write", metadata=metadata)
+    run_id = start()["run_id"]
+    held = custody.replay(ctx.drive_root)[run_id]
+    custody._CUSTODY.clear()
+    body = b"head" + bytes((2 << 20) - 4) + b"tail" + bytes((1 << 20) - 4)
+    digest = sha256(body).hexdigest()
+    _product(engine, {"disk.img": (None, body)})
+    store, refused = _store(ctx), []
+
+    def refuse_clone(source, destination):
+        refused.append((source, destination))
+        return False
+
+    monkeypatch.setattr(artifact_storage, "clone_file", refuse_clone)
+    block = _capture(ctx, held, engine)
+    assert block["disposition"] == custody.EVIDENCE_RETAINED, block
+    [row] = block["published"]
+    target = store / _named("disk.img", body)
+    assert row["outcome"] == "published" and row["read"]["path"] == str(target)
+    assert (row["size"], row["sha256"]) == (len(body), digest)
+    [(source, temporary)] = refused
+    assert source.parent == custody.delegated_capture_dir(ctx.drive_root, held.task_id, held.run_id)
+    assert temporary.parent == store and not temporary.exists()
+    assert artifacts.stream_artifact_file(target, expected=row) == {"size": len(body), "sha256": digest}
+    assert target.stat().st_size == len(body)
+
+    probe = store / ".sparse-probe"
+    with probe.open("xb") as handle:
+        handle.write(b"head")
+        handle.truncate(len(body))
+    if probe.stat().st_blocks * 512 >= len(body) // 4:
+        pytest.skip("the test filesystem does not expose sparse allocation")
+    allocated = target.stat().st_blocks * 512
+    print(f"folder result logical bytes={len(body)} allocated bytes={allocated} sha256={digest}")
+    assert allocated < len(body) // 4
+
+
 def test_a_publication_whose_receipt_is_lost_reads_each_registered_result_once(tmp_path, monkeypatch):
     """Without its receipt (``PUBLISHED``) a later pass publishes the capture again and finds the registered names
     that hold its results: it reads each one's bytes once, as it stages, and under its lock knows that file again by

@@ -990,11 +990,11 @@ def local_capture(root, task_id, result, manifest_path, *, store_row):
 @contextmanager
 def patch_for_decision(source, manifest):
     """Give Git the same private bytes for its path check, apply and rollback, even if a publication changes."""
-    from ouroboros.artifacts import stream_artifact_file
+    from ouroboros.artifact_storage import sparse_file_sink, stream_artifact_file
 
     with tempfile.TemporaryDirectory(prefix="ouro-workspace-patch-") as temporary:
         patch = Path(temporary) / "workspace.patch"
         if digest := manifest.get("sha256"):
-            with patch.open("xb") as sink:
-                stream_artifact_file(source, sink, expected={"sha256": digest, "size": manifest.get("patch_size")})
+            with patch.open("xb") as sink, sparse_file_sink(sink) as output:
+                stream_artifact_file(source, output, expected={"sha256": digest, "size": manifest.get("patch_size")})
         yield patch

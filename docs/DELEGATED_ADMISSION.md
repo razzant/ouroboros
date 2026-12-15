@@ -163,8 +163,9 @@ computer's engine or a remote one, becomes a task file before the engine's copy 
 bytes (`<stem>-<12 hex>` and its suffix, longer where a file has it there) that no write to the task's files
 (`artifact_store`, in any mode) or copy-back changes (`returned_file_block`: a changed version takes a name of its own;
 another writer's file is never taken for the result, whatever its bytes), its row's `read` naming those exact bytes for
-any reader (`delegate_folder_results.publish_results`; a clone where the volume makes one, else a second copy of the
-captured bytes: a remote copy's within this Mac's free-space floor, a local one's where they fit; where the task's
+any reader (`delegate_folder_results.publish_results`; a clone where the volume makes one, else a verified stream
+that skips zero blocks in the fresh POSIX file, with admission by logical size: a remote copy's within this Mac's
+free-space floor, a local one's where they fit; where the task's
 files' volume makes neither a hard link nor an exclusive rename, no name is taken over one found free: each result
 stays in the capture, not published, its row naming why and its `capture` address). Its one home is the task's
 canonical store: a forked run's store gets no copy, that run's result review and stored row read it there (an unread

@@ -1406,7 +1406,7 @@ def test_an_unchanged_source_file_is_read_in_its_folder_and_the_engine_streams_o
     identity, and kept in the task's container: the engine streams only its listing, so a first capture needs no
     engine for it, on every platform."""
     ctx, target = context(tmp_path, monkeypatch)
-    body, source = b"an unchanged input\n" * 8192, target / "out.bin"
+    body, source = (b"an unchanged input\n" * 8192) + bytes(8192), target / "out.bin"
     source.write_bytes(body)
     read, engine = _local_reads(monkeypatch), DirectoryEngine(target, strategy, body=body)
     held = entry(ctx, target, strategy)
