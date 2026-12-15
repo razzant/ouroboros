@@ -419,6 +419,17 @@ def _save_main_before_claim(mutate, row, claim, action, require_live, request, b
     return row
 
 
+def _phase_owner(root, task_id, wait_id, operation_wait):
+    from ouroboros.post_task_checkpoint import post_task_model_wait
+    from ouroboros.review_operation import review_operation_controller
+
+    # A paid review operation owns its reviewers' waits, during and after
+    # the author's turn: only its exact live controller may consume them.
+    if operation_wait:
+        return review_operation_controller(root, task_id, wait_id)
+    return post_task_model_wait(root, task_id)
+
+
 def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
     from ouroboros.gateway.owner_settings import (
         BindingRefused, CommitBoundary, SettingsDocumentBusy, SettingsDocumentUnreadable,
@@ -443,16 +454,6 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
     operation_wait = False
     attempt = 0
 
-    def phase_owner():
-        from ouroboros.post_task_checkpoint import post_task_model_wait
-        from ouroboros.review_operation import review_operation_controller
-
-        # A paid review operation owns its reviewers' waits, during and after
-        # the author's turn: only its exact live controller may consume them.
-        if operation_wait:
-            return review_operation_controller(root, task_id, wait_id)
-        return post_task_model_wait(root, task_id)
-
     def live_task():
         if owner is None:
             if operation_wait:
@@ -461,7 +462,7 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
             if attempt and int(current.get("_attempt") or 1) != attempt:
                 raise WaitDecisionRefused("stale_model_wait", row)
             return current
-        current = phase_owner()
+        current = _phase_owner(root, task_id, wait_id, operation_wait)
         if owner.closed or current is None or (current is not owner and (
                 not getattr(owner, "owner_id", "") or getattr(current, "owner_id", "") != owner.owner_id)):
             raise WaitDecisionRefused("task_not_live")
@@ -536,7 +537,7 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
         from ouroboros.review_operation import names_review_operation
 
         operation_wait = names_review_operation(root, task_id, wait_id)
-        owner = phase_owner()
+        owner = _phase_owner(root, task_id, wait_id, operation_wait)
         task = live_task()
         attempt = int(task.get("_attempt") or 1)
         direct_delivery = getattr(owner, "consumes_pending_action", False)
@@ -667,7 +668,11 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
                         # A remote controller closes by consuming this very claim
                         # between the two reads: its durable receipt, read after the
                         # closed observation, answers; any other closure refuses.
-                        row = mutate(wait_id, lambda previous: None)
+                        if pending_here(row) and not duplicate and not action.get("persist_role"):
+                            # Read the receipt and retire only our own unconsumed press in one row mutation.
+                            row, _ = retire_claim()
+                        else:
+                            row = mutate(wait_id, lambda previous: None)
                         applied = receipt(row)
                         if not applied:
                             raise WaitDecisionRefused("task_not_live", row)

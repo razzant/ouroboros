@@ -692,10 +692,16 @@ def test_a_decision_the_remote_operation_applies_between_the_gateway_reads_is_it
             try:
                 between_reads[wait_id] = close
                 refused = gateway._decide(f.root, _decision(forged, wait_id))
-                assert refused.status_code == 409 and json.loads(refused.body)["reason_code"] == "task_not_live"
+                answer = json.loads(refused.body)
+                assert refused.status_code == 409 and answer["reason_code"] == "task_not_live"
                 assert wait_id not in between_reads, "the closure happened between the gateway's reads"
-                assert "pending_action" not in canonical(wait_id)
-                assert canonical(wait_id).get("applied_request_id") != wait_id
+                assert answer["applied"] is False and "pending_action" not in answer["wait"]
+                current = canonical(wait_id)
+                assert "pending_action" not in current and current.get("applied_request_id") != wait_id
+                if wait_id == "ended-between":
+                    assert answer["wait"]["revision"] == current["revision"] == forged["revision"] + 1
+                else:
+                    assert answer["wait"]["applied_request_id"] == current["applied_request_id"] == "another-request"
             finally:
                 _forge(f.root, wait_id, forged, dict(pointer), remove=True)
         # The real operation consumes the exact claim between the reads.
