@@ -78,18 +78,21 @@ def owner_row_standing(row) -> str:
     return "context" if carrier in _BACKGROUND_CARRIERS or carrier.startswith("went to ") else "tree"
 
 
-def session_birth_owner_rows(metadata: dict, messages: list) -> tuple[set, set]:
-    """The session work order's saved row digests and the nanny system view's stamped references.
+def session_birth_owner_rows(ctx, messages=None) -> set[str]:
+    """Exact opening row digests from the frozen session order and the fresh nanny view.
 
-    Both still identify birth inputs on recovery. Later transcript rows can attest delivery,
-    but do not establish that the birth selector decided their copies.
+    When restoring a legacy save without a pin, only the frozen order attests to birth.
+    A parked system message may already hold a newer view.
     """
-    from ouroboros.owner_relay import first_request_stamps
+    from ouroboros.chat_chain import _FULL_DIGEST
     from ouroboros.subagent_work_order import work_order_owner_rows
 
-    rows, _, _ = work_order_owner_rows(metadata) or ([], "", False)
-    system = messages[:1] if messages and messages[0].get("role") == "system" else []
-    return {row["row_sha256"] for row in rows if row.get("row_sha256")}, set(first_request_stamps(system))
+    rows, _, _ = work_order_owner_rows(getattr(ctx, "task_metadata", None) or {}) or ([], "", False)
+    digests = {digest for row in rows if isinstance(digest := row.get("row_sha256"), str)
+               and _FULL_DIGEST.fullmatch(digest)}
+    if messages is not None:
+        digests.update(helper_owner_rows_in_system(ctx, messages))
+    return digests
 
 
 def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=None) -> dict[str, str]:
@@ -211,7 +214,7 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=N
         return {}
     try:
         snapshot = core.memory_view
-        if snapshot.spec.role != "child" or not snapshot.owner_words or not snapshot.owner_words_sources.get("rows"):
+        if snapshot.spec.role not in ("child", "nanny") or not snapshot.owner_words or not snapshot.owner_words_sources.get("rows"):
             return {}
         projection = plan.projection(getattr(ctx, "active_context_mode", None) or plan.initial_mode)
         composed = projection.system_message()

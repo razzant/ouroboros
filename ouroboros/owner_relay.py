@@ -857,7 +857,7 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
     recovering = getattr(ctx, "_restore_accepted_owner_mail", False)
     restored = getattr(ctx, "_restored_owner_inputs", None)
     limited_attachments = "inherited_attachment_paths" in task_contract(ctx)
-    birth_rows, birth_stamps = set(), set()
+    birth_rows, seen_rows = (), {}
     if helper:
         # A saved pin retains the first accepted view; neither the current system message nor a draft not yet
         # sent can stand for it.
@@ -867,11 +867,12 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
         if limited_attachments:
             birth_rows = (seen_rows if first or recovering
                           else context_input_selection.helper_owner_rows_in_system(ctx, messages))
-    else:
-        stamps = {} if recovering else first_request_stamps(messages)
-        if limited_attachments and session:
-            birth_rows, birth_stamps = (getattr(ctx, "_session_attachment_birth", None)
-                                        or context_input_selection.session_birth_owner_rows(metadata, messages))
+    elif session and limited_attachments:
+        if not recovering:
+            seen_rows = context_input_selection.helper_owner_rows_in_system(ctx, messages)
+        birth_rows = getattr(ctx, "_session_attachment_birth", None) or ()
+    elif not recovering:
+        stamps = first_request_stamps(messages)
     addressed, addressed_here = [], owner_held_state.is_addressed(fact_of)
     for row, quote in _quotes_by_row(entry):
         source = quote.get("source") if isinstance(quote.get("source"), dict) else {}
@@ -902,21 +903,21 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
         arrived = {**copy.deepcopy(row), "carried": {**fact_of, "from": str(entry.get("source_task_id") or ""),
                                                     "went_to": went, "at": str(entry.get("ts") or "")}}
         row = held[address] = prior if retold else owner_held_state.merge_row(prior, arrived)
-        refs = {address, _chat_ref(row) if row.get("client_message_id") else "", earlier_ref} - {""}
         in_transcript = restored is not None and digest in restored
         if in_transcript:
             seen, from_context = True, not restored[digest]
-        elif helper:
+        elif helper or (session and limited_attachments):
             standing = (context_input_selection.helper_owner_rows_in_system(ctx, messages) if retold else seen_rows).get(digest)
             seen, from_context = standing in ("context", "tree"), standing == "context"
-        elif recovering:  # no text-shaped evidence of an already injected owner row at a recovered position
+        elif recovering:
             seen, from_context = False, False
         else:
-            sources = [stamps[ref] for ref in refs & stamps.keys()]
+            refs = {address, _chat_ref(row) if row.get("client_message_id") else "", earlier_ref}
+            sources = [stamps[ref] for ref in refs - {""} if ref in stamps]
             seen, from_context = bool(sources), any(part.startswith("room_message") for part in sources)
         cited = (addressed_here and (not seen or from_context)  # the row its Reply answers, before its words or fact
                  and reply_source.append_carried_reply(messages, ctx, row, entry))
-        copy_files = not (passive_mail(entry) or digest in birth_rows or refs & birth_stamps)
+        copy_files = not (passive_mail(entry) or digest in birth_rows)
         if not seen:
             source_root = row.get("_owner_source_root") or entry.get("relay_canonical_root") or getattr(ctx, "drive_root", None)
             living = card_input(row, source_root)
