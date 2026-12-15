@@ -356,3 +356,43 @@ def test_reader_path_totals_count_repeated_fallback_and_child_reply(tmp_path, mo
         "child": {"n": 1, "total_ms": 500, "max_ms": 500},
     }}
     assert drain() == {}
+
+
+def test_child_completion_after_caller_cancellation_counts_in_its_own_window(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    reader = history_reader.HistoryReader()
+    reader.bind(root)
+    reader.ready.set()
+    clock = iter([1, 1.25])
+    monkeypatch.setattr(history_reader, "time", SimpleNamespace(perf_counter=lambda: next(clock)))
+    monkeypatch.setattr(history_live, "capture", lambda *_: {})
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        sent, finished = loop.create_future(), asyncio.Event()
+        release = reader._release_slot
+
+        def released(task):
+            release(task)
+            finished.set()
+
+        def send(request_id, _selectors, _live):
+            loop.call_soon_threadsafe(sent.set_result, request_id)
+
+        monkeypatch.setattr(reader, "_release_slot", released)
+        monkeypatch.setattr(reader, "_send", send)
+        caller = asyncio.create_task(reader.read(root, {"cursor": None}, pytest.fail))
+        request_id = await asyncio.wait_for(sent, 5)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert drain() == {}, "a sent request is not a completed build"
+        frame = io.BytesIO()
+        history_reader._frame(frame, {"id": request_id, "status": 200}, b"page")
+        frame.seek(0)
+        reader._read_reply(frame)
+        await asyncio.wait_for(finished.wait(), 5)
+
+    asyncio.run(exercise())
+    assert drain() == {"read_paths": {"child": {"n": 1, "total_ms": 250, "max_ms": 250}}}
+    assert drain() == {}
