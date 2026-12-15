@@ -376,14 +376,15 @@ def test_the_serving_artifact_is_the_live_launch_not_the_saved_settings(monkeypa
     assert manager.serving_artifact() == {'model_path': '/models/a b.gguf', 'port': 8766}
 
 
-@pytest.mark.parametrize(("account", "expired"), [("", True), ("account-b", False)])
-def test_settings_preview_binds_the_exact_account_and_stores_nothing(tmp_path, monkeypatch, expired, account):
+@pytest.mark.parametrize(("account", "expires_at"), [("", "preview"), ("", "apply"), ("", None), ("account-b", None)])
+def test_settings_preview_binds_the_exact_account_and_stores_nothing(tmp_path, monkeypatch, expires_at, account):
     from starlette.applications import Starlette
     from starlette.routing import Route
     from starlette.testclient import TestClient
     from ouroboros.gateway import settings as gateway
     from ouroboros.llm import LLMClient
     model, writes, reads = "claudexor::test-source=exact-model", [], []
+    expired = expires_at == "preview"
     def catalog(source, profile=None, *, requested_model=None):
         reads.append((source, profile, requested_model))
         return {"source": source, "credentialProfileId": profile or "account-a", "accountFingerprint": "fingerprint-a",
@@ -404,16 +405,24 @@ def test_settings_preview_binds_the_exact_account_and_stores_nothing(tmp_path, m
     assert writes == []  # A passive Settings read writes no evidence.
     assert reads == [("test-source", account or None, "exact-model")]
     assert not ce._store_path(tmp_path).exists()  # Even a cold preview reads the local catalog.
-    assert preview["route"]["options"] == {"source_id": "test-source", "credential_profile_id": account or "account-a",
-                                           "account_fingerprint": "fingerprint-a"}
-    assert preview["response_limit"]["max_output_tokens"] == 4096
-    # An expired catalog is shown as such (Settings reads it as unknown), never as a current maximum.
-    assert preview["response_limit"]["stale"] is expired
+    limit = preview["response_limit"]
+    if expired:
+        # Without a fresh Auto binding, neither the account nor its maximum belongs to this preview.
+        assert preview["route"]["options"] == {"source_id": "test-source", "credential_profile_id": ""}
+        assert (limit["max_output_tokens"], limit["status"], limit["source"]) == (0, "unprobeable", "none")
+        assert limit["observed_at"] == ""
+    else:
+        assert preview["route"]["options"] == {"source_id": "test-source", "credential_profile_id": account or "account-a",
+                                               "account_fingerprint": "fingerprint-a"}
+        assert limit["max_output_tokens"] == 4096
+    assert limit["stale"] is False
     assert preview["window"]["reserve"] == (65536 if expired else 4096)
+    expired = expires_at is not None  # A previously exact binding may expire between preview and Apply.
     acked = client.post("/api/owner/capability-ack", json={**preview["route"], "route_fp": preview["response_limit"]["route_fp"],
                                                            "max_output_tokens": 2048})
-    if expired:  # nor can an expired account binding be acknowledged
+    if expired:
         assert acked.status_code == 400 and "Refresh" in acked.text
+        assert not ce._read(tmp_path).get("response_acks")
         return
     assert acked.status_code == 200, acked.text
     writes.clear()

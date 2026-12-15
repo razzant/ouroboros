@@ -73,6 +73,7 @@ def test_fallback_local_change_remains_task_only_through_real_decision(live_wait
 @pytest.mark.parametrize("where", ["running", "pending"])
 def test_current_attempt_projection_hides_historical_wait_in_real_js(tmp_path, monkeypatch, where):
     from ouroboros.gateway import state
+    from ouroboros.task_results import load_task_result, write_task_result
     from supervisor import queue
     from supervisor.task_model_wait import model_waiting
 
@@ -80,6 +81,7 @@ def test_current_attempt_projection_hides_historical_wait_in_real_js(tmp_path, m
            "role": "light", "reason": "quota", "state": "waiting"}
     task = {"id": "retry-task", "root_task_id": "retry-task", "delegation_role": "root",
             "chat_id": 1, "_attempt": 2, "model_waits": {old["wait_id"]: old}}
+    write_task_result(tmp_path, task["id"], "running", task_attempt=1, model_waits=task["model_waits"])
     meta = {"task": task, "attempt": 2, "started_at": 1}
     monkeypatch.setattr(queue, "RUNNING", {task["id"]: meta} if where == "running" else {})
     monkeypatch.setattr(queue, "PENDING", [task] if where == "pending" else [])
@@ -87,18 +89,23 @@ def test_current_attempt_projection_hides_historical_wait_in_real_js(tmp_path, m
     monkeypatch.setattr(state, "_direct_turns_snapshot_safe", lambda **_kwargs: [])
     snapshot = state._chat_activities_snapshot_safe(tmp_path)
     assert len(snapshot) == 1 and snapshot[0]["task_attempt"] == 2
-    assert snapshot[0]["model_waits"] == task["model_waits"]  # Preserve history.
+    assert "model_waits" not in snapshot[0]
+    retained = load_task_result(tmp_path, task["id"])["model_waits"]
+    assert retained == task["model_waits"] == {old["wait_id"]: old}
     assert model_waiting(meta) is False
     result = subprocess.run([
         NODE_BIN, "--input-type=module", "-e",
         "import {createModelWaitController} from './modules/model_wait.js';"
         "let raw=''; for await (const chunk of process.stdin) raw += chunk;"
-        "const activity=JSON.parse(raw)[0];"
+        "import assert from 'node:assert/strict';"
+        "const [activity,history]=JSON.parse(raw);"
         "const view=createModelWaitController({getRecord:()=>null,doc:()=>null});"
-        "view.observe(activity.activity_id,activity);"
-        "const waiting=view.waiting(activity.activity_id);"
-        "view.destroy(); if (waiting) process.exit(1);",
-    ], input=json.dumps(snapshot), text=True, capture_output=True,
+        "const id=activity.activity_id;"
+        "view.observe(id,history); assert.equal(view.waiting(id),true);"
+        "view.observe(id,activity); assert.equal(view.waiting(id),false);"
+        "view.observe(id,history); assert.equal(view.waiting(id),false);"
+        "view.destroy();",
+    ], input=json.dumps([snapshot[0], {"model_waits": retained}]), text=True, capture_output=True,
         cwd=Path(__file__).resolve().parents[1] / "web")
     assert result.returncode == 0, result.stderr
 

@@ -631,6 +631,86 @@ def test_a_real_remote_operation_consumes_its_exact_decision_and_a_closed_one_is
     assert dead.status_code == 409
 
 
+@pytest.mark.parametrize("off_at", ["source", "catalog"])
+def test_a_sibling_disabling_auto_continue_keeps_the_reviewer_waiting(env, monkeypatch, off_at):
+    """Another seat can drain this reviewer's command before or during an availability read."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    wait = review_operation._OperationWait(task={"id": TASK, "model_wait_owner_id": "panel"},
+        drive_root=env.root, event_queue=env.events, worker_slot_held=False)
+    role = "reviewer:one"
+    requests = []
+    put, catalog = env.events.put, env.model.claudexor_model_catalog
+    env.model.ready.set()
+
+    def turn_off():
+        [wait_id] = wait.waits
+        action = {"action": "auto_continue", "auto_continue": False, "request_id": "off"}
+        wait.mutate_row(wait_id, lambda row: {**row, "pending_action": action})
+        sibling.submit(wait._drain_controls).result(timeout=10)
+        assert wait.read_rows()[wait_id]["applied_request_id"] == "off"
+
+    def report(event):
+        put(event)
+        if off_at == "source" and event.get("credential_harness") and event.get("state") == "waiting" and event["auto_continue"]:
+            turn_off()
+
+    def observe(*args, **kwargs):
+        requests.append(args)
+        if off_at == "catalog":
+            turn_off()
+        return catalog(*args, **kwargs)
+
+    class StopAfterOnePoll(threading.Event):
+        def wait(self, timeout=None):
+            self.set()  # reaching the idle wait means no retry was dispatched
+
+    monkeypatch.setattr(env.events, "put", report)
+    monkeypatch.setattr(env.model, "claudexor_model_catalog", observe)
+    with ThreadPoolExecutor(max_workers=1) as sibling, pytest.raises(model_wait.ModelWaitInterrupted) as stopped:
+        wait.wait(env.model, _quota_error(role), {"model": MODEL, "model_role": role}, StopAfterOnePoll())
+    assert stopped.value.control_reason == "caller_cancelled"
+    assert len(requests) == (1 if off_at == "catalog" else 0)
+    [stored] = wait.read_rows().values()
+    assert stored["resolution"] == "caller_cancelled" and stored["auto_continue"] is False
+    assert stored["applied_request_id"] == "off"
+
+
+@pytest.mark.parametrize("initial", [False, True])
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_a_review_toggle_takes_effect_only_with_its_own_receipt(env, monkeypatch, initial, withdrawn):
+    """The controller can hold an earlier copy when the gateway retires the claim."""
+    wait = review_operation._OperationWait(task={"id": TASK, "model_wait_owner_id": "panel"},
+        drive_root=env.root, event_queue=env.events, worker_slot_held=False)
+    role = "reviewer:one"
+    row = {"wait_id": "toggle", "revision": 1, "state": "waiting", "task_attempt": 1, "role": role,
+           "model_wait_owner_id": wait.owner_id, "auto_continue": initial, "source": "codex"}
+    action = {"action": "auto_continue", "auto_continue": not initial, "request_id": "change"}
+    wait.waits["toggle"] = row
+    wait.auto_continue[role] = initial
+    wait.mutate_row("toggle", lambda _: {**row, "pending_action": action})
+    read = wait.read_rows
+
+    def interleaved():
+        snapshot = read()
+        if withdrawn:
+            wait.mutate_row("toggle", lambda _: {**row, "revision": 2})
+        return snapshot
+
+    monkeypatch.setattr(wait, "read_rows", interleaved)
+    wait._drain_controls()
+    stored = read()["toggle"]
+    expected = initial if withdrawn else not initial
+    assert row["auto_continue"] is wait.auto_continue[role] is stored["auto_continue"] is expected
+    assert stored.get("applied_request_id") == (None if withdrawn else "change")
+    assert env.events.qsize() == (0 if withdrawn else 1)
+    if withdrawn:
+        assert "_check_now" not in row
+    else:
+        assert row["_check_now"] is expected
+        assert stored["requires_owner_action"] is not expected
+
+
 @pytest.mark.parametrize("surface", ["task_acceptance", "plan_review"])
 def test_a_decision_the_remote_operation_applies_between_the_gateway_reads_is_its_own_receipt(
         env, monkeypatch, surface):
@@ -650,12 +730,19 @@ def test_a_decision_the_remote_operation_applies_between_the_gateway_reads_is_it
     canonical = lambda wait_id: (load_task_result(f.root, TASK).get("model_waits") or {}).get(wait_id) or {}  # noqa: E731
     between_reads = {}
     closed = review_operation._RemoteOperationController.closed
+    from supervisor import message_bus
+    forwarded = []
+    monkeypatch.setattr(message_bus, "try_get_bridge", lambda: SimpleNamespace(push_log=forwarded.append))
 
     def racing(controller):
         # Only the post-claim read meets a pending action; the earlier liveness read has none.
         request_id = (canonical(controller.wait_id).get("pending_action") or {}).get("request_id")
         if request_id in between_reads:
             between_reads.pop(request_id)(controller.wait_id)
+            if request_id == "probe-gap":
+                with monkeypatch.context() as gap:
+                    gap.setattr(review_operation, "operation_stop_state", lambda *_: "unknown")
+                    return closed.fget(controller)
         return closed.fget(controller)
 
     monkeypatch.setattr(review_operation._RemoteOperationController, "closed", property(racing))
@@ -684,7 +771,8 @@ def test_a_decision_the_remote_operation_applies_between_the_gateway_reads_is_it
 
         # Rows of the same LIVE controller under their own open pointers: a closure
         # between the reads that did not apply this claim is still task_not_live.
-        for wait_id, close in (("ended-between", end_without_applying), ("applied-another", apply_another)):
+        for wait_id, close in (("ended-between", end_without_applying), ("applied-another", apply_another),
+                               ("probe-gap", lambda _: None)):
             owner_id = f"forged-{wait_id}"
             forged = {**row, "wait_id": wait_id, "model_wait_owner_id": owner_id,
                       "review_operation": {**block, "owner_id": owner_id}}
@@ -692,10 +780,24 @@ def test_a_decision_the_remote_operation_applies_between_the_gateway_reads_is_it
             try:
                 between_reads[wait_id] = close
                 refused = gateway._decide(f.root, _decision(forged, wait_id))
-                assert refused.status_code == 409 and json.loads(refused.body)["reason_code"] == "task_not_live"
+                answer = json.loads(refused.body)
+                assert refused.status_code == 409 and answer["reason_code"] == "task_not_live"
                 assert wait_id not in between_reads, "the closure happened between the gateway's reads"
-                assert "pending_action" not in canonical(wait_id)
-                assert canonical(wait_id).get("applied_request_id") != wait_id
+                assert answer["applied"] is False and "pending_action" not in answer["wait"]
+                current = canonical(wait_id)
+                assert "pending_action" not in current and current.get("applied_request_id") != wait_id
+                if wait_id in ("ended-between", "probe-gap"):
+                    assert answer["wait"]["revision"] == current["revision"] == forged["revision"] + 1
+                    [event] = [event for event in forwarded if event.get("wait_id") == wait_id]
+                    for final in (event, answer["wait"], current):
+                        assert "pending_action" not in final
+                        if wait_id == "probe-gap":
+                            assert final["state"] == "waiting"
+                        else:
+                            assert final["state"] == "resolved" and final["resolution"] == "task_ended"
+                            assert final["requires_owner_action"] is False
+                else:
+                    assert answer["wait"]["applied_request_id"] == current["applied_request_id"] == "another-request"
             finally:
                 _forge(f.root, wait_id, forged, dict(pointer), remove=True)
         # The real operation consumes the exact claim between the reads.

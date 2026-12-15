@@ -203,19 +203,19 @@ class _OperationWait(TaskModelWait):
                 if not isinstance(action, dict):
                     continue
                 control_id = f"model_wait:{wait_id}:{action.get('request_id') or ''}"
-                if (row.get("state") != "waiting"
-                        or canonical.get("state") != "waiting" or canonical.get("task_attempt") != self.attempt
-                        or canonical.get("model_wait_owner_id") != self.owner_id
-                        or control_id in self.seen_controls):
+                if (row.get("state") != "waiting" or canonical.get("state") != "waiting"
+                        or not self._owns_wait(canonical) or control_id in self.seen_controls):
                     continue
-                self.seen_controls.add(control_id)
                 if action.get("action") == "auto_continue":
-                    row["auto_continue"] = action["auto_continue"]
-                    row["_check_now"] = action["auto_continue"]
-                    self.auto_continue[row["role"]] = action["auto_continue"]
-                    self._publish(row, applied_request_id=action["request_id"])
+                    staged = dict(row, auto_continue=action["auto_continue"])
+                    if self._publish(staged, applied_request_id=action["request_id"]) is not None:
+                        continue  # The gateway withdrew this press after our read.
+                    row.pop("pending_action", None)
+                    row.update(staged)
+                    row["_check_now"] = self.auto_continue[row["role"]] = staged["auto_continue"]
                 elif action.get("action") in {"switch", "retry"}:
                     row["_action"] = dict(action)
+                self.seen_controls.add(control_id)
             self.mailbox_stamp = stamp
 
 

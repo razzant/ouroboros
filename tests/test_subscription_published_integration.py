@@ -14,7 +14,8 @@ def test_proven_empty_conversation_peek_leaves_model_wait_for_its_own_reader(tmp
     status = {}
     entries = mailbox.drain_owner_entries(tmp_path, "task", seen, 1,
                                          _read_status=status, kinds={mailbox.KIND_MODEL_WAIT})
-    assert status == {"complete": True} and [row["msg_id"] for row in entries] == ["wait"]
+    assert status == {"complete": True, "framed_read": True, "scanned": True}
+    assert [row["msg_id"] for row in entries] == ["wait"]
     assert mailbox.write_owner_message(tmp_path, "deadline", "task", msg_id="stop", kind=mailbox.KIND_FINALIZE_NOW)
     assert peek.pending(tmp_path, "task", seen, 1)
     assert "stop" not in seen
