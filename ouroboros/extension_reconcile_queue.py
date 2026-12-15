@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import itertools
 import logging
 import pathlib
 import re
@@ -42,6 +43,8 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 # Per data root, the published generation THIS process already spent a reload on.
 # Worker-local; the server never fills it (it publishes instead of adopting).
 _adopted_generations: Dict[str, str] = {}
+# The number of this process's next request (``_marker_order``).
+_request_numbers = itertools.count(1)
 
 
 def _queue_root(drive_root: pathlib.Path) -> pathlib.Path:
@@ -194,6 +197,16 @@ def adopt_published_extension_generation(
     }
 
 
+def _marker_order(row: Dict[str, Any]) -> tuple:
+    """A skill's read markers sort by UTC ``requested_at``, then the number their process gave them (``seq``; none
+    first), then file name; the last keeps a deferred or failing skill's attempts and names its terminal failure.
+    ``seq`` keeps one process's requests of one clock tick in order; across processes, or after a clock stepped back,
+    the last is a fixed representative, not proof of which came last. A skill's requests are equivalent anyway: the
+    reconcile reads desired state when it runs."""
+    seq = row.get("seq")
+    return str(row.get("requested_at") or ""), seq if type(seq) is int else -1, str(row.get("_path") or "")
+
+
 def _marker_name(skill_name: str, request_id: str) -> str:
     raw = str(skill_name or "").strip()
     safe = _SAFE_NAME_RE.sub("_", raw).strip("._-")[:48] or "skill"
@@ -226,6 +239,7 @@ def request_extension_reconcile(
         "source": str(source or "worker"),
         "request_id": request_id,
         "requested_at": utc_now_iso(),
+        "seq": next(_request_numbers),
         "attempts": 0,
     }
     atomic_write_json(marker, payload)
@@ -358,7 +372,7 @@ def process_extension_reconcile_requests(
     one reconcile per marker, so a backlog only grew (2,252 markers, +7/min on 01.11, every one
     re-read each pass); the same grouping drains such a legacy backlog in one pass. A deferred
     skill (``live_call_active``) and a failing one (a raise, or the load error a companion recovery
-    answers with after disposing the publication) keep only their newest marker, a failure
+    answers with after disposing the publication) keep only their last marker (``_marker_order``), a failure
     counted on it from the group's highest attempt toward ``MAX_ATTEMPTS`` (``_mark_failed``
     keeps the terminal fact durable), so neither multiplies markers while it waits.
     """
@@ -370,7 +384,7 @@ def process_extension_reconcile_requests(
             groups.setdefault(str(item.get("skill") or "").strip(), []).append(item)
     processed: List[Dict[str, Any]] = []
     for skill, items in groups.items():
-        items.sort(key=lambda row: (str(row.get("requested_at") or ""), str(row.get("_path") or "")))
+        items.sort(key=_marker_order)
         newest, older = items[-1], items[:-1]
         try:
             state = reconcile_extension(
