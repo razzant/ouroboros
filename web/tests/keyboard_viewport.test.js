@@ -413,16 +413,17 @@ test('shownRoom remeasures the composer and reflows the reading place synchronou
     const w = world();
     try {
         const calls = [];
-        // The room's short mark ('' short by height; composer_fold.js syncShortRoom writes it).
-        let shortAttr = null;
+        // A short room and the floating controls' band use separate DOM attributes.
+        const attrs = new Map();
+        const bar = { getBoundingClientRect: () => ({ height: 93, bottom: 93 }) };
         const page = {
             ownerDocument: w.doc,
             getBoundingClientRect: () => ({ height: 210 }),
-            querySelector: () => ({ getBoundingClientRect: () => ({ height: 93 }) }),
-            hasAttribute: () => shortAttr !== null,
-            getAttribute: () => shortAttr,
-            setAttribute: (_name, value) => { shortAttr = value; calls.push(`short:${value === '' ? true : value}`); },
-            removeAttribute: () => { shortAttr = null; calls.push('short:false'); },
+            querySelector: (selector) => (selector.includes('.chat-page-header') ? bar : null),
+            hasAttribute: (name) => attrs.has(name),
+            getAttribute: (name) => attrs.get(name) ?? null,
+            setAttribute: (name, value) => { attrs.set(name, value); calls.push(`set:${name}=${value}`); },
+            removeAttribute: (name) => { attrs.delete(name); calls.push(`remove:${name}`); },
         };
         const room = {
             page,
@@ -434,7 +435,8 @@ test('shownRoom remeasures the composer and reflows the reading place synchronou
         w.focus(true);
         w.vv.height = 210;
         w.vv.emit('resize');
-        assert.deepEqual(calls, ['remeasure:start', 'short:true', 'remeasure:end', 'reflow:210:true']);
+        assert.deepEqual(calls, ['remeasure:start', 'set:data-short-room=', 'remeasure:end', 'reflow:210:true']);
+        assert.equal(page.getAttribute('data-short-room'), '');
 
         // Identical geometry writes nothing and triggers no redundant reflow.
         calls.length = 0;

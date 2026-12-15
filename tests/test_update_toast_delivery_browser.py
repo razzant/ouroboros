@@ -575,7 +575,8 @@ def test_update_toast_replaces_live_build_near_stack_cap_and_defers_overflow_wit
     sha_a, sha_b, sha_c = _sha("a"), _sha("b"), _sha("c")
     state = {"status": _offer(sha_a, base, checked_at="2026-12-09T04:01:00Z")}
     posts: list[str] = []
-    context = _context(toast_ui, viewport={"width": 375, "height": 340})
+    # The column ends above the room's composer (toast.js --toast-lift): 450 px leave it about the room 340 px did.
+    context = _context(toast_ui, viewport={"width": 375, "height": 450})
     try:
         tab = _open_page(toast_ui, context, state, posts)
         page = tab["page"]
@@ -807,10 +808,11 @@ FILL_FOR_TRANSLATION = """async ([english, german]) => {
     const en = extent(english, 'Update');
     const de = extent(german, 'Jetzt aktualisieren');
     const stack = document.getElementById('toast-stack');
-    const cap = parseFloat(getComputedStyle(stack).maxHeight);
-    const gap = parseFloat(getComputedStyle(stack).rowGap) || 10;
     const kept = showToast('Kept notice that fills the column', 'warn', { ttl: 0, haptic: false });
     kept.dataset.kept = '1';
+    // The cap of the column that holds it: one with a notice ends above the room's composer (toast.js --toast-lift).
+    const cap = parseFloat(getComputedStyle(stack).maxHeight);
+    const gap = parseFloat(getComputedStyle(stack).rowGap) || 10;
     kept.style.minHeight = `${Math.floor(cap - gap - en - Math.min(12, (de - en) / 2))}px`;
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     const keptEnd = kept.offsetTop + kept.offsetHeight;
