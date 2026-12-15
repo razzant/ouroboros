@@ -1228,6 +1228,42 @@ def test_packed_copy_answers_every_reader_while_the_container_is_contended(tmp_p
         matches, *_rest = tsv.search_virtual_sources(art_dir, "XZ_ANSWERS", regex=False)
         assert [m.path for m in matches] == [vpath]
 
+    # The same coarse tick can be sampled after 110 or 120 ms. Only the latter used the full
+    # search allowance. Early contention still lets the real packed copy answer.
+    from types import SimpleNamespace
+
+    for failure in ("open", "row"):
+        for spent, expired in ((0.110, False), (0.012, False), (0.120, True)):
+            elapsed, grants = 0.0, []
+
+            def busy_read(*_a, **_kw):
+                nonlocal elapsed
+                elapsed = spent
+                raise sqlite3.OperationalError("database is locked")
+
+            def opening(*args, **kwargs):
+                nonlocal elapsed
+                if not grants:
+                    grants.append(kwargs["timeout_sec"])
+                    if failure == "row":
+                        elapsed = 0.040 if spent > 0.040 else 0.0
+                        return read(*args, **kwargs)
+                    elapsed = spent
+                raise tss.ContainerLockBusy("container held by a writer")
+
+            with monkeypatch.context() as mp:
+                read = tss._ro_conn
+                mp.setattr(tss, "_ro_conn", opening)
+                mp.setattr(tss, "_read_snapshot_chunks", busy_read)
+                mp.setattr(tsv, "time", SimpleNamespace(monotonic=lambda: 10 + int(elapsed * 64) / 64,
+                                                         perf_counter=lambda: 25 + elapsed))
+                dropped = {}
+                matches, _, _, hit, count = tsv.search_virtual_sources(
+                    art_dir, "XZ_ANSWERS", regex=False, deadline=10.120, dropped=dropped)
+                assert grants == [pytest.approx(0.120)] and elapsed == spent
+                assert hit is expired and [m.path for m in matches] == ([] if expired else [vpath])
+                assert count == dropped.get("read_error", 0) == (0 if expired else 1)
+
     def _busy(*_a, **_k):
         raise tss.ContainerLockBusy("container held by a writer")
 

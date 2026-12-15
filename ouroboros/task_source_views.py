@@ -479,12 +479,14 @@ def _scan_virtual_bytes(virtual_path: pathlib.Path, raw: bytes, pattern: "re.Pat
     return False
 
 
-def _busy_at_deadline(exc: BaseException, deadline: Optional[float]) -> bool:
+def _busy_at_deadline(exc: BaseException, deadline: Optional[float], wait_end: Optional[float]) -> bool:
     """A container held by a writer when the search's own deadline is about to pass: the search ends there."""
     from ouroboros import store
 
     busy = isinstance(exc, tss.ContainerLockBusy) or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc))
-    return busy and deadline is not None and time.monotonic() + 0.005 >= deadline
+    return busy and deadline is not None and (
+        time.monotonic() + 0.005 >= deadline or (wait_end is not None and time.perf_counter() >= wait_end)
+    )
 
 
 def search_container_sources(
@@ -521,9 +523,14 @@ def search_container_sources(
         if len(matches) >= max_results:
             break
         task_dir = db_path.parent.parent
+        wait_end = None
         try:
             retired = retired_keys(task_dir.parents[2], task_dir.name)
             rem = max(0.0, deadline - time.monotonic()) if deadline is not None else 30.0
+            # A coarse monotonic tick can still show time left after a timed lock has used all of it.
+            # Measure that same remaining allowance once across the open and its rows.
+            if deadline is not None:
+                wait_end = time.perf_counter() + rem
             with tss._ro_conn(None, task_dir.name, db_path, timeout_sec=rem) as (conn, _db, _rel):
                 rows = [] if conn is None else tss._list_rows(conn, db_path)
                 for row in rows:
@@ -566,7 +573,7 @@ def search_container_sources(
                             dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
                         continue
                     except (OSError, sqlite3.Error, ValueError) as exc:
-                        if _busy_at_deadline(exc, deadline):
+                        if _busy_at_deadline(exc, deadline, wait_end):
                             deadline_hit = True
                             break
                         if dropped is not None:
@@ -584,7 +591,7 @@ def search_container_sources(
                         truncated = True
                         break
         except (OSError, sqlite3.Error, ValueError) as exc:
-            if _busy_at_deadline(exc, deadline):
+            if _busy_at_deadline(exc, deadline, wait_end):
                 deadline_hit = True
                 break
             if dropped is not None:
