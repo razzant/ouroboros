@@ -653,11 +653,13 @@ def test_a_queued_row_says_behind_which_work_it_stands_and_never_overflows(room_
 # Main: each census state in its own words, tone and controls.
 
 NATIVE_NAMES = {"atlas": "Index the atlas", "symbols": "Check map symbols", "catalog": "Read the catalog"}
+CATALOG_CARD = ".chat-live-card[data-task-id=catalog]"
+SIGN_IN = ".model-wait-row[data-wait-id=sign-in]"
 
 
 def native_main(room_ui, gateway, monkeypatch):  # noqa: F811
     """Main with three owner actions from the real census: atlas and symbols hold an explicit Resume, catalog
-    waits on a sign-in only. The page is open and every row is a System message in the feed. The core is ready as a
+    waits on a sign-in only. Two System rows and one wait on its own task card share the pill. The core is ready as a
     started host's is, so the census says Panic's list is whole (and empty): a core still starting says it is not,
     and Main then adds a System message of its own (DESIGN "Project question mirror")."""
     from playwright.sync_api import expect
@@ -698,13 +700,17 @@ def native_main(room_ui, gateway, monkeypatch):  # noqa: F811
     transport = Transport(page, history={1: reading(24)}, details=details)
     monkeypatch.setattr(transport, "body", lambda: state)
     open_app(room_ui, transport)
-    expect(page.locator("#chat-messages .chat-bubble.system[data-owner-action]")).to_have_count(3)
+    feed = page.locator("#chat-messages")
+    expect(feed.locator('.chat-bubble.system[data-owner-action], .chat-live-card .model-wait-row[data-owner="1"]')).to_have_count(3)
+    expect(feed.locator(".chat-bubble.system[data-owner-action]")).to_have_count(2)
+    expect(feed.locator("[data-owner-action=catalog]")).to_have_count(0)
+    expect(feed.locator(SIGN_IN)).to_have_count(1)
+    expect(feed.locator(f"{CATALOG_CARD} {SIGN_IN}:not([inert])")).to_be_visible()
     return page, transport
 
 
-def press_pill_once(page, passage):
-    """The reader is in the middle of Main's history; one press of the pill. Where focus landed: the owner-action
-    row that holds it (``:focus-within``, so a button inside it counts) and what exactly holds it."""
+def press_pill_once(page, passage, *, offline=False):
+    """Check where focus lands after one press from history, including while the connection is down."""
     from playwright.sync_api import expect
 
     pill = page.locator("#page-chat .chat-question-nav")
@@ -712,8 +718,21 @@ def press_pill_once(page, passage):
     settle_frames(page)
     expect(pill.locator(".chat-question-nav-count")).to_have_text("3")
     pill.click()
-    row = page.locator("#chat-messages .owner-action:focus-within")
-    task_id = row.get_attribute("data-owner-action")
+    row = page.locator(f"#chat-messages :is(.owner-action, {CATALOG_CARD}):focus-within")
+    task_id = row.evaluate("el => el.dataset.ownerAction || el.dataset.taskId")
+    if task_id == "catalog":
+        wait = row.locator(SIGN_IN)
+        expect(wait).to_be_in_viewport()
+        if offline:
+            expect(wait).to_have_attribute("inert", "")
+            section = row.locator(".model-waits")
+            expect(section).to_be_focused()
+            expect(section).to_have_attribute("aria-label", "Model access")
+            capture(page, "native-wait-disconnected")
+        else:
+            expect(wait).not_to_have_attribute("inert", "")
+            expect(wait).to_be_focused()
+        return task_id, "row", row
     focused = page.evaluate("() => document.activeElement.matches('[data-resume-run]') ? 'resume' : "
                             "document.activeElement.matches('.owner-action') ? 'row' : 'other'")
     return task_id, focused, row
@@ -725,18 +744,23 @@ def test_native_pill_reaches_each_source_without_acting(room_ui, gateway, monkey
     names = NATIVE_NAMES
     page, transport = native_main(room_ui, gateway, monkeypatch)
     passage = page.locator('#chat-messages [data-client-message-id="Main-read-3"]')
+    # No work or naming frame yet. The census names the task in the room's work list.
+    trigger(page).click()
+    expect(row_main(page, "catalog").locator(".rw-name")).to_have_text(names["catalog"])
+    expect(row_main(page, "catalog")).to_have_attribute("data-target", "card")
+    page.keyboard.press("Escape")
     visited = {}
     for _ in names:
         task_id, focused, target = press_pill_once(page, passage)
         assert task_id in names and task_id not in visited
         visited[task_id] = focused
-        expect(target.locator(".owner-action-body > .model-wait-heading strong")).to_have_text(names[task_id])
         expect(target.locator('[data-intent="open-project"]')).to_have_count(0)
         if task_id == "catalog":
+            expect(target.locator("[data-live-title]")).to_have_text("")
             expect(target.locator('[data-wait-id="sign-in"] [data-wait-login]')).to_be_visible()
             expect(target.locator("[data-resume-run]")).to_have_count(0)
-            expect(target).to_be_focused()  # no Resume of its own: the System row itself
         else:
+            expect(target.locator(".owner-action-body > .model-wait-heading strong")).to_have_text(names[task_id])
             expect(target.locator("[data-resume-run]")).to_be_enabled()
             expect(target.locator("[data-resume-run]")).to_be_focused()  # the existing door, which the pill never presses
             reason = "spending limit" if task_id == "atlas" else "Waiting for Ouroboros or you to resume it"
@@ -754,7 +778,7 @@ def test_native_pill_reaches_each_source_without_acting(room_ui, gateway, monkey
 
 def test_native_pill_lands_on_the_row_when_a_press_settles_after_the_connection_dropped(room_ui, gateway, monkeypatch):  # noqa: F811
     """The owner's own Resume is still out when the socket drops, and its answer lands afterwards. The settled
-    button keeps no authority the disconnect took: the pill leads to the System rows themselves, whether or not
+    button keeps no authority the disconnect took: the pill leads to the inactive rows, whether or not
     the socket has come back, since only a census restores authority. Once one is read, the same pill leads to the
     existing Resume doors again. Only the owner's press ever sends."""
     from contextlib import suppress
@@ -781,7 +805,8 @@ def test_native_pill_lands_on_the_row_when_a_press_settles_after_the_connection_
     offline["on"] = True
     count = transport.disconnect()
     for task_id in NATIVE_NAMES:
-        expect(page.locator(f'#chat-messages [data-owner-action="{task_id}"] .chat-live-phase')).to_contain_text("Activity unconfirmed")
+        host = CATALOG_CARD if task_id == "catalog" else f"[data-owner-action={task_id}]"
+        expect(page.locator(f"#chat-messages {host} .chat-live-phase")).to_contain_text("Activity unconfirmed")
     reads = transport.state_reads
     held.pop().fulfill(json={"ok": True, "task_id": "atlas", "state": "resumed"})  # both end at once
     deadline = time.monotonic() + 15
@@ -792,7 +817,7 @@ def test_native_pill_lands_on_the_row_when_a_press_settles_after_the_connection_
     # moment is what the check is for), so a waiting expectation would pass on its own a second later.
     assert door.is_disabled(), "settling restores the door's current eligibility, not an enabled mark"
     passage = page.locator('#chat-messages [data-client-message-id="Main-read-3"]')
-    lands = [press_pill_once(page, passage)[:2] for _ in NATIVE_NAMES]
+    lands = [press_pill_once(page, passage, offline=True)[:2] for _ in NATIVE_NAMES]
     assert sorted(task_id for task_id, _ in lands) == sorted(NATIVE_NAMES)
     assert {focused for _, focused in lands} == {"row"}, lands
     offline.update(on=False, hold=False)
