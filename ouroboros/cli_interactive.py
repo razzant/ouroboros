@@ -78,7 +78,7 @@ class RoomView:
     answers: dict[tuple[str, str], cli_questions.PendingAnswer] = dataclasses.field(default_factory=dict)
     answer_drafts: list[cli_questions.Draft] = dataclasses.field(default_factory=list)
     sends: dict[str, Send] = dataclasses.field(default_factory=dict)
-    unconfirmed: dict[str, None] = dataclasses.field(default_factory=dict)
+    recoveries: dict[str, Send] = dataclasses.field(default_factory=dict)
     probes: dict[str, int] = dataclasses.field(default_factory=dict)  # heartbeat reads still owed on this socket
     routing_receipts: cli_receipts.RoutingReceipts = dataclasses.field(default_factory=cli_receipts.RoutingReceipts)
     staged: list[dict] = dataclasses.field(default_factory=list)
@@ -135,6 +135,10 @@ class Session:
         try:
             await self.term.run()
         finally:
+            # A socket write or even a dispatch receipt says nothing about running work.
+            work_live = (self.ready and self.online and not self.state_owed
+                         and not (self.state_task and not self.state_task.done())
+                         and any(wire.mapping(w.get("episode")).get("live") is True for w in self.works()))
             ordinary = [task for task in [self.modal, *self.writes] if task]
             for task in ordinary:
                 task.cancel()  # stop ordinary effects, but keep the socket for Panic and upload cleanup
@@ -146,17 +150,13 @@ class Session:
             for task in jobs:
                 task.cancel()
             await asyncio.gather(*jobs, *ordinary, return_exceptions=True)
-        states = [item.state for room in self.rooms.values() for item in room.sends.values()]
-        unsent = states.count("queued") + states.count("draft")
-        unconfirmed = sum(state in {"unknown", "sending", "retired"} for state in states)
-        if unsent:
-            self.term.say(f"{unsent} message(s) never sent. The terminal did not save them.")
-        if unconfirmed:
-            self.term.say(f"{unconfirmed} send(s) not confirmed as saved. Check room history; nothing is sent again.")
+        notices = cli_receipts.detach_notices(self.rooms.values())
+        for line in notices:
+            self.term.say(line)
         if self.gateway.unconfirmed_writes:
             self.term.say("A terminal action's outcome is unconfirmed. Check the app before repeating it.", "system")
         if not self.exit_code:
-            continuing = self.baseline and not (self.panic_task or unsent or unconfirmed or self.gateway.unconfirmed_writes)
+            continuing = work_live and not (self.panic_task or notices or self.gateway.unconfirmed_writes)
             self.term.say("Left the terminal. Work goes on." if continuing else "Left the terminal.")
         return self.exit_code
 
@@ -197,10 +197,6 @@ class Session:
                 for task in (self.modal, self.sync_task, self.state_task, *self.writes):
                     if task and not task.done():
                         task.cancel()
-                for room in self.rooms.values():
-                    for item in room.sends.values():
-                        if item.state in {"sending", "unknown"}:
-                            item.state, item.note = "retired", "Save unconfirmed · retry disabled by Panic"
             else:
                 self.term.say("Panic was already attempted in this session.", "system")
         elif word.startswith("/panic"):
@@ -440,7 +436,7 @@ class Session:
                     if task and not task.done():
                         task.cancel()
                 for room in self.rooms.values():
-                    room.probes.clear()
+                    cli_receipts.disconnected(room)
                 self.term.refresh()
             if self.panic_task:
                 self.panic_ack.set()  # no further receipt can arrive on the attempted connection
@@ -448,7 +444,8 @@ class Session:
             await asyncio.sleep(delay)
             delay = min(2 * delay, 12)
 
-    def sync(self, *, quiet: bool = False, announce: bool = True, latest: bool = False) -> None:
+    def sync(self, *, quiet: bool = False, announce: bool = True, latest: bool = False,
+             recheck_sends: bool = False) -> None:
         view, ws = self.view, self.ws
         if self.panic_task or ws is None or view is None:
             return
@@ -457,7 +454,8 @@ class Session:
                 return
             self.sync_task.cancel()
         view.history_owed = False  # a new Telegram arrival during this read asks for one more page
-        self.sync_task = asyncio.create_task(self.sync_view(view, ws, quiet=quiet, announce=announce, latest=latest))
+        self.sync_task = asyncio.create_task(self.sync_view(view, ws, quiet=quiet, announce=announce, latest=latest,
+                                                           recheck_sends=recheck_sends))
         self.sync_task.add_done_callback(self.history_followup)
 
     def history_followup(self, settled: asyncio.Task) -> None:
@@ -490,12 +488,16 @@ class Session:
             raise wire.WireError("The Project's working folder changed.")
         return room, str(project.get("profile_scope") or "")
 
-    async def sync_view(self, view: RoomView, ws: Any, *, quiet: bool, announce: bool, latest: bool) -> None:
+    async def sync_view(self, view: RoomView, ws: Any, *, quiet: bool, announce: bool, latest: bool,
+                        recheck_sends: bool = False) -> None:
         try:
             room, project_scope = (await self.check_project(view.room) if view.room.project_id and not quiet
                                    else (view.room, self.profile))
-            page, newest, reset = await self.catch_up(view, "" if latest else view.after,
-                                                     reason="refresh" if quiet else "reconnect")
+            reconnected = self.baseline and not self.online
+            owed = reconnected and any(item.state == "pending" for item in view.recoveries.values())
+            reason = "read_receipt" if recheck_sends else "refresh" if quiet else "reconnect"
+            # A new serving process can know that a saved row no longer owes dispatch without appending anything.
+            page, newest, reset = await self.catch_up(view, "" if latest or recheck_sends or owed else view.after, reason=reason)
             if self.view is not view or self.ws is not ws:
                 return
             await self._match_profile(page)
@@ -503,18 +505,26 @@ class Session:
                 raise wire.WrongProfile("The Project list and chat history belong to different data profiles.")
             if self.view is not view or self.ws is not ws:
                 return
-            reconnected = self.baseline and not self.online
-            if latest and isinstance(page.get("messages"), list):
-                view.older = None
-            self.apply_history(view, page, newest, reset=reset, reconnected=reconnected)
+            if recheck_sends:
+                for row in wire.rows(page.get("messages")):
+                    cmid = row.get("client_message_id")
+                    item = view.sends.get(cmid) if isinstance(cmid, str) else None
+                    if cli_receipts.local_echo(row, view.chat, item):
+                        self.receipt(view, cmid, row, earlier=False)
+            else:
+                self.apply_history(view, page, newest, reset=reset, reconnected=reconnected, latest=latest)
             if not quiet:
                 view.room = room
                 self.online, self.baseline, self.outage = True, True, ""
                 self.ready = self.panic_task is None
             self.apply_buffered_frames(view)
             self.refresh_state()
-            if reconnected and view.unconfirmed:
-                self.term.say("Send not confirmed as saved. Check /again; nothing was resent.", "system")
+            if reconnected:
+                for cmid, item in view.recoveries.items():
+                    if item.state == "pending":
+                        view.probes.setdefault(cmid, 2)
+                if any(item.state == "unknown" for item in view.recoveries.values()):
+                    self.term.say("Send not confirmed as saved. Check /again; nothing was resent.", "system")
             if not quiet and (announce or reconnected):
                 self.term.say(f"{'Reconnected to' if reconnected else 'Connected to'} {self.gateway.base_url} · {one(view.room.title)}.")
         except wire.WrongProfile as exc:
@@ -529,7 +539,8 @@ class Session:
                 if self.view is not view or self.ws is not ws:
                     return
                 # Display the gap, not a connection failure; a failed read never authorizes a replay.
-                view.history_gap = True
+                if not recheck_sends:
+                    view.history_gap = True
                 self.apply_buffered_frames(view)
                 self.term.refresh()
                 return
@@ -560,12 +571,13 @@ class Session:
         return await self.gateway.call("GET", wire.history_path(view.chat, reason=reason)), True, reset
 
     def apply_history(self, view: RoomView, page: dict, newest: bool, *, earlier: bool = False,
-                      reset: bool = False, reconnected: bool = False) -> None:
+                      reset: bool = False, reconnected: bool = False, latest: bool = False) -> None:
         if not isinstance(page.get("messages"), list):
             raise wire.WireError("The server did not return a history page.")
         rows = wire.rows(page["messages"])
         disjoint = bool(newest and view.seen and rows and not any(self.seen(view, row) for row in rows))
-        if earlier or (newest and (view.older is None or reset or (reconnected and disjoint))):
+        replacement = newest and (latest or reset or (reconnected and disjoint))
+        if earlier or replacement or (newest and view.older is None):
             view.older = str(page.get("next_cursor") or "") if page.get("has_more") else ""
         if earlier:
             self.term.say("\nEarlier messages")
@@ -573,8 +585,15 @@ class Session:
             if reset or (disjoint and reconnected):
                 self.term.say("The earlier history window changed. /history starts from this page.", "system")
             view.after = str(page.get("after_cursor") or "")
-            limits = wire.mapping(page.get("window")).get("truncated_by") or []
-            view.history_gap = any(limit not in {"page", "quota"} for limit in limits)
+        window = wire.mapping(page.get("window"))
+        limits = window.get("truncated_by")
+        routine_limit = isinstance(limits, list) and bool(limits) and all(tag in ("page", "quota") for tag in limits)
+        if not routine_limit and (limits or window.get("complete") is False):
+            if earlier or not view.history_gap:
+                self.term.say("History incomplete on this page. Some saved rows may be missing.", "system")
+            view.history_gap = True
+        elif replacement and (routine_limit or window.get("complete") is True):
+            view.history_gap = False
         for row in rows + wire.rows(page.get("repairs")):
             self.show(view, row, earlier=earlier)
 
@@ -590,12 +609,10 @@ class Session:
         elif self.panic_task:
             return
         elif kind == "heartbeat":
-            if self.ready:
+            if self.ready and not self.term.ending:
                 self.refresh_state()
                 if self.view and self.view.probes and not (self.sync_task and not self.sync_task.done()):
-                    # An exact echo may still reconcile at any time; missing receipts buy only two reads.
-                    self.view.probes = {key: tries - 1 for key, tries in self.view.probes.items() if tries > 1}
-                    self.sync(quiet=True)
+                    cli_receipts.probe(self, self.view, self.ws)
         elif kind == "projects_changed" and self.view is not None and frame.get("project_id") == self.view.room.project_id:
             self.ready = False
             self.sync(announce=False)
@@ -642,8 +659,7 @@ class Session:
         item = view.sends.get(cmid) if isinstance(cmid, str) else None
         if (item and row.get("role") == "system" and row.get("system_type") == "initialization_notice"
                 and wire.chat_id(row.get("chat_id")) == view.chat):
-            if item.notice(row):
-                view.probes.pop(cmid, None)
+            cli_receipts.notice(view, item, row)
             self.term.refresh()
         mine = cli_receipts.local_echo(row, view.chat, item)
         if mine:
@@ -675,16 +691,12 @@ class Session:
         cli_questions.observe(self, view, quiz, show=show, earlier=earlier)
 
     def receipt(self, view: RoomView, cmid: str, row: dict, *, earlier: bool) -> None:
-        item = view.sends[cmid]
-        if item.accept(row, earlier=earlier):
-            view.unconfirmed.pop(cmid, None)
-            if item.state != "pending":
-                view.probes.pop(cmid, None)
+        cli_receipts.receipt(view, view.sends[cmid], row, earlier=earlier)
         self.term.refresh()
 
     def new_send(self, text: str) -> None:
         view = self.view
-        if self.panic_task or not self.ready or view is None:
+        if self.panic_task or self.term.ending or not self.ready or view is None:
             self.term.keep(text)
             self.term.say("Nothing sent. The draft is still here.", "system")
             return
@@ -701,82 +713,7 @@ class Session:
             frame["reply_to"] = view.reply[0]
         item = view.sends[cmid] = Send(frame, view.room, view.reply)
         view.staged, view.reply = [], None
-        self.transmit(view, item)
-
-    def restore_send(self, view: RoomView, item: Send) -> bool:
-        if self.term.has_draft() or view.staged or view.reply:
-            return False  # do not replace a newer draft, file selection or Reply
-        self.term.keep(item.frame["content"])
-        view.staged, view.reply = wire.rows(item.frame.get("attachments")), item.reply
-        cmid = item.frame["client_message_id"]
-        view.unconfirmed.pop(cmid, None)
-        view.sends.pop(cmid, None)
-        return True
-
-    def transmit(self, view: RoomView, item: Send) -> None:
-        from websockets.exceptions import ConnectionClosed
-
-        ws = self.ws
-        cmid = item.frame["client_message_id"]
-
-        def unsent(reason: str) -> None:
-            if item.state == "queued":
-                item.state, item.note = "draft", "Draft kept · /again"
-                view.unconfirmed[cmid] = None
-                restored = self.view is view and (not self.modal or self.modal.done()) and self.restore_send(view, item)
-                self.term.say(f"Nothing sent. {reason} " + ("Draft kept." if restored else "Draft kept in /again."), "system")
-            else:
-                self.term.say(f"No retry sent. {reason} The original save is unconfirmed.", "system")
-
-        async def write() -> None:
-            async with self.send_lock:  # WS ingress observes keyboard submit order; Panic takes no such lock
-                if self.panic_task or self.term.ending or item.state not in {"queued", "unknown", "refused"}:
-                    return
-                selected = view.room
-                try:
-                    if item.room.root != selected.root or item.room.routing_generation != selected.routing_generation:
-                        raise wire.WireError("This message was for a different Project folder.")
-                    if not self.same(view, ws):
-                        raise wire.WireError("The room connection changed.")
-                    if selected.project_id:
-                        _, profile = await self.check_project(selected)
-                        if profile != self.profile:
-                            raise wire.WrongProfile("The Project could not be confirmed on this connection.")
-                except (ValueError, wire.WireError) as exc:
-                    reason = one(exc)
-                    if self.same(view, ws) and selected == item.room:
-                        self.ready, self.outage = False, "Room not ready"
-                        reason = reason.rstrip(".") + ". Use /room to check the folder."
-                    unsent(reason)
-                    return
-                async def send_frame() -> None:
-                    if not self.same(view, ws) or view.room != selected or self.term.ending:
-                        if not self.panic_task:
-                            unsent("The selected room changed.")
-                        return
-                    if item.state not in {"queued", "unknown", "refused"}:  # receipt could arrive during the check
-                        return
-                    if item.state == "queued":
-                        count = self.attachments.begin_send(item.frame)
-                        self.term.say("\nYou: " + item.frame["content"] + (f" [{count} file(s)]" if count else ""), "owner")
-                    item.start()
-                    view.unconfirmed[cmid] = None
-                    await ws.send(json.dumps(item.frame))
-
-                try:
-                    await asyncio.wait_for(send_frame(), 8)
-                except (ConnectionClosed, OSError, asyncio.TimeoutError, RuntimeError):
-                    pass  # the frame may have left; only its receipt or explicit retry can settle it
-                if item.state == "sending":
-                    item.state, item.note = "unknown", "Save unconfirmed"
-                if self.ws is ws and item.state in {"unknown", "pending"}:
-                    view.probes[cmid] = 2
-                self.term.refresh()
-
-        task = asyncio.create_task(write())
-        self.writes.add(task)
-        task.add_done_callback(self.writes.discard)
-        self.term.refresh()
+        cli_receipts.transmit(self, view, item)
 
     def refresh_state(self) -> None:
         if not self.online:
@@ -848,14 +785,15 @@ class Session:
                      else "Your turn" if room.get("turn") else "")
         latest = next(reversed(view.sends.values()), None)
         activity = activity if self.ready else connection
-        if view.unconfirmed:
+        if recovery := cli_receipts.recovery_hint(view):
             return room_toolbar(width, one(view.room.title), view.reply[1] if view.reply else "",
-                                f"{len(view.unconfirmed)} save unconfirmed · /again", attention, activity)
+                                recovery, attention, "History incomplete" if view.history_gap else "", activity)
+        sending = latest and (latest.awaiting or latest.state == "queued")
         return room_toolbar(width, one(view.room.title), view.reply[1] if view.reply else "",
-                            activity, attention, "/actions",
+                            activity, attention, latest.note if sending else "", "/actions",
                             "History incomplete" if view.history_gap else "",
                             f"Files: {len(view.staged)}" if view.staged else "",
-                            view.routing_receipts.summary(latest) if latest else "")
+                            view.routing_receipts.summary(latest) if latest and not sending else "")
 
     async def pick(self, title: str, items: list[tuple[str, Any]]) -> Any:
         self.term.say(title, "strong")
@@ -900,28 +838,7 @@ class Session:
                 self.sync(quiet=self.ready, announce=False, latest=True)
 
     async def again(self, _arg: str) -> None:
-        view, ws = self.view, self.ws
-        if self.panic_task or not view:
-            self.term.say("No retry: the room connection is not confirmed.")
-            return
-        choices = [(f"{'Restore draft' if item.state == 'draft' else item.note}: "
-                    + (clip(item.frame["content"], 60) or "Message with files"), item)
-                   for cmid in view.unconfirmed if (item := view.sends[cmid]).state in {"draft", "unknown", "refused"}]
-        if not choices:
-            self.term.say("No unconfirmed send to retry in this room.")
-            return
-        item = await self.pick("Resend one unconfirmed message, with its original address and ID?", choices)
-        if item is not None and self.view is view and not self.panic_task:
-            if item.state == "draft":
-                if self.restore_send(view, item):
-                    self.term.say("Draft restored. Review its recipient and send when ready.")
-                else:
-                    self.term.say("This draft is still kept in /again. Clear the editor, files and Reply first.")
-            elif item.state in {"unknown", "refused"}:
-                if self.same(view, ws):
-                    self.transmit(view, item)
-                else:
-                    self.term.say("No retry: the room connection is not confirmed.")
+        await cli_receipts.again(self)
 
     def questions(self, view: RoomView, state: dict) -> dict[tuple[str, str], dict]:
         return cli_questions.questions(view, state)
@@ -964,6 +881,8 @@ class Session:
         items = []
         if view and self.same(view, ws):
             works = self.works(state)
+            for line in self.work_actions.attention(state, view.chat, one(view.room.title), self.gateway.base_url):
+                self.term.say(line, "system")
             items.extend(self.work_actions.items(works))
             if self.questions(view, state) or view.answers or view.answer_drafts:
                 items.append(("Answer a question", self.answer))
@@ -980,4 +899,4 @@ class Session:
             await action("")
 
     def same(self, view: RoomView, ws: Any) -> bool:
-        return self.view is view and self.ws is ws and self.ready and not self.panic_task
+        return self.view is view and self.ws is ws and self.ready and not self.panic_task and not self.term.ending

@@ -6,7 +6,7 @@ A Pause with no settled receipt keeps only its exact request identity in this te
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from ouroboros import cli_interactive_wire as wire
 from ouroboros.cli_interactive_view import one, work_label
@@ -34,11 +34,15 @@ class Control:
         if self.action in STOPS and self.scope != "single":
             count = len(self.targets)
             if self.action == "stop" and count == 1:
-                return "this task tree"
+                return "task tree"
             trees = "task tree" if count == 1 else "task trees"
             return (f"{count} earlier {trees}; the current attempt is excluded" if self.action == "stop_earlier"
                     else f"all {count} offered {trees}")
-        if self.action in STOPS:
+        if self.action == "close" and self.scope == "cascade":
+            return "task and its frozen helpers"
+        if self.action == "wrap_up" and self.scope != "single":
+            return "task and its helpers"
+        if self.action in STOPS | {"wrap_up", "close"} and self.scope == "single":
             return f"task {one(self.targets[0])} only"
         if self.scope == "single" or self.targets[0] != self.episode:
             return f"task {one(self.targets[0])}"
@@ -74,8 +78,7 @@ def controls(work: dict) -> list[Control]:
             continue
         if action == "model" and work.get("confirmed") is False:
             continue
-        # Scope is part of single-task identity. Cascade rows (including any explicit work-scope rows)
-        # are one Stop offer, not one UI action per row.
+        # Cascade Stop rows form one ordered offer. Other actions keep their exact target, scope and token.
         key = (action, "cascade", "", "") if action in STOPS and scope != "single" else (action, scope, token, task)
         group = targets.setdefault(key, [])
         if task not in group:
@@ -102,6 +105,29 @@ def _resume_words(body: dict) -> str:
         waiting = f"Still waiting for earlier work: {reason}." if reason else "Still waiting for earlier work."
         return f"{words or 'Resume accepted.'} {waiting}"
     return words
+
+
+def _resume_choice_words(body: dict, target: str, room: str, origin: str) -> str:
+    ids = body.get("acceptable_unknown")
+    if not isinstance(ids, list) or not ids:
+        return ""
+    lines, shown = [], set()
+    for blocker in wire.rows(body.get("blockers")):
+        choice = one(blocker.get("choice_id") or blocker.get("operation_id") or blocker.get("attempt_id")
+                     or blocker.get("receipt_id"))
+        request = one(blocker.get("invocation_id") or blocker.get("run_id"))
+        evidence = ("; read-only" if blocker.get("read_only") is True
+                    else "; changes to files are not ruled out" if blocker.get("invocation_id") else "")
+        lines.append(f"  Task {one(blocker.get('task_id')) or 'unknown'}"
+                     + (f" · start request {request}" if request else "")
+                     + (f" · decision ID {choice}" if choice else "") + evidence)
+        shown.add(choice)
+    lines.extend(f"  Decision ID {one(key)} · request details unavailable" for key in ids if one(key) not in shown)
+    return "\n".join([
+        "Resume without these results is a separate choice. An unconfirmed start may still run or spend money.",
+        *lines,
+        f"In {room} at {origin}/, find the card for task {one(target)}. Open Stop… → Resume and review Resume anyway if offered.",
+    ])
 
 
 def _accepted(action: str, receipt: dict) -> str:
@@ -164,6 +190,29 @@ class WorkActions:
     def label(self, choice: Control) -> str:
         return "Retry Pause" if choice.action == "pause" and choice.targets[0] in self.pauses else LABELS[choice.action]
 
+    @staticmethod
+    def attention(state: dict, chat: int, room: str, origin: str) -> Iterator[str]:
+        """Display the room's placed model waits, without copying their Settings or decision controls."""
+        current = wire.mapping(wire.mapping(state.get("rooms")).get(str(chat)))
+        attention = {one(row.get("task_id")): row for row in wire.rows(state.get("main_attention"))}
+        for item in wire.rows(current.get("turn")):
+            task = one(item.get("task_id"))
+            if item.get("kind") != "action" or item.get("code") != "model_access" or not task:
+                continue
+            row = attention.get(task, {})
+            wait = wire.mapping(wire.mapping(row.get("model_waits")).get(one(item.get("wait_id"))))
+            name = one(row.get("task_name") or row.get("title"))
+            subject = f"{name} (task {task})" if name else f"task {task}"
+            model = f" · {one(wait['model'])}" if wait.get("model") else ""
+            address = f"the model wait for {subject} in {room} at {origin}/"
+            if (wait.get("access_reason", wait.get("reason")) == "auth"
+                    and wait.get("availability_observation") != "unavailable"):
+                account = (f" for {one(wait['credential_harness'])} account {one(wait['credential_profile_id'])}"
+                           if wait.get("credential_harness") and wait.get("credential_profile_id") else "")
+                yield f"Sign in again{account}{model}: open {address}."
+            else:
+                yield f"Model access needed{model}: open {address}."
+
     def items(self, works: list[dict]) -> list[tuple[str, tuple[Control, str]]]:
         names = [one(work.get("name") or "Current work") for work in works]
         items = []
@@ -171,7 +220,7 @@ class WorkActions:
             for choice in controls(work):
                 named = work_label(name, one(choice.episode or choice.work_id), names)
                 scope = choice.scope_words()
-                text = f"{self.label(choice)}: {named}" + (f" ({scope})" if scope else "")
+                text = f"{self.label(choice)}: {named}" + (f" · {scope}" if scope else "")
                 items.append((text, (choice, named)))
         return items
 
@@ -199,7 +248,7 @@ class WorkActions:
         stopped = 0
         for target in choice.targets:
             # Preserve the confirmed order (held Continue first). Never add new roots or replay a POST in this loop.
-            words = (await self._post(session.gateway, choice, target) if session.same(view, ws)
+            words = (await self._post(session.gateway, choice, target, one(view.room.title)) if session.same(view, ws)
                      else "not sent; the room connection changed")
             subject = f"  {one(target)}" if len(choice.targets) > 1 else label
             if len(choice.targets) == 1:
@@ -210,7 +259,7 @@ class WorkActions:
             term.say(f"{stopped} of {len(choice.targets)} task trees confirmed stopped.")
         session.refresh_state()
 
-    async def _post(self, gateway: wire.Gateway, choice: Control, target: str) -> str:
+    async def _post(self, gateway: wire.Gateway, choice: Control, target: str, room: str) -> str:
         action = choice.action
         previous = self.pauses.get(target) if action == "pause" else None
         nonce = previous or self.new_id()
@@ -219,6 +268,10 @@ class WorkActions:
             receipt = await gateway.call("POST", path, body)
         except wire.WireError as exc:
             words, unknown = _failed(action, exc)
+            if action == "resume" and exc.status == 409 and (
+                choice_words := _resume_choice_words(exc.payload, target, room, gateway.base_url)
+            ):
+                return f"{words}\n{choice_words}"
             if action != "pause":
                 return f"{words} · Check the task in the app before acting again." if unknown else words
             if previous and not unknown:

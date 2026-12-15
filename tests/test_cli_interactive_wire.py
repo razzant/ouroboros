@@ -138,6 +138,34 @@ def test_local_multipart_uses_the_checked_connection_and_publishes_only_the_atta
     assert len(list((tmp_path / "uploads").iterdir())) == 1
 
 
+@pytest.mark.parametrize("local", [True, False], ids=["checked", "explicit"])
+def test_multipart_upload_does_not_repost_to_a_redirect(tmp_path, monkeypatch, local):
+    from starlette.responses import RedirectResponse
+
+    path = tmp_path / "proof.txt"
+    data = b"message\r\n" * 17000
+    path.write_bytes(data)
+    received = []
+
+    class RedirectGateway(Stub):
+        async def _http(self, request):
+            assert request.method == "POST" and request.url.path == wire.UPLOAD_PATH
+            async with request.form() as form:
+                received.append((form["file"].filename, await form["file"].read()))
+            return RedirectResponse("/not-the-selected-upload", 307)
+
+    async def check(url):
+        async with wire.Gateway(url, local=local) as gateway:
+            with pytest.raises(wire.WireError) as refusal:
+                await gateway.upload(path, lambda: True)
+            assert refusal.value.status == 307
+
+    with RedirectGateway() as stub:
+        _bind(stub, monkeypatch)
+        asyncio.run(check(stub.url))
+    assert received == [("proof.txt", data)]
+
+
 def test_local_reads_recheck_binding_and_health_liveness_is_not_dialogue_ready(monkeypatch):
     from ouroboros import server_liveness
 
@@ -237,8 +265,7 @@ def test_panic_without_socket_uses_only_local_http_outside_ordinary_worker_queue
         occupied = loop.run_in_executor(None, free.wait)
         try:
             assert await asyncio.wait_for(wire.Gateway(stub.url, local=True).panic(None), 2) is True
-            with pytest.raises(wire.WireError, match="No connection"):
-                await wire.Gateway(stub.url).panic(None)
+            assert await wire.Gateway(stub.url).panic(None) is False
         finally:
             free.set()
             await occupied
@@ -251,13 +278,97 @@ def test_panic_without_socket_uses_only_local_http_outside_ordinary_worker_queue
     assert stub.frames == []
 
 
-def test_panic_never_queues_behind_buffered_socket_bytes():
+@pytest.mark.parametrize("buffered", [True, False], ids=["buffered", "closed"])
+def test_panic_with_unusable_socket_uses_only_the_checked_local_lane(monkeypatch, buffered):
     from websockets.protocol import State
 
-    ws = SimpleNamespace(state=State.OPEN, transport=SimpleNamespace(get_write_buffer_size=lambda: 128))
-    with pytest.raises(wire.WireError, match="cannot send Panic"):
-        asyncio.run(wire.Gateway("http://127.0.0.1:1", local=True).panic(ws))
-    # ws has no send, and there is no checked local binding: neither transport may be tried.
+    ws = SimpleNamespace(state=State.OPEN if buffered else State.CLOSED,
+                         transport=SimpleNamespace(get_write_buffer_size=lambda: 128 if buffered else 0))
+
+    async def check(stub, record):
+        gateway = wire.Gateway(stub.url, local=True)
+        assert await gateway.panic(ws, installation=True) is True  # ws has no send; it must not be called
+        assert await wire.Gateway(stub.url).panic(ws) is False
+        with pytest.raises(wire.WrongProfile):
+            record["port"] = 1
+            await gateway.panic(ws, installation=True)  # captured socket cannot retarget to a new local origin
+
+    with Stub() as stub:
+        stub.replies["POST", "/api/command"] = (200, {"status": "ok", "persisted": True})
+        asyncio.run(check(stub, _bind(stub, monkeypatch)))
+    assert stub.requests == [("POST", "/api/command", {"cmd": "/panic", "client_surface": wire.SURFACE})]
+
+
+def test_panic_never_retries_a_socket_send_that_may_have_left(monkeypatch):
+    from websockets.protocol import State
+
+    frames = []
+
+    async def attempted(raw):
+        frames.append(json.loads(raw))
+        raise OSError("result lost after transmission")
+
+    ws = SimpleNamespace(state=State.OPEN, transport=SimpleNamespace(get_write_buffer_size=lambda: 0), send=attempted)
+    gateway = wire.Gateway("http://127.0.0.1:1", local=True)
+    monkeypatch.setattr(gateway, "_local_request", lambda **_: pytest.fail("Panic must not retry through HTTP"))
+    with pytest.raises(OSError, match="result lost"):
+        asyncio.run(gateway.panic(ws))
+    assert frames == [{"type": "command", "cmd": "/panic", "client_surface": wire.SURFACE}]
+
+
+@pytest.mark.parametrize("operation", ["upload", "delete"])
+@pytest.mark.parametrize("change", ["cancel", "origin"])
+def test_checked_upload_mutation_rechecks_after_connection(operation, change, tmp_path, monkeypatch):
+    gateway = wire.Gateway("http://127.0.0.1:31809", local=True)
+    binding = {"port": 31809, "pid": 71}
+    file = tmp_path / "sent.txt"
+    file.write_text("one complete file", encoding="utf-8")
+    monkeypatch.setattr(gateway, "_bound", lambda: cli_local_http.LocalOwnerClient(binding))
+    connected, release, closed = threading.Event(), threading.Event(), threading.Event()
+    writes = []
+
+    class Connection:
+        def __init__(self, *_):
+            pass
+
+        def connect(self):
+            connected.set()
+            release.wait(2)
+
+        def request(self, method, path, **_):
+            writes.append((method, path))
+
+        def getresponse(self):
+            return SimpleNamespace(status=200, read=lambda: b'{"ok":true,"filename":"stored.txt"}')
+
+        def close(self):
+            closed.set()
+
+    monkeypatch.setattr(cli_local_http, "_VerifiedLocalHTTPConnection", Connection)
+
+    async def check():
+        receipt = wire.Upload({"filename": "stored.txt"}, gateway.base_url, binding)
+        action = gateway.upload(file, lambda: True) if operation == "upload" else gateway.delete_upload(
+            receipt, lambda: True, timeout=0.25)
+        task = asyncio.create_task(action)
+        while not connected.is_set():
+            await asyncio.sleep(0.001)
+        if change == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            gateway.base_url = "http://127.0.0.1:31810"
+            release.set()
+            with pytest.raises(wire.WrongProfile):
+                await task
+
+    try:
+        asyncio.run(asyncio.wait_for(check(), 1))
+    finally:
+        release.set()
+        assert closed.wait(1)
+    assert not writes  # checked local peer exists, but no HTTP header was written
 
 
 def test_explicit_websocket_does_not_follow_redirects_or_look_up_a_proxy(monkeypatch):

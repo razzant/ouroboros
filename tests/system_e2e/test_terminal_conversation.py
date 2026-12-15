@@ -127,7 +127,9 @@ class _Terminal:
 
     def detach(self) -> None:
         self.send("/exit")
-        self.expect("Work goes on.", timeout=20)
+        # The optional activity hint depends on what the client last confirmed.
+        # The held model round and the server checks below prove work survived.
+        self.expect("Left the terminal.", timeout=20)
         try:
             assert self.proc.wait(timeout=20) == 0, self.diagnostic()
         except subprocess.TimeoutExpired:

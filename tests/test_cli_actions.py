@@ -3,6 +3,7 @@
 import asyncio
 
 import pytest
+from prompt_toolkit.utils import get_cwidth
 
 from ouroboros.cli_interactive import RoomView, Session
 from ouroboros.cli_interactive_wire import Gateway as Client
@@ -95,7 +96,7 @@ def test_terminal_groups_server_order_and_reports_each_stop_receipt(earlier_only
 
 def test_terminal_stop_confirms_the_only_offered_tree_even_if_it_is_earlier():
     with Gateway() as server:
-        server.state["works"] = [work(offer("stop", "prior", scope="cascade"))]
+        server.state["works"] = [{**work(offer("stop", "prior", scope="cascade")), "name": "Delivery estimate"}]
         path = "/api/tasks/prior/cancel"
         server.replies["POST", path] = 200, {"ok": True}
 
@@ -104,8 +105,9 @@ def test_terminal_stop_confirms_the_only_offered_tree_even_if_it_is_earlier():
                 return await act(session_for(client), "Stop")
 
         text = asyncio.run(run())
-        assert "Stop: Draft (this task tree)" in text
-        assert "Stop: Draft · this task tree: prior" in text
+        label = next(line for line in text.splitlines() if line.startswith("  1. Stop:"))
+        assert "Delivery estimate" in label and "task tree" in label and get_cwidth(label) <= 44
+        assert any("task tree: prior" in line for line in text.splitlines())
         [(sent_path, body)] = posts(server)
         assert sent_path == path and body["cascade"] is True
 
@@ -226,3 +228,79 @@ def test_terminal_keeps_individual_control_bodies_and_outcomes(action, suffix, s
             assert body == {}
         elif action == "hurry":
             assert set(body) == {"request_id"} and body["request_id"]
+
+
+@pytest.mark.parametrize("action, target, scope, affected", [
+    ("close", "current", "cascade", "frozen helpers"),
+    ("close", "helper", "single", "only"),
+    ("wrap_up", "current", "", "and its helpers"),
+    ("stop", "helper", "single", "only"),
+])
+def test_terminal_explains_exact_cancel_scope_before_owner_confirms(action, target, scope, affected):
+    labels = {"close": "Close", "wrap_up": "Wrap up, then stop", "stop": "Stop"}
+    with Gateway() as server:
+        server.state["works"] = [work(offer(action, target, scope=scope, close_expired="a" * 64))]
+
+        async def run():
+            async with Client(server.url) as client:
+                s = session_for(client)
+
+                def decline():
+                    lines = s.term.lines
+                    assert affected in lines[1] and affected in lines[-2]
+                    assert target in lines[-2] and posts(server) == []
+                    return ""
+
+                await act(s, labels[action], decline)
+
+        asyncio.run(run())
+        assert posts(server) == []
+
+
+def test_resume_refusal_shows_each_affected_request_without_accepting_it():
+    with Gateway() as server:
+        blockers = [dict(kind="delegated_run", task_id=t, invocation_id=f"lost-{i}",
+                         choice_id=f"opaque-{i}", stop_outcome="pending_invocation_unbound",
+                         **({"read_only": True} if i % 2 == 0 else {}))
+                    for i, t in enumerate(["current"] * 3 + ["helper"] * 2)]
+        server.state["works"] = [work(offer("resume", "current"))]
+        path = "/api/tasks/current/resume"
+        server.replies["POST", path] = 409, {"message": "An earlier start is unconfirmed.", "blockers": blockers,
+                                             "acceptable_unknown": [b["choice_id"] for b in blockers]}
+
+        async def run():
+            async with Client(server.url) as client:
+                return await act(session_for(client), "Resume")
+
+        text = asyncio.run(run())
+        assert all(any(b["task_id"] in ln and b["invocation_id"] in ln and b["choice_id"] in ln
+                       and ("read-only" in ln) == b.get("read_only", False) for ln in text.splitlines()) for b in blockers)
+        assert "may still" in text and "spend" in text
+        assert f"{server.url}/" in text and "Main" in text and "Resume anyway" in text
+        assert posts(server) == [(path, {})]
+
+
+def test_actions_explains_addressed_model_sign_in_without_another_write():
+    with Gateway() as server:
+        action = {"kind": "action", "code": "model_access", "task_id": "helper", "wait_id": "wait-1"}
+        wait = {"wait_id": "wait-1", "state": "waiting", "requires_owner_action": True, "access_reason": "auth",
+                "model": "Example model", "credential_harness": "example", "credential_profile_id": "profile-7"}
+        server.state.update(rooms={"1": {"turn": [action, {**action, "task_id": "missing-details"}]}},
+                            main_attention=[{"task_id": "helper", "chat_id": 1, "task_name": "Review draft",
+                                             "model_waits": {"wait-1": wait}},
+                                            {"task_id": "elsewhere", "chat_id": 7, "task_name": "Other room task",
+                                             "model_waits": {"wait-1": wait}}])
+
+        async def run():
+            async with Client(server.url) as client:
+                s = session_for(client)
+                owner = Owner(s, "")
+                owner.ask = lambda _prompt: asyncio.sleep(0)
+                await s.actions("")
+                return owner.text
+
+        text = asyncio.run(run())
+        assert "Review draft" in text and "helper" in text and "Example model" in text
+        assert "Sign in again" in text and "example" in text and "profile-7" in text
+        assert "missing-details" in text and "Other room task" not in text and f"{server.url}/" in text
+        assert posts(server) == []

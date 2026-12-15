@@ -94,7 +94,10 @@ def answer_target(view: Any, state: dict) -> tuple:
     if len(offered) == 1:
         key, ref = next(iter(offered.items()))
         shown = view.questions.get(key, {})
-        if shown.get("question") and _form(view, shown) == _form(view, ref):
+        # A complete census is only a snapshot. A second visible form may have arrived
+        # after it was taken; the editor must not bind bare input to one of them.
+        if (shown.get("question") and _form(view, shown) == _form(view, ref)
+                and questions(view, {}).keys() == {key}):
             return key, _form(view, shown)
     return ()
 
@@ -161,18 +164,17 @@ def observe(session: Any, view: Any, quiz: dict, *, show: bool, earlier: bool = 
     if not earlier or quiz.get("secret_request") or presence_source(quiz):
         view.questions[key] = quiz
     if not earlier:
-        was_pending = key in view.answers
         if state in {"closed", "superseded"} or (state == "answered" and _no_retry(quiz.get("question_delivery"))):
             view.answers.pop(key, None)
         if announce and not show and old:
-            _announce_change(session, key, old, quiz, was_pending and key in view.answers)
+            _announce_change(session, key, old, quiz)
     if show and (earlier or not old.get("question")):
         session.term.say("\nOuroboros asks:", "mind")
         session.term.show_question(quiz, session.gateway.base_url)
     session.term.refresh()
 
 
-def _announce_change(session: Any, key: QuizKey, old: dict, quiz: dict, local_pending: bool) -> None:
+def _announce_change(session: Any, key: QuizKey, old: dict, quiz: dict) -> None:
     state = quiz.get("state")
     settled = old.get("state") != state and state in _SETTLED
     if quiz.get("secret_request"):
@@ -182,7 +184,7 @@ def _announce_change(session: Any, key: QuizKey, old: dict, quiz: dict, local_pe
     delivery_changed = answer_delivery(old, confirmed=True) != answer_delivery(quiz, confirmed=True)
     if settled:
         session.term.say(f"Question {state}: {_label(key, quiz)}")
-    if state == "answered" and (delivery_changed or (settled and not local_pending)):
+    if state == "answered" and (delivery_changed or settled):
         session.term.say(answer_record(quiz, "Recorded answer", confirmed=delivery_changed))
     elif state == "closed" and delivery_changed and (note := answer_delivery(quiz)):
         session.term.say(note)
@@ -199,7 +201,8 @@ def frame(session: Any, view: Any, event: dict) -> bool:
     return False
 
 
-async def _read_question(session: Any, view: Any, ws: Any, key: QuizKey, ref: dict, *, protected_only: bool = False) -> dict:
+async def _read_question(session: Any, view: Any, ws: Any, key: QuizKey, ref: dict, *, protected_only: bool = False,
+                         announce: bool = False) -> dict:
     task, quiz = key
     prior = view.questions.get(key)
     detail = await session.gateway.call("GET", wire.task_path(task))
@@ -238,7 +241,7 @@ async def _read_question(session: Any, view: Any, ws: Any, key: QuizKey, ref: di
             quiz_row["question_delivery"] = delivery
     if protected_only and not quiz_row.get("secret_request"):
         return quiz_row  # A /secret classification read has not shown this ordinary form to the owner.
-    observe(session, view, quiz_row, show=False, announce=False)
+    observe(session, view, quiz_row, show=False, announce=announce and quiz_row["state"] == "answered")
     return view.questions[key]
 
 
@@ -267,7 +270,7 @@ def _can_retry(quiz: dict, pending: PendingAnswer) -> bool:
 
 
 async def _post(session: Any, view: Any, key: QuizKey, pending: PendingAnswer, *, retry: bool = False) -> bool:
-    """True means a request owns the draft or recorded outcome; False is a definite refusal."""
+    """True means a request owns the draft; False leaves it with the editor."""
     body, quiz = pending.body, pending.quiz
     refused = False
     saved_pending = False
@@ -278,6 +281,8 @@ async def _post(session: Any, view: Any, key: QuizKey, pending: PendingAnswer, *
         refused = 400 <= exc.status < 500
         saved_pending = not refused and receipt.get("state") == "answered" and receipt.get("reason_code") in _OWED_ERRORS
         if not saved_pending and (exc.status != 409 or receipt.get("state") not in _SETTLED):
+            if view.questions.get(key, {}).get("state") in _SETTLED:
+                return _check_recorded_delivery(session, view, key)
             if refused:
                 if not retry:  # A refusal of this retry cannot disprove the earlier press.
                     view.answers.pop(key, None)
@@ -291,8 +296,11 @@ async def _post(session: Any, view: Any, key: QuizKey, pending: PendingAnswer, *
     if (receipt.get("task_id", key[0]) != key[0]
             or receipt.get("decision_id", body["decision_id"]) != body["decision_id"]) or (
             not (refused or saved_pending) and not (receipt.get("ok") is True and state == "answered")):
+        if view.questions.get(key, {}).get("state") in _SETTLED:
+            return _check_recorded_delivery(session, view, key)
         _unconfirmed(session, view, key, "Answer not confirmed.")
         return True
+    previous = view.questions.get(key, {})
     observe(session, view, {"task_id": key[0], "quiz_id": key[1],
                             **{field: receipt[field] for field in _LIFECYCLE_FIELDS if field in receipt}},
             show=False, announce=False)
@@ -301,14 +309,31 @@ async def _post(session: Any, view: Any, key: QuizKey, pending: PendingAnswer, *
     if (refused or outcome.get("forwarded") is True or _no_retry(delivery)
             or (not saved_pending and delivery.get("state") != "owed")):
         view.answers.pop(key, None)
-    session.term.say(answer_record(outcome, f"Already {state}" if refused else "Answer recorded"))
+    # A live frame can report the canonical answer before the HTTP receipt arrives.
+    if (previous.get("state") != outcome.get("state")
+            or answer_record(previous, "", confirmed=True) != answer_record(outcome, "", confirmed=True)):
+        session.term.say(answer_record(outcome, f"Already {state}" if refused else "Answer recorded"))
     if saved_pending and key in view.answers:
         session.term.say("Use /answer to check this attempt or retry the same request.")
     return not refused
 
 
+def _leaving(session: Any) -> bool:
+    return bool(session.panic_task) or session.term.ending is True
+
+
+def _check_recorded_delivery(session: Any, view: Any, key: QuizKey) -> bool:
+    # The winner is known, even when attribution of this HTTP attempt is not.
+    # Only an owed attempt remains recoverable; detail checks its exact request id.
+    if key in view.answers:
+        if not _leaving(session):
+            session.term.say("Use /answer to check delivery of this attempt.")
+        return True
+    return False
+
+
 def _unconfirmed(session: Any, view: Any, key: QuizKey, message: str) -> None:
-    retry = " Use /answer to check this attempt or retry the same request." if key in view.answers else ""
+    retry = " Use /answer to check this attempt or retry the same request." if key in view.answers and not _leaving(session) else ""
     session.term.say(message + retry, "system")
 
 
@@ -321,16 +346,21 @@ async def _retry(session: Any, view: Any, ws: Any, key: QuizKey, quiz: dict, pen
     yes = await session.term.ask("Retry this exact answer? [y/N] ")
     if (yes or "").strip().lower() not in {"y", "yes"} or not session.same(view, ws):
         return
-    current = await _read_question(session, view, ws, key, pending.quiz)
+    current = await _read_question(session, view, ws, key, pending.quiz, announce=True)
     if _can_retry(current, pending):
         await _post(session, view, key, pending, retry=True)
     else:
         view.answers.pop(key, None)
-        session.term.show_question(current, session.gateway.base_url, hint=False)
+        if current.get("state") != "answered":
+            session.term.show_question(current, session.gateway.base_url, hint=False)
 
 
-def _keep(session: Any, view: Any, draft: Draft, restore: RestoreDraft | None) -> None:
-    if restore and restore(draft.command, draft.target):
+def _keep(session: Any, view: Any, draft: Draft, restore: RestoreDraft | None, *, attempted: bool = False) -> None:
+    if _leaving(session):
+        note = "The terminal did not save this answer draft." if attempted else (
+            "Answer draft was not sent. The terminal did not save it.")
+        session.term.say(note, "system")
+    elif restore and restore(draft.command, draft.target):
         session.term.say("Answer draft kept in the editor.")
     elif view is not None:
         if draft not in view.answer_drafts:
@@ -360,18 +390,17 @@ async def _choose(session: Any, view: Any, ws: Any, state: dict) -> tuple | None
     return picked if session.same(view, ws) else None
 
 
-async def _send_new(session: Any, view: Any, key: QuizKey, quiz: dict, words: str, nonce: str) -> bool:
+def _new_answer(key: QuizKey, quiz: dict, words: str, nonce: str) -> PendingAnswer:
     if not quiz.get("question") or not isinstance(quiz.get("options"), list) or quiz.get("secret_request"):
         raise wire.WireError("The question form is unavailable. No answer sent.")
     fields = answer_input(words, quiz)
-    pending = PendingAnswer(quiz, {"decision_id": f"quiz:{key[0]}:{key[1]}", "request_id": nonce, **fields})
-    view.answers[key] = pending
-    return await _post(session, view, key, pending)
+    return PendingAnswer(quiz, {"decision_id": f"quiz:{key[0]}:{key[1]}", "request_id": nonce, **fields})
 
 
 async def answer(session: Any, arg: str, draft: Draft | None, restore: RestoreDraft | None, nonce: str) -> None:
     view, ws = session.view, session.ws
     keep = draft
+    attempted = False
     try:
         state = await session.read_state() if session.ready and view is not None else {}
         if keep and not keep.target and view and state and not questions(view, state) and any(
@@ -380,36 +409,41 @@ async def answer(session: Any, arg: str, draft: Draft | None, restore: RestoreDr
         if view is None or not (picked := await _choose(session, view, ws, state)):
             return
         key, ref, pending = picked
-        quiz = await _read_question(session, view, ws, key, ref)
-        session.term.show_question(quiz, session.gateway.base_url, hint=False)
+        announce = pending is None and bool(view.questions.get(key, {}).get("question"))
+        quiz = await _read_question(session, view, ws, key, ref, announce=announce)
+        if not announce or quiz.get("state") != "answered":
+            session.term.show_question(quiz, session.gateway.base_url, hint=False)
         if quiz.get("secret_request") and keep and not keep.target:
             keep = None  # An unclassified identity just resolved to a protected form, not an ordinary draft.
         if pending is not None:
             await _retry(session, view, ws, key, quiz, pending)
         elif not quiz.get("secret_request") and quiz.get("state") in wire.ANSWERABLE:
             binding = key, _form(view, quiz)
-            if arg and draft is not None and draft.target == binding:
-                if await _send_new(session, view, key, quiz, arg, nonce):
+            words = arg if draft is not None and draft.target == binding else ""
+            if not words:
+                if keep is not None:
+                    _keep(session, view, keep, restore)
                     keep = None
-                return
-            if keep is not None:
-                _keep(session, view, keep, restore)
-                keep = None
-                session.term.say("The kept draft is not an answer to this form. Choose an answer below.")
-            restore = session.term.restore_slot()
-            words = await session.term.ask("Option number or your own words: ")
-            if words and words.strip():
+                    session.term.say("The kept draft is not an answer to this form. Choose an answer below.")
+                restore = session.term.restore_slot()
+                words = await session.term.ask("Option number or your own words: ")
+                if not words or not words.strip():
+                    return
                 keep = Draft(f"/answer {words}", binding)
-                current = await _read_question(session, view, ws, key, ref) if session.same(view, ws) else {}
-                if current and binding == (key, _form(view, current)) and not current.get("secret_request"):
-                    if await _send_new(session, view, key, current, words.strip(), nonce):
-                        keep = None
-                else:
+                quiz = await _read_question(session, view, ws, key, ref, announce=True) if session.same(view, ws) else {}
+                if not quiz or binding != (key, _form(view, quiz)) or quiz.get("secret_request"):
                     session.term.say("The question or its room changed. No answer sent.", "system")
+                    return
+            view.answers[key] = _new_answer(key, quiz, words.strip(), nonce)
+            # The POST owns its own evidence and retry. Cancellation after this boundary is
+            # not evidence that the press was never sent, even if a frame already settled it.
+            submitted, keep = keep, None
+            attempted = True
+            if not await _post(session, view, key, view.answers[key]):
+                keep = submitted
     finally:
-        owned = (view.answers.get(keep.target[0]) if view and keep and keep.target else None)
-        if keep is not None and not (owned and owned.body["request_id"] == nonce):
-            _keep(session, view, keep, restore)
+        if keep is not None:
+            _keep(session, view, keep, restore, attempted=attempted)
 
 
 async def secret(session: Any) -> None:

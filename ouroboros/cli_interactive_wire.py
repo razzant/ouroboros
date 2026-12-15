@@ -14,6 +14,7 @@ import mimetypes
 import ssl
 import threading
 import urllib.parse
+from collections.abc import Iterator
 from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,7 @@ SURFACE = {"ua": "Ouroboros terminal"}
 HISTORY_QUOTA = {"n_human": 15, "n_progress": 12}
 STORED = {"chat", "photo", "video", "document", "links", "quiz", "card"}
 ATTACHMENTS = {"photo", "video", "document"}
+OUTBOUND_MEDIA = ATTACHMENTS | {"links"}
 ANSWERABLE = {"open", "expired_terminal"}
 UPLOAD_PATH = "/api/chat/upload"
 
@@ -130,6 +132,24 @@ async def detachable_write(fn: Callable[[Callable[[], None]], _T], unconfirmed: 
         raise
 
 
+@contextlib.contextmanager
+def _multipart(path: Path, url: str, allowed: Callable[[], bool]):
+    """The blocking file and encoder stay together; only the transport consumes chunks."""
+    import httpx
+
+    mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    with path.open("rb") as handle:
+        request = httpx.Request("POST", url + UPLOAD_PATH, files={"file": (path.name, handle, mime)})
+
+        def body() -> Iterator[bytes]:
+            for chunk in request.stream:
+                if not allowed():
+                    raise WireError("Upload interrupted after the room connection changed")
+                yield chunk
+
+        yield mime, dict(request.headers), body()
+
+
 class Gateway:
     """A single HTTP origin, its optional checked local binding, and the ordinary WebSocket."""
 
@@ -214,41 +234,73 @@ class Gateway:
     def _write_unconfirmed(self) -> None:
         self.unconfirmed_writes += 1
 
-    def _upload_local(self, path: Path, mime: str, url: str, allowed: Callable[[], bool]) -> tuple[dict, dict]:
-        import httpx
+    def _upload_local(self, path: Path, url: str, allowed: Callable[[], bool]) -> tuple[dict, dict, str]:
+        with self._local_request(timeout=30) as client:
+            def check_origin() -> None:
+                if client.base_url != url or not allowed():
+                    raise WrongProfile("The room connection changed before upload.")
 
-        with self._local_request(timeout=30) as client, path.open("rb") as handle:
+            check_origin()
             # Use httpx solely as a multipart encoder. The socket that actually writes the file
             # must pass the same accepted-peer check as every other local request.
-            request = httpx.Request("POST", url + UPLOAD_PATH, files={"file": (path.name, handle, mime)})
-            if client.base_url != url or not allowed():
+            with _multipart(path, url, allowed) as (mime, headers, body):
+                check_origin()
+                client.before_send = check_origin
+                row = client.request_body("POST", UPLOAD_PATH, body, headers)
+                return _gateway_object(row), client.binding, mime
+
+    async def _upload_explicit(self, path: Path, url: str, allowed: Callable[[], bool]) -> tuple[dict, str]:
+        import httpx
+
+        def parts():
+            if not allowed():
                 raise WrongProfile("The room connection changed before upload.")
-            row = client.request_body("POST", UPLOAD_PATH, request.stream, dict(request.headers))
-            return _gateway_object(row), client.binding
+            with _multipart(path, url, allowed) as (mime, headers, body):
+                yield mime, headers
+                yield from body
+
+        stream, lock = parts(), threading.Lock()
+
+        def take():
+            with lock:
+                return next(stream, None)
+
+        def close():
+            with lock:
+                stream.close()
+
+        async def content():
+            while (chunk := await detachable_io(take)) is not None:
+                if not allowed():
+                    raise WireError("Upload interrupted after the room connection changed")
+                yield chunk
+
+        try:
+            mime, headers = await detachable_io(take)
+            if not allowed():
+                raise WrongProfile("The room connection changed before upload.")
+            return _object(await self.http.post(url + UPLOAD_PATH, timeout=30,
+                                                headers=headers, content=content())), mime
+        except httpx.RequestError as exc:
+            raise WireError(str(exc)) from exc
+        finally:
+            # Cancel the network await immediately; don't join a file read or close on a stalled mount.
+            threading.Thread(target=close, name="terminal-upload-close", daemon=True).start()
 
     async def upload(self, path: Path, allowed: Callable[[], bool]) -> Upload:
         url, binding = self.base_url, None
-        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        if self.local:
-            def still_allowed() -> bool:
-                return waiting and allowed()
+        waiting = True
 
-            waiting = True
-            try:
-                row, binding = await detachable_io(self._upload_local, path, mime, url, still_allowed)
-            finally:
-                waiting = False
-        else:
-            import httpx
+        def still_allowed() -> bool:
+            return waiting and self.base_url == url and allowed()
 
-            try:
-                with path.open("rb") as handle:
-                    if not allowed():
-                        raise WrongProfile("The room connection changed before upload.")
-                    row = _object(await self.http.post(url + UPLOAD_PATH, timeout=30,
-                                                       files={"file": (path.name, handle, mime)}))
-            except httpx.RequestError as exc:
-                raise WireError(str(exc)) from exc
+        try:
+            if self.local:
+                row, binding, mime = await detachable_io(self._upload_local, path, url, still_allowed)
+            else:
+                row, mime = await self._upload_explicit(path, url, still_allowed)
+        finally:
+            waiting = False
         if row.get("ok") is not True or not isinstance(row.get("filename"), str) or not row["filename"]:
             raise WireError("The server did not confirm a stored upload.")
         return Upload({"filename": row["filename"], "display_name": row.get("display_name") or path.name,
@@ -271,6 +323,7 @@ class Gateway:
                 if client.base_url != upload.origin or client.binding != upload.binding:
                     raise WrongProfile("The local server binding changed after upload.")
                 check_origin()
+                client.before_send = check_origin
                 return _gateway_object(client.request("DELETE", UPLOAD_PATH, body))
 
         try:
@@ -316,7 +369,7 @@ class Gateway:
                 sock.close()
 
     async def panic(self, ws: Any, *, installation: bool = False) -> bool | None:
-        """At most one attempt. Use the attached socket, or checked local HTTP when there is no socket.
+        """Choose one lane before attempting Panic; never retry a socket send via HTTP.
 
         ``None`` means this socket's independent receive loop may still receive a receipt. An implicit cold
         launch can use the current installation binding before the session has pinned its origin.
@@ -324,16 +377,20 @@ class Gateway:
         from websockets.protocol import State
 
         command = {"cmd": "/panic", "client_surface": SURFACE}
-        if ws is not None:
+
+        async def send_on_socket() -> bool:
             if ws.state is not State.OPEN or ws.transport.get_write_buffer_size() > 0:
-                raise WireError("The connection cannot send Panic now. Use Panic in the app or on the host computer.")
-            await asyncio.wait_for(ws.send(json.dumps({"type": "command", **command})), 5)
+                return False
+            await ws.send(json.dumps({"type": "command", **command}))
+            return True
+
+        if ws is not None and await asyncio.wait_for(send_on_socket(), 5):
             return None
         if not self.local:
-            raise WireError("No connection to the selected server. Use Panic in the app or on the host computer.")
+            return False
 
         def post() -> bool:
-            with self._local_request(timeout=5, installation=installation) as client:
+            with self._local_request(timeout=5, installation=installation and ws is None) as client:
                 reply = client.request("POST", "/api/command", command)
                 return isinstance(reply, dict) and reply.get("persisted") is True
 
@@ -373,10 +430,12 @@ def history_wakeup(frame: dict, room: int) -> bool:
         return False
     if frame.get("role") == "user":
         return frame.get("source") == "skill:telegram" and frame.get("type") in ("chat", "photo")
-    # answer_reference stamps a physical owner turn. project_thread records a reservation at
-    # the same number, not where this answer belongs; history can also see a later work binding.
-    return (frame.get("type") == "chat" and frame.get("role") == "assistant" and not frame.get("is_progress")
-            and not frame.get("system_type") and chat_id(frame.get("logical_room_chat_id")) == 1)
+    if frame.get("role") != "assistant" or frame.get("is_progress") or frame.get("system_type"):
+        return False
+    # answer_reference stamps physical Telegram text; the bus's photo/video/document/link frames do not carry
+    # that fact. project_thread is only a reservation at the written number, even when it collides with Telegram.
+    kind = frame.get("type")
+    return kind in OUTBOUND_MEDIA or (kind == "chat" and chat_id(frame.get("logical_room_chat_id")) == 1)
 
 
 def words(row: dict) -> str:
@@ -441,7 +500,7 @@ def row_keys(row: dict, room: int) -> list[tuple]:
         keys.append(("q", row.get("system_type"), quiz.get("task_id"), quiz["quiz_id"]))
     elif card.get("card_id"):
         keys.append(("card", card["card_id"]))
-    elif row.get("msg_type") in ATTACHMENTS | {"links"}:
+    elif row.get("msg_type") in OUTBOUND_MEDIA:
         keys.append((row["msg_type"], home, row.get("task_id"), row.get("ts")))
     else:
         # Hash the displayed row's text, not its transport wrapper or its correlation to some other message.

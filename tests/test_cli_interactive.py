@@ -21,7 +21,7 @@ def _main(tty):
 def _leave(tty):
     tty.send("/exit\r")
     assert tty.wait() == 0
-    assert "Work goes on." in tty.text
+    assert "Left the terminal." in tty.text
 
 
 def _chat(gateway):
@@ -118,34 +118,6 @@ def test_terminal_reconnect_reads_saved_gap_without_repeating_messages_or_sends(
                        for query in history_queries)
 
 
-def test_terminal_retries_unsaved_chat_only_on_explicit_request_with_original_id(tmp_path):
-    with Gateway() as gateway, Pty(tmp_path, gateway.url) as tty:
-        _main(tty)
-        gateway.keep = False
-        tty.send("Needs explicit resend\r")
-        sent = gateway.wait_for(lambda: _chat(gateway))[0]
-        gateway.drop()
-        reconnected = tty.expect(r"Reconnected to .*Main\.")
-        offset = tty.expect(r"›", after=reconnected)
-        assert _chat(gateway) == [sent]
-        assert "Send not confirmed as saved. Check /again; nothing was resent." in tty.text
-        tty.send("/again\r")
-        tty.expect(r"Resend one unconfirmed message", after=offset)
-        tty.expect(r"Choose 1[–-]1", after=offset)
-        gateway.keep = True
-        tty.send("1\r")
-        gateway.wait_for(lambda: len(_chat(gateway)) == 2)
-        cmid = sent["client_message_id"]
-        gateway.wait_for(lambda: any(row.get("client_message_id") == cmid for row in gateway.history[1]))
-        gateway.push(gateway.live(gateway.row(1, "Resend checkpoint")))
-        checkpoint = tty.expect(r"Ouroboros: Resend checkpoint", after=offset)
-        tty.send("/again\r")
-        tty.expect(r"No unconfirmed send", after=checkpoint)
-        _leave(tty)
-        assert _chat(gateway) == [sent, sent]
-        assert tty.text.count("You: Needs explicit resend") == 1
-
-
 def _work(name, room, task, *controls):
     return {"work_id": task, "name": name, "room": str(room), "episode": {"task_id": task, "live": True},
             "live": True, "controls": list(controls)}
@@ -200,105 +172,10 @@ def test_terminal_switches_rooms_uploads_bytes_and_replies_to_current_work(tmp_p
             assert "Main-only new arrival" not in tty.text and "1. Main analysis" not in tty.text
 
 
-def _quiz(gateway, task, quiz_id, question, *, secret=False, publish=False):
-    block = {"quiz_id": quiz_id, "question": question, "options": [] if secret else ["Use two columns", "Use three"],
-             "state": "open"}
-    if secret:
-        block["secret_request"] = {"plugin_name": "Example integration", "fields": [{"id": "token", "setting_key": "EXAMPLE_TOKEN"}]}
-    gateway.tasks[task] = {"task_id": task, "question_rooms": {quiz_id: {"state": "known", "chat_id": 1}},
-                           "owner_quiz": {quiz_id: block}}
-    if publish:
-        gateway.push({"type": "quiz", "chat_id": 1, "task_id": task, **block})
-    else:
-        gateway.row(1, question, task_id=task, msg_type="quiz", system_type="quiz",
-                    quiz={key: value for key, value in block.items() if key != "question"})
-    return block
-
-
-def test_terminal_answer_retries_the_original_decision_and_reports_recorded_winner(tmp_path):
-    with Gateway() as gateway:
-        old = _quiz(gateway, "answer-task", "quiz-a", "Which table layout?")
-        owed = {"kind": "answer", "state": "owed", "reason_code": "mailbox_write_failed"}
-        words = "Use one long column"
-
-        def reply(body):
-            if body["decision_id"] == "quiz:answer-task:quiz-a" and not old.get("request_id"):
-                old.update(state="answered", request_id=body["request_id"], comment=words, delivery=owed)
-                # The producer broadcasts the accepted winner before returning its delivery error.
-                gateway.loop.create_task(gateway._broadcast({"type": "quiz_state", "task_id": "answer-task",
-                    "quiz_id": "quiz-a", "state": "answered", "question_delivery": owed, "comment": words}))
-                return 503, {"state": "answered", "reason_code": "mailbox_write_failed",
-                             "question_delivery": owed, "comment": words, "error": "Delivery remains pending."}
-            if body.get("request_id") == old.get("request_id"):
-                return 200, {"ok": True, "state": "answered", "duplicate": True, "comment": words,
-                             "question_delivery": {"kind": "answer", "state": "delivered"}}
-            return 200, {"ok": True, "state": "answered", "answered_index": 0}
-
-        gateway.replies["POST", "/api/decisions"] = reply
-        with Pty(tmp_path, gateway.url) as tty:
-            _main(tty)
-            tty.send(f"/answer {words}\r")
-            offset = tty.expect(r"delivery remains pending")
-            assert len(_posts(gateway)) == 1
-            _quiz(gateway, "new-task", "quiz-b", "Which title?", publish=True)
-            gateway.state.update(current_questions_complete=True, current_questions=[{
-                "task_id": "new-task", "quiz_id": "quiz-b", "chat_id": 1, "native": True, "quiz_state": "open",
-            }])
-            tty.expect(r"Which title\?", after=offset)
-            tty.send("/answer 1\r")
-            tty.expect(r"1\. .*Which title\?", after=offset)
-            tty.expect(r"2\. Retry answer.*Which table layout\?", after=offset)
-            menu = tty.expect(r"Esc goes back", after=offset)
-            assert len(_posts(gateway)) == 1  # neither the old debt nor a new press is selected for us
-            tty.send("2\r")
-            tty.expect(r"Retry this exact answer", after=menu)
-            assert words in tty.text[menu:]
-            tty.send("y\r")
-            tty.expect(r"Answer recorded[^\n]*Use one long column", after=offset)
-            tty.expect(r"› /answer 1", after=offset)  # the number was neither sent nor applied to the retry
-            tty.send("\x03")
-            _leave(tty)
-        first, second = _posts(gateway)
-        assert first == second
-        assert first[0] == "/api/decisions"
-        assert first[1]["decision_id"] == "quiz:answer-task:quiz-a"
-        assert first[1]["comment"] == "Use one long column" and first[1]["request_id"]
-        assert gateway.frames == []
-
-
-def test_terminal_answer_same_number_for_new_question_does_not_replay_old_question(tmp_path):
-    with Gateway() as gateway:
-        old = _quiz(gateway, "old-task", "old-quiz", "Old question")
-        def reply(body):
-            if body["decision_id"] == "quiz:new-task:new-quiz":
-                return 200, {"ok": True, "state": "answered", "answered_index": 0}
-            if old["state"] == "closed":
-                return 409, {"ok": False, "state": "closed"}
-            return 503, {"error": "Save could not be confirmed", "reason_code": "quiz_answer_unconfirmed"}
-
-        gateway.replies["POST", "/api/decisions"] = reply
-        with Pty(tmp_path, gateway.url) as tty:
-            _main(tty)
-            tty.send("/answer 1\r")
-            tty.expect(r"Answer not confirmed")
-            old["state"] = "closed"
-            gateway.push({"type": "quiz_state", "task_id": "old-task", "quiz_id": "old-quiz", "state": "closed"})
-            tty.expect(r"Question closed: Old question")
-            _quiz(gateway, "new-task", "new-quiz", "New question", publish=True)
-            tty.expect(r"New question")
-            tty.send("/answer 1\r")
-            gateway.wait_for(lambda: len(_posts(gateway)) == 2)
-            _leave(tty)
-        first, second = [body for _, body in _posts(gateway)]
-        assert first["decision_id"] == "quiz:old-task:old-quiz"
-        assert second["decision_id"] == "quiz:new-task:new-quiz"
-        assert second["option_index"] == 0 and second["request_id"] != first["request_id"]
-
-
 def test_terminal_handles_control_text_and_points_secrets_to_protected_form(tmp_path):
     with Gateway() as gateway:
         gateway.row(1, "Literal\x1b[2Jend\x1b]52;c;dGVzdA==\x07\u202e .")
-        _quiz(gateway, "secret-task", "secret-quiz", "Secret needed", secret=True)
+        gateway.quiz("secret-task", "secret-quiz", "Secret needed", secret=True)
         with Pty(tmp_path, gateway.url) as tty:
             _main(tty)
             assert "Literal\\x1b[2Jend" in tty.text and b"\x1b]52;c;dGVzdA==\x07" not in tty.raw
@@ -310,37 +187,6 @@ def test_terminal_handles_control_text_and_points_secrets_to_protected_form(tmp_
             tty.expect(r"protected form", after=offset)
             _leave(tty)
         assert gateway.frames == [] and _posts(gateway) == []
-
-
-def test_terminal_rechecks_and_applies_only_server_offered_control(tmp_path):
-    stop = {"action": "stop", "target": "worker", "scope": "single"}
-    with Gateway() as gateway:
-        selected = _work("Writing", 1, "episode", stop)
-        gateway.state["works"] = [selected, _work("Hidden elsewhere", 39, "other", stop)]
-        gateway.replies["POST", "/api/tasks/worker/cancel"] = (202, {"ok": True, "cancel_state": "pending"})
-        with Pty(tmp_path, gateway.url) as tty:
-            _main(tty)
-            tty.send("/actions\r")
-            options = tty.expect(r"Stop: Writing")
-            first_menu = tty.expect(r"Esc goes back", after=options)
-            tty.send("1\r")
-            prompt = tty.expect(r"Writing\? \[y/N\]", after=first_menu)
-            gateway.state["works"] = [{**selected, "controls": [{**stop, "target": "replacement"}]}]
-            tty.send("y\r")
-            stale = tty.expect(r"no longer confirmed", after=prompt)
-            assert _posts(gateway) == []
-
-            gateway.state["works"] = [selected]
-            tty.send("/actions\r")
-            second_menu = tty.expect(r"Choose 1[–-]\d+", after=stale)
-            tty.send("1\r")
-            tty.expect(r"Writing\? \[y/N\]", after=second_menu)
-            tty.send("y\r")
-            tty.expect(r"still stopping", after=second_menu)
-            _leave(tty)
-        assert "Hidden elsewhere" not in tty.text
-        [(path, body)] = _posts(gateway)
-        assert path == "/api/tasks/worker/cancel" and body["cascade"] is False and body["stop_action_id"]
 
 
 @pytest.mark.parametrize("during", ["selection", "history-read"])
@@ -363,15 +209,3 @@ def test_terminal_panic_does_not_wait_for_room_selection_or_history(tmp_path, du
         assert tty.wait() == 0
         assert len(gateway.frames) == 1 and _posts(gateway) == []
         assert not gateway.history_release.is_set()
-
-
-def test_terminal_does_not_resend_panic_or_confirm_a_legacy_receipt(tmp_path):
-    with Gateway() as gateway, Pty(tmp_path, gateway.url) as tty:
-        gateway.panic_receipt = {"type": "panic_accepted"}
-        _main(tty)
-        tty.send("/panic\r")
-        tty.expect(r"Panic was not confirmed")
-        tty.send("/panic\r/exit\r")
-        assert tty.wait() == 0
-        assert [(f["type"], f.get("cmd")) for f in gateway.frames] == [("command", "/panic")]
-        assert "Panic accepted" not in tty.text and _posts(gateway) == []

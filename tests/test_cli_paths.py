@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from ouroboros import cli, cli_attachments, cli_rooms, launch_roots, platform_layer, server_process
+from ouroboros import cli, cli_attachments, cli_rooms, launch_roots, packaged_cli, platform_layer, server_process
 from ouroboros.git_selection import SELECTED_GIT_ENV
 from ouroboros.packaged_cli import CALLER_DIR_ENV
 
@@ -111,54 +111,109 @@ def test_attach_keeps_posix_escaped_quote(tmp_path, monkeypatch):
     assert cli_attachments._attach_path(r'"a \"quote\".txt"') == path
 
 
-@pytest.mark.parametrize("route", ["cold", "cold-fallback-port", "cold-explicit", "running", "explicit-remote", "packaged"])
-def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monkeypatch, route):
+@pytest.mark.parametrize("case", [  # route, then each invocation's (uses --start, binds paths to caller)
+    ("cold", [(True, True), (True, True), (False, True)]),
+    ("cold-fallback-port", [(True, True), (True, True), (False, True)]),
+    ("cold-explicit", [(True, True), (True, False)]),
+    ("running", [(True, True)]),
+    ("plain-running", [(False, True)]),
+    ("foreign-running", [(False, False)]),
+    ("explicit-loopback", [(True, False)]),
+    ("explicit-remote", [(False, False)]),
+    ("packaged", [(True, False)]),
+], ids=lambda case: case[0])
+def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monkeypatch, case):
+    from ouroboros import config
+
+    route, invocations = case
     caller, managed = tmp_path.resolve() / "independent caller", tmp_path.resolve() / "managed checkout"
     caller.mkdir()
     managed.mkdir()
-    monkeypatch.chdir(managed if route == "packaged" else caller)
+    (caller / "README.md").write_text("synthetic caller input", encoding="utf-8")
+    monkeypatch.chdir(caller)
     monkeypatch.delenv("OUROBOROS_URL", raising=False)
     monkeypatch.delenv("OUROBOROS_PACKAGED_CLI", raising=False)
-    monkeypatch.setenv(CALLER_DIR_ENV, str(caller))
-    if route == "packaged":
-        monkeypatch.setenv("OUROBOROS_PACKAGED_CLI", "1")
+    monkeypatch.delenv("OUROBOROS_CLIENT_PORT_FILE", raising=False)
     loopback = "http://127.0.0.1:45678"
-    serving = "http://127.0.0.1:45679" if route == "cold-fallback-port" else loopback
-    data = tmp_path / "model-free data"
+    fallback = route == "cold-fallback-port"
+    serving = "http://127.0.0.1:45679" if fallback else loopback
+    data = tmp_path.resolve() / "model-free data"
     monkeypatch.setattr(launch_roots, "data_dir", lambda: data)
     monkeypatch.setattr(launch_roots, "direct_data_dir", lambda: data)
+    port_file = data / "state" / "server_port"
+    port_file.parent.mkdir(parents=True)
+    port_file.write_text("45678", encoding="utf-8")
+    monkeypatch.setattr(config, "resolve_port_file", lambda: port_file)
     cold = route.startswith("cold")
-    spawn = Mock(return_value=SimpleNamespace(poll=lambda: None))
-    monkeypatch.setattr(cli, "_default_base_url", lambda: serving if spawn.called else loopback)
+
+    def start_source(*_a, **_kw):
+        if fallback:
+            port_file.write_text("45679", encoding="utf-8")
+        return SimpleNamespace(poll=lambda: None)
+
+    spawn = Mock(side_effect=start_source)
     monkeypatch.setattr(cli.subprocess, "Popen", spawn)
-    monkeypatch.setattr(server_process, "serves_data_root", lambda url, root: url == serving and root == data)
+    proof = Mock(side_effect=lambda url, root: route != "foreign-running" and url == serving and root == data)
+    monkeypatch.setattr(server_process, "serves_data_root", proof)
     posts = []
 
     def urlopen(request, **_):
+        if isinstance(request, str):
+            assert route == "packaged"
+            request = cli.urllib.request.Request(request)
         method, path = request.get_method(), request.selector
         if (method, path) == ("GET", "/api/health"):
-            if cold and not spawn.called:
+            if cold and not fallback and not spawn.called:
                 raise urllib.error.URLError("synthetic server not yet listening")
             return io.BytesIO(b'{"boot":{"dialogue_ready":true}}')
+        if (method, path) == ("GET", "/api/state") and route == "packaged":
+            return io.BytesIO(b'{"supervisor_ready":true}')
         assert (method, path) == ("POST", "/api/tasks")
         posts.append((request.full_url, json.loads(request.data)))
         return io.BytesIO(b'{"task_id":"synthetic"}')
 
     monkeypatch.setattr(cli.urllib.request, "urlopen", urlopen)
-    url = {"explicit-remote": "https://example.invalid", "cold-explicit": loopback}.get(route)
-    argv = ["--url", url] if url else []
-    argv += ["run", "--detach", "--workspace", ".", "--attach", "relative notes.txt"]
-    if cold or route == "running":
-        argv.append("--start")
-    assert cli.main([*argv, "Do work"]) == 0
-    [(posted_to, task)] = posts
-    assert posted_to == (url or serving) + "/api/tasks"
-    assert task["workspace_mode"] == "external" and task["memory_mode"] == "forked"
-    assert task["workspace_root"] == (str(caller) if cold else ".")
-    assert task["attachments"] == [{"path": str(caller / "relative notes.txt") if cold else "relative notes.txt"}]
+    main = cli.main
+    if route == "packaged":
+        runtime = packaged_cli.PackagedRuntime(tmp_path / "bundle", tmp_path / "python", tmp_path,
+                                              managed, data, "fixture")
+        monkeypatch.setattr(packaged_cli, "resolve_packaged_runtime", lambda: runtime)
+        monkeypatch.setattr(packaged_cli, "_set_global_bytecode_suppression", lambda _: None)
+        monkeypatch.setattr(packaged_cli, "_bootstrap_runtime", lambda _: None)
+        monkeypatch.setattr(packaged_cli, "_launch_desktop_app", Mock(side_effect=AssertionError("unexpected launch")))
+
+        def inner(_, args):
+            assert "--start" not in args
+            with monkeypatch.context() as child:
+                child.chdir(managed)
+                child.setenv(CALLER_DIR_ENV, str(caller))
+                child.setenv("OUROBOROS_PACKAGED_CLI", "1")
+                return cli.main(args)
+
+        monkeypatch.setattr(packaged_cli, "_run_inner_cli", inner)
+        main = packaged_cli.main
+    url = loopback if route in {"explicit-loopback", "cold-explicit"} else None
+    if route == "explicit-remote":
+        monkeypatch.setenv("OUROBOROS_URL", "https://example.invalid")
+    expected_origin = "https://example.invalid" if route == "explicit-remote" else serving
+    flags = ["--url", url] if url else []
+    argv = [*flags, "run", "--detach", "--workspace", ".", "--attach", "README.md"]
+    for wants_start, expected_caller in invocations:
+        start = ["--start"] if wants_start else []
+        assert main([*argv, *start, "Do work"]) == 0
+        [(posted_to, task)] = posts
+        posts.clear()
+        assert posted_to == expected_origin + "/api/tasks"
+        assert task["workspace_mode"] == "external" and task["memory_mode"] == "forked"
+        assert task["workspace_root"] == (str(caller) if expected_caller else ".")
+        assert task["attachments"] == [{"path": str(caller / "README.md") if expected_caller else "README.md"}]
+
+    if url or route == "explicit-remote":
+        proof.assert_not_called()
     if cold:
         spawn.assert_called_once()
         source = Path(cli.__file__).resolve().parents[1]
         assert spawn.call_args.kwargs["cwd"] == source and source != caller
+        assert spawn.call_args.kwargs["env"]["PYTHONPATH"] == str(source)
     else:
         spawn.assert_not_called()

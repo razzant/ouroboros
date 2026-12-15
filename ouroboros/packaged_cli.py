@@ -51,6 +51,7 @@ from ouroboros.platform_layer import (
     common_tool_directories,
     embedded_python_candidates,
     git_install_hint,
+    subprocess_new_group_kwargs,
 )
 from ouroboros.unindexed import bytecode_prefix
 
@@ -499,8 +500,11 @@ def _launch_desktop_app(runtime: PackagedRuntime) -> None:
         subprocess.Popen(["open", "-n", *carried, str(app)])
     else:  # never with the CLI shim's bytecode prefix: outside the data dir it leaves every worker boot recompiling
         launch_env = (None if IS_WINDOWS else _linux_appimage_relaunch_env(app)) or os.environ
+        # The Linux app, including the outer AppImage runtime, must outlive the terminal that opened it.
+        group = {} if IS_WINDOWS else subprocess_new_group_kwargs()
         subprocess.Popen([str(app)], cwd=str(app.parent),
-                         env={key: value for key, value in launch_env.items() if key.upper() != "PYTHONPYCACHEPREFIX"})
+                         env={key: value for key, value in launch_env.items() if key.upper() != "PYTHONPYCACHEPREFIX"},
+                         **group)
 
 
 def _linux_appimage_relaunch_env(app: pathlib.Path) -> dict[str, str] | None:

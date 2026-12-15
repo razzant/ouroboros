@@ -21,7 +21,8 @@ if TYPE_CHECKING:
 RestoreDraft = Callable[[str, tuple | None], bool]
 
 _UNSAFE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]")
-_STYLES = {"owner": "1;34", "mind": "1;38;5;168", "system": "1;33", "strong": "1", "accent": "38;5;161"}
+# The terminal sets its own background. Use its readable foreground for System text on either theme.
+_STYLES = {"owner": "1;34", "mind": "1;38;5;168", "system": "1", "strong": "1", "accent": "38;5;161"}
 ATTACH_HELP = "Copies the file to this server immediately. PDF, video and audio are shared as links."
 HELP = f"""Enter sends, even while work runs.
 Alt+Enter, Ctrl+J or final \\: new line
@@ -35,10 +36,10 @@ Ctrl+D on an empty input: leave
 /answer        Answer a question or recover a previous answer
 /attach <file> {ATTACH_HELP}
 /attach clear  Remove files from this draft
-/again         Recover a draft or retry the original send
+/again         Recover a draft, retry the original send or copy saved text to a new draft
 /actions       Show this room's actions
 /secret        Find the protected form
-/exit          Leave; work goes on
+/exit          Leave without stopping work
 /panic         Stop everything now"""
 
 
@@ -117,9 +118,10 @@ def answer_words(quiz: dict) -> str:
     return " · ".join(parts)
 
 
-def presence_source(quiz: dict) -> dict:
-    source = wire.mapping(quiz.get("presence_contact"))
-    return source if (source.get("task_id") == quiz.get("task_id") and source.get("binding_id")
+def presence_source(row: dict) -> dict:
+    source = wire.mapping(row.get("presence_contact"))
+    task_id = row.get("task_id")
+    return source if (task_id and source.get("task_id") == task_id and source.get("binding_id")
                       and source.get("source_event_id")) else {}
 
 
@@ -469,16 +471,20 @@ class Terminal:
         if source.get("snippet"):
             text = f"Reply to {one(source.get('author_label') or 'a message')}: {one(source['snippet'])}\n{text}"
         self.say(f"\n{label}: {text}".rstrip(), tone)
+        self.show_presence_source(row)
         if isinstance(limitation, str) and limitation.strip():
             self.say(f"System: {limitation}", "system")
+
+    def show_presence_source(self, row: dict) -> None:
+        if source := presence_source(row):
+            url = source.get("url")
+            link = f" · {one(url)}" if isinstance(url, str) and url.startswith(("https://", "http://")) else ""
+            self.say(f"Private Presence source: {one(source.get('label') or 'Place')}{link}", "strong")
 
     def show_question(self, quiz: dict, origin: str, *, hint: bool = True) -> None:
         if project := quiz.get("project_name"):
             self.say(f"From Project {one(project)}", "strong")
-        if source := presence_source(quiz):
-            url = source.get("url")
-            link = f" · {one(url)}" if isinstance(url, str) and url.startswith(("https://", "http://")) else ""
-            self.say(f"Private Presence source: {one(source.get('label') or 'Place')}{link}", "strong")
+        self.show_presence_source(quiz)
         if quiz.get("choice_identity"):
             self.say(f"Question reference: {one(quiz['choice_identity'])}")
         if quiz.get("secret_request"):

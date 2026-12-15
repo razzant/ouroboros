@@ -91,7 +91,7 @@ def test_detach_distinguishes_an_outbound_frame_from_one_still_queued(leave):
     asyncio.run(check())
 
 
-def test_normal_detach_after_a_receipt_keeps_work_going():
+def test_normal_detach_after_a_receipt_keeps_known_current_work_going():
     async def check():
         async with _editor(wire.Gateway(REMOTE)) as (session, keys, running, text):
             sent = []
@@ -104,12 +104,43 @@ def test_normal_detach_after_a_receipt_keeps_work_going():
                                  "ingress_dispatched": True}, earlier=False)
 
             await _ready(session, SimpleNamespace(send=send))
+            session.state = {"works": [{"room": 1, "episode": {"live": True}}]}
             keys("Received work\r")
             await _until(lambda: sent)
             keys("/exit\r")
             assert await asyncio.wait_for(running, 3) == 0
             assert sent == ["Received work"] and "Left the terminal. Work goes on." in text()
             assert "not confirmed as saved." not in text() and "never sent." not in text()
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("receipt", ["idle", "accepted-only", "dispatch-owed", "dispatch-entered"])
+def test_detach_never_infers_running_work_from_chat_receipts(receipt):
+    async def check():
+        async with _editor(wire.Gateway(REMOTE)) as (session, keys, running, text):
+            sent = []
+
+            async def send(raw):
+                frame = json.loads(raw)
+                sent.append(frame)
+                facts = {"chat_id": 1, "role": "user", "ingress_accepted": True}
+                if receipt == "dispatch-owed":
+                    facts["ingress_pending"] = True
+                if receipt == "dispatch-entered":
+                    facts["ingress_dispatched"] = True
+                session.receipt(session.view, frame["client_message_id"], facts, earlier=False)
+
+            await _ready(session, SimpleNamespace(send=send))
+            if receipt != "idle":
+                keys("I may or may not have started work\r")
+                await _until(lambda: sent)
+            keys("/exit\r")
+            assert await asyncio.wait_for(running, 3) == 0
+            assert len(sent) == int(receipt != "idle") and "Left the terminal." in text()
+            assert "Work goes on." not in text() and "not confirmed as saved" not in text()
+            assert ("dispatch still owed" in text()) == (receipt == "dispatch-owed")
+            assert ("dispatch unconfirmed" in text()) == (receipt == "accepted-only")
 
     asyncio.run(check())
 

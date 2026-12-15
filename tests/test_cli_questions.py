@@ -7,12 +7,15 @@ import threading
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.input import DummyInput
+from prompt_toolkit.output import DummyOutput
 
 from ouroboros import cli_interactive as cli, cli_questions
+from ouroboros.cli_interactive_view import Terminal
 from ouroboros.cli_rooms import Room
 from ouroboros.project_dialogue import project_question_pointer
-from tests._terminal_gateway import Gateway, Pty
-from tests.test_cli_interactive_session import editor
+from tests._terminal_gateway import Gateway, Pty, editor
 
 requires_pty = pytest.mark.skipif(not hasattr(os, "openpty"), reason="requires a POSIX pseudo-terminal")
 
@@ -33,15 +36,272 @@ def _decisions(gateway):
     return [body for method, path, body in gateway.requests if (method, path) == ("POST", "/api/decisions")]
 
 
-class _Transcript:
-    # The real presentation methods without an editor, providing no secret or answer input.
-    show_question = cli.Terminal.show_question
-    show_secret_request = cli.Terminal.show_secret_request
+def test_terminal_answer_retries_the_original_decision_and_reports_recorded_winner():
+    with Gateway() as gateway:
+        old = gateway.quiz("answer-task", "quiz-a", "Which table layout?")
+        owed = {"kind": "answer", "state": "owed", "reason_code": "mailbox_write_failed"}
+        words = "Use one long column"
 
+        async def reply(body):
+            if body["decision_id"] == "quiz:answer-task:quiz-a" and not old.get("request_id"):
+                old.update(state="answered", request_id=body["request_id"], comment=words, delivery=owed)
+                await gateway._broadcast({"type": "quiz_state", "task_id": "answer-task", "quiz_id": "quiz-a",
+                                          "state": "answered", "question_delivery": owed, "comment": words})
+                return 503, {"state": "answered", "reason_code": "mailbox_write_failed", "question_delivery": owed,
+                             "comment": words, "error": "Delivery remains pending."}
+            assert body["request_id"] == old["request_id"]
+            return 200, {"ok": True, "state": "answered", "duplicate": True, "comment": words,
+                         "question_delivery": {"kind": "answer", "state": "delivered"}}
+
+        gateway.replies["POST", "/api/decisions"] = reply
+
+        async def run():
+            async with editor(gateway) as (send, shown):
+                send("1\r")
+                ready = await shown(" · Main.")
+                send(f"/answer {words}\r")
+                first = await shown("retry the same request", after=ready)
+                assert len(_decisions(gateway)) == 1
+                gateway.state.update(current_questions_complete=True, current_questions=[{
+                    "task_id": "new-task", "quiz_id": "quiz-b", "chat_id": 1, "native": True, "quiz_state": "open",
+                }])
+                gateway.quiz("new-task", "quiz-b", "Which title?", publish=True)
+                await shown("Which title?", after=first)
+                send("/answer 1\r")
+                await shown("1. Which title?", after=first)
+                menu = await shown("2. Retry answer: Which table layout?", after=first)
+                assert len(_decisions(gateway)) == 1
+                send("2\r")
+                await shown(f"Previous answer: {words}", after=menu)
+                await shown("Retry this exact answer", after=menu)
+                send("y\r")
+                await shown(f"Answer recorded: {words}", after=menu)
+                await shown("› /answer 1", after=menu)
+
+        asyncio.run(run())
+    first, second = _decisions(gateway)
+    assert first == second and first["decision_id"] == "quiz:answer-task:quiz-a"
+    assert first["comment"] == "Use one long column" and first["request_id"] and not gateway.frames
+
+
+def test_terminal_answer_same_number_for_new_question_does_not_replay_old_question():
+    with Gateway() as gateway:
+        gateway.quiz("old-task", "old-quiz", "Old question")
+
+        def reply(body):
+            if body["decision_id"] == "quiz:new-task:new-quiz":
+                return 200, {"ok": True, "state": "answered", "answered_index": 0}
+            return 503, {"error": "Save could not be confirmed", "reason_code": "quiz_answer_unconfirmed"}
+
+        gateway.replies["POST", "/api/decisions"] = reply
+
+        async def run():
+            async with editor(gateway) as (send, shown):
+                send("1\r")
+                ready = await shown(" · Main.")
+                send("/answer 1\r")
+                first = await shown("Answer not confirmed", after=ready)
+                gateway.push({"type": "quiz_state", "task_id": "old-task", "quiz_id": "old-quiz", "state": "closed"})
+                await shown("Question closed: Old question", after=first)
+                gateway.quiz("new-task", "new-quiz", "New question", publish=True)
+                new = await shown("New question", after=first)
+                send("/answer 1\r")
+                await shown("Answer recorded: Use two columns", after=new)
+
+        asyncio.run(run())
+    first, second = _decisions(gateway)
+    assert first["decision_id"] == "quiz:old-task:old-quiz"
+    assert second["decision_id"] == "quiz:new-task:new-quiz"
+    assert first["option_index"] == second["option_index"] == 0 and second["request_id"] != first["request_id"]
+
+
+@pytest.mark.parametrize("pointer", [False, True], ids=["native", "main-project-pointer"])
+def test_visible_card_prevents_stale_census_from_binding_answer_draft(pointer):
+    with Gateway() as gateway:
+        if pointer:
+            old, _ = _mirror(gateway, "first", "alpha", 53)
+            second_key = "second", "q-table"
+            _mirror(gateway, second_key[0], "beta", 54)
+            second = gateway.live(gateway.history[1].pop())
+            second.update(question="New card in Project", options=["New choice"])
+        else:
+            gateway.quiz("first", "a", "First card")
+            old = {"task_id": "first", "quiz_id": "a", "chat_id": 1, "native": True, "quiz_state": "open"}
+            second_key = "second", "b"
+            second = {"type": "quiz", "chat_id": 1, "task_id": second_key[0], "quiz_id": second_key[1],
+                      "state": "open", "question": "New card in Main", "options": ["New choice"]}
+        gateway.state.update(current_questions_complete=True, current_questions=[old])
+        gateway.replies["POST", "/api/decisions"] = (200, {"ok": True, "state": "answered", "answered_index": 1})
+
+        async def run():
+            async with editor(gateway) as (send, shown):
+                send("1\r")
+                ready = await shown(" · Main.")
+                gateway.push(second)
+                new_card = await shown("New choice", after=ready)
+                send("/answer 1")
+                draft = await shown("/answer 1", after=new_card)
+                # B is settled by another client. The census still offers A alone at Enter.
+                gateway.push({"type": "quiz_state", "task_id": second_key[0], "quiz_id": second_key[1],
+                              "state": "answered", "answered_index": 0})
+                settled = await shown("Question answered: ", after=draft)
+                send("\r")
+                await shown("Option number or your own words", after=settled)
+                assert _decisions(gateway) == []
+                send("2\r")
+                await shown("Answer recorded:", after=settled)
+
+        asyncio.run(run())
+    [press] = _decisions(gateway)
+    assert press["decision_id"] == f"quiz:first:{old['quiz_id']}" and press["option_index"] == 1
+    assert not gateway.frames
+
+
+@pytest.mark.parametrize("raced_at", ["detail", "post"])
+def test_answer_race_keeps_the_recorded_winner_and_unsent_draft(raced_at, monkeypatch):
+    lines = []
+    say = cli.Terminal.say
+
+    def capture(term, text, tone=""):
+        lines.append(text)
+        say(term, text, tone)
+
+    monkeypatch.setattr(cli.Terminal, "say", capture)
+    pending = {"kind": "answer", "state": "owed", "reason_code": "late_answer_delivery_unknown"}
+    winner = {"state": "answered", "answered_index": 1, "comment": "Desktop chose",
+              "attachments": [{"name": "notes.txt", "kind": "document", "unavailable": "missing"}]}
+    lifecycle = {"type": "quiz_state", "task_id": "race", "quiz_id": "q", **winner, "question_delivery": pending}
+    release = threading.Event()
+    with Gateway() as gateway:
+        block = gateway.quiz("race", "q", "Which table layout?")
+        gateway.state.update(current_questions_complete=True, current_questions=[{
+            "task_id": "race", "quiz_id": "q", "chat_id": 1, "native": True, "quiz_state": "open",
+        }])
+
+        async def lost_reply(_body):
+            await gateway._broadcast(lifecycle)
+            assert await asyncio.to_thread(release.wait, 5)
+            return 503, {"error": "HTTP reply lost"}
+
+        gateway.replies["POST", "/api/decisions"] = lost_reply
+
+        async def run():
+            try:
+                async with editor(gateway) as (send, shown):
+                    send("1\r")
+                    ready = await shown(" · Main.")
+                    if raced_at == "detail":
+                        send("/answer\r")
+                        await shown("Option number or your own words", after=ready)
+                        block.update(winner, delivery=pending)
+                        send("1\r")
+                    else:
+                        send("/answer 1\r")
+                        await shown("Recorded answer: Use three · Desktop chose", after=ready)
+                        release.set()
+                    await shown("› /answer 1", after=ready)
+                    # Flush a buffered twin after the detail/POST response has been applied.
+                    gateway.push(lifecycle)
+                    gateway.push(gateway.live(gateway.row(1, "After the buffered quiz state")))
+                    await shown("After the buffered quiz state", after=ready)
+            finally:
+                release.set()
+
+        asyncio.run(run())
+    rendered = "\n".join(lines)
+    assert rendered.count("Use three · Desktop chose") == 1
+    assert rendered.count("Answer file: notes.txt — not received: missing") == 1
+    assert rendered.count("Delivery to the original room is unknown. Do not resend.") == 1
+    assert "Answer not confirmed" not in rendered and "Answer refused" not in rendered
+    assert len(_decisions(gateway)) == (1 if raced_at == "post" else 0) and not gateway.frames
+
+
+@pytest.mark.parametrize("end", ["/exit\r", "\x04", "/panic\r"], ids=["exit", "eof", "panic"])
+def test_end_during_answer_detail_reports_unsent_without_offering_recovery(end, monkeypatch):
+    lines = []
+    say = cli.Terminal.say
+
+    def capture(term, text, tone=""):
+        lines.append(text)
+        say(term, text, tone)
+
+    monkeypatch.setattr(cli.Terminal, "say", capture)
+    entered, release = threading.Event(), threading.Event()
+    with Gateway() as gateway:
+        gateway.quiz("held", "q", "Which table layout?")
+
+        async def held(_body):
+            entered.set()
+            await asyncio.to_thread(release.wait, 5)
+            return 200, gateway.tasks["held"]
+
+        gateway.replies["GET", "/api/tasks/held"] = held
+
+        async def run():
+            try:
+                async with editor(gateway) as (send, shown):
+                    send("1\r")
+                    ready = await shown(" · Main.")
+                    send("/answer 1\r")
+                    assert await asyncio.to_thread(entered.wait, 5)
+                    send(end)
+                    if end == "/panic\r":
+                        await shown("Panic accepted", after=ready)
+                        send("/exit\r")
+                    await shown("Left the terminal.", after=ready)
+            finally:
+                release.set()
+
+        asyncio.run(run())
+    assert not _decisions(gateway)
+    assert [frame["cmd"] for frame in gateway.frames] == (["/panic"] if end == "/panic\r" else [])
+    assert any("draft was not sent" in line for line in lines)
+    assert not any("to recover" in line or "draft kept" in line or "outcome is unconfirmed" in line for line in lines)
+
+
+def test_final_detail_return_after_exit_cannot_post_before_modal_cancellation(monkeypatch):
+    # Force the precise same-loop order: the editor ends in the GET's last step,
+    # before Session.run has been scheduled to cancel its outstanding handler.
+    sessions = []
+    submit, call = cli.Session.submit, cli.wire.Gateway.call
+
+    def record_session(session, text, *args):
+        if text == "/answer 1":
+            sessions.append(session)
+        return submit(session, text, *args)
+
+    async def finish_on_detail(client, method, path, *args, **kwargs):
+        result = await call(client, method, path, *args, **kwargs)
+        if (method, path) == ("GET", "/api/tasks/held"):
+            [session] = sessions
+            session.special("/exit")
+        return result
+
+    monkeypatch.setattr(cli.Session, "submit", record_session)
+    monkeypatch.setattr(cli.wire.Gateway, "call", finish_on_detail)
+    with Gateway() as gateway:
+        gateway.quiz("held", "q", "Which table layout?")
+
+        async def run():
+            async with editor(gateway) as (send, shown):
+                send("1\r")
+                ready = await shown(" · Main.")
+                send("/answer 1\r")
+                await shown("Left the terminal.", after=ready)
+
+        asyncio.run(run())
+    [session] = sessions
+    assert session.term.ending and not session.view.answers and not _decisions(gateway)
+    assert not session.gateway.unconfirmed_writes, "POST started even though the read ended in a closed editor"
+
+
+class _Transcript(Terminal):
+    """Keep the real presentation and editor state, without terminal I/O."""
     def __init__(self):
+        with create_app_session(input=DummyInput(), output=DummyOutput()):
+            super().__init__(status=Mock(return_value=""), submit=Mock(), escape=Mock(),
+                             done=Mock(return_value=False), answer_target=Mock(return_value=()))
         self.say = Mock()
-        self.refresh = Mock()
-        self.restore_slot = Mock(return_value=None)
         self.ask = AsyncMock()
 
     def text(self):
@@ -136,43 +396,45 @@ def test_terminal_actions_preserve_the_identified_project_question_through_detai
             _leave(tty)
 
 
-@requires_pty
-def test_failed_question_read_retains_exact_answer_without_overwriting_new_editor_input(tmp_path):
+def test_failed_question_read_retains_exact_answer_without_overwriting_new_editor_input():
     entered, release = threading.Event(), threading.Event()
 
-    def unavailable(_):
+    async def unavailable(_):
         entered.set()
-        assert release.wait(7), "test did not release the detail read"
+        assert await asyncio.to_thread(release.wait, 5), "test did not release the detail read"
         return 503, {"error": "Question source temporarily unavailable"}
 
     with Gateway() as gateway:
         quiz = {"quiz_id": "q-editor", "state": "open", "options": [{"label": "Accept"}]}
         gateway.row(1, "What should be kept?", msg_type="quiz", system_type="quiz", task_id="editor-task", quiz=quiz)
         gateway.replies["GET", "/api/tasks/editor-task"] = unavailable
-        with Pty(tmp_path, gateway.url) as tty:
-            begun = _main(tty)
-            tty.send("/answer Keep the exact paragraph\r")
+        async def run():
             try:
-                assert entered.wait(5)
-                tty.send("A newer composer draft stays here")
-                newer = tty.expect("A newer composer draft stays here", after=begun)
+                async with editor(gateway) as (send, shown):
+                    send("1\r")
+                    begun = await shown(" · Main.")
+                    send("/answer Keep the exact paragraph\r")
+                    assert await asyncio.to_thread(entered.wait, 5)
+                    send("A newer composer draft stays here")
+                    newer = await shown("A newer composer draft stays here", after=begun)
+                    release.set()
+                    held = await shown("Use /answer there to recover it.", after=newer)
+                    await shown("› A newer composer draft stays here", after=held)
+                    assert not _decisions(gateway) and not gateway.frames
+
+                    # Finish the unrelated input, then recover the exact unsent answer in the same room.
+                    send("\r")
+                    await asyncio.to_thread(gateway.wait_for, lambda: gateway.frames)
+                    send("/answer\r")
+                    menu = await shown("2. Recover unsent draft 1: What should be kept?", after=held)
+                    send("2\r")
+                    await shown("› /answer Keep the exact paragraph", after=menu)
+                    assert not _decisions(gateway)
             finally:
                 release.set()
-            held = tty.expect(r"Answer draft kept in Main", after=newer)
-            tty.expect(r"› A newer composer draft stays here", after=held)
-            assert not _decisions(gateway) and not gateway.frames
 
-            # Finish the unrelated composer input, then use the normal answer door to recover the unsent draft.
-            tty.send("\r")
-            gateway.wait_for(lambda: gateway.frames)
-            tty.send("/answer\r")
-            tty.expect(r"2\. Recover unsent draft 1: What should be kept\?", after=held)
-            menu = tty.expect(r"Esc goes back", after=held)
-            tty.send("2\r")
-            tty.expect(r"› /answer Keep the exact paragraph", after=menu)
-            assert _decisions(gateway) == []
-            assert [frame["content"] for frame in gateway.frames] == ["A newer composer draft stays here"]
-            _leave(tty)
+        asyncio.run(run())
+    assert [frame["content"] for frame in gateway.frames] == ["A newer composer draft stays here"]
 
 
 def test_replayed_settled_secret_cards_have_outcomes_and_no_protected_form_offer():

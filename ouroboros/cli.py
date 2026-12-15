@@ -60,7 +60,7 @@ class OuroborosHTTPClient:
     def __init__(self, base_url: str = "", timeout: float = 30.0):
         self.base_url = (base_url or _default_base_url()).rstrip("/")
         self.timeout = timeout
-        self.source_started = False
+        self.run_paths_from_caller = False
 
     def request(
         self,
@@ -307,8 +307,7 @@ def _run_command(args: argparse.Namespace) -> int:
     client = _client(args, start=args.start)
     attachments = [{"path": str(pathlib.Path(p).expanduser())} for p in args.attach]
     workspace = args.workspace or ""
-    if args.start and client.source_started:
-        # Only a server we just started used to inherit our cwd. All other servers interpret these paths themselves.
+    if getattr(client, "run_paths_from_caller", False):
         workspace = _source_run_path(workspace)
         attachments = [{"path": _source_run_path(item["path"])} for item in attachments]
     disabled_tools = []
@@ -1079,8 +1078,10 @@ def _add_mcp_parser(subparsers: argparse._SubParsersAction) -> None:
 
 def _client(args: argparse.Namespace, *, start: bool = False) -> OuroborosHTTPClient:
     client = OuroborosHTTPClient(getattr(args, "url", "") or "")
-    own = None  # --start with no URL named: only this data root's main server will do
-    if start and not (getattr(args, "url", "") or os.environ.get("OUROBOROS_URL", "").strip()):
+    own = None
+    source_run = (getattr(args, "command", "") == "run" and bool(args.workspace or args.attach)
+                  and os.environ.get("OUROBOROS_PACKAGED_CLI") != "1")
+    if (start or source_run) and not (getattr(args, "url", "") or os.environ.get("OUROBOROS_URL", "").strip()):
         from ouroboros.launch_roots import data_dir
         from ouroboros.server_process import serves_data_root
 
@@ -1088,7 +1089,10 @@ def _client(args: argparse.Namespace, *, start: bool = False) -> OuroborosHTTPCl
     answered = False
     try:
         client.request("GET", "/api/health")
-        if own is None or serves_data_root(client.base_url, own):
+        own_server = own is not None and serves_data_root(client.base_url, own)
+        if not start or own is None or own_server:
+            # A warm, verified local endpoint uses the same caller-relative paths as a fresh source launch.
+            client.run_paths_from_caller = source_run and own_server
             return client
         answered = True
     except ConnectionCLIError:
@@ -1103,7 +1107,8 @@ def _client(args: argparse.Namespace, *, start: bool = False) -> OuroborosHTTPCl
         print(f"the Ouroboros answering at {client.base_url} is not the one for {own}; starting its own "
               "server (pass --url to use the one answering)", file=sys.stderr, flush=True)
     ready = _wait_for_dialogue(client, proc, data_dir=own)
-    ready.source_started = True
+    # A source server we launch runs from the installation, including on an explicitly named loopback port.
+    ready.run_paths_from_caller = True
     return ready
 
 

@@ -3,9 +3,12 @@ import asyncio
 import json
 import threading
 from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
+from websockets.protocol import State
 
 from ouroboros import cli_interactive as cli, cli_interactive_wire as wire
 from ouroboros.cli_interactive_view import Terminal
@@ -148,14 +151,14 @@ def test_discard_distinguishes_unsubmitted_and_attempted_sends(state, tmp_path, 
                 assert session.term.draft == "Send this file" and session.view.staged
                 session.submit("/attach clear", None)
                 await asyncio.gather(*session.attachments.cleaning)
-            if state in {"pending", "saved", "refused"}:
+            if state in {"pending", "saved", "refused", "unknown"}:
                 cmid = item.frame["client_message_id"]
                 assert session.ws.frames[0]["attachments"] == [{"filename": "stored-1.pdf", "mime": "application/pdf",
                                                                 "display_name": file.name}]
-                if state == "refused":
+                if state in {"refused", "unknown"}:
                     session.show(session.view, {"system_type": "initialization_notice", "role": "system", "chat_id": 1,
-                                                "client_message_id": cmid, "reason_code": "ordinary_room_unconfirmed",
-                                                "text": "This room could not be confirmed."})
+                                                "client_message_id": cmid, "text": "This send could not be confirmed.",
+                                                **({"reason_code": "ordinary_room_unconfirmed"} if state == "refused" else {})})
                 else:
                     session.receipt(session.view, cmid, {"ingress_accepted": True, "ingress_pending": state == "pending"},
                                     earlier=False)
@@ -318,7 +321,7 @@ def test_slow_checked_local_upload_does_not_hold_asyncio_shutdown(tmp_path, monk
         waiting.set()
         release.wait(3)
         finished.set()
-        return {"ok": True, "filename": "stored.pdf"}, {}
+        return {"ok": True, "filename": "stored.pdf"}, {}, "application/pdf"
 
     monkeypatch.setattr(gateway, "_upload_local", post)
     async def run():
@@ -334,3 +337,67 @@ def test_slow_checked_local_upload_does_not_hold_asyncio_shutdown(tmp_path, monk
     finally:
         release.set()
         assert finished.wait(1)
+
+
+@pytest.mark.parametrize("stage", ["open", "read"])
+def test_explicit_upload_keeps_editor_and_panic_responsive_during_file_io(stage, tmp_path, monkeypatch):
+    file = source_file(tmp_path)
+    blocked, release, closed = threading.Event(), threading.Event(), threading.Event()
+    real_open = Path.open
+
+    def stall():
+        blocked.set()
+        release.wait(2)  # escape even if the editor is incorrectly doing file I/O itself
+
+    class SlowFile:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __getattr__(self, name):
+            return getattr(self.handle, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            self.handle.close()
+            closed.set()
+
+        def read(self, size):
+            assert 0 < size <= 64 * 1024
+            if stage == "read":
+                stall()
+            return self.handle.read(size)
+
+    def slow_open(path, *args, **kwargs):
+        if path != file:
+            return real_open(path, *args, **kwargs)
+        if stage == "open":
+            stall()
+        return SlowFile(real_open(path, *args, **kwargs))
+
+    monkeypatch.setattr(Path, "open", slow_open)
+
+    async def walk():
+        async with connected(monkeypatch) as (session, server):
+            session.ws.state = State.OPEN
+            session.ws.transport = SimpleNamespace(get_write_buffer_size=lambda: 0)
+            session.submit(f'/attach "{file}"', None)
+            while not blocked.is_set():
+                await asyncio.sleep(0.001)
+            session.submit("/help", None)
+            assert session.term.lines and not session.modal.done()
+            session.special("/panic")
+            while not session.ws.frames:
+                await asyncio.sleep(0.001)
+            session.receive({"type": "panic_accepted", "persisted": True})
+            await session.panic_task
+            assert not release.is_set() and not closed.is_set() and session.modal.cancelled()
+            assert session.ws.frames == [{"type": "command", "cmd": "/panic", "client_surface": wire.SURFACE}]
+            assert not session.view.staged and not server.events
+
+    try:
+        asyncio.run(asyncio.wait_for(walk(), 1))
+    finally:
+        release.set()
+        assert closed.wait(1)

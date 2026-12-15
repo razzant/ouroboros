@@ -319,8 +319,8 @@ async def test_project_send_order_survives_a_competing_folder_edit_and_new_draft
 
 
 @run_async
-@pytest.mark.parametrize("during", ["new-socket", "panic"])
-async def test_delayed_project_read_never_sends_after_socket_change_or_panic(attached, during):
+@pytest.mark.parametrize("during", ["new-socket", "panic", "exit"])
+async def test_delayed_project_read_never_sends_after_socket_change_panic_or_exit(attached, during):
     session, view, gateway, ws = attached(PROJECT)
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -337,12 +337,16 @@ async def test_delayed_project_read_never_sends_after_socket_change_or_panic(att
         assert session.special("/panic")
         await asyncio.wait_for(session.panic_task, 1)
         assert gateway.panic_sockets == [ws] and not release.is_set()
-    else:
+    elif during == "new-socket":
         session.ws = Socket()
+        release.set()
+    else:
+        session.term.ending = True  # the editor ended before run() has cancelled ordinary coroutines
+        assert not session.same(view, ws)
         release.set()
     await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), 1)
     assert not ws.frames and not session.ws.frames
-    if during != "panic":
+    if during == "new-socket":
         assert session.term.draft == "Must not leave this editor"
 
 
@@ -361,13 +365,13 @@ async def test_refusal_and_newer_success_keep_44_columns_clear_and_do_not_poll_h
 
     session.new_send("Confirmed later message")
     await asyncio.gather(*session.writes)
-    session.receive({**ws.frames[-1], "role": "user", "ingress_accepted": True})
+    session.receive({**ws.frames[-1], "role": "user", "ingress_accepted": True, "ingress_dispatched": True})
     gateway.state = census("paused", question=True)
     view.reply = REPLY
     for _ in range(4):
         await tick(session)
     toolbar = session.status(43)  # Prompt Toolkit's toolbar reserves a cell at width 44.
-    assert "1 save unconfirmed · /again" in toolbar and "Question" in toolbar and "Reply to" in toolbar
+    assert "1 refused · /again" in toolbar and "Question" in toolbar and "Reply to" in toolbar
     assert all(get_cwidth(line) <= 43 for line in toolbar.splitlines())
     assert not gateway.reads("chat/history") and len(ws.frames) == 2
     assert not gateway.reads("projects")  # Main never reads a folder before Send or retry.
@@ -401,6 +405,143 @@ def owner_row(text, pos, cmid, *, chat=1, **fields):
     return result
 
 
+@run_async
+async def test_a_healthy_write_waits_for_its_echo_without_offering_retry(attached):
+    session, view, gateway, ws = attached()
+    session.new_send("Still being saved")
+    await asyncio.gather(*session.writes)
+    [attempt] = ws.frames
+    assert view.sends[attempt["client_message_id"]].state == "sending"
+    assert "Sending" in session.status(80) and "/again" not in session.status(80)
+    await session.again("")
+    assert ws.frames == [attempt] and not session.writes
+
+    owner = owner_row(attempt["content"], 1, attempt["client_message_id"],
+                      ingress_accepted=True, ingress_dispatched=True)
+    session.receive({**owner, "type": "chat", "chat_id": 1, "content": owner["text"]})
+    await tick(session)
+    assert "Dispatched" in session.status(80) and not gateway.reads("chat/history")
+
+
+@run_async
+async def test_owed_dispatch_can_be_deliberately_sent_with_the_original_frame(attached):
+    session, view, gateway, ws = attached()
+    view.staged, view.reply, view.after = [FILE], REPLY, "before-acceptance"
+    session.new_send("Attend to the saved message")
+    await asyncio.gather(*session.writes)
+    [frame] = ws.frames
+    cmid = frame["client_message_id"]
+    owner = owner_row(frame["content"], 2, cmid, ingress_accepted=True)
+    pending = {**owner, "ingress_pending": True}
+    gateway.history = page(pending, after="after-acceptance")
+    await tick(session)
+    assert ws.frames == [frame] and view.sends[cmid].state == "pending"
+    assert "dispatch pending" in session.status(80) and "/again" in session.status(80)
+
+    await session.again("")
+    await asyncio.gather(*session.writes)
+    assert ws.frames == [frame, frame] and frame["attachments"] == [FILE] and frame["reply_to"] == REPLY[0]
+    assert view.sends[cmid].state == "pending"  # the write did not undo the durable save
+
+    gateway.history = page({**owner, "ingress_dispatched": True})
+    await tick(session)
+    assert "cursor" not in gateway.reads("chat/history")[-1]  # dispatch can change without a new row
+    assert view.sends[cmid].state == "dispatched"
+    session.apply_history(view, page(pending, owner), newest=False, earlier=True)
+    session.receive({**pending, "type": "chat", "chat_id": 1, "content": owner["text"]})
+    for _ in range(3):
+        await tick(session)
+    await session.again("")
+    assert view.sends[cmid].state == "dispatched" and ws.frames == [frame, frame]
+    assert len(gateway.reads("chat/history")) == 2
+    assert sum("You: Attend to the saved message" in line for line in session.term.lines) == 1
+
+
+@run_async
+@pytest.mark.parametrize("before", ["no-receipt", "owed"])
+async def test_a_saved_row_from_an_ended_process_only_offers_a_text_draft(attached, before):
+    session, view, gateway, ws = attached()
+    view.staged, view.reply = [FILE], REPLY
+    session.new_send("These words were saved")
+    await asyncio.gather(*session.writes)
+    [frame] = ws.frames
+    cmid = frame["client_message_id"]
+    saved = owner_row(frame["content"], 2, cmid, ingress_accepted=True)
+    pending = {**saved, "ingress_pending": True}
+    if before == "owed":
+        session.receive({**pending, "type": "chat", "chat_id": 1, "content": saved["text"]})
+        assert view.sends[cmid].state == "pending"
+    view.after = "from-ended-process"
+    wrong = owner_row(frame["content"], 1, cmid, chat=33, ingress_accepted=True, ingress_dispatched=True)
+    gateway.history = page(wrong, saved)
+    session.ws, session.ready, session.online = Socket(), False, False
+    session.sync()
+    await session.sync_task
+    await session.state_task
+    assert ("cursor" not in gateway.reads("chat/history")[-1]) == (before == "owed")
+    session.apply_history(view, page(pending), newest=False, earlier=True)  # stale owed projection
+    assert view.sends[cmid].state == "saved" and "Dispatch unknown" in session.status(80)
+    assert not session.ws.frames and "not confirmed as saved" not in " ".join(session.term.lines)
+
+    session.term.keep("Untouched newer draft")
+    await session.again("")
+    assert session.term.draft == "Untouched newer draft"
+    session.term.keep("")
+    await session.again("")
+    assert session.term.draft == frame["content"] and not view.staged and view.reply is None
+    assert not session.ws.frames and any("Check the original message" in line for line in session.term.lines)
+    assert view.sends[cmid].state == "saved"
+    session.new_send(session.term.draft)  # only a deliberate new submission may send those words again
+    await asyncio.gather(*session.writes)
+    [again] = session.ws.frames
+    assert again["client_message_id"] != cmid and "attachments" not in again and "reply_to" not in again
+    session.receive({**saved, "type": "chat", "chat_id": 1, "content": saved["text"], "ingress_dispatched": True})
+    assert view.sends[cmid].state == "dispatched" and cmid not in view.recoveries
+
+
+@run_async
+async def test_still_owed_message_remains_recoverable_after_two_reads_not_an_endless_poll(attached):
+    session, view, gateway, ws = attached()
+    session.new_send("This was written but not yet handed over")
+    await asyncio.gather(*session.writes)
+    [frame] = ws.frames
+    cmid = frame["client_message_id"]
+    pending = owner_row(frame["content"], 2, cmid, ingress_accepted=True, ingress_pending=True)
+    session.receive({**pending, "type": "chat", "chat_id": 1, "content": pending["text"]})
+    gateway.history = page(pending)
+    for _ in range(5):
+        await tick(session)
+    assert view.sends[cmid].state == "pending" and len(gateway.reads("chat/history")) == 2
+    assert ws.frames == [frame]
+    await session.again("")
+    await asyncio.gather(*session.writes)
+    assert ws.frames == [frame, frame]
+
+
+@run_async
+async def test_older_archive_gap_survives_current_arrival_until_covered_replacement(attached):
+    session, view, gateway, _ = attached()
+    gateway.history = page(row("Newest", 2), older="archive-page")
+    session.sync()
+    await session.sync_task
+    gateway.history = {**page(row("Readable archive row", 1)), "window": {
+        "complete": False, "truncated_by": ["page", "chat_malformed_jsonl"]}}
+    await session.history("")
+    assert view.older == "" and view.history_gap
+    assert "Readable archive row" in session.term.lines and "History incomplete" in session.status(100)
+    assert any("History incomplete on this page" in line for line in session.term.lines)
+    await session.history("")
+    assert session.term.lines[-1] == "No earlier page is available here."
+
+    gateway.history = {**page(row("Ordinary new arrival", 3)), "window": {"complete": True, "truncated_by": []}}
+    session.sync(quiet=True)
+    await session.sync_task
+    assert view.history_gap and "Ordinary new arrival" in session.term.lines
+    session.sync(quiet=True, latest=True)
+    await session.sync_task
+    assert not view.history_gap and "History incomplete" not in session.status(100)
+
+
 def routing_ack(owner, *, chat=1, **fields):
     # LocalChatBridge.send_routing_ack publishes this flat frame; history carries its receipt fields under chat_annotation.
     return {"type": "message_annotation", "annotation_type": "routing_ack", "chat_id": chat,
@@ -422,7 +563,7 @@ async def test_initialization_notice_can_follow_admission_and_history_settles_wi
     notice = {"type": "chat", "chat_id": 1, "role": "system", "system_type": "initialization_notice",
               "client_message_id": cmid, "content": "⚠️ System is still initializing. Please wait a moment and try again."}
     session.receive(notice)
-    assert view.sends[cmid].state == "unknown" and cmid in view.unconfirmed
+    assert view.sends[cmid].state == "unknown" and cmid in view.recoveries
     gateway.history = page(after="after-read")
     await tick(session)
     assert view.sends[cmid].state == "unknown" and ws.frames == [attempt]
@@ -431,8 +572,8 @@ async def test_initialization_notice_can_follow_admission_and_history_settles_wi
     await tick(session)
     for _ in range(3):
         await tick(session)
-    assert view.sends[cmid].state == "dispatched" and not view.unconfirmed
     assert [q["cursor"] for q in gateway.reads("chat/history")] == ["before-send", "after-read"]
+    assert view.sends[cmid].state == "dispatched" and not view.recoveries
     assert ws.frames == [attempt]
 
 
@@ -442,6 +583,8 @@ async def test_refusing_one_retry_does_not_settle_the_original_unconfirmed_send(
     session.new_send("Original save is unknown")
     await asyncio.gather(*session.writes)
     [attempt] = ws.frames
+    session.receive({"type": "chat", "chat_id": 1, "role": "system", "system_type": "initialization_notice",
+                     "client_message_id": attempt["client_message_id"], "content": "Unclassified send failure"})
     await session.again("")
     await asyncio.gather(*session.writes)
     session.receive({"type": "chat", "chat_id": 1, "role": "system", "system_type": "initialization_notice",
@@ -495,9 +638,9 @@ async def test_partial_attachment_receipt_survives_text_delivery_and_later_statu
                  "rule": "secret source /private/runtime/token", "abs_path": "/private/runtime/key.txt"}]
     ack = routing_ack(owner, status="delivered", attachment_manifest=manifest, routing_notice_carrier="routing_ack")
     session.receive(ack)  # before exact echo; no speculative line or settlement
-    assert view.sends[cmid].state == "unknown" and not any("Not attached" in text for text in session.term.lines)
+    assert view.sends[cmid].state == "sending" and not any("Not attached" in text for text in session.term.lines)
     session.receive({**owner, "type": "chat", "chat_id": 1, "content": owner["text"]})
-    assert view.sends[cmid].state == "dispatched" and not view.unconfirmed
+    assert view.sends[cmid].state == "dispatched" and not view.recoveries
     session.receive(routing_ack(owner, status="read"))  # no restaging; this ACK carries no manifest
     session.receive(ack)
     gateway.history = page({**owner, "chat_annotation": {key: ack[key] for key in (

@@ -2,51 +2,115 @@
 
 import asyncio
 import threading
-from contextlib import asynccontextmanager
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from prompt_toolkit.application import create_app_session
-from prompt_toolkit.input import create_pipe_input
-from prompt_toolkit.output import DummyOutput
 
-from ouroboros.cli_interactive import _session
-from ouroboros.cli_interactive_wire import Gateway as Client
-from tests._terminal_gateway import Gateway
+from ouroboros.cli_interactive import Terminal
+from tests._terminal_gateway import Gateway, editor
 
 
-@asynccontextmanager
-async def editor(gateway, opening="Open another Project"):
-    chunks = []
+def _posts(gateway):
+    return [(path, body) for method, path, body in gateway.requests if method == "POST"]
 
-    class Output(DummyOutput):
-        def write_raw(self, data):
-            chunks.append(data)
 
-        write = write_raw
+@pytest.fixture
+def transcript(monkeypatch):
+    lines = []
+    say = Terminal.say
 
-    async def shown(words, repeat=1, *, after=0):
-        async def wait():
-            while "".join(chunks)[after:].count(words) < repeat:
-                await asyncio.sleep(0.01)
+    def capture(term, text, tone=""):
+        lines.append(text)
+        say(term, text, tone)
 
-        try:
-            await asyncio.wait_for(wait(), 5)
-        except asyncio.TimeoutError:
-            raise AssertionError(f"Missing {words!r}: {''.join(chunks)!r}") from None
-        return sum(map(len, chunks))
+    monkeypatch.setattr(Terminal, "say", capture)
+    return lines
 
-    with create_pipe_input() as keys, create_app_session(input=keys, output=Output()):
-        running = asyncio.create_task(_session(Client(gateway.url), ""))
-        try:
-            await shown(opening)
-            yield keys.send_text, shown
-            keys.send_text("\x03/exit\r")
-            assert await asyncio.wait_for(running, 5) == 0
-        finally:
-            if not running.done():
-                running.cancel()
-            await asyncio.gather(running, return_exceptions=True)
+
+def test_terminal_retries_unsaved_chat_only_on_explicit_request_with_original_id(transcript):
+    with Gateway() as gateway:
+        gateway.keep = False
+
+        async def run():
+            async with editor(gateway) as (send, shown):
+                send("1\r")
+                ready = await shown(" · Main.")
+                send("Needs explicit resend\r")
+                [sent] = await asyncio.to_thread(gateway.wait_for, lambda: gateway.frames)
+                gateway.drop()
+                reconnected = await shown("Reconnected to", after=ready)
+                assert gateway.frames == [sent]
+                await shown("Send not confirmed as saved. Check /again; nothing was resent.", after=ready)
+                send("/again\r")
+                prompt = await shown("Resend one unconfirmed message", after=reconnected)
+                assert len(gateway.frames) == 1
+                gateway.keep = True
+                send("1\r")
+                await asyncio.to_thread(gateway.wait_for, lambda: len(gateway.frames) == 2)
+                cmid = sent["client_message_id"]
+                await asyncio.to_thread(gateway.wait_for, lambda: any(row.get("client_message_id") == cmid
+                                                                    for row in gateway.history[1]))
+                gateway.push(gateway.live(gateway.row(1, "Resend checkpoint")))
+                checkpoint = await shown("Ouroboros: Resend checkpoint", after=prompt)
+                send("/again\r")
+                await shown("No unconfirmed send", after=checkpoint)
+                assert gateway.frames == [sent, sent]
+
+        asyncio.run(run())
+    assert sum("You: Needs explicit resend" in line for line in transcript) == 1
+
+
+def test_terminal_rechecks_and_applies_only_server_offered_control(transcript):
+    stop = {"action": "stop", "target": "worker", "scope": "single"}
+    with Gateway() as gateway:
+        selected = {"work_id": "episode", "name": "Writing", "room": "1", "live": True,
+                    "episode": {"task_id": "episode", "live": True}, "controls": [stop]}
+        other = {**selected, "room": "39", "name": "Hidden elsewhere", "work_id": "other"}
+        gateway.state["works"] = [selected, other]
+        gateway.replies["POST", "/api/tasks/worker/cancel"] = (202, {"ok": True, "cancel_state": "pending"})
+
+        async def run():
+            async with editor(gateway) as (send, shown):
+                send("1\r")
+                ready = await shown(" · Main.")
+                send("/actions\r")
+                await shown("Stop: Writing", after=ready)
+                send("1\r")
+                await shown("Writing? [y/N]", after=ready)
+                gateway.state["works"] = [{**selected, "controls": [{**stop, "target": "replacement"}]}, other]
+                send("y\r")
+                stale = await shown("no longer confirmed", after=ready)
+                assert _posts(gateway) == []
+                gateway.state["works"] = [selected, other]
+                send("/actions\r")
+                await shown("Stop: Writing", after=stale)
+                send("1\r")
+                await shown("Writing? [y/N]", after=stale)
+                send("y\r")
+                await shown("still stopping", after=stale)
+
+        asyncio.run(run())
+    assert not any("Hidden elsewhere" in line for line in transcript)
+    [(path, body)] = _posts(gateway)
+    assert path == "/api/tasks/worker/cancel" and body["cascade"] is False and body["stop_action_id"]
+
+
+def test_terminal_does_not_resend_panic_or_confirm_a_legacy_receipt(transcript):
+    with Gateway() as gateway:
+        gateway.panic_receipt = {"type": "panic_accepted"}
+
+        async def run():
+            async with editor(gateway) as (send, shown):
+                send("1\r")
+                ready = await shown(" · Main.")
+                send("/panic\r")
+                first = await shown("Panic was not confirmed", after=ready)
+                send("/panic\r")
+                await shown("Panic was already attempted", after=first)
+
+        asyncio.run(run())
+    assert [(f["type"], f.get("cmd")) for f in gateway.frames] == [("command", "/panic")]
+    assert _posts(gateway) == [] and not any("Panic accepted" in line for line in transcript)
 
 
 def test_draft_typed_during_health_read_survives_the_first_room_choice():

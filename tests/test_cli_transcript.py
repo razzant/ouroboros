@@ -37,6 +37,13 @@ class Transcript(Terminal):
         return 92
 
 
+def test_system_uses_terminal_foreground_without_losing_authorship_colors():
+    term = Transcript()
+    term.color = True
+    assert term._paint("System: check this", "system") == "\033[1mSystem: check this\033[0m"
+    assert term._paint("Words", "owner") != term._paint("Words", "mind")
+
+
 class Gateway:
     base_url = "http://fixture"
     local = False
@@ -164,6 +171,39 @@ def test_card_words_keep_their_attribution_without_fabricating_a_parent_or_hidin
     asyncio.run(walk())
 
 
+@pytest.mark.parametrize("room", [Room(), PROJECT], ids=["main", "project-copy"])
+@pytest.mark.parametrize("first", ["live", "saved"])
+def test_private_presence_report_shows_only_the_bound_source(client, room, first):
+    async def walk():
+        session, view = client(room)
+        source = {"task_id": "root", "binding_id": "place-1", "source_event_id": "letter-2",
+                  "label": "A private source\u202e", "url": "https://example.com/original"}
+        meta = {"system_type": "main_notice", "presence_contact": source,
+                "row_address": "row:1@2026-12-15T10:00:00Z#0123456789ab"}
+        live = outbound("A private report.", pos=25, also_rooms=[PROJECT.chat_id], **meta)
+        replay = saved("A private report.", pos=25, **meta)
+        if first == "live":
+            session.receive(live)
+            session.apply_history(view, page(replay), True)
+        else:
+            session.apply_history(view, page(replay), True)
+            session.receive(live)
+        session.apply_history(view, page(
+            saved("An unbound report.", pos=26, system_type="main_notice",
+                  presence_contact={**source, "task_id": "different", "label": "Wrong source"}),
+            saved("Another report.", pos=27, system_type="main_notice",
+                  presence_contact={**source, "label": "Another source", "url": "file:///must-not-render"}),
+        ), True)
+        await session.state_task
+        text = "".join(session.term.lines)
+        heading = "Private Presence source: A private source\\u202e · https://example.com/original"
+        assert text.count(heading) == text.count("Ouroboros: A private report.") == 1
+        assert "Private Presence source: Another source" in text and "must-not-render" not in text
+        assert "Wrong source" not in text and "Ouroboros: An unbound report." in text
+
+    asyncio.run(walk())
+
+
 @pytest.mark.parametrize("collision", [False, True])
 def test_physical_telegram_reply_arriving_during_the_first_read_owes_a_followup(client, collision):
     async def walk():
@@ -240,5 +280,69 @@ def test_history_refusal_never_exposes_a_colliding_reply_but_proven_project_deli
         assert "Wrong-room answer" not in lines and "Private partition words" not in lines
         assert "The Project's ordinary answer" in lines and "An explicit second appearance" in lines
         assert len(session.gateway.reads) == 2 and all(q["chat_id"] == str(PROJECT.chat_id) for q in session.gateway.reads)
+
+    asyncio.run(walk())
+
+
+@pytest.mark.parametrize("collision", [False, True], ids=["physical-owner-main", "selected-project"])
+def test_ambiguous_outbound_media_read_selected_history_once_per_batch(client, monkeypatch, collision):
+    from supervisor import message_bus
+
+    # Keep the real producer's frame and registry stamp seam, without persistence or connectors.
+    monkeypatch.setattr(message_bus, "DATA_DIR", None)
+    monkeypatch.setattr(message_bus, "log_chat", lambda *_a, **_k: None)
+    monkeypatch.setattr(message_bus, "_owner_id", lambda: 7)
+    monkeypatch.setattr(message_bus.LocalChatBridge, "_publish_turn", lambda *_: None)
+    number = PROJECT.chat_id if collision else 777
+
+    def reservation(_root, frame):
+        if collision:
+            frame["project_thread"] = True
+
+    monkeypatch.setattr(message_bus, "stamp_project_thread", reservation)
+    frames = []
+    bridge = message_bus.LocalChatBridge()
+    bridge._broadcast_fn = frames.append
+    bridge.send_photo(number, b"synthetic", caption="Photo caption", task_id="sender")
+    bridge.send_video(number, b"synthetic", caption="Video caption", task_id="sender")
+    bridge.send_document(number, b"synthetic", filename="picture.txt", caption="Document caption", task_id="sender")
+    bridge.send_links(number, [{"label": "Link label", "url": "https://example.invalid/report"}],
+                      title="Links caption", task_id="sender")
+    assert [f["type"] for f in frames] == ["photo", "video", "document", "links"]
+    assert all("logical_room_chat_id" not in f and "source" not in f for f in frames)
+
+    async def walk():
+        session, view = client(PROJECT) if collision else client()
+        view.after = "before"
+        started, release = asyncio.Event(), asyncio.Event()
+        media_rows = [saved(f.get("caption", f.get("title")), pos=i, msg_type=f["type"],
+                            actions=f.get("actions", [])) for i, f in enumerate(frames, 1)]
+
+        async def history(query):
+            if query["cursor"] == "before":
+                started.set()
+                await release.wait()
+                return page(*([] if collision else media_rows[:1]), after="middle")
+            assert query["cursor"] == "middle"
+            # Main receives the producer rows; a colliding physical number is not itself the server's proof.
+            return page(*([] if collision else media_rows[1:]), after="after")
+
+        session.gateway.history = history
+        session.receive(frames[0])
+        assert not session.term.lines and session.sync_task is not None
+        await asyncio.wait_for(started.wait(), 1)
+        first = session.sync_task
+        for frame in frames[1:]:
+            session.receive(frame)
+        assert not session.term.lines
+        release.set()
+        await asyncio.wait_for(first, 1)
+        assert session.sync_task is not first
+        await asyncio.wait_for(session.sync_task, 1)
+        text = "".join(session.term.lines)
+        for title in ("Photo caption", "Video caption", "Document caption", "Link label: https://example.invalid/report"):
+            assert text.count(title) == (0 if collision else 1)
+        assert [(q["chat_id"], q["cursor"], q["mode"]) for q in session.gateway.reads] == [
+            (str(view.chat), "before", "after"), (str(view.chat), "middle", "after")]
 
     asyncio.run(walk())

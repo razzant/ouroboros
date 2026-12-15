@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import os
 import re
@@ -66,6 +67,21 @@ class Gateway:
         frame = {key: value for key, value in row.items() if key not in {"text", "history_id", "history_position"}}
         return {**frame, "type": "chat", "content": row["text"], "stored_history_id": row["history_id"]}
 
+    def quiz(self, task, quiz_id, question, *, secret=False, publish=False):
+        block = {"quiz_id": quiz_id, "question": question, "options": [] if secret else ["Use two columns", "Use three"],
+                 "state": "open"}
+        if secret:
+            block["secret_request"] = {"plugin_name": "Example integration",
+                                       "fields": [{"id": "token", "setting_key": "EXAMPLE_TOKEN"}]}
+        self.tasks[task] = {"task_id": task, "question_rooms": {quiz_id: {"state": "known", "chat_id": 1}},
+                            "owner_quiz": {quiz_id: block}}
+        if publish:
+            self.push({"type": "quiz", "chat_id": 1, "task_id": task, **block})
+        else:
+            self.row(1, question, task_id=task, msg_type="quiz", system_type="quiz",
+                     quiz={key: value for key, value in block.items() if key != "question"})
+        return block
+
     async def _http(self, request: Request):
         method, path, query = request.method, request.url.path, request.query_params
         body = None
@@ -80,7 +96,8 @@ class Gateway:
             body = await request.json()
         self.requests.append((method, f"{path}?{query}" if query else path, body))
         if override := self.replies.get((method, path)):
-            status, result, *headers = override(body) if callable(override) else override
+            reply = override(body) if callable(override) else override
+            status, result, *headers = await reply if inspect.isawaitable(reply) else reply
             return JSONResponse(result, status_code=status, headers=headers[0] if headers else None)
         if path == "/api/chat/history":
             # The explicit gate lets the keyboard reach a blocked history read without sleeping in a test.
@@ -202,6 +219,56 @@ class Gateway:
                 return found
             time.sleep(0.02)
         raise AssertionError(f"Synthetic gateway: missing event; requests={self.requests!r}; frames={self.frames!r}")
+
+
+@contextlib.asynccontextmanager
+async def editor(gateway, opening="Open another Project"):
+    """Drive the real editor and session with piped keys, not another process or a real core."""
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    from ouroboros.cli_interactive import _session
+    from ouroboros.cli_interactive_wire import Gateway as Client
+
+    chunks = []
+
+    class Output(DummyOutput):
+        def write_raw(self, data):
+            chunks.append(data)
+
+        write = write_raw
+
+    async def shown(words, repeat=1, *, after=0):
+        async def wait():
+            while True:
+                tape, start = "".join(chunks), after
+                for _ in range(repeat):
+                    found = tape.find(words, start)
+                    if found < 0:
+                        break
+                    start = found + len(words)
+                else:
+                    return start
+                await asyncio.sleep(0.01)
+
+        try:
+            return await asyncio.wait_for(wait(), 5)
+        except asyncio.TimeoutError:
+            raise AssertionError(f"Missing {words!r}: {''.join(chunks)!r}") from None
+
+    with create_pipe_input() as keys, create_app_session(input=keys, output=Output()):
+        running = asyncio.create_task(_session(Client(gateway.url), ""))
+        try:
+            await shown(opening)
+            yield keys.send_text, shown
+            if not running.done():
+                keys.send_text("\x03/exit\r")
+            assert await asyncio.wait_for(running, 5) == 0
+        finally:
+            if not running.done():
+                running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
 
 
 def cli_environment(root: Path, url: str):

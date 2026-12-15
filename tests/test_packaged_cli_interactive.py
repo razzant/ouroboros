@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from ouroboros import cli, cli_rooms, packaged_cli
+from ouroboros import cli, cli_rooms, packaged_cli, platform_layer
 
 
 @pytest.fixture
@@ -62,6 +62,30 @@ def test_packaged_outer_entry_never_launches_on_behalf_of_interactive(bridge, mo
     assert packaged_cli.main(["interactive", "--start"]) == 0
     assert run.call_args.args[0].start is True  # outer parser did not remove the option or launch first
     packaged_cli._launch_desktop_app.assert_not_called()
+
+
+def test_interactive_start_detaches_the_linux_appimage(tmp_path, monkeypatch):
+    appimage = tmp_path / "Ouroboros.AppImage"
+    appimage.write_bytes(b"inert fixture")
+    mount = tmp_path / "mount"
+    runtime = packaged_cli.PackagedRuntime(mount / "usr/lib/ouroboros/_internal", tmp_path / "python", tmp_path,
+                                          tmp_path / "repo", tmp_path / "data", "fixture")
+    monkeypatch.setattr(packaged_cli, "resolve_packaged_runtime", lambda: runtime)
+    monkeypatch.setattr(packaged_cli, "IS_MACOS", False)
+    monkeypatch.setattr(packaged_cli, "IS_WINDOWS", False)
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", False)
+    monkeypatch.setenv("APPIMAGE", str(appimage))
+    monkeypatch.setenv("APPDIR", str(mount))
+    monkeypatch.setattr(packaged_cli, "appimage_extracts_and_runs", lambda: False)
+    spawn = Mock()
+    monkeypatch.setattr(packaged_cli.subprocess, "Popen", spawn)
+
+    packaged_cli.start_for_interactive()
+
+    spawn.assert_called_once()
+    assert spawn.call_args.args == ([str(appimage)],)
+    assert spawn.call_args.kwargs["cwd"] == str(appimage.parent)
+    assert spawn.call_args.kwargs.get("start_new_session") is True
 
 
 def test_packaged_inner_keeps_caller_distinct_from_managed_repo(tmp_path, monkeypatch):
