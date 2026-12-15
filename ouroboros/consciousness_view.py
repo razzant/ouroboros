@@ -707,9 +707,14 @@ def places_text(drive_root, views) -> str:
     """The places as my own map: each circle once with its whole words and its places under it, then the places in
     no circle. A place I put in a circle says so: there my human's words still restrict, but consent needs their
     placement. One author's exact note words print whole once (numbered where repeated); a repeat names that note."""
+    return format_wake_places(wake_place_lines(drive_root, views))
+
+
+def wake_place_lines(drive_root, views):
+    """Freeze the map before decorating each line of a rule with its speaker's label."""
     from ouroboros.places import PlaceError, place_owner_accounts
     if views is None:
-        return "unknown (place index unavailable)"
+        return ["unknown (place index unavailable)"]
     try:
         counted = place_owner_accounts(drive_root)  # one read: the accounts each place's connector account confirms
     except PlaceError:
@@ -725,17 +730,25 @@ def places_text(drive_root, views) -> str:
         if key:  # its words like a note's lines, with their author, once for every place in it
             circle = groups[key][0]["circle"]
             lines.append(f'circle {circle["name"]} [{key}]' + ("" if circle["text"] else ": no words yet"))
-            lines.extend(f'  words ({circle["text_author"]}): {line}' for line in circle["text"].splitlines())
+            lines.append(("  words (", circle["text_author"], "): ", circle["text"]))
         elif indent:
             lines.append("not in a circle:")
         for view in groups[key]:
-            lines.extend(indent + line for line in _place_lines(drive_root, view, counted, repeats, seen))
+            lines.extend(indent + line if isinstance(line, str) else (indent + line[0], *line[1:])
+                         for line in _place_lines(drive_root, view, counted, repeats, seen))
     if lines:
         lines.append("a place's rooms: configure_presence(action='inspect', place_id=<its id in brackets>)")
-    return "\n  ".join(lines) if lines else "none"
+    return lines
 
 
-def _place_lines(drive_root, view, counted, repeats, seen) -> list[str]:
+def format_wake_places(lines, mask=str) -> str:
+    """Mask complete speaker labels and rule bodies before adding repeated prefixes, never by parsing the display."""
+    return "\n  ".join(part for line in lines for part in (
+        [mask(line)] if isinstance(line, str) else
+        [line[0] + mask(line[1]) + line[2] + text for text in mask(line[3]).splitlines()])) or "none"
+
+
+def _place_lines(drive_root, view, counted, repeats, seen) -> list:
     from ouroboros.place_arrivals import recent_identity
     from ouroboros.places import OWNER_VOICE, OwnerAccount, owner_account_matches
     identity = recent_identity(drive_root, view["place_id"])
@@ -764,7 +777,7 @@ def _place_lines(drive_root, view, counted, repeats, seen) -> list[str]:
             continue
         seen[same] = f"note {number} on {here}"  # where it printed whole, for a later repeat to name
         tag = f" {number}" if repeats[same] > 1 else ""  # numbered on each line where another note repeats it
-        lines.extend(f'  note{tag} ({note["author"]}): {line}' for line in note["text"].splitlines())
+        lines.append((f"  note{tag} (", note["author"], "): ", note["text"]))
     return lines
 
 

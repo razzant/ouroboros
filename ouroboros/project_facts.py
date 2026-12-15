@@ -20,7 +20,7 @@ from __future__ import annotations
 import hashlib
 import pathlib
 import re
-from typing import Any, Dict
+from typing import Any, Dict, Iterable
 
 _SAFE = re.compile(r"[^a-zA-Z0-9_.-]")
 # A character a slug cannot carry: whitespace maps to "-" deterministically, so it
@@ -194,11 +194,23 @@ def open_project_for_folder(drive_root: Any, folder: str) -> Dict[str, Any]:
     there: a folder it may hide is not ``no_match``."""
     from ouroboros.projects_registry import list_projects
 
+    _absolute_folder(folder)
+    return folder_owner(list_projects(drive_root, strict=True, closed=False), folder)
+
+
+def _absolute_folder(folder: str) -> None:
     if not pathlib.PurePath(str(folder or "")).is_absolute():
         raise ValueError("workspace_path must be an absolute path")
+
+
+def folder_owner(projects: Iterable[Dict[str, Any]], folder: str) -> Dict[str, Any]:
+    """``open_project_for_folder``'s answer over rows a caller already read whole: the open Projects (``id``,
+    ``name``, ``chat_id``, ``working_dir``). The terminal client matches its caller's folder this way against the
+    list its server answered (``GET /api/projects?all=1`` with ``complete: true``, ``cli_rooms``)."""
+    _absolute_folder(folder)
     here = pathlib.PurePath(_normalized_workspace(folder))
     owners: Dict[Any, list] = {}
-    for project in list_projects(drive_root, strict=True, closed=False):
+    for project in projects:
         if working_dir := project.get("working_dir"):
             path = pathlib.PurePath(_normalized_workspace(working_dir))
             owners.setdefault(_folder_identity(path) or path, []).append(project)

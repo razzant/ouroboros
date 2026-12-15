@@ -219,6 +219,8 @@ def test_packaged_cli_normal_linux_relaunch_keeps_process_environment(tmp_path, 
     mounted_appdir.mkdir()
     monkeypatch.setenv("APPDIR", str(mounted_appdir))
     monkeypatch.delenv("APPIMAGE_EXTRACT_AND_RUN", raising=False)
+    for key in (*packaged_cli.TUPLE_KEYS, *packaged_cli.WORK_ROOT_KEYS):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(packaged_cli.os.path, "ismount", lambda _path: True)
     monkeypatch.setattr(
         packaged_cli.subprocess,
