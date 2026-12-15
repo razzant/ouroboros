@@ -802,12 +802,12 @@ class OuroborosAgent:
         )
         self._capture_mutation_baseline(task, task_metadata, ctx)  # before the rebind records the candidate in it
         body_candidate.restore(ctx)  # a retry, Resume or new worker authors the candidate this lineage owns
-        # Existing ToolContext stays the loop's carrier; these process-local
-        # references are not serialized state or a new routing authority.
+        from ouroboros.sleep_custody import remember_execution_project
+        remember_execution_project(ctx, task)
+        # The loop's ToolContext keeps these process-local references, never serialized state or routing authority.
         ctx.owner_message_admission_lock = self._owner_message_admission_lock
         ctx.owner_message_admission_agent = self
-        # The REAL attempt identity for attempt-scoped owner controls (hurry):
-        # task["_attempt"] — timeout_retry_from is NOT an attempt key.
+        # Attempt-scoped owner controls (hurry) use the carrier's identity, not timeout_retry_from.
         ctx.task_attempt = task.get("_attempt")
         from ouroboros.model_wait import current_model_wait
 

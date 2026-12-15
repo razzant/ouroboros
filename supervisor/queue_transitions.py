@@ -559,7 +559,7 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
     if expected_panic_hold_id and located_state is not None:
         panic_money = observe_panic_resume_money(q, located_state, result_root, task_id,
                                                   exact=exact, external=external)
-    with q._queue_lock, contextlib.ExitStack() as held:
+    with contextlib.ExitStack() as after_grant, q._queue_lock, contextlib.ExitStack() as held:
         task = next((item for item in q.PENDING if str(item.get("id") or "") == task_id), None)
         wake = bool((external or {}).get("wake_allowance"))
         refusal, locked_tree = held.enter_context(panic_selection_lock(q, task, expected_panic_hold_id, selected_by, wake=wake))
@@ -577,8 +577,8 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
             if task is not located or (task != located_state and not confirmed_during_resume_observation(
                     result_root, located_state, task, selected_by=selected_by)):
                 return {"ok": False, "error": "selection_authority_changed"}
-            return grant_exact_budget_resume(task, pause, selected_by=selected_by, external=external,
-                                             panic_only=bool(expected_panic_hold_id), panic_money=panic_money)
+            return grant_exact_budget_resume(task, pause, after_grant=after_grant, selected_by=selected_by,
+                                             external=external, panic_only=bool(expected_panic_hold_id), panic_money=panic_money)
         if expected_panic_hold_id and (refusal := panic_working_resume_refusal(q, task, result_root, task_id, panic_money)):
             return refusal
         if observation is not None:

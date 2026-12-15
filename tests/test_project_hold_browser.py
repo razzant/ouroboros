@@ -10,7 +10,10 @@ import threading
 
 import pytest
 
-from tests._shared import producer_evidence_dir
+from tests._shared import answer_projects, producer_evidence_dir
+from tests._work_projection_shared import state_fields
+from tests.test_header_question_a_browser import engine_ui as engine_ui, subscription_ui as subscription_ui
+from tests.test_one_work_placement import place, runtime as runtime
 from tests.test_project_admission_refusal_browser import (
     PROJECT, PROJECT_NAME, _open_project, _producers,
 )
@@ -195,3 +198,83 @@ def test_project_hold_reload_reconnect_and_automatic_same_id_recovery(
                 browser.close()
     finally:
         fixtures_mock_llm.HOLD_RELEASE.set()
+
+
+def test_moved_preparing_turn_shows_folder_wait_until_its_carrier_gets_it(engine_ui, runtime, tmp_path, monkeypatch):
+    """The Project work list says why its unstarted conversation turn waits and still offers Stop."""
+    from types import SimpleNamespace
+
+    from playwright.sync_api import expect
+
+    from ouroboros import project_placement as placement, projects_registry as registry
+    from supervisor import conversation_lane as lane, queue
+    from tests.test_subscription_setup_browser import PROFILE_FRAME
+
+    root, _, workers = runtime
+    monkeypatch.setattr(queue, "RUNNING", workers.RUNNING)  # as in init_queue_refs
+    monkeypatch.setattr(queue, "publish_queue_snapshot", queue.persist_queue_snapshot)
+    folder, offline = tmp_path / "field-notes", tmp_path / "offline"
+    folder.mkdir()
+    project = registry.create_project(root, PROJECT, name=PROJECT_NAME, working_dir=str(folder))
+    bind = registry.bind_task_to_project
+
+    def bind_then_disconnect(*args, **kwargs):
+        binding = bind(*args, **kwargs)
+        folder.rename(offline)
+        return binding
+
+    monkeypatch.setattr(registry, "bind_task_to_project", bind_then_disconnect)
+    turn_id = "project-folder-wait"
+    with queue._queue_lock:
+        meta = lane.admit_turn({"id": turn_id, "type": "task", "chat_id": 1, "_is_direct_chat": True,
+                               "title": "Summarize the field notes", "text": "Summarize the field notes."}, chat_id=1)
+    assert place(root, turn_id, PROJECT, workers)["status"] == "delivered"
+    bindings = {turn_id: {"chat_id": project["chat_id"], "project_id": PROJECT}}
+
+    def state():
+        fields = state_fields(root, bindings, question_details=False)
+        return {"sha": "", "supervisor_ready": True, "projects": [project], "task_bindings": bindings,
+                "project_chat_ids": [project["chat_id"]], "active_chat_activities_complete": True, **fields}
+
+    page = engine_ui["page"]
+    engine_ui["errors"].watch(page)  # a navigation can cancel the prior page's outstanding reads
+    page.route("**/api/state", lambda route: route.fulfill(json=state()))
+    page.route("**/api/projects*", lambda route: answer_projects(route, [project]))
+    page.route(f"**/api/tasks/{turn_id}", lambda route: route.fulfill(json={"task_id": turn_id, "status": "running"}))
+    page.route_web_socket("**/ws", lambda socket: socket.send(PROFILE_FRAME))
+    page.goto(engine_ui["url"] + "/")
+    trigger = page.locator("#project-panel .rw-trigger")
+    row = page.locator(f'.rw-row[data-id="{turn_id}"]')
+    wait = "Waiting for the Project folder"
+    engine = engine_ui["engine"]
+    evidence = producer_evidence_dir(tmp_path / "placement-wait" / engine, f"placement-wait-{engine}")
+    evidence.mkdir(parents=True, exist_ok=True)
+    for name in ("before", "reload"):
+        if name == "reload":
+            page.reload(wait_until="domcontentloaded")
+        _open_project(page)
+        expect(trigger.locator(".status-badge")).to_have_text("Waiting", timeout=15_000)
+        trigger.click()
+        expect(row.locator(".rw-secondary")).to_have_text(wait)
+        row.locator(".rw-more").click()
+        menu = page.locator("body > .task-control-menu")
+        expect(menu.locator('[data-task-control="stop_now"]')).to_be_visible()
+        expect(menu.locator('[data-task-control="resume"]')).to_have_count(0)
+        page.screenshot(path=str(evidence / f"{name}.png"), animations="disabled")
+        page.keyboard.press("Escape")
+
+    packets = []
+    carrier = SimpleNamespace(wid=9, in_q=SimpleNamespace(put=packets.append))
+    monkeypatch.setattr(lane, "ready_idle_carrier", lambda **_kw: carrier)
+    offline.rename(folder)
+    placement.retry_preparing_placement(root, workers.RUNNING, meta)
+    lane.dispatch_admitted_turn(meta)
+    [sent] = packets
+    assert (sent["id"], sent["workspace_root"]) == (turn_id, str(folder.resolve()))
+    page.evaluate("() => window.dispatchEvent(new Event('focus'))")
+    expect(trigger.locator(".status-badge")).to_have_text("Working", timeout=15_000)
+    if not row.is_visible():
+        trigger.click()
+    expect(row).to_be_visible()
+    expect(row).not_to_contain_text(wait)
+    page.screenshot(path=str(evidence / "recovered.png"), animations="disabled")

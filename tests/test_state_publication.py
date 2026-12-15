@@ -89,10 +89,10 @@ def _counting(monkeypatch, target, name):
 def _gated_production(monkeypatch):
     calls, gate, real = [], threading.Event(), gateway_state._state_snapshot
 
-    def gated(request, direct=None, checkout=None, authors=None):
+    def gated(request, **observed):
         calls.append(1)
         assert gate.wait(30), "the test never released the production"
-        return real(request, direct=direct, checkout=checkout, authors=authors)
+        return real(request, **observed)
 
     monkeypatch.setattr(gateway_state, "_state_snapshot", gated)
     return calls, gate
@@ -139,8 +139,8 @@ def test_panic_recovery_completeness_matches_census_and_response_readiness(servi
     serving.app.state.supervisor_ready_event = ready
     snapshot = gateway_state._state_snapshot
 
-    def changes_readiness(request, direct=None, checkout=None, authors=None):
-        payload = snapshot(request, direct=direct, checkout=checkout, authors=authors)
+    def changes_readiness(request, **observed):
+        payload = snapshot(request, **observed)
         if starts_ready:
             ready.clear()
         else:
@@ -485,9 +485,9 @@ def test_readers_who_meet_an_already_started_failed_read_share_one_later_check(s
     checks = _counting(monkeypatch, publication.Publisher, "refresh")
     real, productions, read, release = gateway_state._state_snapshot, [], threading.Event(), threading.Event()
 
-    def gated(request, direct=None, checkout=None, authors=None):
+    def gated(request, **observed):
         productions.append(request)
-        snapshot = real(request, direct=direct, checkout=checkout, authors=authors)
+        snapshot = real(request, **observed)
         if len(productions) == 1:
             read.set()  # the first flight has read, and a read failed
             assert release.wait(30), "the test never released the first production"
@@ -683,8 +683,8 @@ def test_a_settings_save_cannot_be_confirmed_by_an_older_shared_production(servi
     captured, release = threading.Event(), threading.Event()
     real, calls = gateway_state._state_snapshot, []
 
-    def gated(request, direct=None, checkout=None, authors=None):
-        snapshot = real(request, direct=direct, checkout=checkout, authors=authors)
+    def gated(request, **observed):
+        snapshot = real(request, **observed)
         calls.append(snapshot["computers"]["new_sessions"] == "vps")
         if len(calls) == 1:
             captured.set()
@@ -823,8 +823,8 @@ def test_readers_joining_after_a_park_deadline_share_one_later_check(serving, mo
     checks = _counting(monkeypatch, publication.Publisher, "refresh")
     real, read, release = gateway_state._state_snapshot, threading.Event(), threading.Event()
 
-    def gated(request, direct=None, checkout=None, authors=None):
-        snapshot = real(request, direct=direct, checkout=checkout, authors=authors)
+    def gated(request, **observed):
+        snapshot = real(request, **observed)
         if not read.is_set():
             read.set()
             assert release.wait(30), "the test never released the first publication"
@@ -907,7 +907,7 @@ def test_publication_reprobes_an_effective_child_root_after_it_changes(serving, 
     def fake_probe(_root, roots=frozenset(), **_kwargs):
         return (tuple(sorted(roots)), revision[0])
 
-    def produce(_direct, _checkout, _authors):
+    def produce(_direct, _checkout, _authors, _folder_waits):
         productions.append(1)
         return {"fields": {}, "task_bindings": {}, "roots": [child], "jobs": {}}
 
@@ -922,6 +922,55 @@ def test_publication_reprobes_an_effective_child_root_after_it_changes(serving, 
     revision[0] = 2
     held.refresh(produce)
     assert productions == [1, 1, 1]
+
+
+@pytest.mark.parametrize("changes_during_production", [False, True], ids=["steady", "aba"])
+def test_preparing_folder_wait_refreshes_state_without_a_queue_transition(serving, monkeypatch, changes_during_production):
+    from ouroboros.project_placement import _note_folder_wait
+    from ouroboros.workspace_admission import WorkspaceRootError
+    from supervisor.conversation_lane import LANE_CONVERSATION
+    from supervisor.queue_publication import queue_revision
+
+    tid = "preparing"
+    meta = {"task": {"id": tid, "type": "task", "root_task_id": tid, "chat_id": 1, "_is_direct_chat": True},
+            "lane": LANE_CONVERSATION, "worker_id": None, "attempt": 1}
+    serving.queue.RUNNING[tid] = meta
+
+    def read():
+        response = _get(serving.app)
+        [row] = [row for row in _payload(response)["active_chat_activities"] if row["activity_id"] == tid]
+        assert row["phase"] == "preparing"
+        return response.headers[publication.GENERATION_HEADER], (row.get("project_admission_hold") or {}).get("reason")
+
+    assert read()[1] is None
+    initial = read()
+    revision = queue_revision()
+    snapshot = gateway_state._state_snapshot
+
+    def without_folder_wait_between_probe_and_body(request, **observed):
+        with serving.queue._queue_lock:
+            before = meta.get("_placement_folder_wait")
+            _note_folder_wait(meta, ValueError("the next check did not reach the folder"))
+        try:
+            return snapshot(request, **observed)
+        finally:
+            if before:
+                with serving.queue._queue_lock:
+                    _note_folder_wait(meta, WorkspaceRootError("folder offline again"))
+
+    with serving.queue._queue_lock:
+        _note_folder_wait(meta, WorkspaceRootError("folder offline"))
+    with monkeypatch.context() as changed:
+        if changes_during_production:
+            changed.setattr(gateway_state, "_state_snapshot", without_folder_wait_between_probe_and_body)
+        waiting = read()
+    assert waiting[0] != initial[0] and waiting[1] == "project_folder_unavailable"
+    assert read() == waiting
+    with serving.queue._queue_lock:
+        _note_folder_wait(meta, ValueError("the next check did not reach the folder"))
+    cleared = read()
+    assert cleared[0] != waiting[0] and cleared[1] is None
+    assert read() == cleared and queue_revision() == revision
 
 
 def test_bindings_the_client_holds_are_not_sent_again(serving):

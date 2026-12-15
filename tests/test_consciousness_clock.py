@@ -251,7 +251,9 @@ def test_the_zone_is_dated_by_its_own_message_and_an_older_one_never_replaces_a_
     fact = _intake(monkeypatch, ctx, accepted("Europe/Berlin", "2026-11-21T09:30:00+00:00", "a930"))
     assert fact["zone"] == "Europe/Berlin" and fact["at"] == fact["message"]["ts"] == "2026-11-21T09:30:00+00:00"
     live = {clock.OWNER_ZONE_STATE_KEY: newer}
-    clock.note_owner_zone(live, {"client_surface": {"timezone": "Asia/Tokyo"}}, own=True,
-                          message={"chat_id": 1, "client_message_id": "c2"}, at="2026-11-21T10:00:00+00:00")
+    report, sent = clock.owner_zone_report("Asia/Tokyo", {"chat_id": 1, "client_message_id": "c2"},
+                                           "2026-11-21T10:00:00+00:00")
+    assert report is not None and sent is None
+    clock.note_owner_zone(live, report, sent)
     assert live[clock.OWNER_ZONE_STATE_KEY] == {"zone": "Asia/Tokyo", "at": "2026-11-21T10:00:00+00:00",
                                                 "message": {"chat_id": 1, "client_message_id": "c2"}}
