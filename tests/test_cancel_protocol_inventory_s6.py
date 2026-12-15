@@ -120,6 +120,9 @@ TERMINAL_WRITERS = {
     # Settlement's raw-QA carry arms only missing-evidence facts on the same
     # attempt; its locked projector returns the row's own status unchanged.
     ('ouroboros/history_retention.py::raw_evidence_custodied', 'current["status"]'): 'dynamic',
+    # Custody retries the failed memory export only. The locked projector
+    # requires the same CURRENT row and updates artifacts, not lifecycle.
+    ('ouroboros/history_retention.py::retry_recovery_memory_export', 'current["status"]'): 'dynamic',
     # #3048: a late PASS of an author's pending finish rewrites only the ended task's review and objective axes;
     # its locked projector returns the CURRENT truly terminal status unchanged and writes nothing on any other row.
     ('ouroboros/late_review_marks.py::resolve_pending_result_review', 'str(row["status"])'): 'dynamic',

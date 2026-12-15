@@ -731,7 +731,8 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
             if witness := _unsent(candidate):
                 unsubmitted = witness["unsubmitted"]
             from ouroboros.obligations import drive_started
-            drive_started(_pool().DRIVE_ROOT, candidate)
+            phase_generation = uuid.uuid4().hex
+            drive_started(_pool().DRIVE_ROOT, {**candidate, "_phase_generation": phase_generation})
             if app_stop_hold is None:
                 _mirror_assigned_running_status(candidate)
                 publish_mirror = None
@@ -777,7 +778,7 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
                     carry_at = time.time() if app_stop_hold is not None else None
                     launched = _settled_running_task({**candidate, **assignment_fields} if assignment_fields
                                                      else candidate, continuation, now=carry_at)
-                    launched["_phase_generation"] = uuid.uuid4().hex  # same-ID Resume can reuse its attempt and worker
+                    launched["_phase_generation"] = phase_generation  # same-ID Resume can reuse its attempt and worker
                     packet = without_folder_observations(launched)
                     packet.pop(_LAUNCH_CLAIM, None)
                     packet.pop("_placement_workspace_check", None)

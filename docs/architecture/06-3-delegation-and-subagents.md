@@ -104,9 +104,9 @@ At receipt `owner_relay` mails every live tree member; `delegate_interactions` f
 
 **Route health.** `subagents.route_health` serves dispatchers, nannies and reviewers; Doctor covers default credentials; engine pools own admission (`credential_pool_exhausted` at $0, healing only from reported `resetsAt`); checks cover disabled rows, capabilities, access, delegation markers, proven quota exhaustion and a `family/<key>` row's catalog declaration (`family_admission`: unread versus unsupported); catalogs offer Main without rows. A Live catalog's `local_engine` marks an API executor with a built-in route or saved engine identification (`model_concurrency.model_has_stated_local_engine`), never a capacity-only record. It does not name a supervisor, physical computer or start success. Fallback success never certifies a failed route; code/test failures never condemn providers.
 
-**Measurements.** `subagent_metrics` folds a bounded live journal suffix off-lock from its saved inode/offset and commits totals and cursor by CAS; cold history defers with unknown coverage. Wakes never block appends: a wake the held store refused leaves `OWED` (a pass takes it as `TAKEN`) and awaits the next publisher or explicit repair.
+**Measurements.** `subagent_metrics` folds a bounded live suffix off-lock from saved inode/offset; CAS commits cursor and totals. Cold coverage waits, unknown. Wakes never block appends: a busy store leaves `OWED` for the next publisher or repair (a pass claims `TAKEN`).
 
-`swarm_receipt.py`/`swarm_receipt_sources.py` publish finalization receipts (intervals, accounts, context pressure); `swarm_wait_facts.py` keeps selections. Overlap is not productivity, missing causal edges stay unknown (never summed lifetimes), live actors keep receipts provisional, and `finish_task.swarm_comparison` is the mind's; no thresholds or automatic choice.
+`swarm_receipt`/`swarm_receipt_sources` record intervals, accounts and context pressure; `swarm_wait_facts` records selections. Boot refreshes once at adoption or file publication; later facts still revise it. Live actors keep receipts provisional. Never sum lifetimes for missing causal links or equate overlap with productivity. The mind decides `finish_task.swarm_comparison`, without thresholds.
 
 #### Run shape and mutation authority
 
