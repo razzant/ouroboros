@@ -118,6 +118,7 @@ def _census(page, facts, label):
 def _manual_card(page, oracle, facts, task_id):
     waiting = facts["initial_wait"] = _wait(oracle, task_id)
     assert waiting["reason"] == "auth" and waiting["requires_owner_action"] is True
+    assert waiting["refusal_code"] == "api_key_auth"
     assert waiting["auto_continue"] is False and waiting["availability_observation"] == "unavailable"
     state = _census(page, facts, "manual_census")
     projected = next(row for row in state["main_attention"] if row["task_id"] == task_id)
@@ -247,7 +248,7 @@ def test_webkit_main_material_reader_then_model_wait_settings_entry(wait_clone, 
             expect(dialog).to_have_count(0)
             facts["reached"].append("Markdown reader read")
             expect(control.get_by_role("button", name="Sign in again", exact=True)).to_be_hidden()
-            control.get_by_role("button", name="Settings", exact=True).click()
+            control.get_by_role("button", name="Accounts", exact=True).click()
             expect(page.locator("#page-settings.active")).to_be_visible()
             assert waiting["connection"] == "openai-compatible"
             path = "accounts/key/openai-compatible"
