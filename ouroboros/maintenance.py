@@ -80,8 +80,8 @@ def _now() -> str:
 # ---- jobs ------------------------------------------------------------------------------------
 
 def _promotion_due(root: pathlib.Path, row: Dict[str, Any], facts: Dict[str, Any], child: bool) -> bool:
-    """A pending promotion member with no remembered refusal at its current row and body: a new
-    member, a transient failure, or a row that changed since (``source_retention.RetentionMemo``)."""
+    """Select by row signature and body epoch. The walk rechecks watched facts
+    (``child_promotion_retry.unchanged_unavailable_retry``)."""
     from ouroboros.source_retention import memo_epoch
 
     observed, epoch = row.get("observed") or {}, memo_epoch()

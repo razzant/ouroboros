@@ -13,7 +13,6 @@ import contextvars
 import errno
 import gzip
 import hashlib
-import heapq
 import json
 import os
 import pathlib
@@ -21,12 +20,12 @@ import shutil
 import sqlite3
 import uuid
 import zlib
-from collections import deque
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from functools import partial
 from typing import Any
 
 from ouroboros import evidence_packs as packs, store
+from ouroboros.evidence_part_cache import PackedPartReplay, PackedReadOrder
 from ouroboros.utils import file_identity
 
 _WALK = contextvars.ContextVar("immutable_source_retention", default=None)
@@ -407,19 +406,21 @@ class RetentionWalk:
     def __init__(self, parent, child, state):
         self.parent, self.child, self.state = pathlib.Path(parent), pathlib.Path(child), state
         self.nodes: dict[tuple, dict] = {}
-        self.queue = deque()
         self.discovering = False
         self.current_node = None
         # (sha256, kind) whose PARENT bytes this walk decoded and matched; canonical objects are immutable and
         # outlive it (a loose name goes only once a verified pack holds its bytes). Never child bytes, a
         # returned root, an index row or a failed check.
         self.parent_proven: set[tuple[str, str]] = set()
-        # An xz stream only reads forward, so packed members decode in ascending (pack, offset): N members cost one
-        # pass, not one rewind each. ``sweep`` is the current pass; what is discovered behind it waits for the next.
-        self.sweep: list[tuple] = []
-        self.next_sweep: list[tuple] = []
-        self.swept_to: tuple = ()
-        self.after_packed: deque = deque()  # loose blobs in queue order: a view's skeleton follows its packed parts
+        self.order = PackedReadOrder()
+        self._packed_replay = None  # witnesses, not decoded bytes, survive a second drain of this walk
+
+    @staticmethod
+    def _pack_identity(node):
+        task, ref = node["task_id"], node["ref"]
+        if node["kind"] == "source":
+            return {"task_id": task, "rel_path": ref["path"]}
+        return {"task_id": task, "sha256": ref["sha256"], "kind": ref["kind"]}
 
     def _position(self, node):
         """The ``(pack, offset)`` this node decodes first, ``()`` when a loose copy answers. The parent is asked first:
@@ -427,12 +428,13 @@ class RetentionWalk:
         producer. Only an ordering hint: ``_read_source`` still resolves and verifies. A root that cannot answer now
         (``read_position`` never waits for a catalog) leaves the question to the next one; when none answers, the node
         keeps its queue order."""
-        ref, kind = node["ref"], node["kind"]
+        try:
+            identity = self._pack_identity(node)
+        except (KeyError, TypeError):
+            return ()
         for root in dict.fromkeys((self.parent, self.child)):
             try:
-                position = (packs.read_position(root, task_id=node["task_id"], rel_path=ref["path"]) if kind == "source"
-                            else packs.read_position(root, sha256=ref["sha256"], kind=ref["kind"],
-                                                     task_id=node["task_id"]))
+                position = packs.read_position(root, **identity)
             except (OSError, ValueError, KeyError, TypeError):
                 continue
             if position is not None:
@@ -463,30 +465,6 @@ class RetentionWalk:
                     pass  # the read below names what this container cannot answer
             return root / "observability" / "blobs" / f"{ref['sha256']}.{ref['kind']}.gz", False
 
-    def _next_node(self):
-        """``(node, position)``: manifests and loose sources in queue order, packed members ascending, loose blobs
-        last."""
-        while self.queue:
-            node = self.queue.popleft()
-            position = () if node["kind"] == "manifest" else self._position(node)
-            if position:
-                entry = (position, len(self.nodes), id(node), node)
-                if position >= self.swept_to:
-                    heapq.heappush(self.sweep, entry)
-                else:
-                    self.next_sweep.append(entry)
-            elif node["kind"] == "blob":
-                self.after_packed.append(node)
-            else:
-                return node, ()
-        if not self.sweep and self.next_sweep:
-            self.sweep, self.next_sweep, self.swept_to = self.next_sweep, [], ()
-            heapq.heapify(self.sweep)
-        if self.sweep:
-            self.swept_to, _, _, node = heapq.heappop(self.sweep)
-            return node, self.swept_to
-        return (self.after_packed.popleft(), ()) if self.after_packed else (None, ())
-
     def reference(self, ref, task_id, carrier="metadata", *, first=False):
         from ouroboros import observability as obs
 
@@ -501,7 +479,7 @@ class RetentionWalk:
             node = {"ref": dict(ref), "task_id": task_id, "carrier": carrier, "kind": kind,
                     "key": key, "dependencies": set()}
             self.nodes[key] = node
-            (self.queue.appendleft if first else self.queue.append)(node)
+            self.order.enqueue(node, first=first)
         if self.current_node is not None:
             self.current_node["dependencies"].add(node["key"])
         if self.discovering or kind == "source":
@@ -537,8 +515,9 @@ class RetentionWalk:
             try:
                 # Bytes and placement come from the SAME root, so a corrupt canonical copy is
                 # repaired from the child placement instead of being read through it.
-                return (packs.blob_bytes(pathlib.Path(*path.parts[:-3]), {**ref, "path": ""}, task_id=task),
-                        path), root
+                raw = packs.blob_bytes(pathlib.Path(*path.parts[:-3]), {**ref, "path": ""}, task_id=task,
+                                       _part="record" if node["carrier"] == "response_ref" else "")
+                return (raw, path), root
             except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, EOFError, zlib.error) as exc:
                 failures.append(exc)
 
@@ -635,8 +614,9 @@ class RetentionWalk:
             # A probe never waits: a catalog that cannot answer now proves nothing, so the bytes are carried and
             # read back from the parent.
             with packs.part_cache_scope(), store.acquisition_budget(0):
-                whole = packs.blob_bytes(self.parent, {**ref, "path": ""}, task_id=task)
-                if carrier == "response_ref" and ref["kind"] == "json":  # the parent's own part, for the views after it
+                part = carrier == "response_ref" and ref["kind"] == "json"
+                whole = packs.blob_bytes(self.parent, {**ref, "path": ""}, task_id=task, _part="record" if part else "")
+                if part:  # the parent's own part, for the views after it
                     packs.remember_part(self.parent, ref["sha256"], whole)
                 return whole == raw
 
@@ -727,8 +707,11 @@ class RetentionWalk:
             part = {"sha256": digest, "kind": "json", "encoding": "gzip"}
             try:
                 with store.acquisition_budget(0):  # a probe never waits: what it cannot prove now is carried
-                    packs.blob_bytes(self.parent, part, expected_kind="json", task_id=task)
-                self.parent_proven.add((digest, "json"))
+                    refilled = []
+                    packs.blob_bytes(self.parent, part, expected_kind="json", task_id=task, _part="check",
+                                     _witness_reused=refilled)
+                if not refilled:
+                    self.parent_proven.add((digest, "json"))
                 continue  # the parent already holds it
             except (OSError, sqlite3.Error, ValueError, EOFError, zlib.error):
                 pass
@@ -836,7 +819,12 @@ class RetentionWalk:
         return result
 
     def drain(self):
-        with packs.part_cache_scope(packed_only=True):  # bounded: later views reuse the parts the sweep decoded
+        if self._packed_replay is None and self.order.pending:
+            _check_open()
+            with suppress(OSError):
+                if packs.packs_dir(self.parent).is_dir():
+                    self._packed_replay = PackedPartReplay(self.parent, self.child)
+        with packs.part_cache_scope(packed_only=True, replay=self._packed_replay):
             self._drain()
 
     def _owe(self, node, exc):
@@ -861,9 +849,19 @@ class RetentionWalk:
         from ouroboros.task_custody import PublicationClosed
 
         held = None  # (member, node, data): one member, for the carriers that name it: they sort adjacently
-        while self.queue or self.sweep or self.next_sweep or self.after_packed:
-            _check_open()  # before each node, as when this loop ran over the queue alone; an empty drain asks nothing
-            node, position = self._next_node()  # never None while the loop's condition holds
+        def hints(loose):
+            largest = self.order.largest_demand(packs.packs_dir(self.parent), _check_open)
+            yield from packs.loose_view_part_hints(self.parent, loose, self.parent_proven,
+                                                  demand=largest, identity=self._pack_identity, check_open=_check_open)
+
+        self.order.hinted = False
+        while self.order.pending:
+            _check_open()
+            node, position = self.order.take(self._position, hints)
+            if callable(node):
+                held = None
+                node()  # warm only; no promotion, discovery or failure fact
+                continue
             member = (node["kind"], position) if position else None
             try:
                 if held and held[0] == member and _vouches(held[1], held[2], node):
@@ -970,9 +968,11 @@ def retention_walk(parent, child, state):
     from ouroboros import observability as obs
 
     memo = obs._PROMOTION_MEMO.get()
-    key = ("retention_walk", str(parent), str(child), id(state))
+    key = ("retention_walk", str(parent), str(child))
     walk = memo.get(key) if memo is not None else None
-    if walk is None:
+    if walk is None or walk.state is not state:
+        # A changed publication basis creates new facts for the same pair. Don't keep its obsolete graph or
+        # pack witnesses alive alongside the new walk in the surrounding copy/retry memo.
         walk = RetentionWalk(parent, child, state)
         if memo is not None:
             memo[key] = walk

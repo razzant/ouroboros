@@ -4,9 +4,13 @@ from __future__ import annotations
 import hashlib
 import io
 import lzma
+import os
 import pathlib
 import threading
 from bisect import bisect_right
+from contextlib import suppress
+
+from ouroboros.utils import file_identity
 
 READ_CHUNK = 1 << 20
 FRAME_KEY = "xz_frames"
@@ -56,8 +60,8 @@ def read_from(stream, offset, size, sink, name):
 class _FrameFile(io.BufferedReader):
     """Expose the compressed frame start as byte zero, including on decoder rewinds."""
 
-    def __init__(self, path, start):
-        super().__init__(open(path, "rb", buffering=0))
+    def __init__(self, raw, start):
+        super().__init__(raw)
         self.start = start
 
     def seek(self, offset, whence=io.SEEK_SET):
@@ -72,9 +76,13 @@ class _FrameFile(io.BufferedReader):
 class _Cursor:
     """One decoder and its owned file, interpreted relative to a raw origin."""
 
-    def __init__(self, path, frame):
+    def __init__(self, path, frame, opener=None):
         self.frame = frame
-        self.file = _FrameFile(path, frame[1]) if frame != ORIGIN else open(path, "rb")
+        if opener is None:
+            self.file = (_FrameFile(open(path, "rb", buffering=0), frame[1]) if frame != ORIGIN else open(path, "rb"))
+        else:
+            opened = opener()
+            self.file = _FrameFile(opened.detach(), frame[1]) if frame != ORIGIN else opened
         try:
             self.file.seek(0)
             self.stream = lzma.LZMAFile(self.file, "rb")
@@ -121,16 +129,27 @@ class PackReader:
     def read_at(self, offset, size, sink, *, frame=ORIGIN):
         self._read(offset, frame, lambda stream, start: read_from(stream, start, size, sink, self.path.name))
 
-    def read_verified(self, offset, size, sha256, *, frame=ORIGIN):
-        return self._read(offset, frame,
-                          lambda stream, start: verified_bytes(stream, start, size, sha256, self.path.name),
-                          retry=True)
+    def read_verified(self, offset, size, sha256, *, frame=ORIGIN, witnessed=None, opener=None):
+        def read(stream, start):
+            # Sample the decoder's descriptor, not another file the pathname might name. A changing file
+            # may still yield valid bytes, but does not lend its placement to another read.
+            before = None
+            if witnessed is not None:
+                with suppress(OSError):
+                    before = file_identity(os.fstat(stream.fileno()))
+            raw = verified_bytes(stream, start, size, sha256, self.path.name)
+            if before is not None:
+                with suppress(OSError):
+                    if before == self._identity == file_identity(os.fstat(stream.fileno())):
+                        witnessed(before)
+            return raw
 
-    def _read(self, offset, frame, consume, *, retry=False):
+        return self._read(offset, frame, read, retry=True, opener=opener)
+
+    def _read(self, offset, frame, consume, *, retry=False, opener=None):
         with self._lock:
             try:
-                info = self.path.stat()
-                identity = (info.st_ino, info.st_dev, info.st_size, info.st_mtime_ns)
+                identity = file_identity(self.path.stat())
                 cursor = self._stream
                 if cursor is not None and (cursor.file.closed or identity != self._identity):
                     self._close()
@@ -143,7 +162,7 @@ class PackReader:
                 if cursor is None or position < frame[0] or (
                         cursor.frame != frame and (position > offset or position == frame[0])):
                     self._close()
-                    self._stream = cursor = _Cursor(self.path, frame)
+                    self._stream = cursor = _Cursor(self.path, frame, opener)
                     self._identity = identity
                 try:
                     return consume(cursor.stream, offset - cursor.frame[0])
@@ -152,7 +171,7 @@ class PackReader:
                         raise
                 # Drop the failed verification's traceback before decoding again, still under the lock.
                 self._close()
-                self._stream = cursor = _Cursor(self.path, ORIGIN)
+                self._stream = cursor = _Cursor(self.path, ORIGIN, opener)
                 return consume(cursor.stream, offset)
             except Exception:
                 self._close()
