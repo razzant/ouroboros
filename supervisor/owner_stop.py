@@ -331,6 +331,7 @@ def orchestrate_graceful_stop(q: Any, task_id: str, intent: Dict[str, Any], *, n
             q,
             task_id,
             exclude_task_ids={task_id, physical_task_id},
+            episode=(physical_task_id, owner_stop_control_id(intent)),
         )
     with q._queue_lock:
         running_meta = (
@@ -382,6 +383,7 @@ _PRESENCE_ARMED: set = set()  # controls this process wrote to Presence turns: o
 
 def _settle_descendants_hard(
     q: Any, task_id: str, *, exclude_task_ids: set[str] | None = None,
+    episode: tuple[str, str] | None = None,
 ) -> bool:
     """Q6=A: live descendants are hard-stopped deepest-first, zero paid turns.
 
@@ -389,20 +391,27 @@ def _settle_descendants_hard(
     descendant gets its own durable intent and custody teardown, per-task
     delivery suppressed (the tree's story is the root's finalization or, on
     expiry, the one cascade summary). Idempotent: a settled subtree yields an
-    empty sweep. The root id is fenced FIRST so late descendant admission is
-    refused while the root finalizes (§12.2 item 3).
+    empty sweep. The sweep fences admission and captures the live tree under
+    one queue lock. Timeout ancestry on occupied rows can only delay the final turn.
     """
+    from supervisor.queue_timeouts import TIMEOUT_WAIT_ANCESTORS
     from supervisor.task_lifecycle import (
-        CANCELLED_ROOT_FENCES,
         _cancel_subtree_sweep,
         _live_descendants_locked,
-        _prune_cancellation_fences,
+        _live_tasks_locked,
     )
+    from supervisor.worker_assignment import pending_launch_claims
+    from supervisor.worker_pool_lifecycle import ending_rows
 
     excluded = set(exclude_task_ids or {task_id})
+    retained: set[str] = set()
     with q._queue_lock:
-        CANCELLED_ROOT_FENCES[task_id] = utc_now_iso()
-        _prune_cancellation_fences(protected={task_id})
+        meta = q.RUNNING.get(episode[0]) if episode else None
+        if isinstance(meta, dict):
+            # Only this current physical row and this Stop may inherit evidence from an earlier pass.
+            previous, members = meta.get("_owner_stop_unsettled", ("", ()))
+            if previous == episode[1]:
+                retained.update(members)
     try:
         settled = set(excluded)
         # Reuse the ordinary cascade's bounded re-sweep shape.  The root and
@@ -410,7 +419,7 @@ def _settle_descendants_hard(
         # pass, so every other live node is hard-stopped deepest-first.
         for _sweep in range(4):
             _cancelled, outcomes = _cancel_subtree_sweep(
-                q, task_id, settled,
+                q, task_id, settled, observed_descendants=retained,
             )
             settled.update(
                 child_id
@@ -420,16 +429,33 @@ def _settle_descendants_hard(
             if not outcomes:
                 break
         with q._queue_lock:
-            remaining = {
-                str(row.get("task_id") or "")
-                for row in _live_descendants_locked(q, task_id)
-                if str(row.get("task_id") or "") not in excluded
-            }
-        if remaining:
+            # Earlier sweeps proved ancestry while the bridge still existed. Keep their observed members
+            # only while the current queue or ending slots hold them. Never use these ids to drive custody:
+            # the child's own durable Stop (even a pre-existing one) remains the watchdog's authority.
+            if retained:
+                live, _ending = _live_tasks_locked(q)
+                retained.intersection_update(live)
+            retained.update(row["task_id"] for row in _live_descendants_locked(q, task_id))
+            retained.difference_update(excluded)
+            if isinstance(meta, dict) and q.RUNNING.get(episode[0]) is meta:
+                if retained:
+                    meta["_owner_stop_unsettled"] = (episode[1], tuple(retained))
+                else:
+                    meta.pop("_owner_stop_unsettled", None)
+            if not retained:
+                # Read both physical phases, including an ending row shadowed by a newer RUNNING attempt.
+                # These links select no fence, intent or stop, and are never saved on the Wrap up episode.
+                retained = {child_id for row in (*q.RUNNING.values(), *ending_rows())
+                            if isinstance(row, dict) and task_id in row.get(TIMEOUT_WAIT_ANCESTORS, ())
+                            and (child_id := str(row["task"].get("id") or "")) and child_id not in excluded}
+                # A still-pending exact reservation either gives the witness to its occupied row or drops it.
+                retained.update(child_id for child_id, _, claim in pending_launch_claims(q.PENDING)
+                                if child_id not in excluded and task_id in claim.get(TIMEOUT_WAIT_ANCESTORS, ()))
+        if retained:
             log.warning(
                 "owner-stop descendants remain live for %s: %s",
                 task_id,
-                sorted(remaining),
+                sorted(retained),
             )
             return False
         return True

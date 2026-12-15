@@ -13,6 +13,65 @@ from ouroboros.control_actor import control_actor, resume_author
 from ouroboros.utils import utc_now_iso
 
 
+def project_prestart_phase(task):
+    """The possible handoff a fresh Project row names, not evidence of its return."""
+    from ouroboros.owner_wait import fresh_input
+
+    phase = task.get("_phase_generation")
+    return phase if (isinstance(phase, str) and task.get("project_id") and not task.get("_is_direct_chat")
+                     and not task.get("_presence_turn") and task.get("admitted_dispatch") == "possible"
+                     and type(task.get("_attempt")) is int and fresh_input(task)) else ""
+
+
+def bind_project_prestart(task, pause, phase):
+    """A validated no-body park (live or held) names only the handoff that returned it."""
+    # The match is supervisor evidence, not a field the event may supply.
+    if "admitted_dispatch_mark" in pause:
+        pause = {key: value for key, value in pause.items() if key != "admitted_dispatch_mark"}
+    if pause.get("before_task_start") is True and (mark := project_prestart_phase(task)) and mark == phase:
+        return {**pause, "admitted_dispatch_mark": mark}
+    return pause
+
+
+def matches_prestart_dispatch(stored, proof):
+    """No newer Project handoff or recorded body start has displaced this return."""
+    mark = proof.get("admitted_dispatch_mark")
+    attempt, observed = stored.get("admitted_dispatch_attempt"), stored.get("task_attempt")
+    return (isinstance(mark, str) and bool(mark) and stored.get("admitted_dispatch_mark") == mark
+            and stored.get("admitted_dispatch") == "possible" and type(attempt) is int and attempt == 1
+            and not stored.get("started_at")
+            and ("task_attempt" not in stored or type(observed) is int and observed == 1))
+
+
+def prestart_park_proof(task, stored, phase):
+    """Select the still-current parked result (or its copy in a later hold/Resume)."""
+    from ouroboros.task_results import STATUS_SCHEDULED
+    from supervisor.park_confirmation import prestart_evidence
+    from supervisor.task_admission import PRESTART_PROOF
+
+    if stored.get("status") != STATUS_SCHEDULED or stored.get("started_at") or (
+            stored.get("admission_outcome") == "never_admitted"):
+        return {}
+    if not phase and (stored.get("task_attempt") is not None or "admitted_dispatch" in stored
+                      or "admitted_dispatch_attempt" in stored):
+        return {}  # the legacy unmarked direct turn still needs its original proof
+    limit = stored.get("resource_limit")
+    if not isinstance(limit, dict):
+        return {}
+    keys = ("before_task_start", "cause", "task_attempt", "replay_safe", "physical_calls")
+    for proof in (limit, limit.get(PRESTART_PROOF)):
+        if (isinstance(proof, dict) and proof.get("before_task_start") is True and proof.get("cause") == "owner_pause"
+                and proof.get("task_attempt") == 1 and proof.get("replay_safe") is True
+                and proof.get("physical_calls") == 0):
+            if phase:
+                if (proof.get("admitted_dispatch_mark") != phase or not matches_prestart_dispatch(stored, proof)
+                        or not prestart_evidence(task, proof, 1)):
+                    continue
+                return {key: proof[key] for key in (*keys, "admitted_dispatch_mark", "execution_consumed_sec", "fence_id")}
+            return {key: proof[key] for key in keys}
+    return {}
+
+
 def _has_resume_choices(blockers, *, allow_starts):
     from ouroboros.work_stop import acceptable_unknown
 
@@ -166,6 +225,10 @@ def _resume_unstarted_owner_paused_root(q: Any, task: Dict[str, Any], fence: Dic
     predecessor = str(((task.get("metadata") or {}).get("continuation") or {}).get("predecessor_task_id") or "")
     admitted = "owner_pause_blockers" in observation
     safe, error = observation["safe"], observation["unsafe_error"]
+    pause = task.get("_budget_pause") or {}
+    if (pause.get("before_task_start") is True and task.get("project_id") and not task.get("_is_direct_chat")
+            and task.get("admitted_dispatch") == "possible" and not observation.get("prestart_proof")):
+        return unsafe_replay_response({"unsafe_error": "dispatch_outcome_unknown", "refusal_basis": "dispatch_unconfirmed"})
     if not safe and not admitted:
         return unsafe_replay_response(observation)
     refused = error if not safe and "_working_recovery" in task else ""
@@ -234,6 +297,8 @@ def _resume_unstarted_owner_paused_root(q: Any, task: Dict[str, Any], fence: Dic
         q.BUDGET_ROOT_FENCES.pop(root_id, None)
         task.pop("_budget_pause", None)
         task.pop(BUDGET_HOLD_KEY, None)
+        if safe and pause.get("before_task_start") is True and task.get("_presence_turn"):
+            task["budget_resumed_at"] = grant["granted_at"]  # the moved turn's first-attempt carrier reads this
         clear_refusal(task)
         if refused:  # rollback restores the row: the refusal stands only with this published Resume
             refuse_continuation(task, stop_record(refused, held_at=utc_now_iso(), by=control_actor(),

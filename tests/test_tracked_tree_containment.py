@@ -747,8 +747,15 @@ def test_windows_a_tracked_child_is_born_suspended_into_its_own_job_then_resumed
     assert windows.closed == ["job"], "its Job handle closes with its Popen"
 
 
+@pytest.mark.parametrize("worker", [False, True], ids=["server", "gated-worker"])
 @pytest.mark.parametrize("failure", ["no Job", "assignment refused"])
-def test_windows_a_child_without_its_own_job_still_runs_and_its_tree_stays_unknown(windows, monkeypatch, failure):
+def test_windows_a_child_without_its_own_job_still_runs_and_its_tree_stays_unknown(windows, monkeypatch, failure,
+                                                                                  worker):
+    """Inside a gated worker as anywhere: its strict Job, refusing breakaway, holds such a child and ends it with
+    the worker, so its start is not refused there either."""
+    from ouroboros import platform_process_target
+
+    monkeypatch.setattr(platform_process_target, "_ENTERED", ["pipe"] if worker else [])
     windows.no_job = failure == "no Job"
     windows.refuse.add(9200)
     child = _born(monkeypatch, windows, 9200)

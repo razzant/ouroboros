@@ -469,7 +469,7 @@ ouroboros/ — agent core and shared runtime (§6)
   harness_maintenance.py — vendor maintenance, Connect install (§6)
   process_containment.py, process_lifeline.py, process_overload.py, command_memory.py — token/Job custody, POSIX guardian, pressure stop (§9; DEV §9), Linux cgroup memory
   process_scope.py, process_census.py — work scopes; kernel-state readers (§9)
-  process_custody.py, launch_custody.py — `spawn_supervised`, ledger, `retained_purposes`; kept-service list/Stop, measured identity/exit (§9)
+  process_custody.py, launch_custody.py, worker_starts.py — `spawn_supervised`, ledger, `retained_purposes`; kept-service list/Stop, Windows workers' server starts, measured identity/exit (§9)
   owned_shutdown.py — ownership set, bounded exit stop, next-start retry, `state/shutdown_entry.json` (§9)
   contracts/ — Frozen ABI package (§11.1)
     tool_context.py — ToolContextProtocol

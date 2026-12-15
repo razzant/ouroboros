@@ -585,14 +585,14 @@ def task_hold(data_root: Any, task_id: str, live: Any) -> str:
 
 def snapshot_probe(data_root: Any, *, reads: Any) -> Callable[[str], Optional[bool]]:
     """A trash pass has no supervisor maps. Only a fresh published census proves absence."""
+    from ouroboros.task_reads import queue_custody_ids
     from ouroboros.task_status import _snapshot_is_stale
 
     try:
         snapshot = reads.queue_snapshot(data_root)
         if snapshot.get("_snapshot_missing") or snapshot.get("_snapshot_invalid"):
             return lambda _task: None
-        members = {str(row.get("id") or row.get("task_id") or (row.get("task") or {}).get("id") or "")
-                   for lane in ("running", "pending") for row in snapshot.get(lane) or () if isinstance(row, dict)}
+        members = queue_custody_ids(snapshot, "running", "pending", "ending")
     except Exception:
         return lambda _task: None
     return lambda task: None if _snapshot_is_stale(snapshot) else task in members

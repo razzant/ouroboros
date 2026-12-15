@@ -646,12 +646,8 @@ def _quiesce_repo_writers(reason: str) -> list[str]:
 def _stop_repo_writers(reason: str) -> list[str]:
     """Close new writers, drain in-process turns, then prove the pool stopped."""
     from supervisor.git_ops import DRIVE_ROOT
-    from supervisor.workers import (
-        close_repo_writer_admission,
-        drain_repo_writers,
-        kill_workers_for_update,
-        open_repo_writer_admission,
-    )
+    from supervisor.workers import (close_repo_writer_admission, drain_repo_writers, kill_workers_for_update,
+                                    open_repo_writer_admission)
 
     close_repo_writer_admission(f"managed_update:{reason}")
     update_progress.advance("draining_writers")
@@ -727,8 +723,10 @@ def _stop_repo_writers(reason: str) -> list[str]:
     ]
     try:
         from ouroboros.process_custody import quiesce_custodied_services
+        from ouroboros.worker_starts import fence_kept_starts
 
-        _custody_ok, custody_blockers = quiesce_custodied_services(DRIVE_ROOT)
+        # A gated Windows server's kept services first: each accepted start answered, then their Job ended whole.
+        custody_blockers = fence_kept_starts() + quiesce_custodied_services(DRIVE_ROOT)[1]
     except Exception as exc:
         custody_blockers = [f"custody_ledger:{type(exc).__name__}: {exc}"]
     blockers = [f"service:{label}" for label in failed] + custody_blockers
@@ -749,10 +747,10 @@ def _fence_failure(blockers: list[str], stash_note: str = "") -> JSONResponse:
             "stays paused until you resume it, and a review that is already running can still block the request."
         )
     else:
-        error = (
-            "Could not prove every repository writer stopped. The repository was not "
-            "changed, but runtime shutdown may be incomplete."
-        )
+        from ouroboros.launch_custody import kept_service_help
+
+        error = ("Could not prove every repository writer stopped. The repository was not changed, but runtime "
+                 "shutdown may be incomplete." + kept_service_help(blockers))
     return JSONResponse(
         {
             "error": error,

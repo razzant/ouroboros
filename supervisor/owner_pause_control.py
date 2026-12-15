@@ -110,6 +110,7 @@ def _late_work(q: Any, task_id: str) -> Tuple[Optional[Dict[str, Any]], bool, st
     """
     from ouroboros.owner_pause import answered_phase_work
     from ouroboros.task_results import load_task_result
+    from supervisor.worker_pool_lifecycle import occupied_rows
 
     try:
         row = load_task_result(q.DRIVE_ROOT, task_id, strict=True) or {}
@@ -121,9 +122,9 @@ def _late_work(q: Any, task_id: str) -> Tuple[Optional[Dict[str, Any]], bool, st
         upkeep, live_review = answered_phase_work(q.DRIVE_ROOT, task_id, row)
     except Exception:
         return None, False, ""
-    with q._queue_lock:
-        descendants = any(str(task.get("root_task_id") or "") == task_id and task.get("id") != task_id
-                          for task in [*q.PENDING, *(m.get("task") or {} for m in q.RUNNING.values())])
+    with q._queue_lock:  # an ending descendant (``occupied_rows``) is late work until its reaper proves the end
+        descendants = any(str(task.get("root_task_id") or "") == task_id and task.get("id") != task_id for task in
+                          [*q.PENDING, *(m.get("task") or {} for m in occupied_rows(q.RUNNING).values())])
     late = descendants or live_review or _ended_tail(q, task_id, row)
     if late or upkeep:
         return {**row, "id": task_id}, late, ""
@@ -161,19 +162,25 @@ def _late_work_settled(root_drive: Any, root_task_id: str) -> bool:
         return False
 
 
-def _running_members_locked(q: Any, root_task_id: str) -> List[Tuple[str, Dict[str, Any]]]:
-    members = []
-    for task_id, meta in q.RUNNING.items():
+def _members_locked(q: Any, roots: Iterable[str]) -> Dict[str, List[Tuple[str, Dict[str, Any]]]]:
+    """Under Q: each root's members a process holds, ``(task_id, meta)`` (``occupied_rows``). An ending row, even over a
+    RUNNING attempt of its id, reads running and never warm until its reaper proves the end: meta ``{"task": ...}``."""
+    from supervisor.worker_pool_lifecycle import occupied_rows
+
+    members: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {str(root): [] for root in roots}
+    for task_id, meta in occupied_rows(q.RUNNING).items():
         task = meta.get("task") if isinstance(meta, dict) and isinstance(meta.get("task"), dict) else {}
-        if root_task_id in (str(task.get("root_task_id") or ""), str(task_id)):
-            members.append((str(task_id), dict(task)))
+        for root in {str(task.get("root_task_id") or ""), str(task_id)} & members.keys():
+            members[root].append((str(task_id), dict(meta) if q.RUNNING.get(task_id) is meta else {"task": dict(task)}))
     return members
 
 
 def _root_drive(q: Any, root_task_id: str) -> pathlib.Path:
     """A tree's fence and custody: its root's queue row's drive, else the queue's (an ended root has no row)."""
+    from supervisor.worker_pool_lifecycle import occupied_row
+
     with q._queue_lock:
-        meta = q.RUNNING.get(root_task_id)
+        meta = occupied_row(root_task_id, q.RUNNING)  # an ending root's row too, until its reaper proves the end
         task = ((meta.get("task") if isinstance(meta, dict) else None)
                 or next((item for item in q.PENDING if str(item.get("id") or "") == root_task_id), None) or {})
     return pathlib.Path(task.get("budget_drive_root") or q.DRIVE_ROOT)
@@ -327,7 +334,8 @@ def request_owner_pause(task_id: str, *, request_id: str, by: Optional[Dict[str,
                 latch = _set_root_budget_pause_locked(root_id, {
                     "fence_id": str(fence["fence_id"]), "cause": "owner_pause",
                     "paused_at": str(fence.get("requested_at") or utc_now_iso())})
-                members = _running_members_locked(q, root_id)
+                members = [(member_id, dict(q.RUNNING[member_id].get("task") or {}))  # an ending row takes no wake
+                           for member_id, _meta in _members_locked(q, {root_id})[root_id] if member_id in q.RUNNING]
         except StoreBusy as exc:
             if exc.reason != "contention":
                 return {"ok": False, "error": "pause_record_unwritable", "detail": str(exc)[:200]}
@@ -416,8 +424,7 @@ def refresh_owner_pause_tree(root_task_id: str, *, gaps: Optional[List[Dict[str,
     _note_rest(root_task_id, None)  # whatever moved this tree, its earlier rest proves nothing now
     with q._queue_lock:
         root_drive = _root_drive(q, root_task_id)
-        running_all = _running_members_locked(q, root_task_id)
-        running_meta = {task_id: dict(q.RUNNING.get(task_id) or {}) for task_id, _task in running_all}
+        running_meta = dict(_members_locked(q, {root_task_id})[root_task_id])
         queued = [dict(item) for item in q.PENDING if isinstance(item, dict)
                   and root_task_id in (str(item.get("root_task_id") or ""), str(item.get("id") or ""))]
         parked = [item for item in queued if pause_marker(item)]
@@ -427,8 +434,8 @@ def refresh_owner_pause_tree(root_task_id: str, *, gaps: Optional[List[Dict[str,
         log.debug("Owner pause fence unreadable for %s", root_task_id, exc_info=True)
         return ""
     fence_id = str(fence.get("fence_id") or "")
-    warm = [task_id for task_id, _task in running_all if warm_paused_member(running_meta.get(task_id))]
-    running = [(task_id, task) for task_id, task in running_all if task_id not in warm]
+    warm = [task_id for task_id, meta in running_meta.items() if warm_paused_member(meta)]
+    running = [task_id for task_id in running_meta if task_id not in warm]
     direct = direct_chat_turn(root_task_id)
     signature = _tree_signature(running_meta.items(), queued, direct is not None)
     if direct is not None and _warm_paused_direct_turn(root_drive, root_task_id):
@@ -444,7 +451,7 @@ def refresh_owner_pause_tree(root_task_id: str, *, gaps: Optional[List[Dict[str,
                 fence.get(ENDED_MEMBER_RUNS)) and (not parked and not warm or fence.get("state") == FENCE_PAUSED):
             _note_rest(root_task_id, (fence_id, signature), looked=False)  # no census read: a transition's mark stands
         return str(fence.get("state") or "")
-    answered = not running_all and not queued and _late_work_settled(root_drive, root_task_id)
+    answered = not running_meta and not queued and _late_work_settled(root_drive, root_task_id)
     if answered and root_stopped(root_drive, root_task_id):
         return _release_settled_late_work(q, root_drive, root_task_id, fence)
     from supervisor.restart_retention import settling_pause
@@ -497,7 +504,7 @@ def refresh_owner_pause_tree(root_task_id: str, *, gaps: Optional[List[Dict[str,
              "warm_members": list(warm), "finishing_reviews": sorted(reviews - {""})}
     # Nothing left to observe: only a transition can move this tree. A tree with no queue row left has
     # no transition to come: its late-work release is observed, never announced.
-    rest = (fence_id, signature) if (running_all or queued) and not facts["finishing_reviews"] else None
+    rest = (fence_id, signature) if (running_meta or queued) and not facts["finishing_reviews"] else None
     paused = str(fence.get("state") or "") == FENCE_PAUSED
     if (found or fence.get("membership_gaps")) and not (paused and gaps is not None):
         # Rows no surviving link ties to this tree: named, never a member, never what holds it.
@@ -955,12 +962,8 @@ def settle_requested_owner_pauses(q: Any = None, *, stop_requested: Any = None) 
     with q._queue_lock:
         latches = {str(root_id): str(fence.get("fence_id") or "") for root_id, fence in q.BUDGET_ROOT_FENCES.items()
                    if isinstance(fence, dict) and fence.get("cause") == "owner_pause"}
-        running: Dict[str, list] = {root_id: [] for root_id in latches}
+        running = _members_locked(q, latches) if latches else {}  # the census's own members and signature
         pending: Dict[str, list] = {root_id: [] for root_id in latches}
-        for task_id, meta in q.RUNNING.items() if latches else ():
-            task = meta.get("task") if isinstance(meta, dict) and isinstance(meta.get("task"), dict) else {}
-            for root_id in {str(task.get("root_task_id") or ""), str(task_id)} & latches.keys():
-                running[root_id].append((str(task_id), dict(meta)))
         for item in q.PENDING if latches else ():
             if isinstance(item, dict):
                 for root_id in {str(item.get("root_task_id") or ""), str(item.get("id") or "")} & latches.keys():

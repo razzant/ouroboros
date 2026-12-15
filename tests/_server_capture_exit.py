@@ -102,7 +102,7 @@ def main():
     root = scratch / "data"
     from ouroboros import claudexor_daemon, maintenance, owned_shutdown, process_custody
     from ouroboros import review_checking, server_boot, server_entrypoint, server_process, server_restart
-    from ouroboros import server_maintenance
+    from ouroboros import process_census, server_maintenance
     from ouroboros.gateway import history_reader
     from tests.test_recovered_capture import Engine
 
@@ -166,10 +166,13 @@ def main():
 
     def after_ready(*args, **kwargs):
         ready(*args, **kwargs)
+        # Windows births a kept service only in its own launch Job: a genuine marker of its own, in its environment.
+        marker = process_census.mint_marker(process_census.LAUNCH_SCOPE_PREFIX) if sys.platform == "win32" else ""
         child = process_custody.spawn_supervised(
             [sys.executable, "-c", "import time; time.sleep(120)"],
             drive_root=root, purpose="service:exit-regression", scope="session", owner_task_id="exit-test",
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            **({"scope_marker": marker, "env": {**os.environ, marker: process_census.SCOPE_VALUE}} if marker else {}),
         )
         children.append(child)
         report("ready", child_pid=child.pid)

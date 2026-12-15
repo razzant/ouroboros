@@ -54,6 +54,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
+from ouroboros.process_custody import _exit_proven
 from ouroboros.utils import append_jsonl, atomic_write_json, jsonl_append_lock_path, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -91,7 +92,7 @@ def _int(value: Any) -> int:
         return 0
 
 
-def installation_root(drive_root: Any) -> pathlib.Path:
+def installation_root(drive_root: Any = None) -> pathlib.Path:
     """The canonical data root whose set names ``drive_root``'s processes.
 
     A drive inside the configured data root belongs to it. Outside it (an isolated
@@ -100,7 +101,10 @@ def installation_root(drive_root: Any) -> pathlib.Path:
     from ouroboros.config import resolve_data_dir
     from ouroboros.install_identity import require_owned_root
 
-    drive, data = pathlib.Path(drive_root).resolve(strict=False), resolve_data_dir().resolve(strict=False)
+    data = resolve_data_dir().resolve(strict=False)
+    if drive_root is None:
+        return data
+    drive = pathlib.Path(drive_root).resolve(strict=False)
     if drive == data or data in drive.parents:
         return data  # this install's own set: no identity read, so shutdown doors stay fail-soft
     drive = require_owned_root(drive)
@@ -515,14 +519,6 @@ def _is_stop_target(entry: Dict[str, Any]) -> bool:
             and entry.get("scope") in ("task", "session"))
 
 
-def _exit_proven(pid: int) -> bool:
-    from ouroboros.platform_layer import pid_provably_gone
-    from ouroboros.process_containment import pid_is_zombie
-
-    # A dead pid only moves toward absence: a corpse its parent reaps between the first two reads is gone by the last.
-    return pid <= 0 or pid_provably_gone(pid) or pid_is_zombie(pid) or pid_provably_gone(pid)
-
-
 def _stop_executor_record(root: Any, entry: Dict[str, Any], deadline: float, retained: set = frozenset(),
                           shared: Optional[Dict[str, Any]] = None) -> bool:
     from ouroboros import workspace_executor as executor
@@ -530,58 +526,64 @@ def _stop_executor_record(root: Any, entry: Dict[str, Any], deadline: float, ret
     path = pathlib.Path(entry["record_path"])
     record = executor._load_process_record(path)
     if record is None:
-        _forget(root, [entry["record_id"]])  # the custody record is gone: nothing left to stop
-        return True
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return _forget(root, [entry["record_id"]])
+        return False  # an unreadable record has not been retired
     if not executor._valid_process_record(path, record, check_identity=False):
         return False  # never acted on; stays recorded
     if executor._recorded_launch(record):
         # It ends everything that identity reaches, leader alive, gone or its pid reused, in its launch's one
         # pass; what stays alive or unverified keeps this record, and the launch's custody names it for the next start.
         from ouroboros.process_custody import launch_pass_outcome
-
         outcome = launch_pass_outcome(root, entry, executor._launch_row(record), deadline, retained, shared)
         if not outcome or not outcome["exit_confirmed"]:
             return False
-    elif record.get("executor_type") == "local":
+    elif record.get("executor_type") == "local" and not (executor.IS_WINDOWS and record.get("keep_alive")):
         pid = _int(record.get("host_pid"))
+        if executor.IS_WINDOWS and pid <= 0:
+            return False  # names no process: pending, as the Windows record stop always kept it
         if not _exit_proven(pid):
-            if not executor._host_pid_matches_record(record):
-                expected = str(record.get("host_command_sha256") or "")
-                measured = executor._process_command_sha256(pid)
-                if expected and measured and expected != measured:
-                    from ouroboros.process_custody import record_not_ours
+            if executor.IS_WINDOWS or not executor._host_pid_matches_record(record):
+                # No PID signal: Windows stops by its Job alone (§9); elsewhere the record cannot prove the leader.
+                from ouroboros.process_custody import retire_refuted_leader
 
-                    if record_not_ours(root, {"pid": pid, "record_id": entry["record_id"]}, {
-                        "recorded": {"cmd_sha256": expected}, "measured": {"cmd_sha256": measured},
-                        "mismatches": ["cmd_sha256"],
-                    }, lock_timeout_sec=max(0.0, min(2.0, deadline - time.monotonic()))):
-                        executor._forget_process(path)
-                        return not path.exists()
-                return False  # alive under an identity the record cannot prove: no right to signal
+                if retire_refuted_leader(root, {"pid": pid, "record_id": entry["record_id"]}, record, deadline):
+                    executor._forget_process(path)
+                    return not path.exists()
+                return False  # alive under an identity no measurement refutes: the record stays
             executor._kill_host_pid(pid)
             while not _exit_proven(pid):
                 if time.monotonic() >= deadline:
                     return False
                 time.sleep(_POLL_SEC)
-    elif not executor._stop_record_process(path, record, wait=True):
-        return False  # Docker: the backend receipt is the proof
+    elif not executor._stop_record_process(path, record, wait=True, deadline=deadline):
+        return False  # Windows Job or Docker backend: leader exit alone is not that receipt
     executor._forget_process(path)
-    return True
+    return not path.exists()
 
 
 def _stop_ledgered(root: Any, entry: Dict[str, Any], deadline: float, retained: set,
                    shared: Optional[Dict[str, Any]] = None) -> bool:
+    from ouroboros.launch_custody import stop_windows_kept, windows_kept_row
     from ouroboros.platform_layer import kill_pid_tree, kill_process_group_id, pid_is_alive
-    from ouroboros.process_custody import (
-        _fingerprint_matches, _owned_service_row, _service_group_survives_leader, launch_pass_outcome,
-        measured_identity_mismatch, record_not_ours,
-    )
+    from ouroboros.platform_process_target import release_settled_launch
+    from ouroboros.process_custody import (_fingerprint_matches, _owned_service_row, _service_group_survives_leader,
+                                           launch_pass_outcome, measured_identity_mismatch, record_not_ours)
 
     row = entry.get("ledger_entry") if isinstance(entry.get("ledger_entry"), dict) else {}
     reconciled: List[Dict[str, Any]] = []  # the row as its launch's pass left it, beside the row this stop read
 
-    def forget() -> bool:  # rows of one shared pass finish together: their turns at the lock share its deadline
-        return _forget(root, {entry["record_id"]: [row, *reconciled]}, timeout_sec=max(2.0, deadline - time.monotonic()))
+    def forget(minimum: float = 2.0) -> bool:
+        return _forget(root, {entry["record_id"]: [row, *reconciled]}, timeout_sec=max(minimum, deadline - time.monotonic()))
+
+    if windows_kept_row(row):
+        proof = stop_windows_kept(entry.get("drive_root") or root, row, deadline)
+        if proof is None or not forget(0.0):
+            return False
+        release_settled_launch(entry["record_id"], published=True)
+        return True
 
     def alive() -> bool:
         return _fingerprint_matches(row) or _service_group_survives_leader(row)
@@ -634,11 +636,9 @@ def _stop_ledgered(root: Any, entry: Dict[str, Any], deadline: float, retained: 
 
 
 def _stop_entry(root: Any, entry: Dict[str, Any], deadline: float, retained: set,
-                skip_paths: frozenset = frozenset(), shared: Optional[Dict[str, Any]] = None) -> bool:
+                shared: Optional[Dict[str, Any]] = None) -> bool:
     """One record's bounded stop: True once its exit is confirmed and it left the set."""
     _require_owned_entry(root, entry)
-    if entry.get("record_path") in skip_paths:
-        return False  # its in-memory owner holds the Popen/backend handle and settles it
     if entry.get("kind") in _EXECUTOR_KINDS:
         return _stop_executor_record(root, entry, deadline, retained, shared)
     return _stop_ledgered(root, entry, deadline, retained, shared)
@@ -681,9 +681,10 @@ def _stop_records(root: Any, entries: List[Dict[str, Any]], deadline: float, *,
     shared = launch_stop_pass(root, [entry for entry in entries if entry.get("record_path") not in skip_paths], retained)
     if shared is not None:
         threads.append(_start("owned-stop-services", shared["run"]))
-    threads += [_start(f"owned-stop-{entry['record_id']}",
-                       lambda entry=entry: _stop_entry(root, entry, deadline, retained, skip_paths, shared))
-                for entry in entries]
+    record_steps = [(entry["record_id"], _start(f"owned-stop-{entry['record_id']}",
+                    lambda entry=entry: _stop_entry(root, entry, deadline, retained, shared=shared), results))
+                    for entry in entries if entry.get("record_path") not in skip_paths]
+    threads.extend(thread for _, thread in record_steps)
     for thread in threads:
         thread.join(max(0.0, deadline - time.monotonic()))
     if memory is not None:
@@ -692,7 +693,8 @@ def _stop_records(root: Any, entries: List[Dict[str, Any]], deadline: float, *,
             if report:
                 memory[name] = report
     named = _read_document(root)["records"]
-    remaining = sorted(entry["record_id"] for entry in entries if entry["record_id"] in named)
+    remaining = sorted({entry["record_id"] for entry in entries if entry["record_id"] in named}
+                       | {rid for rid, thread in record_steps if results.get(thread.name) is not True})
     if remaining:
         # After the deadline no fresh lock wait: one attempt. Every pending stop already carries
         # ``stop_requested_at``, which the next start retries whether or not this stamp lands.
@@ -725,7 +727,8 @@ def _memory_owners(root: pathlib.Path, deadline: float) -> List[tuple]:
         left = stop_all_for_shutdown(timeout_sec=max(0.2, deadline - time.monotonic()))
         return {"state": "unconfirmed", "pids": left} if left else None
 
-    return [("commands", commands), ("services", services), ("peer_ssh", peer_ssh)]
+    from ouroboros.platform_process_target import stop_kept_job  # a gated Windows server's kept-services Job
+    return [("commands", commands), ("services", services), ("peer_ssh", peer_ssh), ("kept_job", lambda: stop_kept_job(deadline))]
 
 
 def _run_stop(root: pathlib.Path, deadline: float) -> Dict[str, Any]:
@@ -834,9 +837,6 @@ def begin_owned_stop(drive_root: Any = None, *, cause: str = "") -> None:
     """A shutdown door was entered: start the generation's one grace deadline (if no door did
     yet), record the first explicit ``cause`` without any file lock, and persist
     ``stop_requested_at`` on every target before any other owner waits."""
-    if drive_root is None:
-        from ouroboros.config import resolve_data_dir
-        drive_root = resolve_data_dir()
     root = installation_root(drive_root)
     stop = _GENERATION_STOP
     with stop.lock:
@@ -855,9 +855,6 @@ def begin_owned_stop(drive_root: Any = None, *, cause: str = "") -> None:
 
 def stop_owned_work(drive_root: Any = None) -> Dict[str, Any]:
     """Start/join the one stop; completed evidence includes any subsequently registered targets."""
-    if drive_root is None:
-        from ouroboros.config import resolve_data_dir
-        drive_root = resolve_data_dir()
     root = installation_root(drive_root)
     stop = _GENERATION_STOP
     with stop.lock:

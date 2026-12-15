@@ -21,8 +21,9 @@ import pytest
 def _sleeper():
     from ouroboros.platform_layer import subprocess_new_group_kwargs
     from ouroboros import workspace_executor as executor
+    from tests._shared import base_interpreter
 
-    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+    proc = subprocess.Popen([base_interpreter() if IS_WINDOWS else sys.executable, "-c", "import time; time.sleep(60)"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                             **subprocess_new_group_kwargs())
     for _ in range(200):  # the registered command hash must already be readable
@@ -40,6 +41,46 @@ def _reap(*procs):
             proc.wait(timeout=10)
         except Exception:
             pass
+
+
+IS_WINDOWS = sys.platform == "win32"
+
+
+def _kept_launch():
+    """Windows births a kept service only in its own launch Job (``kept_popen``): a genuine, distinct marker each,
+    carried in the child's environment as the executor's own launch carries it."""
+    from ouroboros.process_census import LAUNCH_SCOPE_PREFIX, SCOPE_VALUE, mint_marker
+
+    if not IS_WINDOWS:
+        return {}
+    marker = mint_marker(LAUNCH_SCOPE_PREFIX)
+    return {"scope_marker": marker, "env": {**os.environ, marker: SCOPE_VALUE}}
+
+
+def _end_kept(*procs):
+    """This fixture's own Windows kept launch ends by its own Job and drops its witness (never a PID signal); then
+    ``_reap`` for whatever remains, so a failed assertion leaves no launch behind."""
+    from ouroboros import platform_process_target as jobs
+    from ouroboros.process_custody import custody_record_id
+
+    for proc in procs:
+        row = getattr(proc, "_ouroboros_custody", None)
+        if IS_WINDOWS and row and jobs.held_launch(launch := custody_record_id(row)) is proc:
+            jobs.stop_launch(launch, 10.0)
+            jobs.release_settled_launch(launch, published=True)
+    _reap(*procs)
+
+
+def _retried_after_exit(data, proc, counts):
+    """POSIX stops a live recorded foreground by its measured identity. Windows never signals a bare record (§9): the
+    retry leaves it pending, unrefuted, until this fixture's own exit, which the next retry then proves."""
+    from ouroboros import owned_shutdown
+
+    if IS_WINDOWS:
+        assert (counts["confirmed"], counts["unconfirmed"], proc.poll()) == (0, 1, None), counts
+        _reap(proc)
+        counts = owned_shutdown.finish_unconfirmed_stops(data)
+    return counts
 
 
 def _by_id(root):
@@ -108,22 +149,30 @@ def test_a_record_under_a_task_drive_is_stopped_at_exit(tmp_path, monkeypatch):
     _budget(monkeypatch, 5.0)
     data, drive = tmp_path / "data", tmp_path / "data" / "task_drives" / "t1"
     drive.mkdir(parents=True)
-    foreground = _sleeper()
-    service = spawn_supervised([sys.executable, "-c", "import time; time.sleep(60)"], drive_root=drive,
-                               purpose="service:demo", scope="session", owner_task_id="t1",
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    foreground, service = _sleeper(), None
     try:
-        executor._register_process(drive, {"record_type": "foreground", "executor_type": "local",
-                                           "executor_id": "host", "host_pid": foreground.pid})
+        service = spawn_supervised([sys.executable, "-c", "import time; time.sleep(60)"], drive_root=drive,
+                                   purpose="service:demo", scope="session", owner_task_id="t1",
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                   **_kept_launch())
+        path = executor._register_process(drive, {"record_type": "foreground", "executor_type": "local",
+                                                  "executor_id": "host", "host_pid": foreground.pid})
         monkeypatch.setattr(os, "walk", lambda *_a, **_k: pytest.fail("the exit never walks data/state"))
         outcome = owned_shutdown.stop_owned_work(data)
-        assert outcome["state"] == "completed" and outcome["targets"] == outcome["confirmed"] == 2
+        if IS_WINDOWS:  # the kept service stops by its Job; the bare foreground record grants no signal (§9)
+            assert (outcome["state"], outcome["targets"], outcome["confirmed"]) == ("unconfirmed", 2, 1), outcome
+            assert outcome["unconfirmed"] == [path.stem] and foreground.poll() is None
+            service.wait(timeout=10)
+            counts = _retried_after_exit(data, foreground, {"confirmed": 0, "unconfirmed": 1})
+            assert counts["retried"] == counts["confirmed"] == 1, counts
+        else:
+            assert outcome["state"] == "completed" and outcome["targets"] == outcome["confirmed"] == 2
         for proc in (foreground, service):
             proc.wait(timeout=10)
         assert _by_id(data) == {}
         assert not list((drive / "state" / "workspace_executor_processes").glob("*.json"))
     finally:
-        _reap(foreground, service)
+        _end_kept(foreground, *([service] if service else []))
 
 
 def test_machinery_daemons_and_companions_are_left_to_their_owners(tmp_path, monkeypatch):
@@ -286,7 +335,7 @@ def test_a_crash_mid_stop_is_finished_at_the_next_start(tmp_path, monkeypatch):
         assert owned_shutdown.import_inherited_records(data) == 1
         owned_shutdown._stamp(data, "stop_requested_at", owned_shutdown._is_stop_target)
         assert _by_id(data)[path.stem]["unconfirmed_since"] is None and proc.poll() is None
-        counts = owned_shutdown.finish_unconfirmed_stops(data)
+        counts = _retried_after_exit(data, proc, owned_shutdown.finish_unconfirmed_stops(data))
         assert counts["retried"] == counts["confirmed"] == 1
         proc.wait(timeout=10)
         assert _by_id(data) == {} and not path.exists()
@@ -315,7 +364,7 @@ def test_a_target_recorded_after_the_stop_began_is_finished_by_the_next_start(tm
         assert records[f"pid-{machinery.pid}"]["stop_requested_at"] is None
         assert owned_shutdown.stop_owned_work(data)["targets"] == 0  # joined: no second stop starts
         assert late.poll() is None
-        counts = owned_shutdown.finish_unconfirmed_stops(data)  # the next start
+        counts = _retried_after_exit(data, late, owned_shutdown.finish_unconfirmed_stops(data))  # the next start
         assert counts["retried"] == counts["confirmed"] == 1
         late.wait(timeout=10)
         assert machinery.poll() is None and path.stem not in _by_id(data)
@@ -338,9 +387,10 @@ def test_a_live_process_under_an_unproven_identity_is_never_signalled(tmp_path, 
         path.write_text(json.dumps(record), encoding="utf-8")
         if not measurable:
             monkeypatch.setattr(executor, "_process_command_sha256", lambda _: "")
-        monkeypatch.setattr(executor, "_kill_host_pid", lambda _pid: pytest.fail("unproven identity signalled"))
+        signals = []  # the stop's worker thread would swallow a raise: a signal must fail either case
+        monkeypatch.setattr(executor, "_kill_host_pid", signals.append)
         outcome = owned_shutdown.stop_owned_work(data)
-        assert proc.poll() is None
+        assert signals == [] and proc.poll() is None
         if measurable:
             assert outcome["state"] == "completed" and not path.exists()
             event = json.loads((data / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()[0])
@@ -349,6 +399,36 @@ def test_a_live_process_under_an_unproven_identity_is_never_signalled(tmp_path, 
             assert outcome["unconfirmed"] == [path.stem] and path.exists()
     finally:
         _reap(proc)
+
+
+@pytest.mark.parametrize("pid, measured", [(2**31 - 1, "b" * 64), (2**31 - 1, ""), (0, "b" * 64)],
+                         ids=["refuted", "unmeasurable", "no-pid"])
+def test_a_windows_local_record_is_never_signalled_and_only_a_refuted_identity_retires_it(
+        tmp_path, monkeypatch, pid, measured):
+    """Windows ends a bare local record's process by its worker's Job alone (§9). A measured command that differs while
+    no birth matches retires the record as another process's; an unread one, or a record naming no process, stays
+    pending. No fixture PID meets the OS: every probe and signal here is the test's own."""
+    from ouroboros import owned_shutdown
+    from ouroboros import workspace_executor as executor
+
+    _budget(monkeypatch, 0.5)
+    data, probes, signals = tmp_path / "data", [], []
+    monkeypatch.setattr(executor, "IS_WINDOWS", True)
+    monkeypatch.setattr(executor, "_process_command_sha256", lambda _pid: "a" * 64)  # measured at registration
+    path = executor._register_process(data, {"record_type": "foreground", "executor_type": "local",
+                                              "executor_id": "host", "host_pid": pid})
+    monkeypatch.setattr(executor, "_process_command_sha256", lambda _pid: measured)
+    monkeypatch.setattr(owned_shutdown, "_exit_proven", lambda probed: probes.append(probed) or False)
+    monkeypatch.setattr(executor, "_kill_host_pid", signals.append)
+    outcome = owned_shutdown.stop_owned_work(data)
+    assert signals == [] and set(probes) == ({pid} if pid else set())
+    if pid and measured:
+        assert outcome["state"] == "completed" and not path.exists()
+        events = (data / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()
+        assert [event["mismatches"] for event in map(json.loads, events) if event.get("outcome") == "not_ours"] == [
+            ["cmd_sha256"]]
+    else:
+        assert outcome["unconfirmed"] == [path.stem] and path.exists()
 
 
 def test_a_ledgered_process_whose_identity_cannot_be_measured_is_never_signalled(tmp_path, monkeypatch):
@@ -400,7 +480,7 @@ def test_the_shutdown_entry_records_every_pending_stop_before_any_wait(tmp_path,
         assert _by_id(data)[path.stem]["stop_requested_at"]
         # The launcher's kill: this generation's stop never ran; the next start is a new process.
         monkeypatch.setattr(owned_shutdown, "_GENERATION_STOP", owned_shutdown._Stop())
-        counts = owned_shutdown.finish_unconfirmed_stops(data)
+        counts = _retried_after_exit(data, proc, owned_shutdown.finish_unconfirmed_stops(data))
         assert counts["retried"] == counts["confirmed"] == 1
         proc.wait(timeout=10)
         assert path.stem not in _by_id(data)
@@ -460,7 +540,10 @@ def test_the_grace_starts_at_the_first_door_and_no_lock_is_awaited_after_it(tmp_
         outcome = owned_shutdown.stop_owned_work(data)
         assert outcome["state"] == "unconfirmed" and path.stem in outcome["unconfirmed"]
         assert _by_id(data)[path.stem]["stop_requested_at"]  # the next start retries it
-        proc.wait(timeout=10)  # the real child is stopped even while custody stays unconfirmed
+        if IS_WINDOWS:
+            assert proc.poll() is None  # a bare record grants no signal (§9): only this fixture's _reap ends it
+        else:
+            proc.wait(timeout=10)  # the real child is stopped even while custody stays unconfirmed
         assert deadlines == [first_deadline] and owned_shutdown._GENERATION_STOP.deadline == first_deadline
         assert joins and all(timeout == 0.0 for timeout in joins)
         # Observe the real primitive: disk I/O, logging and scheduling are not lock-wait budgets.
@@ -500,7 +583,12 @@ def test_a_registration_under_a_held_custody_lock_is_never_lost(tmp_path, monkey
         release_exclusive_file_lock(lock_path, fd)
         fd = None
         outcome = owned_shutdown.stop_owned_work(data)
-        assert outcome["state"] == "completed" and outcome["confirmed"] == 1
+        if IS_WINDOWS:  # named and stamped, never signalled: the next retry proves this fixture's own exit
+            assert outcome["state"] == "unconfirmed" and outcome["unconfirmed"] == [path.stem], outcome
+            counts = _retried_after_exit(data, proc, {"confirmed": 0, "unconfirmed": 1})
+            assert counts["retried"] == counts["confirmed"] == 1, counts
+        else:
+            assert outcome["state"] == "completed" and outcome["confirmed"] == 1
         proc.wait(timeout=10)
         assert path.stem not in _by_id(data)
         assert not list((data / "state" / owned_shutdown.PENDING_DIRNAME).glob("*.json"))  # folded, then forgotten
@@ -551,7 +639,7 @@ def test_a_contended_registration_during_the_grace_is_retried_by_the_next_start(
         release_exclusive_file_lock(lock_path, fd)
         fd = None
         monkeypatch.setattr(owned_shutdown, "_GENERATION_STOP", owned_shutdown._Stop())  # the launcher's kill
-        counts = owned_shutdown.finish_unconfirmed_stops(data)
+        counts = _retried_after_exit(data, proc, owned_shutdown.finish_unconfirmed_stops(data))
         assert counts["retried"] == counts["confirmed"] == 1
         proc.wait(timeout=10)
         assert path.stem not in _by_id(data)
@@ -607,7 +695,7 @@ def test_a_contended_first_door_still_records_its_stop_requests(tmp_path, monkey
         release_exclusive_file_lock(lock_path, fd)
         fd = None
         monkeypatch.setattr(owned_shutdown, "_GENERATION_STOP", owned_shutdown._Stop())  # the launcher's kill
-        counts = owned_shutdown.finish_unconfirmed_stops(data)
+        counts = _retried_after_exit(data, proc, owned_shutdown.finish_unconfirmed_stops(data))
         assert counts["retried"] == counts["confirmed"] == 1
         proc.wait(timeout=10)
     finally:
@@ -642,7 +730,7 @@ def test_a_pending_registration_is_stamped_durably_by_a_contended_first_door(tmp
         fd = None
         monkeypatch.setattr(owned_shutdown, "_GENERATION_STOP", owned_shutdown._Stop())  # the launcher's kill
         assert _by_id(data)[path.stem]["stop_requested_at"]
-        counts = owned_shutdown.finish_unconfirmed_stops(data)
+        counts = _retried_after_exit(data, proc, owned_shutdown.finish_unconfirmed_stops(data))
         assert counts["retried"] == counts["confirmed"] == 1
         proc.wait(timeout=10)
     finally:

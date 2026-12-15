@@ -89,17 +89,26 @@ def test_update_quiesces_zombie_leader_without_losing_live_child(tmp_path, live_
         leader.stdout.close()
 
 
-def test_same_generation_zombie_record_is_pruned(monkeypatch, tmp_path):
+@pytest.mark.parametrize("windows", [False, True], ids=["posix", "windows"])
+def test_same_generation_zombie_record_is_pruned(monkeypatch, tmp_path, windows):
+    """A zombie leader has exited on POSIX. On Windows a kept row's PID proves nothing either way: it stays for its
+    Job or a later boot (§9), here with no count read, so nothing is saved for it either."""
+    from ouroboros import platform_process_target as jobs
+
     entry = {"pid": 123, "pgid": 123, "purpose": "service:exited", "scope": "session",
              "session_id": process_custody.current_custody_session_id()}
     assert process_custody.append_jsonl(process_custody.ledger_path(tmp_path), entry)
+    monkeypatch.setattr(process_custody, "IS_WINDOWS", windows)
+    for name, value in (("uptime_ms", None), ("held_launch", None), ("held_launches", ())):
+        monkeypatch.setattr(jobs, name, lambda *_a, value=value: value)
     monkeypatch.setattr(process_custody, "pid_is_alive", lambda _: True)
     monkeypatch.setattr(process_custody, "pid_is_zombie", lambda _: True)
     monkeypatch.setattr(process_custody, "process_group_has_live_members", lambda _: False)
     survivors = []
     monkeypatch.setattr(process_custody, "_rewrite_ledger", lambda _, rows, **_kw: survivors.extend(rows))
     assert process_custody.reap_orphaned_processes(tmp_path) == []
-    assert survivors == []
+    assert survivors == ([entry] if windows else [])
+    assert process_custody._read_ledger_strict(tmp_path) == (True, [entry])
 
 
 @pytest.mark.parametrize("live_or_unknown", [False, True])

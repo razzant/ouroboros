@@ -615,6 +615,7 @@ def test_executor_keep_alive_service_survives_task_teardown(tmp_path, monkeypatc
     assert workspace_executor.service_status(ctx, "keptsvc") is None
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX legacy executor records authorize measured process cleanup")
 def test_executor_panic_cleanup_kills_durable_foreground_and_service_processes(tmp_path):
     import time
     import ouroboros.workspace_executor as workspace_executor
@@ -674,8 +675,10 @@ def test_executor_panic_cleanup_kills_durable_foreground_and_service_processes(t
         for proc in (foreground, service):
             if proc.poll() is None:
                 proc.kill()
+            proc.wait(timeout=10)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX legacy executor records authorize measured process cleanup")
 def test_executor_cleanup_scans_child_drive_records_from_parent_data_root(tmp_path):
     import time
     import ouroboros.workspace_executor as workspace_executor
@@ -719,6 +722,47 @@ def test_executor_cleanup_scans_child_drive_records_from_parent_data_root(tmp_pa
     finally:
         if proc.poll() is None:
             proc.kill()
+        proc.wait(timeout=10)
+
+
+@pytest.mark.parametrize("wait", [False, True], ids=["panic-settle", "waited-cleanup"])
+def test_windows_executor_cleanup_finds_child_drive_records_without_pid_stop(tmp_path, monkeypatch, wait):
+    """A matching Windows birth allows reading a foreground row, not signalling it; the service needs proof too."""
+    from ouroboros import platform_layer, process_identity, workspace_executor as executor
+    from ouroboros.owned_shutdown import executor_record_paths
+
+    data = tmp_path / "data"
+    child_data = data / "state" / "headless_tasks" / "task-1" / "data"
+    child_data.mkdir(parents=True)
+    pid, birth = 2**31 - 1, "win-filetime:42"  # inert observation pair; nothing is started or opened by PID
+    monkeypatch.setattr(executor, "IS_WINDOWS", True)
+    monkeypatch.setattr(executor, "_process_command_sha256", lambda _: "")
+    monkeypatch.setattr(process_identity, "process_kernel_birth", lambda actual: birth if actual == pid else None)
+    monkeypatch.setattr(executor, "pid_provably_gone", lambda _: False)
+
+    def cannot_signal(*_args, **_kwargs):
+        pytest.fail("cleanup without a Job must not signal a Windows PID")
+
+    monkeypatch.setattr(executor, "_kill_host_pid", cannot_signal)
+    monkeypatch.setattr(executor, "kill_pid_tree", cannot_signal)
+    monkeypatch.setattr(platform_layer, "kill_pid_tree", cannot_signal)
+    facts = {"executor_type": "local", "host_pid": pid, "host_birth": birth}
+    fg = executor._register_process(child_data, {**facts, "record_type": "foreground"})
+    svc = executor._register_process(child_data, {**facts, "record_type": "service", "service_id": "task:svc",
+                                                 "task_id": "task", "name": "svc"})
+    (foreground,) = executor.kill_all_foreground(data, wait=wait)
+    (service,) = executor.kill_all_services(data, wait=wait)
+    assert foreground["id"] == fg.stem and service["service_id"] == "task:svc"
+    for kind, path, receipt in (("foreground", fg, foreground), ("service", svc, service)):
+        assert receipt["state"] == "cleanup_pending" and receipt["cleanup_dispatched"] is False, receipt
+        assert path.is_file() and path in executor_record_paths(data, kind)
+
+    # When the exact records' process is finally measured absent, their debt can settle without any signal.
+    monkeypatch.setattr(executor, "pid_provably_gone", lambda actual: actual == pid)
+    for results in (executor.kill_all_foreground(data), executor.kill_all_services(data)):
+        (settled,) = results
+        assert settled["state"] == "stopped" and settled["cleanup_dispatched"] is True, settled
+    assert not fg.exists() and not svc.exists()
 
 
 def test_executor_readiness_scans_before_large_log_suffix(tmp_path, monkeypatch):

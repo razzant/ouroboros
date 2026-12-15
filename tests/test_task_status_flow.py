@@ -3373,6 +3373,56 @@ def test_orphan_reconcile_does_not_use_a_stale_snapshot_as_death_proof(tmp_path,
     )
 
 
+def test_a_published_ending_blocks_false_orphan_repair_but_not_a_real_terminal(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from ouroboros import task_status
+    from ouroboros.task_results import load_task_result, write_task_result
+
+    fresh, stale = "2027-01-15T08:00:00Z", "2026-05-28T00:00:03Z"
+    tid = "ending-worker"
+    monkeypatch.setattr(time, "time", lambda: 1_800_000_000.0)
+    monkeypatch.setattr(task_status, "_local_execution_kind", lambda *_args: "")
+    _orphan_shaped_running_task(tmp_path, tid, snapshot_ts=fresh)
+
+    def publish(ts, owned):
+        ending = [{"id": tid, "task": {"id": tid, "root_task_id": tid, "parent_task_id": None}}] if owned else []
+        write_queue_document(tmp_path / "state" / "queue_snapshot.json",
+                             {"ts": ts, "pending": [], "running": [], "ending": ending})
+
+    def effective():
+        return task_status.load_effective_task_result(tmp_path, tid, materialize_artifacts=False)
+
+    for ts, reason in ((fresh, "queue_ending"), (stale, "legacy_execution_owner")):
+        publish(ts, True)
+        view = effective()
+        assert view["status"] == "running" and view["result"] == "Task is running."
+        observed = view["execution_observation"]
+        assert observed["state"] == "unknown" and observed["reason"] == reason and "dispatch" not in observed
+        assert task_status.reconcile_orphaned_running_tasks(tmp_path, boot=False) == 0
+        assert load_task_result(tmp_path, tid)["status"] == "running"
+
+    # The sweep can read a fresh absence while a new publication is on its way.
+    # Let it choose the orphan write, then publish physical ownership at the recheck.
+    @contextmanager
+    def ending_before_write(selected):
+        assert selected == tid
+        rechecked.append(selected)
+        publish(fresh, True)
+        yield True
+
+    publish(fresh, False)
+    assert effective()["reason_code"] == "orphaned_running_after_worker_restart"  # non-vacuous control
+    rechecked = []
+    assert task_status.reconcile_orphaned_running_tasks(tmp_path, boot=False, write_guard=ending_before_write) == 0
+    assert rechecked == [tid] and load_task_result(tmp_path, tid)["status"] == "running"
+    write_task_result(tmp_path, tid, "completed", result="The recorded result.")
+    view = effective()
+    assert view["status"] == "completed" and view["result"] == "The recorded result."
+    assert view["execution_observation"]["state"] == "terminal"
+    assert task_status.task_has_live_queue_ownership(tmp_path, tid)  # physical owner and terminal result coexist
+
+
 def test_request_restart_latches_reason_until_task_end(tmp_path, monkeypatch):
     from ouroboros.tools import control as control_module
     from ouroboros.tools import control_runtime

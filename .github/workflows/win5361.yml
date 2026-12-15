@@ -1,0 +1,996 @@
+# Temporary keyless qualification for #5361. The integrator removes this file and the smoke script
+# from the product commit. A separate qualification merge has the intended target as parent 1 and
+# the original contribution as parent 2. Only the fixed JSON projection leaves the hosted runner.
+name: win5361 qualification
+
+on:
+  push:
+    branches: ['qualification/win5361-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: win5361-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: >-
+      github.repository == 'razzant/ouroboros' && github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/heads/qualification/win5361-') && github.event.deleted == false
+    runs-on: windows-latest
+    timeout-minutes: 200
+    steps:
+      - name: Require disposable Windows
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+            throw 'Qualification requires a GitHub-hosted Windows runner.'
+          }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.10.11'
+          architecture: x64
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.13.13'
+          enable-cache: false
+
+      - name: Run contained qualification with private diagnostics
+        id: qualify
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $code = @'
+          import ast
+          from collections import Counter
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import traceback
+          import xml.etree.ElementTree as ET
+
+          WS = Path(os.environ['GITHUB_WORKSPACE']).resolve()
+          TMP = Path(os.environ['RUNNER_TEMP']).resolve()
+          Q = TMP / 'w5361'
+          PUBLIC = TMP / 'win5361-qualification.json'
+          VENV_PROBE = Q / 'venv-probe.py'
+          SMOKE = 'tests/windows_worker_job_installation_smoke.py'
+          BASE = '4f264f1b370b0d08faab0bf3ebf578cc33906bbc'
+          TIP = '553d37c1a223e8cca7dbaa8db8c015e0677da2eb'
+          VERSIONS = {'310': '3.10.11', '312': '3.12.15'}
+          PYTEST_ARGS = ['-o', 'addopts=', '-o', 'junit_family=xunit2', '-o', 'xfail_strict=true',
+                         '-p', 'no:cacheprovider', '--tb=short', '--timeout=900']
+          NATIVE_FIRST = (
+              'tests/test_launcher_quit_engine.py::test_a_real_panic_during_a_quit_stop_requests_the_ledgered_engine_at_once',
+              'tests/test_kept_service_release.py::test_a_local_launch_is_one_row_under_its_declaration_id_and_stops_by_that_id',
+          )
+          NATIVE = {
+              'launcher_quit_engine': [
+                  f'test_windows_retirement_returns_only_after_its_real_job_members_are_gone[{p}]'
+                  for p in ('False', 'True')] + [
+                  f'test_windows_engine_leaves_its_generation_job_through_a_silent_job_but_not_a_refusing_one[{p}]'
+                  for p in ('venv-redirector', 'silent-job')],
+              'tracked_tree_containment': [
+                  f'test_windows_a_child_without_its_own_job_still_runs_and_its_tree_stays_unknown[{f}-{w}]'
+                  for f in ('no Job', 'assignment refused') for w in ('server', 'gated-worker')] + [
+                  'test_a_tracked_childs_job_refuses_breakaway_which_msys2_reads_before_its_spawns'],
+              'worker_emergency_exit': [f'test_native_worker_stop_does_not_require_lifeline_or_callback[{m}]'
+                                        for m in ('startup_log', 'no_lifeline', 'callback_hangs')] + [
+                  'test_ordinary_stop_channel_retirement_does_not_panic_owned_daemon',
+                  *(f'test_supported_command_is_stopped_even_when_another_owner_fails[{m}]'
+                    for m in ('owner_raises', 'owner_hangs'))],
+              'kept_service_release': ['test_windows_activity_stop_keeps_legacy_launch_without_job_proof',
+                  'test_ended_kept_service_can_still_save_an_aged_call_wire_output',
+                  'test_this_kernels_tick_count_reads_as_an_ordinary_account_and_never_counts_down'],
+              'owned_shutdown': ['test_a_record_under_a_task_drive_is_stopped_at_exit',
+                  'test_a_crash_mid_stop_is_finished_at_the_next_start',
+                  'test_a_target_recorded_after_the_stop_began_is_finished_by_the_next_start',
+                  *(f'test_a_live_process_under_an_unproven_identity_is_never_signalled[{p}]' for p in ('True', 'False')),
+                  'test_the_shutdown_entry_records_every_pending_stop_before_any_wait',
+                  'test_the_grace_starts_at_the_first_door_and_no_lock_is_awaited_after_it',
+                  'test_a_registration_under_a_held_custody_lock_is_never_lost',
+                  'test_a_contended_registration_during_the_grace_is_retried_by_the_next_start',
+                  'test_a_contended_first_door_still_records_its_stop_requests',
+                  'test_a_pending_registration_is_stamped_durably_by_a_contended_first_door'],
+              'body_restart_boundaries': ['test_cached_stop_after_late_registration_cannot_arm_adoption'],
+              'process_custody': ['test_live_kept_service_pids_reports_only_live_session_services'],
+              # Both start a real carrier and prove teardown; Windows has spawn, not forkserver.
+              'conversation_lane_traps': ['test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy[spawn]',
+                                          'test_a_told_child_checks_its_base_then_warms_before_its_worker_ready'],
+              'server_capture_exit': ['test_executable_quit_preserves_owed_capture_for_next_generation[script-pipe]'],
+              'workspace_executor_services': [
+                  f'test_windows_executor_cleanup_finds_child_drive_records_without_pid_stop[{case}]'
+                  for case in ('panic-settle', 'waited-cleanup')],
+              'workspace_executor_cleanup': ['test_windows_executor_cleanup_does_not_signal_unverified_hashless_record'],
+          }
+          PORTABLE = {
+              'worker_crash_retry': [f'test_a_dead_gated_workers_job_ends_before_its_task_or_slot_is_recovered[{p}]'
+                                     for p in ('task_done-withdrew-the-row', 'row-kept')] + [
+                  'test_a_dead_carriers_turn_retries_on_its_lane_never_through_pending',
+                  *(f'test_a_refused_exact_continuation_load_parks_the_same_id_again[{why}-{role}]'
+                    for why in ('grant_not_live', 'source_removed') for role in ('pooled_canonical', 'headless_child')),
+                  *(f'test_stale_captured_job_cannot_prepare_publish_or_replace_another_process[{p}]'
+                    for p in ('process', 'attempt', 'worker_binding')),
+                  'test_a_dead_slot_under_file_recovery_is_captured_once_and_leaves_its_row_to_that_recovery'],
+              'acceptance_fence': ['test_acceptance_fence_reads_a_timed_out_descendant_ending_until_its_reaper_proves_the_end',
+                                   'test_restore_never_resumes_a_saved_ending_row'],
+              'worker_demand': ['test_an_unconfirmed_idle_stop_is_loud_once_then_quiet_and_disclosed_once'],
+              'kept_service_release': [
+                  'test_a_legacy_kept_row_saves_its_count_once_renews_only_above_twice_and_only_a_smaller_count_settles_it',
+                  'test_a_count_is_never_appended_over_a_row_written_since_its_pass_read_nor_for_a_launch_its_home_lacks',
+                  *(f'test_a_malformed_saved_count_is_never_renewed_or_taken_for_a_proof[{p}]'
+                    for p in ('bool', 'text', 'negative', 'float', 'huge')),
+                  *('test_the_windows_full_sweep_preserves_old_kept_service_exit_until_the_update_stop_consumes_it'
+                    f'[{timing}-{drive}-{kind}]' for timing in ('delayed', 'early')
+                    for drive in ('root', 'forked') for kind in ('paired', 'executor-only')),
+                  *(f'test_windows_legacy_sweep_and_update_leave_unverified_or_new_service_records_owed[{p}]'
+                    for p in ('different-launch', 'conflict', 'unmarked', 'malformed', 'read-failed', 'write-failed')),
+                  *(f'test_a_torn_ledger_line_keeps_every_windows_kept_row_while_the_sweep_still_reaps_the_rest[{p}]'
+                    for p in ('whole', 'torn')),
+                  'test_reset_and_a_candidates_holds_read_the_sweeps_selection_of_a_forked_executor_only_launch',
+                  *('test_a_kept_launch_its_stores_give_two_owners_is_unknown_to_both_and_a_matching_settled_row_releases_it'
+                    f'[{source}-{conflict}]' for source in ('executor', 'supervised')
+                    for conflict in ('owner', 'task-scope', 'daemon-scope', 'none')),
+                  *(f'test_the_passive_held_job_sweep_only_publishes_its_own_stamped_launch[{state}]'
+                    for state in ('matches', 'other-owner', 'other-scope', 'other-generation', 'missing-stamp',
+                                  'ledger-unreadable', 'unpublished')),
+                  'test_a_windows_launch_whose_home_another_installation_owns_is_owed_and_that_home_is_never_read_or_written',
+                  'test_an_update_fence_held_by_a_kept_service_names_the_owners_next_step_and_its_limit'],
+              'process_custody_stop': [f'test_reaper_compacts_duplicate_rows_without_losing_live_survivor[{purpose}]'
+                                       for purpose in ('latest', r'service:\x85name', r'service:\u2028name',
+                                                       r'service:\u2029name')],
+              'process_custody_liveness': [f'test_same_generation_zombie_record_is_pruned[{platform}]'
+                                           for platform in ('posix', 'windows')],
+              'restart_retention': ['test_panic_adds_no_prerequisite_before_the_kill'],
+              'owned_shutdown': ['test_kill_workers_joins_outside_the_queue_lock',
+                  *(f'test_a_windows_local_record_is_never_signalled_and_only_a_refuted_identity_retires_it[{p}]'
+                    for p in ('refuted', 'unmeasurable', 'no-pid'))],
+              'process_custody': ['test_spawn_sites_are_custodied_or_allowlisted',
+                                  'test_every_process_kind_names_who_stops_it_at_each_door'],
+              'resume_handover': ['test_acknowledged_return_of_a_root_with_a_closed_consumed_fence_waits_for_resume'],
+              'conversation_lane_pool': [
+                  f'test_a_refused_worker_job_starts_no_carrier_and_names_the_degraded_executors_reason[{p}]'
+                  for p in ('control', 'job-refused')],
+              'conversation_lane_degraded': [
+                  'test_a_physical_fact_runs_the_turn_inline_and_discloses_it[job_refused]'],
+              'conversation_lane_admission': ['test_a_dead_carriers_retry_whose_barrier_failed_waits_unstarted_for_its_row'],
+              'conversation_lane_laws': [
+                  'test_a_dead_carrier_takes_its_fact_along_and_the_retry_reads_again_what_its_attempt_had_read'],
+              'remote_ssh': [f'test_only_an_attaching_handshake_renews_and_its_retry_shares_one_deadline[{p}]'
+                             for p in ('absolute', 'legacy')] + [
+                  'test_a_gateway_lets_every_attaching_caller_renew_bounded_or_not_and_never_a_non_attaching_one',
+                  *(f'test_gateway_shares_one_deadline_across_cold_attach_handshake_and_renewal[{case}-{bound}]'
+                    for case in ('renew', 'spent-in-attach', 'late-handshake', 'unbounded', 'infinite')
+                    for bound in ('False', 'True'))],
+              'memory_view_job': ['test_a_pool_workers_context_build_holds_the_jobs_view',
+                                  'test_a_job_ends_once_its_workers_end_of_the_pipe_is_gone_and_lives_while_it_is_held'],
+              'worker_launch_atomicity': [
+                  f'test_a_committed_mark_finishes_and_puts_once_in_the_same_generation[{step}]'
+                  for step in ('row_write', 'snapshot', 'drive_started')],
+              'presence_moved_lifecycle': [
+                  'test_stop_while_inline_owner_pause_holds_host[before-retry]',
+                  'test_stop_while_inline_owner_pause_holds_host[after-park]',
+                  'test_a_stop_committed_during_unread_inline_pause_survives_a_busy_terminal_read',
+                  'test_an_unread_inline_owner_pause_can_park_before_its_external_writer_exits',
+                  'test_a_stop_committed_during_the_first_unread_inline_pause_releases_its_host',
+                  'test_standalone_presence_delivers_its_initial_and_final_without_a_bus_consumer',
+                  *(f'test_an_unread_inline_presence_pause_keeps_its_exact_waiter[{delivery}]'
+                    for delivery in ('exit-before-read', 'read-before-exit', 'exit-during-read',
+                                     'repeated-read-busy', 'stop-during-retry', 'handoff-during-retry')),
+                  *(f'test_a_moved_inline_presence_returns_its_host_after_the_certified_park[{delivery}-{kind}]'
+                    for delivery in ('exit-before-park', 'exit-after-publication', 'exit-before-retry', 'frame-first',
+                                     'update-respawn-refused')
+                    for kind in ('exact', 'prestart')),
+                  'test_a_refused_crash_continuation_publishes_its_ended_terminal_before_its_attempt_is_released',
+                  'test_a_settlement_frame_acts_on_its_senders_own_slot_and_row_only',
+                  'test_a_holder_that_dies_in_its_hold_settles_its_waiter_and_its_slot_respawns',
+                  *(f'test_a_resume_right_after_the_park_snapshot_still_answers_the_moved_turns_waiter[{publication}]'
+                    for publication in ('certified', 'unwritten')),
+                  'test_a_stop_that_takes_the_moved_turn_before_its_snapshot_leaves_the_waiter_unanswered',
+                  *(f'test_a_dead_moved_presence_carriers_held_pause_hands_off_its_exact_row[{outcome}]'
+                    for outcome in ('park', 'publication-retry', 'invalid-pause', 'saved-terminal', 'owner-stop')),
+                  *(f'test_a_moved_presence_park_and_its_carriers_death_settle_the_same_waiter[{order}]'
+                    for order in ('certified-before-exit', 'exit-before-publication-retry')),
+                  *('test_a_dead_moved_presence_carrier_without_a_pause_word_releases_after_the_exact_park'
+                    f'[{publication}]' for publication in ('first-publication', 'publication-retry')),
+                  *(f'test_a_moved_presences_prestart_pause_word_releases_its_exact_host_once[{delivery}]'
+                    for delivery in ('normal', 'dead-no-settlement', 'dead-buffered-settlement',
+                                     'dead-publication-retry', 'live-then-dead', 'live-frame-before-publication',
+                                     'dead-resume-before-retry'))],
+              'ending_row_occupancy': [
+                  *(f'test_wrap_up_waits_for_the_exact_launch_reserved_at_timeout[{order}]'
+                    for order in ('put-before-bridge-exit', 'put-after-first-wrap', 'refusal-after-first-wrap')),
+                  *(f'test_wrap_up_waits_when_the_reaped_bridge_precedes_the_leafs_grace_expiry[{order}]'
+                    for order in ('bridge-first', 'leaf-first', 'leaf-completes-in-grace', 'bridge-exits-before-leaf-grace')),
+                  'test_the_view_reads_an_ending_row_over_a_running_attempt_of_its_id_and_copies',
+                  'test_an_ending_row_keeps_its_tree_linked_until_its_reaper_proves_the_end',
+                  *(f'test_wrap_up_on_a_stops_c_through_ending_b_once_and_never_stops_b[{stage}]'
+                    for stage in ('later', 'at_c_intent', 'at_c_custody')),
+                  'test_a_cascade_keeps_a_refusal_whose_link_ended_between_sweeps',
+                  *(f'test_wrap_up_keeps_a_live_refusal_after_its_ending_bridge_leaves[{intent}]'
+                    for intent in ('new-child-intent', 'prior-child-intent')),
+                  *(f'test_wrap_up_waits_for_both_already_ending_descendants[{first_exit}]'
+                    for first_exit in ('bridge-first', 'leaf-first', 'bridge-during-first-pass',
+                                       'bridge-before-first-pass', 'bridge-after-intent',
+                                       'bridge-after-intent-leaf-detaches-first')),
+                  'test_owner_pause_books_read_an_ending_member_as_running_and_never_warm',
+                  'test_the_writer_census_names_an_id_whose_earlier_attempt_still_ends',
+                  'test_coop_checkpoints_wait_for_an_ending_member_that_the_active_cap_never_counts',
+                  'test_project_deletion_waits_for_an_ending_writer_and_never_cascades_it'],
+              'recurring_pass_cost': ['test_l14_a_pass_walks_each_live_row_once_not_once_per_running_row',
+                                      *(f'test_l14_a_pass_reuses_ending_links_and_missing_links[{size}]'
+                                        for size in (1, 50))],
+              'coop_checkpoint_quiescence': [
+                  f'test_task_done_checkpoints_after_the_last_timed_out_child_releases_its_slot[{rail}]'
+                  for rail in ('reaped', 'saved_terminal', 'adopted_answer', 'not_a_child', 'cancel')],
+              'task_reads': ['test_a_batched_effective_read_indexes_physical_endings_once_without_admitting_them'],
+              'task_status_flow': ['test_a_published_ending_blocks_false_orphan_repair_but_not_a_real_terminal'],
+              'child_scratch_custody': ['test_trash_keeps_child_scratch_until_the_terminal_parents_physical_end_is_proven'],
+              'payload_release': ['test_payload_release_rechecks_the_ending_census_for_a_terminal_owner'],
+              'review_thread_retention': ['test_review_thread_retirement_keeps_a_terminal_owner_in_the_ending_census'],
+              # These paths pass the freshly assigned phase through crash recovery with a doubled worker.
+              'prestart_storage_wait': ['test_a_pause_after_prestart_storage_wait_parks_the_real_loop_and_its_resume_runs_once'],
+              'continue_resume_writer_wait': [
+                  f'test_a_paused_admitted_continue_names_only_its_own_start[{rail}]'
+                  for rail in ('none', 'predecessor', 'predecessor_local', 'source', 'deadline')],
+              'working_recovery_relay': [
+                  *(f'test_real_crash_retry_carries_original_source_across_two_lost_receivers[{origin}]'
+                    for origin in ('crash-main', 'stored_new_id-project')),
+                  *(f'test_real_stop_restores_a_dispatched_receiver_without_its_first_checkpoint[{door}]'
+                    for door in ('quit', 'acknowledged-restart')),
+                  *(f'test_a_relay_never_guesses_missing_prior_dispatch_or_replaces_a_newer_source[{damage}]'
+                    for damage in ('missing_mark', 'later_mark', 'newer_torn'))],
+              'mermaid_continuity': [
+                  f'test_a_retry_that_cannot_read_the_repair_row_holds_and_the_next_one_shows_its_recorded_words[{origin}]'
+                  for origin in ('crash', 'stored_new_id')],
+              # A9's eight marked Project cases and S10/S10b's guarded cases are already
+              # selected by the whole-file worker_stop_hold, worker_starts and worker_job_seam below.
+          }
+          SIZE = {
+              'smoke': ['test_no_oversized_modules', 'test_size_ratchet_manifest_matches_live_tree',
+                        'test_size_ratchet_transition_against_explicit_base', 'test_no_extremely_oversized_functions'],
+              'repo_health_smoke': ['test_checked_in_manifest_generator_check_is_exact'],
+              'reference_book_budgets': ['test_a_change_does_not_grow_the_body_map',
+                                         'test_every_book_chapter_fits_one_default_read',
+                                         'test_a_change_does_not_grow_bible_or_the_prompts',
+                                         'test_a_change_does_not_grow_first_request_low_max',
+                                         'test_a_change_does_not_grow_first_request_nano',
+                                         'test_first_request_ratchet_is_symmetric_across_git_and_archive_and_includes_connections'],
+          }
+          # These are proof anchors, not every optional diagnostic the producer may add. The final
+          # raw summary must also say every check it declares passed, including exact cleanup.
+          SURVIVAL = {'everything_of_worker_ended_at_release', 'lock_free_at_release', 'kept_alive_at_release',
+                      'generation_stop_ends_kept'}
+          OUTER = {'raw_grandchild_in_outer_job'}
+          CONTROL = OUTER | {'control_grandchild_alive_at_release', 'control_lock_held_at_release'}
+          CASES = {
+              ('witness', 'production'): {'early_exit_is_ended_by_its_boundary', 'late_exit_is_not_ended_at_its_boundary',
+                                          'late_exit_is_seen_later', 'reused_number_is_unknown', 'unreadable_wait_is_unknown'},
+              ('crash', 'production'): SURVIVAL | OUTER | {'grandchild_in_worker_job', 'chromium_works_with_sandbox',
+                  'chromium_in_worker_job', 'memory_view_child_in_worker_job', 'memory_view_child_exited',
+                  'fixture_task_ran', 'kept_service_workspace_bound'},
+              ('crash', 'permissive'): CONTROL | {'permissive_flags_set', 'grandchild_left_worker_job',
+                                               'grandchild_still_contained', 'control_worker_job_settled'},
+              ('crash', 'base'): CONTROL | {'base_worker_has_no_job', 'raw_grandchild_outlives_root_alone'},
+              ('panic', 'production'): OUTER | {'panic_request_is_not_exit_proof', 'panic_asked_the_exact_job',
+                                        'panic_job_not_certified', 'panic_held_reads_known', 'panic_all_held_signalled',
+                                        'lock_free_after_panic', 'panic_job_empty'},
+              ('retire', 'production'): SURVIVAL | OUTER | {'worker_left_its_loop',
+                  'fixture_task_ran', 'kept_service_workspace_bound',
+                  'wrapper_and_child_share_exact_launch_and_generation_jobs', 'wrapper_exits_before_one_kept_stop',
+                  'single_kept_stop_spares_other_after_wrapper_exit'},
+              ('birth', 'production'): {'kept_service_workspace_bound', 'worker_died_before_ledger_publication', 'service_alive_while_unanswered',
+                                        'update_blocks_unpublished_kept_start', 'update_fence_proves_kept_ended_or_refuses'},
+              ('install', 'production'): {'A_cold_worker_engine_request', 'A_owner_stop_accepted', 'A_task_cancelled',
+                  'A_as_required_at_boundary', 'B_as_required_at_boundary', 'R_as_required_at_boundary',
+                  'R_engine_same_and_answering', 'R_restart_went_through_each_seam_once',
+                  'K_as_required_at_boundary', 'K_kept_ended_at_native_retire', 'K_engine_same_and_answering',
+                  'K_kept_writer_ledgered_before_crash', 'K_successor_L_exact_membership',
+                  'K_successor_writer_fence_passed', 'K_kept_launch_no_longer_owes_writer_proof',
+                  'Q_as_required_at_boundary',
+                  'P_as_required_at_boundary', 'Q_launcher_quit_cleanly', 'P_panic_flag_written',
+                  'P_engine_live_on_second_generation', 'stock_ports_unoccupied', 'P_stock_ports_still_unoccupied',
+                  *(f'{label}_bystanders_unaffected' for label in 'ABRKQP'),
+                  *(f'{label}_L_exact_membership' for label in 'ABRKQP'),
+                  *(f'{label}_ended_when_retire_returned' for label in 'BRK')},
+          }
+          SMOKE_RUNS = {f'py{tag}-{case}-{variant}': (tag, case, variant)
+                        for tag in VERSIONS for case, variant in CASES if case != 'install' or tag == '312'}
+          NAMES = ('native310', 'native312', 'portable310', 'portable312', 'size', 'structure')
+          REPORT = {'identity': None, 'steps': {name: 'not_run' for name in ('shape', 'shipped', 'env', *NAMES)},
+                    'suites': {name: {'ok': False, 'code': 'not_run'} for name in NAMES},
+                    'smokes': {name: {'ok': False, 'code': 'not_run'} for name in SMOKE_RUNS}, 'setup': {}}
+          SAFE_CLASSES = {'AssertionError', 'AttributeError', 'CalledProcessError', 'FileExistsError', 'FileNotFoundError',
+                          'ImportError', 'JSONDecodeError', 'KeyError', 'ModuleNotFoundError', 'OSError', 'ParseError',
+                          'PermissionError', 'RuntimeError', 'TimeoutError', 'TimeoutExpired', 'TypeError',
+                          'UnmeasuredText', 'ValueError'}
+          OBSERVED = {'alive', 'ended', 'unknown', 'absent', 'refused', 'first_write', 'in', 'out', 'free', 'held'}
+          OBSERVATIONS = {'grandchild_in_some_job', 'grandchild_in_worker_job', 'release_grandchild',
+                          'release_bash', 'release_kept', 'lock_at_release', 'service_at_fence', 'fence_answer'}
+          COUNT_KEYS = {'generations', 'chromium_processes', 'worker_job_members', 'members_gone_before_hold',
+                        'members_unproven', 'release_not_ended', 'A_answer_status', 'R_answer_status',
+                        'P_answer_status', 'Q_launcher_exit', 'P_launcher_exit', 'alive_at_cleanup', 'panic_job_active',
+                        *(f'panic_{phase}_{state}' for phase in ('backstop', 'deadline')
+                          for state in ('alive', 'ended', 'unknown'))}
+          STAGES = {'start', 'witness', 'crash', 'task', 'release', 'panic', 'retire', 'birth', 'fence', 'K_fence',
+                    'install', 'engine_fetch', 'bystanders', 'launcher-1', 'launcher-2', 'P_panic',
+                    *(f'{label}_door' for label in 'ABRKQ')}
+          LAUNCH_COUNT_CASE = (
+              'tests.test_windows_worker_job',
+              'test_each_kept_launch_is_born_in_both_jobs_and_its_own_stop_spares_a_peer_after_its_leader_exits',
+          )
+          SOURCE = {}
+          PY = {}
+
+          def record():
+              suite = REPORT['suites']
+              ok = REPORT['verdict'] = {name: all(suite[n]['ok'] for n in NAMES[:4])
+                                            and all(row['ok'] for row in REPORT['smokes'].values())
+                                        if name == 'windows_behaviour' else suite[name]['ok']
+                                        for name in ('windows_behaviour', 'size', 'structure')}
+              PUBLIC.write_text(json.dumps(REPORT, indent=1), encoding='utf-8')
+              return ok
+
+          def read_json(path):
+              if path.stat().st_size > 16 * 1024 * 1024:
+                  raise ValueError('oversize proof')
+              return json.loads(path.read_text(encoding='utf-8'))
+
+          def error_projection(text):
+              # Tracked source and the one generated probe; never raw traceback lines, messages, or parameter IDs.
+              found = []
+              text = text.replace('\r\n', '\n').replace(chr(92), '/')
+              pattern = (r'File "([^"\r\n]+\.py)", line (\d{1,6})'
+                         r'|(?:^|\n)\s*([A-Za-z]:/[^\r\n:"]+?\.py|[\w/.-]+\.py):(\d{1,6}):')
+              for m in re.finditer(pattern, text):
+                  file, line = (m[1], m[2]) if m[1] else (m[3], m[4])
+                  p = Path(file)
+                  if p == VENV_PROBE and (location := f'qualification-venv-probe:{line}') not in found:
+                      found.append(location)
+                  for root in (WS, Q / 'base'):
+                      name = p.relative_to(root).as_posix() if p.is_absolute() and p.is_relative_to(root) else file
+                      if name in SOURCE and (location := f'{SOURCE[name]}:{line}') not in found:
+                          found.append(location)
+              classes = [m for m in re.findall(r'(?:^|\n)\s*(?:E\s+)?(?:[\w.]+\.)?([A-Za-z]+)(?=[:\n]|$)', text)
+                         if m in SAFE_CLASSES]
+              return {'error_class': classes[-1] if classes else 'unclassified', 'error_at': found[-8:]}
+
+          def failure(exc):
+              # This is the workflow controller's own exception, never write its arbitrary string publicly.
+              with (Q / 'controller.log').open('a', encoding='utf-8') as log:
+                  traceback.print_exception(type(exc), exc, exc.__traceback__, file=log)
+              name = type(exc).__name__
+              own = [frame.lineno for frame in traceback.extract_tb(exc.__traceback__) if frame.filename == __file__]
+              return {'ok': False, 'code': 'controller_error', 'error_class': name if name in SAFE_CLASSES else 'unclassified',
+                      'error_at': [f'qualification-driver:{own[-1]}'] if own else []}
+
+          def private(name, argv, *, cwd=WS, env=None, timeout=None):
+              with (Q / f'{name}.log').open('xb') as log:
+                  return subprocess.run(list(map(str, argv)), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                        stdout=log, stderr=subprocess.STDOUT, timeout=timeout).returncode
+
+          def setup(name, argv, **options):
+              try:
+                  code = private(name, argv, **options)
+              except (OSError, subprocess.TimeoutExpired) as exc:
+                  REPORT['setup'][name] = failure(exc)
+                  raise
+              row = REPORT['setup'][name] = {'returncode': code, 'ok': code == 0}
+              if code:
+                  row.update(error_projection((Q / f'{name}.log').read_text(encoding='utf-8', errors='replace')[-16384:]))
+                  raise RuntimeError('setup returned nonzero')
+              record()
+
+          def setup_python():
+              env = {k: v for k, v in os.environ.items() if not k.startswith(('UV_', 'PIP_', 'PYTHON'))
+                     and not k.endswith(('_TOKEN', '_KEY', '_PASSWORD', '_SECRET', '_CREDENTIALS'))
+                     and k not in {'__PYVENV_LAUNCHER__', 'VIRTUAL_ENV', 'GITHUB_ENV', 'GITHUB_OUTPUT',
+                                   'GITHUB_PATH', 'GITHUB_STATE', 'GITHUB_STEP_SUMMARY'}}
+              env.update(UV_NO_CACHE='1', UV_PYTHON_DOWNLOADS='never', PIP_NO_CACHE_DIR='1', PYTHONDONTWRITEBYTECODE='1',
+                         PLAYWRIGHT_BROWSERS_PATH=str(Q / 'chromium'))
+              shipped = Q / 'shipped' / 'python.exe'
+              setup('shipped_download', ['pwsh', '-NoLogo', '-NoProfile', '-NonInteractive', '-File',
+                  WS / 'scripts/download_python_standalone.ps1', '-Dest', shipped.parent, '-InterpreterOnly'], cwd=Q,
+                  env=env, timeout=900)
+              setup('shipped_probe', [shipped, '-I', '-S', '-c',
+                  "import sys; assert sys.platform == 'win32' and sys.version.split()[0] == '3.12.15'"], cwd=Q, env=env)
+              REPORT['steps']['shipped'] = 'success'
+              REPORT['steps']['env'] = 'in_progress'
+              VENV_PROBE.write_text('''import importlib.metadata as md, importlib.util, json, sys, sysconfig
+          from importlib.machinery import PathFinder
+          from pathlib import Path
+          version, *paths = sys.argv[1:]
+          base, venv, workspace = (Path(p).resolve() for p in paths)
+          executable = Path(sys.executable).resolve()
+          assert sys.platform == 'win32' and sys.implementation.name == 'cpython' and sys.maxsize > 2**32, 'windows_cpython_x64'
+          assert sys.version.split()[0] == version, 'interpreter_version'
+          assert Path(sys.prefix).resolve() == venv != Path(sys.base_prefix).resolve(), 'venv_prefix'
+          assert Path(sys._base_executable).resolve() == base, 'base_executable'
+          assert executable == venv / 'Scripts/python.exe' and executable != base, 'venv_redirector'
+          assert all(p and not Path(p).resolve().is_relative_to(workspace) for p in sys.path), 'checkout_on_startup_path'
+          try:
+              md.distribution('ouroboros')
+          except md.PackageNotFoundError:
+              pass
+          else:
+              raise AssertionError('project_distribution_installed')
+          site = Path(sysconfig.get_path('purelib')).resolve()
+          assert site == venv / 'Lib/site-packages', 'dependency_site'
+          for item in site.iterdir():
+              assert not (item.name.casefold().startswith('__editable__') or item.suffix.casefold() == '.egg-link'), 'editable_file'
+              if item.suffix.casefold() == '.pth':
+                  assert workspace.as_posix().casefold() not in item.read_text(encoding='locale', errors='surrogateescape').casefold().replace(chr(92), '/'), 'checkout_pth'
+          for dist in md.distributions(path=[str(site)]):
+              direct = json.loads(dist.read_text('direct_url.json') or '{}')
+              assert not direct.get('dir_info', {}).get('editable'), 'editable_metadata'
+          # The lock selects the same Windows wheels, except for the Python-specific Pillow line.
+          pins = {'playwright': '1.66.0', 'pytest': '9.1.1', 'pytest-timeout': '2.4.0', 'pytest-xdist': '3.8.0', 'psutil': '7.2.2',
+                  'pillow': '12.3.0' if version.startswith('3.10.') else '13.0.0'}
+          for name, expected in pins.items():
+              dist = md.distribution(name)
+              assert dist.version == expected and Path(dist.locate_file('')).resolve() == site, 'locked_dependency'
+          # -I starts away from the checkout. Use the same explicit source choice as the consumers.
+          # An unrelated installed `tests` is fine if it does not win resolution. `scripts` is a namespace.
+          for name in ('ouroboros', 'supervisor', 'devtools', 'server', 'launcher'):
+              assert importlib.util.find_spec(name) is None, 'project_on_startup_path'
+          # Observe the linked version without opening a database or selecting a journal mode.
+          try:
+              import sqlite3
+          except ImportError:
+              pass
+          else:
+              print('WJ5361_SQLITE:' + '.'.join(map(str, sqlite3.sqlite_version_info)))
+          sys.path.insert(0, str(workspace))
+          for name in ('ouroboros', 'supervisor', 'tests', 'devtools', 'server', 'launcher', 'scripts'):
+              spec = importlib.util.find_spec(name)
+              if name == 'scripts':
+                  locations = spec.submodule_search_locations if spec else None
+                  assert locations and spec.origin is None, 'scripts_namespace'
+                  portions = [Path(p).resolve() for p in locations]
+                  assert portions[0] == workspace / 'scripts', 'scripts_checkout_first'
+                  assert all(p.is_relative_to(site) for p in portions[1:]), 'scripts_extra_portion'
+                  for child in ('claudexor_quit_witness', 'claudexor_lifecycle_smoke', 'claudexor_platform_smoke',
+                                'domain_graph', 'ui_control_inventory', 'regenerate_size_ratchet'):
+                      module = PathFinder.find_spec('scripts.' + child, locations)
+                      assert module and module.origin and Path(module.origin).resolve() == workspace / f'scripts/{child}.py', 'source_scripts'
+              else:
+                  source = name + '.py' if name in ('server', 'launcher') else name + '/__init__.py'
+                  assert spec and spec.origin and Path(spec.origin).resolve() == workspace / source, 'source_checkout'
+          ''', encoding='utf-8')
+              for tag, base_python in (('310', Path(sys.executable)), ('312', shipped)):
+                  venv = Q / f'v{tag}'
+                  setup(f'sync{tag}', ['uv', 'sync', '--locked', '--extra', 'browser', '--group', 'dev',
+                                       '--no-install-project', '--python', base_python],
+                        env={**env, 'UV_PROJECT_ENVIRONMENT': str(venv)}, timeout=900)
+                  PY[tag] = venv / 'Scripts' / 'python.exe'
+                  setup(f'probe{tag}', [PY[tag], '-I', '-B', VENV_PROBE, VERSIONS[tag], base_python, venv, WS],
+                        cwd=Q, env=env, timeout=60)
+                  REPORT['setup'][f'probe{tag}']['sqlite_version'] = probe_sqlite_version(f'probe{tag}')
+              # Use the product's checksum-verified binary, not Playwright's unrelated browser revision.
+              chrome = '''import os, sys
+          from pathlib import Path
+          workspace = Path.cwd().resolve()
+          sys.path.insert(0, str(workspace))
+          from ouroboros import chromium_runtime as chromium
+          assert Path(chromium.__file__).resolve() == workspace / 'ouroboros/chromium_runtime.py'
+          assert chromium.main(['install']) == 0
+          root = chromium.browsers_root(os.environ['PLAYWRIGHT_BROWSERS_PATH'])
+          path = chromium.installed_executable(root, chromium.host_pin())
+          assert path is not None and path.is_file() and path.resolve().is_relative_to(root.resolve())
+          '''
+              REPORT['setup']['chromium'] = contained('chromium', '310', 900, ['-I', '-B', '-c', chrome], env)
+              assert REPORT['setup']['chromium']['ok'], 'Chromium preparation unconfirmed'
+              return env
+
+          def probe_sqlite_version(name):
+              try:
+                  with (Q / f'{name}.log').open('rb') as log:
+                      match = re.fullmatch(rb'WJ5361_SQLITE:([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\r?\n',
+                                           log.read(128))
+              except OSError:
+                  return None
+              return list(map(int, match.groups())) if match else None
+
+          def git(*args):
+              with (Q / 'git.log').open('ab') as log:
+                  return subprocess.check_output(['git', '-C', str(WS), *args], stderr=log)
+
+          def shape():
+              e = read_json(Path(os.environ['GITHUB_EVENT_PATH']))
+              repo = os.environ['GITHUB_REPOSITORY']
+              ref, head = os.environ['GITHUB_REF'], os.environ['GITHUB_SHA']
+              assert repo == e['repository']['full_name'] == 'razzant/ouroboros'
+              assert os.environ['GITHUB_ACTIONS'] == 'true' and os.environ['GITHUB_EVENT_NAME'] == 'push'
+              assert sys.platform == 'win32' and os.environ['RUNNER_ENVIRONMENT'] == 'github-hosted'
+              assert ref.startswith('refs/heads/qualification/win5361-') and e['ref'] == ref
+              assert e['deleted'] is False and e['after'] == head
+              parents = git('rev-list', '--parents', '-n', '1', 'HEAD').decode('ascii').split()
+              tree = git('rev-parse', 'HEAD^{tree}').decode('ascii').strip()
+              assert parents == [head, BASE, TIP] and re.fullmatch(r'[0-9a-f]{40}', head) and re.fullmatch(r'[0-9a-f]{40}', tree)
+              assert not git('status', '--porcelain')
+              overlays = {'.github/workflows/win5361.yml', SMOKE}
+              tracks = lambda rev: set(git('ls-tree', '-r', '--name-only', '-z', rev).decode('utf-8').split('\0'))
+              paths = tracks('HEAD')
+              assert overlays <= paths and not overlays & (tracks(BASE) | tracks(TIP))
+              SOURCE.update({name: name for name in paths if re.fullmatch(r'[A-Za-z0-9_./-]+\.py', name)})
+              return {'head': head, 'base_head_parent_1': BASE, 'tip_head_parent_2': TIP, 'tree': tree,
+                      'overlay_in_tip': False, 'overlay_only_on_head': True,
+                      **{f'paths_changed_vs_{k}': git('diff', '--name-only', '-z', sha, 'HEAD').count(b'\0')
+                         for k, sha in (('base', BASE), ('tip', TIP))}}
+
+          def contained(name, tag, timeout, args, env):
+              out = Q / f'{name}-evidence'
+              command = [str(PY[tag]), *map(str, args)]
+              code = private(name, [PY[tag], '-I', '-B', '-S', 'scripts/safe_test.py', '--temp-parent', Q / 'st',
+                                    '--evidence-dir', out, '--timeout', timeout, '--', *command], env=env)
+              records = list(out.glob('run-*'))
+              row = {'returncode': code, 'receipt': 'missing_or_ambiguous', 'ok': False}
+              if len(records) == 1:
+                  try:
+                      data = read_json(records[0] / 'result.json')
+                      owner = read_json(records[0] / 'owner.json')
+                      clean = {k: data[k] == '' for k in ('containment_error', 'launch_error', 'source_gap', 'stopped',
+                                    'interrupt_escalation', 'evidence_fallback', 'evidence_error')}
+                      cleanup = data['cleanup']
+                      identity = (data['command'] == owner['command'] == command and data['scratch'] == owner['scratch']
+                                  and Path(data['scratch']).parent == Q / 'st')
+                      row['receipt'] = ('complete' if all(clean.values()) and identity and data['execution'] == 'executed'
+                                        and type(data['returncode']) is int and data['returncode'] == code
+                                        and isinstance(cleanup['released'], list) and isinstance(cleanup['retained'], list)
+                                        and data['kept'] == [] and data['retention_reason'] == ''
+                                        and data['containment_tokens'] == []
+                                        else 'unconfirmed')
+                      # A retained empty/undeclared file is not a failed Job reap or an identified live process.
+                      row['scratch_retained'] = bool(cleanup['retained'])
+                      row['receipt_gaps'] = [k for k, ok in clean.items() if not ok]
+                  except (OSError, ValueError, TypeError, KeyError):
+                      row['receipt'] = 'unreadable'
+              row['ok'] = row['receipt'] == 'complete' and code == 0
+              if not row['ok']:
+                  with (Q / f'{name}.log').open('rb') as log:
+                      log.seek(max(0, log.seek(0, 2) - 65536))
+                      row.update(error_projection(log.read().decode('utf-8', errors='replace')))
+              return row
+
+          def module(name):
+              return f'tests/test_{name}.py'
+
+          def functions(path):
+              declarations = [n for n in ast.parse((WS / path).read_text(encoding='utf-8')).body
+                              if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+              return {node: line for n in declarations for node, line in (
+                  [(f'{path}::{n.name}::{m.name}', m.lineno) for m in n.body
+                   if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name.startswith('test_')]
+                  if isinstance(n, ast.ClassDef) and n.name.startswith('Test') else
+                  [(f'{path}::{n.name}', n.lineno)] if not isinstance(n, ast.ClassDef) and n.name.startswith('test_') else [])}
+
+          def pair(nodeid):
+              # JUnit xunit2's class/name encoding: only the structural prefix uses :: separators.
+              plain, bracket, params = nodeid.partition('[')
+              file, *chain = plain.split('::')
+              assert file.endswith('.py') and chain
+              return '.'.join([file[:-3].replace('/', '.'), *chain[:-1]]), chain[-1] + bracket + params
+
+          def diagnostic(outcome, test_at):
+              # Pytest's pinned JUnit writer uses a fixed teardown prefix. Neither that raw message nor its args leave CI.
+              message = outcome.get('message', '')
+              teardown = outcome.tag == 'error' and message.startswith('failed on teardown with ')
+              info = error_projection(message + '\n' + (outcome.text or ''))
+              at = info['error_at']
+              native_guard = (teardown and 'unexpected effects, including swallowed calls:' in message
+                              and any(loc.startswith('tests/test_launcher_handoff_stop.py:') for loc in at))
+              test = next((loc for loc in reversed(at) if loc.startswith('tests/test_')), None)
+              # Collapse repeats to the failing site and, when different, the test's nearest frame.
+              return (teardown, native_guard, info['error_class'], test_at,
+                      tuple(dict.fromkeys(([test] if test else []) + at[-1:])))
+
+          def diagnostic_summary(sites):
+              return {'diagnostics': [{'teardown': teardown, 'native_guard': guard, 'count': n,
+                                        'error_class': kind, 'test_at': test_at, 'error_at': list(at)}
+                                      for (teardown, guard, kind, test_at, at), n in sites.most_common()],
+                      'diagnostic_outcomes': sites.total(),
+                      'teardown_errors': sum(n for (teardown, *_), n in sites.items() if teardown),
+                      'native_guard_teardown_errors': sum(n for (_, guard, *_), n in sites.items() if guard)}
+
+          def launch_job_counts(text):
+              # Ignore the displayed source line of the assert. Admit only one complete marker line.
+              tokens = re.findall(r'^(?:(?:E[ \t]+)?AssertionError: )?(WJ5361_COUNT:[^\r\n]*)\r?$', text, re.M)
+              if len(tokens) != 1:
+                  return None
+              number = r'(-1|[0-9]{1,10})'
+              match = re.fullmatch(r'WJ5361_COUNT:([ab]):' + ':'.join((number,) * 3), tokens[0])
+              if match is None:
+                  return None
+              count, total, active = map(int, match.groups()[1:])
+              # The exact failed assertion compares with the held survivors, not a fixed count of one.
+              if max(count, total, active) <= 0xFFFFFFFF:
+                  return {match[1]: {'count': count, 'total': total, 'active': active}}
+              return None
+
+          # Capture the exact selected nodes in the very invocation that writes this private JUnit.
+          COLLECT = '''import json, os, sys
+          from pathlib import Path
+          target, size_base, *args = sys.argv[1:]
+          if size_base:
+              # safe_test scrubs inherited policy variables. Restore only the pinned size controls here.
+              os.environ['OURO_SIZE_RATCHET_BASE_REF'] = size_base
+              os.environ['OURO_BOOK_GROWTH_MODE'] = 'block'
+              os.environ.pop('GITHUB_EVENT_NAME', None)
+          workspace = Path.cwd().resolve()
+          sys.path.insert(0, str(workspace))
+          import pytest
+          class Inventory:
+              def pytest_collection_finish(self, session):
+                  assert session.config.rootpath.resolve() == workspace
+                  assert all(item.path.resolve().is_relative_to(workspace / 'tests') for item in session.items)
+                  Path(target).write_text(json.dumps([item.nodeid for item in session.items]), encoding='utf-8')
+          raise SystemExit(pytest.main(args, plugins=[Inventory()]))
+          '''
+
+          def suite(name, tag, exact, whole, env):
+              xml, ids = Q / f'{name}.xml', Q / f'{name}.json'
+              first = NATIVE_FIRST if name.startswith('native') else ()
+              declared = [*first, *(f'{module(key)}::{test}' for key, tests in exact.items() for test in tests)]
+              exact_ids = set(declared)
+              files = [module(key) for key in whole]
+              file_functions = {path: functions(path) for path in {*files, *(module(key) for key in exact),
+                                *(node.split('::', 1)[0] for node in first)}}
+              whole_ids = set().union(*(file_functions[path] for path in files))
+              definitions = {node: f'{path}:{line}' for path, found in file_functions.items() if path in SOURCE
+                             for node, line in found.items()}
+              assert len(exact_ids) == len(declared) and all(file_functions[path] for path in files)
+              assert all(node.partition('[')[0] in definitions and node.partition('[')[0] not in whole_ids
+                         for node in exact_ids)
+              opts = ['-m', 'size_ratchet'] if name == 'size' else []
+              launch = contained(name, tag, 2400 if name in ('size', 'structure') else 3600,
+                  ['-I', '-B', '-c', COLLECT, ids, BASE if opts else '', *PYTEST_ARGS, *opts,
+                   f'--junitxml={xml}', *first, *files, *sorted(exact_ids - set(first))], env)
+              row = {**launch, 'ok': False, 'code': 'missing_suite_proof'}
+              if not xml.is_file() or not ids.is_file():
+                  return row
+              nodes = read_json(ids)
+              selected = Counter(map(pair, nodes))
+              required = Counter(map(pair, exact_ids))
+              test_sites = {pair(node): definitions.get(node.partition('[')[0]) for node in nodes}
+              root = ET.parse(xml).getroot()
+              counts, actual, sites = Counter(), Counter(), Counter()
+              executed = []
+              launch_count_failures = []
+              # Pinned pytest 9.1.1 writes subtest outcomes under the parent node's JUnit
+              # reporter, not independent passing testcases. Keep every outcome and enforce uniqueness.
+              for tc in root.iter('testcase'):
+                  key = tc.get('classname', ''), tc.get('name', '')
+                  outcomes = [child for child in tc if child.tag in ('error', 'failure', 'skipped')]
+                  executed.append(key)
+                  actual[key] += 1
+                  counts[outcomes[0].tag if outcomes else 'passed'] += 1
+                  for outcome in outcomes:
+                      if outcome.tag != 'skipped':
+                          sites[diagnostic(outcome, test_sites.get(key))] += 1
+                      if name.startswith('native') and key == LAUNCH_COUNT_CASE and outcome.tag == 'failure':
+                          launch_count_failures.append(outcome.text or '')
+              missing_functions = whole_ids - {node.partition('[')[0] for node in nodes}
+              unexpected_selection = sum(node not in exact_ids and node.partition('[')[0] not in whole_ids for node in nodes)
+              duplicates = sum(m - 1 for m in actual.values()) + sum(m - 1 for m in selected.values())
+              ordered = not first or (tuple(nodes[:len(first)]) == first
+                                      and executed[:len(first)] == list(map(pair, first)))
+              ok = (launch['ok'] and bool(selected) and actual == selected and not duplicates and not missing_functions
+                    and not required - actual and not unexpected_selection and counts['passed'] == actual.total() and ordered
+                    and (name != 'size' or (actual == required and actual.total() == 11)))
+              if selected[LAUNCH_COUNT_CASE] == actual[LAUNCH_COUNT_CASE] == len(launch_count_failures) == 1:
+                  if (launch_counts := launch_job_counts(launch_count_failures[0])) is not None:
+                      row['launch_job_counts'] = launch_counts
+              return {**row, 'ok': ok, 'code': 'passed' if ok else 'unqualified_suite', **diagnostic_summary(sites),
+                      'unexpected_in_collection': unexpected_selection,
+                      'tests': actual.total(), 'collected': selected.total(), 'passed': counts['passed'],
+                      'failed': counts['failure'], 'errors': counts['error'], 'skipped': counts['skipped'],
+                      'duplicates': duplicates, 'required_missing': (required - actual).total(),
+                      'whole_file_tests_missing': len(missing_functions), 'missing_from_junit': (selected - actual).total(),
+                      'unexpected_in_junit': (actual - selected).total(),
+                      **({'required_order_observed': ordered} if first else {})}
+
+          def task_submit_diagnostic(raw):
+              failure = raw.get('task_submit_failure')
+              if (raw['case'] != 'install' or raw['variant'] != 'production' or raw['python'] != VERSIONS['312']
+                      or raw['verdict'] != 'FAILED' or not isinstance(failure, dict)):
+                  return None
+              door, cause, missing, issued = map(failure.get, ('door', 'cause', 'missing_roles', 'issued_steps'))
+              if door not in ('A', 'B', 'R', 'K', 'Q', 'P') or raw['stage'] != ('P_panic' if door == 'P' else f'{door}_door'):
+                  return None
+              pre_admitted = ('endpoint_mismatch', 'admission_refused', 'admission_unconfirmed')
+              if cause not in (*pre_admitted, 'launcher_exited', 'task_terminal', 'report_deadline', 'report_or_handle_error'):
+                  return None
+              if (cause != 'endpoint_mismatch' and raw['checks'].get(f'{door}_task_targets_fixture') is not True
+                      or cause not in pre_admitted and raw['checks'].get(f'{door}_task_admitted') is not True):
+                  return None
+              roles, steps = ['root', 'child', 'grandchild', 'hold'], ['root', 'hold']
+              if door in 'AKQP':
+                  roles.append('kept')
+              if door == 'A':
+                  roles.append('bash-child')
+              if missing is None:
+                  if 'missing_roles' not in failure or cause not in (*pre_admitted, 'report_or_handle_error'):
+                      return None
+              elif (not isinstance(missing, list) or missing != [role for role in roles if role in missing]
+                    or (not missing and cause != 'report_or_handle_error')):
+                  return None
+              if not isinstance(issued, list) or issued != steps[:len(issued)]:
+                  return None
+              enums = {
+                  'task_status_observed': ('unknown', 'waiting_only', 'running', 'terminal'),
+                  'terminal_status': ('unknown', 'completed', 'failed', 'cancelled', 'rejected_duplicate'),
+                  'terminal_origin': ('unknown', 'model_final', 'host_notice', 'host_salvage'),
+                  'execution_reason': ('unreported', 'other', 'task_exception', 'provider_unavailable', 'provider_failure',
+                      'llm_api_error', 'context_capacity', 'context_overflow', 'required_reference_unavailable',
+                      'budget_exhausted', 'worker_job_refused', 'worker_crash_retry_exhausted', 'deadline_local',
+                      'deadline_exceeded'),
+                  'requested_route': ('unknown', 'loopback_fixture', 'other'),
+                  'model_execution': ('unknown', 'not_observed', 'usable_solve_response'),
+                  'stub_opening': ('not_observed', 'with_run_command', 'no_run_command', 'other_model'),
+                  'stub_first_reply': ('not_observed', 'fixture_step', 'final', 'finalization', 'non_fixture'),
+              }
+              allowed = {key: failure.get(key) for key in enums}
+              if any(value not in enums[key] for key, value in allowed.items()):
+                  return None
+              if ((allowed['task_status_observed'] == 'terminal') != (allowed['terminal_status'] != 'unknown')
+                      or cause == 'task_terminal' and allowed['terminal_status'] == 'unknown'):
+                  return None
+              phases = failure.get('observed_phases')
+              order = ('worker_received', 'context_view_saved', 'provider_error_recorded', 'run_command_processing')
+              if not isinstance(phases, list) or phases != [phase for phase in order if phase in phases]:
+                  return None
+              flags = {key: failure.get(key) for key in ('unattributed_post', 'bad_notice_frame')}
+              if any(type(value) is not bool for value in flags.values()):
+                  return None
+              return {'door': door, 'cause': cause, 'missing_roles': missing, 'issued_steps': issued,
+                      'observed_phases': phases, **allowed, **flags}
+
+          def smoke(name, tag, case, variant, env, bash):
+              repo = Q / 'base' if variant == 'base' else WS
+              destination = Q / name
+              launch = contained(name, tag, 4200 if case == 'install' else 900,
+                  ['-I', '-B', WS / SMOKE, '--case', case, '--variant', variant, '--repo', repo,
+                   '--git-bash', bash, '--evidence-dir', destination], env)
+              row = {**launch, 'case': case, 'variant': variant, 'python': VERSIONS[tag], 'ok': False}
+              if not (destination / 'summary.json').is_file():
+                  return {**row, 'code': 'missing_smoke_proof'}
+              raw = read_json(destination / 'summary.json')
+              must = CASES[(case, variant)] | {'cleanup_confirmed'}
+              if case != 'witness':
+                  must |= {'imports_from_selected_tree', 'git_bash_present'}
+              checks = raw['checks']
+              seen = [v for v in checks.values() if type(v) is bool]
+              ok = (launch['ok'] and raw['case'] == case and raw['variant'] == variant and raw['python'] == VERSIONS[tag]
+                    and raw['verdict'] == 'PASSED' and raw['reason'] == '' and len(seen) == len(checks) and all(seen)
+                    and all(checks.get(key) is True for key in must))
+              summary = {**row, 'ok': ok, 'code': 'passed' if ok else 'unqualified_smoke',
+                         'checks': {key: checks[key] for key in sorted(must) if type(checks.get(key)) is bool},
+                         'required_missing': sorted(must - checks.keys()), 'checks_total': len(checks),
+                         'checks_passed': seen.count(True), 'checks_failed': seen.count(False),
+                         'verdict': raw['verdict'] if raw['verdict'] in ('PASSED', 'FAILED', 'REFUSED', 'INCOMPLETE') else 'unknown',
+                         'stage': raw['stage'] if raw['stage'] in STAGES else 'withheld',
+                         'counts': {key: n for key, n in raw['counts'].items() if key in COUNT_KEYS and type(n) is int},
+                         'observed': {key: v for key, v in raw['observed'].items() if key in OBSERVATIONS and v in OBSERVED}}
+              if raw['reason'] in must:
+                  summary['failed_contract_check'] = raw['reason']
+              if not ok:
+                  if name == 'py312-install-production' and (submission := task_submit_diagnostic(raw)) is not None:
+                      summary['task_submit_failure'] = submission
+                  witness = destination / 'private' / 'witness.json'
+                  if witness.is_file():
+                      details = read_json(witness).get('private', {})
+                      text = details.get('error', '')
+                      if isinstance(text, str) and text:
+                          summary.update(error_projection(text))
+              return summary
+
+          def measure(name, table, fn, *args):
+              try:
+                  table[name] = fn(name, *args)
+              except Exception as exc:
+                  table[name] = failure(exc)
+              REPORT['steps'][name] = 'success' if table[name]['ok'] else 'failure'
+              record()
+              # A failing assertion may leave complete, settled evidence. An unconfirmed job may
+              # have left processes in this same installation; don't start another test beside it.
+              assert table[name].get('receipt') == 'complete', 'unconfirmed safe_test invocation'
+              if table is REPORT['smokes']:
+                  assert table[name].get('checks', {}).get('cleanup_confirmed') is True, 'unconfirmed smoke cleanup'
+
+          def main():
+              (Q / 'st').mkdir(parents=True, exist_ok=False)
+              phase = 'shape'
+              try:
+                  REPORT['identity'] = shape()
+                  REPORT['steps'][phase] = 'success'
+                  record()
+                  phase = 'shipped'
+                  env = setup_python()
+                  phase = 'env'
+                  base = Q / 'base'
+                  base.mkdir()
+                  archive = Q / 'base.tar'
+                  git('archive', '--format=tar', f'--output={archive}', BASE)
+                  setup('base_export', ['tar.exe', '-xf', archive, '-C', base], cwd=Q, env=env, timeout=180)
+                  assert (base / 'supervisor/worker_health.py').is_file()
+                  git_exe = shutil.which('git.exe')
+                  assert git_exe, 'git_not_found'
+                  # PATH may reach Git for Windows through cmd/bin or through mingw64/bin.
+                  git_root = Path(git_exe).resolve().parent.parent
+                  if git_root.name.casefold() == 'mingw64':
+                      git_root = git_root.parent
+                  bash = git_root / 'usr/bin/bash.exe'
+                  assert bash.is_file(), 'git_bash_not_found'
+                  REPORT['steps'][phase] = 'success'
+                  REPORT['python'] = VERSIONS
+                  for tag in VERSIONS:
+                      witness = f'py{tag}-witness-production'
+                      measure(witness, REPORT['smokes'], smoke, *SMOKE_RUNS[witness], env, bash)
+                  for tag in VERSIONS:
+                      measure(f'native{tag}', REPORT['suites'], suite, tag, NATIVE, ('windows_worker_job',), env)
+                      measure(f'portable{tag}', REPORT['suites'], suite, tag, PORTABLE,
+                              ('worker_starts', 'worker_job_seam', 'worker_stop_hold',
+                               'timeout_recovery_generation', 'server_control_panic_daemon'), env)
+                  assert git('rev-parse', 'HEAD^1').decode('ascii').strip() == BASE
+                  measure('size', REPORT['suites'], suite, '310', SIZE, (), env)
+                  measure('structure', REPORT['suites'], suite, '310', {},
+                          ('domain_manifest', 'domain_report', 'architecture_facts', 'generated_inventories',
+                           'platform_guard', 'docs_sync', 'worker_process_extraction', 'module_handle_extraction',
+                           'code_shape_facts'), env)
+                  for name, args in SMOKE_RUNS.items():
+                      tag, case, _ = args
+                      if case == 'witness':
+                          continue
+                      if case == 'install' and not all(row['ok'] for n, row in REPORT['smokes'].items() if n != name):
+                          # Native installation has the most side effects. Qualify the fixture's probes
+                          # and worker witnesses first; a bad earlier leg doesn't turn into a partial green.
+                          REPORT['smokes'][name]['code'] = 'withheld_after_failed_smoke'
+                          continue
+                      if REPORT['smokes'][f'py{tag}-witness-production']['ok']:
+                          measure(name, REPORT['smokes'], smoke, *args, env, bash)
+                      else:
+                          REPORT['smokes'][name]['code'] = 'withheld_after_failed_witness'
+              except Exception as exc:
+                  if REPORT['steps']['env'] == 'in_progress':
+                      REPORT['steps']['env'] = 'failure'
+                  if REPORT['steps'][phase] == 'not_run':
+                      REPORT['steps'][phase] = 'failure'
+                  REPORT['aborted'] = failure(exc)
+              ok = record()
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
+                  f.write('```json\n' + json.dumps(ok) + '\n```\n')
+              return 0 if all(ok.values()) and 'aborted' not in REPORT else 1
+
+          raise SystemExit(main())
+          '@
+          try {
+            $driver = Join-Path $env:RUNNER_TEMP 'win5361-qualification.py'
+            $code | Set-Content -LiteralPath $driver -Encoding utf8NoBOM
+            & python.exe -I -S $driver *> (Join-Path $env:RUNNER_TEMP 'win5361-controller.log')
+            exit $LASTEXITCODE
+          } catch {
+            Write-Host '::error::Qualification controller could not start. No Windows verdict.'
+            exit 1
+          }
+
+      - name: Upload whitelisted evidence
+        if: ${{ !cancelled() && steps.qualify.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: win5361-public
+          path: ${{ runner.temp }}/win5361-qualification.json
+          if-no-files-found: error
+          retention-days: 14
+
+  qualify-size-linux:
+    if: >-
+      github.repository == 'razzant/ouroboros' && github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/heads/qualification/win5361-') && github.event.deleted == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Require disposable Linux
+        run: test "$RUNNER_OS:$RUNNER_ENVIRONMENT" = Linux:github-hosted
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.13.13'
+          enable-cache: false
+      - name: Qualify the complete Linux size-ratchet lane
+        shell: bash
+        run: |
+          if ! python3 -I -S - >"$RUNNER_TEMP/win5361-size-controller.log" 2>&1 <<'PY'
+          import ast, json, os, re, subprocess, sys, textwrap
+          from collections import Counter
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          # Read the Windows controller's literal inputs, never run it or duplicate its pins.
+          workflow = Path('.github/workflows/win5361.yml').read_text(encoding='utf-8')
+          _, driver = workflow.split("\n          $code = @'\n", 1)
+          names = ('BASE', 'TIP', 'SIZE', 'COLLECT', 'PYTEST_ARGS')
+          defs = [n for n in ast.parse(textwrap.dedent(driver.split("\n          '@\n", 1)[0])).body
+                  if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and n.targets[0].id in names]
+          assert len(defs) == len(names)
+          pins = {n.targets[0].id: ast.literal_eval(n.value) for n in defs}
+          base, tip = pins['BASE'], pins['TIP']
+          head, ref = os.environ['GITHUB_SHA'], os.environ['GITHUB_REF']
+          event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text(encoding='utf-8'))
+          assert sys.platform == 'linux' and os.environ['RUNNER_ENVIRONMENT'] == 'github-hosted'
+          assert os.environ['GITHUB_ACTIONS'] == 'true' and os.environ['GITHUB_EVENT_NAME'] == 'push'
+          assert os.environ['GITHUB_REPOSITORY'] == event['repository']['full_name'] == 'razzant/ouroboros'
+          assert ref == event['ref'] and ref.startswith('refs/heads/qualification/win5361-')
+          assert event['deleted'] is False and event['after'] == head
+          assert all(re.fullmatch(r'[0-9a-f]{40}', sha) for sha in (head, base, tip))
+
+          q = Path(os.environ['RUNNER_TEMP']) / 'w5361-size'
+          q.mkdir()
+          home = q / 'home'
+          home.mkdir()
+          ws = Path.cwd().resolve()
+          env = dict(PATH=os.environ['PATH'], HOME=str(home), TMPDIR=str(q), LC_ALL='C',
+                     GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS='0',
+                     UV_NO_CACHE='1', UV_PYTHON_DOWNLOADS='never', UV_PROJECT_ENVIRONMENT=str(q / 'venv'))
+          git = lambda *args: subprocess.check_output(['git', *args], env=env).decode('utf-8').split()
+          assert git('rev-list', '--parents', '-n', '1', 'HEAD') == [head, base, tip]
+          assert all(git('rev-parse', '--verify', f'{sha}^{{commit}}') == [sha] for sha in (base, tip))
+          assert not git('status', '--porcelain')
+
+          shipped = q / 'shipped' / 'bin/python3'
+          subprocess.run(['bash', ws / 'scripts/download_python_standalone.sh'], cwd=q, check=True,
+                         env={**env, 'PYTHON_STANDALONE_DEST': str(shipped.parents[1]),
+                              'PYTHON_STANDALONE_INTERPRETER_ONLY': '1'})
+          subprocess.run(['uv', 'sync', '--locked', '--extra', 'browser', '--group', 'dev',
+                          '--no-install-project', '--python', shipped], env=env, check=True)
+          assert not git('status', '--porcelain')
+
+          venv_python = str(q / 'venv/bin/python')
+          ids, xml, evidence = q / 'ids.json', q / 'size.xml', q / 'evidence'
+          cases = [(f'test_{mod}', name) for mod, tests in pins['SIZE'].items() for name in tests]
+          required = Counter((f'tests.{mod}', name) for mod, name in cases)
+          expected_nodes = Counter(f'tests/{mod}.py::{name}' for mod, name in cases)
+          assert len(cases) == len(required) == 11
+          # All tests/ are collected; pin the resulting identity set, not the selection itself.
+          command = [venv_python, '-I', '-B', '-c', pins['COLLECT'], str(ids), base,
+                     *pins['PYTEST_ARGS'], '-m', 'size_ratchet', f'--junitxml={xml}', 'tests/']
+          rc = subprocess.run([venv_python, '-I', '-B', '-S', 'scripts/safe_test.py', '--temp-parent', q,
+                               '--evidence-dir', evidence, '--timeout', '1200', '--', *command], env=env).returncode
+          selected = Counter(json.loads(ids.read_text(encoding='utf-8'))) if ids.is_file() else Counter()
+          rows = list(ET.parse(xml).getroot().iter('testcase')) if xml.is_file() else []
+          actual = Counter((r.attrib['classname'], r.attrib['name']) for r in rows)
+          counts = Counter(next((c.tag for c in r if c.tag in ('failure', 'error', 'skipped')), 'passed') for r in rows)
+          inventory_ok = selected == expected_nodes and actual == required
+          projection = {k: counts[k] for k in ('passed', 'failure', 'error', 'skipped')}
+          projection.update(required=len(cases), collected=selected.total(), reported=len(rows),
+                            inventory_ok=int(inventory_ok), returncode=rc)
+          with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as summary:
+              summary.write('Linux size-ratchet\n```json\n' + json.dumps(projection) + '\n```\n')
+          assert rc == 0 and inventory_ok and counts['passed'] == len(cases)
+          receipt, = evidence.glob('run-*/result.json')
+          data = json.loads(receipt.read_text(encoding='utf-8'))
+          assert data['execution'] == 'executed' and type(data['returncode']) is int and data['returncode'] == rc
+          assert data['command'] == command and Path(data['scratch']).parent == q
+          assert all(data[k] == '' for k in ('containment_error', 'launch_error', 'source_gap', 'stopped',
+                     'interrupt_escalation', 'evidence_fallback', 'evidence_error', 'retention_reason'))
+          assert isinstance(data['cleanup']['released'], list) and isinstance(data['cleanup']['retained'], list)
+          assert data['kept'] == data['containment_tokens'] == []
+          PY
+          then
+            echo '::error::Linux size-ratchet qualification did not produce a complete passing receipt.'
+            exit 1
+          fi

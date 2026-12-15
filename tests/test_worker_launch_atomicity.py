@@ -188,7 +188,7 @@ def test_a_committed_mark_finishes_and_puts_once_in_the_same_generation(world, m
     world, workers, sent = _assignment_world(world, monkeypatch)
     _, root, pending = world
     registered, task = admitted(world)
-    failures = []
+    failures, drive_handoffs = [], []
     real_rows, real_persist = schedules._write_scheduled_tasks, queue.publish_queue_snapshot
 
     def rows(data, *args, **kwargs):
@@ -212,7 +212,10 @@ def test_a_committed_mark_finishes_and_puts_once_in_the_same_generation(world, m
         if step == "drive_started" and not failures:
             failures.append(step)
             raise store.StoreBusy("pending-drives row busy", reason="contention")
-        return real_started(root_, candidate)
+        real_started(root_, candidate)
+        assert sent == [], "drive custody is published before the queue put"
+        with store.open_store(root_, write=False) as txn:
+            drive_handoffs.append(txn.get_row("pending_drives", task["id"]).get("handoff"))
 
     monkeypatch.setattr(schedules, "_write_scheduled_tasks", rows)
     monkeypatch.setattr(queue, "publish_queue_snapshot", persist)
@@ -220,13 +223,17 @@ def test_a_committed_mark_finishes_and_puts_once_in_the_same_generation(world, m
     workers.assign_tasks()
     assert failures == [step] and sent == [] and pending == [task]
     assert row(root, registered["id"])["occurrence"].get("dispatch") != "possible", "the row is marked last"
-    assert load_task_result(root, task["id"])["schedule_admission"]["dispatch"] == "possible"
+    stored = load_task_result(root, task["id"])
+    assert stored["schedule_admission"]["dispatch"] == "possible"
+    mark = stored["admitted_dispatch_mark"]
     assert task["id"] in worker_assignment._COMMITTED_UNSENT
     before = row(root, registered["id"])
     queue.check_scheduled_tasks()  # reconcile between commit and first put: the live launch stays
     assert row(root, registered["id"]) == before and pending == [task]
     workers.assign_tasks()
     assert [entry[1]["id"] for entry in sent] == [task["id"]] and not pending
+    assert mark and drive_handoffs == [mark] * (2 if step == "row_write" else 1)
+    assert sent[0][1]["_phase_generation"] == queue.RUNNING[task["id"]]["phase_generation"] == mark
     assert row(root, registered["id"])["occurrence"]["dispatch"] == "possible"
     assert task["id"] not in worker_assignment._COMMITTED_UNSENT
     workers.assign_tasks()

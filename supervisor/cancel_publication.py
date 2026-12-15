@@ -418,7 +418,7 @@ def _register_owed_terminal_delivery(
 
 def _settle_or_reopen_intent(
     q: Any, task_id: str, *, owed_ok: bool,
-    intent: Optional[Dict[str, Any]], outcome: str, detail: str,
+    intent: Optional[Dict[str, Any]], outcome: str, detail: str, detached: Optional[dict] = None,
 ) -> None:
     """GR4-1, the ONE registration-failure rule for every settle site: an
     answer that could not be durably owed leaves the intent OPEN — the fenced
@@ -428,6 +428,10 @@ def _settle_or_reopen_intent(
     publication themselves are never gated."""
     from supervisor.task_lifecycle import _release_intent_claim, _settle_intent
 
+    if outcome == "already_settled" and detached is not None:
+        from supervisor.worker_health import offer_detached_terminal
+
+        offer_detached_terminal(q.RUNNING, task_id, detail, expected_row=detached)
     if not owed_ok and intent and intent.get("request_id"):
         _release_intent_claim(
             q, task_id,
@@ -812,7 +816,7 @@ def finish_in_process_turn(q: Any, task_id: str, turn: Optional[Dict[str, Any]],
     live = presence_execution_witness(task_id, drive_root=pathlib.Path(q.DRIVE_ROOT))
     current = _load_result_row(q, task_id) or row  # read after the witness: an end in between is settled
     if not (settled := settled_status_of(current)):
-        if live is False and carried:
+        if live is False and carried and not runner_owned:
             return None
         # The Stop stays pending, recorded as what it is.
         if live is None:
@@ -838,13 +842,24 @@ def runner_takes_stop(q: Any, task_id: str, row: Any) -> bool:
     witnessed takes the ordinary capture and kill, and saved work the queue holds takes the queue's cancel."""
     from ouroboros.presence_carrier import moved_text_turn
     from ouroboros.presence_runner import presence_execution_witness
+    from ouroboros.task_carrier import INLINE_EXECUTORS
     from supervisor.queue_transitions import settled_status_of
 
     owner = row.get("execution_owner") if isinstance(row, dict) else None
     carried_saved = (isinstance(owner, dict) and owner.get("kind") == "pooled" and not settled_status_of(row)
                      and moved_text_turn(q.DRIVE_ROOT, task_id, row.get("metadata")))
-    return ((live_presence_row(row) or carried_saved)
-            and presence_execution_witness(task_id, drive_root=pathlib.Path(q.DRIVE_ROOT)) is True)
+    if not ((isinstance(owner, dict) and owner.get("kind") == "presence") or carried_saved):
+        return False
+    if presence_execution_witness(task_id, drive_root=pathlib.Path(q.DRIVE_ROOT)) is not True:
+        return False
+    if live_presence_row(row) or carried_saved:
+        return True
+    # A saved pause is not a queue handoff. While the same inline author still holds RUNNING,
+    # its Stop lets the hold unwind, without a join on a stack waiting for that Stop.
+    with q._queue_lock:
+        meta = q.RUNNING.get(task_id) or {}
+        return (meta.get("executor") in INLINE_EXECUTORS and bool(meta.get("phase_generation"))
+                and bool((meta.get("task") or {}).get("_presence_turn")))
 
 
 def live_presence_row(row: Any) -> bool:
@@ -859,7 +874,7 @@ def live_presence_row(row: Any) -> bool:
 
 
 def _finalize_cancel_intent_on_miss(
-    q: Any, task_id: str, *, intent: Optional[Dict[str, Any]] = None,
+    q: Any, task_id: str, *, intent: Optional[Dict[str, Any]] = None, detached: Optional[dict] = None,
 ) -> str:
     """Neither queued nor running: settle an open cancel intent (or a legacy
     ``cancel_requested`` latch file) as cancelled with reconstructed cost.
@@ -969,13 +984,14 @@ def _finalize_cancel_intent_on_miss(
                 unreconciled_runs=unreconciled,
             )
             _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
-                                     outcome=SETTLED_ALREADY, detail=settled)
+                                     outcome=SETTLED_ALREADY, detail=settled, detached=detached)
             return CANCEL_ALREADY_SETTLED
         existing = load_task_result(q.DRIVE_ROOT, task_id) or existing
         cost_fields = _reconstructed_cost_fields(q, task_id, existing)
         from ouroboros.store import StoreBusy, acquisition_budget
         from ouroboros.working_checkpoint import adopt_registered_answer, registered_answer
         from supervisor.task_reaper import _deferred_reap_jobs
+        from supervisor.worker_health import offer_detached_terminal, retain_committed_inline_stop
         registry_root = pathlib.Path(existing.get("budget_drive_root") or q.DRIVE_ROOT)
         # A direct restore fence keeps a positively held answer, like dead-worker recovery.
         # Other cancel paths (including pooled restore) keep their existing outcome.
@@ -984,12 +1000,15 @@ def _finalize_cancel_intent_on_miss(
                  and bool(shutdown_cancel_text(active))
                  and registered_answer(registry_root, task_id).get("basis") in {"owed", "exhausted", "delivered"})
         adopted: Optional[Dict[str, Any]] = None
+        held_terminal = False
         # Under Q the health tick hands a retained reap back to its reaper wholly before or after
         # this write: an idle one replays over it; one out for its replay keeps the slot and the write.
         try:
             with acquisition_budget(0), q._queue_lock:
                 retained = [job for job in _deferred_reap_jobs if str(job.get("task_id") or "") == task_id]
                 replaying = any(job.get("_replaying") for job in retained)
+                if detached is not None and q.RUNNING.get(task_id) is not detached:
+                    replaying = True  # the Pause/terminal moved that row; the next custody pass captures its owner
                 if not replaying and adopt:
                     adopted = adopt_registered_answer(q.DRIVE_ROOT, existing, task_id, cause="app_stop",
                                                       attempt=int(existing.get("task_attempt") or 0),
@@ -1006,6 +1025,11 @@ def _finalize_cancel_intent_on_miss(
                             result=_miss_lane_cancel_text(active),
                         ),
                     )
+                    if (detached is not None and (stored or {}).get("status") == STATUS_CANCELLED
+                            and ((stored or {}).get("cancel_origin") or {}).get("request_id") == active.get("request_id")):
+                        held_terminal = retain_committed_inline_stop(detached, task_id)
+                        if not held_terminal:
+                            q.RUNNING.pop(task_id)  # the committed Stop owns the ordinary task_done
         except StoreBusy:  # Q never waits on the store: the open intent returns to the watchdog
             _release_intent_claim(q, task_id, error="result store contended under the queue lock", intent=intent)
             return CANCEL_FAILED
@@ -1030,7 +1054,7 @@ def _finalize_cancel_intent_on_miss(
             owed_ok = _deliver_on_miss(q, task_id, stored or existing, stored_status,
                                        unreconciled_runs=unreconciled)
             _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
-                                     outcome=SETTLED_ALREADY, detail=stored_status)
+                                     outcome=SETTLED_ALREADY, detail=stored_status, detached=detached)
             return CANCEL_ALREADY_SETTLED
         # GR2-4 ordering: the delivery seam registers the answer as OWED before
         # the intent settles — a crash between the two replays instead of losing
@@ -1039,10 +1063,13 @@ def _finalize_cancel_intent_on_miss(
         # terminal truth is on disk.
         owed_ok = _deliver_on_miss(q, task_id, stored or existing, STATUS_CANCELLED,
                                    unreconciled_runs=unreconciled)
+        if held_terminal:
+            offer_detached_terminal(q.RUNNING, task_id, stored_status, expected_row=detached,
+                                    frame=q._cancel_task_done_frame(existing, task_id, cost_fields=cost_fields))
         _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
                                  outcome="cancelled", detail="finalized on miss")
         # A reap the reaper retains (its slot, its replay) publishes this terminal once, on that replay.
-        if not retained:
+        if not retained and not held_terminal:
             q._emit_cancel_task_done(existing, task_id, cost_fields=cost_fields)
         q.persist_queue_snapshot(reason="cancel_finalize")
         return CANCEL_CANCELLED

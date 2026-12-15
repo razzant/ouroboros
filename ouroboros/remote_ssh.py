@@ -251,14 +251,20 @@ def _serves(current: Optional[Mapping[str, Any]], row: Mapping[str, Any]) -> boo
     return bool(_matches(current, row) and _alive(current) and current.get("principal"))
 
 
-def _left(end: float) -> float:
-    """What remains of one monotonic deadline; spent, a prompt typed refusal."""
-    from ouroboros.remote_engines import _unavailable
+def attach_deadline(timeout_sec: Optional[float]) -> Optional[float]:
+    return None if timeout_sec is None or timeout_sec == float("inf") else time.monotonic() + float(timeout_sec)
 
+
+def attach_remaining(end: Optional[float], limit: Optional[float] = None) -> Optional[float]:
+    """One attach's remaining time, narrowed to the next step; an unbounded caller keeps that step's default."""
+    if end is None:
+        return limit
     left = end - time.monotonic()
-    if left <= 0:
+    if not left > 0:
+        from ouroboros.remote_engines import _unavailable
+
         raise _unavailable("poll_wall_timeout", "The call used its time bound; nothing more was sent.")
-    return left
+    return left if limit is None else min(limit, left)
 
 
 def _maybe_rotated(exc: BaseException) -> bool:
@@ -286,24 +292,36 @@ def _held_token(facts: Mapping[str, Any]) -> str:
 
 
 def handshaken(row: Mapping[str, Any], facts: Mapping[str, Any], timeout_sec: Optional[float] = None,
-               renew: bool = False) -> Any:
+               renew: bool = False, *, end: Optional[float] = None) -> Any:
     """A gateway on the tunnel ``facts`` names (``remote_engines.RemoteEngineGateway``), its handshake done. With
     ``renew`` (an attaching caller), a handshake that got no answer or a refused token asks ``renew_forward`` once,
     which changes something only when the descriptor or token read again through the same live session rotated; the
-    handshake alone is then asked again. ``timeout_sec`` is one monotonic deadline for all of it: once spent, the call
-    fails at once (``poll_wall_timeout``). No other request is ever repeated."""
+    handshake alone is then asked again. An attaching caller supplies its existing monotonic deadline as ``end``;
+    otherwise ``timeout_sec`` starts that deadline here. Once spent the call fails with ``poll_wall_timeout``.
+    No other request is ever repeated."""
     from ouroboros.remote_engines import RemoteEngineGateway, default_remote_root
 
-    end = None if timeout_sec is None else time.monotonic() + float(timeout_sec)
+    if end is None:
+        end = attach_deadline(timeout_sec)
     while True:
+        attach_remaining(end)
         client = RemoteEngineGateway({**facts, "remote_root": row["remote_root"] or default_remote_root(facts)})
         try:
-            client.handshake(**({} if end is None else {"timeout_sec": _left(end)}))
+            client.handshake(timeout_sec=attach_remaining(end))
+            attach_remaining(end)  # a late synchronous answer confers no usable gateway
             return client
         except BaseException as exc:
             client.close()
-            if not renew or not _maybe_rotated(exc) or not (facts := renew_forward(row, facts, end)):
+            if not isinstance(exc, Exception):
                 raise
+            attach_remaining(end)
+            if not renew or not _maybe_rotated(exc):
+                raise
+            renewed = renew_forward(row, facts, end)
+            attach_remaining(end)  # renewal's None does not hide a spent caller deadline
+            if renewed is None:
+                raise
+            facts = renewed
             renew = False
 
 
@@ -332,7 +350,7 @@ def renew_forward(row: Mapping[str, Any], failed: Mapping[str, Any], end: Option
     folder = _tunnel_dir(name)
 
     def step() -> float:  # one step's bound, never past the caller's deadline
-        return REMOTE_ENGINE_SSH_COMMAND_SEC if end is None else min(_left(end), REMOTE_ENGINE_SSH_COMMAND_SEC)
+        return attach_remaining(end, REMOTE_ENGINE_SSH_COMMAND_SEC)
 
     def ask(command: str, spec: str) -> None:  # of the session itself (``ssh -O``)
         run_tracked(control_argv(host, command, "-L", spec), timeout_sec=step(),
@@ -381,6 +399,7 @@ def renew_forward(row: Mapping[str, Any], failed: Mapping[str, Any], end: Option
         renewed = {**now, **{key: value for key, value in facts.items() if key != "remote_token_path"}, "port": local,
                    "tokenPath": str(provisional), "engine_version": probe.engine_version,
                    "engine_build_sha": probe.engine_build_sha, "renewed_at": utc_now_iso()}
+        attach_remaining(end)
         atomic_write_json(folder / "control-api.json", renewed)
         added, provisional = "", None  # committed: what follows only retires the earlier generation
         try:
@@ -411,7 +430,8 @@ def renew_forward(row: Mapping[str, Any], failed: Mapping[str, Any], end: Option
             release_exclusive_file_lock(folder / "attach.lock", held)
 
 
-__all__ = ["bound_endpoint", "control_argv", "control_home", "control_path", "forward_spec", "handshaken",
+__all__ = ["attach_deadline", "attach_remaining", "bound_endpoint", "control_argv", "control_home", "control_path",
+           "forward_spec", "handshaken",
            "is_control_path", "logged", "master_options", "master_pid", "observed_host_key", "owned_files",
            "owned_token", "principal", "principal_refusal", "renew_forward", "rider_options", "same_generation",
            "session_target", "with_target"]

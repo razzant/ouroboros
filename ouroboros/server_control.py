@@ -717,6 +717,7 @@ def execute_panic_stop(
         from ouroboros.extension_companion import panic_kill_all
         from ouroboros.local_model import get_manager
         from ouroboros.peer_ssh import panic_stop_peer_ssh
+        from ouroboros.platform_process_target import panic_stop_worker_jobs
         from ouroboros.tools.services import kill_all_services
         from ouroboros.tools.shell import kill_all_tracked_subprocesses
         from ouroboros.workspace_executor import kill_all_foreground
@@ -774,6 +775,9 @@ def execute_panic_stop(
         for child in children:
             attempt(f"child-{child.pid}", lambda child=child: kill_worker_tree(
                 child.pid, panic_process=child), native=True)
+        # A gated Windows worker's Job whose root ``active_children`` no longer names, and the kept-services Job:
+        # one exact, wait-free request each (a live child's backstop asks its own Job).
+        attempt("worker-jobs", panic_stop_worker_jobs, native=True)
 
         request_deadline = time.monotonic() + .25
         for thread in request_threads:

@@ -1202,17 +1202,18 @@ def record_mcp_call_returned(name: str) -> None:
 
 
 @contextmanager
-def operation_start(source: Any = None):
+def operation_start(source: Any = None, *, wait: bool = True):
     """Final local operation-start point after preparation, serialized with Pause.
 
     Hold only across the local submission (for example Popen), never its wait.
     Preparation must finish first. A nested start refused here proves no effect
     for that submission, not for an earlier start in the same invocation.
+    ``wait=False``: one attempt, contention refusing it, for a start under its owner's lock.
     """
     active = _TOOL_OPERATION.get()
     source = source if source is not None else (active[0] if active else None)
     own = bool(active and active[0] is source)
-    with launch_admission(source, dispatch=own):
+    with launch_admission(source, dispatch=own, wait=wait):
         if own:
             _mark_tool_start(active[2])
         yield

@@ -40,7 +40,7 @@ class PresenceTurnExecution:
     at whichever comes first; the turn stays live until its terminal.
     """
 
-    __slots__ = ("turn_id", "identity", "result", "initial", "admission", "_capacity", "_returned", "_lock")
+    __slots__ = ("turn_id", "identity", "result", "initial", "admission", "park", "_capacity", "_returned", "_lock")
 
     def __init__(self, turn_id: str, identity: str = "") -> None:
         self.turn_id = turn_id
@@ -52,6 +52,7 @@ class PresenceTurnExecution:
         self.result.set_running_or_notify_cancel()
         self.initial.set_running_or_notify_cancel()
         self.admission: asyncio.Task | None = None
+        self.park: tuple[str, Callable[..., None]] | None = None  # installed only by the queue transfer
         self._capacity: Callable[[], None] | None = None
         self._returned = False
         self._lock = threading.Lock()

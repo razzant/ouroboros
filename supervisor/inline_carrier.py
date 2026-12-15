@@ -128,10 +128,10 @@ def inline_executors_fact(limit: int = 5) -> Dict[str, Any]:
 
 
 class _UnarmedFrames:
-    """The inline executor's frames in a process with no started pool generation (a Host serving alone;
-    a server before its first spawn or after a whole-table stop): nothing guarantees a supervisor
-    consumer, so a Presence turn's own settlement frames resolve its Host waiter HERE; every other
-    frame rides the bus as usual."""
+    """Without a supervising consumer, Presence's own frames resolve its Host waiter here.
+
+    Other frames ride any attached bus as before. An unarmed pool alone does not imply this
+    path: a server whose worker restart failed can still be draining the bus."""
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
@@ -206,6 +206,7 @@ def start_inline_turn(meta: Dict[str, Any], *, executor: str, reason: str, agent
     from supervisor import queue
     from supervisor.active_activity import get_direct_activity_registry
     from supervisor.conversation_lane import ConversationAdmissionUnconfirmed, armed
+    from supervisor.queue_publication import tick_publisher_alive, writer_alive
 
     pool = _pool()
     task = meta["task"]
@@ -224,18 +225,22 @@ def start_inline_turn(meta: Dict[str, Any], *, executor: str, reason: str, agent
     # tell the two apart by wid alone.
     wid = next(_HOST_SLOT_IDS) if presence else max(0, max(pool.WORKERS, default=-1) + 1)
     in_q: Any = stdqueue.Queue()
-    if armed():
+    queued = armed()
+    if queued:
         out_q = pool.get_event_q()
     else:
-        # No started pool generation: a producer here never creates a bus of its own (a Host serving alone
-        # would start a manager process nothing drains). An attached server bus is used; without one the
-        # Presence frames settle in-process and the rest has no consumer to reach.
+        # A Host serving alone must not start a manager process that nothing drains.
         try:
-            out_q = _UnarmedFrames(pool.get_event_q(create=False))
+            out_q = pool.get_event_q(create=False)
         except TypeError:
-            out_q = _UnarmedFrames(pool.get_event_q())  # a test's event-queue stub takes no create kwarg
+            out_q = pool.get_event_q()  # a test's event-queue stub takes no create kwarg
         except RuntimeError:
-            out_q = _UnarmedFrames(None)
+            out_q = None
+        # The loop owns the drain independently of the pool, and closes its writer on exit.
+        # Keep a Presence park and its settlement on that same FIFO, or settle locally when it has no consumer.
+        queued = presence and out_q is not None and tick_publisher_alive() and writer_alive()
+        if not queued:
+            out_q = _UnarmedFrames(out_q)
     if agent is None:
         # A Presence body is its own runner (``presence_carrier.carry_presence_turn`` builds the actor):
         # the pseudo-slot needs only the owner-wait seam, never a fresh native agent.
@@ -272,9 +277,20 @@ def start_inline_turn(meta: Dict[str, Any], *, executor: str, reason: str, agent
             log.warning("Inline executor %s for %s ended with an error", executor, task_id, exc_info=True)
         finally:
             registry.unregister(task_id)
+            park_exit = None
             with _queue_lock:
                 if pool.WORKERS.get(wid) is slot:
+                    if queued and presence and slot.busy_task_id == task_id and not slot.reaping:
+                        from ouroboros.presence_carrier import take_parked_turn_exit
+
+                        park_exit = take_parked_turn_exit(slot, task_id)
+                        if park_exit is None and pool.RUNNING.get(task_id) is meta and meta.get("worker_id") == wid:
+                            # The bus can deliver this body's pause after its slot leaves. Carry the return only
+                            # on that live handoff; its stamped pause must still win the usual queue checks.
+                            meta["_returned_inline_presence"] = slot
                     pool.WORKERS.pop(wid)
+            if park_exit is not None:
+                park_exit(ended=True)
 
     slot.proc = InlineCarrier(body, name=f"{executor}-{task_id}", on_stop=lambda: arm_inline_stop(task_id))
     slot.process_birth = f"inline:{task_id}"
@@ -331,10 +347,12 @@ def refused_carrier_reason() -> str:
 
     No started pool generation (``conversation_lane.armed``: a Host serving without a pool),
     a marker window (``worker_chat_lane.marker_window_closed``), a lane carrier parked after
-    exhausting its readiness attempts, or a spawn the lane could not make.
+    exhausting its readiness attempts, a refused Windows worker Job (until a Restart), or a
+    spawn the lane could not make.
     """
     from supervisor.conversation_lane import armed, lane_carriers, spawn_refusal
     from supervisor.worker_chat_lane import marker_window_closed
+    from supervisor.worker_process import job_refused
 
     if not armed():
         return spawn_refusal() or "pool_not_started"  # a failed boot spawn, or a Host without a pool
@@ -342,7 +360,7 @@ def refused_carrier_reason() -> str:
         return "repo_writer_gate_closed"
     if any(getattr(slot, "readiness_exhausted", False) for slot in lane_carriers()):
         return "carrier_readiness_exhausted"
-    return spawn_refusal()
+    return spawn_refusal() or ("worker_job_refused" if job_refused() else "")
 
 
 # ---------------------------------------------------------------------------

@@ -490,6 +490,7 @@ def start_agent(port: int = AGENT_SERVER_PORT) -> Optional[subprocess.Popen]:
     log.info("Starting agent: %s %s (port=%d)", EMBEDDED_PYTHON, server_py, port)
 
     env["OUROBOROS_LAUNCHER_STOP_STDIN"] = "1"  # every platform: quit stops, EOF (launcher gone) too
+    env.update(_quit.server_env())  # Windows: its Job's name and the earlier ones proven empty (ARCHITECTURE §9)
     popen_kwargs: dict = {
         "cwd": str(REPO_DIR),
         "env": env,

@@ -437,15 +437,13 @@ def retry_line(root: Any, task_id: str) -> List[str]:
 
 
 def _queue_census(root: Any) -> Optional[set]:
-    """Task ids the queue snapshot holds running or pending; ``None`` when it proves nothing (missing, stale)."""
+    """Running, pending and physically ending members; ``None`` when the snapshot proves nothing."""
+    from ouroboros.task_reads import queue_custody_ids
     from ouroboros.task_status import _load_queue_snapshot, _snapshot_is_stale
 
     try:
         snapshot = _load_queue_snapshot(pathlib.Path(root))
-        if snapshot.get("_snapshot_missing") or snapshot.get("_snapshot_invalid") or _snapshot_is_stale(snapshot):
-            return None
-        return {str(row.get("id") or (row.get("task") or {}).get("id") or "") for lane in ("running", "pending")
-                for row in snapshot.get(lane) or [] if isinstance(row, dict)} - {""}
+        return None if _snapshot_is_stale(snapshot) else queue_custody_ids(snapshot, "running", "pending", "ending")
     except Exception:
         return None
 
@@ -582,6 +580,8 @@ def tree_hold(root: Any, task_id: str, document: Dict[str, Any], *, live: Callab
         return why, {}
     if census is None:
         return "census_unknown", {}
+    if task_id in census or tree in census:
+        return "tree_live", {}  # occupancy is not a Continue offer
     why, runs = _custody_hold(root, tree, task_id)
     if why:
         return why, {}
@@ -972,7 +972,7 @@ def owed(row: Dict[str, Any]) -> bool:
 def retire_finished_review_threads(root: Any, *, engine: Any = None, live: Optional[Callable[[str], Any]] = None,
                                    census: Any = "queue", should_stop: Optional[Callable[[], bool]] = None) -> Dict[str, Any]:
     """One pass (module docstring): ``runtime_retirement``'s step. ``engine``/``live``/``census`` replace the
-    attached engine, the queue snapshot's liveness probe and its running/pending census (tests, a caller
+    attached engine, the queue snapshot's liveness probe and its census (tests, a caller
     that already holds them). ``should_stop`` is asked between tasks and between a task's operations; a pass it ends
     keeps the rest waiting (reported ``stopped``), which the maintenance child's next run takes up (``owed``). A pass
     that changed neither the cursor, the waiting tasks, the engine's hold nor the walk's record writes nothing."""

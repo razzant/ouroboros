@@ -214,7 +214,7 @@ def test_l14_a_pass_walks_each_live_row_once_not_once_per_running_row(tmp_path, 
 
     walks = []
     real = queue_timeouts._ancestors
-    monkeypatch.setattr(queue_timeouts, "_ancestors", lambda task: walks.append(1) or real(task))
+    monkeypatch.setattr(queue_timeouts, "_ancestors", lambda task, *args: walks.append(1) or real(task, *args))
     monkeypatch.setattr(silence_attention, "observe", lambda *_a: None)
 
     def one_pass(name, children):
@@ -227,6 +227,34 @@ def test_l14_a_pass_walks_each_live_row_once_not_once_per_running_row(tmp_path, 
     for name, children in (("small", 1), ("large", 50)):
         counted_walks, live = one_pass(name, children)
         assert counted_walks == live, (name, counted_walks, live)
+
+
+@pytest.mark.parametrize("children", [1, 50])
+def test_l14_a_pass_reuses_ending_links_and_missing_links(tmp_path, monkeypatch, children):
+    from supervisor import queue_timeouts, worker_pool_lifecycle
+
+    queue, workers = _live_tree(tmp_path, monkeypatch, "tree", children)
+    # Run and queue rows share an ending parent and also name parents already absent. None of those misses should
+    # walk the pool more than once. Only RUNNING progress (not the ending row's recent heartbeat) counts.
+    slot = workers.WORKERS[100] = workers.Worker(wid=100, proc=None, in_q=None, busy_task_id="ending",
+                                              reaping=True, detached_row={"task": {"id": "ending",
+                                              "parent_task_id": "root"}, "last_progress_at": 9000.0})
+    for i in range(children):
+        workers.RUNNING[f"child-{i}"]["task"].update(root_task_id="", parent_task_id="ending")
+        workers.PENDING[i]["root_task_id"] = ""
+        workers.PENDING.append({"id": f"orphan-{i}", "parent_task_id": f"gone-{i}"})
+    scans = []
+    real = worker_pool_lifecycle.ending_rows
+    monkeypatch.setattr(worker_pool_lifecycle, "ending_rows", lambda: scans.append(1) or real())
+    with queue._queue_lock:
+        activity = queue_timeouts._tree_activity(pending_events={"child-0"})
+        assert activity.progress["root"] == 1000.0
+        assert "root" in activity.queued and "root" in activity.observing
+        assert f"gone-{children - 1}" in activity.queued
+        assert scans == [1]
+        slot.detached_row = None
+        activity = queue_timeouts._tree_activity()
+    assert scans == [1, 1] and "root" not in activity.progress and "root" not in activity.queued
 
 
 @pytest.mark.parametrize("progressing, expect_observed", [(True, False), (False, True)])

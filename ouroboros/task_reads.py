@@ -57,15 +57,31 @@ def _store_stamp(root: pathlib.Path) -> Optional[tuple]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, header[24:28], tuple(log) if log else None)
 
 
-def queue_task_rows(snapshot: Dict[str, Any]):
-    """Running takes precedence over pending, and the first row in each lane wins."""
-    from ouroboros.task_results import STATUS_RUNNING, STATUS_SCHEDULED
-
-    for lane, status in (("running", STATUS_RUNNING), ("pending", STATUS_SCHEDULED)):
+def queue_members(snapshot: Dict[str, Any], *lanes: str):
+    """Read only the named lanes; ``ending`` is physical custody, not admission."""
+    for lane in lanes:
         for row in snapshot.get(lane) or ():
             if isinstance(row, dict):
                 task = row.get("task")
-                yield str(row.get("id") or row.get("task_id") or ""), (status, task if isinstance(task, dict) else {})
+                yield row, task if isinstance(task, dict) else {}
+
+
+def queue_member_id(row: Dict[str, Any], task: Dict[str, Any]) -> str:
+    return str(row.get("id") or row.get("task_id") or task.get("id") or "")
+
+
+def queue_custody_ids(snapshot: Dict[str, Any], *lanes: str) -> set[str]:
+    """Membership only, without granting authority or assuming the document is fresh."""
+    return {tid for row, task in queue_members(snapshot, *lanes) if (tid := queue_member_id(row, task))}
+
+
+def queue_task_rows(snapshot: Dict[str, Any]):
+    """Running takes precedence over pending; a physical ending row supplies neither status."""
+    from ouroboros.task_results import STATUS_RUNNING, STATUS_SCHEDULED
+
+    for lane, status in (("running", STATUS_RUNNING), ("pending", STATUS_SCHEDULED)):
+        for row, task in queue_members(snapshot, lane):
+            yield str(row.get("id") or row.get("task_id") or ""), (status, task)
 
 
 class TaskReads:
@@ -78,6 +94,7 @@ class TaskReads:
         self._decoded: Dict[Tuple[str, str], Optional[Dict[str, Any]]] = {}  # this read's own lookups, never handed out
         self._queue: Dict[str, Dict[str, Any]] = {}
         self._queue_tasks: Dict[str, Dict[str, tuple]] = {}
+        self._queue_ending: Dict[str, set[str]] = {}
         self._intents: Dict[str, Dict[str, Any]] = {}
         self._events: Any = None
         self._stamps: Dict[str, Optional[tuple]] = {}  # child store stamps, one stat per read
@@ -384,6 +401,15 @@ class TaskReads:
                 index.setdefault(name, fact)
             self._queue_tasks[key] = index
         return self._queue_tasks[key].get(task_id, ("", {}))
+
+    def queue_ending_ids(self, root: Any, snapshot: Dict[str, Any]) -> set[str]:
+        """Index the captured physical lane once; an explicitly supplied other view is not cached."""
+        key = str(pathlib.Path(root))
+        if snapshot is not self._queue.get(key):
+            return queue_custody_ids(snapshot, "ending")
+        if key not in self._queue_ending:
+            self._queue_ending[key] = queue_custody_ids(snapshot, "ending")
+        return self._queue_ending[key]
 
     def cancel_intents(self, root: Any) -> Dict[str, Any]:
         from ouroboros.cancel_intents import active_intents
