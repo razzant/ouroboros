@@ -119,18 +119,18 @@ def test_a_boot_that_inherited_an_adoption_leaves_the_warm_up_to_the_first_calle
 
 
 @pytest.mark.parametrize("phase,outcome", [("switched", "superseded"), ("authorized", "not_applied")])
-def test_an_adoption_the_real_finalizer_did_not_accept_warms_nothing(boot, monkeypatch, phase, outcome):
+def test_an_adoption_the_real_finalizer_did_not_accept_warms_nothing(boot, phase, outcome):
     """Through the real finalizer: it archives an unarmed adoption (``not_applied``) and a
     candidate whose checkout moved (``superseded``) before its supervisor-ready check, so no handoff remains though
     nothing was accepted; the boot that inherited it warms nothing."""
     from ouroboros import body_adoption
+    from tests._workspace_git import git_repository
 
     helper = body_adoption.helper_dir(boot.root)
     helper.mkdir(parents=True)
-    repo = boot.root / "prior-repo"
+    repo = git_repository(boot.root / "prior-repo")
     (helper / "handoff.json").write_text(json.dumps({"schema": 1, "id": "fixture", "phase": phase, "cand": "a" * 40,
                                                      "old": "c" * 40, "repo_dir": str(repo)}), encoding="utf-8")
-    monkeypatch.setattr(body_adoption, "_git", lambda *_args, **_kwargs: SimpleNamespace(stdout="b" * 40))
     outcomes = []
 
     def verdict():
