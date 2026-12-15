@@ -269,7 +269,8 @@ def _fixture_repo(root: pathlib.Path) -> pathlib.Path:
     for args in (("init",), ("config", "user.email", "t@example.com"), ("config", "user.name", "T"),
                  ("config", "core.autocrlf", "false")):
         _git(repo, *args)
-    tracked = _git(REPO, "ls-files", "-co", "--exclude-standard", "ouroboros").splitlines()
+    # The installed review checkout uses the bounded Git runner from supervisor, even without an editable install.
+    tracked = _git(REPO, "ls-files", "-co", "--exclude-standard", "ouroboros", "supervisor").splitlines()
     for rel in (*tracked, *_CARRIERS, "scripts/run_external_review.py",
                 "scripts/contributor_review_evidence.py", "scripts/contributor_session_evidence.py"):
         target = repo / rel
