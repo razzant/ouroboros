@@ -29,9 +29,9 @@ from typing import Any, Callable
 
 from ouroboros._usage_response import (
     OUTPUT_LIMIT_FINISH_REASONS, ChatUsageReceipt, merge_usage_reports, provider_answer, provider_cost_value,
-    refusal_body_conflicts, reported_price, response_price_snapshot, update_snapshot as _snapshot,
+    refusal_body_conflicts, reported_price, update_snapshot as _snapshot,
 )
-from ouroboros._usage_settlement import completed_stream_price, retain_stream
+from ouroboros._usage_settlement import completed_stream_price, held_usage, response_price_snapshot, retain_stream, stated_meta
 from ouroboros.manual_pricing import stream_tier
 
 
@@ -314,6 +314,8 @@ class _Accumulator:
         self.anomalies: list[str] = []
         self.anomaly_count = 0
         self.done = False
+        self.usage_reports: list[dict] = []
+        self.terminal_usage_start: int | None = None
 
     def _note(self, text: str) -> None:
         self.anomaly_count += 1
@@ -325,16 +327,18 @@ class _Accumulator:
 
 
 class ChatAccumulator(_Accumulator):
-    def __init__(self, expected_choices: int = 1, on_generation_id: Callable | None = None, *, attempt_id: str = ""):
+    def __init__(self, expected_choices: int = 1, on_generation_id: Callable | None = None, *, attempt_id: str = "",
+                 provider: str = ""):
         super().__init__()
         self.body: dict = {"object": "chat.completion"}
+        self.merge_usage = held_usage if provider == "aimlapi" else merge_usage_reports
+        common = ("usage", "total_cost_usd", "metadata", "openrouter_metadata")
+        self.report_keys = (*common, "meta", "is_byok") if provider == "aimlapi" else common
         self.choices: dict[int, dict] = {}
         self.expected_choices = expected_choices
         self.on_generation_id = on_generation_id
-        self.usage_reports: list[dict] = []
-        self.terminal_usage_start: int | None = None
         self.later_output_limits: dict[int, str] = {}  # choice index -> an output limit stated after its kept finish
-        self.token_receipt = ChatUsageReceipt(attempt_id)
+        self.token_receipt = ChatUsageReceipt(attempt_id, provider)
 
     def accept(self, event: str, data: str) -> None:
         if self.done:
@@ -361,8 +365,7 @@ class ChatAccumulator(_Accumulator):
                                   if key not in {"choices", "usage", "object", "total_cost_usd"}})
             raise ProviderStreamError(chunk, usage=merge_usage_reports(self.body.get("usage"), chunk.get("usage")),
                                       prior_usage=self.usage_reports)
-        report = {key: chunk[key] for key in ("usage", "total_cost_usd", "metadata", "openrouter_metadata")
-                  if chunk.get(key) is not None}
+        report = {key: chunk[key] for key in self.report_keys if chunk.get(key) is not None}
         for key, value in chunk.items():
             if key == "service_tier":
                 self.body[key] = value  # A later explicit null withdraws an earlier tier.
@@ -379,7 +382,7 @@ class ChatAccumulator(_Accumulator):
                 if not isinstance(value, dict):  # reports nothing; the frame itself stays in the private wire
                     self._note(f"usage is {type(value).__name__}, not an object; skipped")
                     continue
-                self.body[key] = merge_usage_reports(self.body.get(key), value)
+                self.body[key] = self.merge_usage(self.body.get(key), value)
             else:
                 _snapshot(self.body, {key: value})
         choices = chunk.get("choices")
@@ -500,6 +503,7 @@ class ChatAccumulator(_Accumulator):
 
     def partial(self) -> dict:
         body = copy.deepcopy(self.body)
+        _snapshot(body, {"meta": stated_meta(self.usage_reports)})  # Only the AI/ML reports carry this input.
         body["choices"] = [copy.deepcopy(self.choices[key]) for key in sorted(self.choices)]
         for choice in body["choices"]:
             calls = choice["message"].get("tool_calls")
@@ -521,8 +525,6 @@ class AnthropicAccumulator(_Accumulator):
         self.usage_final = False  # message_delta closes the usage phase, even if no usage was reported
         self.inputs: dict[int, str] = {}
         self.token_receipt = ChatUsageReceipt(attempt_id)
-        self.usage_reports: list[dict] = []
-        self.terminal_usage_start: int | None = None
 
     def accept(self, event: str, data: str) -> None:
         if self.done:
@@ -662,7 +664,6 @@ class ResponsesAccumulator(_Accumulator):
         self.body: dict = {}
         self.items: dict[int, dict] = {}
         self.received = self.prior_work = False
-        self.usage_reports: list[dict] = []
 
     def accept(self, event: str, data: str) -> None:
         if self.done:
@@ -766,7 +767,8 @@ class _StreamAssembly:
         attempt_id = self.reservation.attempt_id if self.reservation else ""
         self.accumulator = (AnthropicAccumulator(attempt_id=attempt_id) if native else
                             ResponsesAccumulator() if responses else
-                            ChatAccumulator(expected_choices, self.observe_generation, attempt_id=attempt_id))
+                            ChatAccumulator(expected_choices, self.observe_generation, attempt_id=attempt_id,
+                                            provider=getattr(capture, "provider", "")))
         self.frames = _SSEFrames()
         self.raw: list[bytes] = []
         self._started_mono, self._ttft_ms = (time.monotonic() if started_mono is None else started_mono), None
@@ -824,23 +826,22 @@ class _StreamAssembly:
             reports = acc.usage_reports
             start = acc.terminal_usage_start
             prior = getattr(error, "stream_prior_usage", None)
+            if isinstance(acc, ChatAccumulator) and acc.token_receipt.tiers.provider == "aimlapi":
+                error.stream_meta = stated_meta(reports, provisional=prior is not None or start is None)
             if prior is None:
                 error.stream_prior_usage = reports[:start]
                 if start is not None:
                     error.stream_terminal_usage = reports[start:]
             elif prior is reports and start is not None:
-                # Explicit Chat errors keep all preceding frames for work/refusal checks. Billing still knows
-                # which of those reports arrived in the usage phase after generation.
+                # Explicit Chat errors retain earlier frames and the phase boundary for billing and work checks.
                 error.stream_prior_terminal_count = len(reports) - start
         if self.cost_keys == ("cost",):
             usage = copy.deepcopy(usage)
             # The exact Go route (#3913): only its own ``usage.cost`` is a price. Its list price, plan
             # allowance and the envelope are different units, never this route's settlement fallbacks.
-            if not complete_usage:
-                # message_start and unfinished Chat streams can carry partial counters.
-                # An explicit price remains authoritative even on a partial message.
-                if not any(provider_cost_value(usage.get(key)) is not None for key in self.cost_keys):
-                    usage = {}
+            # An explicit price remains authoritative even on a partial message (its counters may be partial).
+            if not complete_usage and provider_cost_value(usage.get("cost")) is None:
+                usage = {}
             received = getattr(error, "stream_usage", None)
             if isinstance(received, dict):
                 cost = next((value for source in (received, usage) for key in self.cost_keys
@@ -851,7 +852,7 @@ class _StreamAssembly:
             if usage:
                 error.stream_usage = usage
             return
-        total = self.accumulator.body.get("total_cost_usd")
+        total = acc.body.get("total_cost_usd")
         if not complete_usage and reported_price(usage, total)[0] is None:
             # message_start and unfinished Chat streams can carry partial counters. Only the whole sourced amount
             # (a BYOK gateway fee needs its provider-billed share) settles a partial message; else it stays unresolved.
@@ -885,7 +886,6 @@ class _StreamAssembly:
             if assembled is not None and isinstance(self.accumulator, ChatAccumulator):
                 error._assembled_chat_usage = assembled.get("usage")  # Counters only; [DONE] alone does not validate the reply.
         from ouroboros.usage_accounting import last_physical_attempt_capture
-
         attempt_id = str(getattr(last_physical_attempt_capture(), "attempt_id", "") or "")
         facts = {"attempt_id": attempt_id, "complete": complete,
                  "generation_id": self.generation_id or self.accumulator.body.get("id", ""),

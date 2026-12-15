@@ -231,7 +231,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/storage/free/items` | `StorageFreeItemsResponse`: pool/excluded/manual/outcomes page |
 | GET | `/api/services/kept` | `KeptServicesResponse` (§9) |
 | POST | `/api/services/kept/{launch_id}/stop` | `reason`; one launch, fresh outcome |
-| POST | `/api/storage/free/cancel` | `StorageFreeCancelRequest` `{operation}` or `{}`: stop listing/count/run; no undo |
+| POST | `/api/storage/free/cancel` | `StorageFreeCancelRequest` `{operation}` or `{}`: request Stop; `free.stop` follows its outcome; no undo |
 | GET | `/api/evolution-data` | |
 | GET | `/api/projects` | list/lookup; unavailable ≠ empty (CLIENT_CONTRACT §6) |
 | POST | `/api/projects` | |

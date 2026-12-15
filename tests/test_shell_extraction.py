@@ -14,6 +14,7 @@ import json
 import pathlib
 
 from ouroboros.tools import (
+    process_facts,
     shell,
     shell_audit,
     shell_effects,
@@ -31,7 +32,7 @@ _MOVED_OWNERS = {
     "_RUN_SHELL_DEFAULT_TIMEOUT_SEC": shell_process,
     "_active_subprocesses": shell_process,
     "_executor_can_run_cwd": shell_process,
-    "_format_process_output": shell_process,
+    "_format_process_output": process_facts,
     "_kill_process_group": shell_process,
     "_resolve_effective_timeout": shell_process,
     "_shell_env_for_cwd": shell_process,

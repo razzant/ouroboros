@@ -1,6 +1,7 @@
 """Older workspace files survive missing attempt linkage, retries and copyback."""
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import zipfile
 
@@ -10,7 +11,9 @@ from ouroboros import headless, obligations, store, task_custody
 from ouroboros.startup_task_files import recover_terminal_task_files
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.workspace_capture_result import legacy_workspace_materials
+from ouroboros.workspace_file_outputs import UNAPPLIED_FILE_ARTIFACT
 from tests import _isolated_copy_shared
+from tests._workspace_git import git_repository
 
 
 copy_case = _isolated_copy_shared.case
@@ -121,6 +124,57 @@ def test_failed_publication_retries_export_without_creating_capture_generation(s
         # Same size, different content: history must still check the producer's expected SHA on a download.
         patch.write_bytes(b"x" * len(previous[patch]))
         assert client.get(f"{uri}/artifacts/workspace.patch", params={"relpath": patch.relative_to(store).as_posix()}).status_code != 200
+
+
+@pytest.mark.skipif(os.name == "nt", reason="literal backslash is a POSIX filename")
+@pytest.mark.parametrize("missing", [False, True], ids=["fixed-save", "missing-version-member"])
+def test_boot_reserves_exact_recovery_members_without_current_apply_rights(tmp_path, monkeypatch, missing):
+    root, task_id = tmp_path.resolve() / "data", "saved-recovery"
+    work = git_repository(tmp_path / "shared", unborn=True)
+    literal = work / r"saved\file.bin"
+    original = b"retained\0history"
+    literal.write_bytes(original)
+    base = headless.task_artifacts_dir(root, task_id)
+    folder = base / "captures" / ("1" * 32) if missing else base
+    rows, manifest = headless.write_workspace_patch_artifacts(work, folder, task={})
+    assert manifest["status"] == "ready_no_changes" and manifest["patch_size"] == 0
+    [member] = [row for row in rows if row["kind"] == UNAPPLIED_FILE_ARTIFACT]
+    path = Path(member["path"])
+    manifest_bytes = (folder / "workspace_patch.json").read_bytes()
+    if missing:
+        path.unlink()
+    # Only the legacy ending is known. Boot may address the old save but cannot recapture the shared folder.
+    write_task_result(root, task_id, "completed", result="Saved answer", task_attempt=1,
+                      workspace_root=str(work), workspace_mode="external")
+    assert task_id in obligations.members(root, "pending_drives") and _explicit_debt(root, task_id) is None
+    literal.write_bytes(b"!" * len(original))
+    monkeypatch.setattr(headless, "write_workspace_patch_artifacts", lambda *a, **kw: pytest.fail("recaptured workspace"))
+    assert recover_terminal_task_files(root, set())["recovered"] == [task_id]
+    stored = load_task_result(root, task_id)
+    assert stored["result"] == "Saved answer" and stored["artifact_status"] == "missing"
+    [saved_member] = [row for row in stored["artifacts"] if row["name"] == path.name]
+    assert saved_member["kind"] == "workspace_capture_history" and saved_member["capture_kind"] == UNAPPLIED_FILE_ARTIFACT
+    assert saved_member["sha256"] == sha256(original).hexdigest()
+    assert saved_member["status"] == ("missing" if missing else "ready")
+    assert saved_member["size"] == len(original) and saved_member["immutable"] and saved_member["path"] == str(path)
+
+    with _client(root) as client:
+        url = f"/api/tasks/{task_id}"
+        publication = client.get(url).json()["workspace_capture"]
+        assert not publication["manifest"] and not publication["files"]
+        address = path.relative_to(base).as_posix()
+        args = {"relpath": address}
+        assert client.get(f"{url}/artifacts/workspace_patch.json", params={
+            "relpath": (folder / "workspace_patch.json").relative_to(base).as_posix()}).content == manifest_bytes
+        download = f"{url}/artifacts/{path.name}"
+        fetched = client.get(download, params=args)
+        if missing:
+            assert fetched.status_code == 404
+        else:
+            assert fetched.status_code == 200 and fetched.content == original
+        path.write_bytes(b"!" * len(original))  # cannot satisfy an old address by filling it with a same-size file
+        bad = client.get(download, params=args)
+        assert bad.status_code == 404 and bad.json()["reason_code"] == "artifact_unverified"
 
 
 def test_observability_retry_keeps_export_failure_separate_from_missing_capture(saved, monkeypatch):

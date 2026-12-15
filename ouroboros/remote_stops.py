@@ -90,12 +90,12 @@ def remote_holdings(root: Any) -> bool:
     root = pathlib.Path(root)
     if not root.joinpath(*TUNNEL_HOME).is_dir():
         return False
-    from ouroboros import delegate_custody as custody
-    from ouroboros.delegate_custody_current import open_held_runs
+    from ouroboros.delegate_custody_current import open_held_and_pending
     from ouroboros.execution_domain import is_remote_ref, recorded_ref
 
-    return (any(row.run_id and not row.settled and is_remote_ref(row.engine_ref) for row in open_held_runs(root).values())
-            or any(is_remote_ref(recorded_ref(record)) for record in custody.pending_invocations(root))
+    runs, starts = open_held_and_pending(root)
+    return (any(row.run_id and not row.settled and is_remote_ref(row.engine_ref) for row in runs.values())
+            or any(is_remote_ref(recorded_ref(record)) for record in starts)
             or bool(_open_remote_operations(root)))
 
 
@@ -213,17 +213,18 @@ def record_owed_stops(root: Any, *, runs: Optional[List[Any]] = None,
 
 def owed_stop_counts(root: Any) -> Dict[str, Dict[str, int]]:
     """``{connection: {"runs", "starts"}}`` of the stops Emergency Stop still owes on each remote engine (what the
-    Remote engines rows show until each is read back stopped); a custody read failure raises."""
-    from ouroboros import delegate_custody as custody
-    from ouroboros.delegate_custody_current import open_held_runs
+    Remote engines rows show until each is read back stopped). Count both sides of STARTED from one snapshot.
+    A start can still be owed beside several independently owed runs; a read failure raises."""
+    from ouroboros.delegate_custody_current import open_held_and_pending
     from ouroboros.execution_domain import recorded_ref
 
+    runs, starts = open_held_and_pending(pathlib.Path(root))
     counts: Dict[str, Dict[str, int]] = {}
-    for row in open_held_runs(pathlib.Path(root)).values():
+    for row in runs.values():
         if owed(row) and not row.settled:
             name = str((row.engine_ref or {}).get("connection") or "")
             counts.setdefault(name, {"runs": 0, "starts": 0})["runs"] += 1
-    for record in custody.pending_invocations(pathlib.Path(root)):
+    for record in starts:
         if owed(record):
             name = str(recorded_ref(record).get("connection") or "")
             counts.setdefault(name, {"runs": 0, "starts": 0})["starts"] += 1
@@ -680,20 +681,15 @@ def grant_found(gateway: Any, invocation_id: str, run_id: str) -> str:
 
 
 def resolve_owed_start(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
-                       deliberate_terminal: str = "") -> List[Dict[str, Any]]:
-    """The sweep's duty for a remote start Emergency Stop owes a stop: never a POST, never a closure from absence. A
-    start whose own phase facts prove its POST never left is closed as not sent (``resolve_unsent_start``). Each run
-    or queued job found on its store gets its own durable owed stop first; the job its refused start named (a named
-    one not listed yet binds none), else the first, is bound to the invocation (its
-    row then carries the stop, bound where every STARTED writer of an invocation converges:
-    ``delegate_accepted.bind_started``) and every one is cancelled and read back by ``_reconcile_one`` now and on every
-    later pass until terminal (one outcome each). Finding nothing keeps the start owed and visible, to be looked for
-    again when due (``lookup_due``)."""
+                       deliberate_terminal: str = "", attempted: Optional[set[str]] = None) -> List[Dict[str, Any]]:
+    """Look up an owed start, never replay it. Retain it until the named binding and every discovered stop are
+    durable; each proven member is reconciled independently, once per engine pass, even when binding is refused."""
     from ouroboros import delegate_custody as custody
     from ouroboros.delegate_accepted import bind_started
+    from ouroboros.delegate_custody_current import run as current_run
     from ouroboros.delegate_custody_reconcile import _mark_root_cost, _reconcile_one, recovered_custody
     from ouroboros.delegate_pending import request_body
-    from ouroboros.execution_domain import recorded_ref
+    from ouroboros.execution_domain import is_remote_ref, recorded_ref, same_engine
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     invocation, task = str(record["invocation_id"]), str(record.get("task_id") or "")
@@ -701,51 +697,85 @@ def resolve_owed_start(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
         return [resolve_unsent_start(drive_root, record)]
     ref = recorded_ref(record)
     base = {"invocation_id": invocation, "task_id": task}
-    if ref.get("store") and str(getattr(gateway, "store_identity", "") or "") != str(ref["store"]):
+    store = str(record.get("daemon_store_id") or ref.get("store") or "")
+    if not is_remote_ref(ref) or not same_engine(gateway, ref) or (store and gateway.store_identity != store):
         return [{**base, "action": "invocation_retained", "reason": "remote_engine_changed"}]
+    if not store:  # old starts can name the same connection without proving the store that admitted them
+        return [{**base, "action": "invocation_retained", "reason": "remote_store_unrecorded"}]
+    ref = {**ref, "store": store}
     try:
-        runs, facts = find_started_runs(gateway, record)
+        runs, facts = find_started_runs(gateway, {**record, "engine_ref": ref})
     except ClaudexorUnavailable as exc:
         return [{**base, "action": "invocation_retained", "reason": f"remote_lookup_{exc.code}"}]
     if not runs:
         return [{**base, "action": "invocation_retained", "reason": "remote_start_not_found", "lookup": facts}]
-    named, listed = _named_run(record, ref, facts)  # the job its refused start named is the one bound, never another
-    if listed in runs:
-        runs = [listed, *(run for run in runs if run != listed)]
-    # The intent rides each run's own row before anything binds or cancels it. The row names its engine: the custody
-    # it opens (``delegate_custody._apply``) reads and stops there, never on the owned engine, whose absence of the
-    # run would prove nothing.
+    aliases = facts.get("job_runs") or {}
+    runs = list(dict.fromkeys(aliases.get(run_id, run_id) for run_id in runs))
+    named, listed = _named_run(record, ref, facts)
+    selected = listed if named else runs[0]
+    outcomes, unwritten, cancellable = [], [], []
+    already = attempted if attempted is not None else set()
+    seen = {aliases.get(identity, identity) for identity in already}
     for run_id in runs:
-        custody.emit(drive_root, custody.CONTAINMENT_FAULT, {
-            "run_id": run_id, "invocation_id": invocation, "task_id": task, "reason": PANIC_STOP_UNCONFIRMED,
-            "detail": _detail(ref), "engine_ref": dict(ref)})
-    if named and listed not in runs:  # its own job is not listed yet: each found one owes its stop above, none is bound
-        return [{**base, "action": "invocation_retained", "reason": "accepted_start_unavailable", "lookup": facts}]
-    body = record.get("request") if isinstance(record.get("request"), dict) and record.get("request") else (
-        request_body(drive_root, record))
-    held = None
-    if isinstance(body, dict) and body:
-        entry, shape = recovered_custody(drive_root, gateway, {**record, "request": body}, runs[0],
-                                         str(getattr(gateway, "store_identity", "") or ""))
-        held = bind_started(drive_root, entry, shape={**shape, "recovered_after_emergency_stop": True}, exclusive=True)
-    if held is None or held.custody is None or not held.durable:
-        # The stop rides each found run's own row above; the sweep stops those rows whoever owns them.
-        return [{**base, "action": "invocation_retained", "lookup": facts,
-                 "reason": "accepted_start_unbound" if held is not None else "invocation_request_unrecorded"}]
-    if not held.adopted:
-        _mark_root_cost(drive_root, held.custody)
-    grant_found(gateway, invocation, held.custody.run_id)  # its permission is owed: the card names this run
-    bound = held.custody
-    bound.containment_fault = {"reason": PANIC_STOP_UNCONFIRMED}
-    outcomes = [{**_reconcile_one(drive_root, gateway, bound, deliberate_terminal=deliberate_terminal),
-                 "invocation_id": invocation, "lookup": facts}]
-    from ouroboros.delegate_custody_current import run as current_run
-
-    for extra in runs[1:]:  # ours too (one group, one invocation): each is stopped on its own row, never adopted
-        row = current_run(drive_root, extra)
-        if row is not None:
-            outcomes.append({**_reconcile_one(drive_root, gateway, row, deliberate_terminal=deliberate_terminal),
-                             "invocation_id": invocation, "stray_of_invocation": True})
+        try:
+            row = current_run(drive_root, run_id)
+        except Exception:
+            log.warning("Cannot read custody of remote run %s", run_id, exc_info=True)
+            unwritten.append(run_id)
+            continue
+        if row is not None and (row.invocation_id != invocation or not same_engine(gateway, row)
+                                or str(row.daemon_store_id or recorded_ref(row).get("store") or "") != store):
+            unwritten.append(run_id)
+        elif row is not None and row.settled:
+            continue  # do not reopen a terminal debt while resolving the rest of the invocation
+        elif (row is not None and owed(row)) or custody.emit(drive_root, custody.CONTAINMENT_FAULT, {
+                "run_id": run_id, "invocation_id": invocation, "task_id": task, "reason": PANIC_STOP_UNCONFIRMED,
+                "detail": _detail(ref), "engine_ref": ref}):
+            cancellable.append(run_id)
+        else:
+            unwritten.append(run_id)
+    reason = ""
+    if unwritten:
+        reason = "remote_run_stop_unwritten"
+    elif selected not in runs or facts.get("members_without_identity") or facts.get("read_bound_reached") or (
+            facts.get("task_group") != "read" and facts.get("run_folder_scan") == "bounded"):
+        reason = "accepted_start_unavailable"
+    elif not (body := request_body(drive_root, record)):
+        reason = "invocation_request_unrecorded"
+    else:
+        try:
+            entry, shape = recovered_custody(drive_root, gateway, {**record, "request": body}, selected, store)
+            held = bind_started(drive_root, entry, shape={**shape, "recovered_after_emergency_stop": True}, exclusive=True)
+        except Exception:
+            log.warning("Cannot bind owed remote invocation %s", invocation, exc_info=True)
+            held = None
+        if held is None or not held.custody or not held.durable:
+            reason = "accepted_start_unbound"
+        else:
+            if not held.adopted:
+                _mark_root_cost(drive_root, held.custody)
+            grant_found(gateway, invocation, held.custody.run_id)
+    if reason:
+        outcomes.append({**base, "action": "invocation_retained", "reason": reason, "lookup": facts,
+                         **({"unwritten_runs": unwritten} if unwritten else {})})
+    for run_id in sorted(cancellable, key=lambda item: item != selected):
+        if run_id in seen:
+            continue
+        try:
+            row = current_run(drive_root, run_id)
+        except Exception:
+            log.warning("Cannot read back owed stop for remote run %s", run_id, exc_info=True)
+            continue
+        if (row is not None and not row.settled and owed(row) and row.invocation_id == invocation
+                and same_engine(gateway, row) and str(row.daemon_store_id or recorded_ref(row).get("store") or "") == store):
+            already.add(run_id)
+            try:
+                result = _reconcile_one(drive_root, gateway, row, deliberate_terminal=deliberate_terminal)
+            except Exception:
+                log.warning("Could not reconcile owed stop for remote run %s", run_id, exc_info=True)
+                result = {"run_id": run_id, "task_id": task, "action": "unreadable"}
+            outcomes.append({**result, "invocation_id": invocation,
+                             **({"lookup": facts} if run_id == selected else {"stray_of_invocation": True})})
     return outcomes
 
 

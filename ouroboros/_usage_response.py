@@ -13,6 +13,7 @@ from decimal import Decimal
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 from ouroboros.manual_pricing import StreamTiers, stream_tier, tier_reports
+from ouroboros.provider_models import aimlapi_reply_meta
 
 _UNREAD_PAYLOAD = object()
 _RESPONSE_METADATA_LABEL_MAX_CHARS = 160
@@ -102,17 +103,9 @@ def _received_failure_body(response: Any) -> Any:
 
 
 def provider_cost_value(value: Any) -> Optional[float]:
-    """Parse a provider-reported cost; ``None`` means the value cannot be trusted.
-
-    THE cost-trust predicate, defined once at the AUTHORITATIVE boundary (what
-    survives here is what the durable attempt ledger settles as final money) and
-    imported by the loop-side projection, so the two lanes cannot fork: ``bool``
-    is rejected FIRST (``float(True)`` is a plausible-looking 1.0 that would
-    settle as a FINAL $1.00 and eat real budget admission), then anything
-    unparseable, non-finite, or negative — ``OverflowError`` included, because
-    ``float(10**1000)`` raises rather than returning inf. A reported ``0.0``
-    stays a legitimate zero. Rejecting settles the attempt as unknown rather
-    than as a fabricated amount (BIBLE P1). Never raises.
+    """One cost parser for the attempt ledger and the loop. A reported zero is real;
+    booleans (``float(True)`` would bill $1), malformed, non-finite, overflowing and
+    negative amounts stay unknown, never a fabricated charge or an exception.
     """
     if isinstance(value, bool):
         return None
@@ -128,15 +121,10 @@ BYOK_COST_BASIS = "byok_gateway_plus_upstream"
 
 
 def consumed_cost_value(usage: Any) -> Any:
-    """What one reply consumed, whichever wallet paid, read from RAW provider ``usage``.
-
-    ``cost`` is the gateway's own charge. A request served on the caller's own provider
-    key (``is_byok is True``) was billed by that provider too, reported as
-    ``cost_details.upstream_inference_cost``: the reply consumed both. Every other reply
-    returns ``cost`` untouched; there OpenRouter repeats the charge in that field (recorded
-    wire: equal), so adding it would double the bill. A BYOK reply without a valid upstream
-    figure is unknown (``None``), never free. A normalized dict already carries the sum in
-    ``cost`` (``cost_basis``): never price it again.
+    """Raw usage only: add the provider's share to the gateway charge only for BYOK.
+    Without that share a BYOK bill is unknown. Other OpenRouter replies repeat the charge
+    in the upstream field (recorded wire); normalized usage already carries the sum in
+    ``cost`` (``cost_basis``). Adding either again would double count.
     """
     charge = usage.get("cost") if isinstance(usage, dict) else None
     if not isinstance(usage, dict) or usage.get("is_byok") is not True or provider_cost_value(charge) is None:
@@ -174,8 +162,8 @@ def _byok_subtotal(parts: tuple[Optional[float], Optional[float]]) -> float:
     return float(sum(Decimal(str(part)) for part in parts if part is not None))
 
 
-def _refusal_price(usage: Any, *fallbacks: Any, byok_known: bool = False) -> _RefusalPrice:
-    """Read independently reported totals and the BYOK components that constrain them."""
+def _refusal_price(usage: Any, *fallbacks: Any, byok_known: bool = False, meta: Any = None) -> _RefusalPrice:
+    """Read agreeing totals and their wallet bounds. The route's meta backs only an absent or malformed total."""
     usage = usage if isinstance(usage, dict) else {}
     charge = usage.get("cost")
     charge_reported = charge is not None
@@ -195,6 +183,9 @@ def _refusal_price(usage: Any, *fallbacks: Any, byok_known: bool = False) -> _Re
     malformed |= None in prices
     totals = {amount for amount in prices if amount is not None}
     total = next(iter(totals)) if len(totals) == 1 else None
+    if not totals and meta is not None:
+        total = provider_cost_value(meta)
+        malformed |= total is None
     disagreement = len(totals) > 1 or (total is not None and total < max(unlabelled_min, _byok_subtotal(parts)))
     return _RefusalPrice(total if not disagreement else None, parts, unlabelled_min, disagreement, malformed,
                          (labelled or byok_known) and (charge_reported or upstream is not None))
@@ -231,39 +222,6 @@ def update_snapshot(target: dict, update: dict) -> None:
 
 _PRICE_AMOUNTS = ("cost", "total_cost", "total_cost_usd")
 _PRICE_REPORT = (*_PRICE_AMOUNTS, "is_byok", "cost_details", "cost_basis")
-
-
-def response_price_snapshot(body: dict) -> dict:
-    """Keep numeric billing facts, not the Response snapshot: the stream's CAS owns the original bytes."""
-    def money(value):
-        amount = provider_cost_value(value)
-        return amount if amount is not None else "invalid"
-
-    def fields(node):
-        if not isinstance(node, dict):
-            return {}
-        found = {key: money(node[key])
-                 for key in (*_PRICE_AMOUNTS, "upstream_inference_cost") if node.get(key) is not None}
-        if node.get("is_byok") is True:
-            found["is_byok"] = True
-        if isinstance(details := node.get("cost_details"), dict) and (share := details.get("upstream_inference_cost")) is not None:
-            found["cost_details"] = {"upstream_inference_cost": money(share)}
-        return found
-
-    def amounts(node):
-        found = fields(node)
-        if isinstance(node, dict) and (raw := fields(node.get("usage"))):
-            found["usage"] = {**provider_token_counts(node["usage"]), **raw}
-        return found
-
-    def envelope(node):
-        return {**amounts(node), **{key: report for key in ("metadata", "openrouter_metadata")
-                                   if (report := amounts(node.get(key)))}}
-
-    found = envelope(body)
-    if isinstance(error := body.get("error"), dict) and (error_report := envelope(error)):
-        found["error"] = error_report
-    return {"object": "response", **found} if found else {}
 
 
 def merge_usage_reports(previous: Any, latest: Any, *, previous_total: Any = None) -> dict:
@@ -615,16 +573,6 @@ def observed_processing_mode(provider: str, usage: Dict[str, Any]) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _normalized_input_token_usage(raw: Any) -> Optional[Dict[str, Any]]:
-    """The complete native input split, or None; never repair partial evidence."""
-    keys = ("total_tokens", "cache_read_tokens", "cache_write_tokens")
-    if not isinstance(raw, dict) or set(raw) != set(keys):
-        return None
-    return {key: raw[key] for key in keys} if all(
-        value is None or isinstance(value, int) and not isinstance(value, bool) and value >= 0
-        for value in raw.values()) else None
-
-
 _TOKEN_DETAIL_FIELDS = {
     "prompt_tokens_details": ("cached_tokens", "cache_write_tokens", "cache_creation_tokens", "cache_creation_input_tokens"),
     "input_tokens_details": ("cached_tokens", "cache_write_tokens", "cache_creation_tokens", "cache_creation_input_tokens"),
@@ -656,26 +604,38 @@ def provider_token_counts(raw: Dict[str, Any]) -> dict:
     }.items() if value is not None and value <= 2**53 - 1}
 
 
+def _work_counter_items(reported: dict, wire: dict | None = None):
+    for key, value in reported.items():
+        fields = value.items() if key in _TOKEN_DETAIL_FIELDS else (("", value),)
+        yield from (((key, field), count) for field, count in fields)
+    if wire is not None:
+        if isinstance(tools := wire.get("server_tool_use"), dict):
+            yield from ((("server_tool_use", field), count) for field, count in tools.items())
+        yield from _nontext_items(wire, wire_only=True)
+
+
 class ChatUsageReceipt:
     """Attempt-bound counters of one Chat or native Messages SSE stream. None means no actual usage object arrived."""
 
-    def __init__(self, attempt_id: str):
+    def __init__(self, attempt_id: str, provider: str = ""):
         self.attempt_id = attempt_id
         self.counts: dict | None = None
-        self.last_work_report = -1  # Billing-report position at the last output or increase in output tokens.
-        self.tiers = StreamTiers()  # Chat frame evidence for failed sends and a priced manual pin
+        self.last_work_report = -1  # Billing-report position of the most recent work evidence.
+        self.tiers = StreamTiers(provider)  # Chat frame evidence for failed sends and a priced manual pin
 
     def observe_frame(self, frame: Any, report_index: int) -> None:
-        """Read error detail before the frame's own usage, and mark later output on the same report axis."""
+        """Read error detail before the frame's own usage, and mark later work on the same report axis."""
         if not isinstance(frame, dict):
             return
-        previous_output = (self.counts or {}).get("completion_tokens", 0)
+        aimlapi = self.tiers.provider == "aimlapi"
+        previous_completion = (self.counts or {}).get("completion_tokens", 0)
         for source in (frame.get("error"), frame):
             if isinstance(source, dict) and isinstance(usage := source.get("usage"), dict):
                 if self.counts is None:
                     self.counts = {}
                 self.counts.update(provider_token_counts(_reported_token_usage(usage)))
-        if (self.counts or {}).get("completion_tokens", 0) > previous_output:
+        # AI/ML settlement reads its original report positions, separately from this public projection.
+        if not aimlapi and (self.counts or {}).get("completion_tokens", 0) > previous_completion:
             self.last_work_report = report_index
 
     def for_attempt(self, attempt_id: str) -> dict | None:
@@ -760,9 +720,14 @@ def nontext_counts(usage: Any, *, wire_only: bool = False) -> Iterator[Any]:
     A named non-text modality with an absent count is itself evidence. On the wire an extension or a
     provider-supplied copy of a host field is not a usage detail. Thinking inside an output's details is that output.
     """
+    yield from (count for _, count in _nontext_items(usage, wire_only))
+
+
+def _nontext_items(usage, wire_only, path=("media",)):
+    """Keep each counter's identity across sparse or reordered cumulative reports."""
     if isinstance(usage, Mapping):
         if "modality" in usage and str(usage["modality"]).upper() != "TEXT":
-            yield usage.get("tokenCount", usage.get("token_count"))
+            yield (*path, str(usage["modality"]).upper()), usage.get("tokenCount", usage.get("token_count"))
             return
         for key, value in usage.items():
             if key in {"audio_input_tokens", "audio_output_tokens", "image_input_tokens", "image_output_tokens",
@@ -770,19 +735,18 @@ def nontext_counts(usage: Any, *, wire_only: bool = False) -> Iterator[Any]:
                        "input_image_tokens", "output_image_tokens", "cached_audio_input_tokens",
                        "cached_image_input_tokens", "video_input_tokens", "thinking_tokens", "connected_seconds"}:
                 if value is not None:
-                    yield value
+                    yield (*path, key), value
             elif not wire_only or key in _MEDIA_DETAIL_FIELDS:
                 inside = key in _OUTPUT_TOKEN_DETAIL_FIELDS and isinstance(value, Mapping)  # Messages' thinking count
-                yield from nontext_counts({**value, "thinking_tokens": None} if inside else value, wire_only=wire_only)
+                yield from _nontext_items({**value, "thinking_tokens": None} if inside else value, wire_only, (*path, key))
     elif isinstance(usage, (list, tuple)):
         for item in usage:
-            yield from nontext_counts(item, wire_only=wire_only)
+            yield from _nontext_items(item, wire_only, path)
 
 
 def _reported_usage_empty(raw: dict, reported: dict) -> bool:
     """Only absent or explicitly zero work counters can support a pre-generation rejection."""
-    counts = [count for key, value in reported.items()
-              for count in (value.values() if key in _TOKEN_DETAIL_FIELDS else (value,))]
+    counts = [count for _, count in _work_counter_items(reported)]
     if isinstance(tools := raw.get("server_tool_use"), dict):
         counts.append(tools.get("web_search_requests"))
     return (all(count is None or (type(count) is int and count == 0) for count in counts)
@@ -841,9 +805,9 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
     if witnessed_usage:
         normalized["_reported_token_usage"] = copy.deepcopy(reported)
     # Candidate facts and validated engine reports come from their host owners, never arbitrary extensions inside a
-    # provider's token-usage block: the response's own outer label is set below, physical timings reach the ledger at
-    # settlement (``physical_timing_fields``), native session receipts enter through ``model_operation_usage`` and
-    # only ``stream_tier`` observes a send's disagreeing tiers.
+    # provider's token-usage block: the reply's own outer label is set below (``reply_upstream``), physical timings
+    # reach the ledger at settlement (``physical_timing_fields``), native session receipts enter through
+    # ``model_operation_usage`` and only ``stream_tier`` observes a send's disagreeing tiers.
     for host_fact in ("effort", "effort_resolution", "response_provider", "duration_ms", "ttft_ms", "processing",
                       "service_tier_reports", "provider_reported_cost_only", "cache_write_tokens_invalid", "_failure_price_disputed"):
         normalized.pop(host_fact, None)
@@ -853,7 +817,7 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
     if provider != "anthropic":
         normalized.pop("service_tier", None)
     if isinstance(payload, dict):
-        upstream = _bounded_response_metadata_label(payload.get("provider"))
+        upstream = reply_upstream(payload, provider)
         if upstream is not None:  # the upstream that served the call; the accounting provider stays the route's
             normalized["response_provider"] = upstream
         if has_reported_service_tier(response, payload):
@@ -872,13 +836,14 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
     if opencode_go:
         cost, final = normalize_go_price(normalized)
         return normalized, cost, final
-    cost, invalid, basis, disputed = response_reported_price(payload, usage, response)
+    cost, invalid, basis, disputed = response_reported_price(payload, usage, response, provider=provider)
     if disputed:
         normalized["_failure_price_disputed"] = True
     normalized.pop("cost_invalid", None)  # Derive from provider prices, never trust their marker.
     if invalid:
         normalized["cost_invalid"] = True
-    if basis or getattr(response, "stream_reply_price", None) is not None:
+    if basis or provider == "aimlapi" or getattr(response, "stream_reply_price", None) is not None:
+        normalized.pop("cost_basis", None)
         normalized.update(cost=cost, **({"cost_basis": basis} if basis else {}))
     if cost is not None:
         return normalized, cost, True
@@ -887,7 +852,7 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
     if prompt == normalized["completion_tokens"] == 0 and provider_body_error(payload) is not None:
         if stream_shows_work(stream_attempt_receipt(response)):
             normalized["_failure_price_disputed"] = True  # Later counters cannot erase this stream's work.
-        elif (not provider_reported_cost_only and not invalid and not (cache_read or cache_write)
+        elif (provider != "aimlapi" and not provider_reported_cost_only and not invalid and not (cache_read or cache_write)
                 and not (creation is not None and (not isinstance(creation, dict) or any(count != 0 for count in creation.values())))
                 and not refusal_body_conflicts(payload, for_zero=True)):
             normalized.update(prompt_tokens=0, completion_tokens=0, cached_tokens=0, cache_write_tokens=0)
@@ -895,14 +860,16 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
     return normalized, None, False
 
 
-def usage_from_failure(payload: Any, stream_usage: Any, *, opencode_go: bool = False) -> Tuple[Dict[str, Any], Optional[float], bool]:
-    """Settle reported money with this attempt's counters; only stream counters may support a failure estimate."""
+def usage_from_failure(payload: Any, stream_usage: Any, *, opencode_go: bool = False, provider: str = "",
+                       stream_meta: Any = None) -> Tuple[Dict[str, Any], Optional[float], bool]:
+    """Settle reported money with this attempt's counters; only stream counters may support a failure estimate.
+    On AI/ML API alone an unreadable ``usd_spent`` of its stream, body or error object, or a disputed reply, is a fact."""
+    invalid = any(provider_cost_value(amount) is None for body in ({"meta": stream_meta}, payload, provider_body_error(payload))
+                  if (amount := aimlapi_reply_meta(body, provider, "usage", "usd_spent")) is not None)
     has_frame = isinstance(stream_usage, dict) and bool(stream_usage)
-    if not isinstance(payload, dict):
-        if not has_frame:
-            return usage_from_response(payload, opencode_go=opencode_go)
-        payload = {}
-    payload = {key: value for key, value in payload.items() if key != "error"}
+    if not isinstance(payload, dict) and not has_frame and not invalid:
+        return usage_from_response(payload, opencode_go=opencode_go)
+    payload = {key: value for key, value in payload.items() if key != "error"} if isinstance(payload, dict) else {}
     combined = merge_usage_reports(payload.get("usage"), stream_usage, previous_total=payload.get("total_cost_usd"))
     if "cost_basis" in combined:
         raw_price, _, basis = reported_price(combined)
@@ -910,23 +877,21 @@ def usage_from_failure(payload: Any, stream_usage: Any, *, opencode_go: bool = F
         if envelope_only or (combined["cost_basis"] == BYOK_COST_BASIS and not basis):
             combined.pop("cost_basis")  # An envelope fallback or standalone total does not prove a BYOK sum.
     facts, cost, final = usage_from_response({**payload, "usage": combined}, opencode_go=opencode_go)
-    if cost is not None or not has_frame:
-        return stream_tier(facts, stream_usage), cost, final  # a bill keeps every tier its stream reported too
-    # Only the stream's counters may support an estimate; the received frame's own qualifiers (its service tier,
-    # processing and serving upstream) still name the tariff those counters were billed at.
-    frame, _, _ = usage_from_response({**payload, "usage": stream_usage}, opencode_go=opencode_go)
-    # A failed stream can report only one side. Keep its counters for the row;
-    # a complete text tariff needs both, each as an exact count.
-    if (None in (frame["prompt_tokens"], frame["completion_tokens"])
-            or any(type(value) is not int or value < 0
-                   for key in ("prompt_tokens", "completion_tokens", "input_tokens", "output_tokens")
-                   if (value := stream_usage.get(key)) is not None)):
-        frame["cost_coverage"] = "partial"
-    if frame.get("cost_basis") == BYOK_COST_BASIS:
-        frame.pop("cost_basis")
-    if facts.get("cost_invalid"):
-        frame["cost_invalid"] = True
-    return stream_tier(frame, stream_usage), None, False
+    if cost is None and has_frame:
+        # Estimates use only the stream's counters (both must be exact) and their own tariff qualifiers.
+        invalid |= bool(facts.get("cost_invalid"))
+        facts, _, _ = usage_from_response({**payload, "usage": stream_usage}, opencode_go=opencode_go)
+        if None in text_token_counts(facts) or any(
+            type(value) is not int or value < 0
+            for key in ("prompt_tokens", "completion_tokens", "input_tokens", "output_tokens")
+            if (value := stream_usage.get(key)) is not None
+        ):
+            facts["cost_coverage"] = "partial"
+        if facts.get("cost_basis") == BYOK_COST_BASIS:
+            facts.pop("cost_basis")
+    if invalid:  # the accounting reader keeps this fact even when nothing settled
+        facts["cost_invalid"] = True
+    return stream_tier(facts, stream_usage), cost, final
 
 
 def provider_failure_payload(exc: BaseException) -> Any:
@@ -1176,12 +1141,15 @@ def refusal_failure_payload(error: BaseException) -> Any:
     return envelope
 
 
+_METADATA_CARRIER_KEYS = ("metadata", "openrouter_metadata")
+
+
 def _metadata_carriers(body: dict):
-    return (body[key] for key in ("metadata", "openrouter_metadata") if isinstance(body.get(key), dict))
+    return (body[key] for key in _METADATA_CARRIER_KEYS if isinstance(body.get(key), dict))
 
 
 def _billing_reports(frames):
-    """An SDK envelope and the error it wraps can each carry part of one bill."""
+    """An SDK envelope and its fatal error can each carry part of one bill."""
     return [(node, total, raw if isinstance(raw := _plain(node.get("usage")), dict) else {})
             for body, sdk_total in frames if isinstance(body, dict)
             for node, total in ((body, sdk_total), (body.get("error"), None)) if isinstance(node, dict)]
@@ -1195,20 +1163,24 @@ class _FailureBill(NamedTuple):
     disputed: bool = False
 
 
-def _reconcile_failure_price(reports, terminal_count, *, routing=()):
-    """Terminal bills agree; older snapshots can be lower. Metadata names wallets or bounds money, never a new bill."""
+def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider="", prefer_standard=False):
+    """Terminal bills agree; older snapshots can be lower. Routing metadata constrains a bill; only AI/ML API's
+    own cash leaf can fill a missing standard amount. A finished AI/ML phase tries its standard reports first."""
     hints = [node for meta in (*routing, *(m for body, _, _ in reports for m in _metadata_carriers(body)))
              for node in (meta, meta.get("usage")) if isinstance(node, dict)]
     has_byok = (any(node.get("is_byok") is True for node in hints)
                 or any(body.get("is_byok") is True or raw.get("is_byok") is True for body, _, raw in reports))
     chosen, basis, confirmed_zero = None, "", False
+    meta_amounts = {provider_cost_value(aimlapi_reply_meta(body, provider, "usage", "usd_spent"))
+                    for body, _, _ in reports[:terminal_count]} - {None} if provider == "aimlapi" else set()
     gateway_min = upstream_min = unlabelled_min = 0.0
     malformed = partial_wallet = False
     conflict = _FailureBill(invalid=True, disputed=True)
 
     for index, (body, sdk_total, raw) in enumerate([*reports, *((None, None, node) for node in hints)]):
         total = body.get("total_cost_usd") if body is not None else None
-        price = _refusal_price(raw, total, sdk_total, byok_known=has_byok)
+        meta = aimlapi_reply_meta(body, provider, "usage", "usd_spent") if not prefer_standard else None
+        price = _refusal_price(raw, total, sdk_total, byok_known=has_byok, meta=meta)
         if price.disagreement:
             return conflict
         gateway, upstream = price.byok_parts
@@ -1231,8 +1203,14 @@ def _reconcile_failure_price(reports, terminal_count, *, routing=()):
     minimum = max(unlabelled_min, _byok_subtotal((gateway_min, upstream_min)))
     if chosen is not None and chosen[0] < minimum:
         return conflict
+    if prefer_standard and (chosen is None or chosen[0] == 0 and chosen[1] >= terminal_count):
+        bill = _reconcile_failure_price(reports, terminal_count, routing=routing, provider=provider)
+        if bill.chosen is not None and bill.chosen[0] == 0 and bill.chosen[1] >= terminal_count:
+            # The provisional zero cannot settle the fee or discharge the missing wallet share.
+            return _FailureBill(invalid=True, disputed=partial_wallet)
+        return bill
     disputed = chosen is None and (partial_wallet or minimum > 0)
-    return _FailureBill(chosen, basis, malformed or disputed, confirmed_zero, disputed)
+    return _FailureBill(chosen, basis, malformed or disputed, confirmed_zero or meta_amounts == {0.0}, disputed)
 
 
 def _confirmed_zero_bill(payload: Any, cost: Optional[float], final: bool) -> bool:
@@ -1240,7 +1218,16 @@ def _confirmed_zero_bill(payload: Any, cost: Optional[float], final: bool) -> bo
     return bool(reports and _reconcile_failure_price(reports, len(reports)).confirmed_zero)
 
 
-def response_reported_price(payload: Any, usage: dict, response: Any = None):
+def reply_upstream(payload: Any, provider: str = "") -> Optional[str]:
+    """The bounded serving label never becomes the accounting route."""
+    if isinstance(payload, dict):
+        return (_bounded_response_metadata_label(payload.get("provider"))
+                or _bounded_response_metadata_label(aimlapi_reply_meta(payload, provider, "provider"))
+                or _bounded_response_metadata_label(aimlapi_reply_meta(provider_body_error(payload), provider, "provider")))
+    return None
+
+
+def response_reported_price(payload: Any, usage: dict, response: Any = None, *, provider: str = ""):
     """The ledger and loop price the original reply before any lossy Chat projection."""
     from ouroboros.llm_stream import AssembledResponse
 
@@ -1249,20 +1236,24 @@ def response_reported_price(payload: Any, usage: dict, response: Any = None):
     sdk_total = getattr(response, "total_cost_usd", None)
     prior = getattr(response, "stream_prior_usage", ()) if isinstance(response, AssembledResponse) else ()
     failed = _response_failed(payload)
-    if not prior and not failed:
+    ordinary = not prior and not failed
+    if ordinary and provider != "aimlapi":
         total = payload.get("total_cost_usd") if isinstance(payload, dict) else None
         return (*reported_price(usage, total, sdk_total), False)
-    reports = _billing_reports(((payload, sdk_total),))
+    # A usable completion's error sidecar is not its bill. SDK usage can exist without a body.
+    reports = ([(payload if isinstance(payload, dict) else {}, sdk_total, usage)] if ordinary
+               else _billing_reports(((payload, sdk_total),)))
     terminal_count = len(reports)
     reports.extend(_billing_reports((frame, None) for frame in reversed(prior)))
-    bill = _reconcile_failure_price(reports, terminal_count)
+    bill = _reconcile_failure_price(reports, terminal_count, provider=provider,
+                                    prefer_standard=ordinary and provider == "aimlapi")
     if bill.chosen is None:
         return None, bill.invalid, "", bill.disputed
     cost, selected = bill.chosen
     if cost == 0 and not bill.confirmed_zero and (bill.invalid or (failed or selected >= terminal_count) and (
             stream_shows_work(stream_attempt_receipt(response)) or refusal_body_conflicts(payload, for_zero=True)
             or failed and selected >= terminal_count)):
-        return None, True, "", True
+        return None, True, "", not ordinary
     return cost, False, bill.basis, False
 
 

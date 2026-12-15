@@ -23,7 +23,7 @@ class RecordsRead:
     import_pending: bool = False  # the legacy registry awaits the startup import: it may name a folder no record does
 
 
-def read_records(data_dir: Optional[Any] = None) -> RecordsRead:
+def read_records(data_dir: Optional[Any] = None, *, checkpoint: Any = None) -> RecordsRead:
     """Every copy record as it stands, the unreadable ones named, without one write."""
     directory, pending = sw._records_dir(data_dir), sw._legacy_registry_path(data_dir).is_file()
     try:
@@ -34,6 +34,8 @@ def read_records(data_dir: Optional[Any] = None) -> RecordsRead:
         return RecordsRead(unlistable=True, import_pending=pending)
     rows, unreadable = [], set()
     for name in sorted(names):
+        if checkpoint is not None:
+            checkpoint()
         if name.endswith(".json") and not name.startswith("."):
             try:
                 row = sw._parse_record(directory / name)

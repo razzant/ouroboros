@@ -38,6 +38,7 @@ from ouroboros.provider_connections import (
 )
 from ouroboros.provider_models import (
     ACTIVE_MODEL_SETTING_KEYS,
+    AIMLAPI_BASE_URL,
     CONNECTIONS_KEY,
     DEEPSEEK_BASE_URL,
     RouteParts,
@@ -412,13 +413,10 @@ class OriginalNotHeld(ProviderNotDispatched):
 
 
 def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -> Tuple[Any, Dict[str, str]]:
-    """The keepalive client and default headers for ``target``'s SDK client.
-
-    Dedicated OpenRouter binds credentials and identity to its endpoint; OpenCode Go
-    cannot omit its conversation header; a send carrying an attached original goes to the
-    resolved address or nowhere. Only other routes keep the old unlabelled
-    SDK fallback if a redirect-free transport cannot be built. A route to the person's own model takes a client whose
-    sends can be cut (``net_transport.sdk_http_client``)."""
+    """The keepalive client and default headers for ``target``'s SDK client. Dedicated OpenRouter, OpenCode Go, a send
+    carrying an attached original and each profiled client (``net_transport.profiled_client``: QwenCloud, Kimi Code,
+    AI/ML API) refuse an SDK fallback; other routes may drop app identity to take the SDK's default. The person's own
+    model takes a client whose sends can be cut (``net_transport.sdk_http_client``)."""
     from ouroboros.net_transport import sdk_http_client
 
     single_send = single_physical_send_active()
@@ -439,9 +437,10 @@ def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -
             # Go requires the conversation headers, so the SDK's ordinary fallback
             # (which may follow redirects) cannot serve this route.
             raise RuntimeError("the OpenAI SDK cannot build a redirect-free client for OpenCode Go")
-        logging.getLogger(__name__).warning(
-            "openai SDK cannot build a client that refuses redirects; OpenRouter app attribution omitted")
-        headers = {key: value for key, value in headers.items() if key not in OPENROUTER_APP_HEADERS}
+        if OPENROUTER_APP_HEADERS.keys() & headers.keys():
+            logging.getLogger(__name__).warning(
+                "openai SDK cannot build a client that refuses redirects; OpenRouter app attribution omitted")
+            headers = {key: value for key, value in headers.items() if key not in OPENROUTER_APP_HEADERS}
     return http_client, headers
 
 
@@ -488,11 +487,12 @@ def _kind_target(provider: str, get: Any, connection: str, configured: Any) -> D
         # accepted for foreign turns — probed 2026-09-01).
         return {"api_key": get("api_key", ""), "base_url": DEEPSEEK_BASE_URL, "default_headers": {},
                 "requires_reasoning_echo": True, **_DIRECT_LANE}
-    if provider == "zai":
-        # Plan-selected official endpoint (PAYG default; the Coding Plan endpoint is
-        # intended for supported tools only).
+    if provider == "zai":  # the plan selects the endpoint (provider_models.ZAI_PLAN_ENDPOINTS)
         return {"api_key": get("api_key", ""), "base_url": resolve_zai_base_url(get("plan", "")),
                 "default_headers": {}, **_DIRECT_LANE}
+    if provider == "aimlapi":  # fixed: its key goes only to AIMLAPI_BASE_URL, which answers no redirect
+        return {"api_key": get("api_key", ""), "base_url": AIMLAPI_BASE_URL, "default_headers": {},
+                "follow_redirects": False, **_DIRECT_LANE}
     if provider == "cloudru":
         return {"api_key": get("api_key", ""),
                 "base_url": (get("base_url", "") or "").strip() or "https://foundation-models.api.cloud.ru/v1",
@@ -867,7 +867,7 @@ class _ProviderRoutingMixin:
             return resolved_model
         if provider == "claudexor":
             return f"claudexor::{resolved_model}"
-        known = provider in {"openai", "anthropic", "cloudru", "gigachat", "minimax", "deepseek", "zai"}
+        known = provider in {"openai", "anthropic", "cloudru", "gigachat", "minimax", "deepseek", "zai", "aimlapi"}
         return f"{provider if known else 'openai-compatible'}/{resolved_model}"
 
     def _resolve_remote_target(

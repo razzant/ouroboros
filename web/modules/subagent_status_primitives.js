@@ -456,19 +456,24 @@ function sameSourceModel(entry, right) {
  * of one review; or the condition its entry prices it under, `modelPriceWords`): `Price unknown` where its source
  * listed the model, or the whole catalog was read, and no price is stated; '' for a session or subscription row, a
  * local model, a Fast or Economy row (its calls pay another rate) and for a model no read listed while the catalog
- * is not read whole (the section says that once). The words are
+ * is not read whole (the section says that once); a row of a kind its replies price says so on any tier. The words are
  * composed through the translation seam. `catalog` is the editor's merged catalog; an entry is the row's by its own
  * source and model (`sameSourceModel`). `rate` asks for the published figures alone (a list head): a condition or an
  * unknown price says nothing there. */
 export function modelTariffText(row, catalog = {}, processingPreference = '', { rate = false } = {}) {
     const target = String(row?.route?.target_id || '').trim();
     const item = target ? (Array.isArray(catalog.items) ? catalog.items : []).find((entry) => sameSourceModel(entry, target)) : undefined;
-    if (!target || routeSupportsAccount(row.route) || item?.use_local || / \(local\)$/.test(target)
-        || tierPriced(row.processing_preference || processingPreference)) return '';
+    if (!target || routeSupportsAccount(row.route) || item?.use_local || / \(local\)$/.test(target)) return '';
+    // A route whose replies price its calls says so on any tier, listed or not and whatever the read: a fact of its
+    // kind (`pricing.price_source` `reported`), never a rate, so a list head's figures stay without it.
+    const own = parseModelSource(target);
+    const reported = rate || !own.model ? '' : modelPriceWords(null, { kind: own.source.split('@')[0] });
+    if (tierPriced(row.processing_preference || processingPreference)) return reported;
     if (rate) return priceWords(item?.price, { unit: true });
     // A row its own source listed is known even when another source of the read failed (a partial catalog, or a failed
     // read that kept the earlier rows); a model no read listed is unknown only once the catalog is read whole.
-    return modelPriceWords(item, { unit: true }) || (item || catalog.read_state === 'ok' ? translateString(PRICE_UNKNOWN) : '');
+    return modelPriceWords(item, { unit: true }) || reported
+        || (item || catalog.read_state === 'ok' ? translateString(PRICE_UNKNOWN) : '');
 }
 
 /** The one money line beside a marked API row's delivery: what one review cost once reviews were measured (or its

@@ -210,16 +210,18 @@ def _attached(cmd: List[str], cwd: str, env: Dict[str, str]) -> Any:
     return launch
 
 
-def _stop_failed_skill_start(proc, launch, confirmed):
-    """After spawn, failing bookkeeping must stop the work group too; a Docker CLI's exit is not settlement."""
-    try:
-        _kill_process_group(proc)
-        proc.wait(timeout=2)
-    except Exception:
-        pass
+def _stop_failed_skill_start(proc, launch, confirmed, *, stop_by=None):
+    """Stop a spawned child, or settle the interruption whose original kill and wait already ran."""
+    if stop_by is None:
+        try:
+            stop_by = time.monotonic() + 2
+            _kill_process_group(proc, deadline=stop_by)
+            proc.wait(timeout=max(0.0, stop_by - time.monotonic()))
+        except Exception:
+            pass
     if proc.poll() is not None:
         confirmed()
-    retire_tracked(proc)
+    retire_tracked(proc, deadline=stop_by)
     for pipe in (proc.stdout, proc.stderr):
         try:
             if pipe:
@@ -303,35 +305,39 @@ def _run_skill_subprocess(
     deadline = time.monotonic() + max(0.0, float(timeout_sec))
     overflowed = False
     timed_out = False
+    stop_by, requested = None, None
+    from ouroboros.process_containment import seconds_left
+
     try:
         stdout_thread.start()
         stderr_thread.start()
         while True:
-            if overflow_flag["stdout"] or overflow_flag["stderr"]:
-                overflowed = True
-                _kill_process_group(proc)
+            overflowed = overflow_flag["stdout"] or overflow_flag["stderr"]
+            if proc.poll() is not None and not overflowed:
                 break
-            if proc.poll() is not None:
-                break
-            if time.monotonic() >= deadline:
-                timed_out = True
-                _kill_process_group(proc)
+            timed_out = not overflowed and time.monotonic() >= deadline
+            if overflowed or timed_out:
+                stop_by = time.monotonic() + 5
+                requested = _kill_process_group(proc, deadline=stop_by)
                 break
             time.sleep(0.05)
         try:
-            proc.wait(timeout=5)
+            proc.wait(timeout=5 if stop_by is None else seconds_left(stop_by))
         except subprocess.TimeoutExpired:
-            _kill_process_group(proc)
-            proc.wait(timeout=2)
-        stdout_thread.join(timeout=2)
-        stderr_thread.join(timeout=2)
+            if stop_by is not None:
+                raise  # its kill and wait used this command's allowance; do not start it again
+            stop_by = time.monotonic() + 2
+            requested = _kill_process_group(proc, deadline=stop_by)
+            proc.wait(timeout=seconds_left(stop_by))
+        for reader in (stdout_thread, stderr_thread):
+            reader.join(timeout=2 if stop_by is None else min(2, seconds_left(stop_by)))
     except BaseException:
-        _stop_failed_skill_start(proc, launch, confirmed)
+        _stop_failed_skill_start(proc, launch, confirmed, stop_by=stop_by)
         raise
-    finally:
+    else:
         if proc.poll() is not None:
             confirmed()
-        retire_tracked(proc)  # a running root, or a dead root's live or unknown tree, stays named
+        retire_tracked(proc, deadline=stop_by)  # a live or unknown tree stays named
         backend_settled = launch is None or launch.settle()  # CLI exit does not prove its container group ended
         try:
             if proc.stdout:
@@ -346,7 +352,7 @@ def _run_skill_subprocess(
         returncode=proc.returncode if not (timed_out or overflowed) else None,
         started_ts=_child_started_ts,
         timed_out=timed_out,
-        killed_by_host=timed_out or overflowed,
+        killed_by_host=requested is True and (timed_out or overflowed),
     )
     if not backend_settled:
         from ouroboros.work_domain import WorkDomainUnsettled
