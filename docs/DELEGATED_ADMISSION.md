@@ -186,12 +186,13 @@ copy's capture stays partial): its one debt is that copy's whole unnamed rest, a
 not one excluded file; then, as when the listing is gone from the engine or the run ended without success and made
 none (`ended`), the card's last receipt (`unlisted`) says how its return ended, with no file count or delivery time. Any other folder run, a writer or an ordinary folder's investigation (which has no Apply),
 still refuses remotely (`remote_directory_unsupported`). Folderless readonly and
-investigation starts stage every permitted lineage file unless a nonempty
-`input_files` selection replaces them (3b), a scheduled origin's whole `task_drive`/`artifact_store` included
-(`tool_access_reads.scheduled_origin`), bytes only (`artifacts.copy_artifact_file`): an APFS or reflink clone
+investigation starts stage eligible lineage files, including a scheduled origin's
+`task_drive`/`artifact_store` files (`tool_access_reads.scheduled_origin`). The attachment selector
+excludes ancestor attachment copies (§3a). A nonempty `input_files` selection replaces the automatic
+walk (§3b). Staging copies bytes only (`artifacts.copy_artifact_file`): an APFS or reflink clone
 taken at one instant, else a full copy by bounded stream. An uncompressed record in `record_compression.in_scope` where
 compression is supported, a store file and an immutable or append-only source always stream. One
-unreadable or unavailable file (including a slot a Free moved without settling), a nonregular entry such as an
+unreadable or unavailable eligible file (including a slot a Free moved without settling), a nonregular entry such as an
 `artifact_store` socket, a Free crossing the walk, or an unreadable schedule receipt refuses the start
 (`readonly_inputs_unavailable`). A `task_drive` entry must resolve to the path the walk found: a rewritten name
 could mistake a file for a socket. The walk's `InputUnavailable` errors suggest a nonempty `input_files` selection;
@@ -326,8 +327,8 @@ A dotfile's added prefix or a collision suffix can extend a name past the raw-na
 Copies now retain those full names where earlier versions truncated them again.
 
 The child keeps its owner's words, file references and marks. A relay of a birth row uses
-the scheduled copies. On recovery, the accepted API opening or saved session opening
-identifies those rows. Later files still travel with their separately delivered words.
+the scheduled copies. The accepted API opening or the session's saved opening identities
+govern matching on every same-task restore. Later files travel with their separately delivered words.
 A folderless session's automatic inputs
 include the child's eligible copies and skip ancestor attachment directories. Explicit
 `input_files` follow §3b. A named workspace or separately delivered owner message

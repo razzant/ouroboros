@@ -963,8 +963,8 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
                 if label == "artifact_store":
                     _moved_slots(reader, base, seen, skip_attachments=excluded)  # recheck Free after the crawl
     except InputUnavailable as exc:
-        raise InputUnavailable(f"{exc}. This start copies every lineage file it may read; a nonempty input_files "
-                               "selection replaces that automatic copy with the files it names") from exc
+        raise InputUnavailable(f"{exc}. A nonempty input_files selection replaces the automatic copy "
+                               "of eligible lineage files with the files it names") from exc
     return manifest
 
 

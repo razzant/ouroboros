@@ -1,4 +1,5 @@
 """A relay's authority follows exact retained owner rows, independently of lane."""
+import json
 import queue
 from types import SimpleNamespace
 
@@ -638,12 +639,10 @@ def test_resumed_api_helper_copies_later_files_even_in_the_rebuilt_view(tmp_path
             "chat_id": 1, "direction": "in", "client_message_id": label, "text": label, "attachments": [upload],
         }).row
         address = format_address(row_address(row))
-        entry, created = _carried_entry(tmp_path, child, "helper", owner_quote(tmp_path, row, address=address))
-        assert created
-        rows[label] = (address, owner_row_identity(entry["owner_rows"][0])["row_sha256"], upload["upload"])
+        rows[label] = (row, address, owner_row_identity(row)["row_sha256"], upload["upload"])
 
-    initial_addr, initial, initial_file = rows["initial"]
-    later_addr, later, later_file = rows["later"]
+    initial_row, initial_addr, initial, initial_file = rows["initial"]
+    later_row, later_addr, later, later_file = rows["later"]
     original._historical_author_inputs = {"task_id": "helper", "anchors": [{
         "position": "first", "source_ref": "context_checkpoints/first", "status": "captured",
         "physical_source_status": "observed_projection", "helper_owner_rows": {initial: "context"},
@@ -656,12 +655,19 @@ def test_resumed_api_helper_copies_later_files_even_in_the_rebuilt_view(tmp_path
     assert resumed._restore_accepted_owner_mail
     rebuilt = "initial\nlater"
     messages[0] = {"role": "system", "content": [{"type": "text", "text": rebuilt}]}
+    state = json.loads(json.dumps(owner_wait.continuation_state(resumed, messages, {}, {}, 2, [], seen)))
+    resumed = _helper(child)
+    resumed.task_contract = original.task_contract
+    messages, seen = [], set()
+    owner_wait.restore_continuation_state(SimpleNamespace(_ctx=resumed), state, messages, {}, {}, seen)
     view = SimpleNamespace(spec=SimpleNamespace(role="child"), owner_words=rebuilt, owner_words_sources={"rows": [
         {"source": "room_message", "carrier": "room", "row_sha256": digest} for digest in (initial, later)]})
     core = SimpleNamespace(memory_view=view, section_task_id="helper", dynamic_head_sections=(), dynamic_head_text="")
     projection = SimpleNamespace(system_message=lambda: messages[0], memory_facts={})
     resumed.context_fit_plan = SimpleNamespace(core=core, initial_mode="full", projection=lambda _: projection)
     assert context_input_selection.helper_owner_rows_in_system(resumed, messages) == {initial: "context", later: "context"}
+    for row, address in ((initial_row, initial_addr), (later_row, later_addr)):
+        assert _carried_entry(tmp_path, child, "helper", owner_quote(tmp_path, row, address=address))[1]
 
     controls = _drain_incoming_messages(messages, queue.Queue(), child, "helper", None, seen, owner_ctx=resumed)
     assert set(controls["owner_carried_addressed"]) == {initial_addr, later_addr}
@@ -674,7 +680,7 @@ def test_resumed_api_helper_copies_later_files_even_in_the_rebuilt_view(tmp_path
                          ids=["saved-nanny-view", "session-work-order", "prior-passive-carriage"])
 def test_paused_session_nanny_delivers_birth_words_without_copying_their_files(
         tmp_path, frozen_in_order, previously_carried):
-    from ouroboros import owner_wait, owner_words
+    from ouroboros import owner_held_state, owner_wait, owner_words
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.chat_uploads import claim_refs, store_upload
     from ouroboros.owner_relay import owner_quote
@@ -704,6 +710,8 @@ def test_paused_session_nanny_delivers_birth_words_without_copying_their_files(
     opening = owner_words.render_owner_words([] if frozen_in_order else birth_words, audience="child")
     messages = [{"role": "system", "content": opening}, {"role": "user", "content": "Your assignment."},
                 {"role": "assistant", "content": "Waiting for the owner."}]
+    if frozen_in_order:
+        owner_held_state.pin_session_attachment_birth(nanny, messages)
     seen = set()
     if previously_carried:
         assert write_relay(child, "helper", relay_id=f"carry-context:{birth_address}", note="",
@@ -714,16 +722,22 @@ def test_paused_session_nanny_delivers_birth_words_without_copying_their_files(
         assert birth["text"] in messages[-1]["content"]
     state = owner_wait.continuation_state(nanny, messages, {}, {}, 1, [], seen)
     new, new_address, new_words, new_upload = owner_input("during", "New owner text.", "new.txt")
-    for row, address in ((birth, birth_address), (new, new_address)):
-        assert _carried_entry(tmp_path, child, "helper", owner_quote(tmp_path, row, address=address))[1]
 
     resumed = _helper(child)
     resumed._configured_subagent_route_kind = "agent_session"
     resumed.task_metadata = nanny.task_metadata
     messages, seen = [], set()
     owner_wait.restore_continuation_state(SimpleNamespace(_ctx=resumed), state, messages, {}, {}, seen)
-    # A refreshed room view may show text written after the pause. It cannot make its files birth inputs.
+    # A later row appears in the refreshed view before its addressed file delivery and a second restore.
     messages[0] = {"role": "system", "content": owner_words.render_owner_words(new_words, audience="child")}
+    state = json.loads(json.dumps(owner_wait.continuation_state(resumed, messages, {}, {}, 2, [], seen)))
+    resumed = _helper(child)
+    resumed._configured_subagent_route_kind = "agent_session"
+    resumed.task_metadata = nanny.task_metadata
+    messages, seen = [], set()
+    owner_wait.restore_continuation_state(SimpleNamespace(_ctx=resumed), state, messages, {}, {}, seen)
+    for row, address in ((birth, birth_address), (new, new_address)):
+        assert _carried_entry(tmp_path, child, "helper", owner_quote(tmp_path, row, address=address))[1]
     assert resumed._restore_accepted_owner_mail
     boundary = len(messages)
     controls = _drain_incoming_messages(messages, queue.Queue(), child, "helper", None, seen, owner_ctx=resumed)
@@ -736,8 +750,8 @@ def test_paused_session_nanny_delivers_birth_words_without_copying_their_files(
         assert birth["text"] in delivered
     assert set(held_owner_messages(resumed)) == {birth_address, new_address}
     copies = task_artifact_dir_path(child, "helper") / "attachments"
-    assert not (copies / birth_upload["upload"]).exists()
     assert (copies / new_upload["upload"]).read_bytes() == new["text"].encode()
+    assert not (copies / birth_upload["upload"]).exists()
 
 
 @pytest.mark.parametrize("selected", [False, True], ids=["plain", "selected-reply"])

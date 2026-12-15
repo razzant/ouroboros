@@ -148,7 +148,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         **attachment_parameters(
             "Session children only (API children refuse both fields). The first start imports these retained "
             "documents. Later starts, continuations and replacements choose anew. With declared inputs, "
-            "these are the only attachments copied."),
+            "only selected documents are copied from the parent's manifest."),
         "inherited_attachment_paths": {
             "type": "array", "items": {"type": "string"},
             "description": "Shared inputs only. Omit for default copies, [] for none, or list up to 32 distinct staged "

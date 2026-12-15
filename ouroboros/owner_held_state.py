@@ -359,12 +359,32 @@ def keep_restored_reply_state(ctx, held: dict) -> bool:
     return True
 
 
+def pin_session_attachment_birth(ctx, messages: list, saved=None) -> None:
+    """Keep only the opening identities used to match the session's copy policy."""
+    if getattr(ctx, "_configured_subagent_route_kind", "") != "agent_session":
+        return
+    from ouroboros.delegate_documents import task_contract
+
+    if "inherited_attachment_paths" not in task_contract(ctx):
+        return
+    if isinstance(saved, list) and len(saved) == 2 and all(isinstance(part, list) for part in saved):
+        digests, refs = saved
+        ctx._session_attachment_birth = ({item for item in digests if isinstance(item, str)},
+                                         {item for item in refs if isinstance(item, str)})
+        return
+    from ouroboros.context_input_selection import session_birth_owner_rows
+
+    ctx._session_attachment_birth = session_birth_owner_rows(getattr(ctx, "task_metadata", None) or {}, messages)
+
+
 def capture_held_rows(ctx) -> dict:
     """An unbuilt or unreadable map is not an explicitly empty checkpoint map."""
     held = getattr(ctx, "_held_owner_messages", None)
     fields = {"held_owner_messages": dict(held)} if isinstance(held, dict) else {}
     if (retry := getattr(ctx, "_held_reply_recovery", None)) is not None:
         fields["held_reply_recovery"] = copy.deepcopy(retry)
+    if (birth := getattr(ctx, "_session_attachment_birth", None)) is not None:
+        fields["session_attachment_birth"] = [sorted(part) for part in birth]
     return fields
 
 
@@ -372,14 +392,10 @@ def restore_held_rows(ctx, state: dict) -> None:
     """Join source facts on restore independently of the open-return and confirmed-reply state."""
     same_work = bool(ctx.task_id and str(state.get("task_id") or "") == str(ctx.task_id))
     ctx._restore_accepted_owner_mail = same_work
-    if same_work and getattr(ctx, "_configured_subagent_route_kind", "") == "agent_session":
-        from ouroboros.context_input_selection import session_birth_owner_rows
-        from ouroboros.delegate_documents import task_contract
-
-        if "inherited_attachment_paths" in task_contract(ctx):
-            # Use the parked view before continuation fitting replaces its system row.
-            ctx._restored_attachment_birth = session_birth_owner_rows(
-                getattr(ctx, "task_metadata", None) or {}, state.get("messages") or [])
+    ctx._session_attachment_birth = None
+    if same_work:
+        # Legacy saves use the parked opening before fitting replaces its system row.
+        pin_session_attachment_birth(ctx, state.get("messages") or [], state.get("session_attachment_birth"))
     parked, live = state.get("held_owner_messages"), getattr(ctx, "_held_owner_messages", None)
     helper = (getattr(ctx, "task_metadata", None) or {}).get("delegation_role") == "subagent"
     # A provisional prebuild can already own a dictionary. The reply seed below is unrelated to whether its read finished.

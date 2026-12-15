@@ -870,7 +870,7 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
     else:
         stamps = {} if recovering else first_request_stamps(messages)
         if limited_attachments and session:
-            birth_rows, birth_stamps = (getattr(ctx, "_restored_attachment_birth", None)
+            birth_rows, birth_stamps = (getattr(ctx, "_session_attachment_birth", None)
                                         or context_input_selection.session_birth_owner_rows(metadata, messages))
     addressed, addressed_here = [], owner_held_state.is_addressed(fact_of)
     for row, quote in _quotes_by_row(entry):
@@ -950,7 +950,7 @@ def task_words_text(drive_root: Any, task: dict, *, audience: str = "child", ind
                     rendered: list | None = None) -> str:
     """A task's set rendered from its record at its start (a helper's birth), ``owner_words``'s set in its rendering:
     the field it was scheduled with and the rows its record holds, then the live rows of its room, read once here;
-    without ``drive_root`` the record alone. ``stage`` (a birth): the files the rows carry are staged on the task's
+    without ``drive_root`` the record alone. ``stage`` (a birth): eligible files are staged on the task's
     own drive and named by path, subject to the scheduled attachment copy choice.
     ``marks``: the acting marks the caller's capture holds, so the marked rows are cut from them (``_live_words``).
     ``rendered`` receives the rows this rendering printed, as ``project_rows`` takes them: a brief of the same request
