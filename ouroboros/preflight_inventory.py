@@ -330,7 +330,7 @@ def record_failed_attempt(ctx, selection, subject, inventory, evidence=None):
 
     run = evidence if isinstance(evidence, dict) else {}
     event = {"type": "preflight_test_attempt", "ts": utc_now_iso(), "status": "failed",
-             "outcome": attempt_outcome(run),
+             "outcome": attempt_outcome(run), "execution": run.get("execution"),
              **(scope_record(subject, inventory) if subject else selection.record() if selection else {}),
              **({"workload_fingerprint": workload_fingerprint(subject.workload)} if subject else {}),
              "lanes": [{key: lane.get(key) for key in ("lane", "pass", "returncode") if key in lane}

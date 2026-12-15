@@ -395,6 +395,8 @@ class ReviewRequest:
     resolved_wave_id: str = ""
     # Frozen once before fanout for independent writable checking copies.
     checking_source: Dict[str, Any] = field(default_factory=dict)
+    # A seat's typed host files for an engine that stages its start (``remote_workspace``); others never send them.
+    session_host_sources: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def reporting_surface(self) -> str:

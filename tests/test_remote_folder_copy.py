@@ -50,6 +50,7 @@ def _remote(tmp_path, monkeypatch, access, *, workspace=None, metadata=None, fre
     ctx, engine, start = _consumer(tmp_path, monkeypatch, access, workspace=workspace, metadata=metadata)
     engine.stages_workspace, engine.engine_ref, engine.engine_version = True, dict(REF), "99.0.0"
     engine.serves = lambda *_: False
+    engine.check_start_workspace = lambda request: RemoteEngineGateway.check_start_workspace(engine, request)
     engine.tunnel = {"connection": "vps", "ssh_host": "ouroboros@vps", "remote_root": "/srv",
                      "transport_uid": 501, "engine_owner_uid": 501}
     engine.custody_root = ctx.drive_root  # where its start phases are recorded, as ``start_engine`` sets it

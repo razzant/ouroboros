@@ -2014,3 +2014,137 @@ def test_a_required_name_the_tree_holds_ambiguously_is_a_gap_never_the_folders_f
     assert "complete_sha256" not in alike
     assert (system["complete_sha256"], system["coverage_basis"]) == (
         hashlib.sha256(b"STAGED_B prompt\n").hexdigest(), "candidate_blob")
+
+
+@pytest.mark.parametrize("case", ["plain", "unavailable_frame", "backend", "web_excerpt", "web_book",
+                                  "book_snapshot", "book_altered", "snapshot_dropped", "tight", "missing_book", "core"])
+def test_a_framed_packet_fits_the_installed_screen_rules_at_the_actual_chat_boundary(tmp_path, monkeypatch, case):
+    """#5132: the gate's fitted text and the send's evidence are different facts. Observe both at chat, including
+    fallback, a text-only seat, and the complete bytes after the author changes the original image."""
+    import base64
+    import io
+    from dataclasses import replace
+
+    import httpx
+    import openai
+    from PIL import Image
+
+    from ouroboros import review_frames
+    from ouroboros.review_execution import ApiChatReviewExecutor, ReviewAssignment
+    from ouroboros.review_records import ReviewRequest, ReviewSlot
+    from ouroboros.tools import review as review_tool
+    from ouroboros.tools.review_multi_model import triad_api_messages
+    from tests.review_pool_rosters import set_review_pool
+
+    address = "docs/DESIGN.md#How to build a screen"
+    image_model, text_model = "openai/vision-fixture", "openai/text-fixture"
+    path = "web/fixture.js" if case.startswith("web_") else "notices.py"
+    root = pathlib.Path(__file__).resolve().parents[1]
+    installed = (root / "docs/DESIGN.md").read_text(encoding="utf-8")
+    edits = [(path, '"loading"\n', '"ready"\n')]
+    if case in {"book_snapshot", "book_altered", "snapshot_dropped"}:
+        after = installed.replace("Each quantity is one record", "Each quantity is a copy", 1) if case == (
+            "book_altered") else installed
+        edits.append(("docs/DESIGN.md", installed + "\nRemoved tail outside the reviewed section.\n", after))
+    repo = _replayed_subject(tmp_path, {}, edits)
+    data = tmp_path / "drive"
+    ctx, frozen = _frozen_index(repo, data)
+    screen = _source_section(root, address)
+    book = installed.strip()
+    assert "### Quantities" in screen
+    if case == "missing_book":
+        frozen = replace(frozen, spec=replace(frozen.spec, governance_root=str(tmp_path / "missing")))
+    if case == "core":
+        frozen = replace(frozen, spec=replace(frozen.spec, layer="core"))
+
+    with io.BytesIO() as png:
+        Image.new("RGB", (6, 4), "red").save(png, format="PNG")
+        raw = png.getvalue()
+    image = tmp_path / "after.png"
+    if case not in {"plain", "unavailable_frame"}:
+        image.write_bytes(raw)
+    manifest = tmp_path / "frames.json"
+    manifest.write_text(json.dumps({"frames": [{"id": "after", "path": image.name}]}), encoding="utf-8")
+    frames = (review_frames.freeze_frames_manifest(manifest, data_root=data, task_id="t-screen")
+              if case != "plain" else {})
+    image.write_bytes(b"changed after freeze")
+    ctx._commit_review_frames = frames
+
+    set_review_pool(monkeypatch, [image_model, text_model])
+    monkeypatch.setattr(review_tool, "_preflight_check", lambda *a: None)
+    monkeypatch.setattr("ouroboros.review_native_images.route_image_gap", lambda slot:
+                        "fixture route has no image input" if slot.model == text_model else "")
+    state = _ladder(monkeypatch)
+    state.update(window=10**7 if case == "web_book" else 100_000, limit=10**9, staged=frozen.diff_text)
+    if case in {"web_excerpt", "snapshot_dropped"}:
+        state["limit"] = review_tool.estimate_tokens(book) - 1  # even the whole book alone is too large
+
+    def prepare():
+        return review_tool._prepare_unified_review(ctx, "Review", subject=frozen)
+
+    if case == "tight":
+        state["limit"] = 1
+        assert prepare()[2]  # measure this packet's floor after every fitting step
+        state["limit"] = state["settles"][-1][1] - 1
+        assert prepare()[2]
+        state["limit"] += 1  # the same complete diff still fits without the optional section
+    prepared, early, exited = prepare()
+    assert not exited and prepared, early
+    prompt, stable = prepared["prompt"], prepared["stable_prefix_len"]
+    wanted = case in {"backend", "web_excerpt", "web_book", "book_snapshot", "book_altered", "snapshot_dropped"}
+    assert prompt.count(screen) == int(wanted)
+    assert (book in prompt) == (case in {"web_book", "book_snapshot"})
+    assert screen not in prompt[:stable]
+    rows = [row for row in prepared["governance_manifest"] if row["path"] == address]
+    if case in {"backend", "web_excerpt", "book_snapshot", "book_altered", "snapshot_dropped"}:
+        assert [(row["disposition"], row["chars"]) for row in rows] == [("inline", len(screen))]
+        assert ("full touched file" in rows[0]["reason"]) == (case == "book_snapshot")
+    elif case in {"tight", "missing_book"}:
+        assert len(rows) == 1 and rows[0]["disposition"] == "navigation"
+        assert f"`{address}`" in prompt
+        assert ("left out of this packet for fit" if case == "tight" else "is unavailable") in prompt
+    else:
+        assert not rows
+    if case == "unavailable_frame":
+        assert "Unavailable: no such file." in prompt
+    staged = prompt.split("## Staged diff\n\n", 1)[1].split("\n\n## Changed files", 1)[0].strip()
+    assert staged in (frozen.diff_text.strip(), frozen.render_prompt_diff(0).strip())
+    assert review_tool.estimate_tokens(prompt) <= state["limit"]
+
+    messages, _ = triad_api_messages(prompt, stable, TRIAD_USER_TURN, layer=prepared["layer"])
+    request = ReviewRequest(surface="multi_model_review", goal="Review", messages=messages,
+                            evidence={review_frames.FRAMES_KEY: prepared["authored_frames"]})
+    for model in (image_model, text_model):
+        calls = []
+
+        def chat(messages, **_):
+            calls.append(messages)
+            if case == "backend" and model == image_model and len(calls) == 1:
+                error = openai.BadRequestError("image input unsupported", body={"code": "unsupported_image"},
+                    response=httpx.Response(400, request=httpx.Request("POST", "https://provider.invalid/chat")))
+                error.physical_attempt_capture = SimpleNamespace(state="settled", attempt_id="refusal",
+                    provider_status_code=400, provider_code="unsupported_image", provider_error="image input unsupported")
+                raise error
+            return {"content": "[]"}, {}
+
+        slot = ReviewSlot(slot_id=model, model=model, use_local=False)
+        executor = ApiChatReviewExecutor(ReviewAssignment(request=request, slot=slot), llm=SimpleNamespace(chat=chat))
+        assert executor.execute().raw_text == "[]"
+        has_frame = case not in {"plain", "unavailable_frame"}
+        retry = case == "backend" and model == image_model
+        assert len(calls) == (2 if retry else 1)
+        for index, sent in enumerate(calls):
+            assert "".join(block["text"] for block in sent[0]["content"]).count(screen) == int(wanted)
+            user = sent[-1]["content"]
+            if not has_frame:
+                assert user == TRIAD_USER_TURN
+                continue
+            pixels = [base64.b64decode(block["image_url"]["url"].split(",", 1)[1])
+                      for block in user if block["type"] == "image_url"]
+            went = model == image_model and index == 0
+            assert pixels == ([raw] if went else [])
+            notes = "\n".join(block["text"] for block in user if block["type"] == "text")
+            assert f"{int(went)} of 1 frozen frames are attached" in notes
+            if not went:
+                assert '"not seen"' in notes
+                assert ("fixture route has no image input" if model == text_model else "unsupported_image") in notes

@@ -196,18 +196,18 @@ class TestCommitReviewedLandsInTheSystemRepository:
         assert "commit_message must be non-empty" in next(iter(answers.values()))
 
 
-def _attempt(ctx, name, execution, *, returncode=None):
+def _attempt(ctx, name, execution, *, returncode=None, subject=None):
     from ouroboros.preflight_inventory import record_failed_attempt
 
     path = ctx.drive_root / name
     ctx._preflight_test_evidence = str(path)
     lanes = [] if returncode is None else [{"lane": "pytest", "returncode": returncode}]
-    record_failed_attempt(ctx, None, None, None, {"path": path, "execution": execution, "lanes": lanes})
+    record_failed_attempt(ctx, None, subject, None, {"path": path, "execution": execution, "lanes": lanes})
     return "test gate blocked"
 
 
-def _tests_handback(text):
-    return json.JSONDecoder().raw_decode(text, text.index("\n{") + 1)[0]["tests_exhibit"]
+def _handback(text):
+    return json.JSONDecoder().raw_decode(text, text.index("\n{") + 1)[0]
 
 
 class TestCollectedRecordTestsFact:
@@ -240,62 +240,89 @@ class TestCollectedRecordTestsFact:
             record = review_ledger.load_record(review_ledger.ledger_root(a.ctx),
                                                _reference(outcome["result"])["review_record_id"])
             assert record["tests"] == {"policy": policy, "result": result, "reason": reason}
-            exhibit = _tests_handback(outcome["result"])
+            handback = _handback(outcome["result"])
+            exhibit = handback["tests_exhibit"]
             assert exhibit["status"] == "not_run" and exhibit["tests_this_call"].startswith(label)
+            assert handback.get("test_run_this_call") == {"red": {"outcome": "failed"},
+                                                         "interrupted": {"outcome": "interrupted"}}.get(runner)
             assert sorted(a.reviewer.rounds) == ["m1", "m2"]
         finally:
             config.reset_runtime_mode_baseline_for_tests()
             config.initialize_runtime_mode_baseline("pro")
 
-    def test_a_later_collection_reports_only_the_tests_it_ran(self, author, monkeypatch):  # noqa: F811
-        from ouroboros import config, review_ledger
+    @pytest.mark.parametrize("rc, outcome, result, reason, label", [
+        (1, "failed", "failed", "tests_preflight_blocked", "ran"),
+        (5, "interrupted", "unknown", "tests_interrupted", "interrupted:"),
+    ], ids=["failed", "interrupted"])
+    def test_a_later_collection_reports_only_the_tests_it_ran(
+            self, author, monkeypatch, rc, outcome, result, reason, label):  # noqa: F811
+        from ouroboros import commit_admission, config, review_ledger
+        from ouroboros.preflight_receipts import canonical_data_root
 
         a = author
         monkeypatch.setattr(a.git, "_run_review_preflight_tests", _tests_ran)
         _row, reference = _closed_uncollected_wave(a)
         root = review_ledger.ledger_root(a.ctx)
-        passed = {"policy": "run", "result": "passed", "proof": "candidate_bound"}
-        failed = {"policy": "run", "result": "failed", "reason": "tests_preflight_blocked"}
         unavailable = {"policy": "NOT_RUN", "result": "unknown", "reason": "tests_execution_unavailable"}
 
         def record():
             return review_ledger.load_record(root, reference["review_record_id"])
 
         dispatch = record()
-        assert dispatch["tests"] == passed and dispatch["preflight_execution"]["status"] == "passed"
+        frozen = dispatch["preflight_execution"]
+        passed = {"policy": "run", "result": "passed", "proof": "candidate_bound",
+                  "tested": frozen["tested"]}
+        assert dispatch["tests"] == passed and frozen["status"] == "passed"
+        assert frozen["tested"]["file_surface"] == "worktree"
         skipped = {}
         _join(_commit(a, skipped, skip_tests=True))
         assert record()["tests"] == passed, "a collection that runs no tests adds nothing and removes nothing"
-        assert _tests_handback(skipped["result"])["tests_this_call"] == "skipped by the author"
+        keys = ("tier", "node_lane", "tested")  # retain both #5459 lane scope and #4979 file identity
+        expected_exhibit = {key: frozen[key] for key in keys}
+        skipped_feedback = _handback(skipped["result"])
+        skipped_exhibit = skipped_feedback["tests_exhibit"]
+        assert {key: skipped_exhibit[key] for key in keys} == expected_exhibit
+        assert skipped_exhibit["tests_this_call"] == "skipped by the author"
+        assert "test_run_this_call" not in skipped_feedback
 
-        runs = []
+        unrelated = a.repo / "unselected.py"
+        unrelated.write_text("value = 'not in the reviewed index'\n", encoding="utf-8")
+        subjects = []
 
-        def _red(ctx, *_args, **_kwargs):
-            runs.append(len(runs) + 1)
-            return _attempt(ctx, f"test-red-{len(runs)}", "executed", returncode=1)
+        def _unfinished(ctx, *_args, **_kwargs):
+            subject = commit_admission.capture_preflight_test_subject(ctx.repo_dir, data_root=canonical_data_root(ctx))
+            assert subject is not None
+            subjects.append(subject)
+            return _attempt(ctx, f"test-unfinished-{len(subjects)}", "executed", returncode=rc, subject=subject)
 
         config.reset_runtime_mode_baseline_for_tests()
         config.initialize_runtime_mode_baseline("cyber_pro")  # collects on over a red suite
         try:
-            monkeypatch.setattr(a.git, "_run_review_preflight_tests", _red)
+            monkeypatch.setattr(a.git, "_run_review_preflight_tests", _unfinished)
             before = record()
             collected = {}
             _join(_commit(a, collected))
             settled = record()
             assert collected["result"].startswith("Review outcome returned before commit."), collected["result"]
-            assert len(runs) == 1, "the wave is collected at $0 and its tests rerun once"
-            assert settled["tests"] == failed, "a rerun that failed never reads as the earlier pass"
+            [subject] = subjects  # the wave is collected at $0 and its tests rerun once
+            tested = {**subject.tested_checkout, "worktree_vs_subject": "different_git_inputs"}
+            assert tested["head"] == frozen["tested"]["head"] and tested["index_tree"] == frozen["tested"]["index_tree"]
+            assert tested["tree"] != frozen["tested"]["tree"] and tested["worktree_vs_index"] == "different_git_tree"
+            comparison = {"tested": tested, "relation": "same_bytes", "compared_with": "the live checkout", "differs": []}
+            current = {"policy": "run", "result": result, "reason": reason, **comparison}
+            assert settled["tests"] == current
             assert settled["preflight_execution"] == dispatch["preflight_execution"], "the dispatch's frozen exhibit stays"
-            exhibit = _tests_handback(collected["result"])
-            assert (exhibit["status"], exhibit["tests_this_call"]) == ("passed", "ran")
-            frozen = dispatch["preflight_execution"]  # the scope its seats were shown, never this call's rerun
-            assert (exhibit["tier"], exhibit["node_lane"]) == (frozen["tier"], frozen["node_lane"]), exhibit
+            handback = _handback(collected["result"])
+            exhibit = handback["tests_exhibit"]
+            assert exhibit["status"] == "passed" and exhibit["tests_this_call"].startswith(label)
+            assert {key: exhibit[key] for key in keys} == expected_exhibit, exhibit
+            assert handback["test_run_this_call"] == {"outcome": outcome, **comparison}
             assert settled["verdict"] == before["verdict"] and settled["state"] == before["state"]
             assert [(row["seat_id"], row["answers"]) for row in settled["rows"]] == [
                 (row["seat_id"], row["answers"]) for row in before["rows"]], "the seats' answers are the review's"
 
             _join(_commit(a, {}))
-            assert len(runs) == 2 and record()["tests"] == failed, "a second failure says the same, never a nested payload"
+            assert len(subjects) == 2 and record()["tests"] == current, "a second run keeps only its own fact"
 
             # The runner errored before recording an attempt of its own: the red row the call before left on the
             # context is not this call's evidence, so this call claims no reran test.
@@ -304,7 +331,9 @@ class TestCollectedRecordTestsFact:
             aborted = {}
             _join(_commit(a, aborted))
             assert record()["tests"] == unavailable
-            assert _tests_handback(aborted["result"])["tests_this_call"].startswith("unknown:")
+            aborted_feedback = _handback(aborted["result"])
+            assert aborted_feedback["tests_exhibit"]["tests_this_call"].startswith("unknown:")
+            assert "test_run_this_call" not in aborted_feedback
 
             # A no-op None (the policy-skip shape: ``OUROBOROS_PRE_PUSH_TESTS=0``, no suite) stamps no passed
             # proof, so it claims no reran test either.
@@ -312,10 +341,20 @@ class TestCollectedRecordTestsFact:
             _join(_commit(a, {}))
             assert record()["tests"] == unavailable, "nothing executed: the last fact is kept, not restamped"
 
-            monkeypatch.setattr(a.git, "_run_review_preflight_tests", _tests_ran)
-            _join(_commit(a, {}))
+            # A fresh green execution is distinct from replaying the original exhibit, too.
+            unrelated.unlink()
+
+            def _green(ctx, *_args, **_kwargs):
+                ctx._preflight_test_evidence = str(ctx.drive_root / "test-green")
+                _tests_ran(ctx)
+                commit_admission.log_preflight_test_proof(ctx, ctx._preflight_test_proof, reused=False, phase="pre_commit")
+
+            monkeypatch.setattr(a.git, "_run_review_preflight_tests", _green)
+            green = {}
+            _join(_commit(a, green))
             assert record()["tests"] == passed, "an actual green rerun honestly replaces the fact"
-            assert sorted(a.reviewer.rounds) == ["m1", "m2"], "no failed collection ever bought a wave"
+            assert _handback(green["result"])["test_run_this_call"] == {"outcome": "passed", "tested": frozen["tested"]}
+            assert sorted(a.reviewer.rounds) == ["m1", "m2"], "no collection ever bought a wave"
         finally:
             config.reset_runtime_mode_baseline_for_tests()
             config.initialize_runtime_mode_baseline("pro")
