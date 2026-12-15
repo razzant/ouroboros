@@ -1,0 +1,356 @@
+"""Terminal input and output for the ordinary room client.
+
+One prompt_toolkit application stays attached to the terminal. Questions borrow its editor, not its input stream:
+Escape returns to the untouched draft, and the session's own exit/emergency keys still work in a choice. The
+terminal keeps its scrollback; the client neither saves typed history nor reads an integration secret.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import sys
+from textwrap import fill
+from typing import TYPE_CHECKING, Any, Callable
+
+from ouroboros import cli_interactive_wire as wire
+
+if TYPE_CHECKING:
+    from prompt_toolkit.document import Document
+
+_UNSAFE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]")
+_STYLES = {"owner": "1;34", "mind": "1;38;5;168", "system": "1;33", "strong": "1", "accent": "38;5;161"}
+HELP = """Enter sends, even while work runs.
+Alt+Enter, Ctrl+J or final \\: new line
+Esc: actions, back or cancel Reply
+Ctrl+C: clear input or leave a choice
+Ctrl+D on an empty input: leave
+
+/room          Switch rooms
+/history       Read saved messages
+/reply         Reply to running work
+/answer        Answer a question
+/attach <file> Add a file to the next send
+/again         Retry an unconfirmed send
+/actions       Show this room's actions
+/secret        Find the protected form
+/exit          Leave; work goes on
+/panic         Stop everything now"""
+
+
+def safe(text: Any) -> str:
+    """Display server/authored text, never issue its terminal escape sequences or bidi controls."""
+    value = str("" if text is None else text).replace("\r\n", "\n")
+    return _UNSAFE.sub(lambda m: f"\\x{ord(m[0]):02x}" if ord(m[0]) < 0x100 else f"\\u{ord(m[0]):04x}", value)
+
+
+def one(text: Any) -> str:
+    return " ".join(safe(text).split())
+
+
+def clip(text: Any, width: int) -> str:
+    from prompt_toolkit.utils import get_cwidth
+
+    flat = one(text)
+    if get_cwidth(flat) <= width:
+        return flat
+    for i, char in enumerate(flat):
+        width -= get_cwidth(char)
+        if width <= 0:
+            return flat[:i] + "…"
+    return flat
+
+
+def room_toolbar(width: int, title: str, reply: str, activity: str, *facts: str) -> str:
+    """Keep the recipient and actionable facts on separate lines, at terminal cell widths."""
+    from prompt_toolkit.utils import get_cwidth
+
+    separator, reply_label = " · ", " · Reply to "
+    space = width - len(reply_label)
+    room = clip(title, width)
+    if reply and space >= 4:
+        room = clip(title, space - min(get_cwidth(reply), space // 2))
+        room += reply_label + clip(reply, space - get_cwidth(room))
+    status = clip(activity, width)
+    for word in facts:
+        if word and get_cwidth(status + separator + word) <= width:
+            status += separator + word
+    return f"{room}\n{status}"
+
+
+def prompt_mark(encoding: str | None) -> str:
+    try:
+        "›".encode(encoding or "ascii")
+        return "› "
+    except (UnicodeError, LookupError):
+        return "> "
+
+
+def _link(raw: Any, origin: str) -> str:
+    if isinstance(raw, str) and raw:
+        if raw.startswith("/") and not raw.startswith(("//", "/\\")):
+            return origin + raw
+        if raw.startswith(("http://", "https://")):
+            return raw
+    return "open in the app"
+
+
+def file_line(row: dict, fallback: str, origin: str) -> str:
+    name = one(row.get("display_name") or row.get("name") or row.get("filename") or fallback)
+    if row.get("unavailable"):
+        return f"{name}: unavailable ({one(row['unavailable'])})"
+    if row.get("available") is False:
+        return f"{name}: unavailable"
+    return f"{name}: {_link(row.get('download_url') or row.get('url'), origin)}"
+
+
+def answer_words(quiz: dict) -> str:
+    options = wire.option_rows(quiz)
+    ix = quiz.get("answered_index")
+    parts = [one(options[ix].get("label"))] if type(ix) is int and 0 <= ix < len(options) else []
+    if quiz.get("comment"):
+        parts.append(one(quiz["comment"]))
+    parts.extend(one(row.get("name") or "File") for row in wire.rows(quiz.get("attachments")))
+    return " · ".join(parts) or one(quiz.get("closed_reason") or quiz.get("state") or "settled")
+
+
+def pick_index(text: str, limit: int) -> int | None:
+    value = text.strip()
+    index = int(value) if value.isascii() and value.isdecimal() and len(value) < 10 else 0
+    return index - 1 if 0 < index <= limit else None
+
+
+def answer_input(words: str, quiz: dict) -> dict:
+    index = pick_index(words, len(wire.option_rows(quiz)))
+    if index is not None:
+        return {"option_index": index}
+    if words.isascii() and words.isdecimal():
+        raise wire.WireError("That option is not offered. To send a number as text, use /answer text: <number>.")
+    return {"comment": words.removeprefix("text:").strip() if words.startswith("text:") else words}
+
+
+def work_label(name: str, target: str, names: list[str]) -> str:
+    return f"{name} [{one(target)}]" if names.count(name) > 1 else name
+
+
+class Terminal:
+    def __init__(self, status: Callable[[int], str], submit: Callable[[str], None], escape: Callable[[], None],
+                 done: Callable[[str], bool]):
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.history import DummyHistory
+
+        self.status, self.submit, self.escape, self.done = status, submit, escape, done
+        self.ending = False
+        self.mark = prompt_mark(sys.stdout.encoding)
+        self.color = "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
+        self.question: tuple[asyncio.Future[str | None], Document, str] | None = None
+        self.drafts: dict[int, Document] = {}
+        self.room: int | None = None
+        self.lines: list[str] = []
+        self.session = PromptSession(history=DummyHistory(), key_bindings=self._bindings(), multiline=True,
+                                     prompt_continuation=lambda width, *_: " " * width, erase_when_done=True,
+                                     message=self._prompt, bottom_toolbar=self._toolbar,
+                                     complete_while_typing=False, enable_open_in_editor=False)
+        # The VT parser and then the key-binding matcher both wait on a bare Esc. Allow
+        # split sequences and Alt+Enter without stacking the toolkit's two default delays.
+        self.session.app.ttimeoutlen = 0.10
+        self.session.app.timeoutlen = 0.05
+        self.session.app.before_render += self._paint_lines
+
+    def _paint(self, text: str, tone: str) -> str:
+        return f"\x1b[{_STYLES[tone]}m{text}\x1b[0m" if self.color and tone else text
+
+    @staticmethod
+    def _encodable(text: str) -> str:
+        encoding = sys.stdout.encoding or "utf-8"
+        return text.encode(encoding, "backslashreplace").decode(encoding)
+
+    def _prompt(self) -> Any:
+        from prompt_toolkit.formatted_text import ANSI
+
+        label = f"{fill(self.question[2], self.width() - 1)}\nChoice {self.mark}" if self.question else self.mark
+        return ANSI(self._paint(self._encodable(label), "accent"))
+
+    def _toolbar(self) -> str:
+        return self._encodable(self.status(self.width() - 1))
+
+    def _bindings(self) -> Any:
+        from prompt_toolkit.key_binding import KeyBindings
+
+        keys = KeyBindings()
+
+        @keys.add("enter")
+        def submit(event: Any) -> None:
+            buffer = event.current_buffer
+            text = buffer.text
+            if self.done(text):
+                buffer.reset()
+                return
+            if not self.question and buffer.document.is_cursor_at_the_end and text.endswith("\\"):
+                buffer.delete_before_cursor(1)
+                buffer.insert_text("\n")
+                return
+            if self.question is not None:
+                self._end_question(text)
+                return
+            original = buffer.document
+            buffer.reset()
+            self.submit(text)
+            # Nothing typed in a borrowed editor is sent to chat. The main editor can be repopulated
+            # synchronously by submit() when nothing could be sent, keeping both its words and caret.
+            if buffer.text == text and text:
+                buffer.document = original
+
+        @keys.add("escape", "enter")
+        @keys.add("c-j")
+        def newline(event: Any) -> None:
+            if self.question is None:
+                event.current_buffer.insert_text("\n")
+
+        @keys.add("c-c")
+        def clear(event: Any) -> None:
+            if not self._end_question(None):
+                event.current_buffer.reset()
+
+        @keys.add("c-d")
+        def eof(event: Any) -> None:
+            if not event.current_buffer.text:
+                self.done("/exit")
+            else:
+                event.current_buffer.delete()
+
+        @keys.add("escape")
+        def escape(_event: Any) -> None:
+            if not self._end_question(None):
+                self.escape()
+
+        return keys
+
+    async def run(self) -> None:
+        try:
+            await self.session.prompt_async(handle_sigint=False)
+        except EOFError:
+            pass
+        finally:
+            self._flush_lines()
+
+    def finish(self) -> None:
+        self._end_question(None)
+        self.ending = True
+        if self.session.app.is_running:
+            self.session.app.exit(result="")
+
+    async def ask(self, question: str) -> str | None:
+        if self.ending:
+            return None
+        buffer = self.session.default_buffer
+        which = asyncio.get_running_loop().create_future()
+        self.question = (which, buffer.document, one(question))
+        buffer.reset()
+        self.refresh()
+        try:
+            return await which
+        finally:
+            if self.question is not None and self.question[0] is which:
+                self._end_question(None)
+
+    def _end_question(self, result: str | None) -> bool:
+        if self.question is None:
+            return False
+        which, draft, _ = self.question
+        self.question = None
+        # Bytes already queued after Esc/Enter must reach the restored editor.
+        self.session.default_buffer.reset(document=draft)
+        self.session.default_buffer.selection_state = draft.selection
+        if not which.done():
+            which.set_result(result)
+        self.refresh()
+        return True
+
+    def keep(self, text: str) -> None:
+        self.session.default_buffer.text = text
+
+    def has_draft(self) -> bool:
+        return bool(self.session.default_buffer.text)
+
+    def open_room(self, chat: int) -> None:
+        buffer = self.session.default_buffer
+        if self.room is not None:
+            self.drafts[self.room] = buffer.document
+            buffer.reset(document=self.drafts.pop(chat, None))
+        # No previous room: carry the unaddressed draft into the selected room; never submit it.
+        self.room = chat
+        self.refresh()
+
+    def say(self, text: str, tone: str = "") -> None:
+        self.lines.append(self._paint(self._encodable(safe(text)), tone) + "\r\n")
+        if self.session.app.is_running:
+            self.refresh()
+        else:
+            self._flush_lines()
+
+    def show_help(self) -> None:
+        self.say(HELP)
+
+    def _flush_lines(self) -> None:
+        if self.lines:
+            output = self.session.output
+            output.enable_autowrap()
+            output.write_raw("".join(self.lines))
+            output.flush()
+            self.lines.clear()
+
+    def _paint_lines(self, app: Any) -> None:
+        if self.lines:
+            # This is our output, on the app's event loop. Replace the editor's old paint before
+            # writing the transcript, but keep raw input attached so Enter never becomes Ctrl+J.
+            app.renderer.erase()
+            self._flush_lines()
+            app.renderer.request_absolute_cursor_position()
+
+    def show_message(self, row: dict, origin: str) -> None:
+        role, msg_type = row.get("role"), row.get("msg_type")
+        tone, label = {"user": ("owner", "You"), "system": ("system", "System")}.get(role, ("mind", "Ouroboros"))
+        text = wire.words(row) if not row.get("text_placeholder") else ""
+        label = one(row.get("sender_label") or label)
+        if msg_type == "card":
+            card = wire.mapping(row.get("card"))
+            text = f"{card.get('title') or 'A card'}\n{text or row.get('fallback_text') or ''}\nOpen this card in the app."
+        elif msg_type in wire.ATTACHMENTS:
+            text = "\n".join(filter(None, (text or str(row.get("caption") or ""), file_line(row, msg_type, origin))))
+        elif msg_type == "links":
+            text = "\n".join([str(row.get("title") or ""), *[f"{one(action.get('label'))}: "
+                              f"{_link(action.get('url'), origin)}" for action in wire.rows(row.get("actions"))]]).strip()
+        else:
+            files = [file_line(item, "file", origin) for item in wire.rows(row.get("attachments"))]
+            text = "\n".join(filter(None, [text, *files]))
+        source = wire.mapping(row.get("reply_to"))
+        if source.get("snippet"):
+            text = f"Reply to {one(source.get('author_label') or 'a message')}: {one(source['snippet'])}\n{text}"
+        self.say(f"\n{label}: {text}".rstrip(), tone)
+
+    def show_question(self, quiz: dict, origin: str) -> None:
+        if quiz.get("secret_request"):
+            skill = one(wire.mapping(quiz["secret_request"]).get("plugin_name") or "An integration")
+            self.say(f"{skill} requested a secret. /secret shows where to enter it securely.")
+            return
+        self.say(str(quiz.get("question") or "Question"))
+        for ix, option in enumerate(wire.option_rows(quiz), 1):
+            detail = f" — {one(option['detail'])}" if option.get("detail") else ""
+            self.say(f"  {ix}. {one(option.get('label'))}{detail}" + (" (recommended)" if option.get("recommended") else ""))
+        for item in wire.rows(quiz.get("materials")):
+            self.say("  " + file_line(item, "Question material", origin))
+        state = quiz.get("state", "open")
+        if state in wire.ANSWERABLE:
+            if quiz.get("assumption"):
+                self.say(f"Without an answer: {one(quiz['assumption'])}")
+            self.say("/answer: pick an option or type a reply.")
+        else:
+            self.say(f"{str(state).capitalize()}: {answer_words(quiz)}")
+
+    def width(self) -> int:
+        return max(2, self.session.output.get_size().columns)
+
+    def refresh(self) -> None:
+        if self.session.app.is_running:
+            self.session.app.invalidate()

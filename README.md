@@ -337,7 +337,7 @@ Use [`notebooks/colab_quickstart.py`](notebooks/colab_quickstart.py) as a Colab-
 
 #### CLI / Headless
 
-The `ouroboros` command attaches to the local runtime by default and starts one when `--start` is passed. It exposes managed tasks, progress streams, artifacts, logs, schedules, settings, skills, and evolution controls without duplicating the server's business logic.
+The `ouroboros` commands attach to the local runtime by default and start one when `--start` is passed. They expose managed tasks, progress streams, artifacts, logs, schedules, settings, skills, and evolution controls without duplicating the server's business logic.
 
 ```bash
 ouroboros status
@@ -351,6 +351,21 @@ ouroboros schedule list
 ```
 
 External workspaces may be ordinary folders or separate Git worktree roots, and may not overlap Ouroboros's own repository or data directory. Git-specific operations use a Git worktree; ordinary file and process work runs directly in a validated folder. Patch, streaming, detached-task, and schedule semantics are documented in the CLI help and the canonical [architecture](docs/ARCHITECTURE.md).
+
+##### Talk in a terminal
+
+```bash
+ouroboros                     # or: ouroboros interactive
+ouroboros interactive --start # start this installation if needed
+```
+
+Talk in the same Main and Project rooms as the app. On a verified local installation, Ouroboros opens the Project that owns your current folder, or offers to create one there, use Main or choose an open Project. Creating a Project gives Ouroboros access to read and change files in its folder. Check the displayed room and working folder before sending; `/room` switches rooms.
+
+From source, `--start` starts the local server. With a packaged install, it can open the app. For a first run without a browser, see [First Run Without the Wizard](docs/DEPLOYMENT.md#first-run-without-the-wizard). To connect to another installation, use `ouroboros --url https://ouroboros.example.com interactive` and choose a room there; your current folder is not attached. Hosts that require sign-in need the app or browser; the terminal does not sign in.
+
+Enter sends even while work runs; Alt+Enter, Ctrl+J or a final `\` inserts a new line. Use `/help` for keys, `/answer` for a question, `/attach <file>` for your next message, and `/reply` or `/actions` for running work. `/history` pages back through older messages. On reconnect, the terminal reads saved messages to catch up without resending; `/again` lets you retry an unconfirmed send. `/exit` or Ctrl+D on an empty line leaves work running in the room. `/panic` requests the server's emergency stop once; acceptance confirms the stop was saved, not that shutdown has finished.
+
+The terminal shows text, media and file links, and card titles with fallback text. Use the app or browser for widgets, settings, and entering secrets (`/secret` shows where). Scripts still use `ouroboros run` and `ouroboros chat send`.
 
 #### For Agents
 

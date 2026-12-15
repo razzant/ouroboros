@@ -22,6 +22,8 @@ A complete client needs this contract, [`WIDGET_HOST_PROTOCOL.md`](WIDGET_HOST_P
 
 A client and the core must share one browser origin, served from the root path. Cross-origin access and mounting under a sub-path are not supported. The browser session cookie and the WebSocket depend on a shared origin.
 
+`ouroboros interactive` uses these same routes and socket. It follows §5 for live/history merge and §15 for Panic, without browser sign-in (§3). See [terminal use](../README.md#talk-in-a-terminal) and the [CLI boundary](architecture/01-high-level-architecture.md#cli--headless-boundary).
+
 | Path prefix | Owner | What it serves |
 |---|---|---|
 | `/api` | core | HTTP API, including extension routes under `/api/extensions/{skill}/…` |

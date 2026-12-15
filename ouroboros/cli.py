@@ -160,6 +160,23 @@ class OuroborosHTTPClient:
                 f"stream from Ouroboros server at {self.base_url} broke off: {exc or type(exc).__name__}") from exc
 
 
+def _interactive_command(args: argparse.Namespace) -> int:
+    from ouroboros.cli_rooms import endpoint, safe_text
+
+    if not _terminal_available():
+        raise CLIError("interactive mode needs a terminal; scripts use the one-shot commands (ouroboros --help)")
+    try:
+        endpoint(args.url or _default_base_url())
+    except ValueError as exc:
+        raise CLIError(safe_text(exc)) from None
+    from ouroboros.cli_interactive import run
+
+    try:
+        return run(args)
+    except KeyboardInterrupt:
+        return 130
+
+
 def _server_command(args: argparse.Namespace) -> int:
     old_argv = sys.argv[:]
     reexec_argv: list[str] = []
@@ -814,6 +831,12 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--json", action="store_true")
     status.set_defaults(func=_status_command)
 
+    interactive = subparsers.add_parser("interactive", allow_abbrev=False,
+                                        help="talk with Ouroboros in this terminal (also bare on a terminal)")
+    interactive.add_argument("--start", action="store_true",
+                             help="start the local Ouroboros when none answers (the app opens its window)")
+    interactive.set_defaults(func=_interactive_command)
+
     run = subparsers.add_parser("run", help="run a managed headless task")
     run.add_argument("--start", action="store_true", help="start a local server if attach fails")
     run.add_argument("--workspace", default="", help="external workspace root")
@@ -1070,7 +1093,7 @@ def _client(args: argparse.Namespace, *, start: bool = False) -> OuroborosHTTPCl
     return _wait_for_dialogue(client, proc, data_dir=own)
 
 
-def _wait_for_dialogue(client: OuroborosHTTPClient, proc, *, data_dir=None) -> OuroborosHTTPClient:
+def _wait_for_dialogue(client: OuroborosHTTPClient, proc, *, data_dir=None, terminal: bool = False) -> OuroborosHTTPClient:
     """Wait until the started server accepts owner messages (``/api/health`` answers and its
     ``boot`` says ``dialogue_ready``; an older core without ``boot`` counts at its first answer),
     or its boot is ``ready`` without them (no model provider configured yet).
@@ -1078,21 +1101,31 @@ def _wait_for_dialogue(client: OuroborosHTTPClient, proc, *, data_dir=None) -> O
     server process's exit. Started for ``data_dir`` with no URL named, it follows the port that
     root's server took (its port file; a busy port moves it to a fallback) and counts an answer
     only from that server, never from another installation on the port it left."""
-    if data_dir is not None:
+    if terminal:
+        from ouroboros.cli_rooms import local_health, safe_text
+    elif data_dir is not None:
         from ouroboros.server_process import serves_data_root
     last_phase = ""
     while proc.poll() is None:
-        if data_dir is not None:
+        if terminal:
+            url = _default_base_url(installation=True)
+            client = client if url == client.base_url else OuroborosHTTPClient(url)
+            health = local_health(client.base_url)
+            if health is None:
+                time.sleep(0.5)
+                continue
+        elif data_dir is not None:
             url = _default_base_url().rstrip("/")
             client = client if url == client.base_url else OuroborosHTTPClient(url)
             if not serves_data_root(url, data_dir):
                 time.sleep(0.5)
                 continue
-        try:
-            health = client.request("GET", "/api/health")
-        except CLIError:
-            time.sleep(0.5)
-            continue
+        if not terminal:
+            try:
+                health = client.request("GET", "/api/health")
+            except CLIError:
+                time.sleep(0.5)
+                continue
         boot = health.get("boot") if isinstance(health, dict) else None
         if not isinstance(boot, dict) or boot.get("dialogue_ready") is True:
             return client
@@ -1101,17 +1134,18 @@ def _wait_for_dialogue(client: OuroborosHTTPClient, proc, *, data_dir=None) -> O
                   "or see the failed boot step in /api/health", file=sys.stderr, flush=True)
             return client
         if boot.get("phase") == "failed":
-            raise CLIError(f"server start failed at {client.base_url}: {boot.get('error') or 'unknown'}")
+            error = boot.get("error") or "unknown"
+            raise CLIError(f"server start failed at {client.base_url}: {safe_text(error) if terminal else error}")
         phase = str(boot.get("phase") or "")
         if phase != last_phase:
-            print(f"server boot: {phase}", file=sys.stderr, flush=True)
+            print(f"server boot: {safe_text(phase) if terminal else phase}", file=sys.stderr, flush=True)
             last_phase = phase
         time.sleep(0.5)
     raise CLIError(f"server exited with code {proc.returncode} before it became ready at {client.base_url}")
 
 
-def _default_base_url() -> str:
-    env_url = os.environ.get("OUROBOROS_URL", "").strip()
+def _default_base_url(*, installation: bool = False) -> str:
+    env_url = "" if installation else os.environ.get("OUROBOROS_URL", "").strip()
     if env_url:
         return env_url
     port = DEFAULT_PORT
@@ -1119,7 +1153,7 @@ def _default_base_url() -> str:
         from ouroboros.config import resolve_port_file
 
         explicit = any(os.environ.get(k, "").strip() for k in ("OUROBOROS_PORT_FILE", "OUROBOROS_DATA_DIR", "OUROBOROS_APP_ROOT"))
-        client_port = "" if explicit else os.environ.get("OUROBOROS_CLIENT_PORT_FILE", "").strip()
+        client_port = "" if explicit or installation else os.environ.get("OUROBOROS_CLIENT_PORT_FILE", "").strip()
         port_path = pathlib.Path(client_port) if client_port else resolve_port_file()
         port_text = port_path.read_text(encoding="utf-8").strip()
         if port_text:
@@ -1490,14 +1524,20 @@ def _print_json(data: Any) -> None:
     print(json_dumps_utf8(data, ensure_ascii=False, indent=2))
 
 
+def _terminal_available() -> bool:
+    return bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
-    if not hasattr(args, "func"):
+    command = getattr(args, "func", _interactive_command if not argv and _terminal_available() else None)
+    if command is None:
         parser.print_help()
         return 0
     try:
-        return int(args.func(args))
+        return int(command(args))
     except PatchCLIError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

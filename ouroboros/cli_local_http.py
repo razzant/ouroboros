@@ -129,9 +129,13 @@ class LocalOwnerClient:
         self.base_url = f"http://{LOOPBACK}:{int(binding['port'])}"
 
     def request(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
-        connection = _VerifiedLocalHTTPConnection(self.binding, self.timeout)
         data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers = {"Accept": "application/json", **({"Content-Type": "application/json"} if data is not None else {})}
+        return self.request_body(method, path, data, headers)
+
+    def request_body(self, method: str, path: str, data: Any, headers: dict[str, str]) -> Any:
+        """Send an already encoded body (including streaming multipart) on the same checked transport."""
+        connection = _VerifiedLocalHTTPConnection(self.binding, self.timeout)
         status = 0
         try:
             connection.connect()

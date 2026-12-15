@@ -11,6 +11,7 @@ import contextlib
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 import tempfile
@@ -156,6 +157,8 @@ def _candidate_start_paths() -> list[pathlib.Path]:
     env_root = os.environ.get("OUROBOROS_PACKAGED_BUNDLE_ROOT", "").strip()
     if env_root:
         paths.append(pathlib.Path(env_root))
+    if os.environ.get("OUROBOROS_PACKAGED_CLI") == "1" and (bundle := os.environ.get(BUNDLE_DIR_ENV)):
+        paths.append(pathlib.Path(bundle))
     try:
         paths.append(pathlib.Path(__file__).resolve())
     except OSError:
@@ -275,11 +278,20 @@ def _save_settings(path: pathlib.Path, settings: dict, drive_root: pathlib.Path 
 
 def _run_inner_cli(runtime: PackagedRuntime, args: Sequence[str]) -> int:
     env = _inner_cli_env(runtime)
-    proc = subprocess.run(
-        [str(runtime.embedded_python), "-m", "ouroboros.cli", *args],
-        cwd=str(runtime.repo_dir),
-        env=env,
-    )
+    # A terminal session (``ouroboros interactive``, or bare on a terminal) reads Ctrl+C as its own key: the wait for
+    # it must not end the session on a Ctrl+C between two prompts. A caught signal (unlike SIG_IGN) is reset on exec,
+    # so the inner client can still receive SIGINT while opening or waiting for the server.
+    session = (not args or _find_command(args)[1] == "interactive") and sys.stdin.isatty() and sys.stdout.isatty()
+    previous = signal.signal(signal.SIGINT, lambda *_: None) if session else None
+    try:
+        proc = subprocess.run(
+            [str(runtime.embedded_python), "-m", "ouroboros.cli", *args],
+            cwd=str(runtime.repo_dir),
+            env=env,
+        )
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGINT, previous)
     return int(proc.returncode)
 
 
@@ -324,6 +336,8 @@ def _app_env(runtime: PackagedRuntime) -> dict[str, str]:
 
 def _prepare_start_if_requested(args: list[str], runtime: PackagedRuntime) -> list[str]:
     command_idx, command = _find_command(args)
+    # Interactive starts in the inner CLI, after its real parser and TTY checks. In particular there is no guessing
+    # whether `interactive --start --help` or an invalid option would have reached the handler.
     start_idx = _run_start_index(args, command_idx) if command == "run" else None
     if start_idx is None:
         return args
@@ -337,6 +351,17 @@ def _prepare_start_if_requested(args: list[str], runtime: PackagedRuntime) -> li
     ready_url = _wait_for_ready(base_url, runtime, explicit_url=explicit)
     os.environ["OUROBOROS_URL"] = ready_url
     return stripped
+
+
+def start_for_interactive(runtime: PackagedRuntime, base_url: str) -> str:
+    """The validated inner terminal client asked to open this app; the existing launcher owns its lifetime."""
+    from ouroboros.cli_rooms import verified_local
+
+    if not verified_local(base_url):
+        print("Opening the Ouroboros app; its window appears while this terminal connects.", file=sys.stderr,
+              flush=True)
+        _launch_desktop_app(runtime)
+    return _wait_for_ready(base_url, runtime, explicit_url=False, installation=True)
 
 
 def _find_command(args: Sequence[str]) -> tuple[int, str]:
@@ -404,8 +429,8 @@ def _explicit_url(args: Sequence[str]) -> str:
     return ""
 
 
-def _base_url_from_args(args: Sequence[str], port_file: pathlib.Path) -> str:
-    explicit = _explicit_url(args) or os.environ.get("OUROBOROS_URL", "").strip()
+def _base_url_from_args(args: Sequence[str], port_file: pathlib.Path, *, installation: bool = False) -> str:
+    explicit = "" if installation else _explicit_url(args) or os.environ.get("OUROBOROS_URL", "").strip()
     if explicit:
         return explicit.rstrip("/")
     # The port file of the deployment this CLI resolved (resolve_packaged_runtime).
@@ -441,16 +466,27 @@ def _selected_ready(url: str, runtime: PackagedRuntime, *, explicit: bool) -> bo
     return (explicit or serves_data_root(url, runtime.data_dir)) and _gateway_supervisor_ready(url)
 
 
-def _wait_for_ready(base_url: str, runtime: PackagedRuntime, *, explicit_url: bool) -> str:
+def _wait_for_ready(base_url: str, runtime: PackagedRuntime, *, explicit_url: bool, installation: bool = False) -> str:
     deadline = time.time() + float(os.environ.get("OUROBOROS_CLI_START_TIMEOUT", START_TIMEOUT_SEC))
     current = base_url.rstrip("/")
     while time.time() < deadline:
         if not explicit_url:
-            current = _base_url_from_args([], runtime.port_file)
-        if _selected_ready(current, runtime, explicit=explicit_url):
+            current = _base_url_from_args([], runtime.port_file, installation=installation)
+        if installation:
+            from ouroboros.cli_rooms import local_health
+
+            if (health := local_health(current)) is not None:
+                boot = health.get("boot")
+                if not isinstance(boot, dict) or boot.get("dialogue_ready") is True or boot.get("phase") == "ready":
+                    return current
+                if boot.get("phase") == "failed":
+                    from ouroboros.cli_rooms import safe_text
+
+                    raise PackagedCLIError(f"desktop startup failed: {safe_text(boot.get('error') or 'unknown')}")
+        elif _selected_ready(current, runtime, explicit=explicit_url):
             return current
         time.sleep(0.5)
-    if not explicit_url and _gateway_supervisor_ready(current):
+    if not installation and not explicit_url and _gateway_supervisor_ready(current):
         raise PackagedCLIError(f"the Ouroboros answering at {current} is not the one for {runtime.data_dir}; "
                                "pass --url to use it")
     raise PackagedCLIError(f"desktop runtime did not become ready at {current}")

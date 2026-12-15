@@ -1,0 +1,365 @@
+"""Gateway transport and wire projections for the terminal's ordinary room client.
+
+The terminal uses an origin, never an HTTP or WebSocket redirect. A recorded local server uses the CLI's existing
+binding checks; an explicitly named endpoint without that local proof must show the same profile in WS and history
+before reconnect can reuse a view. None of these client observations is a server-side grant.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import mimetypes
+import ssl
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+SURFACE = {"ua": "Ouroboros terminal"}
+HISTORY_QUOTA = {"n_human": 15, "n_progress": 12}
+STORED = {"chat", "photo", "video", "document", "links", "quiz", "card"}
+ATTACHMENTS = {"photo", "video", "document"}
+ANSWERABLE = {"open", "expired_terminal"}
+CONTROL_LABELS = {"stop": "Stop", "stop_earlier": "Stop earlier work", "wrap_up": "Wrap up, then stop",
+                  "pause": "Pause", "resume": "Resume", "hurry": "Hurry", "close": "Close"}
+
+
+class WireError(RuntimeError):
+    def __init__(self, message: str, status: int = 0, payload: dict | None = None):
+        super().__init__(message)
+        self.status = status
+        self.payload = payload or {}
+
+
+class WrongProfile(WireError):
+    """No ordinary read can safely establish the selected profile on this socket."""
+
+
+def origin(value: str) -> str:
+    from ouroboros.cli_rooms import endpoint
+
+    try:
+        if any(mark in value for mark in ("?", "#", "\\")):
+            raise ValueError("not an origin")
+        parts = endpoint(value)
+    except ValueError:
+        raise WireError("Use the server's HTTP(S) origin, without a path, credentials, query, or fragment.") from None
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, "", "", ""))
+
+
+def _refusal(status: int, body: Any, fallback: str) -> WireError:
+    body = mapping(body)
+    if status in (401, 403):
+        return WireError("The server did not admit this client. Open that address in the app or browser to sign in.",
+                         status, body)
+    if 300 <= status < 400:
+        return WireError("The server redirects this request. Use the correct server origin or open it in the browser.",
+                         status)
+    return WireError(str(body.get("message") or body.get("error") or fallback), status, body)
+
+
+def _gateway_object(body: Any, status: int = 0) -> dict:
+    if not isinstance(body, dict):
+        raise WireError("The server did not return a gateway JSON object.", status)
+    return body
+
+
+def _object(response: Any) -> dict:
+    status = response.status_code
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if status >= 300:
+        raise _refusal(status, body, f"HTTP {status}")
+    return _gateway_object(body, status)
+
+
+def assert_health(body: dict) -> None:
+    if body.get("status") != "ok" or not isinstance(body.get("abi_version"), str) or not body["abi_version"]:
+        raise WireError("This address did not identify itself as an Ouroboros gateway.")
+    if mapping(body.get("boot")).get("phase") == "failed":
+        raise WireError(f"Ouroboros did not finish starting: {mapping(body['boot']).get('error') or 'see the app'}")
+
+
+class Gateway:
+    """A single HTTP origin, its optional checked local binding, and the ordinary WebSocket."""
+
+    def __init__(self, url: str, local: bool = False):
+        self.base_url = origin(url)
+        self.local = local
+        self.tls = ssl.create_default_context()
+        self.http: Any = None
+
+    def _bound(self) -> Any:
+        from ouroboros.cli_rooms import local_owner_client
+
+        client = local_owner_client(self.base_url)
+        if client is None:
+            raise WireError("This installation no longer owns the recorded address.")
+        return client
+
+    @contextlib.contextmanager
+    def _local_request(self, *, timeout: float):
+        from ouroboros.cli import CLIError
+
+        try:
+            client = self._bound()
+            client.timeout = timeout
+            yield client
+        except CLIError as exc:
+            raise _refusal(getattr(exc, "status_code", 0), getattr(exc, "payload", None), str(exc)) from exc
+
+    def request(self, method: str, path: str, body: Any = None) -> dict:
+        """The synchronous room chooser's existing ``client.request`` seam."""
+        if self.local:
+            with self._local_request(timeout=10 if method == "GET" else 30) as client:
+                return _gateway_object(client.request(method, path, body))
+        import httpx
+
+        try:
+            with httpx.Client(verify=self.tls, trust_env=False, follow_redirects=False) as client:
+                return _object(client.request(method, self.base_url + path, json=body, timeout=10))
+        except httpx.RequestError as exc:
+            raise WireError(str(exc)) from exc
+
+    async def __aenter__(self) -> Gateway:
+        import httpx
+
+        self.http = httpx.AsyncClient(verify=self.tls, trust_env=False, follow_redirects=False, timeout=10)
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.http.aclose()
+
+    async def call(self, method: str, path: str, body: Any = None) -> dict:
+        if self.local:
+            return await asyncio.to_thread(self.request, method, path, body)
+        import httpx
+
+        try:
+            return _object(await self.http.request(method, self.base_url + path, json=body))
+        except httpx.RequestError as exc:
+            raise WireError(str(exc)) from exc
+
+    def _upload_local(self, path: Path, mime: str) -> dict:
+        import httpx
+
+        route = "/api/chat/upload"
+        with self._local_request(timeout=30) as client, path.open("rb") as handle:
+            # Use httpx solely as a multipart encoder. The socket that actually writes the file
+            # must pass the same accepted-peer check as every other local request.
+            request = httpx.Request("POST", self.base_url + route, files={"file": (path.name, handle, mime)})
+            return _gateway_object(client.request_body("POST", route, request.stream, dict(request.headers)))
+
+    async def upload(self, path: Path) -> dict:
+        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        if self.local:
+            row = await asyncio.to_thread(self._upload_local, path, mime)
+        else:
+            import httpx
+
+            try:
+                with path.open("rb") as handle:
+                    row = _object(await self.http.post(self.base_url + "/api/chat/upload", timeout=30,
+                                                       files={"file": (path.name, handle, mime)}))
+            except httpx.RequestError as exc:
+                raise WireError(str(exc)) from exc
+        if row.get("ok") is not True or not isinstance(row.get("filename"), str) or not row["filename"]:
+            raise WireError("The server did not confirm a stored upload.")
+        return {"filename": row["filename"], "display_name": row.get("display_name") or path.name,
+                "mime": row.get("mime") or mime}
+
+    @contextlib.asynccontextmanager
+    async def socket(self):
+        import socket
+
+        from websockets.asyncio.client import connect
+
+        class DirectConnect(connect):
+            def process_redirect(self, exc):
+                return exc  # the HTTP/WS origins must stay the same, even before the first frame
+
+        parts = urllib.parse.urlsplit(self.base_url)
+        secure = parts.scheme == "https"
+        url = urllib.parse.urlunsplit(("wss" if secure else "ws", parts.netloc, "/ws", "", ""))
+        options = {"ssl": self.tls} if secure else {}
+        sock = None
+        try:
+            if self.local:
+                from ouroboros.cli_local_http import check_accepted
+
+                client = await asyncio.to_thread(self._bound)
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.setblocking(False)
+                await asyncio.wait_for(asyncio.get_running_loop().sock_connect(sock, ("127.0.0.1", parts.port)), 5)
+                await asyncio.to_thread(check_accepted, sock, client.binding)
+                options["sock"] = sock
+            # Chat media frames can contain originals larger than websockets' 1 MiB default.
+            async with DirectConnect(url, proxy=None, open_timeout=8, close_timeout=1, max_size=None, **options) as ws:
+                yield ws
+        finally:
+            if sock is not None:
+                sock.close()
+
+    async def panic(self, ws: Any) -> bool | None:
+        """At most one attempt. Use the attached socket, or checked local HTTP when there is no socket.
+
+        ``None`` means this socket's independent receive loop may still receive a receipt.
+        """
+        from websockets.protocol import State
+
+        command = {"cmd": "/panic", "client_surface": SURFACE}
+        if ws is not None:
+            if ws.state is not State.OPEN or ws.transport.get_write_buffer_size() > 0:
+                raise WireError("The connection cannot send Panic now. Use Panic in the app or on the host computer.")
+            await asyncio.wait_for(ws.send(json.dumps({"type": "command", **command})), 5)
+            return None
+        if not self.local:
+            raise WireError("No connection to the selected server. Use Panic in the app or on the host computer.")
+
+        def post() -> bool:
+            with self._local_request(timeout=5) as client:
+                reply = client.request("POST", "/api/command", command)
+                return isinstance(reply, dict) and reply.get("persisted") is True
+
+        # A local disconnect doesn't put Panic behind occupied ordinary request threads.
+        executor = ThreadPoolExecutor(max_workers=1)
+        try:
+            return await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(executor, post), 5)
+        finally:
+            executor.shutdown(wait=False)
+
+
+def mapping(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def rows(value: Any) -> list[dict]:
+    return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
+
+
+def chat_id(value: Any) -> int | None:
+    if type(value) is int and value > 0:
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and 0 < len(value) <= 19:
+        return int(value) or None
+    return None
+
+
+def visible(frame: dict, room: int) -> bool:
+    others = frame.get("also_rooms")
+    return chat_id(frame.get("chat_id")) == room or (isinstance(others, list) and room in others)
+
+
+def words(row: dict) -> str:
+    notice = mapping(row.get("notice"))
+    text = (notice.get("line") or notice.get("phrase") or row.get("text", row.get("content")) or "")
+    return str(text) + ("\n" + str(notice["instruction"]) if notice.get("instruction") else "")
+
+
+def as_history(frame: dict) -> dict:
+    row = {**frame, "text": frame.get("content", ""), "msg_type": frame.get("type")}
+    if frame.get("type") == "quiz":
+        row["quiz"] = frame
+    if frame.get("stored_history_id"):
+        row["history_id"] = frame["stored_history_id"]
+    if frame.get("row_client_message_id") and frame.get("role") != "user":
+        row["client_message_id"] = frame["row_client_message_id"]
+    return row
+
+
+def question(row: dict) -> dict:
+    stored = mapping(row.get("quiz"))
+    if stored:
+        return {**stored, "task_id": stored.get("task_id") or row.get("task_id")}
+    if row.get("quiz_id") and row.get("system_type") == "project_question_pointer":
+        return {**row, "state": row.get("quiz_state"), "options": option_rows(row)}
+    return {}
+
+
+def option_rows(block: dict) -> list[dict]:
+    options = block.get("options")
+    if not isinstance(options, list):
+        return []
+    details = block.get("option_details")
+    return [item if isinstance(item, dict) else {
+        "label": str(item), "recommended": i == block.get("recommended_index"),
+        "detail": details[i] if isinstance(details, list) and i < len(details) else "",
+    } for i, item in enumerate(options)]
+
+
+def row_keys(row: dict, room: int) -> list[tuple]:
+    """History identities first; compare the contract's live twins only within their address room."""
+    home = chat_id(row.get("chat_id")) or room
+    keys = [("h", home, row.get("history_id"), row.get("ts"))] if row.get("history_id") else []
+    if row.get("row_address"):
+        keys.append(("row", row["row_address"]))
+    cmid = row.get("client_message_id")
+    if cmid and (row.get("role") == "user" or row.get("row_client_message_id")):
+        keys.append(("m", home, cmid))
+    quiz = question(row)
+    card = mapping(row.get("card"))
+    if quiz.get("quiz_id"):
+        keys.append(("q", row.get("system_type"), quiz.get("task_id"), quiz["quiz_id"]))
+    elif card.get("card_id"):
+        keys.append(("card", card["card_id"]))
+    elif row.get("msg_type") in ATTACHMENTS | {"links"}:
+        keys.append((row["msg_type"], home, row.get("task_id"), row.get("ts")))
+    else:
+        # Hash the displayed row's text, not its transport wrapper or its correlation to some other message.
+        digest = hashlib.sha256(str(row.get("text", "")).encode("utf-8", "surrogatepass")).digest()
+        keys.append(("text", home, row.get("ts"), row.get("task_id") or "", row.get("role"),
+                     row.get("system_type") or "", row.get("source") or "", bool(row.get("is_progress")), digest))
+    return keys
+
+
+def history_path(room: int, *, cursor: str = "", older: bool = False, reason: str = "open") -> str:
+    query = {"chat_id": room, "reason": reason, **HISTORY_QUOTA}
+    if cursor:
+        query.update(cursor=cursor, mode="older" if older else "after")
+    return "/api/chat/history?" + urllib.parse.urlencode(query)
+
+
+def work_controls(work: dict) -> list[dict]:
+    return [item for item in rows(work.get("controls"))
+            if item.get("action") in CONTROL_LABELS and isinstance(item.get("target"), str) and item["target"]
+            and (item["action"] != "close" or item.get("close_expired"))]
+
+
+@dataclass(frozen=True)
+class Control:
+    work_id: str
+    label: str
+    episode: str
+    action: str
+    target: str
+    scope: str = ""
+    offer: str = ""
+
+    @classmethod
+    def from_work(cls, work: dict, control: dict) -> Control:
+        return cls(work.get("work_id", ""), work.get("name") or "Current work", mapping(work.get("episode")).get(
+            "task_id", ""), control["action"], control["target"], control.get("scope", ""),
+            control.get("close_expired", ""))
+
+    def request(self, nonce: str) -> tuple[str, dict]:
+        base = task_path(self.target)
+        if self.action == "close":
+            return base + "/cancel", {"stop_policy": "close_expired", "close_expired": self.offer}
+        if self.action in {"stop", "stop_earlier", "wrap_up"}:
+            body = {"cascade": self.scope != "single", "stop_action_id": nonce}
+            if self.action == "wrap_up":
+                body["stop_policy"] = "finalize_then_cancel"
+            return base + "/cancel", body
+        body = {"request_id": nonce} if self.action in {"pause", "hurry"} else {}
+        if self.action == "pause":
+            body["actor"] = "owner"
+        return base + "/" + self.action, body
+
+
+def task_path(task: str) -> str:
+    return "/api/tasks/" + urllib.parse.quote(task, safe="")
