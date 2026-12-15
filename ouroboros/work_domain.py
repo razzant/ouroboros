@@ -209,8 +209,6 @@ def _stdin_source(stdin: Any) -> Tuple[Any, Optional[BinaryIO]]:
     blocks, so a command answering each line it reads (``git hash-object --stdin-paths``, ``check-ignore --stdin``)
     waits on its unread answers while the wait waits on its input, past any timeout. A readable file goes as it is,
     nothing is an empty stream."""
-    if stdin is None or stdin is subprocess.DEVNULL:
-        return subprocess.DEVNULL, None
     if isinstance(stdin, (bytes, bytearray, str)):
         owned = tempfile.TemporaryFile()
         try:
@@ -221,7 +219,7 @@ def _stdin_source(stdin: Any) -> Tuple[Any, Optional[BinaryIO]]:
                 owned.close()
             raise
         return owned, owned
-    return stdin, None
+    return (subprocess.DEVNULL if stdin is None else stdin), None
 
 
 def run_in_work(argv: Sequence[Any], *, cwd: Any = None, env: Optional[Dict[str, str]] = None, stdin: Any = None,
@@ -238,7 +236,7 @@ def run_in_work(argv: Sequence[Any], *, cwd: Any = None, env: Optional[Dict[str,
     executor's record, which Panic and shutdown settle)."""
     from ouroboros.execution_domain import attached_launch
     from ouroboros.platform_layer import subprocess_new_group_kwargs
-    from ouroboros.tool_custody import external_handoff
+    from ouroboros.tool_custody import external_handoff, start_unborn
     from ouroboros.tools.shell_process import (
         _kill_process_group,
         communicate_or_stop,
@@ -259,14 +257,17 @@ def run_in_work(argv: Sequence[Any], *, cwd: Any = None, env: Optional[Dict[str,
     launch.adopt()
     confirmed = external_handoff("work_domain_process")
     source, owned = _stdin_source(stdin)
-    proc = None
+    proc, attempted = None, False
     try:
         with tracked_start() as publish:
+            attempted = True
             proc = contained_popen(subprocess.Popen, launch.argv, env=launch.env, stdin=source, stdout=stdout,
                                    stderr=stderr, **subprocess_new_group_kwargs())
             publish(proc)
-    except BaseException:
-        if proc is None:  # Popen returned nothing: positive proof that no CLI, so nothing in the container, ran
+    except BaseException as exc:
+        # Only a refusal before the Popen, or its own proof that no CLI was born, abandons: nothing in the container
+        # ran. A CLI its creation boundary says exists (``process_not_started`` False) stays owed and recorded.
+        if proc is None and (not attempted or start_unborn(exc, subprocess.Popen)):
             confirmed()
             launch.abandon()
         if owned is not None:
@@ -314,10 +315,8 @@ def _forwarded(env: Optional[Dict[str, str]]) -> Dict[str, str]:
     """The variables of a caller's environment that a work-domain command receives: only what the caller set or
     changed beyond the service's own environment, and only Git's and the locale's. A path-valued one must name a
     work path (translated to the container's spelling) or ``/dev/null``: a service path is refused."""
-    if env is None:
-        return {}
     chosen: Dict[str, str] = {}
-    for key, value in env.items():
+    for key, value in (() if env is None else env.items()):
         value = str(value)
         if os.environ.get(key) == value or not (key.startswith(_FORWARDED) or key in _FORWARDED_NAMES):
             continue

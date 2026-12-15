@@ -92,6 +92,22 @@ def test_lane_spare_is_not_doubled_beside_a_parked_unready_carrier(pool):
     assert not pool.created
 
 
+@pytest.mark.parametrize("refused", [False, True], ids=["control", "job-refused"])
+def test_a_refused_worker_job_starts_no_carrier_and_names_the_degraded_executors_reason(pool, monkeypatch, refused):
+    """A refused Windows worker Job (``job_refused``) refuses every later gated spawn until a Restart, so the lane asks
+    for no carrier on any tick (no failed spawn each tick) and its turns take the degraded executor under that reason.
+    The control: the lane keeps its one spare."""
+    from supervisor import inline_carrier, worker_process
+
+    monkeypatch.setenv("OUROBOROS_MAX_WORKERS", str(1))  # the project pool is full: only the lane could grow
+    monkeypatch.setattr(conversation_lane, "_SPAWN_REFUSED", [""])
+    monkeypatch.setattr(worker_process, "_JOB_REFUSED", ["OSError: [WinError 5] Access is denied"] if refused else [])
+    for _tick in range(2):
+        lifecycle.reconcile_worker_capacity(lambda: 0)
+    assert len(pool.created) == (0 if refused else 1)
+    assert inline_carrier.refused_carrier_reason() == ("worker_job_refused" if refused else "")
+
+
 def test_project_pool_keeps_no_spare_once_the_lane_holds_one(pool, monkeypatch):
     """The pool's one quiescent spare is the lane's: an idle project worker is probed for retirement."""
     monkeypatch.setenv("OUROBOROS_MAX_WORKERS", str(4))

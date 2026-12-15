@@ -511,6 +511,14 @@ def _mark_launch_row(candidate, projections: list) -> bool:
 _LAUNCH_CLAIM = "_launch_claim"
 
 
+def pending_launch_claims(pending):
+    """Under Q: (id, task, claim) for each admission-lane reservation, never an ordinary queued row."""
+    for task in pending:
+        if (isinstance(task, dict) and isinstance(claim := task.get(_LAUNCH_CLAIM), dict)
+                and claim.get("token") and (tid := str(task.get("id") or ""))):
+            yield tid, task, claim
+
+
 def _claim_worker_launch(queue, candidate, worker, *, deferred: Optional[set] = None, off_q: Optional[ExitStack] = None):
     """Reserve the launch under Q, persist it on the admission lane, put after revalidation.
 
@@ -603,10 +611,18 @@ def _launch_job(queue, candidate, worker, token: str, generation) -> None:
             _release_launch(queue, candidate, worker, token)
 
 
+def _running_rows() -> list:
+    """Under Q: RUNNING and each row a timeout detached until its reaper proves the end
+    (``worker_pool_lifecycle.ending_rows``): its tree keeps that row's folder lane and child places until then."""
+    from supervisor.worker_pool_lifecycle import ending_rows
+
+    return [*_pool().RUNNING.values(), *ending_rows()]
+
+
 def _started_projection() -> list:
     """Under Q: RUNNING plus launches reserved on the admission lane; caps and leases count both,
     as when the inline launch bound RUNNING before the next choice (a returned turn's, as its lane's row)."""
-    return list(_pool().RUNNING.values()) + [
+    return _running_rows() + [
         {"task": row, "lane": row[_LAUNCH_CLAIM].get("lane", LANE_PROJECT)}
         for row in _pool().PENDING if row.get(_LAUNCH_CLAIM)]
 
@@ -628,8 +644,7 @@ def _release_launch(queue, candidate, worker, token: str) -> None:
             _lend_unsubmitted_deadline(candidate)
         candidate.pop(_LAUNCH_CLAIM, None)
         if worker.busy_task_id == str(candidate.get("id") or ""):
-            if getattr(worker, "reaping", False):
-                worker.released_launch_task_id = worker.busy_task_id
+            # An empty binding already tells worker_health to recover only the dead slot.
             worker.busy_task_id = None
 
 
@@ -731,7 +746,9 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
             if witness := _unsent(candidate):
                 unsubmitted = witness["unsubmitted"]
             from ouroboros.obligations import drive_started
-            phase_generation = uuid.uuid4().hex
+            # One physical handoff for the durable drive debt and the packet, even on same-ID Resume.
+            phase_generation = (next((p.dispatch_mark for p in projections if hasattr(p, "dispatch_mark")), "")
+                                or uuid.uuid4().hex)
             drive_started(_pool().DRIVE_ROOT, {**candidate, "_phase_generation": phase_generation})
             if app_stop_hold is None:
                 _mirror_assigned_running_status(candidate)
@@ -765,7 +782,7 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
                         _refuse_app_stop_handoff(candidate, app_stop_hold, {"error": "deadline_passed"})
                         return False
                     if lane and _candidate_ineligible(
-                            queue, candidate, float("inf"), list(_pool().RUNNING.values()), own_claim=token):
+                            queue, candidate, float("inf"), _running_rows(), own_claim=token):
                         return False
                     if (lane or selector) and not resume_admits(queue, candidate, selection):
                         return False
@@ -778,7 +795,7 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
                     carry_at = time.time() if app_stop_hold is not None else None
                     launched = _settled_running_task({**candidate, **assignment_fields} if assignment_fields
                                                      else candidate, continuation, now=carry_at)
-                    launched["_phase_generation"] = phase_generation  # same-ID Resume can reuse its attempt and worker
+                    launched["_phase_generation"] = phase_generation
                     packet = without_folder_observations(launched)
                     packet.pop(_LAUNCH_CLAIM, None)
                     packet.pop("_placement_workspace_check", None)
@@ -809,7 +826,6 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
                 candidate.pop("_execution_handoff_sec", None)
                 candidate.update(launched)
                 if lane:
-                    candidate.pop(_LAUNCH_CLAIM, None)
                     _bind_running(queue, candidate, worker)
             if publish_mirror is not None:  # the put was entered, even if it raised
                 from ouroboros.store import acquisition_budget
@@ -823,7 +839,9 @@ def _bind_running(queue, task, worker) -> None:
     """Under Q, after the put: the row leaves PENDING, the worker and RUNNING own it, the snapshot says so.
     A conversation carrier's row takes the lane's facts (``conversation_lane.returned_row_facts``)."""
     from supervisor.conversation_lane import returned_row_facts
+    from supervisor.queue_timeouts import TIMEOUT_WAIT_ANCESTORS
 
+    claim = task.pop(_LAUNCH_CLAIM, None)
     _pool().PENDING[:] = [row for row in _pool().PENDING if row is not task]
     worker.busy_task_id = task["id"]
     now_ts = time.time()
@@ -832,6 +850,7 @@ def _bind_running(queue, task, worker) -> None:
     lane = returned_row_facts(task) if getattr(worker, "lane", LANE_PROJECT) == LANE_CONVERSATION else {}
     _pool().RUNNING[task["id"]] = {
         "task": _settled_running_task(task, resume), "worker_id": worker.wid,
+        **({TIMEOUT_WAIT_ANCESTORS: ancestry.copy()} if claim and (ancestry := claim.get(TIMEOUT_WAIT_ANCESTORS)) else {}),
         "started_at": float(resume.get("started_at") or now_ts), "last_heartbeat_at": now_ts,
         "last_progress_at": now_ts,
         **({"model_wait_quota_clock": dict(resume["model_wait_quota_clock"])}
@@ -1139,14 +1158,17 @@ def _assign_before_capacity():
                     log.error("Budget pause blocked: task attempt history unavailable for %s", task_id)
                     return None
                 from supervisor.restart_retention import returned_before_body
+                from supervisor.task_admission import PRESTART_PROOF
 
-                seed = bool((returned_before_body(task) or {}).get("seed_return"))  # D5: its given-back attempt never put
+                returned = returned_before_body(task) or {}
+                seed = bool(returned.get("seed_return"))  # D5: its given-back attempt never put
+                prebody = bool(returned.get("admitted_dispatch_mark"))
                 retry_lineage = bool(
                     int(task.get("_attempt") or 1) > 1 and not seed
                     or task.get("original_task_id") or task.get("timeout_retry_from")
                 )
                 replay_safe = (
-                    (task.get("admitted_dispatch") == "none" or _unsent(task) is not None or seed)  # never put here
+                    (task.get("admitted_dispatch") == "none" or _unsent(task) is not None or seed or prebody)
                     and int(cost_fields.get("total_rounds") or 0) == 0
                     and not bool(cost_fields.get("ledger_integrity_degraded"))
                     and not retry_lineage
@@ -1160,6 +1182,7 @@ def _assign_before_capacity():
                     "scope": "global",
                     "physical_calls": int(cost_fields.get("total_rounds") or 0),
                     "replay_safe": replay_safe,
+                    **({PRESTART_PROOF: returned} if prebody and replay_safe else {}),
                     **({"continuation": "working"} if held else {}),
                     "auto_resume": False,
                     "resume_policy": "manual_same_generation" if replay_safe or held else "cancel_or_new_run",

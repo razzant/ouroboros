@@ -221,7 +221,9 @@ def _service_diagnostic(record: ServiceRecord, value: Any) -> Any:
 
 def _request_stop(record: ServiceRecord) -> None:
     """Emergency Stop's settle step: one native kill of the recorded group, no table read and no wait."""
-    if record.pgid:
+    if "_ouroboros_launch_stop" in vars(record.proc):
+        request_process_tree_kill(record.proc)
+    elif record.pgid:
         kill_process_group_id(record.pgid)
     elif record.proc.poll() is None:
         kill_process_tree(record.proc)

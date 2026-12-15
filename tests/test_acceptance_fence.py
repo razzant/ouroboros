@@ -213,6 +213,43 @@ def test_acceptance_fence_reports_live_queue_descendants_until_quiescent(monkeyp
     assert inspected["queue_descendants"] == []
 
 
+def test_acceptance_fence_reads_a_timed_out_descendant_ending_until_its_reaper_proves_the_end(monkeypatch, tmp_path):
+    """A timeout takes its row out of RUNNING while the process may still write; the slot carries that row
+    (``Worker.detached_row``) until its reaper proves the end. Acceptance never reads that tree as quiet before then:
+    the row is ``ending``, never pending or running, and leaves with the slot's release."""
+    from supervisor import workers
+
+    queue_mod, _pending = _isolated_queue(monkeypatch, tmp_path)
+    row = {"task": {"id": "timed-out-child", "root_task_id": "root-6", "parent_task_id": "root-6"}}
+    slot = SimpleNamespace(wid=3, busy_task_id="timed-out-child", detached_row=row, reaping=True)
+    monkeypatch.setattr(workers, "WORKERS", {3: slot})
+
+    begun = queue_mod.transition_acceptance_fence(
+        action="begin", token="f" * 32, root_task_id="root-6", task_id="root-6",
+    )
+    assert [(r["task_id"], r["status"]) for r in begun["queue_descendants"]] == [("timed-out-child", "ending")]
+
+    slot.busy_task_id, slot.detached_row, slot.reaping = None, None, False  # the proven end releases the slot
+    inspected = queue_mod.transition_acceptance_fence(action="inspect", token="f" * 32)
+    assert inspected["status"] == "active" and inspected["queue_descendants"] == []
+
+
+def test_restore_never_resumes_a_saved_ending_row(monkeypatch, tmp_path):
+    """An ``ending`` row is a physical fact of the process that saved it (a timeout's row its slot carried): a cold
+    boot restores, resumes and counts nothing from it."""
+    queue_mod, pending = _isolated_queue(monkeypatch, tmp_path)
+    _write_restore_snapshot(tmp_path, [], [])
+    path = tmp_path / "state" / "queue_snapshot.json"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    saved["ending"] = [{"id": "timed-out", "task": {"id": "timed-out", "root_task_id": "root-7",
+                                                    "parent_task_id": "root-7"}}]
+    path.write_text(json.dumps(saved), encoding="utf-8")
+
+    fenced = []
+    assert queue_mod.restore_pending_from_snapshot(terminalized=fenced) == 0
+    assert pending == [] and queue_mod.RUNNING == {} and fenced == []
+
+
 @pytest.mark.parametrize("fence_status", ["active", "sealed"])
 def test_restart_does_not_resurrect_descendant_behind_acceptance_fence(
     monkeypatch, tmp_path, fence_status

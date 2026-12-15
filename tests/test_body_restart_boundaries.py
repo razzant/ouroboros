@@ -71,7 +71,7 @@ def test_evolution_cleanup_only_abandons_its_own_authorization(tmp_path, monkeyp
 
 def test_cached_stop_after_late_registration_cannot_arm_adoption(tmp_path, monkeypatch):
     from ouroboros import workspace_executor
-    from tests.test_owned_shutdown import _sleeper, _reap
+    from tests.test_owned_shutdown import _reap, _retried_after_exit, _sleeper
     from tests.test_body_adoption import EXITED, Scene
     scene = Scene(tmp_path, monkeypatch)
     scene.commit()
@@ -105,7 +105,8 @@ def test_cached_stop_after_late_registration_cannot_arm_adoption(tmp_path, monke
         server._emergency_process_cleanup()
         assert body_adoption.read(scene.data)['phase'] == 'authorized'
         assert not scene.pointer().exists()
-        assert owned_shutdown.finish_unconfirmed_stops(scene.data)['confirmed'] == 1
+        # Windows never signals the bare record (§9): it stays pending until this fixture's own exit.
+        assert _retried_after_exit(scene.data, late, owned_shutdown.finish_unconfirmed_stops(scene.data))['confirmed'] == 1
         assert not body_adoption.bind_restart(lambda **kw: (True, 'ok'), scene.data, 'adopt it')()[0]
     finally:
         _reap(late)

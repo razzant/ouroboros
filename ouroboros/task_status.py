@@ -37,7 +37,7 @@ from ouroboros.post_task_checkpoint import (
     _TERMINAL_ACCOUNTING_SCRUB_FIELDS,
     project_replica_task_result_fields,
 )
-from ouroboros.task_reads import TaskReads
+from ouroboros.task_reads import TaskReads, queue_member_id, queue_members
 from ouroboros.task_store import select_lineage
 from ouroboros.task_results import (
     STATUS_CANCEL_REQUESTED,
@@ -309,7 +309,7 @@ def _resolved_root(root: str) -> pathlib.Path:
 
 def task_execution_observation(
     drive_root: Any, result: Dict[str, Any], *, queue_snapshot: Optional[Dict[str, Any]] = None,
-    reads: Any = None,
+    reads: Any = None, boot: bool = False,
 ) -> Dict[str, Any]:
     """Recorded ownership and a separately dated positive live observation.
 
@@ -317,7 +317,7 @@ def task_execution_observation(
     are root-bound. The direct fragment lists addressable turns, not every live
     stack, so absence cannot settle a task. No observation authorizes replay.
     Queue custody is not permission to run. Archive rows distinguish waiting for a source
-    from a settled hold; the effective read adds dispatch beneath any stronger current stop.
+    from a settled hold; a physical ending protects the result without certifying execution or dispatch.
     """
     root = _resolved_root(str(drive_root))
     tid = str(result.get("task_id") or result.get("id") or "")
@@ -350,7 +350,10 @@ def task_execution_observation(
     snapshot = queue_snapshot if queue_snapshot is not None else (
         reads.queue_snapshot(drive_root) if reads is not None else _load_queue_snapshot(root))
     live = getattr(reads, "history_live", None)
-    queue_seen = queue_snapshot_observation(snapshot, now=None if live is None else live["epoch"])
+    queue_seen = queue_snapshot_observation(snapshot, boot=boot, now=None if live is None else live["epoch"])
+    if queue_seen["fresh"] and (tid in reads.queue_ending_ids(drive_root, snapshot) if reads is not None else
+                               any(queue_member_id(row, task) == tid for row, task in queue_members(snapshot, "ending"))):
+        return {**observation, "queue_snapshot": queue_seen, "reason": "queue_ending"}
     queued, _task = (reads.queue_task_status(drive_root, tid) if reads is not None and queue_snapshot is None
                      else _queue_task_status(snapshot, tid))
     # A Presence carrier's liveness belongs to its lane; the queue owns saved work after park/move.
@@ -397,9 +400,11 @@ def task_has_live_queue_ownership(drive_root: pathlib.Path, task_id: str) -> boo
 
     The agent's cancel ingress runs in the worker process, where the
     supervisor's live maps are unreachable — the queue snapshot is the durable
-    projection of the same fact. A RUNNING row means live physical ownership:
-    the durable terminal result is persisted BEFORE post-task cognition ends,
-    so a settled status alone must never make the cancel tool no-op while the
+    projection of the same fact. A RUNNING row, or an ``ending`` one (a
+    timeout's row its slot carries until its reaper proves the end), means live
+    physical ownership: the durable terminal result is persisted BEFORE
+    post-task cognition ends or a timed-out process is proven gone, so a
+    settled status alone must never make the cancel tool no-op while the
     worker keeps spending (``already_settled`` is terminal only when no live
     ownership remains).
 
@@ -409,16 +414,16 @@ def task_has_live_queue_ownership(drive_root: pathlib.Path, task_id: str) -> boo
     custody pass that finds a dead process and takes the fast
     already-settled path; a false "dead" makes the cancel ingress no-op
     ("Nothing to cancel", no durable intent) while the worker keeps burning.
-    Only a FRESH snapshot that positively lacks a RUNNING row answers False.
+    Only a FRESH snapshot that positively lacks both rows answers False.
     """
     try:
         snapshot = _load_queue_snapshot(pathlib.Path(drive_root))
-        if snapshot.get("_snapshot_missing") or snapshot.get("_snapshot_invalid"):
-            return True
         if _snapshot_is_stale(snapshot):
             return True
-        status, _task = _queue_task_status(snapshot, str(task_id or "").strip())
-        return status == STATUS_RUNNING
+        task_id = str(task_id or "").strip()
+        status, _task = _queue_task_status(snapshot, task_id)
+        return status == STATUS_RUNNING or any(queue_member_id(row, task) == task_id
+                                               for row, task in queue_members(snapshot, "ending"))
     except Exception:
         return True
 
@@ -426,21 +431,19 @@ def task_has_live_queue_ownership(drive_root: pathlib.Path, task_id: str) -> boo
 def task_subtree_has_live_queue_rows(drive_root: pathlib.Path, task_id: str) -> bool:
     """Worker-side twin of the owner Stop's live-subtree check for a settled root.
 
-    A RUNNING or PENDING snapshot row whose ``root_task_id`` is the target is a
-    live member of its tree (the target's own row is the ownership half above):
-    an ended root's helpers still spend. Fail-OPEN exactly like
+    A RUNNING, PENDING or ``ending`` snapshot row whose ``root_task_id`` is the
+    target is a live member of its tree (the target's own row is the ownership
+    half above): an ended root's helpers still spend. Fail-OPEN exactly like
     ``task_has_live_queue_ownership``: only a FRESH snapshot without such a row
     answers False.
     """
     try:
         snapshot = _load_queue_snapshot(pathlib.Path(drive_root))
-        if snapshot.get("_snapshot_missing") or snapshot.get("_snapshot_invalid") or _snapshot_is_stale(snapshot):
+        if _snapshot_is_stale(snapshot):
             return True
         target = str(task_id or "").strip()
-        return any(isinstance(row, dict) and isinstance(row.get("task"), dict)
-                   and str(row["task"].get("root_task_id") or "") == target
-                   and str(row.get("id") or row["task"].get("id") or "") != target
-                   for lane in ("running", "pending") for row in snapshot.get(lane) or [])
+        return any(str(task.get("root_task_id") or "") == target and queue_member_id(row, task) != target
+                   for row, task in queue_members(snapshot, "running", "pending", "ending"))
     except Exception:
         return True
 
@@ -559,7 +562,7 @@ def _still_orphan_at_write(drive_root: pathlib.Path, task_id: str, observed: tup
     execution = task_execution_observation(drive_root, existing)
     inferred_orphan = fields.get("reason_code") in {"orphaned_running_after_worker_restart", "interrupted_retry_lost"}
     owned = execution["state"] == "active" or execution.get("status") == STATUS_SCHEDULED
-    if owned or (inferred_orphan and execution["kind"] != "pooled"):
+    if owned or (inferred_orphan and (execution["kind"] != "pooled" or execution["reason"] == "queue_ending")):
         return None
     if (attempt_basis(existing), existing.get("updated_at")) != observed \
             or str(existing.get("status") or "").lower() not in {STATUS_RUNNING, STATUS_INTERRUPTED}:
@@ -577,9 +580,10 @@ def _is_stale_orphan_running_task(
     *, boot: bool = False, reads=None,
 ) -> bool:
     observation = task_execution_observation(
-        drive_root, {**result, "task_id": task_id}, queue_snapshot=queue_snapshot, reads=reads,
+        drive_root, {**result, "task_id": task_id}, queue_snapshot=queue_snapshot, reads=reads, boot=boot,
     )
-    if observation["state"] == "active" or observation.get("status") == STATUS_SCHEDULED or observation["kind"] != "pooled":
+    if (observation["kind"] != "pooled" or observation["reason"] == "queue_ending"
+            or observation["state"] == "active" or observation.get("status") == STATUS_SCHEDULED):
         return False
     pause = result.get("budget_pause") if isinstance(result.get("budget_pause"), dict) else {}
     if pause.get("state") in LIVE_PAUSE_STATES:

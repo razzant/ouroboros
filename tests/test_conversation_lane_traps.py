@@ -8,6 +8,7 @@ transfers its exact bound runs like any cold sleep. Wakes: the clock admits with
 process holds; the carrier observes, renders and binds, and the accepted boundary returns with the terminal.
 """
 
+from contextlib import ExitStack
 from types import SimpleNamespace
 
 import pytest
@@ -89,7 +90,7 @@ def test_only_a_preparatory_start_tells_its_child_to_warm_its_code():
     assert len(started[1]["args"]) == 8 and started[1]["kwargs"] == {"preload_base": "b" * 40}
 
 
-def _policy_entry(*args):
+def _policy_entry(*args, **kwargs):
     """The real ``worker_main`` in a real child with only the agent replaced: its task reports the child's policy."""
     from ouroboros import agent, extension_loader
     from supervisor.worker_process import worker_main
@@ -101,10 +102,37 @@ def _policy_entry(*args):
 
     agent.make_agent = lambda **_: PolicyAgent()
     extension_loader.reload_all = lambda *_a, **_k: None
-    worker_main(*args)
+    worker_main(*args, **kwargs)
+
+
+def _close_carrier(proc, incoming, outgoing):
+    """Prove the exit of this fixture's exact worker (its Job on Windows) before releasing IPC."""
+    from supervisor import worker_pool_lifecycle as lifecycle, worker_process
+    from tests._shared import stop_socket_sharer
+    from tests.test_windows_worker_job import _close_fixture_job
+
+    with ExitStack() as cleanup:
+        cleanup.callback(stop_socket_sharer)
+        for channel in (incoming, outgoing):
+            cleanup.callback(channel.cancel_join_thread)
+            cleanup.callback(channel.close)
+        if proc is None:
+            return
+        cleanup.callback(proc.close)
+        cleanup.callback(worker_process.close_worker_stop_channel, proc)
+        cleanup.callback(_close_fixture_job, vars(proc).get("_ouroboros_worker_job"))
+        try:
+            incoming.put(None)  # the worker loop's own end
+            proc.join(timeout=15)
+        finally:
+            if not lifecycle.worker_exited(proc) and not lifecycle.stop_worker_job(proc):
+                proc.kill()  # the non-gated fixture's own handle, never a PID lookup
+            lifecycle.join_worker(proc, 5)
+            assert lifecycle.worker_exited(proc), "the fixture's worker and its Job must have ended"
 
 
 @pytest.mark.parametrize("method", ["spawn", "forkserver"])
+@pytest.mark.usefixtures("isolated_worker_job_registries")
 def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(tmp_path, monkeypatch, method):
     """Trap 1 in the child itself: a carrier started by the default start methods (spawn on macOS/Windows,
     forkserver on Linux) is a worker AND reaches providers through the proxies the server honours."""
@@ -113,7 +141,6 @@ def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(tmp_path
     import time
 
     from supervisor import worker_process
-    from tests._shared import stop_socket_sharer
 
     if method not in multiprocessing.get_all_start_methods():
         pytest.skip(f"{method} is not available on this platform")
@@ -123,9 +150,9 @@ def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(tmp_path
     monkeypatch.setattr(worker_process, "worker_main", _policy_entry)
     ctx = multiprocessing.get_context(method)
     incoming, outgoing = ctx.Queue(), ctx.Queue()
-    proc = worker_process.spawn_worker_process(ctx, 0, incoming, outgoing, tmp_path, tmp_path)
-    report = None
+    proc, report = None, None
     try:
+        proc = worker_process.spawn_worker_process(ctx, 0, incoming, outgoing, tmp_path, tmp_path)
         incoming.put({"id": "policy-probe", "type": "task"})
         deadline = time.monotonic() + 180  # a cold child imports the worker stack on a loaded machine
         while report is None and time.monotonic() < deadline:
@@ -138,18 +165,7 @@ def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(tmp_path
                 report = event
         assert report == ("transport_policy", False, True), report
     finally:
-        try:
-            incoming.put(None)  # the worker loop's own end
-            proc.join(timeout=15)
-            if proc.is_alive():
-                proc.kill()
-                proc.join(timeout=5)
-        finally:
-            worker_process.close_worker_stop_channel(proc)
-            for channel in (incoming, outgoing):
-                channel.close()
-                channel.cancel_join_thread()
-            stop_socket_sharer()
+        _close_carrier(proc, incoming, outgoing)
 
 
 def _warm_entry(*args, **kwargs):
@@ -167,6 +183,7 @@ def _warm_entry(*args, **kwargs):
     worker_process.worker_main(*args, **kwargs)
 
 
+@pytest.mark.usefixtures("isolated_worker_job_registries")
 def test_a_told_child_checks_its_base_then_warms_before_its_worker_ready(tmp_path, monkeypatch):
     """#2988 in a real spawned child, never this process (its environment, buses and ``sys`` stay the test's): a
     child told its base loads the update authority, checks that base, walks its own code and only then writes its
@@ -177,14 +194,13 @@ def test_a_told_child_checks_its_base_then_warms_before_its_worker_ready(tmp_pat
     import time
 
     from supervisor import worker_process
-    from tests._shared import stop_socket_sharer
 
     monkeypatch.setattr(worker_process, "worker_main", _warm_entry)
     ctx = multiprocessing.get_context("spawn")
     incoming, outgoing = ctx.Queue(), ctx.Queue()
-    proc = worker_process.spawn_worker_process(ctx, 1, incoming, outgoing, tmp_path, tmp_path, preload_base="b" * 40)
-    events, row = tmp_path / "logs" / "events.jsonl", None
+    proc, events, row = None, tmp_path / "logs" / "events.jsonl", None
     try:
+        proc = worker_process.spawn_worker_process(ctx, 1, incoming, outgoing, tmp_path, tmp_path, preload_base="b" * 40)
         deadline = time.monotonic() + 180  # a cold child imports the worker stack on a loaded machine
         while row is None and time.monotonic() < deadline:
             try:
@@ -194,18 +210,7 @@ def test_a_told_child_checks_its_base_then_warms_before_its_worker_ready(tmp_pat
             lines = (events.read_text(encoding="utf-8") if events.exists() else "").split("\n")[:-1]
             row = next((r for r in map(json.loads, filter(None, lines)) if r.get("type") == "worker_ready"), None)
     finally:
-        try:
-            incoming.put(None)  # the worker loop's own end
-            proc.join(timeout=15)
-            if proc.is_alive():
-                proc.kill()
-                proc.join(timeout=5)
-        finally:
-            worker_process.close_worker_stop_channel(proc)
-            for channel in (incoming, outgoing):
-                channel.close()
-                channel.cancel_join_thread()
-            stop_socket_sharer()
+        _close_carrier(proc, incoming, outgoing)
     assert row is not None, "no worker_ready within the deadline"
     assert row["preload"] is True and row["preload_failed"] == ["authority", "check:" + "b" * 40, "walk"]
     assert {"preload_check", "preload"} <= set(row["sections_ms"])

@@ -80,17 +80,83 @@ def _table_items(pool: Any = None) -> list:
     return list(pool.items())
 
 
+def stop_held(slot: Any) -> bool:
+    """A pool stop holds this gated slot (``Worker.stop_claimed``): nothing assigns, recovers, retires or replaces
+    it, and it is no capacity; only a stop of its lane releases it, once its exact Job is confirmed."""
+    return getattr(slot, "stop_claimed", False) is True
+
+
+def settling(slot: Any) -> bool:
+    """A door owns this gated slot's end, unproven (``worker_exited``): a stop holds it, or, while its exact Job runs
+    on, its root died or a Stop's custody or a timeout marks it ``reaping`` naming its task. Its row, or a timeout's
+    slot, keeps that owner until the door proving the end moves it; nothing else settles here."""
+    if slot is None or stop_held(slot):
+        return slot is not None
+    proc = getattr(slot, "proc", None)
+    job = vars(proc).get("_ouroboros_worker_job") if hasattr(proc, "__dict__") else None
+    if job is None or job.settled:
+        return False
+    ending = getattr(slot, "reaping", False) is True and bool(getattr(slot, "busy_task_id", None))
+    return ending or not proc.is_alive()
+
+
+def carrier_ending_in_tree(root_task_id: str) -> bool:
+    """Whether a door still ends, unproven, the carrier of ``root_task_id`` or of a task in its tree: a gated carrier
+    that settles, or a timeout's slot carrying the row it detached (``Worker.detached_row``, any platform) until its
+    reaper proves the end. That tree is live whatever its saved terminals say; a healthy carrier of a settled task is
+    winding down and never counts here."""
+    from supervisor.queue_timeouts import _is_descendant_of
+
+    with _queue_lock:
+        for slot in _pool().WORKERS.values():
+            task_id, detached = getattr(slot, "busy_task_id", None), getattr(slot, "detached_row", None)
+            if not task_id or not (isinstance(detached, dict) or settling(slot)):
+                continue
+            row = _pool().RUNNING.get(task_id) or detached
+            if task_id == root_task_id or isinstance(row, dict) and _is_descendant_of(row.get("task"), root_task_id):
+                return True
+    return False
+
+
+def ending_rows() -> list:
+    """Under Q: each row a timeout took out of RUNNING that its slot still carries (``Worker.detached_row``) until
+    its reaper proves the end. One physical fact in memory: no restore, resume, count or terminal reads it as a row."""
+    return [row for slot in _pool().WORKERS.values() if isinstance(row := getattr(slot, "detached_row", None), dict)]
+
+
+def occupied_rows(running: Any) -> dict:
+    """Under Q: each task a process still holds, by id: the caller's RUNNING rows and the ``ending_rows``, an ending
+    row over a RUNNING attempt of its id (only ``running[id] is row`` reads as that attempt). The one in-memory view
+    occupancy, ancestry and quiescence read: an ending row keeps its tree linked and occupied until its reaper proves
+    the end, and is never woken, counted against a cap, resumed, restored or stopped a second time."""
+    rows = dict(running)
+    for row in ending_rows():
+        if isinstance(row.get("task"), dict) and (task_id := str(row["task"].get("id") or "")):
+            rows[task_id] = row
+    return rows
+
+
+def occupied_row(task_id: str, running: Any) -> Optional[dict]:
+    """Under Q: ``task_id``'s row in ``occupied_rows(running)`` for its links; a RUNNING hit reads no slot (an attempt
+    and its earlier one still ending share one id's links)."""
+    row = running.get(task_id)
+    return row if row is not None else occupied_rows({}).get(task_id)
+
+
 def pool_member_count(pool: Any = None) -> int:
-    """How many ``WORKERS`` entries belong to the pool (``provides_pool``): negative Host slots are none."""
-    return sum(1 for wid, _ in _table_items(pool) if provides_pool(wid))
+    """How many ``WORKERS`` entries belong to the pool (``provides_pool``): negative Host slots are none,
+    nor is a slot a stop holds."""
+    return sum(1 for wid, slot in _table_items(pool) if provides_pool(wid) and not stop_held(slot))
 
 
 def project_slots(pool: Any = None) -> list:
-    return [slot for _, slot in _table_items(pool) if is_project_slot(slot)]
+    """The project pool's members: a slot a stop holds is none (``stop_held``)."""
+    return [slot for _, slot in _table_items(pool) if is_project_slot(slot) and not stop_held(slot)]
 
 
 def lane_slots(pool: Any = None) -> list:
-    return [slot for _, slot in _table_items(pool) if is_lane_slot(slot)]
+    """The conversation lane's carriers: a slot a stop holds is none (``stop_held``)."""
+    return [slot for _, slot in _table_items(pool) if is_lane_slot(slot) and not stop_held(slot)]
 
 
 def idle_project_slots(pool: Any = None) -> list:
@@ -130,7 +196,7 @@ def pool_slot_counts(pool: Any = None, running: Any = None) -> Dict[str, Any]:
     else:
         slots = dict(pool)
     projects, now = project_slots(slots), time.time()
-    carriers = [slot for wid, slot in slots.items() if is_lane_slot(slot) and provides_pool(wid)]
+    carriers = [slot for wid, slot in slots.items() if is_lane_slot(slot) and provides_pool(wid) and not stop_held(slot)]
     busy = [slot for slot in projects if getattr(slot, "busy_task_id", None) is not None]
     waiting = sum(not pool_admission.acting(slot, running.get(slot.busy_task_id), now) for slot in busy)
     return {
@@ -163,8 +229,9 @@ def acting_room(pool: Any = None, running: Any = None) -> Optional[int]:
 
 
 def project_fenced(slot: Any) -> bool:
-    """Whether the project pool's stop fence owns this slot's membership (a lane slot is never fenced by it)."""
-    return bool(_pool()._WORKER_POOL_DISABLED_REASON) and is_project_slot(slot)
+    """Whether a pool stop owns this slot's membership: the project pool's stop fence (never a lane slot), or
+    a stop that holds it (``stop_held``, any lane)."""
+    return stop_held(slot) or (bool(_pool()._WORKER_POOL_DISABLED_REASON) and is_project_slot(slot))
 
 
 def _pool():
@@ -431,7 +498,7 @@ def worker_ready(slot: Any) -> bool:
     """
     pid, birth = _slot_pid(slot), str(getattr(slot, "process_birth", "") or "")
     return bool(pid > 0 and getattr(slot, "ready_identity", None) == (pid, birth)
-                and not slot.reaping and not getattr(slot, "readiness_exhausted", False)
+                and not slot.reaping and not stop_held(slot) and not getattr(slot, "readiness_exhausted", False)
                 and slot.proc.is_alive())
 
 
@@ -776,6 +843,67 @@ def kill_worker_tree(pid: int, *, keep_services: bool = False, kept: Any = None,
     kill_pid_tree(pid, exclude_pids=spared)
 
 
+def stop_worker_job(proc: Any) -> bool:
+    """The worker ownership seam (with ``join_worker`` and ``worker_exited``): True, never by PID, for a gated Windows
+    worker's exact Job (``WorkerJob``), asked to end (an ``unknowable`` one once, then told once), or a failed start's
+    child in no Job (``_ouroboros_gate_only``: its spawn asked its own handle). False leaves ``kill_worker_tree``."""
+    if (job := vars(proc).get("_ouroboros_worker_job")) is None:
+        return bool(vars(proc).get("_ouroboros_gate_only"))
+    if not vars(proc).get("_ouroboros_job_told"):  # its holders keep it; Panic asks every unsettled Job on its own
+        if (problem := "" if job.unknowable and job.ending else job.request()) or job.unknowable:
+            proc._ouroboros_job_told = job.unknowable
+            log.warning("Worker %s Job stop unconfirmed: %s%s", proc.pid, problem or "its end is unknowable",
+                        "; asked no more, it stays held until a Restart" if job.unknowable else "")
+    return True
+
+
+def join_worker(proc: Any, timeout: float) -> None:
+    """Off the queue lock, wait inside ``timeout`` for the root and, for a gated worker, for its whole Job
+    (``WorkerJob.settle``: native reads, the only ones that can settle it)."""
+    deadline = time.monotonic() + timeout
+    proc.join(timeout=timeout)
+    if (job := vars(proc).get("_ouroboros_worker_job")) is not None and not proc.is_alive():
+        job.settle(max(0.0, deadline - time.monotonic()))
+
+
+def worker_exited(proc: Any) -> bool:
+    """The root has exited and, for a gated worker, its Job has settled (``WorkerJob.settled``, no native call, so
+    it answers under the queue lock). Root death alone is the intake trigger: a Job member may still run, so
+    nothing retries, recovers, releases or replaces before a ``join_worker`` settles it."""
+    job = vars(proc).get("_ouroboros_worker_job")
+    return not proc.is_alive() and (job is None or job.settled)
+
+
+def carry_unconfirmed_start(proc: Any, wid: int, lane: str = LANE_PROJECT) -> None:
+    """Before any IPC close: a failed start's gated child holds no slot, so until a stop confirms its Job, or its own
+    end when no Job held it, the stop and Update census carry it (``workers._UNCONFIRMED_EXITS``)."""
+    try:
+        ended = worker_exited(proc)
+    except Exception:
+        ended = False  # unknown is unconfirmed
+    if not ended and any(vars(proc).get(key) for key in ("_ouroboros_worker_job", "_ouroboros_gate_only")):
+        _pool()._UNCONFIRMED_EXITS.append(_pool().Worker(wid=wid, proc=proc, in_q=None, lane=lane))
+
+
+def rollback_worker_start(slots: Any) -> None:
+    """Off Q: end children never installed in a pool, by their exact Job if gated. The next stop asks again
+    and counts any whose exit is unconfirmed (``_UNCONFIRMED_EXITS``). One child's error never skips the others."""
+    from supervisor.worker_process import close_worker_stop_channel
+
+    for w in slots:
+        try:
+            if not stop_worker_job(w.proc):
+                w.proc.terminate()
+            join_worker(w.proc, 2)
+        except Exception:
+            log.debug("Rollback of worker %s failed", w.wid, exc_info=True)
+        carry_unconfirmed_start(w.proc, w.wid, w.lane)
+        try:
+            close_worker_stop_channel(w.proc)
+        except Exception:
+            log.debug("Rollback of worker %s kept its stop channel", w.wid, exc_info=True)
+
+
 def _booting_slot_current(wid: int, slot: Any) -> bool:
     """This watcher's booting slot is still the pool's own at ``wid``; a pool restart replaces or clears it."""
     with _queue_lock:
@@ -811,11 +939,11 @@ def _replace_unready_slot(wid: int, slot: Any, owner_chat_id: int, started: floa
     })
     try:
         if pid:
-            kill_worker_tree(pid)
-        slot.proc.join(timeout=2)
+            stop_worker_job(slot.proc) or kill_worker_tree(pid)
+        join_worker(slot.proc, 2)
     except Exception:
         log.warning("Teardown of unready worker %d is unconfirmed", wid, exc_info=True)
-    if slot.proc.is_alive():
+    if not worker_exited(slot.proc):
         _defer_unready_teardown(wid, slot, owner_chat_id, started, attempt)
         return  # stop unconfirmed: never spawn beside it
     if _booting_slot_current(wid, slot):
@@ -841,30 +969,32 @@ def _defer_unready_teardown(wid: int, slot: Any, owner_chat_id: int, started: fl
 
 
 def _unready_teardown_current(job: dict, slot: Any) -> bool:
-    """The reaper's unready slot is still this pool's own, charged and neither booting nor parked."""
+    """The reaper's unready slot is still this pool's own, charged, held by no stop, neither booting nor parked."""
     with _queue_lock:
         return (str(_pool().DRIVE_ROOT) == job["drive_root"] and _pool().WORKERS.get(job["worker_id"]) is slot
-                and not slot.booting and not slot.retiring and not getattr(slot, "readiness_exhausted", False))
+                and not stop_held(slot) and not slot.booting and not slot.retiring
+                and not getattr(slot, "readiness_exhausted", False))
 
 
 def finish_unready_teardown(job: dict) -> None:
     """The reaper's half: confirmed death continues the SAME bounded replace/park step.
 
-    Unconfirmed death raises ``TerminalFileRecoveryPending``; the reaper retains the job for the
+    Unconfirmed death raises ``TerminalFileRecoveryPending`` (``unsettled_end``); the reaper retains the job for the
     next health tick, whose re-drive repeats one bounded tree kill and then joins without waiting.
     It is never a crash, and the count never resets. The kill and join hold no lifecycle
     serializer (the slot stays reserved under Q); the replace/park step takes it and re-validates.
     """
-    from supervisor.task_reaper import TerminalFileRecoveryPending
+    from supervisor.task_reaper import unsettled_end
 
     slot, wid = job["worker"], job["worker_id"]
     if not _unready_teardown_current(job, slot):
         return
-    if slot.proc.is_alive() and _slot_pid(slot):
-        kill_worker_tree(_slot_pid(slot))
-        slot.proc.join(timeout=2 if job.pop("first_stop", False) else 0)  # the first stop sees an ordinary exit now
-    if slot.proc.is_alive():
-        raise TerminalFileRecoveryPending("unready worker stop is not yet confirmed")
+    if not worker_exited(slot.proc) and _slot_pid(slot):
+        stop_worker_job(slot.proc) or kill_worker_tree(_slot_pid(slot))
+        join_worker(slot.proc, 2 if job.pop("first_stop", False) else 0)  # the first stop sees an ordinary exit now
+    if not worker_exited(slot.proc):
+        raise unsettled_end(job, slot.proc, "was stopped unready but has not ended",
+                           "unready worker stop is not yet confirmed")
     if _unready_teardown_current(job, slot):
         _replace_or_park_unready_slot(wid, slot, job["owner_chat_id"], job["started"], job["attempt"])
 
@@ -884,7 +1014,7 @@ def _replace_or_park_unready_slot(wid: int, slot: Any, owner_chat_id: int, start
     log.error("Worker %d never confirmed ready in %d attempts; slot parked until restart", wid, attempt)
     with _WORKER_LIFECYCLE_LOCK, _queue_lock:
         if (_pool().WORKERS.get(wid) is not slot or project_fenced(slot)
-                or slot.proc.is_alive()):
+                or not worker_exited(slot.proc)):
             return
         slot.readiness_exhausted = slot.reaping = True
         slot.booting = False
@@ -948,11 +1078,8 @@ def kill_workers_for_update(
     teardown_error = ""
     try:
         kill_ok = _pool().kill_workers(
-            result_reason=result_reason,
-            terminal_status=terminal_status,
-            disable_reason="managed_update",
-            preserve_pending=True,
-            preserve_running_task_ids=set(preserve_running_task_ids or ()),
+            result_reason=result_reason, terminal_status=terminal_status, disable_reason="managed_update",
+            preserve_pending=True, preserve_running_task_ids=set(preserve_running_task_ids or ()),
             retain_saved_work=True,  # the update's restart returns what was saved (#1563)
             reconcile_review_custody=False,  # Final death proof below owns this batch.
         )
@@ -964,19 +1091,23 @@ def kill_workers_for_update(
     dead_review_pids: set[int] = set()
     for worker in fenced:
         try:
-            if worker.proc.is_alive() and worker.proc.pid:
-                kill_worker_tree(worker.proc.pid)
-                worker.proc.join(timeout=3)
+            if worker.proc.pid and not worker_exited(worker.proc):
+                stop_worker_job(worker.proc) or kill_worker_tree(worker.proc.pid)
+                join_worker(worker.proc, 3)
             elif worker.proc.is_alive():  # an inline executor's thread: cooperative, at its next control boundary
                 worker.proc.terminate()
                 worker.proc.join(timeout=3)
-            if worker.proc.is_alive():
+            if not worker_exited(worker.proc):
                 survivors.append(f"worker:{worker.proc.pid or worker.wid}")
             else:
                 dead_review_pids.add(int(getattr(worker.proc, "pid", 0) or 0))
+                if stop_held(worker) and _pool().WORKERS.get(worker.wid) is worker:
+                    # Its Job settled only after the stop's settlement held its rows: not a quiesced writer.
+                    survivors.append(f"worker:{worker.proc.pid}:held")
         except Exception as exc:
             survivors.append(f"worker:{worker.wid}:{type(exc).__name__}")
     reconcile_confirmed_dead_review_owners(_pool().DRIVE_ROOT, dead_review_pids)
+    survivors.extend(f"worker:{w.proc.pid}:failed_start" for w in _pool()._UNCONFIRMED_EXITS)
     if teardown_error:
         survivors.append(teardown_error)
     return survivors
@@ -988,9 +1119,9 @@ def _kill_survivors(slots: Any = None) -> None:
         pid = w.proc.pid
         if pid is None:
             continue
-        if w.proc.is_alive():
-            kill_worker_tree(pid)
-            w.proc.join(timeout=2)
+        if not worker_exited(w.proc):
+            stop_worker_job(w.proc) or kill_worker_tree(pid)
+            join_worker(w.proc, 2)
 
 
 def respawn_worker(wid: int, *, ready_attempt: int = 1, expected_worker: Any = None) -> bool:
@@ -999,17 +1130,19 @@ def respawn_worker(wid: int, *, ready_attempt: int = 1, expected_worker: Any = N
     A slow native probe must not hold Stop, conversation dispatch or a warm return.
     Membership, liveness and the generation's fence are rechecked after it returns.
     """
+    from supervisor.worker_process import job_refused
+
     with _queue_lock:
         old = _pool().WORKERS.get(wid)
-        if (old is None or project_fenced(old) or old.proc.is_alive()
+        if (old is None or project_fenced(old) or not worker_exited(old.proc)
                 or (expected_worker is not None and old is not expected_worker)):
             return False
-    reading = pool_admission.read() if is_project_slot(old) and is_worker_slot(old) else None
+    reading = pool_admission.read() if is_project_slot(old) and is_worker_slot(old) and not job_refused() else None
     with _WORKER_LIFECYCLE_LOCK:
         with _queue_lock:
-            if _pool().WORKERS.get(wid) is not old or project_fenced(old) or old.proc.is_alive():
+            if _pool().WORKERS.get(wid) is not old or project_fenced(old) or not worker_exited(old.proc):
                 return False
-        if not is_worker_slot(old):
+        if not is_worker_slot(old) or job_refused():
             return retire_worker(wid, old)
         if not getattr(old, "active_capacity", True):
             return bool(retire_or_replace_worker(wid, old, reading=reading))
@@ -1035,7 +1168,7 @@ def _replacement_waits(wid: int, slot: Any, reading: Any, ready_attempt: int = 1
     if reading is not None and not critical:
         return False
     with _queue_lock:
-        if _pool().WORKERS.get(wid) is not slot or project_fenced(slot) or slot.proc.is_alive():
+        if _pool().WORKERS.get(wid) is not slot or project_fenced(slot) or not worker_exited(slot.proc):
             return True
         last = provides_pool(wid) and pool_member_count() == 1
         kept = last or (critical and ready_attempt > 1)
@@ -1065,7 +1198,7 @@ def retire_worker(wid: int, slot: Any) -> bool:
     A fenced pool forgets nothing: its stop owns the captured membership. Survivors' rows are not re-ledgered.
     """
     with _queue_lock:
-        if project_fenced(slot) or _pool().WORKERS.get(wid) is not slot or slot.proc.is_alive():
+        if project_fenced(slot) or _pool().WORKERS.get(wid) is not slot or not worker_exited(slot.proc):
             return False
         _pool().WORKERS.pop(wid)
     from supervisor.worker_health import owe_worker_exit
@@ -1083,12 +1216,15 @@ def retire_worker(wid: int, slot: Any) -> bool:
 def retire_or_replace_worker(wid: int, slot: Any, *, reading: Any = None) -> str:
     """Forget a confirmed-dead slot, but replace an enabled pool's last member in place.
 
-    Growth needs a member (an empty pool is stopped); a fence forgets and starts nothing. Serializer held, not Q."""
+    Growth needs a member except when a refused Job forbids all starts until Restart. A fence forgets and starts
+    nothing. Serializer held, not Q."""
+    from supervisor.worker_process import job_refused
+
     with _queue_lock:
         last = (provides_pool(wid) and pool_member_count() == 1
-                and _pool().WORKERS.get(wid) is slot and not slot.proc.is_alive())
+                and _pool().WORKERS.get(wid) is slot and worker_exited(slot.proc))
         fenced = project_fenced(slot)
-    if not last:
+    if not last or job_refused():
         return "retired" if retire_worker(wid, slot) else ""
     if not fenced and is_worker_slot(slot) and _replacement_waits(wid, slot, reading):
         return ""  # a critical verdict holds the start; the dead last member stays for the tick after it
@@ -1180,27 +1316,29 @@ def reap_idle_worker(job: dict) -> None:
 
     The lifecycle serializer guards membership, never a native wait: the slot is reserved under Q
     (``retiring``), so the kill and join run without it and assignment keeps its turn; the
-    membership step takes it after re-validating the identity.
+    membership step takes it after re-validating the identity. An unconfirmed stop is ``unsettled_end``.
     """
-    from supervisor.task_reaper import TerminalFileRecoveryPending
+    from supervisor.task_reaper import unsettled_end
 
     slot = job["worker"]
     if not _idle_retirement_current(job, slot):
         return
-    if slot.proc.is_alive():
-        if "kept" not in job:  # decided once, before the first signal; a cancel/timeout kill never waits on it
-            from ouroboros.launch_custody import kept_service_spare
+    if not worker_exited(slot.proc):
+        if not stop_worker_job(slot.proc):  # a gated worker's kept services were never in its Job
+            if "kept" not in job:  # decided once, before the first signal; a cancel/timeout kill never waits on it
+                from ouroboros.launch_custody import kept_service_spare
 
-            kept = kept_service_spare(job["drive_root"])
-            if kept.blind:
-                _return_idle_worker(job, slot, kept.blind)
-                return
-            job["kept"] = kept.pids
-        kill_worker_tree(_slot_pid(slot), keep_services=True, kept=job["kept"])
-        # Each health-tick re-drive repeats one bounded tree kill, then joins without waiting.
-        slot.proc.join(timeout=2 if job.pop("first_stop", False) else 0)
-    if slot.proc.is_alive():
-        raise TerminalFileRecoveryPending("idle worker stop is not yet confirmed")
+                kept = kept_service_spare(job["drive_root"])
+                if kept.blind:
+                    _return_idle_worker(job, slot, kept.blind)
+                    return
+                job["kept"] = kept.pids
+            kill_worker_tree(_slot_pid(slot), keep_services=True, kept=job["kept"])
+        # Each health-tick re-drive repeats one bounded stop, then joins without waiting.
+        join_worker(slot.proc, 2 if job.pop("first_stop", False) else 0)
+    if not worker_exited(slot.proc):
+        raise unsettled_end(job, slot.proc, "was stopped for idle retirement but has not ended",
+                           "idle worker stop is not yet confirmed")
     reading = pool_admission.read() if is_project_slot(slot) else None
     with _WORKER_LIFECYCLE_LOCK:
         outcome = _idle_retirement_current(job, slot) and retire_or_replace_worker(slot.wid, slot, reading=reading)
@@ -1259,9 +1397,10 @@ def reconcile_worker_capacity(residual_demand, reading: Any = None) -> None:
         # Starts run without Q. The serializer excludes Stop/update/exhaustion teardown;
         # the readiness owner can still fence the pool while this start is in flight.
         from supervisor.worker_chat_lane import marker_window_closed
+        from supervisor.worker_process import job_refused
 
         with _queue_lock:
-            if (_pool()._WORKER_POOL_DISABLED_REASON or marker_window_closed()
+            if (_pool()._WORKER_POOL_DISABLED_REASON or marker_window_closed() or job_refused()
                     or (_pool().repo_writer_admission_closed() and not residual_demand())):
                 break
         try:
@@ -1310,17 +1449,17 @@ def _spawn_worker_slot(wid: int, old: Any = None, *, ready_attempt: int = 1, lan
     if not installed:
         try:
             if proc.pid:
-                kill_worker_tree(proc.pid)
+                stop_worker_job(proc) or kill_worker_tree(proc.pid)
             elif proc.is_alive():
                 proc.terminate()
-            proc.join(timeout=2)
+            join_worker(proc, 2)
         finally:
-            close_worker_stop_channel(proc)
-            try:
-                in_q.close()
-                in_q.cancel_join_thread()
-            except Exception:
-                pass
+            carry_unconfirmed_start(proc, wid, lane)
+            for close in (lambda: close_worker_stop_channel(proc), in_q.close, in_q.cancel_join_thread):
+                try:  # each alone: a failing close never keeps the next one open
+                    close()
+                except Exception:
+                    log.debug("Uninstalled worker %s kept a channel", wid, exc_info=True)
         return False
     # Close the crashed worker's old queue now that nothing can route to it,
     # otherwise its file descriptors / semaphores leak on every respawn.
@@ -1353,6 +1492,8 @@ def _worker_pool_execution_state(pool: Any = None) -> Dict[str, Any]:
     readiness parks since the last successful ``worker_ready`` stop growth when they outnumber
     live ready project processes (``pool_admission``); with no healthy slot left nothing can run.
     """
+    from supervisor.worker_process import job_refused
+
     with _queue_lock:
         table = _pool().WORKERS if pool is None else pool
         projects = project_slots(table)
@@ -1361,6 +1502,9 @@ def _worker_pool_execution_state(pool: Any = None) -> Dict[str, Any]:
         healthy = any(not getattr(w, "readiness_exhausted", False) for w in projects)
         if not disabled_reason and not healthy and pool_admission.parked(projects):
             disabled_reason = "worker_readiness_exhausted"
+        if not disabled_reason and job_refused() and not any(  # no start before a Restart: only a live member runs
+                w.proc.is_alive() and not getattr(w, "readiness_exhausted", False) for w in projects):
+            disabled_reason = "worker_job_refused"
     available = has_pool and not disabled_reason
     return {
         "available": available,
@@ -1368,6 +1512,14 @@ def _worker_pool_execution_state(pool: Any = None) -> Dict[str, Any]:
         "disabled_reason": disabled_reason or ("no_workers" if not has_pool else ""),
         "worker_count": len(projects),
     }
+
+
+_DISABLED_RESULTS = {  # the pending project tasks' result when nothing recoverable can start a project worker
+    "worker_readiness_exhausted": ("Worker startup attempts were exhausted before this task could run. "
+                                   "Use /restart to restore the worker pool, then submit the task again."),
+    "worker_job_refused": ("Windows would not let this server start a project worker safely, so this task could "
+                           "not run. Use /restart to restore the worker pool, then submit the task again."),
+}
 
 
 def disable_exhausted_worker_pool() -> bool:
@@ -1382,15 +1534,12 @@ def disable_exhausted_worker_pool() -> bool:
             # completion/reaper must settle that result before pending-only disablement.
             # The conversation lane's rows are not the project pool's to settle.
             project_running = any(not conversation_row(meta) for meta in _pool().RUNNING.values())
-            if (not project_slots() or project_running or _pool()._worker_pool_execution_state()["disabled_reason"]
-                    != "worker_readiness_exhausted"):
+            reason = _pool()._worker_pool_execution_state()["disabled_reason"]
+            if project_running or reason not in _DISABLED_RESULTS or (  # once: a recorded disable is settled
+                    reason == _pool()._WORKER_POOL_DISABLED_REASON and not project_slots()):
                 return False
-        return _pool().kill_workers(
-            disable_reason="worker_readiness_exhausted", terminal_status="failed",
-            result_reason=("Worker startup attempts were exhausted before this task could run. "
-                           "Use /restart to restore the worker pool, then submit the task again."),
-            lanes=frozenset({LANE_PROJECT}),
-        )
+        return _pool().kill_workers(disable_reason=reason, terminal_status="failed",
+                                    result_reason=_DISABLED_RESULTS[reason], lanes=frozenset({LANE_PROJECT}))
     finally:
         _WORKER_LIFECYCLE_LOCK.release()
 

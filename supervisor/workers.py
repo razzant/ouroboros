@@ -110,6 +110,9 @@ class Worker:
     # #2988: the clean base an assisted update's own start told this child (``spawn_workers``); a replacement
     # inherits it only while no child of the slot has reported ready (``worker_pool_lifecycle._spawn_worker_slot``).
     preload_base: str = ""
+    # A pool stop holds this gated worker while its exact Job is unconfirmed (``worker_pool_lifecycle.stop_held``).
+    stop_claimed: bool = False
+    detached_row: Optional[dict] = None  # a timeout's RUNNING row, carried with its task until its reaper ends it
 
 
 _EVENT_Q = None
@@ -320,6 +323,8 @@ def ensure_worker_pool_started(n: int = 0, *, allow_disabled_restart: bool = Fal
         # pool absent and must never trigger a second full-pool spawn.
         if _worker_pool_execution_state()["available"]:
             return True
+        if any(provides_pool(wid) and stop_held(w) for wid, w in WORKERS.items()):
+            return False  # a held slot's Job is unconfirmed: its lane's next stop or a Restart settles it first
     state = worker_pool_admission_state()
     if state["available"]:
         return True
@@ -1277,7 +1282,7 @@ def _reconcile_confirmed_dead_review_owner(owner_pid: int) -> None:
     _reconcile_review_owners(DRIVE_ROOT, {owner_pid})
 
 
-from supervisor.worker_pool_lifecycle import _serialized_worker_lifecycle, provides_pool  # noqa: E402 -- moved span, decorator read at import time below
+from supervisor.worker_pool_lifecycle import _serialized_worker_lifecycle, provides_pool, stop_held, worker_exited  # noqa: E402 -- moved span, decorator read at import time below
 
 
 @_serialized_worker_lifecycle
@@ -1318,7 +1323,8 @@ def spawn_workers(n: int = 0, *, preload_base: str = "") -> None:
             **told,  # the request; each child's worker_ready says whether it warmed (``preload``) or why not
         },
     )
-    from supervisor.worker_process import close_worker_stop_channel, spawn_worker_process
+    from supervisor.worker_pool_lifecycle import rollback_worker_start
+    from supervisor.worker_process import spawn_worker_process
 
     new_workers: Dict[int, Worker] = {}
     try:
@@ -1333,33 +1339,21 @@ def spawn_workers(n: int = 0, *, preload_base: str = "") -> None:
             new_workers[i] = Worker(wid=i, proc=proc, in_q=in_q, busy_task_id=None, reaping=True, booting=True,
                                     lane=lane, **told)
     except Exception as exc:
-        for worker in new_workers.values():
-            try:
-                worker.proc.terminate()
-                worker.proc.join(timeout=2)
-            except Exception:
-                pass
-            finally:
-                close_worker_stop_channel(worker.proc)
+        rollback_worker_start(new_workers.values())
         from supervisor import conversation_lane
 
         # The observed physical fact: Presence runs on the disclosed degraded executor, not a retry forever (S9).
         conversation_lane._SPAWN_REFUSED[0] = f"carrier_spawn_refused:{type(exc).__name__}"
         raise
     with _queue_lock:
-        if any(map(provides_pool, WORKERS)):
-            for worker in new_workers.values():
-                try:
-                    worker.proc.terminate()
-                    worker.proc.join(timeout=2)
-                except Exception:
-                    pass
-                finally:
-                    close_worker_stop_channel(worker.proc)
-            raise RuntimeError("worker pool appeared during serialized startup")
-        WORKERS.update(new_workers)
-        _WORKER_POOL_DISABLED_REASON = ""
-        _LAST_SPAWN_TIME = time.time()
+        appeared = any(map(provides_pool, WORKERS))
+        if not appeared:
+            WORKERS.update(new_workers)
+            _WORKER_POOL_DISABLED_REASON = ""
+            _LAST_SPAWN_TIME = time.time()
+    if appeared:
+        rollback_worker_start(new_workers.values())  # its waits hold no queue lock
+        raise RuntimeError("worker pool appeared during serialized startup")
     from supervisor import conversation_lane
 
     conversation_lane.arm(WORKERS)  # this generation keeps the lane's spare until a whole-table stop
@@ -1368,15 +1362,22 @@ def spawn_workers(n: int = 0, *, preload_base: str = "") -> None:
     threading.Thread(target=_verify_worker_sha_after_spawn, args=(dict(new_workers), events_cursor, 1, spawned_at), daemon=True).start()
 
 
-def _partition_slots_for_stop(lanes: Optional[frozenset], *, startup: bool) -> List[Worker]:
-    """Under the lifecycle serializer, then Q (``kill_workers``' order): the slots a stop owns, marked ``reaping``.
+def _partition_slots_for_stop(lanes: Optional[frozenset], *, startup: bool) -> tuple:
+    """Under the lifecycle serializer, then Q (``kill_workers``' order): the slots a stop owns, marked ``reaping``, and
+    the gated workers it asks and counts but never releases: a failed start's children (``_UNCONFIRMED_EXITS``) and
+    slots an earlier stop holds outside these lanes.
 
     ``lanes`` None owns every slot and ends the generation (no carrier grows behind the stop),
     except at ``startup`` (the boot's old-workers stop, #3149): a live Host thread's negative
     pseudo-slot stays, so its Presence author finishes its own turn and keeps its row.
     """
-    doomed = [w for w in WORKERS.values() if (lanes is None or getattr(w, "lane", LANE_PROJECT) in lanes)
-              and not (startup and w.wid < 0 and w.proc.is_alive())]
+    doomed, carried = [], list(_UNCONFIRMED_EXITS)
+    for w in WORKERS.values():
+        if ((lanes is None or getattr(w, "lane", LANE_PROJECT) in lanes)
+                and not (startup and w.wid < 0 and w.proc.is_alive())):
+            doomed.append(w)
+        elif stop_held(w):
+            carried.append(w)
     if lanes is None:
         from supervisor import conversation_lane
 
@@ -1385,7 +1386,9 @@ def _partition_slots_for_stop(lanes: Optional[frozenset], *, startup: bool) -> L
         # The timeout reaper's ownership mark: assignment, the health check
         # and the crash detector skip the slot while it is torn down.
         w.reaping = True
-    return doomed
+        if vars(w.proc).get("_ouroboros_worker_job") is not None:  # held until its Job is confirmed
+            w.stop_claimed, w.booting = True, False
+    return doomed, carried
 
 
 def _spare_rows_for_stop(lanes: Optional[frozenset], doomed: List[Worker],
@@ -1399,7 +1402,8 @@ def _spare_rows_for_stop(lanes: Optional[frozenset], doomed: List[Worker],
     """
     from supervisor.conversation_lane import awaiting_presence_row
 
-    spared_ids = {w.busy_task_id for w in WORKERS.values() if w not in doomed and w.busy_task_id}
+    doomed_slots = {id(w) for w in doomed}
+    spared_ids = {w.busy_task_id for w in WORKERS.values() if id(w) not in doomed_slots and w.busy_task_id}
     lane_spared = lanes is not None and LANE_CONVERSATION not in lanes
     spared_rows = {tid: meta for tid, meta in RUNNING.items()
                    if tid in spared_ids
@@ -1412,13 +1416,15 @@ def _spare_rows_for_stop(lanes: Optional[frozenset], doomed: List[Worker],
 
 def _tear_down_slots(doomed: List[Worker]) -> None:
     """Kill, join and close the doomed slots' processes (an inline executor's pseudo-slot: a cooperative stop)."""
+    from supervisor.worker_pool_lifecycle import join_worker, stop_worker_job
+
     for w in doomed:
         if w.proc.pid:
-            kill_worker_tree(w.proc.pid)
+            stop_worker_job(w.proc) or kill_worker_tree(w.proc.pid)
         elif w.proc.is_alive():
             w.proc.terminate()
     for w in doomed:
-        w.proc.join(timeout=3)
+        join_worker(w.proc, 3)
     _kill_survivors(doomed)
     from supervisor.worker_process import close_worker_stop_channel
     for w in doomed:
@@ -1426,21 +1432,50 @@ def _tear_down_slots(doomed: List[Worker]) -> None:
 
 
 def _confirm_dead_slots(doomed: List[Worker]) -> tuple:
-    """Under Q: the pids confirmed dead (their consumers retired) and those whose death is unconfirmed."""
+    """Under Q: the pids confirmed dead (their consumers retired) and the exact slots whose death is unconfirmed."""
     dead_pids: set[int] = set()
-    unconfirmed_pids: list[int] = []
+    unconfirmed: List[Worker] = []
     for w in doomed:
         try:
-            if w.proc.pid and not w.proc.is_alive():
+            if w.proc.pid and worker_exited(w.proc):
                 dead_pids.add(int(w.proc.pid))
                 from supervisor.worker_health import retire_confirmed_worker_consumers
                 retire_confirmed_worker_consumers(w, RUNNING.get(w.busy_task_id))
             else:
-                unconfirmed_pids.append(int(w.proc.pid or 0))
+                unconfirmed.append(w)
         except Exception:
-            unconfirmed_pids.append(int(getattr(w.proc, "pid", 0) or 0))
+            unconfirmed.append(w)
             log.debug("Cannot confirm worker %s dead", w.wid, exc_info=True)
-    return dead_pids, unconfirmed_pids
+    return dead_pids, unconfirmed
+
+
+def _release_stopped_slots(doomed: List[Worker], unconfirmed: List[Worker], preserve: set) -> tuple:
+    """Under Q, after the teardown: release every doomed slot but a held one whose Job is unconfirmed (the exact
+    slot, never its pid). Its RUNNING row, marked for the next boot, leaves this stop's sweep with the spared rows, so
+    no rail, retry or terminal writer of this stop acts on an attempt that may still run; a later stop of its lane
+    settles it, keeping this one's intent to return a preserved row. So does a row holding its carrier's late words or
+    owed release (``hold_late_words``): health re-sends them once that carrier no longer settles. Returns those rows,
+    popped, and the preserved ids."""
+    from supervisor.restart_retention import RETAINED_FOR_BOOT
+    from supervisor.worker_health import HELD_WORDS
+
+    open_jobs = {id(w) for w in unconfirmed}
+    _UNCONFIRMED_EXITS[:] = [w for w in _UNCONFIRMED_EXITS if id(w) in open_jobs]
+    preserve = preserve | {task_id for task_id, meta in RUNNING.items()
+                           if isinstance(meta, dict) and meta.get(_HELD_PRESERVE)}
+    held = {t for t, m in RUNNING.items() if isinstance(m, dict) and m.get(HELD_WORDS)}
+    for w in doomed:
+        if not (stop_held(w) and id(w) in open_jobs):
+            if WORKERS.get(w.wid) is w:
+                WORKERS.pop(w.wid)
+            continue
+        task_id = str(w.busy_task_id or "")
+        if isinstance(meta := RUNNING.get(task_id), dict) and meta.get("worker_id", w.wid) == w.wid:
+            meta[RETAINED_FOR_BOOT] = True
+            if task_id in preserve:
+                meta[_HELD_PRESERVE] = True
+            held.add(task_id)
+    return {task_id: RUNNING.pop(task_id) for task_id in held}, preserve
 
 
 @_serialized_worker_lifecycle  # one global order, lifecycle before Q: every spawn holds them the same way
@@ -1469,6 +1504,7 @@ def kill_workers(
     project-pool fence never terminalises an owner's turn (owner decision 1A).
     A stop without ``lanes`` owns every slot: Panic, Restart and a managed update.
     The boot's old-workers sweep (``startup=True``, #3149) leaves a live Host Presence author its slot and row.
+    A gated worker whose exact Job stays unconfirmed keeps its slot and row (``_release_stopped_slots``).
     """
     global _WORKER_POOL_DISABLED_REASON
     from supervisor import conversation_lane, events_budget, queue, restart_retention as retention
@@ -1490,19 +1526,18 @@ def kill_workers(
                 _WORKER_POOL_DISABLED_REASON = previous_disable_reason
                 log.error("Worker shutdown blocked: disable fence was not durable")
                 return False
-        doomed = _partition_slots_for_stop(lanes, startup=startup)
+        doomed, carried = _partition_slots_for_stop(lanes, startup=startup)
     # Kill and join OUTSIDE the queue lock: the lifecycle serializer still
     # excludes pool starts and kills, and ingress/stop doors are not held.
-    _tear_down_slots(doomed)
+    _tear_down_slots(doomed + [w for w in carried if not worker_exited(w.proc)])  # each asks its exact Job, no PID
     with events_budget._parking_lock() as revoked:
         # The spared rows are chosen under THIS hold, the one the terminalization below runs under:
         # a lane turn admitted during the teardown is spared with the rest.
         spared_rows = _spare_rows_for_stop(lanes, doomed, startup=startup)
         cleared_running = len(RUNNING)
-        dead_pids, unconfirmed_pids = _confirm_dead_slots(doomed)
-        for w in doomed:
-            if WORKERS.get(w.wid) is w:
-                WORKERS.pop(w.wid)
+        dead_pids, unconfirmed = _confirm_dead_slots(doomed + carried)
+        held_rows, preserve_running = _release_stopped_slots(doomed, unconfirmed, set(preserve_running_task_ids or ()))
+        spared_rows.update(held_rows)  # none of this stop's writers acts on them; they return with the spared rows
         orphaned_ids, drained_ids, terminalization_retry_ids, preserved_successors = [], [], [], []
         # Exact pauses retain their queued marker and durable row across stops;
         # restore revalidates the same task instead of cancelling it as interrupted.
@@ -1510,7 +1545,6 @@ def kill_workers(
         cleanup_ok = True
         try:
             done_status = terminal_status or "failed"
-            preserve_running = set(preserve_running_task_ids or ())
             sleep_hold_reason = retention.saved_sleep_hold_reason(
                 DRIVE_ROOT, owner_restart=hold_never_started or stop_source == "owner_restart")
             retention.park_saved_running_rows(RUNNING, PENDING, preserve_running, DRIVE_ROOT,
@@ -1684,7 +1718,7 @@ def kill_workers(
                     # custody, never a lost row or permission to run it again.
                     PENDING.append(_retain_killed_pending(task, reason=reason, status=status, trigger=trigger))
             if (orphaned_ids or drained_ids or terminalization_retry_ids or retained_paused_ids
-                    or retained_running_ids or preserved_successors or retention.held_ids(PENDING)):
+                    or held_rows or retained_running_ids or preserved_successors or retention.held_ids(PENDING)):
                 append_jsonl(
                     DRIVE_ROOT / "logs" / "supervisor.jsonl",
                     {
@@ -1696,6 +1730,7 @@ def kill_workers(
                         **({"preserved_successors": preserved_successors} if preserved_successors else {}),
                         **({"retained_budget_paused": retained_paused_ids} if retained_paused_ids else {}),
                         **({"retained_saved_work": retained_running_ids} if retained_running_ids else {}),
+                        **({"held_running": sorted(held_rows)} if held_rows else {}),
                         **({"held_for_owner_restart": held} if (held := retention.held_ids(PENDING)) else {}),
                     },
                 )
@@ -1717,9 +1752,9 @@ def kill_workers(
     global _LAST_WORKER_EXIT_CENSUS
     _LAST_WORKER_EXIT_CENSUS = {
         "ts": utc_now_iso(),
-        "doomed": sorted(int(w.proc.pid or 0) for w in doomed),
+        "doomed": sorted(int(w.proc.pid or 0) for w in doomed + carried),
         "dead": sorted(dead_pids),
-        "unconfirmed": sorted(unconfirmed_pids),
+        "unconfirmed": sorted(int(w.proc.pid or 0) for w in unconfirmed),
         "cleanup_ok": bool(cleanup_ok),
         "snapshot_ok": bool(snapshot_ok),
     }
@@ -1736,13 +1771,16 @@ def kill_workers(
 
 
 _LAST_WORKER_EXIT_CENSUS: Optional[dict] = None
+_UNCONFIRMED_EXITS: List[Worker] = []  # gated children of a failed start, held by no slot, Job unsettled (never a PID)
+_HELD_PRESERVE = "held_preserve"  # a held row the stop that met it was to return (``preserve_running_task_ids``)
 
 
 def last_worker_exit_census() -> Optional[dict]:
     """The PID census of the latest ``kill_workers`` in this process, or None before any.
 
-    ``doomed`` are the worker PIDs that round tore down, ``dead`` those whose
-    exit the join confirmed, ``unconfirmed`` the rest (still alive after the
+    ``doomed`` are the worker PIDs that round tore down (unsettled worker Jobs an
+    earlier stop or start left, again), ``dead`` those whose exit (a gated worker's
+    whole Job) the join confirmed, ``unconfirmed`` the rest (still alive after the
     survivor sweep, or unknown). A body adoption arms only on a census whose
     ``unconfirmed`` list is empty: the ``bool`` return of ``kill_workers`` is
     about cleanup and the final snapshot, not about which readers of the

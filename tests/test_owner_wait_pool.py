@@ -12,6 +12,7 @@ from ouroboros.artifacts import store_actor_source_bytes
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.host_memory import MemorySnapshot
 from supervisor import pool_admission, queue, worker_owner_wait, worker_pool_lifecycle, workers
+from tests._worker_recovery_helpers import _pool_events
 from tests.worker_pool_support import affirm_ready
 
 GIB = 2 ** 30
@@ -513,6 +514,7 @@ def test_native_continuation_crash_never_replays_original_work(pool, monkeypatch
     assert not disabled and respawn_ids == []
     from supervisor.worker_health import recover_confirmed_dead_worker
 
+    _pool_events(workers, monkeypatch)  # a cold load is a real handoff: the death door reads its bus off Q
     recover_confirmed_dead_worker(queue._reap_queue.get_nowait())
     assert not workers.PENDING, "Original input was requeued after completed effects were checkpointed"
     saved = load_task_result(pool.root, "owner")

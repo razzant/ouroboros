@@ -759,13 +759,14 @@ def test_the_transport_streams_exact_bytes_and_keeps_the_engine_outcome_authorit
 R, C, C2, S = "rt-root", "rt-child", "rt-child-2", "rt-successor"
 
 
-def _publish_queue(root, pending=(), running=()):
+def _publish_queue(root, pending=(), running=(), *, ending=()):
     from ouroboros.utils import utc_now_iso
     from tests._shared import write_queue_document
 
     write_queue_document(root / "state" / "queue_snapshot.json", {
         "ts": utc_now_iso(), "pending": [{"id": task["id"], "task": task} for task in pending],
-        "running": [{"id": task["id"], "task": task} for task in running]})
+        "running": [{"id": task["id"], "task": task} for task in running],
+        "ending": [{"id": task["id"], "task": task} for task in ending]})
 
 
 def _row(root, task_id, status, *, parent="", tree=R, **fields):
@@ -840,6 +841,17 @@ def test_real_a_paused_child_the_queue_holds_keeps_the_tree(real):
     _row(real.root, C, "running", parent=R)  # resumed, then parked again without a queue row: its row still runs
     report = real.run()
     assert report["waiting"] == 1 and real.engine.calls == [], report
+
+
+def test_review_thread_retirement_keeps_a_terminal_owner_in_the_ending_census(real):
+    _own_thread(real.root, R, R, real.record_id)
+    _row(real.root, R, "completed")
+    # A local probe can miss an ending owner; the published physical census is independent.
+    _publish_queue(real.root, ending=[{"id": R, "root_task_id": R, "parent_task_id": None}])
+    report = rt.retire_finished_review_threads(real.root, engine=real.engine, live=lambda _tid: False)
+    assert report["holds"] == {"tree_live": 1} and report["waiting"] == 1
+    assert real.engine.calls == [] and not real.release()
+    assert real.run()["accepted"] == 1 and real.release()["state"] == "accepted"
 
 
 def test_real_an_unfinished_descendant_review_holds_the_owner(real):

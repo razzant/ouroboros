@@ -50,6 +50,8 @@ def _run_panic(monkeypatch, tmp_path, *, daemon_stop, panic_request=None, diagno
         panic_stop=lambda *, request_only: panic_request(request_only=request_only) if panic_request else [],
         stop_outcome=daemon_stop))
     monkeypatch.setattr(server_control.os, "_exit", lambda code: (_ for _ in ()).throw(_ExitCalled(code)))
+    monkeypatch.setattr("ouroboros.platform_process_target._UNSETTLED", {})  # no other test's Job is Panic's
+    monkeypatch.setattr("ouroboros.platform_process_target._PANIC", [])
 
     if configure is not None:
         configure()
@@ -262,7 +264,7 @@ def test_accepted_panic_completes_despite_early_failure(monkeypatch, tmp_path, f
             assert set(diagnostics[0]["requests"]) == {
                 "local-model", "daemon", "commands", "executors", "services", "companions",
                 "restart-successor", "scope-census", "child-123", "startup-audit", "maintenance", "storage-count",
-                "storage-free", "kept-services", "room-history-reader", "remote-engines", "peer-ssh",
+                "storage-free", "kept-services", "room-history-reader", "remote-engines", "peer-ssh", "worker-jobs",
             }
             # The installation-scope census is one more independent request; this root planted no marker.
             assert diagnostics[0]["requests"]["scope-census"] == {"requested": False, "reason": "no installation marker planted"}

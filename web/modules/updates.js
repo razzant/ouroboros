@@ -76,6 +76,21 @@ export function applyFailureText(err) {
     return parts.join(' · ');
 }
 
+const keptServiceBlocker = (item) => typeof item === 'string' && item.startsWith('kept_service:'); // Windows-only fence fact
+const keptServiceFence = (refusal) => refusal?.reason === 'update_writer_fence_blocked'
+    && Array.isArray(refusal.blockers) && refusal.blockers.some(keptServiceBlocker);
+const keptServiceFailure = (operation) => operation === 'restore'
+    ? 'The earlier version was not restored. A Windows service may still be running.'
+    : 'The update could not confirm that a Windows service stopped.';
+const withKeptServiceHint = (verdict, refusal, operation = 'update') => !keptServiceFence(refusal) ? verdict : {
+    ...verdict, keptService: operation, headline: keptServiceFailure(operation),
+    hint: 'In Activity › Background, use Stop if offered. If all affected services are confirmed stopped, '
+        + 'use Restart now to restart Ouroboros before retrying. Otherwise choose Restart in Windows (not Shut down) '
+        + 'and reopen Ouroboros right away.'
+        + (refusal.blockers.every(keptServiceBlocker) ? '' : operation === 'restore'
+            ? ' Other issues also blocked this restore. See Details.' : ' Other issues also blocked this update. See Details.'),
+};
+
 const waitsForUpdate = (v) => !v.managed && ['available', 'available_unsafe'].includes(v.state);
 const shortUpdate = (v) => v.managed ? v.headline : ({ unchecked: 'Not checked', check_failed: 'Could not check', unmanaged: 'Managed updates unavailable' })[v.state]
     || String((waitsForUpdate(v) ? v.target : v.headline) || '').replace(/\.$/, '');
@@ -98,7 +113,7 @@ export const updateReadingForDashboard = (status, v = updateVerdict(status), pha
 
 // Durable status × local phase × clock → headline, facts and a real next action (ARCHITECTURE §3).
 // The App chip stamps the launching app, while the headline names the running code.
-export function channelVerdict(data = {}, phase = '', appVersion = '', checkFailed = false) {
+export function channelVerdict(data = {}, phase = '', appVersion = '', checkFailed = false, restartRefusal = null) {
     const checkedAge = relativeAge(data.checked_at);
     const checkedAgo = checkedAge ? `checked ${checkedAge}` : '';
     const chips = appVersion ? [{ label: 'App', value: appVersion }] : [];
@@ -147,7 +162,7 @@ export function channelVerdict(data = {}, phase = '', appVersion = '', checkFail
         const pendingRequest = ['checking', 'preflighting', 'updating'].includes(phase);
         const currentExecution = data.update_progress?.active || data.update_progress?.result === 'restart_requested';
         const progress = !pendingRequest || currentExecution ? progressVerdict(data, base) : null;
-        if (progress) return progress;
+        if (progress) return progress.state === 'restart_needed' ? withKeptServiceHint(progress, attempt) : progress;
     }
 
     if (phase === 'loading') return { ...base, state: 'loading', tone: 'neutral', headline: 'Loading update status…', hint: '', action: null };
@@ -159,7 +174,9 @@ export function channelVerdict(data = {}, phase = '', appVersion = '', checkFail
     // Distinct from restart_required (the update is applied, or recorded for the restart exit when its target lacks the
     // store, and only its restart is missing): here the operation did NOT complete — the runtime just cannot continue
     // without a restart (failed writer fence, failed rollback, rollback landed without its restart).
-    if (phase === 'restart_needed') return { ...base, state: 'restart_needed', tone: 'warn', headline: 'Ouroboros needs a restart before updates can continue.', hint: 'The last operation could not complete cleanly; restart, then retry.', action: { id: 'restart', label: 'Restart now' } };
+    if (phase === 'restart_needed') return withKeptServiceHint({ ...base, state: 'restart_needed', tone: 'warn',
+        headline: 'Ouroboros needs a restart before updates can continue.', hint: 'The last operation could not complete cleanly; restart, then retry.',
+        action: { id: 'restart', label: 'Restart now' } }, restartRefusal?.body, restartRefusal?.operation);
     // A read that failed after one that did says so, under a restart the install is known to need; the channel's last
     // confirmed reading is only what was seen then.
     if (data.lastObservedAttempt?.guidance || data.lastConfirmed) {
@@ -322,11 +339,20 @@ export function channelVerdict(data = {}, phase = '', appVersion = '', checkFail
 /** The verdict every Updates surface paints (its page, the Dashboard's row, Settings): the channel's own, except that a
  *  managed deployment's administrator replaces the serving program (deployment_policy), whatever was checked: no check
  *  or update is offered there (`managed`), only a restart of the same program. */
-export function updateVerdict(data = {}, phase = '', appVersion = '', checkFailed = false) {
-    const verdict = channelVerdict(data, phase, appVersion, checkFailed);
+export function updateVerdict(data = {}, phase = '', appVersion = '', checkFailed = false, restartRefusal = null) {
+    const verdict = channelVerdict(data, phase, appVersion, checkFailed, restartRefusal);
     const managed = String(data.managed_by_deployment || '');
     return !managed ? verdict : { ...verdict, managed: true, headline: 'Managed by your organization', hint: managed,
         action: verdict.action?.id === 'restart' ? verdict.action : null };
+}
+
+function panelAttemptView(status, verdict) {
+    const progress = status?.update_progress;
+    const kept = keptServiceFence(progress);
+    const view = updateAttemptView(progress, status?.update_tx,
+        { showRecoveryInstruction: !verdict.recoveryInstruction, showFailureGuidance: !kept });
+    if (view && kept && verdict.keptService !== 'update') view.text = [keptServiceFailure('update'), view.text].filter(Boolean).join(' ');
+    return view;
 }
 
 // A whole read failed. Keep the last attempt as presentation only: no live transaction,
@@ -336,9 +362,9 @@ export function lastObservedAttempt(status) {
     if (!status?.update_tx?.active && !status?.update_progress?.operation_id) return null;
     const verdict = channelVerdict(status);
     const held = ['resolving', 'updating', 'restarting', 'restart_needed', 'restart_required'].includes(verdict.state);
-    const view = updateAttemptView(status.update_progress, status.update_tx,
-        { showRecoveryInstruction: !verdict.recoveryInstruction });
-    return { guidance: held ? [verdict.headline, verdict.hint].filter(Boolean).join(' ') : '',
+    const guidance = [verdict.headline, !verdict.keptService && verdict.hint].filter(Boolean).join(' ');
+    const view = panelAttemptView(status, verdict);
+    return { guidance: held ? guidance : '',
         view: view && { ...view, restoreTarget: '' }, afterUpdate: status.after_update };
 }
 
@@ -467,7 +493,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             + `<span class="settings-choice-note">${option.note}</span></button>`).join('')}</div>` });
 
     const primaryBtn = page.querySelector('#btn-update-primary'), checkBtn = page.querySelector('#btn-update-check');
-    let restartNeeded = false;  // panel-lifetime restart continuation (no durable marker exists for fence/rollback refusals)
+    let restartNeeded = false;  // panel-lifetime restart continuation; keeps the exact kept-service 409 until restart
     let replaceInFlight = false; // latch: a pending recovery request keeps Replace disabled across re-renders (tab reopen included)
     const replaceBtn = page.querySelector('#btn-update-replace');
     const dot = page.querySelector('.updates-mark');
@@ -875,8 +901,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     // While this server's attempt runs or awaits its restart, the headline above already names it.
     function renderAttempt(verdict) {
         const previous = latestStatus?.lastObservedAttempt;
-        const view = previous ? previous.view : updateAttemptView(latestStatus?.update_progress, latestStatus?.update_tx,
-            { showRecoveryInstruction: !verdict.recoveryInstruction });
+        const view = previous ? previous.view : panelAttemptView(latestStatus, verdict);
         const above = !previous && !view?.terminal && ['updating', 'restarting', 'restart_required'].includes(verdict.state);
         attemptSection.hidden = !view || (above && !view.text);
         if (attemptSection.hidden) return;
@@ -906,12 +931,13 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         attemptRestore.dataset.target = view.restoreTarget || '';
         attemptRestore.disabled = replaceInFlight || Boolean(latestStatus?.update_tx?.active)
             || ['preflighting', 'updating', 'restarting'].includes(phase);
+        return view;
     }
 
     const paintSummary = (verdict) => setDashboardAnswerText(summary, sayUpdate(verdict, false, summary));
     function render() {
         if (letterRefreshError && checkedSince(latestStatus?.checked_at, letterRefreshError.checkedAt)) letterRefreshError = null; // a check recorded since ends it for every later read (checkFailure)
-        const verdict = updateVerdict(latestStatus || {}, phase, lastAppVersion(), Boolean(letterRefreshError));
+        const verdict = updateVerdict(latestStatus || {}, phase, lastAppVersion(), Boolean(letterRefreshError), restartNeeded);
         // Its replace, restore and recovery point leave with the update a managed deployment does not offer.
         const managed = Boolean(verdict.managed);
         page.querySelector('.updates-recovery').hidden = managed || updateCheckoutUnverified(latestStatus);
@@ -921,7 +947,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         else setDashboardAnswerText(summary, verdict.headline);
         if (latestStatus) onTabAnswer?.({ ...updateReadingForDashboard(latestStatus, verdict, phase, latestTicket, verdict.state === 'check_failed' ? readChannel : ''), repaint: () => paintSummary(verdict) });
         shareLocalRestart(verdict, phase); // the version row's capsule says this page's own restart too, with no read of its own
-        const lastGuidance = !managed && latestStatus?.lastObservedAttempt?.guidance;
+        const lastGuidance = !managed && !verdict.keptService && latestStatus?.lastObservedAttempt?.guidance;
         // The failed check's cause, then the last good one: its age here, or on the line above (checked … ago) where that
         // check is what the page shows. The retry is the Check beside it, the raw words the card's Details.
         const unchecked = verdict.state === 'check_failed', lastGood = relativeAge(letterRefreshError?.checkedAt);
@@ -936,6 +962,18 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         const rows = [...chips.filter((chip) => !HEADLINE_FACTS.has(chip.label)),
             ...(verdict.codes || []).map((code) => ({ label: 'Reported', value: code })),
             ...(failed && !unchecked ? [{ label: 'Last check failed', value: letterRefreshError.text }] : [])];
+        const attempt = renderAttempt(verdict);
+        const refusal = restartNeeded?.body;
+        if (verdict.keptService && keptServiceFence(refusal)) {
+            const blockedBy = refusal.blockers.join(', ');
+            // Restore has no update_progress of its own; identical errors still belong to different requests.
+            if (verdict.keptService === 'restore' || !attempt?.details.some((row) => row.label === 'Blocked by' && row.value === blockedBy)
+                || !attempt?.details.some((row) => row.label === 'Error' && row.value === refusal.error)) {
+                rows.push({ label: 'Reason', value: refusal.reason }, { label: 'Blocked by', value: blockedBy },
+                    { label: 'Error', value: refusal.error });
+                if (refusal.stash_note) rows.push({ label: 'Saved local work', value: refusal.stash_note });
+            }
+        }
         facts.innerHTML = rows.map(factRowHtml).join('');
         factsMore.hidden = !rows.length;
         actionNote.textContent = verdict.checkedAgo || '';
@@ -960,7 +998,6 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             'loading', 'checking', 'updating', 'preflighting', 'restarting',
             'restart_required', 'restart_needed', 'resolving', 'unmanaged',
         ].includes(verdict.state);
-        renderAttempt(verdict);
         renderLetter();
     }
 
@@ -1138,6 +1175,14 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     const versions = mountVersionList({ commits: commitsDiv, more: commitsMore, releases: officialTagsDiv,
         branch: current, onRestore: rollback });
 
+    function showKeptServiceRefusal(err, operation = 'update') {
+        if (err?.status !== 409 || err?.body?.restart_required !== true || !keptServiceFence(err.body)) return false;
+        restartNeeded = { body: err.body, operation };  // the response speaks even if the passive status read has not arrived
+        showToast(keptServiceFailure(operation), 'error');
+        setPhase('restart_needed');
+        return true;
+    }
+
     // The owner decides by a version's name and date; the exact commit is the confirmation's Details.
     async function rollback({ target, label = target, when = '' }) {
         const remote = await remoteImpactText(apiClient, target, { engine: true });  // this engine and connected computers, said before the press
@@ -1156,6 +1201,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                 body: JSON.stringify({ target, label }),  // the commit shown in Details, named by what was chosen
             });
             const data = await resp.json();
+            if (showKeptServiceRefusal({ status: resp.status, body: data }, 'restore')) return;
             if (data.status === 'ok') {
                 showToast(`Rollback ${data.switch_deferred ? 'requested' : 'successful'}: ${data.message}. Server is restarting...`, 'success');
                 enterRestarting();
@@ -1229,11 +1275,13 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                 enterRestarting();
             }
         } catch (err) {
-            showToast('Update request did not complete: ' + applyFailureText(err), 'error');
             // An error carrying restart_required does NOT mean the update landed (a failed writer fence or a failed
             // rollback also sets it): re-read the durable transaction state, and when no marker survived (writer-fence
             // refusals leave none) keep an honest restart continuation instead of restoring the ordinary action.
-            if (err?.body?.restart_required) restartNeeded = true;
+            if (!showKeptServiceRefusal(err)) {
+                showToast('Update request did not complete: ' + applyFailureText(err), 'error');
+                if (err?.body?.restart_required) restartNeeded = true;
+            }
             await loadStatus({ preservePhase: false });
         }
     }
@@ -1269,10 +1317,12 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                 enterRestarting();
             }
         } catch (err) {
-            const restartRequired = Boolean(err?.body?.restart_required);
-            const suffix = restartRequired ? ' Runtime shutdown was incomplete; restart Ouroboros before retrying.' : '';
-            showToast(`Recovery failed: ${failureWords(err)}${suffix}`, 'error');
-            if (restartRequired) restartNeeded = true;
+            if (!showKeptServiceRefusal(err)) {
+                const restartRequired = Boolean(err?.body?.restart_required);
+                const suffix = restartRequired ? ' Runtime shutdown was incomplete; restart Ouroboros before retrying.' : '';
+                showToast(`Recovery failed: ${failureWords(err)}${suffix}`, 'error');
+                if (restartRequired) restartNeeded = true;
+            }
             // Fail-closed: ANY replace failure (the tx-active 409 included)
             // re-reads durable state, and render() alone owns the Replace
             // gate — the catch never re-enables it over stale/unknown state.

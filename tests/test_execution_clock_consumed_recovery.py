@@ -94,9 +94,10 @@ def test_assignment_tick_already_folds_lost_consumption(host, monkeypatch, clock
 def test_consumed_worker_death_obeys_the_ordinary_crash_retry_limit(host, monkeypatch, clock):  # noqa: F811
     from supervisor import worker_health
     from ouroboros.task_results import load_task_result
-    from tests.test_worker_crash_retry import _make_worker
+    from tests._worker_recovery_helpers import _make_worker, _pool_events
 
     _consumed(host, monkeypatch, clock)
+    _pool_events(workers, monkeypatch)  # the death door reads the dispatched attempt's bus off Q (``create=False``)
     meta = workers.RUNNING['held']
     worker = _make_worker(busy_task_id='held', exitcode=1)
     worker.reaping = True

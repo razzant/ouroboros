@@ -205,7 +205,7 @@ def test_queue_negative_wire_waiters_share_custody_only_to_withhold_removal(tmp_
     reads, read = [], launch_custody.read_custody
 
     def observe(base, **kwargs):
-        assert base == root and kwargs == {'every_drive': True}
+        assert base == root and kwargs == {'every_drive': True, 'windows_legacy': True}
         snapshot = read(base, **kwargs)
         reads.append(len(snapshot.records))
         if len(reads) == 1:

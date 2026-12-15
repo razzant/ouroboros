@@ -259,24 +259,25 @@ def _run_skill_subprocess(
     popen_kwargs.update(subprocess_new_group_kwargs())
     popen_kwargs = merge_hidden_kwargs(popen_kwargs)
     _child_started_ts = time.monotonic()
-    from ouroboros.tool_custody import external_handoff
+    from ouroboros.tool_custody import external_handoff, start_unborn
     from ouroboros.owner_pause import operation_start
     confirmed = external_handoff("skill_process")
-    proc = None
+    proc, attempted = None, False
     try:
         with tracked_start() as publish, operation_start():
+            attempted = True
             proc = contained_popen(Popen, cmd, **popen_kwargs)  # noqa: S603 — cmd is a vetted list, not shell
             publish(proc)
     except BaseException as exc:
-        if proc is None:
-            confirmed()  # the final gate or a closed admission refused before Popen returned
+        if proc is not None:
+            _stop_failed_skill_start(proc, launch, confirmed)
+        elif not attempted or start_unborn(exc, subprocess.Popen):  # the final gate, a closed admission or its Popen
+            confirmed()
             if launch is not None:
                 launch.abandon()
             if isinstance(exc, OSError):
                 _publish_process_facts(started_ts=_child_started_ts, pre_exec_failure=type(exc).__name__)
-        else:
-            _stop_failed_skill_start(proc, launch, confirmed)
-        raise
+        raise  # otherwise it may have been born: its duty and its launch's record stay for settlement
     try:
         if target is not None:
             record_task_group(*target, proc.pid)

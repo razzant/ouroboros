@@ -37,6 +37,18 @@ _COOP_CHECKPOINT_DROPPED: Dict[str, Dict[str, str]] = {}
 _COOP_CHECKPOINT_LOCK = threading.Lock()
 
 
+def _tree_live(ctx: Any, root_tid: str, *, root_too: bool = False) -> bool:
+    """Whether ``root_tid``'s tree holds a live member (``root_too``: or is the root's own row): PENDING and every row a
+    process holds (``occupied_rows``), a timeout's ending row until its reaper proves the end. Read under Q, a
+    liveness read only: the active cap counts its own maps (``_active_subagent_count``)."""
+    from supervisor.queue import _queue_lock
+    from supervisor.worker_pool_lifecycle import occupied_rows
+
+    with _queue_lock:
+        held = occupied_rows(ctx.RUNNING)
+        return _active_subagent_count(root_tid, list(ctx.PENDING), held) > 0 or root_too and root_tid in held
+
+
 def _spawn_coop_checkpoint(
     ctx: Any, root_tid: str, *, title: str, trigger: str,
 ) -> Optional[threading.Thread]:
@@ -67,7 +79,6 @@ def _spawn_coop_checkpoint(
     def _run() -> None:
         try:
             from ouroboros.coop_checkpoint import checkpoint_commit_coop_roots
-            from supervisor.queue import _queue_lock
 
             # OFF the drain thread, PENDING/RUNNING are live containers other
             # threads mutate (the drain's own pop, queue admission, the worker
@@ -75,10 +86,9 @@ def _spawn_coop_checkpoint(
             # during iteration", which the except below would turn into a
             # loud-fail receipt and NO commit — killing the last trigger and
             # leaving the pile uncommitted, the exact defect this closes. The
-            # re-validation is O(live tasks) with no I/O, so it takes the lock;
-            # the git chain stays outside it.
-            with _queue_lock:
-                live = _active_subagent_count(root_tid, list(ctx.PENDING), dict(ctx.RUNNING)) > 0
+            # re-validation is O(live tasks) with no I/O, so it takes the lock
+            # (``_tree_live``); the git chain stays outside it.
+            live = _tree_live(ctx, root_tid)
             receipts = checkpoint_commit_coop_roots(
                 ctx.DRIVE_ROOT, root_tid, title=title, has_live_tree_tasks=live,
             )
@@ -135,7 +145,7 @@ def _checkpoint_coop_roots_on_root_done(ctx: Any, task: Dict[str, Any], task_id:
         root_tid = str(task.get("root_task_id") or task.get("id") or task_id or "")
         if not root_tid:
             return
-        if _active_subagent_count(root_tid, ctx.PENDING, ctx.RUNNING) > 0:
+        if _tree_live(ctx, root_tid):
             return  # live members: the last child's terminal event re-triggers
         _spawn_coop_checkpoint(
             ctx, root_tid,
@@ -161,9 +171,7 @@ def _maybe_checkpoint_coop_on_tree_quiescence(ctx: Any, task: Dict[str, Any], ta
         root_tid = str(task.get("root_task_id") or "").strip()
         if not root_tid or root_tid == str(task_id or ""):
             return
-        if _active_subagent_count(root_tid, ctx.PENDING, ctx.RUNNING) > 0:
-            return
-        if root_tid in ctx.RUNNING:
+        if _tree_live(ctx, root_tid, root_too=True):
             return
         for row in ctx.PENDING:
             if isinstance(row, dict) and str(row.get("id") or "") == root_tid:

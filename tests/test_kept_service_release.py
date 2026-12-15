@@ -3,8 +3,7 @@
 A successful capture releases the cached retirement hold; a repeated start of a running launch changes nothing about
 its declaration; an owed declaration costs its readers only what is owed; a session scratch holding its outputs waits
 for the capture, whichever pass reaches it; a declaration or directory that cannot be read stops the retirement reading
-it, deleting nothing; a local launch is one row under the id its declaration names, on every platform (the Windows
-branch here is controlled: the platform flags are set, the processes are this host's)."""
+it, deleting nothing; a local launch is one row under the id its declaration names, including on native Windows."""
 import json
 import os
 import sys
@@ -352,53 +351,510 @@ def test_capturing_first_lets_the_same_scratch_release_at_once(tmp_path, monkeyp
     assert Path(registered_task_artifact(data, "task-1", "report.txt")["path"]).read_bytes() == REPORT
 
 
-def test_a_local_launch_is_one_row_under_its_declaration_id_on_the_windows_branch(tmp_path, monkeypatch):
-    """Controlled, not native: the platform flags say Windows while this host's real process and ledger stand in. The
-    durable marker still names one launch: one row, the id the declaration names, both custody records stopped."""
+def test_a_local_launch_is_one_row_under_its_declaration_id_and_stops_by_that_id(tmp_path, monkeypatch):
+    """The real start, Activity and Stop agree on one id, from two custody records on POSIX or one Job on Windows."""
+    from ouroboros.owned_shutdown import owned_records
+
     monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
     ctx, workspace = _executor_ctx(tmp_path, task_id="producer")
     (tmp_path / "system").mkdir(exist_ok=True)
     drive = tmp_path / "data"
-    go = tmp_path / "go"
-    started = json.loads(services._start_service(ctx, name="windowsy", cmd=[sys.executable, str(_writer(tmp_path)), str(go)],
-                                                 cwd=str(workspace), outputs=["report.txt"], keep_alive=True, readiness=READY))
-    assert started["executor"]["type"] == "local", started
-    record = workspace_executor._SERVICES["producer:windowsy"]
-    assert record.scope_marker and record.durable_record_path.exists()
-    pid = int(started["backend_pid"])
+    cmd = [sys.executable, "-c", f"import pathlib,time; pathlib.Path('report.txt').write_bytes({REPORT!r}); "
+                                 "print('READY', flush=True); time.sleep(60)"]
+    try:
+        started = json.loads(services._start_service(ctx, name="writer", cmd=cmd, cwd=str(workspace),
+                                                    outputs=["report.txt"], keep_alive=True, readiness=READY))
+        assert started["executor"]["type"] == "local" and started["ready"], started
+        record = workspace_executor._SERVICES[started["service_id"]]
+        proc, path = record.local_proc, record.durable_record_path
+        launch_id = started["launch_id"]
+        (service,) = _kept_view(drive)["services"]
+        assert service["launch_id"] == launch_id and launch_id.startswith("launch-")
+        assert (service["backend"], service["state"], service["pid"]) == ("local_executor", "running", proc.pid)
+        declaration = declaration_path(drive, "producer", launch_id)
+        assert declaration.is_file() and proc.poll() is None
+        if sys.platform == "win32":
+            from ouroboros.platform_process_target import held_launch
+
+            assert path is None and held_launch(launch_id) is proc and proc._launch_job.members() > 0
+            assert [(entry["kind"], entry["record_id"]) for entry in owned_records(drive)] == [("supervised", launch_id)]
+        else:
+            assert path is not None and path.is_file()
+            assert workspace_executor._recorded_launch(workspace_executor._load_process_record(path))
+        receipt = stop_kept_service(drive, launch_id, reason="stop by Activity id", actor="owner:test")
+        assert receipt["launch_id"] == launch_id and receipt["outcome"] == "stopped" and receipt["ok"], receipt
+        assert proc.poll() is not None, "Stop must prove exit before returning; this child has no request to exit itself"
+        assert _kept_view(drive)["services"] == [] and not declaration.exists()
+        assert Path(registered_task_artifact(drive, "producer", "report.txt")["path"]).read_bytes() == REPORT
+        if sys.platform == "win32":
+            assert proc._launch_job.settled
+        else:
+            assert not path.exists(), "the POSIX executor record was retired too"
+    finally:
+        services._stop_service(ctx, name="writer")
+
+
+def test_windows_activity_stop_keeps_legacy_launch_without_job_proof(tmp_path, monkeypatch):
+    """A legacy executor-only record still lists its launch, but a Stop must not treat its PID as a Job. Its home
+    ledger holds no row of that launch, so no saved count reaches it either: it stays unknown (§9), never signalled."""
+    launch_id, pid = "launch-" + "d" * 32, 2**31 - 1  # no OS process represents this fixture
     monkeypatch.setattr(workspace_executor, "IS_WINDOWS", True)
     monkeypatch.setattr(process_custody, "IS_WINDOWS", True)
-    # Windows keeps no zombie: a terminated process reads as exited at once, without anyone reaping it. POSIX keeps
-    # this unreaped child as one, which the stop counts as ended while the Windows branch's fresh read after it
-    # (``launch_custody.unsettled_selection``: ``pid_is_alive``) still sees it. A reaper thread racing that read loses
-    # on a busy host (#3495), so every presence read of this child reaps it first: a live child is untouched.
-    real_gone = platform_layer.pid_provably_gone
+    monkeypatch.setattr(workspace_executor, "_process_command_sha256", lambda _: "")
+    signals = []  # a stop's worker thread would swallow a raise: any native signal fails the last assertion
 
-    def gone_as_on_windows(candidate):
-        if int(candidate) == pid:
-            record.local_proc.poll()
-        return real_gone(candidate)
+    def cannot_signal(*args, **_kwargs):
+        signals.append(args)
 
-    monkeypatch.setattr(platform_layer, "pid_provably_gone", gone_as_on_windows)
-    try:
-        assert not workspace_executor._recorded_launch(workspace_executor._load_process_record(record.durable_record_path))
-        view = _kept_view(drive)
-        (service,) = view["services"]  # never a second row under the executor record's service-<hex> id
-        launch_id = service["launch_id"]
-        assert launch_id.startswith("launch-") and service["backend"] == "local_executor", service
-        assert declaration_path(drive, "producer", launch_id).exists(), "the declaration names the same launch"
-        receipt = stop_kept_service(drive, launch_id, reason="windows branch stop", actor="owner:test")
-        assert receipt["outcome"] == "stopped", receipt
-        assert not record.durable_record_path.exists(), "the executor record's stop still ran"
-        from ouroboros.platform_layer import pid_is_alive
+    monkeypatch.setattr(workspace_executor, "_kill_host_pid", cannot_signal)
+    monkeypatch.setattr(platform_layer, "kill_pid_tree", cannot_signal)
+    monkeypatch.setattr(platform_layer, "kill_process_group_id", cannot_signal)
+    path = workspace_executor._register_process(tmp_path, {
+        "record_type": "service", "executor_type": "local", "service_id": "producer:legacy", "task_id": "producer",
+        "name": "legacy", "host_pid": pid, "keep_alive": True, "scope_marker": "OURO_LAUNCH_SCOPE_" + "d" * 32,
+    })
+    (service,) = _kept_view(tmp_path)["services"]
+    assert service["launch_id"] == launch_id and service["state"] == "unknown"
+    receipt = stop_kept_service(tmp_path, launch_id, reason="no Job here", actor="owner:test")
+    assert receipt["outcome"] == "not_confirmed" and not receipt["ok"], receipt
+    assert receipt["outputs"]["state"] == "not_attempted"
+    assert path.exists() and [row["launch_id"] for row in _kept_view(tmp_path)["services"]] == [launch_id]
+    assert signals == []
 
-        assert not pid_is_alive(pid), "its process ended"
-    finally:
-        monkeypatch.setattr(platform_layer, "pid_provably_gone", real_gone)
-        monkeypatch.setattr(workspace_executor, "IS_WINDOWS", False)
-        monkeypatch.setattr(process_custody, "IS_WINDOWS", False)
-        services._stop_service(ctx, name="windowsy")
-        _end(pid, "")
+
+LEGACY_ROW = {"pid": 2**31 - 1, "scope_marker": "OURO_LAUNCH_SCOPE_" + "e" * 32, "purpose": "service:legacy",
+              "scope": "session", "owner_task": "producer", "ts": "2026-10-01T00:00:00+00:00"}  # no OS process
+
+
+def _physical_rows(drive):
+    return [json.loads(line) for line in process_custody.ledger_path(drive).read_text(encoding="utf-8").splitlines()]
+
+
+def _sweep_pass(monkeypatch, home, row, ticks, homes=None):
+    """One sweep's (or Update fence's) pass over a launch no server here holds, at this kernel's ``ticks``."""
+    from ouroboros import launch_custody
+    from ouroboros import platform_process_target as jobs
+
+    monkeypatch.setattr(jobs, "uptime_ms", lambda: ticks)
+    return launch_custody._settle_or_anchor(home, row, time.monotonic() + 1.0, {}, {} if homes is None else homes)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="GetTickCount64 is this proof's Windows reading")
+def test_this_kernels_tick_count_reads_as_an_ordinary_account_and_never_counts_down():
+    """The native reading every saved count and proof rests on: no privilege, no process, no wall clock."""
+    from ouroboros import platform_process_target as jobs
+
+    first, second = jobs.uptime_ms(), jobs.uptime_ms()
+    assert type(first) is int and type(second) is int and 0 < first <= second < 2**64, (first, second)
+
+
+def test_a_legacy_kept_row_saves_its_count_once_renews_only_above_twice_and_only_a_smaller_count_settles_it(
+        tmp_path, monkeypatch):
+    """No PID, session, deadline or wall clock proves a Windows launch ended: its home row keeps a tick count read
+    after its birth, a larger one only above twice its largest, and only a later kernel's smaller count settles it."""
+    from ouroboros.utils import append_jsonl
+
+    append_jsonl(process_custody.ledger_path(tmp_path), LEGACY_ROW)
+    for ticks in (None, 1000, 1000, 1500, 2000, 2001):  # unread saves nothing; equal or up to twice proves nothing
+        assert _sweep_pass(monkeypatch, tmp_path, LEGACY_ROW, ticks) is None
+    assert [row.get("uptime_ms") for row in _physical_rows(tmp_path)] == [None, 1000, 2001]
+    assert {row["ts"] for row in _physical_rows(tmp_path)} == {LEGACY_ROW["ts"]}  # Activity's since: the launch's
+    proof = _sweep_pass(monkeypatch, tmp_path, LEGACY_ROW, 2000)  # below its largest sample: a later boot began
+    assert proof["windows_job_settled"] is True and proof["uptime_ms"] == 2001 and _physical_rows(tmp_path)[-1] == proof
+
+
+@pytest.mark.parametrize("saved", [True, "1000", -1, 1.5, 2**64], ids=["bool", "text", "negative", "float", "huge"])
+def test_a_malformed_saved_count_is_never_renewed_or_taken_for_a_proof(tmp_path, monkeypatch, saved):
+    from ouroboros.utils import append_jsonl
+
+    append_jsonl(process_custody.ledger_path(tmp_path), {**LEGACY_ROW, "uptime_ms": saved})
+    for ticks in (0, 2**64 - 1):  # every count ``GetTickCount64`` can return
+        assert _sweep_pass(monkeypatch, tmp_path, LEGACY_ROW, ticks) is None
+    assert len(_physical_rows(tmp_path)) == 1
+
+
+def test_a_count_is_never_appended_over_a_row_written_since_its_pass_read_nor_for_a_launch_its_home_lacks(
+        tmp_path, monkeypatch):
+    """Compare-and-append: a settled row another writer appended after this pass read its home stays last. A launch
+    its home ledger does not hold gets no count without a verified executor source: a bare row stays unknown, never
+    signalled (§9)."""
+    from ouroboros import launch_custody
+    from ouroboros.utils import append_jsonl
+
+    settled = {**LEGACY_ROW, "windows_job_settled": True}
+    append_jsonl(process_custody.ledger_path(tmp_path), LEGACY_ROW)
+    homes = {}
+    process_custody.latest_launch_row(tmp_path.resolve(), LEGACY_ROW, homes)  # this pass's one read of its home
+    append_jsonl(process_custody.ledger_path(tmp_path), settled)
+    assert _sweep_pass(monkeypatch, tmp_path, LEGACY_ROW, 1000, homes) is None
+    elsewhere = {**LEGACY_ROW, "scope_marker": "OURO_LAUNCH_SCOPE_" + "f" * 32}
+    assert _sweep_pass(monkeypatch, tmp_path, elsewhere, 1000) is None
+    assert launch_custody.stop_windows_kept(tmp_path, elsewhere, time.monotonic() + 1.0) is None
+    assert _physical_rows(tmp_path) == [LEGACY_ROW, settled]
+
+
+@pytest.fixture
+def windows_legacy_service(tmp_path, monkeypatch):
+    from ouroboros import owned_shutdown
+    from ouroboros import platform_process_target as jobs
+
+    ticks, signals = [1000], []
+    monkeypatch.setattr(jobs, "uptime_ms", lambda: ticks[0])
+    monkeypatch.setattr(jobs, "_ENDED_JOBS", frozenset())
+    monkeypatch.setattr(jobs, "inside_worker_job", lambda: False)
+    monkeypatch.setattr(jobs, "held_launch", lambda _: None)
+    monkeypatch.setattr(jobs, "held_launches", lambda: ())
+    monkeypatch.setattr(workspace_executor, "IS_WINDOWS", True)
+    monkeypatch.setattr(process_custody, "IS_WINDOWS", True)
+    monkeypatch.setattr(workspace_executor, "_process_command_sha256", lambda _: "")
+
+    def unexpected_signal(*args, **kwargs):
+        signals.append((args, kwargs))  # a shutdown wrapper may catch a signal helper's exception
+
+    monkeypatch.setattr(workspace_executor, "_kill_host_pid", unexpected_signal)
+    for owner in (platform_layer, workspace_executor):
+        monkeypatch.setattr(owner, "kill_pid_tree", unexpected_signal)
+        monkeypatch.setattr(owner, "kill_process_group_id", unexpected_signal)
+    monkeypatch.setattr(process_custody, "kill_process_group_id", unexpected_signal)
+    monkeypatch.setattr(owned_shutdown, "_exit_proven", lambda _: pytest.fail("a leader alone is not proof"))
+
+    def register(home=tmp_path, *, marker=LEGACY_ROW["scope_marker"], name="legacy"):
+        path = workspace_executor._register_process(home, {
+            "record_type": "service", "executor_type": "local", "service_id": f"producer:{name}",
+            "task_id": "producer", "name": name, "host_pid": LEGACY_ROW["pid"], "keep_alive": True,
+            "scope_marker": marker, "host_birth": "win-filetime:1234",
+        })
+        assert path is not None
+        return path, workspace_executor._load_process_record(path)
+
+    yield ticks, register
+    assert signals == []
+
+
+@pytest.mark.parametrize("paired", [True, False], ids=["paired", "executor-only"])
+@pytest.mark.parametrize("forked", [False, True], ids=["root", "forked"])
+@pytest.mark.parametrize("early", [False, True], ids=["delayed", "early"])
+def test_the_windows_full_sweep_preserves_old_kept_service_exit_until_the_update_stop_consumes_it(
+        tmp_path, monkeypatch, windows_legacy_service, paired, forked, early):
+    """The installation sweep appends to the launch's home; only a sweep of that home compacts it."""
+    from ouroboros import owned_shutdown, utils
+
+    ticks, register = windows_legacy_service
+    home = tmp_path / "state" / "headless_tasks" / "fixture" / "data" if forked else tmp_path
+    path, stored = register(home)
+    old = {**workspace_executor._launch_row(stored), "ts": stored["created_at"]}
+    launch = process_custody.custody_record_id(old)
+    if paired:
+        assert utils.append_jsonl(process_custody.ledger_path(home), old)
+        assert owned_shutdown.record_ledgered_process(home, old)
+    assert process_custody.reap_orphaned_processes(tmp_path) == []
+    anchored = {**old, "uptime_ms": 1000}
+    history = [old, anchored] if paired and forked else [anchored]
+    assert _physical_rows(home) == history
+    assert process_custody._read_ledger_strict(home) == (True, [anchored])
+    assert process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0) == (False, [f"kept_service:{launch}"])
+    assert _physical_rows(home) == history  # same count adds nothing and cannot prove exit
+    ticks[0] = 999
+    proof_at = "2026-12-14T00:00:00+00:00"
+    monkeypatch.setattr(utils, "utc_now_iso", lambda: proof_at)
+    proof = {**anchored, "windows_job_settled": True, "ts": proof_at}
+    proved_history = history + [proof] if forked else [proof]
+    if early:
+        assert process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0) == (True, [])
+        assert _physical_rows(home) == proved_history
+        ticks[0] = 9000  # the early fence must have saved proof; the sweep no longer sees a smaller count
+    assert process_custody.reap_orphaned_processes(tmp_path) == []
+    assert _physical_rows(home) == proved_history
+    readable, latest = process_custody._read_ledger_strict(home)
+    assert readable and latest == [proof] and latest[0]["windows_job_settled"] is True
+    if forked:
+        assert process_custody._read_ledger_strict(tmp_path) == (True, [])  # never copy child proof to root
+    assert path.is_file()
+    [entry] = owned_shutdown.owned_records(tmp_path)
+    assert entry["record_id"] == path.stem and Path(entry["drive_root"]) == home.resolve()
+    ticks[0] = 9000  # by now either producer must have saved the proof
+    assert process_custody.reap_orphaned_processes(home) == [] and _physical_rows(home) == [proof]
+    # Use Update's service stop and ledger fence, both from the installation, even for a forked service.
+    [receipt] = services.kill_all_services(tmp_path, wait=True, include_keep_alive=True)
+    assert receipt["service_id"] == stored["service_id"] and receipt["state"] == "stopped", receipt
+    assert receipt["cleanup_dispatched"] is True and not path.exists()
+    assert owned_shutdown.owned_records(tmp_path) == []
+    assert process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0) == (True, [])
+    assert process_custody.reap_orphaned_processes(home) == [] and _physical_rows(home) == []
+
+
+@pytest.mark.parametrize("control", ["different-launch", "conflict", "unmarked", "malformed", "read-failed", "write-failed"])
+def test_windows_legacy_sweep_and_update_leave_unverified_or_new_service_records_owed(
+        tmp_path, monkeypatch, windows_legacy_service, control):
+    from ouroboros import owned_shutdown, utils
+
+    ticks, register = windows_legacy_service
+    path, stored = register()
+    row = workspace_executor._launch_row(stored)
+    ledger = process_custody.ledger_path(tmp_path)
+    assert utils.append_jsonl(ledger, {**row, "uptime_ms": 1000})
+    ticks[0] = 999
+    if control == "different-launch":
+        newer, new_record = register(marker="OURO_LAUNCH_SCOPE_" + "c" * 32, name="new-service")  # same numeric PID
+    elif control == "conflict":
+        assert utils.append_jsonl(ledger, {**row, "pid": row["pid"] - 1, "uptime_ms": 1000})
+    elif control == "unmarked":
+        path.write_text(json.dumps({**stored, "scope_marker": ""}), encoding="utf-8")
+        assert utils.append_jsonl(ledger, {**row, "scope_marker": "", "windows_job_settled": True})
+    elif control == "malformed":
+        path.write_text("{bad json", encoding="utf-8")
+    elif control == "read-failed":
+        read_text = Path.read_text
+
+        def unreadable(candidate, *args, **kwargs):
+            if candidate == path:
+                raise PermissionError("executor record is unavailable")
+            return read_text(candidate, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", unreadable)
+    else:
+        append = utils.append_jsonl
+        monkeypatch.setattr(utils, "append_jsonl", lambda target, value, **kw: False
+                            if target == ledger and value.get("windows_job_settled") is True else append(target, value, **kw))
+    assert process_custody.reap_orphaned_processes(tmp_path) == []
+    assert process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0)[0] is False
+    if control == "different-launch":
+        receipts = services.kill_all_services(tmp_path, wait=True, include_keep_alive=True)
+        assert {r["name"]: r["state"] for r in receipts} == {"legacy": "stopped", "new-service": "cleanup_pending"}
+        assert not path.exists() and workspace_executor._load_process_record(newer) == new_record
+        assert {entry["record_id"] for entry in owned_shutdown.owned_records(tmp_path)} == {newer.stem}
+        new_launch = process_custody.custody_record_id(workspace_executor._launch_row(new_record))
+        assert process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0) == (
+            False, [f"kept_service:{new_launch}"])
+    else:
+        [entry] = owned_shutdown.owned_records(tmp_path)
+        assert not owned_shutdown._stop_executor_record(tmp_path, entry, time.monotonic() + 1)
+        assert path.exists()
+        if control in ("conflict", "write-failed"):
+            assert all(r.get("windows_job_settled") is not True for r in _physical_rows(tmp_path))
+
+
+@pytest.mark.parametrize("torn", [False, True], ids=["whole", "torn"])
+def test_a_torn_ledger_line_keeps_every_windows_kept_row_while_the_sweep_still_reaps_the_rest(
+        tmp_path, monkeypatch, windows_legacy_service, torn):
+    """The sweep reads its own ledger leniently: an ordinary dead row still leaves and unread bytes stay. An unread
+    line may be a kept launch's later row, so no kept row leaves past it, a settled one included; the Update fence
+    reads strictly (§9)."""
+    from ouroboros import utils
+
+    settled = {**LEGACY_ROW, "uptime_ms": 1000, "windows_job_settled": True}
+    dead = {"pid": 2**31 - 2, "pgid": 0, "scope": "task", "purpose": "old"}  # no OS process
+    asked = []
+    for owner in (process_custody, platform_layer):  # a synthetic PID is never asked of this host
+        monkeypatch.setattr(owner, "pid_is_alive", lambda pid: asked.append(pid) or False)
+    ledger = process_custody.ledger_path(tmp_path)
+    for row in (settled, dead):
+        assert utils.append_jsonl(ledger, row)
+    tail = json.dumps({**LEGACY_ROW, "uptime_ms": 2000}).encode()[:-9] if torn else b""
+    with ledger.open("ab") as stream:
+        stream.write(tail)
+    first_line = ledger.read_bytes().splitlines(keepends=True)[0]
+    assert process_custody.reap_orphaned_processes(tmp_path) == []
+    assert ledger.read_bytes() == (first_line + tail if torn else b"")
+    assert set(asked) <= {dead["pid"], LEGACY_ROW["pid"]}
+    assert process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0) == (
+        (False, ["custody_ledger:unreadable"]) if torn else (True, []))
+
+
+def test_reset_and_a_candidates_holds_read_the_sweeps_selection_of_a_forked_executor_only_launch(
+        tmp_path, monkeypatch, windows_legacy_service):
+    """Reset, a candidate's transfer and its cached hold read the selection the sweep and the Update fence read: an
+    indexed executor-only launch of a forked drive is held until its home proves the end, and a conflicting row of
+    the same launch holds it again, a cached negative answer included (§9)."""
+    from ouroboros import body_candidate
+    from ouroboros.utils import append_jsonl
+    from supervisor.state_initialization import _process_blockers
+
+    ticks, register = windows_legacy_service
+    _path, stored = register(tmp_path / "state" / "headless_tasks" / "fixture" / "data")
+    write_task_result(tmp_path, "producer", "completed")
+
+    def holds():  # a candidate is held as unknown (-1), never by a saved PID
+        return (_process_blockers(tmp_path), set(body_candidate.live_lineage_processes(tmp_path, "producer")),
+                set(body_candidate.lineage_hold_probe(tmp_path)("producer")))
+
+    assert holds() == (["processes_unconfirmed:1"], {-1}, {-1})
+    assert process_custody.reap_orphaned_processes(tmp_path) == []  # its home row keeps this kernel's count
+    ticks[0] = 999  # a later boot's smaller count: the launch ended
+    assert holds() == ([], set(), set())
+    probe = body_candidate.lineage_hold_probe(tmp_path)
+    assert probe("producer") == []  # this pass keeps its read
+    conflict = {**workspace_executor._launch_row(stored), "pid": LEGACY_ROW["pid"] - 1}
+    assert append_jsonl(process_custody.ledger_path(tmp_path), conflict)
+    assert holds() == (["processes_unconfirmed:2"], {-1}, {-1})
+    assert set(probe("producer")) == {-1}  # a negative answer reads the selection again
+
+
+@pytest.mark.parametrize("conflict", ["owner", "task-scope", "daemon-scope", "none"])
+@pytest.mark.parametrize("source", ["executor", "supervised"])
+def test_a_kept_launch_its_stores_give_two_owners_is_unknown_to_both_and_a_matching_settled_row_releases_it(
+        tmp_path, monkeypatch, windows_legacy_service, source, conflict):
+    """Task A's own record (an indexed executor or a supervised copy) and the same home's settled row under the same
+    marker naming task B: neither proves the other's launch, so A's and B's candidates, Reset, the Update fence and the
+    sweep all keep it unknown. The same settled row naming A settles it for everyone (§9)."""
+    from ouroboros import body_candidate, launch_custody, owned_shutdown
+    from ouroboros.utils import append_jsonl
+    from supervisor.state_initialization import _process_blockers
+
+    _ticks, register = windows_legacy_service
+    if source == "executor":
+        _path, stored = register()
+        launch_row = {**workspace_executor._launch_row(stored), "ts": stored["created_at"]}
+    else:
+        launch_row = LEGACY_ROW
+        assert owned_shutdown.record_ledgered_process(tmp_path, launch_row)
+    non_kept = conflict.endswith("-scope")
+    owner = "producer" if conflict == "none" else "other"
+    selected = {**launch_row, "owner_task": owner, "uptime_ms": 1000, "windows_job_settled": True}
+    if non_kept:
+        selected["scope"] = conflict.removesuffix("-scope")
+        if selected["scope"] == "daemon":  # even if a retained-root reader reports this PID, Reset cannot spare it
+            monkeypatch.setattr(process_custody, "spared_daemon_roots", lambda _: {selected["pid"]})
+        monkeypatch.setattr(process_custody, "_fingerprint_matches", lambda _: False)
+        monkeypatch.setattr(process_custody, "measured_identity_mismatch", lambda _: {})
+        monkeypatch.setattr(process_custody, "_service_group_survives_leader", lambda _: False)
+        monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda _: True)
+        for provider in (process_custody, platform_layer):
+            monkeypatch.setattr(provider, "pid_is_alive", lambda _: False)
+    ledger = process_custody.ledger_path(tmp_path)
+    assert append_jsonl(ledger, selected)
+    for task in ("producer", "other"):
+        write_task_result(tmp_path, task, "completed")
+    launch = process_custody.custody_record_id(launch_row)
+    held = {task: set(body_candidate.live_lineage_processes(tmp_path, task)) for task in ("producer", "other")}
+    if conflict == "none":
+        assert held == {"producer": set(), "other": set()} and _process_blockers(tmp_path) == []
+        return
+    assert held == {"producer": {-1}, "other": {-1}}  # unknown to both owners, never a saved PID
+    assert set(body_candidate.lineage_hold_probe(tmp_path)("producer")) == {-1}
+    assert launch_custody.unsettled_rows(tmp_path, {"other"}) == [(selected, "unknown")]
+    assert launch_custody.unsettled_rows(tmp_path, {"unrelated"}) == []
+    assert _process_blockers(tmp_path) == ["processes_unconfirmed:1"]
+    kind = "custody_ownership:unknown" if non_kept else "kept_service"
+    before = ledger.read_bytes()
+    assert process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0) == (False, [f"{kind}:{launch}"])
+    assert process_custody.reap_orphaned_processes(tmp_path) == []
+    assert ledger.read_bytes() == before
+
+
+@pytest.mark.parametrize("state", ["matches", "other-owner", "other-scope", "other-generation",
+                                   "missing-stamp", "ledger-unreadable", "unpublished"])
+def test_the_passive_held_job_sweep_only_publishes_its_own_stamped_launch(
+        tmp_path, monkeypatch, windows_legacy_service, state):
+    from types import SimpleNamespace
+
+    from ouroboros import launch_custody, owned_shutdown
+    from ouroboros import platform_process_target as jobs
+    from ouroboros.utils import append_jsonl
+
+    home = tmp_path.resolve()
+    row = {**LEGACY_ROW, "scope_birth": "win-filetime:1234", "server_job": "A", "session_id": "A"}
+    launch = process_custody.custody_record_id(row)
+    latest = {**row, "uptime_ms": 1000, **{
+        "other-owner": {"owner_task": "other"}, "other-scope": {"scope": "task"},
+        "other-generation": {"server_job": "B", "session_id": "B"},
+    }.get(state, {})}
+    ledger = process_custody.ledger_path(home)
+    if state != "unpublished":
+        assert append_jsonl(ledger, latest)
+        assert owned_shutdown.record_ledgered_process(home, latest)
+    if state == "ledger-unreadable":
+        with ledger.open("ab") as stream:
+            stream.write(b"{torn")
+    proc = SimpleNamespace(_publication_pending=False, _settlement_published=False,
+                           _kept_root=home, _kept_drive=home, _consumer=None,
+                           _launch_job=SimpleNamespace(members=lambda: 0, settled=True))
+    if state not in ("missing-stamp", "unpublished"):
+        proc._ouroboros_custody = row
+    held = {launch: proc}
+    monkeypatch.setattr(jobs, "_LAUNCHES", held)
+    monkeypatch.setattr(jobs, "held_launch", held.get)
+    monkeypatch.setattr(jobs, "held_launches", lambda: tuple(held.items()))
+    before = ledger.read_bytes() if ledger.exists() else b""
+    launch_custody.retire_settled_jobs(home)
+    if state == "matches":
+        assert [{k: v for k, v in last.items() if k != "ts"} for last in _physical_rows(home)[1:]] == [
+            {k: v for k, v in {**latest, "windows_job_settled": True}.items() if k != "ts"}]
+        assert held == {} and owned_shutdown.owned_records(home, strict=True) == []
+    elif state == "unpublished":
+        assert held == {} and not ledger.exists()
+    else:
+        assert held == {launch: proc} and not proc._settlement_published
+        assert ledger.read_bytes() == before and len(owned_shutdown.owned_records(home, strict=True)) == 1
+
+
+def test_a_windows_launch_whose_home_another_installation_owns_is_owed_and_that_home_is_never_read_or_written(
+        tmp_path, monkeypatch, windows_legacy_service):
+    """An ownership record copied with this data may name another installation's drive. That ledger would be its
+    launch's only proof: it is never read for one here, never locked or written; the launch stays owed (§9)."""
+    from ouroboros import install_identity, launch_custody, owned_shutdown
+    from supervisor.state_initialization import _process_blockers
+
+    other, own = tmp_path / "other", tmp_path / "own"
+    for root in (other, own):
+        monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+        install_identity.initialize_install()
+    home = other / "state" / "headless_tasks" / "fixture" / "data"
+    ledger = process_custody.ledger_path(home)
+    ledger.parent.mkdir(parents=True)
+    ledger.write_bytes(json.dumps({**LEGACY_ROW, "uptime_ms": 1000, "windows_job_settled": True}).encode() + b"\n")
+    launch, copy = process_custody.custody_record_id(LEGACY_ROW), {k: v for k, v in LEGACY_ROW.items() if k != "ts"}
+    owned_shutdown.owned_processes_path(own).write_text(json.dumps({"schema_version": 1, "records": {launch: {
+        "record_id": launch, "kind": "supervised", "host_pid": copy["pid"], "birth": "", "purpose": copy["purpose"],
+        "scope": "session", "owner_task": "producer", "drive_root": str(home), "record_path": str(ledger),
+        "ledger_entry": copy, "stop_requested_at": None, "unconfirmed_since": None}}}), encoding="utf-8")
+
+    def tree():
+        return {path: path.read_bytes() if path.is_file() else None for path in other.rglob("*")}
+
+    before, reads, read = tree(), [], process_custody._read_ledger_records
+    monkeypatch.setattr(process_custody, "_read_ledger_records",
+                        lambda drive, **kw: reads.append(Path(drive).resolve()) or read(drive, **kw))
+    custody = launch_custody.read_custody(own, every_drive=True, windows_legacy=True)
+    assert [row for row in custody.rows if id(row) in custody.unknown] == [copy] == custody.rows
+    assert _process_blockers(own) == ["processes_unconfirmed:1"]
+    assert process_custody.reap_orphaned_processes(own) == []
+    assert process_custody.quiesce_custodied_services(own, timeout_sec=0) == (False, [f"kept_service:{launch}"])
+    assert not launch_custody._append_kept_row(home, copy, {**copy, "uptime_ms": 1}, time.monotonic() + 1.0)
+    assert [record["record_id"] for record in owned_shutdown.owned_records(own)] == [launch]
+    assert not [path for path in reads if path == other.resolve() or other.resolve() in path.parents]
+    assert tree() == before
+
+
+def test_an_update_fence_held_by_a_kept_service_names_the_owners_next_step_and_its_limit(monkeypatch):
+    from ouroboros.gateway import control
+
+    def error(blockers):
+        response = control._fence_failure(blockers)
+        body = json.loads(response.body)
+        assert response.status_code == 409
+        assert body["reason"] == "update_writer_fence_blocked"
+        assert body["restart_required"] is True and body["blockers"] == blockers
+        return body["error"]
+
+    service = "kept_service:launch-" + "a" * 32
+    group = "kept_services:unconfirmed: a member runs"
+    in_flight = "kept_start_in_flight"
+    mixed = [in_flight, service, group]
+    monkeypatch.setattr(process_custody, "IS_WINDOWS", False)
+    plain = error([service])
+    assert "Activity" not in plain and "Restart in Windows" not in plain
+    assert error(mixed) == plain
+    monkeypatch.setattr(process_custody, "IS_WINDOWS", True)
+    held = error([service])
+    assert held.startswith(plain)
+    assert "Activity › Background, use Stop if offered" in held
+    assert "If every affected service is confirmed stopped, restart Ouroboros before retrying" in held
+    assert "Otherwise choose Restart in Windows (not Shut down with Fast Startup) and reopen Ouroboros promptly" in held
+    assert "can confirm a stop only if the new uptime is below the service's saved uptime" in held
+    assert "Other blockers may still keep the operation from completing" in held and error(mixed) == held
+    for other in (["custody_service:7"], [in_flight], [group], [in_flight, group]):
+        assert error(other) == plain
 
 
 def test_unreadable_owed_declaration_does_not_release_its_producers_scratch(tmp_path, monkeypatch):

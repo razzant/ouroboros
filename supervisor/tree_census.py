@@ -253,11 +253,13 @@ def conflicting_writers(q: Any, predecessor: str, *, drive_root: Any = None, own
     blockers: List[Dict[str, Any]] = []
     members = {predecessor}
     from supervisor.owner_pause_control import warm_paused_member
+    from supervisor.worker_pool_lifecycle import occupied_rows
 
     with q._queue_lock:
+        # A row a timeout took that its slot carries until its reaper proves the end still runs: never saved warm.
         running = [(str(tid), dict(meta.get("task") or {}),
-                    warm_paused_member(meta) if owner_pause_fence_id else False)
-                   for tid, meta in q.RUNNING.items() if isinstance(meta, dict)]
+                    bool(owner_pause_fence_id) and q.RUNNING.get(tid) is meta and warm_paused_member(meta))
+                   for tid, meta in occupied_rows(q.RUNNING).items() if isinstance(meta, dict)]
         pending = [dict(task) for task in q.PENDING if isinstance(task, dict)]
         fences = {root: dict(row) for root, row in q.BUDGET_ROOT_FENCES.items() if isinstance(row, dict)}
     latch = fences.get(predecessor) or {}
