@@ -92,6 +92,20 @@ def test_a_changed_room_view_or_a_long_absence_takes_the_newest_page_again(tmp_p
     assert _read(tmp_path)[0] == 200
 
 
+def test_an_after_row_overflow_resets_without_delivering_a_prefix(tmp_path, monkeypatch):
+    _say(tmp_path, "first")
+    _, page = _read(tmp_path)
+    monkeypatch.setattr(history_paging, "_DELTA_CEILING_ROWS", 2)
+    _say(tmp_path, "second", "third", start=1)
+    status, delta = _read(tmp_path, page["after_cursor"])
+    assert status == 200 and [row["text"] for row in delta["messages"]] == ["second", "third"]
+    _say(tmp_path, "fourth", start=3)
+    status, refused = _read(tmp_path, page["after_cursor"])
+    assert (status, refused["detail"], refused["stream"]) == (409, "delta_row_limit", "chat")
+    assert refused["messages"] == [] and "after_cursor" not in refused
+    assert refused["next_cursor"] == page["after_cursor"]
+
+
 def test_a_new_owner_message_annotation_takes_the_newest_page_again(tmp_path):
     """Annotations change older owner rows in place (no new row): a window cannot be brought up
     to date by new arrivals once they changed, so ``after`` refuses and the newest page answers."""

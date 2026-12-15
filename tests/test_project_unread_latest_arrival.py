@@ -396,7 +396,7 @@ def test_one_malformed_registry_row_leaves_only_the_room_it_may_hold_unknown(roo
 
 @pytest.fixture
 def narrow_recent(monkeypatch):
-    """A recent read that stops as soon as its quota is met (a large chat's window)."""
+    """The stored-byte cap ends the newest slice after one whole row, even mid-quota."""
     monkeypatch.setattr(history_paging, "_RECENT_WINDOW_BYTES", 1)
 
 
@@ -628,7 +628,7 @@ def test_a_search_that_found_the_newest_message_is_not_continued(room, narrow_re
     recent = room.read(n_human="2")
     assert recent["window"]["latest_message"] == {"history_id": room.row_id("root answer"), "out_of_order": True}
     assert "latest_before" not in recent["window"]
-    monkeypatch.setattr(history_paging, "_READ_CEILING_ROWS", 1)
+    monkeypatch.setattr(history_paging, "_PAGE_ROWS", 1)  # shrink the page, not the frozen batch's allowance
     assert not any("latest_message" in page["window"] for page in follow(room, recent["next_cursor"]))
 
 
@@ -640,7 +640,9 @@ def test_the_arrival_search_keeps_its_own_bound_below_the_page_ceiling(room, nar
     monkeypatch.setattr(history_paging, "_ARRIVAL_SEARCH_ROWS", 1)
     recent = room.read(n_human="2")
     assert recent["window"]["latest_message"] is None and recent["window"]["latest_before"] > 0
-    older = room.read(cursor=recent["next_cursor"])
+    remainder = room.read(cursor=recent["next_cursor"])
+    assert [text for text in texts(remainder) if text.startswith("child note")] == ["child note 6"]
+    older = room.read(cursor=remainder["next_cursor"])
     assert len([text for text in texts(older) if text.startswith("child note")]) == 2, \
         "the page ceiling, not the arrival bound, governs an ordinary older page"
 

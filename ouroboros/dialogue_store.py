@@ -1149,15 +1149,15 @@ def _bound(before: Optional[int]) -> int:
 
 def probe_rows(root: Any, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int] = None,
                lower: int = 0, limit: int = 200, newest_first: bool = True,
-               max_bytes: Optional[int] = None) -> List[Row]:
+               max_bytes: Optional[int] = None, seqs: Iterable[int] = ()) -> List[Row]:
     """The union of the ``(column, value)`` keys' rows in ``[lower, before)``, newest first, at
     most ``limit`` rows: the candidate rows of a room or a task tree. One statement per column reads
     at most ``limit`` coordinates through its index; only the union's winning rows fetch bodies in
-    that snapshot (with ``max_bytes``, only those up to the one whose stored lengths reach it,
-    ``within_bytes``); JSON decoding follows release. ``("chat_id", None)`` probes NULL chats."""
+    that snapshot (with ``max_bytes``, up to the row whose stored lengths reach it, ``within_bytes``);
+    exact ``seqs`` join the same bounded union. JSON decoding follows release."""
     with transaction(root, write=False) as conn:
         probed = _probe(conn, stream, keys, before=before, lower=lower, limit=limit, newest_first=newest_first,
-                        max_bytes=max_bytes)
+                        max_bytes=max_bytes, seqs=seqs)
     return _probed(*probed)
 
 
@@ -1184,7 +1184,8 @@ def _probed(chosen: List[int], pages: List[str]) -> List[Row]:
 
 
 def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
-           lower: int, limit: int, newest_first: bool, max_bytes: Optional[int] = None) -> Tuple[List[int], List[str]]:
+           lower: int, limit: int, newest_first: bool, max_bytes: Optional[int] = None,
+           seqs: Iterable[int] = ()) -> Tuple[List[int], List[str]]:
     """Capture the winning stored records; the transaction owner decodes after release.
 
     One statement per column selects, through that column's index, the first ``limit`` coordinates
@@ -1192,6 +1193,11 @@ def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]
     integers however many keys a room has: a row among the union's first ``limit`` is among its own
     column's first ``limit``, so the first ``limit`` of these is the union's."""
     found = _probe_seqs(conn, stream, keys, before=before, lower=lower, limit=limit, newest_first=newest_first)
+    if seqs:
+        order = "DESC" if newest_first else "ASC"
+        found.update(row[0] for row in conn.execute(
+            "SELECT seq FROM dialogue WHERE stream=? AND seq>=? AND seq<? AND seq IN (SELECT value FROM json_each(?)) "
+            f"ORDER BY seq {order} LIMIT ?", (stream, lower, _bound(before), json.dumps(list(seqs)), limit)))
     chosen = heapq.nlargest(limit, found) if newest_first else heapq.nsmallest(limit, found)
     if max_bytes is not None:
         chosen = within_bytes(conn, stream, chosen, max_bytes)

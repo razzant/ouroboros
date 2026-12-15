@@ -1070,7 +1070,11 @@ def test_lineage_an_open_result_lends_a_legacy_final_is_sent_again_by_the_older_
     assert any(message.get("task_id") == "parent" for page in loaded[1:] for message in page["messages"])
 
 
-def test_archived_media_and_folded_review_attempts_use_the_same_projection(tmp_path):
+def test_archived_media_and_split_review_attempts_use_the_same_projection(tmp_path, monkeypatch):
+    from ouroboros.gateway import history_paging
+
+    monkeypatch.setattr(history_paging, "_RECENT_WINDOW_ROWS", 4)
+    monkeypatch.setattr(history_paging, "_PAGE_ROWS", 3)
     old = [row(0, direction="out", type="document", task_id="old-task", filename="report.pdf",
                download_url="/api/tasks/old-task/artifacts/report.pdf", size_bytes=256),
            row(1, direction="out", type="photo", task_id="old-task", mime="image/png",
@@ -1080,16 +1084,17 @@ def test_archived_media_and_folded_review_attempts_use_the_same_projection(tmp_p
                    group_id="task:old-task:alpha", skill="alpha", job_id=f"old-job-{index}", status="clean")
                for index in range(4))
     write(tmp_path / "archive" / "chat_20260901T000000.jsonl", old)
-    for segment in range(1, 6):
-        write(tmp_path / "archive" / f"chat_20260901T00000{segment}.jsonl",
-              [row(segment * 50 + index) for index in range(50)])
-    messages = [message for page in pages(tmp_path) for message in page["messages"]]
+    write(tmp_path / "logs" / "chat.jsonl", [row(index) for index in range(8)])
+    loaded = list(pages(tmp_path, n_human="4"))
+    messages = [message for page in loaded for message in page["messages"]]
     document = next(message for message in messages if message.get("msg_type") == "document")
     photo = next(message for message in messages if message.get("msg_type") == "photo")
     assert document["filename"] == "report.pdf" and document["size_bytes"] == 256
     assert photo["download_url"].endswith("image.png")
-    attempts = [attempt for message in messages if message.get("review_group") for attempt in message["review_group"]["attempts"]]
-    assert {attempt["job_id"] for attempt in attempts} == {f"old-job-{index}" for index in range(4)}
+    groups = [message["review_group"] for message in messages if message.get("review_group")]
+    assert len(groups) >= 2
+    attempts = [attempt for group in groups for attempt in group["attempts"]]
+    assert sorted(attempt["job_id"] for attempt in attempts) == [f"old-job-{index}" for index in range(4)]
     assert all(attempt.get("history_id", "").startswith("chat:") for attempt in attempts)
 
 

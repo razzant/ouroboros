@@ -1655,8 +1655,8 @@ its newest messages. `Load more history` reads only that room's older messages
 (owner 2026-09-14 and 2026-10-05), appearing only while any remain. One press or
 positive scroll gesture at the reading edge reads until messages land or the
 room begins. Arrivals cannot shift this older cursor; return reads gaps below.
-Narration loads alongside conversation; its unread past cannot keep the control
-once conversation reaches its beginning. A page around
+Narration loads alongside conversation. Once conversation reaches its beginning,
+only narration still owed by the current batch can keep the control. A page around
 narration-only work pages its narration.
 The floating `Scroll to latest message` (↓) alone returns to the present: it
 immediately reaches retained messages' end while fetching fresh history, even

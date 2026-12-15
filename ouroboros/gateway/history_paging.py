@@ -1,10 +1,9 @@
 """A room's own pages over the dialogue store (``state/dialog.sqlite``).
 
-A page is counted in the room's rows, never in bytes of a shared chain: the
-newest page holds the room's newest rows however far back they lie (read over a
-generous recent window, ``_RECENT_WINDOW_ROWS``/``_BYTES``, so lineage, overlays and late
-answers older than the quota's reach are still weighed by the quota logic), and
-each older page the next older ones (owner decisions 2026-10-05, DESIGN "History
+A page is selected from the room's rows, never from the bytes of a shared chain.
+Each stream has a physical workload allowance alongside its logical quota.
+The newest page considers a wider slice for lineage, overlays and late answers;
+each older page continues from the prior cut (owner decisions 2026-10-05, DESIGN "History
 edges"). The chat and progress streams keep separate quotas (``human``,
 ``progress``), each counted by its own predicate. A room's rows are addressed
 (``RoomLens``): indexed probes over the facts of the room -- its chat, the lineage
@@ -46,20 +45,17 @@ from ouroboros.subagent_messages import subagent_message_meta
 _SOURCES = ("chat", "progress")
 # One probe page: each indexed column of the room's facts reads at most this many coordinates, never its history.
 _PROBE_ROWS = 200
-# The recent page reads the room's newest rows per stream until its quota is met AND its window is:
-# this many rows or this many stored bytes of the room's own rows, whichever comes first (the chain
-# reader's 512 KB live window). The quota is applied over a generous window, so a swarm's finished
-# children, a late answer or a review overlay older than the quota's reach are still weighed by
-# ``history._apply_window_quotas`` (lineage anchoring, deferral to the first older page), and a room
-# of long rows (Main's average about 4 KB) reads no more than the chain reader did.
+# Keep the wider newest projection for quotas, lineage and overlays.
 _RECENT_WINDOW_ROWS = 1000
 _RECENT_WINDOW_BYTES = 512 * 1024
-# Bound on the candidate rows one request decodes per stream; the cursor resumes where a read
-# stopped, so it bounds latency, never what a room can reach.
+_PAGE_ROWS = 200
+_PAGE_BYTES = _RECENT_WINDOW_BYTES  # per stream; include the whole crossing row
+# Maximum logical batch across workload-split requests.
 _READ_CEILING_ROWS = 10_000
 # Bound on what one ``after`` read replays per stream (coordinates are bytes): a window that fell
 # further behind (a client offline for hours) takes a fresh recent page instead (``history_delta_reset``).
 _DELTA_CEILING_BYTES = 2 * 1024 * 1024
+_DELTA_CEILING_ROWS = _RECENT_WINDOW_ROWS
 # The newest-arrival search every recent Project read pays for, in candidate rows; a bound reached
 # first is carried on by the chain's cursors (``latest_before``/``quiet``).
 _ARRIVAL_SEARCH_ROWS = 200
@@ -153,7 +149,7 @@ def room_member_predicate(row_matches_thread, stored_chat_id):
 # ``detail`` (CLIENT_CONTRACT "Reading history"); ``history_view_changed`` is a code of its own.
 DELTA_RESET_DETAILS = frozenset({
     "notes_changed", "task_settled", "task_missing", "task_versions_unavailable", "stream_rewound",
-    "delta_byte_limit", "replay_gap", "historical_import", "lifecycle_ended", "cursor_size"})
+    "delta_byte_limit", "delta_row_limit", "replay_gap", "historical_import", "lifecycle_ended", "cursor_size"})
 
 
 # The kind of the cursor a request's selection decoded, and whether an ``after`` read answered with ``repairs``, for
@@ -314,6 +310,15 @@ def decode_cursor(value, thread_id, view):
             type(value) is not int or value < 0 for value in cursor["quotas"].values()
         ):
             raise ValueError
+        pending = cursor.get("pending")
+        if pending is not None:
+            if cursor["kind"] == "after" or not isinstance(pending, dict) or not pending.keys() <= set(_SOURCES):
+                raise ValueError
+            for source, (want, rows) in pending.items():
+                quota = cursor["quotas"]["human" if source == "chat" else "progress"]
+                if (type(want) is not int or not 0 < want <= quota
+                        or type(rows) is not int or not 0 < rows <= _READ_CEILING_ROWS):
+                    raise ValueError
         if cursor["kind"] == "page":
             answer = cursor.get("answer_seq")
             if answer is not None and (type(answer) is not int or not 0 <= answer < cursor["upper"]["chat"]):
@@ -439,9 +444,9 @@ def import_floor(root: pathlib.Path, source: str, *, snapshot=None) -> int:
 class HistorySource:
     """One stream of one room, frozen at ``upper`` (the stream's end when None).
 
-    ``recent``/``older`` page the room's rows newest first through the lens's probes until the
-    quota of counted rows, the import frontier (``floor``) or the read ceiling; ``replay`` re-reads
-    a frozen page by its coordinates. Every answer carries the coordinate the page reached and the
+    ``recent``/``older`` page the room's rows newest first through the lens's probes, bounded by
+    physical work and the import frontier (``floor``). Older reads also stop at the counted quota.
+    ``replay`` reads the frozen coordinates again. Every answer carries the coordinate the page reached and the
     gaps its range holds (lines the import skipped, a segment it could not import)."""
 
     chain = _CHAIN_WITNESS  # the coverage span's witness
@@ -454,6 +459,7 @@ class HistorySource:
             raise HistoryCursorError("history_cursor_invalid", 400)  # a boundary this store never gave
         self.warm = None  # the room rule's lineage batch read (``RoomResolver.warm``), before rows are counted
         self.floor = import_floor(self.root, source)
+        self.counted = 0
 
     @property
     def horizon(self) -> int:
@@ -483,25 +489,10 @@ class HistorySource:
     def _entries(self, rows):
         return self._warmed([self._stored_entry(row) for row in rows])
 
-    def _candidates(self, lower: int, before: int, *, newest_first: bool = True, max_bytes=None):
-        """One probe page of the room's rows in ``[lower, before)`` plus the named owner rows the
-        page's range covers (a short page covers the whole range). ``max_bytes`` ends the probe page
-        at the row whose stored lengths reach it: a reader ends its page there or before."""
-        rows = ds.probe_rows(self.root, self.source, self.lens.keys, before=before, lower=lower,
-                             limit=_PROBE_ROWS, newest_first=newest_first, max_bytes=max_bytes)
-        if not self.lens.seqs:
-            return rows
-        found = {row.seq: row for row in rows}
-        if len(rows) < _PROBE_ROWS and (max_bytes is None or sum(row.length for row in rows) < max_bytes):
-            covered = (lower, before)
-        else:
-            covered = (rows[-1].seq, before) if newest_first else (lower, rows[-1].seq + 1)
-        for seq in self.lens.seqs:
-            if covered[0] <= seq < covered[1] and seq not in found:
-                row = ds.row_at(self.root, self.source, seq)
-                if row is not None:
-                    found[seq] = row
-        return sorted(found.values(), key=lambda row: row.seq, reverse=newest_first)
+    def _candidates(self, lower: int, before: int, *, newest_first: bool = True, max_bytes=None, limit=_PROBE_ROWS):
+        """One probe of the room union, including exact owner positions before bounding body reads."""
+        return ds.probe_rows(self.root, self.source, self.lens.keys, before=before, lower=lower,
+                             limit=limit, newest_first=newest_first, max_bytes=max_bytes, seqs=self.lens.seqs)
 
     def gaps(self, lower: int, upper: int) -> set:
         """The gap names of ``[lower, upper)``: the lines the import skipped there, a segment it
@@ -517,15 +508,16 @@ class HistorySource:
         return names
 
     def recent(self, want, counts):
-        """The room's newest rows: newest first until ``want`` counted rows and the recent window
-        (``_RECENT_WINDOW_ROWS`` rows or ``_RECENT_WINDOW_BYTES``), the import frontier or the read ceiling."""
-        return self._page(self.upper, want, counts, _READ_CEILING_ROWS, window=True)
+        """The newest slice, before quotas are applied to the projection."""
+        # Even a zero conversation quota needs the bounded chat slice: task
+        # review overlays there spend the progress quota instead.
+        return self._page(self.upper, want, counts, min(_RECENT_WINDOW_ROWS, _READ_CEILING_ROWS),
+                          window=True, byte_ceiling=_RECENT_WINDOW_BYTES)
 
     def older(self, before, want, counts, ceiling=None, *, byte_ceiling=None):
         """Consume one backward page of ``want`` counted rows below ``before``; the read ceiling
-        ends it early, as ``byte_ceiling`` does once the stored rows read reach that many bytes (a soft
-        bound: the row crossing it is read whole, never split, and none past it decoded; ``chat_search``'s
-        page). At the import
+        ends it early, as ``byte_ceiling`` does once the stored rows read reach that many bytes. The
+        crossing row is read whole and no body past it is decoded. At the import
         frontier nothing older is readable yet: the page is empty and stays at the frontier (the
         request's caller answers "still importing")."""
         if want <= 0:
@@ -538,17 +530,18 @@ class HistorySource:
     def _page(self, before, want, counts, ceiling, window=False, *, byte_ceiling=None):
         top, selected, counted, read, seen = before, [], 0, 0, 0
         while True:
-            rows = self._candidates(self.floor, before, max_bytes=None if byte_ceiling is None else byte_ceiling - seen)
+            limit = min(_PROBE_ROWS, ceiling - read)
+            rows = self._candidates(self.floor, before, limit=limit,
+                                    max_bytes=None if byte_ceiling is None else byte_ceiling - seen)
             for entry in self._entries(rows):  # newest first
                 selected.append(entry)
                 before = entry["history_position"]["offset"]
-                counted += bool(counts(entry))
+                self.counted = counted = counted + bool(counts(entry))
                 read += 1
                 seen += entry["_history_end"] - before  # the stored row's exact length
-                windowed = not window or read >= _RECENT_WINDOW_ROWS or seen >= _RECENT_WINDOW_BYTES
-                if (counted >= want and windowed) or read >= ceiling or (byte_ceiling is not None and seen >= byte_ceiling):
+                if (counted >= want and not window) or read >= ceiling or (byte_ceiling is not None and seen >= byte_ceiling):
                     return list(reversed(selected)), before, self.gaps(before, top)
-            if len(rows) < _PROBE_ROWS:  # the room's rows above the frontier are exhausted
+            if len(rows) < limit:  # the room's rows above the frontier are exhausted
                 return list(reversed(selected)), self.floor, self.gaps(self.floor, top)
 
     def task_pivot(self, task_id, member, in_room=None):
@@ -588,13 +581,16 @@ class HistorySource:
             position = rows[-1].seq + 1
         return selected, self.upper, self.gaps(start, self.upper)
 
-    def replay(self, lower, before):
+    def replay(self, lower, before, *, ceiling=None):
         """Re-read one frozen page by its coordinates: the same room view, the same rows."""
         rows, start = [], lower
         while start < before:
-            page = self._candidates(start, before, newest_first=False)
+            limit = _PROBE_ROWS if ceiling is None else min(_PROBE_ROWS, ceiling - len(rows) + 1)
+            page = self._candidates(start, before, newest_first=False, limit=limit)
             rows.extend(page)
-            if len(page) < _PROBE_ROWS:
+            if ceiling is not None and len(rows) > ceiling:
+                raise HistoryCursorError("history_delta_reset", stream=self.source, detail="delta_row_limit")
+            if len(page) < limit:
                 break
             start = page[-1].seq + 1
         return self._entries(rows), lower, self.gaps(lower, before)
@@ -644,6 +640,12 @@ def select_history_page(data_dir, thread_id, view, cursor, quotas, predicates, c
         if any(quotas[key] > caps[key] for key in quotas):
             raise HistoryCursorError("history_cursor_invalid", 400)
     recent, after = _cursor_window(continuation)
+    # A workload cut can interrupt either quota. Carry only what that batch
+    # still owes, so a finished stream waits for its peer without starting
+    # another batch. A page handle freezes the selection's remainder before
+    # projection can defer rows back into the older read.
+    pending = continuation.get("pending") if continuation else None
+    remainder = {}
     selections, upper, before, page_ends, importing = {}, {}, {}, {}, []
     horizon, chains, chrono = {}, {}, {}
     for source, quota in (("chat", "human"), ("progress", "progress")):
@@ -662,7 +664,7 @@ def select_history_page(data_dir, thread_id, view, cursor, quotas, predicates, c
             if not seen <= reader.upper or reader.upper - seen > _DELTA_CEILING_BYTES:
                 raise HistoryCursorError("history_delta_reset", stream=source,
                                          detail="delta_byte_limit" if seen <= reader.upper else "stream_rewound")
-            selections[source] = reader.replay(seen, reader.upper)
+            selections[source] = reader.replay(seen, reader.upper, ceiling=_DELTA_CEILING_ROWS)
             if selections[source][2]:  # rows it could not read stay unaccounted for
                 raise HistoryCursorError("history_delta_reset", detail="replay_gap", stream=source)
             if lens[source].chrono and any(isinstance(entry.get("historical_import"), dict)
@@ -671,16 +673,24 @@ def select_history_page(data_dir, thread_id, view, cursor, quotas, predicates, c
                 raise HistoryCursorError("history_delta_reset", detail="historical_import", stream=source)
             if settled:  # the window's rows of the tasks that settled, projected with what arrived
                 entries, lower, gaps = selections[source]
-                again = _held_entries(reader, held, settled, source)
+                again = _held_entries(reader, held, settled, source, _DELTA_CEILING_ROWS - len(entries),
+                                      _DELTA_CEILING_BYTES - (reader.upper - seen))
                 repair_ids.update(entry["history_id"] for entry in again)
                 selections[source] = (again + entries, lower, gaps)  # in stored order: ties keep it
         elif continuation and continuation["kind"] == "page":
             selections[source] = reader.replay(continuation["lower"][source], page_ends[source])
         elif continuation:
-            selections[source] = reader.older(page_ends[source], quotas[quota], predicates[source])
+            want, allowance = pending.get(source, (0, 0)) if pending else (quotas[quota], _READ_CEILING_ROWS)
+            selections[source] = reader.older(page_ends[source], want, predicates[source],
+                                               min(_PAGE_ROWS, allowance), byte_ceiling=_PAGE_BYTES)
         else:
             selections[source] = reader.recent(quotas[quota], predicates[source])
+            want, allowance = quotas[quota], _READ_CEILING_ROWS
         before[source] = selections[source][1]
+        if not after and not (continuation and continuation["kind"] == "page"):
+            left = allowance - len(selections[source][0])
+            if before[source] > reader.floor and 0 < left and want > reader.counted:
+                remainder[source] = [want - reader.counted, left]
         if timed:
             chrono[source] = {"lower": reader.lower_key, "top": reader.top_key, "origin": reader.keys.get("origin")}
         if not after and 0 < reader.floor == before[source]:
@@ -699,6 +709,8 @@ def select_history_page(data_dir, thread_id, view, cursor, quotas, predicates, c
             "quotas": quotas, "recent": recent, "after": after, "replayed": bool(continuation),
             "quiet": bool(continuation and continuation["quiet"]), "lens": lens, "notes": notes,
             "selections": selections, "before": before, "page_ends": page_ends, "importing": importing,
+            "pending": pending if continuation and continuation["kind"] == "page" else remainder,
+            "predicates": predicates,
             "horizon": horizon, "chains": chains, "chrono": chrono,
             "repair": repair, "repaired": settled, "repair_ids": repair_ids, "held": held,
             "revision_now": (lambda: _text_revision(data_dir)) if settled else None,  # read again once projected
@@ -822,14 +834,21 @@ def _held_steps(seqs):
     return [seq - prior for prior, seq in zip([0, *seqs], seqs)]
 
 
-def _held_entries(reader, held, settled, source):
+def _held_entries(reader, held, settled, source, ceiling, byte_ceiling):
     """The rows of the ``settled`` tasks the window holds in ``source``, read by their coordinates: the read sends
     them again, projected with the page (``repairs``). A row it cannot read leaves the window unaccounted for."""
     seqs = sorted({seq for task in settled for seq in held[task][_SOURCES.index(source)]})
-    rows = ds.rows_at(reader.root, source, seqs) if seqs else {}
+    if not seqs:
+        return []
+    if len(seqs) > ceiling:
+        raise HistoryCursorError("history_delta_reset", detail="delta_row_limit", stream=source)
+    rows = ds.probe_rows(reader.root, source, (), seqs=seqs, limit=len(seqs), newest_first=False,
+                         max_bytes=byte_ceiling + 1)
+    if sum(row.length for row in rows) > byte_ceiling:
+        raise HistoryCursorError("history_delta_reset", detail="delta_byte_limit", stream=source)
     if len(rows) != len(seqs):
         raise HistoryCursorError("history_delta_reset", detail="replay_gap", stream=source)
-    return reader._entries([rows[seq] for seq in seqs])
+    return reader._entries(rows)
 
 
 def history_page_coverage(page, stream_gaps):
@@ -879,9 +898,9 @@ def delivered_history_gaps(root, page, stream_gaps):
 
 
 def history_page_tokens(page, messages=(), reads=None, partial=False):
-    """The conversation decides whether older history remains: narration (progress)
-    keeps paging alongside it but never keeps a press alive on its own, so no press
-    lands narration alone. A narration-only read (no human quota) pages narration.
+    """The conversation decides whether older history remains. At its floor, only
+    the unfinished portion of an already started progress batch can continue.
+    A narration-only read (no human quota) pages narration.
 
     The ``after`` cursor also carries what its window shows besides rows: the version of each
     task the projection read (``reads``, the page's ``TaskReads``), the newest message's time and
@@ -895,7 +914,18 @@ def history_page_tokens(page, messages=(), reads=None, partial=False):
     state = {key: page[key] for key in ("v", "chat_id", "view", "upper", "unfinished", "quotas")}
     before = {source: position if page["quotas"]["human" if source == "chat" else source] else 0
               for source, position in page["before"].items()}
-    has_more = bool(before["chat"]) if page["quotas"]["human"] else any(before.values())
+    selected_pending = {source: rest for source, rest in (page.get("pending") or {}).items() if before[source]}
+    pending = {}
+    for source, (want, rows) in selected_pending.items():
+        entries, lower, _gaps = page["selections"][source]
+        if before[source] > lower:
+            # The older read will cross these positions again. Charge both
+            # allowances only for rows above the final delivered cut.
+            deferred = [entry for entry in entries if entry["_history_end"] <= before[source]]
+            want += sum(map(page["predicates"][source], deferred))
+            rows += len(deferred)
+        pending[source] = [want, rows]
+    has_more = bool(before["chat"] or pending) if page["quotas"]["human"] else any(before.values())
     versions, overlaid = getattr(reads, "versions", {}), getattr(reads, "overlaid", set)
     # Tasks whose facts the rows show: not an owner's row, a notice naming another room's task or a pointer.
     shown = {str(row.get("task_id")) for row in messages if row.get("task_id") and row.get("role") != "user"
@@ -948,11 +978,13 @@ def history_page_tokens(page, messages=(), reads=None, partial=False):
     return {
         "has_more": has_more,
         "next_cursor": encode_cursor({**state, "kind": "older", "before": before,
-                                      "quiet": page.get("quiet_below", False), **older_keys}) if has_more else None,
+                                      "quiet": page.get("quiet_below", False), **older_keys,
+                                      **({"pending": pending} if pending else {})}) if has_more else None,
         "page_cursor": encode_cursor({**state, "kind": "page", "before": page["page_ends"], "quiet": page["quiet"],
                                       "lower": {source: value[1] for source, value in page["selections"].items()},
                                       **({"answer_seq": page["answer_seq"]} if page.get("answer_seq") is not None else {}),
-                                      "recent": page["recent"], **page_keys}),
+                                      "recent": page["recent"], **page_keys,
+                                      **({"pending": selected_pending} if selected_pending else {})}),
         # The newest page names where the next read of new arrivals starts.
         **({"after_cursor": after_cursor} if after_cursor and page["recent"] and not page["replayed"] else {}),
         **({"anchor": anchor} if anchor is not None else {}),
@@ -1209,7 +1241,7 @@ def latest_arrival(rows, page, data_dir, row_matches_thread, stored_chat_id, pro
         message = lambda entry: (stored(entry) and arrived(entry)  # noqa: E731
                                  and not message_elsewhere(entry, row_matches_thread))
         entries, before, gaps = HistorySource(data_dir, "chat", page["lens"]["chat"], end).older(
-            start, 1, message, min(_ARRIVAL_SEARCH_ROWS, _READ_CEILING_ROWS))
+            start, 1, message, min(_ARRIVAL_SEARCH_ROWS, _READ_CEILING_ROWS), byte_ceiling=_PAGE_BYTES)
         found = next(filter(message, entries), None)  # ``older`` stops at the newest one
         if gaps and _skipped_row_after(data_dir, offset(found) if found else before, start):
             return {"latest_message": None}

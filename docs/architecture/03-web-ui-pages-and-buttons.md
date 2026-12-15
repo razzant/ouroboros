@@ -122,7 +122,7 @@ Unread is the room's revision (`visible_revision`; Main `main_visible_revision`,
 
 #### History reads and the SSE v2 transport
 
-`GET /api/chat/history` pages `state/dialog.sqlite` (CLIENT_CONTRACT §5). `room_lens` binds room/lineage; Main omits Projects/places, even for cost. Receipts follow visible owner rows and Project origins. `chat_references.resolve_history_row` binds `around` to that view. Coverage names spans/nonfatal lineage gaps; reads isolate projection errors and stop at import. Missing Main maps: `/api/chat/archive`.
+`GET /api/chat/history` pages `state/dialog.sqlite` (CLIENT_CONTRACT §5). `room_lens` binds room/lineage; Main omits Projects/places, even for cost. Receipts follow visible owner rows and Project origins. `chat_references.resolve_history_row` binds `around` to that view. Indexed probes bound room bodies before decoding (limits and continuation: CLIENT_CONTRACT §5). Coverage names spans/nonfatal lineage gaps; reads isolate projection errors and stop at import. Missing Main maps: `/api/chat/archive`.
 
 `history_reader`: one custodied interpreter/generation, two builds off the server's GIL. HTTP/gzip and `history_attribution` stay in server; IPC carries JSON bytes. Copy needed queue facts without waiting; close child SQLite per build. Disconnect drops queued reads only; child loss wakes waiters and logs fallback. Changed checkouts retire it. Each store transfer fences reads (2 s stop budget); after confirmed continuation, actual reads recheck publication before inline fallback.
 

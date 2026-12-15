@@ -162,10 +162,28 @@ def test_a_held_row_that_cannot_be_read_refuses(tmp_path, monkeypatch):
     _asking(tmp_path)
     _, page = _read(tmp_path)
     _task(tmp_path, "asker", "completed", 0)
-    rows_at = ds.rows_at
-    monkeypatch.setattr(ds, "rows_at", lambda root, stream, seqs: dict(list(rows_at(root, stream, seqs).items())[1:]))
+    probe = ds.probe_rows
+
+    def without_first_held_row(root, stream, keys, **kwargs):
+        rows = probe(root, stream, keys, **kwargs)
+        return rows[1:] if not keys and kwargs.get("seqs") else rows
+
+    monkeypatch.setattr(ds, "probe_rows", without_first_held_row)
     status, refused = _read(tmp_path, page["after_cursor"])
     assert (status, refused["detail"], refused["stream"]) == (409, "replay_gap", "chat")
+
+
+def test_arrivals_and_held_rows_share_the_delta_budget(tmp_path, monkeypatch):
+    from ouroboros.gateway import history_paging
+
+    _asking(tmp_path)
+    _, page = _read(tmp_path)
+    _task(tmp_path, "asker", "completed", 0)
+    ds.append(tmp_path, "chat", {"ts": TS.format(2), "chat_id": 1, "direction": "in", "text": "new"})
+    monkeypatch.setattr(history_paging, "_DELTA_CEILING_ROWS", 2)
+    status, refused = _read(tmp_path, page["after_cursor"])
+    assert (status, refused["detail"], refused["stream"]) == (409, "delta_row_limit", "chat")
+    assert refused["messages"] == [] and "repairs" not in refused and "after_cursor" not in refused
 
 
 def test_held_rows_travel_packed_and_a_window_too_large_even_so_reads_on_without_them(tmp_path, monkeypatch):

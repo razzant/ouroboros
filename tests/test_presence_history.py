@@ -1361,6 +1361,28 @@ def test_a_page_around_a_row_inside_one_second_begins_its_chain_and_its_keys_com
     assert (again["messages"], again["coverage"]) == (near["messages"], near["coverage"])
 
 
+def test_workload_cuts_page_and_replay_a_time_tie_and_keep_the_anchor(room, monkeypatch):
+    from ouroboros.gateway import history_chronology, history_paging
+
+    group = [ordered(n, n) for n in reversed(range(30, 42))]
+    assert room.http.post("/presence/history", json=body(*group)).status_code == 200
+    monkeypatch.setattr(history_chronology, "_RECENT_WINDOW_ROWS", 3)
+    monkeypatch.setattr(history_paging, "_PAGE_ROWS", 4)
+    task = next(entry.row["task_id"] for entry in ds.iter_rows(room.root, "chat")
+                if entry.row["text"] == "message 35")
+    with history_client(room.root) as client:
+        loaded = _pages(client, n_human=20)
+        assert _texts(loaded) == [f"message {n}" for n in range(30, 42)]
+        for newer, older in zip(loaded, loaded[1:]):
+            assert newer["coverage"]["spans"]["chat"]["keys"]["from"] == older["coverage"]["spans"]["chat"]["keys"]["to"]
+        anchor = client.get("/api/chat/history", params={"chat_id": CHAT, "around": f"task:{task}"}).json()
+        assert any(message["history_id"] == anchor["anchor"]["history_id"] and message["text"] == "message 35"
+                   for message in anchor["messages"])
+        for original in [anchor, *reversed(loaded)]:
+            again = client.get("/api/chat/history", params={"chat_id": CHAT, "cursor": original["page_cursor"]}).json()
+            assert (again["messages"], again["coverage"]) == (original["messages"], original["coverage"])
+
+
 def test_rows_without_a_source_order_keep_their_stored_position_before_ordered_ones(room):
     """Example 6, the honest fallback: imported rows without an order read by stored position, before the ordered
     rows of their second; a live row with an order but no send time reads at its receipt time."""

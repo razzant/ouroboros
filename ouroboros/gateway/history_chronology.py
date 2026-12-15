@@ -149,7 +149,8 @@ class ChronologicalSource(HistorySource):
         return super().gaps(0, self.upper) if lower < upper else set()
 
     def recent(self, want, counts):
-        return self._page(self.top, None, want, counts, _READ_CEILING_ROWS, window=True)
+        return self._page(self.top, None, want, counts, min(_RECENT_WINDOW_ROWS, _READ_CEILING_ROWS),
+                          window=True, byte_ceiling=_RECENT_WINDOW_BYTES)
 
     def older(self, before, want, counts, ceiling=None, *, byte_ceiling=None):
         """Rows below the cursor's cut (``None``: the frozen present, where a deferral left the newest row);
@@ -169,26 +170,26 @@ class ChronologicalSource(HistorySource):
         self.top_key, self.lower_key = below, below  # an empty page replays nothing
         key = None if below is None else _internal(below)
         while True:
-            batch = self._seek(below=key, limit=_PROBE_ROWS,
+            limit = min(_PROBE_ROWS, ceiling - read)
+            batch = self._seek(below=key, limit=limit,
                                max_bytes=None if byte_ceiling is None else byte_ceiling - seen)
             labelled = [self._entry(row, found, coordinate - step) for step, (row, found) in enumerate(batch, 1)
                         if row is not None]  # a prefix: the page ends at its last row or before
             coordinate -= len(batch)
             for step, (entry, (row, _key)) in enumerate(zip(self._warmed(labelled), batch), 1):  # newest first
                 selected.append(entry)
-                counted += bool(counts(entry))
+                self.counted = counted = counted + bool(counts(entry))
                 read += 1
                 seen += row.length
-                windowed = not window or read >= _RECENT_WINDOW_ROWS or seen >= _RECENT_WINDOW_BYTES
-                if (counted >= want and windowed) or read >= ceiling or (
+                if (counted >= want and not window) or read >= ceiling or (
                         byte_ceiling is not None and seen >= byte_ceiling):
                     self.lower_key = entry["_chrono_key"]
-                    if len(batch) < _PROBE_ROWS and step == len(batch):  # nothing older: the beginning
+                    if len(batch) < limit and step == len(batch):  # nothing older: the beginning
                         return list(reversed(selected)), 0, self.gaps(0, top)
                     return list(reversed(selected)), self.coordinate(entry), self.gaps(self.coordinate(entry), top)
             if selected:
                 self.lower_key = selected[-1]["_chrono_key"]
-            if len(batch) < _PROBE_ROWS:  # the room's frozen rows below are exhausted: its beginning
+            if len(batch) < limit:  # the room's frozen rows below are exhausted: its beginning
                 return list(reversed(selected)), 0, self.gaps(0, top)
             key = _internal(selected[-1]["_chrono_key"])
 
