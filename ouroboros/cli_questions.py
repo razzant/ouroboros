@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
-from time import monotonic_ns
 from typing import Any, Iterator
 
 from ouroboros import cli_interactive_wire as wire
@@ -115,7 +114,7 @@ def _identity(key: QuizKey) -> str:
     return f"{one(key[0])}/{one(key[1])}"
 
 
-def delivery_actions(view: Any, state: dict, origin: str, read_at: int) -> Iterator[str]:
+def delivery_actions(view: Any, state: dict, origin: str, read_order: int) -> Iterator[str]:
     rooms = wire.mapping(state.get("rooms"))
     waiting = {(wire.chat_id(chat), question_key(item)) for chat, room in rooms.items()
                if view.chat in (MAIN_CHAT_ID, wire.chat_id(chat))
@@ -126,7 +125,7 @@ def delivery_actions(view: Any, state: dict, origin: str, read_at: int) -> Itera
             continue
         seen = view.questions.get(key, {})
         prior = seen.get("question_delivery")
-        delivery = (wire.mapping(prior) if seen.get("_delivery_at", 0) > read_at
+        delivery = (wire.mapping(prior) if seen.get("_delivery_order", 0) > read_order
                     else _merge_delivery(prior, row.get("question_delivery")))
         if (row.get("quiz_state") == "answered" and seen.get("state") not in {"closed", "superseded"}
                 and delivery.get("reason_code") == "late_answer_delivery_unknown" and delivery.get("state") == "owed"
@@ -170,7 +169,7 @@ def _merge_delivery(previous: Any, incoming: Any) -> dict:
 
 
 def observe(session: Any, view: Any, quiz: dict, *, show: bool, earlier: bool = False, announce: bool = True,
-            reread: bool = False, read_at: int | None = None, arrived_at: int | None = None) -> None:
+            reread: bool = False, read_order: int | None = None, arrival_order: int | None = None) -> None:
     key = question_key(quiz)
     if key is None:
         return
@@ -183,11 +182,12 @@ def observe(session: Any, view: Any, quiz: dict, *, show: bool, earlier: bool = 
     regresses = _regresses(prior, state) or (prior in _SETTLED and prior != state)
     old_delivery = wire.mapping(old.get("question_delivery"))
     delivery = wire.mapping(quiz.get("question_delivery"))
-    observed_at = read_at if read_at is not None else arrived_at
-    if observed_at is None:
-        observed_at = monotonic_ns()
-    updates_delivery = (not regresses and observed_at >= old.get("_delivery_at", 0)
-                        and (bool(delivery) or read_at is not None))
+    observed_order = read_order if read_order is not None else arrival_order
+    if observed_order is None:
+        observed_order = session.next_observation()
+    # Rows from the same read can share an ordinal; distinct observations cannot tie.
+    updates_delivery = (not regresses and observed_order >= old.get("_delivery_order", 0)
+                        and (bool(delivery) or read_order is not None))
     if regresses or earlier:
         quiz = {**quiz, **old, **({field: quiz[field] for field in _LIFECYCLE_FIELDS if field in quiz} if promotes else {}),
                 "state": state if promotes else prior or state}
@@ -196,12 +196,12 @@ def observe(session: Any, view: Any, quiz: dict, *, show: bool, earlier: bool = 
     state = quiz["state"]
     # Evidence can settle an old card; delivery is a separate observation with its own read barrier.
     if updates_delivery:
-        quiz["_delivery_at"] = observed_at
+        quiz["_delivery_order"] = observed_order
         if delivery or old_delivery.get("state") != "owed" or old_delivery.get("dismissed") is True:
             delivery = _merge_delivery(old_delivery, delivery)
     else:
-        if "_delivery_at" in old:
-            quiz["_delivery_at"] = old["_delivery_at"]
+        if "_delivery_order" in old:
+            quiz["_delivery_order"] = old["_delivery_order"]
         delivery = old_delivery
     if delivery and (state != "closed" or delivery.get("kind") == "closure"):
         quiz["question_delivery"] = delivery
@@ -212,7 +212,7 @@ def observe(session: Any, view: Any, quiz: dict, *, show: bool, earlier: bool = 
     if not earlier or old or promotes or (show and state in wire.ANSWERABLE) or quiz.get("secret_request") or presence_source(quiz):
         view.questions[key] = quiz
     if state in {"closed", "superseded"} or (state == "answered" and (
-        _no_retry(delivery) or (updates_delivery and read_at is not None and delivery.get("kind") != "answer")
+        _no_retry(delivery) or (updates_delivery and read_order is not None and delivery.get("kind") != "answer")
     )):
         view.answers.pop(key, None)
     if announce and not show and (not earlier or old) and (old or state == "closed"):
@@ -255,13 +255,13 @@ def _ordinary_closure(quiz: dict) -> bool:
     return quiz.get("state") == "closed" and not quiz.get("secret_request")
 
 
-def frame(session: Any, view: Any, event: dict, *, arrived_at: int) -> bool:
+def frame(session: Any, view: Any, event: dict, *, arrival_order: int) -> bool:
     # A lifecycle frame's address may be the publication chat, not this copy's room.
     # Match an existing card/offer by exact identity; this frame cannot introduce one.
     key = question_key(event)
     if key and (key in view.questions or key in view.answers or key in questions(view, session.state, secret=True)):
         observe(session, view, {"task_id": key[0], "quiz_id": key[1],
-                               **{k: event[k] for k in _LIFECYCLE_FIELDS if k in event}}, show=False, arrived_at=arrived_at)
+                               **{k: event[k] for k in _LIFECYCLE_FIELDS if k in event}}, show=False, arrival_order=arrival_order)
         return True
     return False
 
@@ -270,7 +270,7 @@ async def _read_question(session: Any, view: Any, ws: Any, key: QuizKey, ref: di
                          announce: bool = False) -> dict:
     task, quiz = key
     prior = view.questions.get(key)
-    read_at = monotonic_ns()
+    read_order = session.next_observation()
     detail = await session.gateway.call("GET", wire.task_path(task))
     if not session.same(view, ws):
         raise wire.WireError("The room connection changed. No answer sent.")
@@ -307,10 +307,10 @@ async def _read_question(session: Any, view: Any, ws: Any, key: QuizKey, ref: di
         if quiz_row["state"] != block["state"]:
             # Its newer lifecycle supplied the state; a detail about another state cannot vouch for its delivery.
             quiz_row.pop("question_delivery", None)
-            read_at = None
+            read_order = None
     if protected_only and not quiz_row.get("secret_request"):
         return quiz_row  # A /secret classification read has not shown this ordinary form to the owner.
-    observe(session, view, quiz_row, show=False, read_at=read_at,
+    observe(session, view, quiz_row, show=False, read_order=read_order,
             announce=_ordinary_closure(quiz_row) or (announce and quiz_row["state"] == "answered"))
     return view.questions[key]
 

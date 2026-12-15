@@ -960,7 +960,7 @@ def test_answer_replay_and_addressless_update_render_delivery_without_a_second_p
     latest = {"kind": "answer", "state": "delivered"} if transition == "delivered" else {"kind": "answer", "state": "owed",
         "reason_code": "awaiting_recipient_read" if transition == "forgotten" else "late_answer_delivery_unknown"}
     frame = {"type": "quiz_state", "task_id": key[0], "quiz_id": key[1], "state": "answered"}
-    read_at = cli.time.monotonic_ns()
+    read_order = session.next_observation()
     omitted = {k: v for k, v in card.items() if k != "question_delivery"}
     session.receive({**frame, "question_delivery": latest})
     assert "Recorded answer: Keep my words" in session.term.text()
@@ -971,7 +971,7 @@ def test_answer_replay_and_addressless_update_render_delivery_without_a_second_p
     # A stale projection and a duplicate lifecycle frame must not reenable the old retry or reannounce an outcome.
     session.receive({**frame, "question_delivery": latest})
     session.receive(frame)  # An omission on a partial frame says nothing.
-    session.apply_history(view, {"messages": [card, omitted]}, newest=False, read_at=read_at)
+    session.apply_history(view, {"messages": [card, omitted]}, newest=False, read_order=read_order)
     assert session.term.say.call_count == before and view.questions[key]["question_delivery"] == latest
     if transition == "forgotten":
         session.apply_history(view, {"messages": [omitted]}, newest=False)

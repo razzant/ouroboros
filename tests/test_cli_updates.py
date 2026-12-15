@@ -232,7 +232,9 @@ async def test_reconnect_rebases_an_exhausted_older_chain(attached, reset):
 
 @run_async
 @pytest.mark.parametrize("arrival", ["projects", "before-reload", "during-latest"])
-async def test_buffered_question_delivery_uses_arrival_and_actual_history_read_start(attached, arrival):
+async def test_buffered_question_delivery_uses_arrival_and_actual_history_read_start(attached, arrival, monkeypatch):
+    # Equal clock ticks must not erase the distinction between before and during a read.
+    monkeypatch.setattr(cli.time, "monotonic_ns", lambda: 42)
     session, view, gateway, _ = attached(PROJECT)
     key = "project-task", "project-question"
     delivery = {"kind": "answer", "state": "owed", "reason_code": "mailbox_write_failed"}
