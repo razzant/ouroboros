@@ -937,6 +937,7 @@ def test_dead_detection_queues_without_result_reads_or_cost_scans(tmp_path, monk
 def test_child_terminal_survives_dead_worker_without_retry(tmp_path, monkeypatch, exitcode):
     import supervisor.queue as q
     import supervisor.workers as W
+    from supervisor.events_task_done import _handle_task_done
     from supervisor.worker_health import recover_confirmed_dead_worker
     from ouroboros.task_results import load_task_result, write_task_result
     from ouroboros.observability import persist_call, read_blob_ref
@@ -967,7 +968,19 @@ def test_child_terminal_survives_dead_worker_without_retry(tmp_path, monkeypatch
     from ouroboros.headless import remove_subagent_task_drive, retry_child_task_refs
 
     retry_child_task_refs(tmp_path, child, job['task_id'])
-    assert remove_subagent_task_drive(tmp_path, job['task_id'], live=lambda _task: False)
+    # The mocked respawn replaces the dead slot. Its queued completion still owns the drive.
+    assert W.WORKERS[0] is job["worker"]
+    W.WORKERS[0] = _make_worker(alive=True, busy_task_id=None, exitcode=None)
+    assert not remove_subagent_task_drive(tmp_path, job["task_id"], live=lambda _task: False)
+    assert child.is_dir()
+    monkeypatch.setattr("supervisor.events._checkpoint_coop_roots_on_root_done", lambda *_: None)
+    _handle_task_done(done, SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING=q.RUNNING, WORKERS=W.WORKERS,
+                                            bridge=MagicMock(), persist_queue_snapshot=q.persist_queue_snapshot))
+    assert job["task_id"] not in W.RUNNING
+    q.enqueue_task.assert_not_called()
+    delivery.assert_called_once()
+    assert remove_subagent_task_drive(tmp_path, job["task_id"], live=q.task_settlement_liveness,
+                                       guard=q.task_settlement_interlock)
     assert not child.exists() and read_blob_ref(tmp_path, promoted)['result'] == 'FULL ORIGINAL SOURCE'
     assert events.empty() and load_task_result(tmp_path, job['task_id'])['accounted_upper_bound_usd'] == 1.25
 
