@@ -335,12 +335,12 @@ export function createHarnessMaintenanceController({
         host()?.querySelectorAll('[data-family-maintenance]').forEach((element) => {
             const harness = element.dataset.familyMaintenance;
             const state = record(harness);
-            const view = {
-                ...state, harness, inspectionProblem: problem, retryBlocked: installRetryBlocked(harness),
+            // Details opens in place. Compare the content independently of that local toggle.
+            const markup = harnessMaintenanceMarkup(state.entry, {
+                ...state, expanded: false, harness, inspectionProblem: problem, retryBlocked: installRetryBlocked(harness),
                 inspectionError: state.inspectionError || inventoryError(harness) || problem?.message || '',
                 inspectionPending: inspectionPending(harness),
-            };
-            const markup = harnessMaintenanceMarkup(view.entry, view);
+            });
             // Never carry a held press to a different request or operation with the same words.
             const command = state.request ?? state.operation?.id ?? state.entry?.operation?.id;
             const prior = painted.get(element);
@@ -351,15 +351,18 @@ export function createHarnessMaintenanceController({
                 ? (active.dataset?.maintenanceAction ? `[data-maintenance-action="${active.dataset.maintenanceAction}"]`
                     : active.hasAttribute?.('data-maintenance-details') ? '[data-maintenance-details]' : '') : '';
             element.innerHTML = markup;
-            const drawn = { markup, command };
-            painted.set(element, drawn);
-            if (focused) restoreFocusWithoutReveal(element.querySelector(focused));
-            element.querySelector('[data-maintenance-details]')?.addEventListener('click', (event) => {
-                state.expanded = !state.expanded;
-                event.currentTarget.setAttribute('aria-expanded', String(state.expanded));
+            painted.set(element, { markup, command });
+            const toggle = element.querySelector('[data-maintenance-details]');
+            const showDetails = () => {
+                toggle?.setAttribute('aria-expanded', String(state.expanded));
                 const panel = element.querySelector('.harness-maintenance-details');
                 if (panel) panel.hidden = !state.expanded;
-                drawn.markup = harnessMaintenanceMarkup(view.entry, { ...view, expanded: state.expanded });
+            };
+            if (state.expanded) showDetails();
+            if (focused) restoreFocusWithoutReveal(element.querySelector(focused));
+            toggle?.addEventListener('click', () => {
+                state.expanded = !state.expanded;
+                showDetails();
             });
             element.querySelectorAll('[data-maintenance-action]').forEach((control) => {
                 control.addEventListener('click', () => act(harness, control.dataset.maintenanceAction));
