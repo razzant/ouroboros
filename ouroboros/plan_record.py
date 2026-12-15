@@ -194,19 +194,21 @@ def validate_record(value: Any) -> Dict[str, Any]:
 # ------------------------------------------------------------------ reply parsing
 
 _REPLY_KEYS = ("prose", "objections", "withdrawn")
+_LONE_SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 
 def _reply_object(text: str) -> Optional[Dict[str, Any]]:
     """The reply object in a participant's text: scanning every ``{``, the first JSON object
     that carries at least one of ``prose`` / ``objections`` / ``withdrawn``. A quoted
-    ``done_when`` row, a fenced example or any other object in a preamble is not a reply."""
+    ``done_when`` row, a fenced example or any other object in a preamble is not a reply;
+    nesting deeper than the decoder can follow is no object either, never a crash."""
     raw = str(text or "")
     decoder = json.JSONDecoder()
     start = raw.find("{")
     while start >= 0:
         try:
             value, _end = decoder.raw_decode(raw, start)
-        except ValueError:
+        except (ValueError, RecursionError):
             value = None
         if isinstance(value, dict) and any(key in value for key in _REPLY_KEYS):
             return value
@@ -234,6 +236,8 @@ def parse_reply(text: str) -> tuple[Optional[Dict[str, Any]], str]:
     prose = payload.get("prose", "")
     if prose is not None and not isinstance(prose, str):
         return None, "prose must be text"
+    if _LONE_SURROGATE.search(prose or ""):
+        return None, "prose is not valid Unicode text"
     reply: Dict[str, Any] = {"prose": str(prose or ""), "objections": [], "withdrawn": []}
     ignored: List[Dict[str, Any]] = []
     for key, text_key in (("objections", "text"), ("withdrawn", "why")):
@@ -247,11 +251,16 @@ def parse_reply(text: str) -> tuple[Optional[Dict[str, Any]], str]:
             if not isinstance(item, dict):
                 ignored.append({"key": key, "index": index, "id": "", "reason": "not an object"})
                 continue
-            item_id, body = _normalized_id(item.get("id")), item.get(text_key, "")
-            if not item_id:
-                ignored.append({"key": key, "index": index, "id": _as_text(item.get("id")), "reason": "no usable id"})
+            raw_id, body = _as_text(item.get("id")), item.get(text_key, "")
+            item_id = _normalized_id(raw_id)
+            if _LONE_SURROGATE.search(raw_id):
+                ignored.append({"key": key, "index": index, "id": "", "reason": "id is not valid Unicode text"})
+            elif not item_id:
+                ignored.append({"key": key, "index": index, "id": raw_id, "reason": "no usable id"})
             elif body is not None and not isinstance(body, str):
                 ignored.append({"key": key, "index": index, "id": item_id, "reason": f"{text_key} must be text"})
+            elif _LONE_SURROGATE.search(body or ""):
+                ignored.append({"key": key, "index": index, "id": item_id, "reason": f"{text_key} is not valid Unicode text"})
             else:
                 by_id[item_id] = {"id": item_id, text_key: str(body or "")}
         reply[key] = list(by_id.values())
@@ -376,7 +385,7 @@ def unroutable_asks(record: Mapping[str, Any]) -> int:
 
 def awaits_dispatch(participant: Mapping[str, Any]) -> bool:
     """A released wait, without a receipt for this operation, is not a start."""
-    return participant.get("status") == "pending" and not participant.get("unresolved") and not (
+    return participant.get("status") == "pending" and not (participant.get("unresolved") or participant.get("settlement_deferred")) and not (
         participant.get("operation_id") and participant.get("delegated_run_id"))
 
 
@@ -596,6 +605,7 @@ def read_view(record: Mapping[str, Any], legacy: Optional[Mapping[str, Any]] = N
                                                                "room_delivery", "room_read_coverage")},
                                     "request_model": plan_request_model(p),
                                     "awaits_dispatch": awaits_dispatch(p),
+                                    **({"settlement_deferred": True} if p.get("settlement_deferred") else {}),
                                     **({"earlier_report_hint": hint} if (hint := earlier_report_hint(p)) else {}),
                                     "ignored_items": len((p.get("reply") or {}).get("ignored") or []) if isinstance(p.get("reply"), dict) else 0}
                                    for p in a.get("participants") or []],
@@ -888,22 +898,26 @@ def participant_patch(participant: Mapping[str, Any], facts: Mapping[str, Any]) 
     """Reduce one seat observation the same way in the free reader and under the record lock."""
     if participant.get("superseded_operation_ids") and str(facts.get("operation_id") or "") != str(participant.get("operation_id") or ""):
         return {}  # only the successor can update a reopened seat
+    if participant["status"] == "answered" and facts.get("status") is not None:
+        return {}  # the recorded answer stands unless explicitly reopened; a stale observation cannot retract it
     pending = facts.get("status") == "pending"
     if pending or facts.get("continuation_return_lost"):
         unconfirmed = facts.get("operation_state") == "pending_dispatch" and not facts.get("delegated_run_id")
         if participant["status"] != "pending" or (unconfirmed and (participant.get("unresolved") or participant.get("delegated_run_id"))):
             return {}  # neither the barrier nor a lost return undoes newer custody
+        if participant.get("settlement_deferred") and not facts.get("settlement_deferred"):
+            return {}  # a pending/read-gap observation cannot retract the returned operation
     if not pending:
-        return facts
+        return {**facts, "settlement_deferred": False} if participant.get("settlement_deferred") else facts
     observed = {k: v for k, v in facts.items() if v or k not in _PARTICIPANT_ADDRESS}
     return observed if any(participant.get(k) != v for k, v in observed.items()) else {}
 
 
 def update_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, facts: Mapping[str, Any], checkpoint: bool = False,
-                       retry_key: str = "", on_reply: Any = None) -> Dict[str, Any]:
+                       retry_key: str = "", on_reply: Any = None, expected: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """Merge observations under the record lock; a checkpoint binds the start compare-and-set.
-    A replaced dispatch writes nothing. ``on_reply(txn, current)`` stages the duty in the same write
-    that accepts a pending seat's retained reply."""
+    A replaced dispatch or changed ``expected`` seat writes nothing. ``on_reply(txn, current)`` stages the duty
+    in the same write that accepts a pending seat's retained reply."""
     accepted = False
 
     def _merge(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -915,6 +929,8 @@ def update_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, fa
             return None
         ask = ask or {}
         participant = next((p for p in ask.get("participants") or [] if str(p.get("seat_id") or "") == str(seat_id)), None)
+        if expected is not None and participant != expected:
+            return None  # a reader of the ledger cannot replace newer custody or a settled Plan row
         if participant is None:
             raise PlanRecordInvalid(f"PLAN_RECORD_INVALID: no participant {seat_id!r} in ask {ask_id!r}")
         if checkpoint and (participant["status"] != "pending" or participant.get("route") != "agent_session" or participant.get("superseded_operation_ids")
@@ -942,7 +958,7 @@ _STOPPED_FACT_KEYS = ("reply", "parse_error", "error", "failure_code", "reset_at
                       "earlier_report", "earlier_report_gap", "not_dispatched_reason", "review_controller", "unresolved", "cost",
                       "model", "resolved_model", "reported_model", "execution", "executions", "prompt_ref", "operation_state",
                       "applied_profile", "auth_route_receipt", "profile_continuity_receipt", "room_read_coverage",
-                      "host_file_read_attestation", "capability_delta", "continuation_return_lost")
+                      "host_file_read_attestation", "capability_delta", "continuation_return_lost", "settlement_deferred")
 
 
 def reopen_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, supersedes: str,
@@ -972,7 +988,7 @@ def reopen_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, su
 
 
 def claim_ask_completion(root: Any, task_id: str, ask_id: str, custody: Mapping[str, str],
-                         retry_key: str = "") -> Optional[Dict[str, Any]]:
+                         retry_key: str = "", operations: Optional[Mapping[str, str]] = None) -> Optional[Dict[str, Any]]:
     """Claim this ask's one completion frame under the record lock, using ask-time standing.
 
     An adviser-only consultation still announces its own completion. A council with
@@ -980,6 +996,14 @@ def claim_ask_completion(root: Any, task_id: str, ask_id: str, custody: Mapping[
     Another dispatch's callback (``retry_key``) claims nothing and writes nothing; neither does a missing ask or
     a claim not taken, so a lost record is never recreated under the lock.
     """
+    def accounted(seat: Mapping[str, Any]) -> bool:
+        sid, operation = str(seat.get("seat_id") or ""), seat.get("operation_id")
+        # The preceding release can finish before an explicit continuation re-releases its successor.
+        # The recorded producer's unknown outcome still accounts for its own seat, not an answer or $0.
+        if seat.get("unresolved") and (seat.get("operation_state"), seat.get("failure_code")) == ("custody_lost", "provider_outcome_unknown"):
+            return True
+        return bool(custody.get(sid)) and (not operation or sid not in (operations or {}) or operations[sid] == operation)
+
     claimed = False
     def claim(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         nonlocal claimed
@@ -990,20 +1014,22 @@ def claim_ask_completion(root: Any, task_id: str, ask_id: str, custody: Mapping[
         participants = ask.get("participants") or []
         counted = [p for p in participants if p.get("owner_marked")] or participants
         if counted and not ask.get("completion_announced") and not any(
-                p.get("status") == "pending" and not custody.get(str(p.get("seat_id") or "")) for p in counted):
+                p.get("status") == "pending" and not accounted(p) for p in counted):
             ask["completion_announced"] = claimed = True
         return record if claimed else None
     record = _update_plan_record(root, task_id, claim)
     return record if claimed else None
 
 
-def release_ask_completion(root: Any, task_id: str, ask_id: str, retry_key: str = "") -> None:
+def release_ask_completion(root: Any, task_id: str, ask_id: str, retry_key: str = "", *, claimed_operations=None) -> None:
     """Release an undelivered frame's claim under the record lock for the next callback; never the claim of
     another dispatch (``retry_key``) now holding the number. Nothing to release writes nothing."""
     def release(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         ask = next((a for a in record.get("asks", []) if a.get("ask_id") == ask_id), None)
         if ask is None or not same_dispatch(ask, retry_key) or "completion_announced" not in ask:
             return None
+        if claimed_operations is not None and claimed_operations != [p.get("operation_id") for p in ask.get("participants") or ()]:
+            return None  # another operation can already own a new claim of this same ask
         ask.pop("completion_announced")
         return record
     _update_plan_record(root, task_id, release)

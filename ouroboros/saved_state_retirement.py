@@ -1,14 +1,8 @@
 """Saved states for exact return, retired from the maintenance child (#2712).
 
-A wait, a pause or a dead attempt saves its loop's whole state so the same work can return exactly: owner waits,
-exact pauses, frozen working points and the rolling working file (``worked_copy`` names them). Once nothing can load
-such a file again, it goes after the owner's retention days, each with a line in its task's
-``source_handles/retired_copies.jsonl`` saying what it was and where what it held is recorded (``retired_message``):
-a finished work's files their days after it ended, a running work's earlier ones their days after a write superseded
-them or recorded facts proved them dead (never a file's time), its current points never (#3797).
-The work list is the ``worked_copies`` obligation rows: a task write that owes the folder puts one
-(``task_written``), and a walk of the history puts the rest once per store body (``_seed``). The step runs inside
-``maintenance_retirement``'s ``runtime_retirement`` job (``prune_worked_copies``).
+``worked_copy`` recognizes exact continuation states. The retirement job ages them from an ended work's end or a
+running work's recorded supersession or proof, not file time. ``task_written`` and ``_seed`` owe ``worked_copies``;
+``prune_worked_copies`` records each eligible removal in ``source_handles/retired_copies.jsonl`` for ``retired_message``.
 """
 from __future__ import annotations
 
@@ -21,6 +15,7 @@ import pathlib
 import re
 import sqlite3
 import stat
+import zlib
 from typing import Any
 
 from ouroboros import maintenance_jobs, store
@@ -44,20 +39,19 @@ _ROLLING_WORKING = re.compile(r"(?:retired-[0-9a-f]{32}-)?working_checkpoint-a(\
 _WAIT_HEAD = re.compile(rb'\{\s*"task_id"\s*:\s*"([A-Za-z0-9][A-Za-z0-9_.-]{0,127})"\s*,\s*"task_attempt"\s*:\s*(\d+)\s*[,}]')
 _HEAD_BYTES = 512
 _SHA_TAIL = re.compile(r"-([0-9a-f]{64})\.json")
-_PARTS_MANIFEST = re.compile(r"working-a\d+\.json")  # ``working_checkpoint``'s parts manifest beside the call records
+_REQUEST_MANIFEST = re.compile(r"llm_[A-Za-z0-9_.-]*_request\.json")
+# Match the attempt reader's ordinary allowances. A larger proof keeps the saved state, not a smaller model request.
+_CALL_MANIFEST_LIMIT = 2 * 1024 * 1024
+_CALL_PAYLOAD_LIMIT = 16 * 1024 * 1024
 _FINISH_FIELDS = ("artifact_finalized_at", "completed_at", "finished_at")  # explicit ends; a creation ``ts`` is none
-_REBUILD = ("A saved state for an exact return of this work. The work is over, so nothing resumes from it. "
-            "This work's model calls and tool results are recorded at call_records and people's words in the dialogue; "
-            "these exact bytes and the loop's own bookkeeping (cursors, delivery flags) are not kept.")
-
-
+_NOT_KEPT = ("These exact bytes and the loop's own bookkeeping (cursors, delivery flags) are not kept. When this was "
+             "retired, one model request of the work's loop read back from call_records; the rest is not vouched for.")
+_REBUILD = "A saved state for an exact return of this work. The work is over, so nothing resumes from it. " + _NOT_KEPT
 _REBUILD_PACKED = ("A loose copy of a saved state its evidence pack still holds (packed): the exact bytes stay there. "
                    "The work is over, so nothing resumes from it.")
-_REBUILD_RUNNING = ("An earlier saved state of a work that went on from a newer one; nothing resumes from it. "
-                    "This work's model calls and tool results are recorded at call_records and people's words in the "
-                    "dialogue; these exact bytes and the loop's own bookkeeping (cursors, delivery flags) are not kept.")
+_REBUILD_RUNNING = "An earlier saved state of a work that moved past it; nothing resumes from it. " + _NOT_KEPT
 _REBUILD_RUNNING_PACKED = ("A loose copy of a saved state its evidence pack still holds (packed): the exact bytes stay "
-                           "there. The work went on from a newer one, so nothing resumes from it.")
+                           "there. The work moved past it, so nothing resumes from it.")
 _lent_cache: dict = {}  # data root -> (identity of the published queue file, what it said: ``_published_lent``)
 
 
@@ -170,12 +164,8 @@ def write_first_rolling(root: Any, task_id: str, path: pathlib.Path, data: bytes
 
 
 def worked_copy(folder: str, name: str):
-    """The kind of a saved state only an exact return reads, else None: the whole names its writers mint, never a
-    prefix (``owner-wait-<wait>-<sha256>.json``: ``owner_wait.store_continuation_source``;
-    ``budget-pause-[sleep-|owner-pause-]<id>-<sha256>.json``: ``budget_pause._exact_continuation_row`` and the restart
-    and rolling conversions; ``working-a<N>-s<seq>-<sha256>.json``: ``working_checkpoint.prepare_recovery``; the rolling
-    ``working_checkpoint-a<N>.json``). Every other file in these folders is a source (cuts, room views, working notes,
-    reviews, plans, focus and presence sources) and never matches."""
+    """Match the exact names minted by owner wait, exact pause/conversion and working checkpoint writers.
+    Other files in these folders are sources, never disposable continuation states (PERSISTENCE)."""
     if folder == "context_checkpoints":
         if _OWNER_WAIT.fullmatch(name):
             return "owner_wait"
@@ -253,37 +243,75 @@ def _same_file(path: pathlib.Path, info) -> bool:
     return all(getattr(now, key) == getattr(info, key) for key in ("st_mode", "st_ino", "st_dev", "st_size", "st_mtime_ns"))
 
 
-def _call_records(root: pathlib.Path, task_id: str) -> list:
-    """The addresses that hold the task's model calls, as checked now: its call folder with at least one record, and
-    its first evidence pack (``evidence_packs`` names generation 1 ``<task>.xz``; later generations sit beside it)."""
-    found = []
-    try:  # a rolling checkpoint's own parts manifest (``working-a<N>.json``) is no call record
-        with os.scandir(root / "observability" / "calls" / task_id) as listing:
-            if any(not _PARTS_MANIFEST.fullmatch(entry.name) for entry in listing):
-                found.append(f"observability/calls/{task_id}")
-    except OSError:
-        pass
+class _RetirementStopped(Exception):
+    """Leave the current task and later work owed, without a new hold."""
+
+
+def _check_stop(should_stop):
+    if should_stop is not None and should_stop():
+        raise _RetirementStopped
+
+
+def _call_records(root: pathlib.Path, task_id: str, *, should_stop=None) -> str | None:
+    """First verified local loop-request path in listing order (#5376), '' for no proof, None for contention.
+
+    Only a complete request with history counts, never a parts list, service call, temp file or another task's bytes.
+    A malformed, unreadable or oversized entry leaves the next eligible; a typed busy read ends this look at once.
+    """
+    from ouroboros.confined_files import open_regular_file
+    from ouroboros.evidence_packs import blob_ref_fields, evidence_read_contended
+    from ouroboros.observability import call_manifest_directory, read_blob_ref
+
+    local = pathlib.Path(os.path.realpath(root)) / "observability"
+
+    def admit(path):
+        _check_stop(should_stop)
+        if not pathlib.Path(os.path.realpath(path)).is_relative_to(local):
+            raise ValueError("request proof points outside local observability records")
+
     try:
-        if (root / "observability" / "packs" / f"{task_id}.xz").stat().st_size > 0:
-            found.append(f"observability/packs/{task_id}.xz")
-    except OSError:
-        pass
-    return found
-
-
-def _lent_sources(root: pathlib.Path):
-    """The tasks whose saved states a queued or running task may still load: ``working_checkpoint.load_recovery``
-    reads the file of the task its handoff names (``source_task_id``, a relay's ``continued_from_task_id``), and a
-    task reads its whole retry line's sources (``source_retention._source_locations``, the reader's own walk; a walk
-    that cannot finish proves nothing). ``None`` without a readable, fresh published queue: then every task holds. A
-    pass asks before each task: one parse per publication, and a held answer is judged again on a renewed certificate
-    (``queue.alive``), so a receiver published or a stamp renewed meanwhile is seen (liveness stays ``_task_proven_over``'s)."""
-    view = _published(root)
-    return None if view is None else view["lent"]
+        folder = call_manifest_directory(root, task_id)
+        if pathlib.Path(os.path.realpath(folder)) != local / "calls" / folder.name:
+            return ""  # a linked call folder is not this task's own
+        listing = os.scandir(folder)
+    except (OSError, ValueError):
+        return ""
+    with listing, store.acquisition_budget(0):
+        for entry in listing:
+            _check_stop(should_stop)
+            if not _REQUEST_MANIFEST.fullmatch(entry.name):
+                continue
+            try:
+                handle, info = open_regular_file(folder, entry.name)
+                with handle:
+                    if info.st_size > _CALL_MANIFEST_LIMIT:
+                        continue
+                    raw = handle.read(_CALL_MANIFEST_LIMIT + 1)  # bound the read even if the file grew after fstat
+                if len(raw) > _CALL_MANIFEST_LIMIT:
+                    continue
+                manifest = json.loads(raw)
+                if not isinstance(manifest, dict) or (manifest.get("call_type"), manifest.get("task_id"), manifest.get(
+                        "call_id")) != ("llm_request", task_id, entry.name[:-len(".json")]):
+                    continue
+                ref = manifest.get("full_payload_ref")
+                _, _, size = blob_ref_fields(ref)  # a bounded read alone also accepts a ref with no size
+                if not 0 < size <= _CALL_PAYLOAD_LIMIT:
+                    continue
+                # The original locator may lend an execution drive. Use only local loose/container/packed copies.
+                payload = read_blob_ref(root, {**ref, "path": ""}, max_bytes=size, task_id=task_id, admit=admit)
+            except (OSError, ValueError, OverflowError, RecursionError, EOFError, zlib.error, sqlite3.Error,
+                    store.StoreError) as exc:
+                if evidence_read_contended(exc):
+                    return None
+                continue
+            if isinstance(payload, dict) and isinstance(payload.get("messages"), list) and payload["messages"]:
+                return (folder / entry.name).relative_to(root).as_posix()
+            del payload
+    return ""
 
 
 def _published(root: pathlib.Path):
-    """What the published queue says (``_published_lent``), parsed once per publication."""
+    """Parse the queue once per publication; an uncertain answer also retries on a renewed queue.alive stamp."""
     identity = []
     for name in ("queue_snapshot.json", "queue.alive"):
         try:
@@ -420,16 +448,19 @@ def retired_lines(root: pathlib.Path, task_id: str) -> list:
 
 
 def retired_message(root: Any, task_id: str, name: str) -> str:
-    """What a reader that missed ``name`` of this task's saved states can say: when it was retired, what it was and
-    where what it held is recorded; ``""`` when no line names it."""
+    """What a reader that missed ``name`` of this task's saved states can say from its newest line (``""`` without one):
+    when and after what it was retired, and what that line listed then, which is no check made now."""
     line = next((line for line in reversed(retired_lines(pathlib.Path(root), task_id)) if line.get("name") == name), None)
     if line is None:
         return ""
     kept = f"its exact bytes stay in {', '.join(line['packed'])}" if line.get("packed") else "its exact bytes are not kept"
-    after = ("after its work ended" if "finished_at" in line  # a running work's line has no end, only what it went on to
-             else f"after the work moved on to {line.get('continues_from') or 'a newer saved state'}")
+    after = ("after its work ended" if "finished_at" in line else  # a running work's line: what it went on to, else why
+             f"after the work moved on to {line['continues_from']}" if line.get("continues_from") else
+             f"after the work moved past it ({line.get('basis') or 'no rule recorded'})")
+    calls = (f"one model request read back at retirement: {request}" if (request := line.get("verified_request")) else
+             f"its retirement record listed {', '.join(line.get('call_records') or []) or 'no place'} for the work's model calls")
     return (f"{name} was retired at {line.get('retired_at')} ({line.get('kind')}, {line.get('bytes')} bytes) {after}; "
-            f"the work's model calls are in {', '.join(line.get('call_records') or []) or 'no recorded place'}; {kept}")
+            f"{calls}; {kept}")
 
 
 def retired_note_for(path: Any) -> str:
@@ -465,12 +496,19 @@ def _iso(stamp) -> str:
     return datetime.fromtimestamp(float(stamp), timezone.utc).isoformat()
 
 
+def _recorded(root: pathlib.Path, task_id: str) -> set:
+    """A crash retry with today's proof can reuse a verified line even if it found a different request this time.
+    An old folder-only line stays historical, not a verification."""
+    return {(line.get("name"), line.get("bytes"), line.get("saved_ns")) for line in retired_lines(root, task_id)
+            if isinstance(line.get("verified_request"), str) and line["verified_request"]}
+
+
 def _retire(root: pathlib.Path, path: pathlib.Path, kind: str, info, *, task_id: str, status: str, when: dict,
-            days: int, sources: list, recorded: set, packed: list) -> None:
+            days: int, request: str, recorded: set, packed: list) -> None:
     """Write the line that says what this was, then remove it. ``when``: a finished work's ``finished_at``, or a running
     work's ``superseded_at`` or ``proven_at`` with the rule (``basis``) and what it went on to (``continues_from``). The
-    line of a pass that crashed before the removal is not written again: one generation is its name, size and
-    modification time (the rolling file reuses its name)."""
+    line of a pass that crashed before the removal is not written again (``_recorded``): one generation is its name,
+    size and modification time (the rolling file reuses its name)."""
     key = (path.name, info.st_size, info.st_mtime_ns)
     sha, ended = _SHA_TAIL.search(path.name), "finished_at" in when
     rebuild = (_REBUILD_PACKED if packed else _REBUILD) if ended else (_REBUILD_RUNNING_PACKED if packed else _REBUILD_RUNNING)
@@ -483,7 +521,8 @@ def _retire(root: pathlib.Path, path: pathlib.Path, kind: str, info, *, task_id:
             "name": path.name, "folder": path.parent.name, "kind": kind, "bytes": info.st_size,
             "sha256": sha.group(1) if sha else None,  # the digest the name carries; never re-hashed
             "saved_at": _iso(info.st_mtime), "saved_ns": info.st_mtime_ns, "status": status, **when,
-            "retired_at": _iso(time.time()), "window_days": days, "call_records": sources,
+            "retired_at": _iso(time.time()), "window_days": days,
+            "call_records": [pathlib.PurePosixPath(request).parent.as_posix()], "verified_request": request,
             **({"packed": packed} if packed else {}), "rebuild": rebuild})
         recorded.add(key)
     from ouroboros import task_source_store as tss
@@ -496,10 +535,8 @@ def _retire(root: pathlib.Path, path: pathlib.Path, kind: str, info, *, task_id:
 
 
 def _seed(root: pathlib.Path, body) -> None:
-    """Put a row for every task whose folder already holds saved states (a running work's row keeps its facts), then
-    record the walk under the store's body fact (``meta.last_store_body``). It runs again only when another HEAD booted
-    on the store since: an older body puts no rows for the works it finishes or moves on, and a switch to it writes
-    packed handles back loose (``evidence_packs.restore_checkpoint_handles``)."""
+    """Owe existing saved states while keeping their dates. Another HEAD booting can leave new unowed or written-back
+    copies, so it invalidates this walk's stamp (``meta.last_store_body``)."""
     from ouroboros.maintenance_retirement import JOB
     from ouroboros.task_status import SETTLED_STATUSES
 
@@ -528,21 +565,14 @@ def _seed(root: pathlib.Path, body) -> None:
         maintenance_jobs.record_in(txn, JOB, **{_SEEDED: {"at": utc_now_iso(), "body": body}})
 
 
-def prune_worked_copies(root, retention_days=None, *, now=None) -> dict:
-    """Retire saved states for exact return once nothing can load them and the owner's window has passed (#2712, #3797).
+def prune_worked_copies(root, retention_days=None, *, now=None, should_stop=None) -> dict:
+    """Retire only owed saved states (#2712, #3797); _seed alone walks the history.
 
-    A wait, a pause or a dead attempt saves its loop's whole state so the same work can return exactly. Every loader
-    of these files refuses a terminal row, so once the work is over nothing of it reads them; what they held is in the
-    work's model-call records. The work list is the ``worked_copies`` obligation rows (a task write puts one,
-    ``_seed`` once the history's), so a pass costs the owed tasks, never a walk of every folder. A finished work's file
-    goes when its task's row is settled, no child result is still being promoted into it, the owner's retention days
-    have passed since the work ended (``_work_end``, else the obligation row's ``settled_at``: when the host first wrote
-    it settled; the row's ``drive_retention_at`` only lets a pass skip a task still inside them), no queued or running
-    task may still load it (``_lent_sources``), the task is proven over, its call records exist (else the record would
-    name an address that is not there) and the owner did not keep it (``owner_keep.gate``). A work that goes on keeps
-    its current points; an earlier saved state of it goes the owner's days after recorded facts proved it dead
-    (``_prune_running``). A line in ``source_handles/retired_copies.jsonl`` says what it was first. A row goes, if
-    unchanged since the pass read it, once its folder holds no saved state."""
+    A finished task's age runs from its recorded end, else its first settled write. The queue, child promotion and
+    live ownership still hold it, as do Keep, an uncertain pack listing or no verified local request. The custody
+    gate rechecks before removing; _retire syncs the line first. _prune_running applies the earlier-state rules.
+    Stop leaves unprocessed obligations and the last complete hold counts alone; completed removals stand.
+    """
     from ouroboros.maintenance_retirement import JOB
     from ouroboros.owner_keep import gate
     from ouroboros.retention import age_cutoff, keep_until
@@ -581,9 +611,10 @@ def prune_worked_copies(root, retention_days=None, *, now=None) -> dict:
                 "SELECT task_id, status, drive_retention_at, has_pending_promotion, write_seq FROM tasks "
                 "WHERE task_id IN (SELECT value FROM json_each(?))", (json.dumps(owed[start:start + 400]),))})
     base = root / "task_results" / "artifacts"
-    done, rewrite = [], {}
+    done, rewrite, stopped = [], {}, False
     for task_id in owed:
         try:
+            _check_stop(should_stop)
             folder = base / task_id
             found = worked_copies_in(folder) if folder.is_dir() and not folder.is_symlink() else []  # listed before facts
             status, recorded, promoting, seq = rows.get(task_id, (None, None, None, None))
@@ -592,7 +623,8 @@ def prune_worked_copies(root, retention_days=None, *, now=None) -> dict:
                 continue
             if status not in SETTLED_STATUSES:
                 left, facts = _prune_running(root, task_id, found, observed.get(task_id) or {}, promoting, days=days,
-                                             stamp=stamp, cutoff=cutoff, hold=hold, wait=wait, report=report)
+                                             stamp=stamp, cutoff=cutoff, hold=hold, wait=wait, report=report,
+                                             should_stop=should_stop)
                 if not left:
                     done.append(task_id)
                 elif facts != observed.get(task_id):
@@ -608,7 +640,7 @@ def prune_worked_copies(root, retention_days=None, *, now=None) -> dict:
             except (TypeError, ValueError):
                 pass
             try:
-                finished = _work_end(load_task_result(root, task_id, strict=True) or {})
+                finished = _work_end(document := load_task_result(root, task_id, strict=True) or {})
             except Exception:
                 hold("task_result_unreadable", len(found))
                 continue
@@ -620,16 +652,15 @@ def prune_worked_copies(root, retention_days=None, *, now=None) -> dict:
             if finished >= cutoff:
                 wait(finished, len(found))
                 continue
-            lent = _lent_sources(root)  # this task's own look: a publication since the last task is read again
-            if lent is None or task_id in lent:
+            view = _published(root)  # a publication since the last task is read again
+            if view is None or task_id in view["lent"]:
                 hold("lent_to_receiver", len(found))
                 continue
             if not _task_proven_over(task_id, root, lambda task: task_has_live_queue_ownership(root, task)):
                 hold("not_proven_over", len(found))
                 continue
-            sources = _call_records(root, task_id)
-            if not sources:
-                hold("no_call_records", len(found))
+            if isinstance(document.get("owner_keep"), dict):  # a Keep as read holds first; the gate rechecks
+                hold("owner_keep", len(found))
                 continue
             from ouroboros.evidence_packs import packed_handle_packs
 
@@ -637,7 +668,12 @@ def prune_worked_copies(root, retention_days=None, *, now=None) -> dict:
             if packed is None:  # a listing an unreadable sidecar left partial: "not kept" would be unproven
                 hold("packs_unknown", len(found))
                 continue
-            recorded_lines = {(line.get("name"), line.get("bytes"), line.get("saved_ns")) for line in retired_lines(root, task_id)}
+            request = _call_records(root, task_id, should_stop=should_stop)  # after the cheaper holds
+            _check_stop(should_stop)
+            if not request:
+                hold("store_busy" if request is None else "no_call_records", len(found))
+                continue
+            recorded_lines = _recorded(root, task_id)
             left = 0
             with gate(root, task_id, timeout_sec=0) as why:
                 if not why:  # under the custody lock a promotion or reopening published meanwhile is seen
@@ -649,6 +685,7 @@ def prune_worked_copies(root, retention_days=None, *, now=None) -> dict:
                     hold(why, len(found))
                     continue
                 for path, kind, info in found:
+                    _check_stop(should_stop)
                     try:
                         if not _same_file(path, info):  # written or replaced while the facts were read
                             hold("changed", 1)
@@ -656,7 +693,7 @@ def prune_worked_copies(root, retention_days=None, *, now=None) -> dict:
                             continue
                         in_pack = [packed[path.name]] if path.parent.name == "context_checkpoints" and path.name in packed else []
                         _retire(root, path, kind, info, task_id=task_id, status=str(status), when={"finished_at": _iso(finished)},
-                                days=days, sources=sources, recorded=recorded_lines, packed=in_pack)
+                                days=days, request=request, recorded=recorded_lines, packed=in_pack)
                     except FileNotFoundError:
                         continue
                     except (OSError, sqlite3.Error, ValueError):  # sharing violation, refused unlink, or container error: retry next pass
@@ -668,6 +705,9 @@ def prune_worked_copies(root, retention_days=None, *, now=None) -> dict:
                     report["removed_bytes"] += getattr(info, "st_blocks", 0) * 512 or info.st_size
             if not left:
                 done.append(task_id)
+        except _RetirementStopped:
+            stopped = True
+            break
         except (OSError, sqlite3.Error, ValueError):
             report["errors"] += 1
     if done or rewrite:
@@ -678,21 +718,21 @@ def prune_worked_copies(root, retention_days=None, *, now=None) -> dict:
             for task_id, facts in rewrite.items():  # a running work's dates; a write meanwhile keeps its own row
                 if txn.get_row(WORKED_COPIES, task_id) == observed.get(task_id):
                     txn.put_row(WORKED_COPIES, task_id, facts)
-    maintenance_jobs.record_pass(root, SAVED_STATES_JOB, {
-        "released": report["removed"], "errors": ["OSError"] * report["errors"],
-        "holds": [{"class": reason, "count": count, "example": examples.get(reason, "")}
-                  for reason, count in sorted(report["held"].items())]})
+    if stopped:
+        report["stopped"] = True
+    else:
+        maintenance_jobs.record_pass(root, SAVED_STATES_JOB, {
+            "released": report["removed"], "errors": ["OSError"] * report["errors"],
+            "holds": [{"class": reason, "count": count, "example": examples.get(reason, "")}
+                      for reason, count in sorted(report["held"].items())]})
     return report
 
 
-def _prune_running(root, task_id, found, row, promoting, *, days, stamp, cutoff, hold, wait, report) -> tuple:
-    """One unfinished work's saved states (#3797): ``(names still there, its row's facts)``. Its current points are no
-    candidates (``_held_by_row``), nor is a file no recorded fact proves dead (``_dead``; never a file's time). A proven
-    one waits the owner's days from when a write superseded it (``superseded``) or a pass first proved it (``proven``,
-    kept in the row), then goes unless the published queue is not fresh or may still relay it (``lent_to_receiver``),
-    a child result is being promoted, the call records are missing or the owner keeps the work. Under the custody lock
-    the row and the queue are read again and every rule applied again before the line and the unlink; no ``write_seq``
-    compare, as a running work's row is written all the time."""
+def _prune_running(root, task_id, found, row, promoting, *, days, stamp, cutoff, hold, wait, report, should_stop) -> tuple:
+    """Return remaining names and their dates. A current or unproven point is never a candidate (#3797).
+    Age starts at supersession or first proof, not file time. Under custody re-read the queue and task; a running
+    row changes routinely, so there is no write_seq compare. Keep, promotion, pack and request proofs still apply.
+    """
     from ouroboros.evidence_packs import packed_handle_packs
     from ouroboros.owner_keep import gate
     from ouroboros.task_results import load_task_result
@@ -736,16 +776,21 @@ def _prune_running(root, task_id, found, row, promoting, *, days, stamp, cutoff,
     free = [item for item in candidates if not _carried(item[0].name, view, task_id, attempt, folder)]
     if len(free) < len(candidates):
         hold("lent_to_receiver", len(candidates) - len(free))
-    sources = _call_records(root, task_id) if free else []
-    if free and not sources:
-        hold("no_call_records", len(free))
-    if not sources:
+    if not free:
+        return facts()
+    if isinstance(document.get("owner_keep"), dict):  # a Keep as read holds first; the gate rechecks
+        hold("owner_keep", len(free))
         return facts()
     packed = packed_handle_packs(root, task_id, complete=True, include_container=False)
     if packed is None:  # a pack listing an unreadable sidecar left partial: "not kept" would be unproven
         hold("packs_unknown", len(free))
         return facts()
-    recorded = {(line.get("name"), line.get("bytes"), line.get("saved_ns")) for line in retired_lines(root, task_id)}
+    request = _call_records(root, task_id, should_stop=should_stop)
+    _check_stop(should_stop)
+    if not request:
+        hold("store_busy" if request is None else "no_call_records", len(free))
+        return facts()
+    recorded = _recorded(root, task_id)
     with gate(root, task_id, timeout_sec=0) as why:
         if not why:  # the row, its promotion and the queue as of now: every rule again
             try:
@@ -763,6 +808,7 @@ def _prune_running(root, task_id, found, row, promoting, *, days, stamp, cutoff,
             return facts()
         view, attempt, continues = _queue_view(root), _number(document.get("task_attempt")), _continues_from(document, folder)
         for path, kind, info in free:
+            _check_stop(should_stop)
             if view is None or task_id in view["others"] or _carried(path.name, view, task_id, attempt, folder):
                 hold("lent_to_receiver", 1)
                 continue
@@ -775,7 +821,7 @@ def _prune_running(root, task_id, found, row, promoting, *, days, stamp, cutoff,
                 in_pack = [packed[path.name]] if path.parent.name == "context_checkpoints" and path.name in packed else []
                 _retire(root, path, kind, info, task_id=task_id, status=str(document.get("status")), days=days,
                         when={anchor[0]: _iso(anchor[1]), "basis": basis, "continues_from": continues},
-                        sources=sources, recorded=recorded, packed=in_pack)
+                        request=request, recorded=recorded, packed=in_pack)
             except FileNotFoundError:
                 names.discard(path.name)
                 continue
@@ -823,14 +869,9 @@ def _wait_attempt(path: pathlib.Path, task_id: str):
 
 
 def _dead(path: pathlib.Path, kind: str, document: dict, superseded: dict, task_id: str, folder: pathlib.Path) -> str:
-    """The recorded fact that proves an unfinished work can never load this saved state again (the record's ``basis``),
-    ``""`` while none does: a write superseded the pointer that named it; an owner wait saved by an attempt older than
-    the row's, or by the row's attempt while that attempt is parked on another wait or held by a settled live pause
-    (only the work's own loop parks or pauses it, so no park of it is in flight); a pause the row no longer names,
-    unless a restart conversion to that name may still land (``budget-pause-sleep-<wait>`` while that sleep waits, an
-    ``owner-pause`` copy while an owner-pause park waits); a retired rolling file or a rolling file of an earlier attempt; a frozen point of an
-    earlier attempt once the row's attempt has its own rolling file (``working_checkpoint._carry_recovery`` relays only
-    while that file is absent)."""
+    """The receipt's basis, or '' while no fact proves this state dead (PERSISTENCE). Only the owning loop parks or
+    pauses, so a settled park on another source rules out a late park on this one. Restart conversions can still land;
+    ``working_checkpoint._carry_recovery`` can still relay until the current rolling file exists."""
     from ouroboros.budget_pause import LIVE_PAUSE_STATES, STATE_PAUSED, STATE_RESUME_GRANTED
 
     if path.name in superseded:

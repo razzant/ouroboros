@@ -1114,8 +1114,8 @@ def _publish_settlement(entry: ActiveReviewAttempt, slot: Any, actor: Any, facts
                 and (entry.released_early or (entry.pause_before_launch and (late or entry.detached or entry.timed_out))))
         )
         plan_wave: Dict[str, Any] = {}
-        if entry.released_early and entry.wave_key in _RELEASED_WAVES:
-            roster = _RELEASED_WAVES[entry.wave_key]
+        if entry.released_early and (roster := _RELEASED_WAVES.get(entry.wave_key)) and (
+                roster.get("operations", {}).get(slot.slot_id, entry.operation_id) == entry.operation_id):
             slot_id = str(getattr(slot, "slot_id", "") or "")
             # A worker that ended without a terminal answer leaves an operation whose
             # outcome is unknown: the wave still wakes its task, but the seat is
@@ -1260,26 +1260,25 @@ def review_dispatch_plan(request: Any, slots: List[Any], usage_ctx: Any) -> Dict
     return plan
 
 
-def run_custodied_review_slots(*, request: Any, slots: List[Any], usage_ctx: Any, **custody: Any) -> List[Any]:
-    """Bind the panel's own operation (wait, controls, lifetime) before any window or send.
-
-    A slot whose operation could not be retained before its send is refused at
-    $0; a slot another live worker owns, or a settled one, still runs as before.
-    """
+def run_custodied_review_slots(*, request: Any, slots: List[Any], usage_ctx: Any,
+                              reserved_operations: Optional[Dict[str, str]] = None, **custody: Any) -> List[Any]:
+    """Bind wait, controls and lifetime before sends; retained refusals at $0 leave other seats running."""
     from ouroboros.review_wave import review_wave_scope
 
+    if reserved_operations is None:  # legacy surfaces reserve on their call view
+        maps = getattr(usage_ctx, "_review_reserved_operations", None)
+        table = maps.get(str(getattr(request, "surface", "") or "")) if isinstance(maps, dict) else None
+        reserved_operations = table if isinstance(table, dict) else {}
+    drain_args = dict(request=request, usage_ctx=usage_ctx, reserved_operations=reserved_operations, **custody)
     with review_wave_scope(), review_operation_scope(request=request, slots=slots, usage_ctx=usage_ctx,
-                                task_id=str(custody.get("task_id") or "")) as binding:
-        # A refused row names the operation its caller reserved for it (the commit's
-        # write-ahead roster), so reconciliation reads a $0 refusal, never lost custody.
-        refused = [custody["error_actor"](slot, binding.refused[str(slot.slot_id)], str(_slot_record(
-            usage_ctx, "_review_reserved_operations", request, str(slot.slot_id)) or ""), "not_dispatched")
+                                reserved_operations=reserved_operations, task_id=str(custody.get("task_id") or "")) as binding:
+        if not binding.refused:
+            return _run_custodied_review_slots(slots=slots, **drain_args)
+        refused = [custody["error_actor"](slot, binding.refused[str(slot.slot_id)],
+                                          str(reserved_operations.get(str(slot.slot_id)) or ""), "not_dispatched")
                    for slot in slots if str(slot.slot_id) in binding.refused]
         runnable = [slot for slot in slots if str(slot.slot_id) not in binding.refused]
-        if not refused:
-            return _run_custodied_review_slots(request=request, slots=slots, usage_ctx=usage_ctx, **custody)
-        actors = refused + (_run_custodied_review_slots(request=request, slots=runnable, usage_ctx=usage_ctx,
-                                                        **custody) if runnable else [])
+        actors = refused + (_run_custodied_review_slots(slots=runnable, **drain_args) if runnable else [])
         order = {str(slot.slot_id): index for index, slot in enumerate(slots)}
         return sorted(actors, key=lambda actor: order.get(str(actor.slot_id), len(order)))
 
@@ -1329,6 +1328,7 @@ def _run_custodied_review_slots(
     request: Any,
     slots: List[Any],
     usage_ctx: Any,
+    reserved_operations: Dict[str, str],
     task_id: str,
     usage_meta: Dict[str, Any],
     review_usage_scope: Any,
@@ -1366,7 +1366,7 @@ def _run_custodied_review_slots(
         from ouroboros.review_dispatch import review_operation_binding
         def binding_matches(binding, operation):
             return not binding or {k: v for k, v in binding.items() if k != "pending_invocation_id"} == review_operation_binding(request, slot, operation)
-        reserved_operation_id = str(_slot_record(usage_ctx, "_review_reserved_operations", request, slot_id) or "")
+        reserved_operation_id = str(reserved_operations.get(slot_id) or "")
         window = _logical_timeout(slot, request, usage_meta)
         opened_at = monotonic_now(slot_id)
         set_slot_window(slot_id, window, opened_at)
@@ -1582,13 +1582,13 @@ def _run_custodied_review_slots(
         actors, detached = wave.collect(request, slot_entries, slot_deadlines, immediate_actors, result_queue,
                                         clock=monotonic_now, operation=operation, detaches=author_detaches)
         drain_deadline = getattr(request, "drain_deadline", None)
-        returned_ids = {str(getattr(actor, "slot_id", "") or "") for actor in actors}
-        released_ids = wave.release_roster(request, slots, slot_entries, returned_ids, slot_deadlines,
+        returned = {str(getattr(actor, "slot_id", "") or ""): actor for actor in actors}
+        released_ids = wave.release_roster(request, slots, slot_entries, returned, slot_deadlines,
                                            monotonic_now) if drain_deadline is not None else set()
         wait_operation = operation or wave.continuation_wait
         for slot in slots:
             slot_id = str(getattr(slot, "slot_id", "") or "")
-            if slot_id in returned_ids:
+            if slot_id in returned:
                 continue
             entry = slot_entries.get(slot_id)
             # Report the host window selected at opening, capacity admission or rejoin.

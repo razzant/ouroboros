@@ -507,7 +507,7 @@ def test_a_failed_copy_leaves_an_honest_empty_pointer(tmp_path, monkeypatch):
     def refuse(*_args, **_kwargs):
         raise OSError("Too many open files")
 
-    monkeypatch.setattr("ouroboros.observability.preserve_salvaged_output", refuse)
+    monkeypatch.setattr("ouroboros.observability.preserve_undelivered_output", refuse)
     tid = "root-no-copy"
     event = {"type": "send_message", "chat_id": 9, "task_id": tid, "text": "lost",
              "delivery_id": td.delivery_id_for(tid, "lost")}

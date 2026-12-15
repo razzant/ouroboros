@@ -196,7 +196,7 @@ def test_consumed_grant_without_new_working_source_is_never_reexecuted(tmp_path,
     spent = budget_pause.budget_pause_row(tmp_path, "dead")
     assert spent["state"] == budget_pause.STATE_RESUMED and spent["grant"]["consumed_at"]
     if source == "absent":
-        wc.discard(tmp_path, "dead")
+        wc.discard(tmp_path, "dead", ctx.task_attempt)
     else:
         # The rolling file still names the part. Only its first two bytes survived in the task's call container.
         from ouroboros import task_source_store as tss

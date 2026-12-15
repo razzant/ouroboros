@@ -456,13 +456,11 @@ def call_inventory_custodied(parent: Path, child: Path, task_id: str,
     Compare that cheap revision here; scanning and copying calls remains off the
     completion path. The no-live custody check owns whether GC may proceed.
     """
-    from ouroboros.task_custody import attempt_basis, fence_publication, publication_fence, task_custody_lock
+    from ouroboros.task_custody import _calls_revision, attempt_basis, fence_publication, publication_fence, task_custody_lock
     from ouroboros.task_results import write_task_result
 
-    directory = child / "observability" / "calls" / task_id
-    try:
-        revision = directory.stat().st_mtime_ns
-    except FileNotFoundError:
+    revision = _calls_revision(child, task_id)
+    if revision is None:
         return True
     promotion = current.get("child_ref_promotion") or {}
     if promotion.get("call_inventory_preserved") is True and promotion.get("call_inventory_mtime_ns") == revision:

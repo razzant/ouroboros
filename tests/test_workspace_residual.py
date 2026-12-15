@@ -579,14 +579,20 @@ def test_saved_state_retirement_replay_no_unbound_and_no_false_sources_sqlite(tm
     vpath = folder / ref["path"]
     info = tsv.ContainerEntryStat(size=len(payload), mtime_ns=time.time_ns(),
                                   rel_path=ref["path"], sha256=ref["sha256"], container_path=tss.container_path_for_task(data, tid))
+    call = observability.persist_call(data, task_id=tid, call_id="llm_1_request", call_type="llm_request",
+                                      payload={"messages": [{"role": "user", "content": "fixture"}]})
+    request = Path(call["manifest_ref"]["path"]).relative_to(data).as_posix()
     # First retirement writes JSONL line and retires row in sources.sqlite; packed=[] because .xz doesn't hold it.
     ssr._retire(data, vpath, "owner-wait", info, task_id=tid, status="completed",
-                when={"finished_at": "2026-01-01T00:00:00+00:00"}, days=7, sources=["call1"], recorded=set(), packed=[])
+                when={"finished_at": "2026-01-01T00:00:00+00:00"}, days=7, request=request, recorded=set(), packed=[])
+    [line] = ssr.retired_lines(data, tid)
+    assert line["verified_request"] == request
     assert "sources.sqlite" not in ssr.retired_message(data, tid, vpath.name)
-    # Replay with key already in recorded does not raise UnboundLocalError.
-    recorded = {(vpath.name, info.st_size, info.st_mtime_ns)}
+    # Replay syncs the recorded generation without adding another retirement line.
     ssr._retire(data, vpath, "owner-wait", info, task_id=tid, status="completed",
-                when={"finished_at": "2026-01-01T00:00:00+00:00"}, days=7, sources=["call1"], recorded=recorded, packed=[])
+                when={"finished_at": "2026-01-01T00:00:00+00:00"}, days=7, request=request,
+                recorded=ssr._recorded(data, tid), packed=[])
+    assert ssr.retired_lines(data, tid) == [line]
 
 
 def test_backslash_branch_seat_retirement_and_custody_safety(tmp_path, monkeypatch):
@@ -637,8 +643,11 @@ def test_backslash_branch_seat_retirement_and_custody_safety(tmp_path, monkeypat
     loose_dup.parent.mkdir(parents=True, exist_ok=True)
     loose_dup.write_bytes(b'{"dup":1}')
     lst = loose_dup.lstat()
+    call = observability.persist_call(data, task_id="t-dup", call_id="llm_1_request", call_type="llm_request",
+                                      payload={"messages": [{"role": "user", "content": "fixture"}]})
+    request = Path(call["manifest_ref"]["path"]).relative_to(data).as_posix()
     ssr._retire(data, loose_dup, "owner-wait", lst, task_id="t-dup", status="completed",
-                when={"finished_at": "2026-01-01T00:00:00+00:00"}, days=7, sources=["call1"], recorded=set(), packed=[])
+                when={"finished_at": "2026-01-01T00:00:00+00:00"}, days=7, request=request, recorded=set(), packed=[])
     assert not loose_dup.exists() and tss.get_source_bytes(data, "t-dup", ref_dup["path"]) is None
 
     # 6. try_adopt_unadopted_drive returns "deferred" on StoreBusy or stop.

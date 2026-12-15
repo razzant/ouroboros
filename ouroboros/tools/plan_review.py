@@ -321,15 +321,19 @@ def _handle_plan_task(ctx: ToolContext, **params) -> str:
         plan_ask._reference(ctx, task_id, record, state_root)
     effect = "write+ask" if (writes and asks) else "ask" if asks else "write" if writes else "read"
     ask_record = ""
+    deferred: set = set()
     if prepared is not None:
-        record, ask_record = plan_ask.dispatch_ask(ctx, prepared, revision=latest, state_root=state_root, task_id=task_id)
+        record, ask_record = plan_ask.dispatch_ask(ctx, prepared, revision=latest, state_root=state_root, task_id=task_id,
+                                                   deferred=deferred)
+        record = plan_ask.settlement_view(record, deferred)
         notes.append(_ask_summary(prepared, record, ask_record))
     if effect == "read":
         try:
-            record = plan_ask.collect_pending(ctx, record, state_root=state_root, task_id=task_id)
+            record = plan_ask.collect_pending(ctx, record, state_root=state_root, task_id=task_id, deferred=deferred)
             legacy = collect_legacy_contributions(ctx, legacy, state_root=state_root, task_id=task_id)
         except Exception:
             log.warning("plan_task read: pending seats could not be collected", exc_info=True)
+        record = plan_ask.settlement_view(record, deferred)
     return _publish(ctx, record, effect=effect, notes=notes, legacy=legacy, legacy_error=legacy_error,
                     ask_id=prepared.ask_id if prepared is not None else None, ask_record=ask_record)
 
@@ -353,7 +357,7 @@ def _continue(ctx: ToolContext, record: Mapping[str, Any], selections: Any, *, s
                        "Read plan_task before deciding on another ask.")
     ask_id, ask_record = outcome["ask_id"], outcome["record_id"]
     by_seat = {p["seat_id"]: p for p in _own_ask(outcome["record"], ask_id, ask_record).get("participants") or ()}
-    unknown, awaiting, refused = [], [], []
+    unknown, awaiting, refused, deferred, live = [], [], [], [], []
     for item in outcome["continued"]:
         participant = by_seat.get(item["seat_id"], {})
         if participant.get("operation_id") != item["operation_id"]:
@@ -365,16 +369,24 @@ def _continue(ctx: ToolContext, record: Mapping[str, Any], selections: Any, *, s
             continue
         elif not participant or (participant.get("status") == "pending" and participant.get("unresolved")):
             unknown.append(item["seat_id"])
+        elif participant.get("settlement_deferred"):
+            deferred.append(item["seat_id"])
         elif plan_record.awaits_dispatch(participant):
             awaiting.append(item["seat_id"])
         elif participant.get("status") == "not_dispatched":
             refused.append(item["seat_id"])
+        elif participant.get("status") == "pending":
+            live.append(item["seat_id"])
     names = ", ".join(f"{item['seat_id']} as {item['operation_id']}" + (" (rejoined)" if item["rejoined"] else "")
                       for item in outcome["continued"] if not (item["window_spent"] or item["not_sent"]
-                                                               or item["seat_id"] in unknown + awaiting + refused))
+                                                               or item["seat_id"] in unknown + awaiting + refused + deferred))
     spent = ", ".join(item["seat_id"] for item in outcome["continued"] if item["window_spent"])
     unsent = ", ".join(item["seat_id"] for item in outcome["continued"] if item["not_sent"] and item["seat_id"] not in refused)
-    notes = [f"Continued in ask {outcome['ask_id']}: {names}. Same ask, revision and seat; the reply arrives in your mailbox."] if names else []
+    notes = [f"Continued in ask {ask_id}: {names}. Same ask, revision and seat."] if names else []
+    if live:
+        notes.append(f"Still working: {', '.join(live)}. The reply arrives in your mailbox.")
+    if deferred:
+        notes.append(_deferred_summary(deferred))
     notes += [f"Not sent in ask {outcome['ask_id']}: {spent}. The original review window ended first; no reply will arrive."] if spent else []
     notes += [f"Not sent in ask {outcome['ask_id']}: {unsent}. Its start was recorded by a call that never sent it; continue it "
               "again from the offer below to start it within what remains of the original window."] if unsent else []
@@ -418,6 +430,11 @@ def _own_ask(record: Mapping[str, Any], ask_id: str, record_id: str) -> Dict[str
                  and str(row.get("record_id") or "") == record_id), {})
 
 
+def _deferred_summary(seats: List[str]) -> str:
+    return (f"Returned; Plan settlement deferred: {', '.join(seats)}. "
+            "Read plan_task() to collect the saved outcome at $0; do not send it again.")
+
+
 def _ask_summary(prepared: Any, record: Mapping[str, Any], record_id: str) -> str:
     ask = _own_ask(record, prepared.ask_id, record_id)
     if not ask:
@@ -443,7 +460,9 @@ def _ask_summary(prepared: Any, record: Mapping[str, Any], record_id: str) -> st
                 ("not_attached", "not attached"), ("unknown", "not recorded")) if counts[state]])
             + "; the ask below lists each locator and every reason.")
     unknown = [p for p in rows if p.get("status") == "pending" and p.get("unresolved")]
-    running = [p["seat_id"] for p in sent if p.get("status") == "pending"]
+    running = [p["seat_id"] for p in sent if p.get("status") == "pending" and not p.get("settlement_deferred")]
+    if deferred := [p["seat_id"] for p in rows if p.get("settlement_deferred")]:
+        lines.append(_deferred_summary(deferred))
     if unknown:
         lines.append(f"Dispatch outcome unknown for {', '.join(p['seat_id'] for p in unknown)} ({unknown[0].get('error')}): "
                      "a reply may still arrive through custody; a new ask to them may pay twice.")
@@ -562,6 +581,8 @@ def render_record(record: Mapping[str, Any], decision: Mapping[str, Any], legacy
                        + "; a reply may still arrive, and a new ask to it may pay twice")
             elif p.get("awaits_dispatch"):
                 tag = "pending — dispatch not confirmed"
+            elif p.get("settlement_deferred"):
+                tag = "returned — settlement deferred; plan_task() collects at $0"
             tag += p.get("earlier_report_hint") or ""
             parts.append(f"{plan_reply_name(p)}{'' if p.get('owner_marked') else ' [added]'}: {tag}{_room_facts(p)}")
         lines.append(f"- ask {ask['ask_id']} on {plan_record.ask_subject(ask['revision'])}"
@@ -630,7 +651,7 @@ def render_record(record: Mapping[str, Any], decision: Mapping[str, Any], legacy
     elif status == "objections_open":
         lines.append("Open objections are disclosed in your final answer; nothing holds it.")
     elif status == "awaiting":
-        lines.append(f"Answers still on their way for ask(s) {', '.join(decision.get('pending_asks') or view['pending_asks'])}; silence never holds."
+        lines.append(f"Plan replies not yet linked for ask(s) {', '.join(decision.get('pending_asks') or view['pending_asks'])}; silence never holds."
                      + (f" The dispatch outcome of ask(s) {', '.join(decision['unknown_outcome'])} is unknown: the substrate held the "
                         "seats when the host lost track, so a reply may still arrive and a new ask to them may pay twice."
                         if decision.get("unknown_outcome") else ""))
@@ -663,6 +684,8 @@ def _publish(ctx: ToolContext, record: Mapping[str, Any], *, effect: str, notes:
         "plan_open_objections": len(decision.get("open_objections") or []),
         "plan_pending_asks": len(decision.get("pending_asks") or []),
     }
+    if deferred := sum(bool(p.get("settlement_deferred")) for a in record.get("asks") or () for p in a.get("participants") or ()):
+        meta["plan_settlement_deferred"] = deferred  # a known physical return and an unlinked reply are different facts
     if ask_id is not None:
         ask = _own_ask(record, ask_id, ask_record)
         # A rejoined choice concerns only its selected operations, not other seats of the same ask.

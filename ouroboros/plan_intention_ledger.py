@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 import logging
 import pathlib
+import re
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional
 
 from ouroboros.tools.plan_review_runtime import slot_retrieves
@@ -135,24 +137,115 @@ def write_intention_record(ctx: Any, prepared: PreparedAsk, facts_by_seat: Mappi
     return delivery_refs
 
 
-def settle_ledger_seat(state_root: pathlib.Path, task_id: str, record_id: str, seat_id: str, facts: Mapping[str, Any],
-                       raw_text: str = "") -> Optional[Dict[str, Any]]:
-    """Revise one seat of the ask's ledger record with its settlement; retain the raw reply."""
-    from ouroboros import review_ledger as ledger
+class PlanReplySourceUnavailable(OSError):
+    """A reply source could not be retained or read; a free collection remains possible."""
 
-    reply_ref = (ledger.retain_text_source(state_root, task_id, record_id=record_id, seat_id=seat_id, role="response",
-                                           part=INTENTION_SURFACE, text=raw_text) if raw_text else None)
+
+def _reply_source_write_failed(exc: Exception) -> None:
+    from ouroboros.evidence_packs import evidence_read_contended
+    from ouroboros.store import StoreBusy
+
+    if evidence_read_contended(exc) or evidence_read_contended(exc.__cause__):  # a busy SQLite write arrives as EIO
+        raise StoreBusy("the reply's first source write is contended", reason="contention") from exc
+    raise PlanReplySourceUnavailable(f"the reply could not be retained ({type(exc).__name__})") from exc
+
+
+def _producer_source_id(task_id: str, record_id: str, seat_id: str, operation: str) -> str:
+    # Checkpoint filenames are bounded and normalized: hash the full coordinates before that normalization.
+    key = sha256(json.dumps([task_id, record_id, seat_id, operation]).encode()).hexdigest()
+    return f"plan-original-{key}"
+
+
+def persist_plan_producer(write, root, request, actor, **kwargs):
+    """Before publishing a masked Plan outcome, keep the exact advice as its one private reply source."""
+    from ouroboros.artifacts import store_actor_source_bytes
+    from ouroboros.store import StoreBusy
+
+    record_id = (request.reconciliation_identity or {}).get("plan_record_id")
+    if request.surface != "plan_review" or not record_id or actor.status != "ok" or not actor.raw_text:
+        return write(root, **kwargs)
+    source_id = _producer_source_id(request.task_id, record_id, actor.slot_id, actor.operation_id)
+
+    def before_manifest(redacted):
+        if not any(rule.path == "$.message.content" for rule in redacted.records):
+            return {}
+        stamp = getattr(actor, "_plan_original", None)
+        if stamp is None:
+            args = dict(category="context_checkpoints", source_id=source_id, extension="txt", data=actor.raw_text.encode("utf-8"))
+            try:
+                ref = store_actor_source_bytes(root, request.task_id, **args)
+            except OSError as exc:
+                try:
+                    _reply_source_write_failed(exc)
+                except StoreBusy:
+                    ref = store_actor_source_bytes(root, request.task_id, **args, loose=True, fsync=True)
+            stamp = actor._plan_original = {"sha256": ref["sha256"], "size": ref["size"], "chars": len(actor.raw_text)}
+        return {"plan_original": stamp}  # only measured facts in the call manifest, never a private source pointer
+
+    response = write(root, finalize_manifest=before_manifest, **kwargs)
+    return {**response, **({"plan_original": stamp} if (stamp := getattr(actor, "_plan_original", None)) else {})}
+
+
+def producer_answer(root, task_id, record_id, seat_id, operation, row) -> tuple[dict, str]:
+    """Resolve the original from its validated producer receipt, at exactly this Plan operation's address."""
+    from ouroboros.artifacts import actor_source_reference
+    from ouroboros.review_ledger import read_source
+
+    receipt = row["response_ref"]
+    stamp = receipt["plan_original"]
+    if (not isinstance(stamp, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(stamp.get("sha256") or ""))
+            or any(type(stamp.get(k)) is not int or stamp[k] <= 0 for k in ("size", "chars"))):
+        raise ValueError("Invalid original Plan reply measurement")
+    source = {"task_id": task_id, "seat_id": seat_id, "role": "response", "part": INTENTION_SURFACE,
+              "status": "retained", "chars": stamp["chars"], "ref": actor_source_reference(
+                  category="context_checkpoints", source_id=_producer_source_id(task_id, record_id, seat_id, operation),
+                  data=b"", extension="txt", measured=stamp)}
+    text = read_source(root, task_id, source).decode("utf-8") if receipt.get("producer_projection") else str(row.get("text") or "")
+    if len(text) != stamp["chars"] or sha256(text.encode("utf-8")).hexdigest() != stamp["sha256"]:
+        raise ValueError("Original Plan reply measurement mismatch")
+    return source, text
+
+
+def settle_ledger_seat(state_root: pathlib.Path, task_id: str, record_id: str, seat_id: str, facts: Mapping[str, Any],
+                       raw_text: str = "", *, reply_ref: Optional[Dict[str, Any]] = None,
+                       masked_producer: bool = False, producer_assignment: Any = None) -> Optional[Dict[str, Any]]:
+    """Preserve the reply before settling it. A masked producer cannot replace it at collection time:
+    only for that case use the same private source's loose placement if its container is busy."""
+    from ouroboros import review_ledger as ledger
+    from ouroboros.store import StoreBusy
+
+    if reply_ref is None and raw_text:
+        args = dict(record_id=record_id, seat_id=seat_id, role="response", part=INTENTION_SURFACE,
+                    text=raw_text, on_error=_reply_source_write_failed)
+        try:
+            reply_ref = ledger.retain_text_source(state_root, task_id, **args)
+        except StoreBusy:
+            if not masked_producer:
+                raise
+            reply_ref = ledger.retain_text_source(state_root, task_id, **args, loose=True)
 
     def _mutate(payload: Dict[str, Any]) -> Dict[str, Any]:
+        if producer_assignment is not None:
+            ask, participant = producer_assignment
+            subject = payload.get("subject") or {}
+            if ((payload.get("record_id"), payload.get("task_id"), payload.get("surface"), payload.get("review_wave_id"),
+                 subject.get("plan_ask"), subject.get("plan_revision")) != (
+                    record_id, task_id, INTENTION_SURFACE, ask.get("retry_key"), ask.get("ask_id"), ask.get("revision"))):
+                raise ledger.RecordUnchanged()  # a mismatched record cannot expose this operation's private source
         rows = [dict(r) for r in payload.get("rows") or []]
         for seat in rows:
             if str(seat.get("seat_id") or "") != seat_id:
                 continue
             before = dict(seat)
             operation = str(facts.get("operation_id") or "")
+            if producer_assignment is not None and (not _same_assignment(participant, seat)
+                                                     or seat.get("operation_id") not in (None, "", operation)):
+                raise ledger.RecordUnchanged()
             if seat.get("superseded_operation_ids") and operation != seat.get("operation_id"):
                 raise ledger.RecordUnchanged()  # a seat an explicit continuation reopened takes only its successor's facts
             status = _LEDGER_STATUS.get(facts.get("status"), "pending")
+            if status != "responded" and seat.get("status") == "responded" and operation == str(seat.get("operation_id") or ""):
+                raise ledger.RecordUnchanged()  # an accepted reply wins over a concurrent, weaker observation
             if (status == "pending" or facts.get("continuation_return_lost")) and seat.get("status") != "pending":
                 raise ledger.RecordUnchanged()  # a same-operation terminal can win while the caller loses its return
             usd = facts.get("cost", seat.get("usd"))
@@ -177,6 +270,9 @@ def settle_ledger_seat(state_root: pathlib.Path, task_id: str, record_id: str, s
             seat["intention"] = {"objections": [o.get("id") for o in (facts.get("reply") or {}).get("objections") or []],
                                  "withdrawn": [w.get("id") for w in (facts.get("reply") or {}).get("withdrawn") or []],
                                  "parse_error": str(facts.get("parse_error") or ""), "error": str(facts.get("error") or "")}
+            if status == "not_dispatched":
+                seat["intention"].update({key: facts[key] for key in ("transport_status", "reset_at", "http_status")
+                                          if facts.get(key)})
             refs = [reply_ref] if reply_ref is not None else []
             refs.extend({"role": f"observability_{role}", "part": INTENTION_SURFACE, "seat_id": seat_id,
                          "status": "observability", "ref": ref} for role in ("prompt", "response")
@@ -200,6 +296,88 @@ def settle_ledger_seat(state_root: pathlib.Path, task_id: str, record_id: str, s
     except Exception:
         log.warning("intention ledger record %s could not be revised for %s", record_id, seat_id, exc_info=True)
     return reply_ref
+
+
+def recorded_intention_seats(root: Any, task_id: str, ask: Mapping[str, Any]) -> Dict[str, dict]:
+    """The original ask's current ledger seats, read once by address, not by ask number or history search."""
+    from ouroboros.review_ledger import load_record
+
+    record_id, retry_key = ask.get("record_id"), ask.get("retry_key")
+    if not record_id or not retry_key:
+        return {}
+    record = load_record(root, record_id) or {}
+    subject = record.get("subject")
+    if ((record.get("record_id"), record.get("task_id"), record.get("surface"), record.get("review_wave_id"))
+            != (record_id, task_id, INTENTION_SURFACE, retry_key) or not isinstance(subject, dict)
+            or (subject.get("plan_ask"), subject.get("plan_revision")) != (ask.get("ask_id"), ask.get("revision"))):
+        return {}
+    rows = record.get("rows")
+    if not isinstance(rows, list):
+        return {}
+    seats = {row["seat_id"]: row for row in rows if isinstance(row, dict) and isinstance(row.get("seat_id"), str)}
+    return seats if len(seats) == len(rows) else {}
+
+
+def _same_assignment(participant: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
+    request, slot = row.get("requested"), participant.get("slot")
+    return (isinstance(request, dict) and isinstance(slot, dict) and row.get("seat_id") == participant.get("seat_id")
+            and all(request.get(k) == slot.get(k) for k in ("route", "model", "subagent_id", "session_target",
+                                                         "effort", "processing_preference"))
+            and request.get("profile") == slot.get("session_profile"))
+
+
+def recorded_answer(root: Any, task_id: str, participant: Mapping[str, Any], row: Mapping[str, Any]) -> tuple[dict, str] | None:
+    """Read a matched original response when the observability projection masked it.
+
+    A reopened seat's former responses are historical evidence, not this operation's reply.
+    An unreadable current source raises, rather than letting a projection replace accepted evidence.
+    """
+    from ouroboros.review_ledger import read_source
+
+    operation, seat_id = participant.get("operation_id"), participant.get("seat_id")
+    if not operation or row.get("operation_id") != operation or row.get("status") not in {"responded", "parse_failure"}:
+        return None
+    if not _same_assignment(participant, row) or any(operation in (value.get("superseded_operation_ids") or ())
+                                                     for value in (participant, row)):
+        raise ValueError("The saved intention answer belongs to a different assignment")
+    for source in reversed(row.get("source_refs") or []):
+        if (isinstance(source, dict) and (source.get("task_id"), source.get("seat_id"), source.get("role"),
+             source.get("part"), source.get("status")) == (task_id, seat_id, "response", INTENTION_SURFACE, "retained")):
+            text = read_source(root, task_id, source).decode("utf-8")
+            if len(text) == source.get("chars"):
+                return source, text
+            break
+    raise ValueError("The saved intention answer has no matching retained response")
+
+
+def can_recover_initial_refusal(participant: Mapping[str, Any]) -> bool:
+    """A bound or continued seat is never recovered by the initial-refusal lookup."""
+    binding = participant.get("recovery_binding") or {}
+    return isinstance(binding, dict) and not (binding.get("pending_invocation_id") or any(
+        participant.get(key) for key in ("superseded_operation_ids", "pending_invocation_id", "delegated_run_id")))
+
+
+def recorded_refusal_facts(participant: Mapping[str, Any], row: Mapping[str, Any]) -> dict:
+    """Link the typed refusal for this initial assignment; a reserved address and synthetic error alone prove nothing."""
+    intention = row.get("intention")
+    operation = str(participant.get("operation_id") or "")
+    if (row.get("status") != "not_dispatched" or row.get("operation_state") != "not_dispatched"
+            or not can_recover_initial_refusal(participant) or row.get("superseded_operation_ids") or row.get("usage_ref")
+            or not _same_assignment(participant, row) or not isinstance(intention, dict)
+            or not isinstance(error := intention.get("error"), str) or not error
+            or (operation and operation != row.get("operation_id"))):
+        return {}
+    sources = row.get("source_refs")
+    refs = {r["role"]: r.get("ref") for r in (sources if isinstance(sources, list) else []) if isinstance(r, dict)
+            and r.get("seat_id") == participant.get("seat_id") and r.get("part") == INTENTION_SURFACE
+            and r.get("role") in ("observability_prompt", "observability_response")}
+    return {"operation_id": str(row.get("operation_id") or ""), "operation_state": "not_dispatched",
+            "status": "not_dispatched", "dispatched": False, "late_result_pending": False, "unresolved": False,
+            "error": error, "not_dispatched_reason": error, "cost": row.get("usd"),
+            **{key: row[key] for key in ("failure_code", "reported_cause", "failure_details") if key in row},
+            **{key: intention[key] for key in ("transport_status", "reset_at", "http_status") if key in intention},
+            **{f"{role}_ref": refs[f"observability_{role}"] for role in ("prompt", "response")
+               if isinstance(refs.get(f"observability_{role}"), dict)}}
 
 
 def plan_roster_rows(ask):
