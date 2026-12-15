@@ -154,6 +154,8 @@ class FakeBridge:
 
 
 class FakeNative:
+    _AX = object
+
     def __init__(self, window_want, refusal=None):
         self.window_want, self.refusal, self.resolved = window_want, refusal, []
 
@@ -208,6 +210,7 @@ def feed(bridge, status="complete", size=(30, 20), **kwargs):
     ({"app": "Editor"}, "window is required"),
     ({"app": "Editor", "window": "  "}, "window is required"),
     ({"app": "Editor", "window": True}, "window must be a window_id or an exact title"),
+    ({"app": "Editor", "window": 7, "input": 1}, "input must be a boolean"),
     ({"app": "Editor", "window": 7, "max_width": 4000}, "unknown argument"),
 ])
 def test_begin_arguments_refuse_before_anything_is_resolved(stream, raw, error):
@@ -259,15 +262,15 @@ def test_a_stream_is_never_larger_than_a_default_screenshot_and_never_enlarged(s
     ((7, 600, 1, -1), None),
 ])
 def test_only_a_numeric_host_time_becomes_seconds(stream, cmtime, seconds):
-    assert stream._seconds(cmtime) == seconds
-    assert (stream.numeric_time(cmtime) is None) == (seconds is None and cmtime[3] == 0)  # the epoch is the host rule
+    assert stream.frames._seconds(cmtime) == seconds
+    assert (stream.frames.numeric_time(cmtime) is None) == (seconds is None and cmtime[3] == 0)  # the epoch is the host rule
 
 
 def test_a_display_time_that_is_no_host_time_is_not_used(stream):
     """What ``read_sample`` hands on for such a time is None: the report is then timed by its arrival, and says so."""
     clock = _Clock()
-    store = stream.FrameStore(clock)
-    store.accept("complete", display_s=stream._seconds((0, 0, 1 | 16, 0)), buffer="image", width=1, height=1)
+    store = stream.frames.FrameStore(clock)
+    store.accept("complete", display_s=stream.frames._seconds((0, 0, 1 | 16, 0)), buffer="image", width=1, height=1)
     clock.now += 0.5
     _held, facts = store.snapshot()
     assert (facts["frame_time_basis"], facts["frame_age_ms"]) == ("received", 500.0)
@@ -275,10 +278,10 @@ def test_a_display_time_that_is_no_host_time_is_not_used(stream):
 
 @pytest.mark.parametrize("status", ["idle", "suspended", "stopped"])
 def test_native_zero_time_on_nonimage_report_is_received_time(stream, status):
-    bridge = object.__new__(stream.StreamBridge)
+    bridge = object.__new__(stream.frames.StreamBridge)
     bridge.quartz = object()
     bridge._keys = {key: key for key in ("SCStreamFrameInfoStatus", "SCStreamFrameInfoDisplayTime")}
-    code = next(code for code, name in stream.FRAME_STATUS.items() if name == status)
+    code = next(code for code, name in stream.frames.FRAME_STATUS.items() if name == status)
     bridge._cm = {
         "CMSampleBufferIsValid": lambda sample: True,
         "CMSampleBufferGetSampleAttachmentsArray": lambda sample, create: [
@@ -294,8 +297,9 @@ def test_native_zero_time_on_nonimage_report_is_received_time(stream, status):
 
 def test_only_an_image_advances_seq_and_idle_is_separate_evidence(stream):
     clock = _Clock()
-    store = stream.FrameStore(clock)
-    assert store.snapshot() == (None, {"state": "live", "seq": 0, "stream": {"reports": {}}})
+    store = stream.frames.FrameStore(clock)
+    assert store.snapshot() == (None, {"state": "live", "seq": 0, "discards": 0, "mapping_epoch": 0,
+                                      "stream": {"reports": {}}})
     assert store.accept("complete", display_s=99.5, buffer="first", width=30, height=20)
     clock.now += 2.0
     assert store.accept("idle", display_s=101.9)
@@ -316,7 +320,7 @@ def test_only_an_image_advances_seq_and_idle_is_separate_evidence(stream):
     ("complete", {"rejected": "pixel_format:0x20"}, "pixel_format:0x20"), ("complete", {"rejected": "no_image"}, "no_image"),
 ])
 def test_a_report_that_the_image_is_no_longer_the_window_drops_it(stream, status, extra, named):
-    store = stream.FrameStore(_Clock())
+    store = stream.frames.FrameStore(_Clock())
     store.accept("complete", buffer="held", width=1, height=1)
     store.accept(status, **extra)
     held, facts = store.snapshot()
@@ -329,7 +333,7 @@ def test_a_report_that_the_image_is_no_longer_the_window_drops_it(stream, status
 
 
 def test_an_ended_store_takes_nothing_again_and_its_first_end_stands(stream):
-    store = stream.FrameStore(_Clock())
+    store = stream.frames.FrameStore(_Clock())
     store.accept("complete", buffer="held", width=1, height=1)
     assert store.end("user_stopped", by="stream", code=-3817, domain="D") is True
     assert store.end("released", by="session") is False
@@ -342,12 +346,12 @@ def test_an_ended_store_takes_nothing_again_and_its_first_end_stands(stream):
 
 def test_the_streams_own_end_after_the_sessions_is_kept_and_reopens_nothing(stream):
     clock = _Clock()
-    store = stream.FrameStore(clock)
+    store = stream.frames.FrameStore(clock)
     store.accept("complete", buffer="held", width=1, height=1)
     assert store.end("window_gone", by="session") is True
     clock.now += 0.5
-    stream._Feed(None, store).ended(_Error(-3817, "stopped by the user"))
-    stream._Feed(None, store).ended(_Error(-3821, "stopped by the system"))  # the first stands
+    stream.frames._Feed(None, store).ended(_Error(-3817, "stopped by the user"))
+    stream.frames._Feed(None, store).ended(_Error(-3821, "stopped by the system"))  # the first stands
     assert store.accept("complete", buffer="late", width=1, height=1) is False
     clock.now += 0.25
     held, facts = store.snapshot()
@@ -358,8 +362,8 @@ def test_the_streams_own_end_after_the_sessions_is_kept_and_reopens_nothing(stre
 
 
 def test_foreign_error_code_does_not_attribute_a_native_stop_to_the_user(stream):
-    store = stream.FrameStore(_Clock())
-    stream._Feed(None, store).ended(_Error(-3817, domain="OtherDomain"))
+    store = stream.frames.FrameStore(_Clock())
+    stream.frames._Feed(None, store).ended(_Error(-3817, domain="OtherDomain"))
     assert store.stop["by"] == "stream" and store.stop["reason"] == "stream_error"
     assert (store.stop["domain"], store.stop["code"]) == ("OtherDomain", -3817)
 
@@ -383,9 +387,9 @@ class _Reader:
 def test_a_sample_that_cannot_be_read_drops_the_held_frame(stream):
     """An unread callback may have been a new image: the old one is not served as the window any more."""
     clock = _Clock()
-    store = stream.FrameStore(clock)
+    store = stream.frames.FrameStore(clock)
     image = {"status": "complete", "buffer": "image", "width": 1, "height": 1}
-    feed = stream._Feed(_Reader([image, None, ValueError("attachment unreadable"), image, {"status": "invalid_sample"}]), store)
+    feed = stream.frames._Feed(_Reader([image, None, ValueError("attachment unreadable"), image, {"status": "invalid_sample"}]), store)
     feed.sample("sample", 0)
     feed.sample("sample", 1)  # no screen sample: nothing changes
     assert store.snapshot()[0]["buffer"] == "image"
@@ -410,8 +414,8 @@ def test_a_failing_clock_still_drops_the_frame_and_still_ends_the_store(stream):
         if broken:
             raise RuntimeError("the host-time clock gave no numeric time")
         return 100.0
-    store = stream.FrameStore(clock)
-    feed = stream._Feed(_Reader([{"status": "complete", "buffer": "image", "width": 1, "height": 1}, {"status": "idle"}]), store)
+    store = stream.frames.FrameStore(clock)
+    feed = stream.frames._Feed(_Reader([{"status": "complete", "buffer": "image", "width": 1, "height": 1}, {"status": "idle"}]), store)
     feed.sample("sample", 0)
     broken.append(True)
     feed.sample("sample", 0)  # accept needs the clock for a report without a display time: it fails
@@ -425,7 +429,7 @@ def test_a_failing_clock_still_drops_the_frame_and_still_ends_the_store(stream):
 
 
 def test_a_wait_ends_on_a_newer_frame_from_another_thread_or_on_the_end(stream):
-    store = stream.FrameStore(lambda: 0.0)
+    store = stream.frames.FrameStore(lambda: 0.0)
     store.accept("complete", buffer="one", width=1, height=1)
     threading.Timer(0.05, lambda: store.accept("complete", buffer="two", width=1, height=1)).start()
     store.wait(1, time.monotonic() + 10, pump=lambda seconds: None)
@@ -456,10 +460,12 @@ def test_begin_selects_one_window_once_and_starts_one_bounded_stream(desk):
 
 def test_a_held_session_refuses_another_begin(desk):
     sessions, bridge, _clock = desk()
-    assert begin(sessions)["ok"] is True
+    original = begin(sessions)
+    assert original['ok'] is True
     again = begin(sessions, window=8)
     assert again["reason"] == "session_exists"
-    assert again["session"] == {"window": {"window_id": 7, "pid": 11, "title_at_begin": "Editor"}, "app": "Editor"}
+    assert again['session'] == {'window': {'window_id': 7, 'pid': 11, 'title_at_begin': 'Editor'}, 'app': 'Editor',
+                                'session_id': original['session_id'], 'app_id': 'e'}
     assert len(bridge.stores) == 1
 
 
@@ -905,7 +911,7 @@ def _stops(bridge):
 
 def _stream_ends(stream, bridge, code, text):
     """The sink's ``stream:didStopWithError:`` for the newest store, through the real ``_Feed``."""
-    return lambda: stream._Feed(bridge, bridge.stores[-1]).ended(_Error(code, text))
+    return lambda: stream.frames._Feed(bridge, bridge.stores[-1]).ended(_Error(code, text))
 
 
 def test_a_gone_window_with_an_unanswered_stop_stays_unconfirmed_until_release(desk):

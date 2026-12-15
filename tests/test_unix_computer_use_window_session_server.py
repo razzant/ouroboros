@@ -38,13 +38,17 @@ def stream():
 # --- the MCP server ----------------------------------------------------------------------------------------------
 
 
-def test_the_tools_are_three_and_listing_them_needs_nothing_native(server):
-    assert [tool["name"] for tool in server.TOOLS] == ["begin", "frame", "release"]
+def test_the_tools_list_without_loading_any_native_code(server):
+    assert [tool["name"] for tool in server.TOOLS] == ["begin", "frame", "act", "click", "release", "window_tree", "computer_execute"]
     begin_schema = server.TOOLS[0]["inputSchema"]
     assert begin_schema["required"] == ["app", "window"] and begin_schema["additionalProperties"] is False
     assert begin_schema["properties"]["window"]["type"] == ["integer", "string"]
     assert set(server.TOOLS[1]["inputSchema"]["properties"]) == {"after_seq", "wait_ms"}
-    assert server.TOOLS[2]["inputSchema"] == {"type": "object", "additionalProperties": False, "properties": {}}
+    assert server.TOOLS[4]["inputSchema"] == {"type": "object", "additionalProperties": False, "properties": {}}
+    act_schema = server.TOOLS[2]["inputSchema"]
+    assert act_schema["required"] == ["do", "select"] and act_schema["additionalProperties"] is False
+    assert act_schema["properties"]["do"]["enum"] == ["press", "set_value"]
+    assert "window" not in act_schema["properties"]["select"]["properties"], "the session acts on its own window"
 
 
 _IDLE = textwrap.dedent("""
@@ -74,7 +78,7 @@ def test_a_server_that_only_lists_idles_or_refuses_loads_nothing_native(tmp_path
 
 def test_dispatch_names_an_unknown_tool_and_contains_a_failure(server):
     class Broken:
-        def frame(self, raw):
+        def frame(self, raw, cancelled):
             raise RuntimeError("boom")
 
         def release(self, raw):
@@ -83,6 +87,23 @@ def test_dispatch_names_an_unknown_tool_and_contains_a_failure(server):
     facts, png = server.dispatch(Broken(), "frame", {})
     assert png is None and facts == {"ok": False, "reason": "server_error", "error": "RuntimeError: boom"}
     assert server.dispatch(Broken(), "release", None)[0]["released"] is False
+
+
+def test_act_and_click_see_their_own_calls_cancellation(server):
+    seen = []
+
+    class Acting:
+        def act(self, raw, cancelled):
+            seen.append(("act", raw, cancelled()))
+            return {"ok": True}, None
+
+        def click(self, raw, cancelled):
+            seen.append(("click", raw, cancelled()))
+            return {"ok": True}, None
+
+    server.dispatch(Acting(), "act", {"do": "press"}, lambda: True)
+    server.dispatch(Acting(), "click", {"x": 1}, lambda: False)
+    assert seen == [("act", {"do": "press"}, True), ("click", {"x": 1}, False)]
 
 
 def test_calls_run_on_the_thread_that_serves_them_in_order(server):
@@ -103,6 +124,10 @@ def test_calls_run_on_the_thread_that_serves_them_in_order(server):
     worker.join(5)
     assert answers == [0, 1, 2] and [index for index, _thread in ran] == [0, 1, 2]
     assert {thread for _index, thread in ran} == {threading.get_ident()}
+    # After close nothing runs, whatever the tool (begin, frame and release too): the answer claims no input.
+    facts, png = main_thread.call(lambda: ran.append("late"))
+    assert png is None and "late" not in ran
+    assert facts == {"ok": False, "reason": "cancelled", "dispatch": "not_sent", "error": "The call ended before it ran."}
 
 
 def test_a_jobless_moment_runs_the_idle_look_and_jobs_keep_priority(server):
@@ -158,7 +183,8 @@ def test_a_result_is_one_json_object_and_an_image_only_when_the_facts_say_so(ser
                "release": ({"ok": False, "reason": "stop_unconfirmed", "error": "x", "image": True}, png)}
     seen = []
 
-    def call(name, arguments):
+    def call(name, arguments, cancelled):
+        assert not cancelled.is_set()
         seen.append((name, arguments))
         return answers[name]
 
@@ -169,7 +195,7 @@ def test_a_result_is_one_json_object_and_an_image_only_when_the_facts_say_so(ser
                             (("frame", {"after_seq": 2}), ("begin", {"app": "Editor", "window": 7}), ("release", {}))]
 
     listed, (frame, begun, released) = anyio.run(talk)
-    assert [tool.name for tool in listed.tools] == ["begin", "frame", "release"]
+    assert [tool.name for tool in listed.tools] == ["begin", "frame", "act", "click", "release", "window_tree", "computer_execute"]
     assert seen[0] == ("frame", {"after_seq": 2}) and seen[1] == ("begin", {"app": "Editor", "window": 7})
     assert frame.isError is False and [part.type for part in frame.content] == ["text", "image"]
     assert json.loads(frame.content[0].text) == answers["frame"][0] and frame.structuredContent is None
@@ -217,7 +243,7 @@ def test_the_server_process_lists_refuses_and_ends_with_its_stdin(tmp_path):
                                            "clientInfo": {"name": "test", "version": "0"}})
         assert hello["serverInfo"]["name"] == SERVER_ID and "capture-only" in hello["instructions"].lower()
         server.send("notifications/initialized", notify=True)
-        assert [tool["name"] for tool in server.send("tools/list")["tools"]] == ["begin", "frame", "release"]
+        assert [tool["name"] for tool in server.send("tools/list")["tools"]] == ["begin", "frame", "act", "click", "release", "window_tree", "computer_execute"]
         result, facts = server.tool("frame", {"wait_ms": 5000})  # no session: answered at once, nothing waited for
         assert result["isError"] is True and facts["reason"] == "no_session" and len(result["content"]) == 1
         result, facts = server.tool("release", {})
@@ -238,6 +264,60 @@ def test_the_server_process_lists_refuses_and_ends_with_its_stdin(tmp_path):
             server.proc.wait(timeout=30)
 
 
+_EOF_STREAM = textwrap.dedent("""
+    from pathlib import Path
+    import time
+
+    class WindowSessions:
+        def click(self, args, cancelled):
+            Path("active").touch()
+            end = time.monotonic() + 4
+            while not cancelled() and time.monotonic() < end:
+                time.sleep(0.01)
+            if cancelled():
+                Path("cancelled").touch()
+            else:
+                Path("sent").touch()
+            return {"ok": False}, None
+
+        def shutdown(self):
+            Path("stopped").touch()
+""")
+
+
+def test_stdin_eof_signals_the_active_click_before_the_sdk_has_joined_it(tmp_path):
+    entry = tmp_path / "window_session_server.py"
+    entry.write_bytes((SKILL / entry.name).read_bytes())
+    for sibling in ('window_program.py',):
+        (tmp_path / sibling).write_bytes((SKILL / sibling).read_bytes())
+    (tmp_path / "macos_stream.py").write_text(_EOF_STREAM)
+    proc = subprocess.Popen([sys.executable, "-I", "-B", str(entry)], cwd=tmp_path,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        messages = [
+            {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                                                          "clientInfo": {"name": "test", "version": "0"}}},
+            {"method": "notifications/initialized"},
+            {"id": 2, "method": "tools/call", "params": {"name": "click", "arguments": {}}},
+        ]
+        proc.stdin.write("".join(json.dumps({"jsonrpc": "2.0", **m}) + "\n" for m in messages))
+        proc.stdin.flush()
+        deadline = time.monotonic() + 15
+        while not (tmp_path / "active").exists() and time.monotonic() < deadline and proc.poll() is None:
+            time.sleep(0.01)
+        assert (tmp_path / "active").exists()
+        proc.stdin.close()
+        assert proc.wait(timeout=5) == 0, proc.stderr.read()
+        assert (tmp_path / "cancelled").exists() and (tmp_path / "stopped").exists()
+        assert not (tmp_path / "sent").exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        proc.stdout.close()
+        proc.stderr.close()
+
+
 _RAISING_STREAM = textwrap.dedent("""
     import atexit, sys
     atexit.register(lambda: sys.stderr.write("INTERPRETER-TEARDOWN\\n"))  # os._exit skips it
@@ -254,6 +334,8 @@ def test_a_shutdown_that_raises_still_exits_without_interpreter_teardown(tmp_pat
     """The server's own exit is chosen whatever its end raised: a framework callback must not meet a finalizing
     interpreter. The real server file runs beside a stand-in ``macos_stream.py`` whose shutdown raises."""
     (tmp_path / "window_session_server.py").write_bytes((SKILL / "window_session_server.py").read_bytes())
+    for sibling in ('window_program.py',):
+        (tmp_path / sibling).write_bytes((SKILL / sibling).read_bytes())
     (tmp_path / "macos_stream.py").write_text(_RAISING_STREAM.format(error=error), encoding="utf-8")
     done = subprocess.run([sys.executable, "-I", "-B", str(tmp_path / "window_session_server.py")], input="",
                           capture_output=True, text=True, timeout=60, cwd=str(tmp_path))
@@ -273,7 +355,7 @@ def test_the_manifest_declares_the_server_for_a_task_session():
     frontmatter = yaml.safe_load(source.split("---", 2)[1])
     assert [server["id"] for server in frontmatter["optional_mcp_servers"]] == [SERVER_ID]
     manifest = parse_skill_manifest_text(source)
-    assert manifest.mcp_servers == [{"id": SERVER_ID, "title": "Local Mac window capture (requires begin)",
+    assert manifest.mcp_servers == [{"id": SERVER_ID, "title": "Local Mac window capture and optional Accessibility actions",
                                      "runtime": "agent_python", "entry": "window_session_server.py",
                                      "task_session": True, "browser_policy": False}]
     assert entry_problem(SKILL, "window_session_server.py") == ""
@@ -290,26 +372,26 @@ _REAL_STREAM = textwrap.dedent("""
     out = {"imports_before_load": sorted(name for name in ("objc", "Quartz", "Foundation") if name in sys.modules)}
     import objc, Quartz
     from Foundation import NSBundle, NSError, NSInvocation, NSNumber, NSOperationQueue
-    bridge = stream.StreamBridge()
+    bridge = stream.frames.StreamBridge()
     out["load"] = bridge.load()
     if out["load"]:
         print(json.dumps(out)); sys.exit(0)
-    out["handlers"] = stream.capture.registered_handler_problem(bridge.classes, {**stream.capture.HANDLERS, **stream.STREAM_HANDLERS})
+    out["handlers"] = stream.capture.registered_handler_problem(bridge.classes, {**stream.capture.HANDLERS, **stream.frames.STREAM_HANDLERS})
     out["applied"] = bridge.stream_configuration(640, 400)[1]
     make, mach = {}, {}
-    objc.loadBundleFunctions(NSBundle.bundleWithPath_(stream._CM_PATH), make, [
-        ("CMVideoFormatDescriptionCreateForImageBuffer", b"i^{__CFAllocator=}" + stream._PB + b"^@", "",
+    objc.loadBundleFunctions(NSBundle.bundleWithPath_(stream.frames._CM_PATH), make, [
+        ("CMVideoFormatDescriptionCreateForImageBuffer", b"i^{__CFAllocator=}" + stream.frames._PB + b"^@", "",
          {"arguments": {2: {"type_modifier": b"o", "already_cfretained": True}}}),
-        ("CMSampleBufferCreateReadyWithImageBuffer", b"i^{__CFAllocator=}" + stream._PB + b"@^{?=" + stream._CMTIME * 3 + b"}^" + stream._SB, "",
+        ("CMSampleBufferCreateReadyWithImageBuffer", b"i^{__CFAllocator=}" + stream.frames._PB + b"@^{?=" + stream.frames._CMTIME * 3 + b"}^" + stream.frames._SB, "",
          {"arguments": {3: {"type_modifier": b"n"}, 4: {"type_modifier": b"o", "already_cfretained": True}}})])
     objc.loadBundleFunctions(None, mach, [("mach_absolute_time", b"Q")])
-    objc.loadBundleFunctions(NSBundle.bundleWithPath_(stream._CM_PATH), make, [("CMSampleBufferInvalidate", b"i" + stream._SB)])
+    objc.loadBundleFunctions(NSBundle.bundleWithPath_(stream.frames._CM_PATH), make, [("CMSampleBufferInvalidate", b"i" + stream.frames._SB)])
     cm, keys = bridge._cm, bridge._keys
     special = {}  # CoreMedia's own times that are no number, and its zero
     names = ("kCMTimeInvalid", "kCMTimeIndefinite", "kCMTimePositiveInfinity", "kCMTimeNegativeInfinity", "kCMTimeZero")
-    objc.loadBundleVariables(NSBundle.bundleWithPath_(stream._CM_PATH), special, [(name, stream._CMTIME) for name in names])
-    out["special_times"] = [stream._seconds(tuple(special[name])) for name in names]
-    out["host_times"] = [bridge.host_now() > 0, stream._seconds(tuple(cm["CMClockMakeHostTimeFromSystemUnits"](mach["mach_absolute_time"]()))) > 0]
+    objc.loadBundleVariables(NSBundle.bundleWithPath_(stream.frames._CM_PATH), special, [(name, stream.frames._CMTIME) for name in names])
+    out["special_times"] = [stream.frames._seconds(tuple(special[name])) for name in names]
+    out["host_times"] = [bridge.host_now() > 0, stream.frames._seconds(tuple(cm["CMClockMakeHostTimeFromSystemUnits"](mach["mach_absolute_time"]()))) > 0]
 
     def sample(width, height, rgb, status, fmt=Quartz.kCVPixelFormatType_32BGRA, display=True):
         err, pb = Quartz.CVPixelBufferCreate(None, width, height, fmt, {Quartz.kCVPixelBufferIOSurfacePropertiesKey: {}}, None)
@@ -329,8 +411,8 @@ _REAL_STREAM = textwrap.dedent("""
             row0[keys["SCStreamFrameInfoDisplayTime"]] = NSNumber.numberWithUnsignedLongLong_(mach["mach_absolute_time"]())
         return sb
 
-    store = stream.FrameStore(bridge.host_now)
-    sink = stream._sink_class(objc).alloc().initWithFeed_(stream._Feed(bridge, store))
+    store = stream.frames.FrameStore(bridge.host_now)
+    sink = stream.frames._sink_class(objc).alloc().initWithFeed_(stream.frames._Feed(bridge, store))
     selector = b"stream:didOutputSampleBuffer:ofType:"
     signature = sink.methodSignatureForSelector_(selector)
 
@@ -353,6 +435,7 @@ _REAL_STREAM = textwrap.dedent("""
                    facts["stream"]["reports"], 0 <= facts["frame_age_ms"] < 60000]
     sessions = stream.WindowSessions(bridge_factory=lambda: bridge)
     sessions._bridge = bridge
+    assert bridge.crop_rgb(held['buffer'], (127, 64, 4, 3)) == bytes((200, 10, 20)) * 12
     data = sessions._encode(bridge, held)
     out["png"] = [data[:8].hex(), int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big"), os.listdir(sessions._scratch)]
     from AppKit import NSBitmapImageRep
