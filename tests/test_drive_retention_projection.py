@@ -234,6 +234,103 @@ def test_budget_counts_settlements_only_cursor_wraps_and_stop_defers(tmp_path, k
     assert [row["task_id"] for row in last["pruned"]] == ["a"]
 
 
+@pytest.mark.parametrize("kind", ["headless", "direct"])
+def test_related_wait_is_addressed_without_spending_attempts_and_uses_the_work_end(tmp_path, monkeypatch, kind):
+    from ouroboros import drive_pruning, drive_use
+
+    root = tmp_path / "data"
+    for task in ("a", "b"):
+        _directory, drive, prune = _layout(root, kind, task)
+        write_task_result(root, task, "cancelled", ts=OLD, child_drive_root=str(drive),
+                          parent_task_id="lead", root_task_id="lead", delegation_role="subagent")
+    write_task_result(root, "lead", "running", ts=OLD)
+    rest, verdicts = {}, {}
+    original = drive_use.tree_facts
+    reads = []
+
+    def one_tree(*args, **kwargs):
+        reads.append(args[1])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(drive_use, "tree_facts", one_tree)
+    first = prune(root, retention_days=7, now=NOW, live=lambda _: False, budget=1, rested=verdicts, rest=rest)
+    assert first["cursor"] == "" and first["deferred"] == [] and not verdicts
+    assert {row["task_id"]: row["reason"] for row in first["skipped"]} == {"a": "related_work_active", "b": "related_work_active"}
+    assert reads == ["lead"] and rest["waiting"] == ["a", "b"]
+    write_task_result(root, "lead", "completed", _terminal_observed=True, _terminal_observed_at=YOUNG)
+
+    with monkeypatch.context() as patch:
+        def no_listing(_path):
+            pytest.fail("a change on the related root is served by the addressed wait set")
+
+        patch.setattr(drive_pruning, "_drive_names", no_listing)
+        second = prune(root, retention_days=7, now=NOW, live=lambda _: False, rested=verdicts, rest=rest)
+        assert second["pruned"] == [] and [row["reason"] for row in second["skipped"]] == ["younger_than_retention"] * 2
+        assert rest["youngest"] == NOW
+    third = prune(root, retention_days=7, now=NOW + 8 * 86400, live=lambda _: False, rested=verdicts, rest=rest)
+    assert {row["task_id"] for row in third["pruned"]} == {"a", "b"}
+
+
+def test_one_launch_selection_for_multiple_eligible_moves_and_none_under_queue_guard(tmp_path, monkeypatch):
+    from ouroboros import launch_custody
+
+    root = tmp_path / "data"
+    for task in ("a", "b", "c"):
+        _directory, drive, prune = _layout(root, "direct", task)
+        write_task_result(root, task, "completed", ts=OLD, child_drive_root=str(drive))
+    actual = launch_custody.read_custody
+    guarded, seen = False, []
+
+    @contextlib.contextmanager
+    def guard():
+        nonlocal guarded
+        guarded = True
+        try:
+            yield True
+        finally:
+            guarded = False
+
+    def read(*args, **kwargs):
+        if kwargs.get("watch") is not None:
+            assert not guarded
+            seen.append(args[0].resolve())
+        return actual(*args, **kwargs)
+
+    monkeypatch.setattr(launch_custody, "read_custody", read)
+    report = prune(root, retention_days=0, now=NOW, live=lambda _: False, guard=guard)
+    assert {row["task_id"] for row in report["pruned"]} == {"a", "b", "c"}, report
+    assert seen == [root.resolve()]
+
+
+def test_waiting_drive_rechecks_address_after_capture_debt_closes_without_task_write(tmp_path, monkeypatch):
+    from ouroboros import delegate_custody as custody, drive_pruning
+
+    root = tmp_path / "data"
+    _, drive, prune = _layout(root, "direct", "child")
+    write_task_result(root, "lead", "completed", ts=OLD)
+    write_task_result(root, "child", "completed", ts=OLD, parent_task_id="lead", root_task_id="lead",
+                      child_drive_root=str(drive))
+    run = {"task_id": "lead", "root_task_id": "lead", "run_id": "run-with-debt",
+           "workspace_kind": "directory", "execution_root": str(tmp_path / "capture-workspace")}
+    assert custody.emit(root, custody.STARTED, run)
+    assert custody.emit(root, custody.SETTLED, {**run, "state": "succeeded"})
+    assert custody.emit(root, custody.CAPTURE_JOB_CHANGED, {
+        **run, "expected_id": "", "outcome": {"id": "capture", "state": "pending"}})
+    rest, verdicts = {}, {}
+    kwargs = {"retention_days": 0, "now": NOW, "live": lambda _: False, "rest": rest, "rested": verdicts}
+    first = prune(root, **kwargs)
+    assert first["cursor"] == "" and rest["waiting"] == ["child"] and not verdicts, first
+    assert custody.emit(root, custody.CAPTURE_JOB_CHANGED, {
+        **run, "expected_id": "capture", "outcome": {"id": "capture", "state": "consumed"}})
+
+    def no_listing(_path):
+        pytest.fail("capture settlement needs the parked address, not a layout walk")
+
+    monkeypatch.setattr(drive_pruning, "_drive_names", no_listing)
+    second = prune(root, **kwargs)
+    assert [row["task_id"] for row in second["pruned"]] == ["child"], second
+
+
 def test_stopped_legacy_classification_leaves_null_without_body_reads(tmp_path, monkeypatch):
     root = tmp_path / "data"
     _directory, drive, prune = _layout(root, "direct", "task")

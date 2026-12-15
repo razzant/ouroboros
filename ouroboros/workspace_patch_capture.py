@@ -77,6 +77,43 @@ def _evidence_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
             "files": len(summary.get("files") or []), "gaps": len(summary.get("gaps") or [])}
 
 
+def _capture_file_results(root, base_ref, artifact_dir, file_baseline, output_paths, large_tracked, captured_inputs,
+                          excluded, tracked_excluded, errors, *, tracked):
+    """File-route paths partition here, before ZIP and change rows can name an apply target."""
+    from ouroboros.artifacts import copy_directory_to_task_artifacts
+    from ouroboros.workspace_file_outputs import (
+        capture_file_output_changes, retain_unapplied_file, unapplied_file_artifacts,
+    )
+
+    outputs, retained, changes = [], [], []
+    if errors:
+        return outputs, retained, changes
+    portable, exclusions = [], {row["path"]: row for row in [*excluded, *tracked_excluded]}
+    members = set(output_paths)
+    try:
+        for rel in sorted(members.union(large_tracked, captured_inputs)):
+            if "\\" not in rel:
+                portable.append(rel)
+                continue
+            row = retain_unapplied_file(root, rel, artifact_dir,
+                                        present=rel in members or work_domain.kind(root / rel) != "missing")
+            if rel in exclusions:
+                exclusions[rel].update(row)
+            else:
+                (tracked_excluded if rel in tracked else excluded).append(row)
+            retained.extend({**item, "path": str(artifact_dir / item["name"]), "immutable": True}
+                            for item in unapplied_file_artifacts({"untracked_excluded": [row]}))
+        if selected := [root / rel for rel in portable if rel in members]:
+            outputs = copy_directory_to_task_artifacts(None, root, kind="workspace_file_outputs",
+                                                      artifact_dir=artifact_dir, member_paths=selected)
+        if portable:
+            changes = capture_file_output_changes(root, base_ref, portable, outputs, artifact_dir,
+                                                  file_baseline=file_baseline)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        errors.append({"type": "file_capture_failed", "message": f"{type(exc).__name__}: {exc}"})
+    return outputs, retained, changes
+
+
 def write_workspace_patch_artifacts(
     workspace_root: pathlib.Path,
     artifact_dir: pathlib.Path,
@@ -232,26 +269,10 @@ def write_workspace_patch_artifacts(
                                      "deleted": what == "missing",
                                      "symlink": what == "link",
                                      "link_target": work_domain.readlink(path) if what == "link" else ""})
-    file_outputs: List[Dict[str, Any]] = []
-    if file_output_paths and not errors:
-        from ouroboros.artifacts import copy_directory_to_task_artifacts
-        try:
-            file_outputs = copy_directory_to_task_artifacts(
-                None, root, kind="workspace_file_outputs", artifact_dir=artifact_dir,
-                member_paths=[root / rel for rel in file_output_paths],
-            )
-        except (OSError, ValueError) as exc:
-            errors.append({"type": "file_capture_failed", "message": f"{type(exc).__name__}: {exc}"})
-    file_changes: List[Dict[str, Any]] = []
-    if (file_output_paths or large_tracked or captured_inputs) and not errors:
-        from ouroboros.workspace_file_outputs import capture_file_output_changes
-        try:
-            file_changes = capture_file_output_changes(
-                root, base_ref, [*file_output_paths, *large_tracked, *captured_inputs], file_outputs, artifact_dir,
-                file_baseline=file_baseline,
-            )
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            errors.append({"type": "file_capture_failed", "message": f"{type(exc).__name__}: {exc}"})
+    file_outputs, retained_files, file_changes = _capture_file_results(
+        root, base_ref, artifact_dir, file_baseline, file_output_paths, large_tracked, captured_inputs,
+        excluded, tracked_excluded, errors, tracked=changed_tracked,
+    )
     total_size = 0
     with patch_path.open("wb") as fh:
         if not errors:
@@ -357,7 +378,7 @@ def write_workspace_patch_artifacts(
     if total_size:  # Failure and file-only results have no text patch.
         artifacts.insert(0, {"kind": "workspace_patch", "name": patch_path.name, "path": str(patch_path),
                              "size": total_size, "sha256": digest, "workspace_root": str(root)})
-    return [*artifacts, *file_outputs], manifest
+    return [*artifacts, *file_outputs, *retained_files], manifest
 
 
 def _declared_scratch(artifact_dir: pathlib.Path, root: pathlib.Path) -> Tuple[Dict[str, str], Dict[str, str]]:

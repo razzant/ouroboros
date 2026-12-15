@@ -409,7 +409,7 @@ def _drive_settlement(tmp_path) -> None:
     """A settled task's drive moves under Q (``task_settlement_interlock``, Phase B of ``settle_child_drive``)."""
     from ouroboros import task_custody
     from supervisor.queue_transitions import task_settlement_interlock
-    from tests.test_child_drive_settlement import TASK, _cancelled_with_capture, not_live
+    from tests._child_drive_fixtures import TASK, _cancelled_with_capture, not_live
 
     tmp_path.mkdir(parents=True)
     data, drive, _record = _cancelled_with_capture(tmp_path)
@@ -419,6 +419,40 @@ def _drive_settlement(tmp_path) -> None:
     assert task_custody.settle_child_drive(data, TASK, drive, live=not_live,
                                            guard=task_settlement_interlock)["status"] == "removed"
     assert tss.get_source_bytes(data, TASK, "workspace_residual/q.json") == b'{"q":1}'
+
+
+def test_drive_settlement_opens_zero_wait_write_barrier_before_move(tmp_path, monkeypatch):
+    """Audit the direct barrier site as well as the ordinary inventory's read wrappers."""
+    import contextlib
+
+    from ouroboros import store, task_custody
+
+    settlement = tmp_path / "settlement"
+    data = (settlement / "data").resolve()
+    layout = data / "state" / "headless_tasks"
+    actual_open, actual_move = task_custody.open_store, os.replace
+    steps = []
+
+    @contextlib.contextmanager
+    def open_store(root, **options):
+        assert queue._queue_lock._is_owned() and root == data
+        assert options == {"write": True, "wait_sec": 0, "barrier": True}
+        assert store.bounded_wait(store.STORE_WAIT_SEC) == 0
+        with actual_open(root, **options) as txn:
+            steps.append("barrier")
+            yield txn
+        steps.append("released")
+
+    def move(source, destination):
+        if pathlib.Path(source).parent == layout:
+            assert queue._queue_lock._is_owned() and steps == ["barrier"]
+            steps.append("move")
+        return actual_move(source, destination)
+
+    monkeypatch.setattr(task_custody, "open_store", open_store)
+    monkeypatch.setattr(os, "replace", move)
+    _drive_settlement(settlement)
+    assert steps == ["barrier", "move", "released"]
 
 
 def test_quiet_schedule_pass_touches_no_files_or_store_under_q(tmp_path, monkeypatch, audited, store_seams):

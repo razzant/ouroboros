@@ -477,8 +477,10 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
                 deliberate_terminal=deliberate_terminal,
                 **({"owner_stop": owner_stop} if owner_stop else {}),
             ))
+        attempted = {row.run_id for row in runs if owed(row)}
         for record in owed_starts:
-            outcomes.extend(resolve_owed_start(drive_root, gateway, record, deliberate_terminal=deliberate_terminal))
+            outcomes.extend(resolve_owed_start(drive_root, gateway, record, deliberate_terminal=deliberate_terminal,
+                                               attempted=attempted))
         for record in [] if retained else (pending or []):
             may_read, may_replay = _read_admitted(), _replay_admitted()  # rechecked at dispatch: a stop defers the rest
             if not (may_read or may_replay):

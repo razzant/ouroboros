@@ -442,6 +442,26 @@ def tree_requests(txn, tree: str, *also: str, refused: bool = False) -> list:
     return rows
 
 
+def tree_has_pending_request(txn, addresses) -> bool:
+    """A lock-bound existence check, using the same root-or-task projection as ``tree_requests``."""
+    keys = json.dumps(sorted(addresses))
+    current = int(txn.meta("schema_version") or VERSION) >= VERSION
+    if current and txn.conn.execute(
+            "SELECT 1 FROM obligations INDEXED BY custody_request_root "
+            "WHERE set_name IN ('custody_open','custody_refused') AND set_name='custody_open' "
+            "AND request_root_task_id IN (SELECT value FROM json_each(?)) LIMIT 1", (keys,)).fetchone():
+        return True
+    # Old writers leave the index key NULL. Project the two address fields in
+    # SQLite; never decode a request body just to check the last move gate.
+    source = (f"obligations INDEXED BY custody_request_underived WHERE {REQUEST_UNDERIVED} AND "
+              if current else "obligations WHERE ")
+    return txn.conn.execute(
+        f"SELECT 1 FROM {source}set_name='custody_open' AND "
+        "COALESCE(NULLIF(json_extract(facts, '$.request.root_task_id'), ''), "
+        "json_extract(facts, '$.request.task_id')) IN (SELECT value FROM json_each(?)) LIMIT 1", (keys,)
+    ).fetchone() is not None
+
+
 def _recovered_start_root(row) -> str:
     """The tree an underived row's body-kept fence addresses, or "" when the row holds none.
     Mirrors the derived-column predicate: the fence must be closed and its active

@@ -73,9 +73,9 @@ def test_vision_query_with_timeout_returns_without_waiting_for_hung_worker(monke
             seen["expired"] = exc
             raise
 
-    def kill(proc):
+    def kill(proc, **how):
         kills.append(proc.poll())  # None: the child was still running when the timeout's kill began
-        original_kill(proc)
+        return original_kill(proc, **how)
 
     def run(argv, **kwargs):
         seen.update(forwarded=kwargs["timeout"], ipc=pathlib.Path(argv[-1]).parent)

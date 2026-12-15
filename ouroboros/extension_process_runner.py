@@ -12,7 +12,7 @@ invocation before typing the result.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 import asyncio
 import base64
@@ -39,11 +39,11 @@ from ouroboros.provider_models import MODEL_PROVIDER_CREDENTIAL_KEYS
 from ouroboros.platform_layer import (
     merge_hidden_kwargs, posix_signal_name, subprocess_new_group_kwargs,
 )
+from ouroboros.process_containment import seconds_left
 from ouroboros.skill_loader import find_skill, grant_status_for_skill, skill_state_dir
 from ouroboros.tools.process_facts import publish_process_facts
 from ouroboros.tools.registry import ToolContext
-from ouroboros.tools.shell import _kill_process_group
-from ouroboros.tools.shell_process import contained_popen, retire_tracked, tracked_start
+from ouroboros.tools.shell_process import _kill_process_group, contained_popen, retire_tracked, tracked_start
 from ouroboros.tools.skill_exec import PYTHON_STDIO_ENCODING, _scrub_env
 from ouroboros.usage_accounting import current_usage_scope, record_unmetered_external_dispatch
 from ouroboros.utils import sanitize_tool_result_for_log
@@ -510,9 +510,8 @@ def _publish_child_facts(
     into that call's ``result_meta``. Before this, an extension child's death
     was legible only as prose in the error text — the dispatcher stamped typed
     CODES (EXTENSION_TIMEOUT / EXTENSION_ERROR) but never an exit code or a
-    signal. A host kill is published with the code the child had at the moment
-    of the kill (often absent, since the reap happens in the caller's finally),
-    plus the kill facts, which is the whole truth on Windows too.
+    signal. The host bit records an acknowledged termination request; the root's
+    exit code is a separate observation and may still be absent.
     """
     try:
         facts = publish_process_facts(
@@ -587,6 +586,18 @@ def _child_process(
                 pass
             raise
     child_started_ts = time.monotonic()
+    requested = stop_by = None
+
+    def stop_child() -> bool:
+        nonlocal requested, stop_by
+        if requested is None:
+            stop_by = time.monotonic() + EXTENSION_CHILD_CLEANUP_GRACE_SEC
+            requested = False  # a request that raised must not open another grace in finally
+            requested = _kill_process_group(proc, deadline=stop_by) is True
+            with suppress(Exception):
+                proc.wait(timeout=seconds_left(stop_by))
+        return requested
+
     # ABI-9 spawn boundary: from here on the child EXISTS. Every exception
     # leaving this function — process registration, the on_spawn durable
     # disclosure, the drain/poll/result protocol, even a cleanup failure in
@@ -605,7 +616,7 @@ def _child_process(
             # disclosure must stop it rather than leave an untracked external
             # execution: the finally block below kills and reaps the child.
             on_spawn()
-        yield SimpleNamespace(proc=proc, result_path=result_path, started_ts=child_started_ts)
+        yield SimpleNamespace(proc=proc, result_path=result_path, started_ts=child_started_ts, stop=stop_child)
     except BaseException as exc:
         # Everything in this block runs AFTER Popen: the typed marker lets the
         # dispatcher stamp physical_dispatch on real post-spawn failures only.
@@ -614,13 +625,12 @@ def _child_process(
         try:
             try:
                 if proc.poll() is None:
-                    _kill_process_group(proc)
-                proc.wait(timeout=EXTENSION_CHILD_CLEANUP_GRACE_SEC)
+                    stop_child()  # the same force/wait window, including after an overflow or stream disconnect
             except Exception:
                 pass
             if proc.poll() is not None:
                 confirmed()
-            retire_tracked(proc)  # a running root, or a dead root's live or unknown tree, stays named
+            retire_tracked(proc, deadline=stop_by)  # a live or unknown tree stays named
             try:
                 input_path.unlink(missing_ok=True)
             except OSError:
@@ -663,13 +673,11 @@ def _run_child(
         deadline = time.monotonic() + max(1, int(timeout_sec))
         while proc.poll() is None:
             if overflow["stdout"] or overflow["stderr"]:
-                _kill_process_group(proc)
-                _publish_child_facts(proc, child_started_ts, killed_by_host=True)
+                _publish_child_facts(proc, child_started_ts, killed_by_host=child.stop())
                 raise ExtensionProcessError("extension child output exceeded safety cap")
             if time.monotonic() >= deadline:
-                _kill_process_group(proc)
                 _publish_child_facts(
-                    proc, child_started_ts, timed_out=True, killed_by_host=True,
+                    proc, child_started_ts, timed_out=True, killed_by_host=child.stop(),
                 )
                 raise ExtensionProcessError(
                     f"extension child timed out after {timeout_sec}s",

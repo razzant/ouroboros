@@ -1194,7 +1194,8 @@ def test_restart_smoke_timeout_kills_process_tree(monkeypatch):
 
     result = update_merge._run_update_smoke(["python"], timeout_sec=0.01)
 
-    assert result["returncode"] == 124
+    assert (result["ok"], result["returncode"]) == (False, 124)
+    assert result["stderr"].endswith("process tree exit confirmed")
     assert killed == [proc]
     assert proc not in shell._active_subprocesses
 
@@ -2030,6 +2031,7 @@ def test_staged_marker_batch_keeps_binary_and_unusual_filename_bytes(tmp_path, m
     import os
     import stat
     import sys
+    from ouroboros import work_domain
     from ouroboros.tools import shell_process
 
     repo, head = _init_repo(tmp_path)
@@ -2067,7 +2069,7 @@ def test_staged_marker_batch_keeps_binary_and_unusual_filename_bytes(tmp_path, m
     assert update_merge.managed_assisted_marker_check()[0]
     assert len(sources) == 2 and all(source.closed for source in sources)
 
-    monkeypatch.setattr(git_ops.tempfile, "TemporaryFile",
+    monkeypatch.setattr(work_domain.tempfile, "TemporaryFile",
                         lambda **kw: (_ for _ in ()).throw(OSError("no input storage")))
     ok, message = update_merge.managed_assisted_marker_check()
     assert not ok and "could not inspect staged file" in message

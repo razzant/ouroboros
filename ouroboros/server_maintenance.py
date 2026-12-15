@@ -1254,20 +1254,20 @@ def _young_counted(report: Dict[str, Any]) -> Dict[str, Any]:
 
 def _run_drive_custody_pass(stop_event: Any = None) -> None:
     """The settled canonical mailboxes the loop thread's seam left (unread inputs to carry),
-    then settle terminal child and direct drives past retention (a cancelled subagent's at
-    once) through ``task_custody.settle_child_drive`` with the supervisor's probe and
+    then settle terminal child and direct drives past retention (consider cancelled helpers early)
+    through ``task_custody.settle_child_drive`` with the supervisor's probe and
     ownership interlock, at most ``DRIVE_SETTLEMENTS_PER_PASS`` attempts per layout and
     pass, continuing from the previous pass's cursor; crashed-settlement staging is swept
     first. Off the loop thread: each settlement may copy and hash a child store. It stays in
     the server: the queue lock and the liveness probe are this process's. The cursor and each
-    layout's rest (``task_custody.layout_basis``: the layout directory, the terminal-write counter,
+    layout's rest (``drive_pruning.layout_basis``: the layout directory, the terminal-write counter,
     the server generation, the retention setting, the release, plus the earliest retention instant
     of a drive left young) are the ``drive_settlement`` job row; the verdicts of retained drives are
     the ``drive_settlement_verdicts`` meta row, decoded only by a lap that walks. Both are written
     only when they move, so a restart neither restarts the lap nor re-hashes an unchanged retained
     drive, a layout whose inputs stand is not even listed, a task completing elsewhere costs one
     indexed read of the rows written terminal since, and a new drive its creator published
-    (``task_custody.record_drive_arrival``) one look at that drive, its row forgotten here. A drive
+    (``drive_pruning.record_drive_arrival``) one look at that drive, its row forgotten here. A drive
     kept because its custody is not proven is material evidence in the event. The moved drives'
     deletion and the pending child-ref promotions are the maintenance child's jobs."""
     from ouroboros import maintenance_jobs, store
@@ -1275,7 +1275,8 @@ def _run_drive_custody_pass(stop_event: Any = None) -> None:
                                     prune_headless_task_drives, prune_task_drives)
     from ouroboros.owner_mailbox import sweep_settled_owner_mailboxes
     from supervisor.message_bus import try_get_bridge  # #5099: a receipt this sweep moves reaches open surfaces live
-    from ouroboros.task_custody import forget_arrivals, sweep_custody_leftovers
+    from ouroboros.drive_pruning import forget_arrivals
+    from ouroboros.task_custody import sweep_custody_leftovers
     from supervisor.queue import task_settlement_interlock, task_settlement_liveness
 
     def stop() -> bool:

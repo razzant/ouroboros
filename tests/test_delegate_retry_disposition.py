@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from copy import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -1340,6 +1341,8 @@ def legacy_result(tmp_path, monkeypatch, exclusions=()):
             (evidence / "probe-evidence.txt").write_bytes(b"inert evidence\n")
         elif kind == "lockfile":
             (copy_root / "package-lock.json").write_bytes(b'{"name": "demo", "lockfileVersion": 3}\n')
+        elif kind == "backslash":
+            (copy_root / r"a\b").write_bytes(b"literal\x00file")
     emit = custody.emit
     with monkeypatch.context() as unavailable:  # the capture saves its files; its receipt row does not land
         unavailable.setattr(custody, "emit", lambda root, event, row, **kw:
@@ -1459,6 +1462,92 @@ def test_saved_legacy_capture_is_decided_only_on_its_own_copy_captured_again(tmp
     if case.startswith("diffstat_only"):  # the stat-only drift was real, and it was not a reason to refuse
         assert restyled and restyled[-1] != json.loads(saved["workspace_patch.json"])["diffstat"]
     assert {name: (cap_dir / name).read_bytes() for name in saved} == saved  # advertised bytes are never replaced
+
+
+@pytest.mark.skipif(os.name == "nt", reason="literal backslash is a POSIX filename")
+@pytest.mark.parametrize("decision", ["apply", "reject", "corrupt"])
+def test_legacy_backslash_recovery_lives_beside_published_patch(tmp_path, monkeypatch, decision):
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.workspace_file_outputs import unapplied_file_artifacts
+
+    ctx, entry, target, copy_root, cap_dir = legacy_result(tmp_path, monkeypatch, exclusions=("backslash",))
+    [recovery] = unapplied_file_artifacts(json.loads((cap_dir / "workspace_patch.json").read_bytes()))
+    blob = cap_dir / recovery["name"]
+    if decision == "corrupt":
+        blob.write_bytes(b"damaged bytes")
+    result = call(ctx, "integrate_delegated_patch", run_id=entry.run_id,
+                  decision="apply" if decision == "corrupt" else decision)
+    if decision == "apply":
+        assert "INTEGRATE_DELEGATED_INSPECT_CAPTURE" in result.text
+        result = call(copy(ctx), "integrate_delegated_patch", run_id=entry.run_id, decision="apply")
+    disposed = run(custody.custody_root(ctx), entry.run_id).patch_disposed
+    assert not (target / r"a\b").exists() and not (target / "a/b").exists()
+    if decision == "corrupt":
+        assert "INTEGRATE_DELEGATED_CAPTURE_FAILED" in result.text and not disposed
+        assert (copy_root / r"a\b").read_bytes() == b"literal\x00file"
+    else:
+        assert result.status == "ok" and recovery["name"] in result.text, result.text
+        assert disposed == ("applied" if decision == "apply" else "rejected")
+        assert blob.read_bytes() == b"literal\x00file"
+
+
+@pytest.mark.parametrize("kind", ["clean", "recovery_only", "mixed"])
+def test_wrap_up_distinguishes_legacy_recovery_files_from_a_clean_modern_capture(tmp_path, monkeypatch, kind):
+    from ouroboros import owner_stop_receipt
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.subagent_worktrees import _update_record, provision_execution_snapshot
+    from ouroboros.tools.delegate_integration import capture_terminal_patch_for_drive
+    from ouroboros.workspace_file_outputs import unapplied_file_artifacts
+    from tests._workspace_git import seeded_repository
+    from tests._wrap_up_fixtures import _capture, _client, _download, _wrap_up
+
+    if kind != "clean" and os.name == "nt":
+        pytest.skip("literal backslash is a POSIX filename")
+    ctx = retry_context(tmp_path, monkeypatch, chain=("retry-a",))
+    drive = custody.custody_root(ctx)
+    parent = tmp_path / "git-project"
+    parent.mkdir()
+    target = ctx.workspace_root = seeded_repository(parent / "target", {"tracked.txt": b"one\ntwo\n"})
+    handle = provision_execution_snapshot(target_root=target, task_id=ctx.task_id, snapshot_id="wrap-snapshot")
+    copy_root = Path(handle.path)
+    before = (target / "tracked.txt").read_bytes()
+    payload = b"literal\x00file"
+    if kind != "clean":
+        _update_record(handle.path, lambda row: {**row, "file_baseline": {}}, op="test")
+        (copy_root / r"a\b").write_bytes(payload)
+    if kind == "mixed":
+        (copy_root / "tracked.txt").write_bytes(b"portable edit\n")
+    entry = durable_run(ctx, execution_root=handle.path, snapshot_id=handle.snapshot_id, baseline_sha=handle.baseline_sha,
+                        authority_source="external_workspace_root", resource_ref={}, access="workspace_write")
+    captured = capture_terminal_patch_for_drive(drive, entry)
+    assert captured["status"] == ("ready_with_changes" if kind == "mixed" else "ready_no_changes"), captured
+    assert run(drive, entry.run_id).patch_disposed == (custody.NO_CHANGES if kind == "clean" else "")
+
+    _, stop = _wrap_up(drive, ctx.task_id)
+    audit = _capture(drive, ctx.task_id, stop=stop)
+    event = owner_stop_receipt.retained_work_fields({"delegate_terminal_reconciliation": audit})
+    card = event[owner_stop_receipt.EVENT_FIELD]["text"]
+    _, download = _download(_client(drive), task_id=ctx.task_id)
+    assert download.status_code == 200
+    document = download.text
+    if kind == "clean":
+        assert "no file changes" in card and "no file changes" in document and "separately for recovery" not in card
+        return
+    assert "no file changes" not in card and "separately for recovery only" in card
+    assert ("file changes captured, not applied" in card) is (kind == "mixed")
+    [row] = audit[owner_stop_receipt.FIELD]["runs"]
+    block = row["patch"]["capture"]
+    assert block["has_unapplied_file_outputs"] and "note" not in block
+    reader = block["manifest_read"]
+    assert reader["path"] in document and reader["path"] not in card
+    manifest_result = call(ctx, "read_file", **reader)
+    assert manifest_result.status == "ok" and "unapplied_postimage" in manifest_result.text
+    manifest = Path(reader["path"])
+    [blob] = unapplied_file_artifacts(json.loads(manifest.read_bytes()))
+    raw = manifest.with_name(blob["name"]).read_bytes()
+    assert raw == payload and hashlib.sha256(raw).hexdigest() == blob["sha256"]
+    assert (target / "tracked.txt").read_bytes() == before
+    assert not (target / r"a\b").exists() and not (target / "a/b").exists()
 
 
 def test_legacy_exclusion_rows_tolerate_only_a_confirmed_rename_of_a_string_reason():

@@ -3167,13 +3167,11 @@ mind's stored-file proposals each have one compact, deliberately opened row,
 unchecked, with loss confirmation; a proposal shows every file, its
 role and loss, and what stays. **Kept** names concrete causes, each item accessible on request.
 An unanswered Remove/Free holds its flow; a lost POST never replays. A refused
-plan offers Check again. Results put problems first and keep every item reachable.
-**Folders** lists every measured place in two columns (one on phones), each opening
-to its reason, removers and parts; a place nothing removes, such as model calls, names
-no remover. Not learned is said as such, never as done; unfinished work says it is in
-progress. Free disk space is
-secondary, with its own reading date: a count never promises free space. An
-environment goes whole.
+plan offers Check again. Say what is unknown, underway or done. After Stop, show
+unconfirmed exit beside observed removals. Results lead with problems; every item is reachable.
+**Folders**: two columns (one on phones). Each measured place opens to its
+reason, removers if any and parts. Model calls have no remover. Free disk space is
+secondary, dated separately: a count never promises free space. An environment goes whole.
 `Folders of deleted projects`: a read-only fold under the groups, no key, share,
 headline or action. Folders sit under their place or outside the total; one row
 per shared folder, nested folders join their parent. Keep five answers: not counted
