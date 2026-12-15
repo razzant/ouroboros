@@ -158,10 +158,11 @@ def test_a_measured_launch_keeps_its_family_drive_until_its_record_and_tree_are_
     pid, member = 7_004_123, 7_004_124
     birth = "Fri Nov 22 15:00:00 2019"
     marker = process_census.mint_marker(process_census.LAUNCH_SCOPE_PREFIX)
-    for module in (platform_layer, workspace_executor):
+    # Only the launch is POSIX. Keep the host's file locks native throughout settlement.
+    for module in (process_custody, workspace_executor):
         monkeypatch.setattr(module, "IS_WINDOWS", False)
+    monkeypatch.setattr(process_scope, "_pl", SimpleNamespace(IS_WINDOWS=False, current_process_group_id=lambda: 7_000_000))
     monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda candidate: candidate == pid)
-    monkeypatch.setattr(platform_layer, "current_process_group_id", lambda: 7_000_000)
     monkeypatch.setattr(process_custody, "spared_daemon_roots", lambda _root: set())
     monkeypatch.setattr(process_scope, "read_identities", lambda pids, **_kw: {
         item: process_census._Identity(process_census.IDENTITY_ABSENT) for item in pids})
