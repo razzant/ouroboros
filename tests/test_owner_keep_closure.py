@@ -222,7 +222,7 @@ def test_a_keep_or_a_busy_gate_after_the_proof_leaves_the_candidate_unmarked(can
 
     def holds_then_late(*args, **kwargs):
         answer = real(*args, **kwargs)
-        assert answer["remove"], "the initial proof allows removal, subject to the custody recheck"
+        assert answer["remove"] and answer["pin"] and answer["commit"], "the first pass prepared the unique work"
         if late == "owner_keep":
             kept = owner_keep.set_owner_keep(data, ctx.task_id, keep=True, source=KEEP)
             assert kept["keep"] is True, kept
@@ -238,8 +238,8 @@ def test_a_keep_or_a_busy_gate_after_the_proof_leaves_the_candidate_unmarked(can
     reasons: dict = {}
     assert sw.prune_orphans(retention_days=0, reasons=reasons)["removed"] == 0
     assert list(reasons.values()) == [late]
-    pins, _captured = _resumable(ctx, data)
-    assert len(pins) == 1, "this pass's capture stays on its pin; the copy stays too"
+    assert _resumable(ctx, data) == ([], 0), "the late hold precedes publishing the pin and its event"
+    assert (Path(ctx.repo_dir) / "work.txt").read_text(encoding="utf-8") == "unique\n"
 
 
 # ---- the inventory and its truthful status -------------------------------------------------------

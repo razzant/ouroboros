@@ -748,9 +748,6 @@ UNROWED_SOURCE_KINDS = frozenset().union(
         "working-a*-s*-*.json": "working_checkpoint.prepare_recovery",
         "working-notes-*-*.json": "main_context_authority.publish_working_notes",
     }),
-    _debt("delegated_activity", {
-        "*-*-*-*.jsonl": "delegate_activity._persist",
-    }),
     _debt("tool_results", {
         "*-tool-*-*-*.*": _NATIVE + "_execute_inspection_call",
         "*.producer-*.txt": "tool_result_delivery.prepare_producer_sources",
