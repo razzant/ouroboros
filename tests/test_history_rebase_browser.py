@@ -248,7 +248,9 @@ def test_send_while_a_room_opened_cold_loads_keeps_a_failed_draft_and_stays_at_t
             _stage_file(page)
             page.locator(composer).fill('KEPT_DRAFT')
             page.locator(composer).press('Enter')
-            page.locator('.toast').filter(has_text='controlled upload failure').wait_for()
+            failure = page.locator(f'#pchat-{project["id"]}-send-failure[role=alert]')
+            failure.filter(has_text='controlled upload failure').wait_for(state='visible')
+            assert failure.get_attribute('id') in (page.locator(composer).get_attribute('aria-describedby') or '').split()
             release()
             _assert_at_newest(page, feed, 'send-place message 1199')
             assert page.locator(composer).input_value() == 'KEPT_DRAFT'
