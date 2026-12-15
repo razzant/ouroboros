@@ -28,6 +28,7 @@ class Owner:
 
     def __init__(self, session, prefix, confirm=lambda: "y"):
         self.lines = []
+        self.ending = False
         self.prefix, self.confirm = prefix, confirm
         session.term = self
 

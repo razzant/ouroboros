@@ -23,6 +23,7 @@ class Transcript(Terminal):
     def __init__(self, *_callbacks):
         self.lines, self.voices = [], []
         self.color = False
+        self.ending = False
         self.session = SimpleNamespace(app=SimpleNamespace(is_running=False))
 
     def _flush_lines(self):
