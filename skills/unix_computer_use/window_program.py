@@ -188,7 +188,7 @@ def _allows_description_gap(step):
 class _Snapshot:
     def __init__(self, raw, step):
         if raw.get("ok") is not True:
-            raise _Halt("read_failed", native={key: raw[key] for key in ("reason", "error", "truncated_by", "errors")
+            raise _Halt("read_failed", native={key: raw[key] for key in ("reason", "error", "truncated_by", "errors", "refusal")
                                               if key in raw})
         self.errors = raw.get("errors")
         if (raw.get("truncated") is not False or raw.get("truncated_by") != [] or

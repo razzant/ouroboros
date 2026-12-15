@@ -6,9 +6,9 @@ application may create windows (a Prohibited one may not), and it gets no Dock i
 
 Before each action the pointer glides to the action point and takes its press colour; only then is the action sent,
 and the release colour follows it. It sits directly above its target window: a window-list read must show it above
-the target with no other window between the two crossing its frame (``placement``); otherwise it is ordered above
-the target once more (a panel the window server did not take in at all goes to the front of the normal level, where
-the same rule decides) and, still failing, hidden. AppKit may hand an ordering request to the window server only when
+the target with no other window between the two crossing its frame (``placement``). Only while transparent can it
+retry ordering above the target, or at the front of the normal level if unlisted. A visible pointer hides instead
+of risking a flash over the intervening window. AppKit may hand an ordering request to the window server only when
 the run loop turns, so a read that follows one is taken after a display frame and repeated until the panel is listed
 (at most ``SETTLE_S``); a panel never listed is hidden with what AppKit and the window server each say of it
 (``take_in``). ``shown`` comes only from that read, taken before the action: it is
@@ -241,7 +241,7 @@ class Pointer:
         return rows
 
     def _judge(self, target: int, *, ordered: bool = False) -> tuple[list[dict[str, Any]] | None, dict[str, Any]]:
-        """Read the list -> (rows, placement); if the panel is misplaced, order it above the target once more and
+        """Read the list -> (rows, placement); only on initial transparent placement, retry ordering once and
         read again. A panel the window server did not list at all is brought to the front of the normal level
         instead (``ordering: front``), where the same rule still decides. ``ordered``: the caller has just asked for
         an ordering, so the first read waits for the window server as the later ones do (``_read_after_order``);
@@ -250,7 +250,7 @@ class Pointer:
         deadline = self._clock() + SETTLE_S
         rows = self._read_after_order(deadline) if ordered else self._rows()
         verdict = placement(rows, panel.number(), target)
-        if verdict["status"] in ("marker_unlisted", "below_target", "occluded"):
+        if ordered and verdict["status"] in ("marker_unlisted", "below_target", "occluded"):
             panel.order_above(target)
             rows = self._read_after_order(deadline)
             verdict = placement(rows, panel.number(), target)
@@ -318,8 +318,8 @@ class Pointer:
             if not shown:
                 panel.set_alpha(0.0)  # judged before anyone can see it, here or still over another window
                 panel.draw({**plan, "frame": begin}, pressed=False)
-            self.ordering = "above_target"
-            panel.order_above(window_id)
+                self.ordering = "above_target"
+                panel.order_above(window_id)
             self.visible, self.window_id = True, window_id
             self._set_tip(start, target_bounds)
             # A shown panel is already listed where it stands; one being taken in is read after the run loop turns.

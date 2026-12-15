@@ -347,7 +347,7 @@ def test_a_panel_taken_in_when_the_run_loop_turns_is_judged_then_and_shown(curso
     since = len(desk.events)
     facts = pointer.approach(TARGET, (450, 350), NEVER, 2.0)
     assert facts["status"] == "shown" and "take_in" not in facts and facts["glide_ms"] > 0, "already listed in sight"
-    assert ("order", TARGET) in desk.events[since:]
+    assert ("order", TARGET) not in desk.events[since:], "never reorder a visible marker"
 
 
 def test_a_panel_taken_in_two_turns_late_is_still_waited_for(cursor):
@@ -422,15 +422,15 @@ def test_a_glide_toward_a_blocked_point_shows_nothing_there(cursor):
 
 def seen_before_judged(desk, since, shown_at):
     """States, from event ``since`` on, in which the panel could be seen (alpha above 0, ordered in) at a frame other
-    than ``shown_at`` before any list read that followed this action's first ordering of it."""
-    ordered = judged = False
+    than ``shown_at`` before the placement read (after the target bounds read or an ordering)."""
+    reads = 0
     seen = []
     for kind, value in desk.events[since:]:
         if kind == "order":
-            ordered = True
+            reads = 1
         elif kind == "read":
-            judged = judged or ordered
-        elif not judged and value[1] > 0 and value[2] and value[0] != shown_at:
+            reads += 1
+        elif reads < 2 and value[1] > 0 and value[2] and value[0] != shown_at:
             seen.append(value)
     return seen
 
@@ -571,13 +571,25 @@ def test_tracking_follows_a_moved_target_hides_when_it_goes_and_fades_when_idle(
     assert not pointer.visible and pointer.point is None
 
 
-def test_tracking_hides_when_another_window_comes_between(cursor):
+@pytest.mark.parametrize('when', ['tracking', 'before_glide', 'during_glide'])
+def test_visible_pointer_hides_without_reordering_when_another_window_comes_between(cursor, when):
     pointer, desk, clock, made = scene(cursor, [target_row()], honour=False)
     pointer.approach(TARGET, (300, 200), NEVER, 2.0)
-    desk.rows.insert(1, {"id": OWNER, "bounds": (250, 150, 300, 200), "alpha": 1.0})
-    clock.now += cursor.TRACK_S
-    pointer.tick()
-    assert not pointer.visible
+    panel, = made
+
+    def obstruct():
+        if not desk.row(OWNER):
+            desk.rows.insert(1, {"id": OWNER, "bounds": (250, 150, 300, 200), "alpha": 1.0})
+        return False
+
+    if when != 'during_glide':
+        obstruct()
+    if when == 'tracking':
+        clock.now += cursor.TRACK_S
+        pointer.tick()
+    else:
+        assert pointer.approach(TARGET, (400, 260), obstruct, 2.0)['reason'] == 'occluded'
+    assert not pointer.visible and panel.orders == [TARGET, 'out']
 
 
 def test_the_native_panel_flips_each_frame_about_the_main_display_height_it_reads_then(cursor):

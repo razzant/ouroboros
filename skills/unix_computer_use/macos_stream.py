@@ -473,6 +473,7 @@ class WindowSessions:
             except Exception as exc:  # after admission an exception cannot prove that AX did not act
                 receipt = _refusal('native_error', str(exc), dispatched=None if seen.get('admitted') else False,
                                    action_outcome='unknown' if seen.get('admitted') else 'not_sent')
+            receipt = mac_input.with_refusal(receipt)
             if 'pointer' in seen:
                 receipt['pointer'] = seen['pointer']
             receipt['ok'] = receipt.get('ok') is True
@@ -533,7 +534,14 @@ class WindowSessions:
         problem = self._binding(session, cancelled, deadline)
         if problem or (tree.get('ok') and (tree.get('pid'), tree.get('window_id')) != (pid, window_id)):
             return _refusal(problem or 'wrong_window', 'Cannot confirm the same window after this read.')
-        return tree
+        return mac_input.with_refusal(tree)
+
+    def _program_refusal(self, raw):
+        session = self._session
+        if session and raw.get('session_id') == session['session_id']:
+            if (ended := self._ended_refusal()) or self._input:
+                return ended
+        return _refusal('session_mismatch', 'Use the current begin(input=true) session_id.')
 
     def _view(self, session, tree, base):
         if 'history' not in session:
@@ -544,8 +552,8 @@ class WindowSessions:
         session = self._session
         if not isinstance(raw, dict) or set(raw) - {'session_id', 'base'} or not isinstance(raw.get('base', ''), str):
             return _refusal('bad_option', 'Use session_id and optionally the last revision as base.'), None
-        if not session or not self._input or raw.get('session_id') != session['session_id']:
-            return _refusal('session_mismatch', 'Use the current begin(input=true) session_id.'), None
+        if refusal := self._program_refusal(raw):
+            return refusal, None
         tree = self._tree(session, cancelled, self._clock() + 4)
         if not tree.get('ok'):
             return tree, None
@@ -557,8 +565,8 @@ class WindowSessions:
         keys = {'session_id', 'steps', 'timeout_ms', 'base', 'watch_step', 'watch'}
         if not isinstance(raw, dict) or set(raw) - keys or not isinstance(raw.get('base', ''), str):
             return _refusal('bad_option', 'Expected a window program.'), None
-        if not session or not self._input or raw.get('session_id') != session['session_id']:
-            return _refusal('session_mismatch', 'Use the current begin(input=true) session_id.'), None
+        if refusal := self._program_refusal(raw):
+            return refusal, None
         budget, steps, watched = raw.get('timeout_ms', 8000), raw.get('steps'), raw.get('watch_step')
         if type(budget) is not int or not 100 <= budget <= 15000:
             return _refusal('bad_option', 'timeout_ms must be 100..15000.'), None

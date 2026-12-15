@@ -167,6 +167,26 @@ def test_cancelled_begin_and_impossible_watch_budget(scene):  # noqa: F811
     assert answer['reason'] == 'bad_option' and not s.log.count('perform')
 
 
+def test_window_grant_and_ended_receipts(scene):  # noqa: F811
+    s = scene
+    install(s, '')
+    opened, _ = s.sessions.begin({'app': 'Editor', 'window': 7, 'input': True})
+    sid = {'session_id': opened['session_id']}
+    denied = {'ok': False, 'dispatched': False, 'reason': 'accessibility_untrusted'}
+    s.sessions._native.op_tree = s.sessions._native.op_act = lambda *a, **kw: dict(denied)
+    action, _ = s.sessions.act({'do': 'press', 'select': GREEN})
+    tree, _ = s.sessions.window_tree(sid)
+    program, _ = s.sessions.computer_execute({**sid, 'steps': STEPS})
+    for result in [action, tree, program['receipts'][0]['detail']['native']]:
+        assert result['refusal']['permission'] == 'accessibility'
+    s.bridge.listed = False
+    s.sessions.idle_check()
+    for call in [s.sessions.window_tree, s.sessions.computer_execute]:
+        assert call(sid)[0]['reason'] == 'session_ended'
+        assert call({'session_id': 'old'})[0]['reason'] == 'session_mismatch'
+    assert 'perform' not in s.log
+
+
 def test_fill_and_clear_have_explicit_empty_values():
     from skills.unix_computer_use import window_program
     from tests.test_unix_computer_use_window_changes import E, read, window
