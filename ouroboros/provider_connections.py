@@ -608,6 +608,14 @@ def connection_account_matches(account: Any, model: str, use_local: bool) -> boo
     return bool(name and isinstance(account, str) and account.startswith(prefix) and _REVISION.fullmatch(account[len(prefix):]))
 
 
+def refused_dispatch_account(error: Any, model: str, use_local: bool = False) -> str:
+    """Read the refused attempt's saved connection revision, independent of its fit. A key repaired while trying
+    other routes wakes its wait at once. Without proof for ``model``'s connection, watch from wait entry instead."""
+    capture = getattr(error, "physical_attempt_capture", None)
+    account = getattr(capture, "connection_revision", "")
+    return account if connection_account_matches(account, model, use_local) else ""
+
+
 def plan_connection_revisions(read: tuple | None, before: Mapping[str, Any], proposed: Mapping[str, Any]) -> dict:
     """The locked writer plans revisions before publishing, so consent can name the same random identity the
     dispatch reader will see. Only unchanged fields of a witnessed document keep an earlier revision."""

@@ -32,15 +32,16 @@ import pathlib
 import sqlite3
 import time
 import uuid
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
+from ouroboros import _usage_open_sets as _open_sets
 from ouroboros._usage_money import (
     LiteralFloat, billing_group_key, decimal_of, durable_literals, exact_money, exceeds_limit, monetary_scope_key,
     render_cash, rounded_cash,
 )
 from ouroboros._usage_rows import (
     REVIEW_ATTRIBUTION_KEYS, ROOT_CAP_SCOPE, WORK_CAP_SCOPE, BindingIndex, Bucket, row_ts_epoch, summary_delta,
-    valid_work_cap,
+    one_shot_identity, valid_work_cap,
 )
 from ouroboros.usage_origin import backfill_root_caps, bind_root_attribution, root_caps_backfill_pending
 from ouroboros import store as _core, store_timing
@@ -51,7 +52,7 @@ from ouroboros.store import (
 from ouroboros.store_capture import Captured, capture
 from ouroboros.store_connections import remaining_wait
 from ouroboros.usage_ledger import (
-    LEDGER_REL, LOCK_REL, QUARANTINE_REL, USAGE_LOCK_TIMEOUT_SEC, UsageAccountingError, UsageExportInProgress,
+    HTTP_REFUSED, LEDGER_REL, LOCK_REL, QUARANTINE_REL, USAGE_LOCK_TIMEOUT_SEC, UsageAccountingError, UsageExportInProgress,
     UsageLedgerCorrupt, UsageLockUnavailable,
     _named_lock, _number, is_one_shot_kind, late_receipt_eligible, validate_row_fields, validate_transition,
 )
@@ -65,8 +66,7 @@ SCHEMA_VERSION = 1
 # The header selects the lock protocol BEFORE opening (also recorded in meta.lock_tier).
 # Connection, tier and transaction core are shared with the current store (ouroboros.store).
 _APPLICATION_ID = {TIER_ENFORCED: 0x4F555345, TIER_NAME: 0x4F55534E}
-_OPEN_PREDICATE = ("(state IN ('reserved','dispatched','unresolved') "
-                   "OR (state='settled' AND settle_reason='abandoned'))")
+_OPEN_PREDICATE = _open_sets.OPEN
 # ``Txn.task_attempt_page``: newest first by the immutable, unique ``seq_first`` (``seq`` moves on every write).
 TASK_PAGE_COLUMNS = "attempt_id, state, settle_reason, model, provider, ts_reserved, ts_dispatched, ts_final, ts_last"
 _TASK_PAGE_SQL = (f"SELECT {TASK_PAGE_COLUMNS} FROM attempts INDEXED BY attempts_task "
@@ -99,7 +99,7 @@ CREATE TABLE attempts (
   review_skill TEXT, review_wave_id TEXT, review_slot_id TEXT,
   subscription_route TEXT, subscription_reset_at TEXT,
   local_answer_owner_pid INTEGER, local_answer_consumer_id TEXT, owner_birth TEXT, task_attempt INTEGER,
-  prompt_cache_ttl TEXT, extra TEXT NOT NULL DEFAULT '{{}}'
+  prompt_cache_ttl TEXT, extra TEXT NOT NULL DEFAULT '{{}}', {_open_sets.CLOSED_REVISION} INTEGER
 );
 CREATE INDEX attempts_root ON attempts(root_task_id);
 CREATE INDEX attempts_group ON attempts(billing_group_id);
@@ -148,9 +148,6 @@ _BOOL = {"cost_final": "cost_final", "pricing_known": "pricing_known"}
 _MONEY = {key: key for key in ("cost_usd", "reservation_upper_bound_usd", "root_limit_usd", "billing_group_limit_usd")}
 _FIELDS = {**_TEXT, **_INT, **_BOOL, **_MONEY}
 _NONE_KEY = "__none__"  # column-mapped keys present with an explicit None
-_DERIVED = ("revision", "seq_first", "ts_reserved", "ts_dispatched", "ts_final", "ts_last_epoch", "late_receipt",
-            "weight", "has_root_limit", "has_group_limit", "extra")
-_COLUMNS = tuple(dict.fromkeys((*_FIELDS.values(), *_DERIVED)))
 _ATTEMPT_CAPTURE = ("extra", "revision", *dict.fromkeys(_FIELDS.values()))  # what ``_decode`` reads: no REAL column
 _DAY_COST_MAPPED = ("cost_usd", "reservation_upper_bound_usd", "cost_final", "pricing_known")
 _DAY_COST_EXTRA = (*_DAY_COST_MAPPED, "cost_partial", "cost_estimated", _NONE_KEY)
@@ -345,27 +342,6 @@ def _bucket_of(record: Any) -> Bucket:
         caps=json.loads(record["caps"]))
 
 
-# One-shot identity: the fields a replay must repeat (today's rule): a
-# subscription session's observed model and token counts are not identity.
-ONE_SHOT_IDENTITY = {
-    "external_unmetered": ("kind", "model", "provider", "task_id", "root_task_id", "parent_task_id",
-                           "category", "source", "prompt_tokens", "completion_tokens",
-                           "external_dispatch_id_sha256"),
-    "subscription_session": ("kind", "provider", "task_id", "root_task_id", "parent_task_id", "category",
-                             "source", *REVIEW_ATTRIBUTION_KEYS, "subscription_route", "session_id_sha256"),
-}
-_LEGACY_IDENTITY = ("kind", "provider", "task_id", "root_task_id", "category", "source")
-
-
-def one_shot_identity(row: Dict[str, Any]) -> str:
-    kind = str(row.get("kind") or "")
-    keys = ONE_SHOT_IDENTITY.get(kind, _LEGACY_IDENTITY)
-    # Rows written before physical_attempt_v1 omitted the review keys: missing
-    # == explicit empty; a non-empty wave/slot conflicts with either.
-    return _json({key: str(row.get(key) or "") if key in REVIEW_ATTRIBUTION_KEYS else
-                  durable_literals(row.get(key), key) for key in keys})
-
-
 def _derived(row: Dict[str, Any], previous: Optional[Dict[str, Any]], revision: int,
              seq_first: int) -> Dict[str, Any]:
     state, ts = str(row.get("state") or ""), str(row.get("ts") or "")
@@ -403,10 +379,11 @@ class Txn:
         return [_decode(record) for record in self.conn.execute(
             f"SELECT * FROM attempts WHERE {where} ORDER BY seq", tuple(params))]
 
-    def attempt_rows(self, where: str = "1", params: Sequence[Any] = ()) -> Captured:
+    def attempt_rows(self, where: str = "1", params: Sequence[Any] = (), *, index: str = "") -> Captured:
         """``attempts``' rows in ONE step (``store_capture``), for ``decode_attempts`` after the read closed: an
         addressed selection (a root, a task, the open set); ``attempts()`` of every row steps row by row."""
-        return capture(self.conn, f"SELECT {', '.join(_ATTEMPT_CAPTURE)} FROM attempts WHERE {where}", params,
+        hint = _open_sets.index_clause(self.conn, index) if index else ""
+        return capture(self.conn, f"SELECT {', '.join(_ATTEMPT_CAPTURE)} FROM attempts{hint} WHERE {where}", params,
                        _ATTEMPT_CAPTURE)
 
     def open_attempts(self, *, root_task_id: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -420,14 +397,12 @@ class Txn:
             return self.attempt_rows(_OPEN_PREDICATE)
         return self.attempt_rows(f"{_OPEN_PREDICATE} AND root_task_id=?", (str(root_task_id),))
 
+    def recoverable_attempt_rows(self) -> Captured:
+        sql = _open_sets.working_select(self.conn, ", ".join(_ATTEMPT_CAPTURE))
+        return capture(self.conn, sql, columns=_ATTEMPT_CAPTURE)
+
     def handoff_attempt_rows(self, root_task_ids: Iterable[str]) -> Captured:
-        """The open set's sent, unanswered rows (dispatched, unresolved) of several roots in ONE step, for
-        ``decode_attempts`` after the read closed: the model handoffs a display names. The open-set index
-        addresses them, its predicate repeated verbatim (``INDEXED BY`` refuses a plan that walks the roots'
-        history); reserved rows and abandoned settlements stay with ``open_attempt_rows``."""
-        return capture(self.conn, f"SELECT {', '.join(_ATTEMPT_CAPTURE)} FROM attempts INDEXED BY attempts_open "
-                       f"WHERE {_OPEN_PREDICATE} AND state IN ('dispatched','unresolved') "
-                       "AND root_task_id IN (SELECT value FROM json_each(?))",
+        return capture(self.conn, _open_sets.handoff_select(self.conn, ", ".join(_ATTEMPT_CAPTURE)),
                        (_json(sorted(map(str, root_task_ids))),), _ATTEMPT_CAPTURE)
 
     def summary_rows(self, reads: Sequence[Tuple[str, str, str]]) -> Captured:
@@ -555,7 +530,7 @@ class Txn:
             "json_extract(extra, '$.cache_write_tokens_invalid') AS cache_write_tokens_invalid, "
             "json_extract(extra, '$.service_tier') AS service_tier, "
             "json_type(extra, '$.provider_reported_cost_only')='true' AS provider_reported_cost_only, "
-            "json_extract(extra, '$.manual_tariff') AS manual_tariff, "
+            "json_extract(extra, '$.manual_tariff') AS manual_tariff, json_extract(extra, '$.cost_evidence.cloudru_tariff') AS cloudru_tariff, "
             "json_extract(extra, '$.cost_evidence.tariff_pricing.unpriced') AS tariff_unpriced, "
             "json_extract(extra, '$.provider_receipt_binding.endpoint') AS receipt_endpoint, "
             "CASE WHEN COALESCE(json_type(extra, '$.processing'), 'null')='null' THEN 1 ELSE "
@@ -704,19 +679,22 @@ class Txn:
         """CAS physical evidence only; money, state and projection debt stay unchanged."""
         if not self.writable or self.committed:
             raise UsageAccountingError("usage store transaction is not writable")
-        if not fields or set(fields) - {"physical_failure", "provider_receipt_binding"}:
+        if not fields or set(fields) - {"physical_failure", "provider_receipt_binding", "transport_outcome"}:
             raise ValueError("unsupported physical evidence fields")
+        if "transport_outcome" in fields and (fields["transport_outcome"] != HTTP_REFUSED or "physical_failure" not in fields):
+            raise ValueError("transport refusal requires its physical failure evidence")
         record = self.conn.execute("SELECT extra, revision FROM attempts WHERE attempt_id=?",
                                    (str(attempt_id),)).fetchone()
         if record is None or record["revision"] != expected_revision:
             return False
         extra = json.loads(record["extra"])
         if "physical_failure" in extra:
-            fields = {key: value for key, value in fields.items() if key != "physical_failure"}
+            fields = {key: value for key, value in fields.items() if key not in {"physical_failure", "transport_outcome"}}
         if not fields or all(extra.get(key) == value for key, value in fields.items()):
             return True
         extra.update(fields)
-        return self.conn.execute("UPDATE attempts SET extra=?, revision=revision+1 WHERE attempt_id=? AND revision=?",
+        stamp = _open_sets.closed_assignment(self.conn, extra.get("recovery"))
+        return self.conn.execute(f"UPDATE attempts SET extra=?, revision=revision+1{stamp} WHERE attempt_id=? AND revision=?",
                                  (_json(extra), str(attempt_id), expected_revision)).rowcount == 1
 
     def set_work_cap(self, group_id: str, record: Dict[str, Any]) -> None:
@@ -746,8 +724,9 @@ class Txn:
         """
         if not self.writable or self.committed:
             raise UsageAccountingError("usage store transaction is not writable")
+        stamp = _open_sets.closed_assignment(self.conn, recovery)
         return self.conn.execute(
-            "UPDATE attempts SET extra=json_set(extra, '$.recovery', json(?)), revision=revision+1 "
+            f"UPDATE attempts SET extra=json_set(extra, '$.recovery', json(?)), revision=revision+1{stamp} "
             f"WHERE attempt_id=? AND revision=? AND {_OPEN_PREDICATE}",
             (_json(recovery), str(attempt_id), expected_revision)).rowcount == 1
 
@@ -773,15 +752,16 @@ class Txn:
             "WHERE attempt_id=?", (str(previous["attempt_id"]),)).fetchone()
         columns.update(_derived(materialized, dict(stamps) if stamps else None, revision,
                                 stamps["seq_first"] if stamps else seq))
+        if _open_sets.closed_assignment(self.conn, materialized.get("recovery")):
+            columns[_open_sets.CLOSED_REVISION] = revision
         attempt_id = str(materialized["attempt_id"])
         if previous is None:
             try:
-                self.conn.execute(f"INSERT INTO attempts ({','.join(_COLUMNS)}) VALUES ({','.join('?' * len(_COLUMNS))})",
-                                  tuple(columns[name] for name in _COLUMNS))
+                _insert_attempt(self.conn, columns)
             except sqlite3.IntegrityError as exc:
                 raise UsageAccountingError(f"usage attempt already recorded: {attempt_id}") from exc
         else:
-            names = [name for name in _COLUMNS if name != "attempt_id"]
+            names = [name for name in columns if name != "attempt_id"]
             updated = self.conn.execute(
                 f"UPDATE attempts SET {','.join(f'{name}=?' for name in names)} WHERE attempt_id=? AND revision=?",
                 (*(columns[name] for name in names), attempt_id, int(previous["revision"]))).rowcount
@@ -1117,6 +1097,10 @@ def migrate_from_journal(root: pathlib.Path | str, *, initialize_journal: bool =
                         report["window_index"] = _ensure_read_index(root, path, tier, "attempts_root_time", ROOT_TIME_INDEX)
                         report["route_index"] = _ensure_read_index(root, path, tier, "attempts_provider_model_time", ROUTE_TIME_INDEX)
                         report["dirty_owner_index"] = _ensure_read_index(root, path, tier, "dirty_owners_revision", DIRTY_REVISION_INDEX)
+                        report["open_set_indexes"] = {name: _ensure_read_index(root, path, tier, name, ddl)
+                                                      for name, ddl in (*_open_sets.INDEXES.items(),
+                                                                        (_open_sets.WORKING_INDEX,
+                                                                         _open_sets.upgrade_working_index))}
                     report.update(_reconcile_exported_work_caps(root, status))
                     report.update(_backfill_root_caps(root, status))
             else:
@@ -1132,18 +1116,24 @@ def migrate_from_journal(root: pathlib.Path | str, *, initialize_journal: bool =
     return report
 
 
-def _ensure_read_index(root: pathlib.Path, path: pathlib.Path, tier: str, name: str, ddl: str) -> str:
-    """A read index on a store an older body created: built once at the lifespan boot while
-    writers are quiescent, never by a reader; ``present`` costs one schema lookup. A failed build
-    leaves readers on existing indexes (same answer, broader scan) until the next boot."""
+def _ensure_read_index(root: pathlib.Path, path: pathlib.Path, tier: str, name: str,
+                       ddl: str | Callable[[sqlite3.Connection], str]) -> str:
+    """Prepare an optional read index at lifespan boot, never on an ordinary read.
+
+    Skip existing plain DDL after a schema lookup. A preparer runs in a write transaction
+    even when its index exists, may refresh stale hints and returns ``created`` or ``present``.
+    On failure report deferral; readers retain the same selection with the available indexes.
+    """
     try:
         with contextlib.ExitStack() as stack:
             if tier == TIER_NAME:
                 stack.enter_context(_named_lock(root, LOCK_REL.name, timeout_sec=USAGE_LOCK_TIMEOUT_SEC, stale_sec=90.0))
             conn = stack.enter_context(_core.connection(path, tier, wait_sec=USAGE_LOCK_TIMEOUT_SEC, opener=_connect))
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone():
+            if not callable(ddl) and _open_sets.index_clause(conn, name):
                 return "present"
             with _core.transaction(conn, write=True, commit_wait_sec=USAGE_LOCK_TIMEOUT_SEC):
+                if callable(ddl):
+                    return ddl(conn)
                 conn.execute(ddl)
         return "created"
     except (sqlite3.Error, _core.StoreError, UsageAccountingError) as exc:
@@ -1268,6 +1258,11 @@ def _import(root: pathlib.Path, path: pathlib.Path, tier: str) -> Dict[str, Any]
             **({"unverified_work_caps": unverified} if unverified else {})}
 
 
+def _insert_attempt(conn: sqlite3.Connection, columns: Dict[str, Any]) -> None:
+    conn.execute(f"INSERT INTO attempts ({','.join(columns)}) VALUES ({','.join('?' * len(columns))})",
+                 tuple(columns.values()))
+
+
 def _build(tmp: pathlib.Path, tier: str, records: Sequence[Dict[str, Any]], provenance: Dict[str, Any], *,
            work_caps: Optional[dict] = None) -> Dict[str, int]:
     last: Dict[str, Dict[str, Any]] = {}
@@ -1295,15 +1290,17 @@ def _build(tmp: pathlib.Path, tier: str, records: Sequence[Dict[str, Any]], prov
     conn = _connect(tmp, tier, create=True)
     try:
         # BEGIN belongs inside executescript, which first commits any pending transaction.
-        conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA)
+        conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA + ";\n".join(
+            (*_open_sets.INDEXES.values(), _open_sets.WORKING_DDL)) + ";")
         conn.execute(f"PRAGMA application_id = {_APPLICATION_ID[tier]}")
         buckets: Dict[Tuple[str, str], Bucket] = {}
         for attempt_id, row in sorted(last.items(), key=lambda item: int(item[1]["seq"])):
             materialized = durable_literals(row)
             columns = _encode(materialized)
             columns.update(_derived(materialized, stamps.get(attempt_id), revisions[attempt_id], first[attempt_id]))
-            conn.execute(f"INSERT INTO attempts ({','.join(_COLUMNS)}) VALUES ({','.join('?' * len(_COLUMNS))})",
-                         tuple(columns[name] for name in _COLUMNS))
+            if _open_sets.has_closed_fact(materialized.get("recovery")):
+                columns[_open_sets.CLOSED_REVISION] = columns["revision"]
+            _insert_attempt(conn, columns)
             stored = _decode(conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone())
             delta = summary_delta(stored)
             for scope, key, cap in summary_keys(stored):

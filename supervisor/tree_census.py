@@ -289,14 +289,13 @@ def conflicting_writers(q: Any, predecessor: str, *, drive_root: Any = None, own
                 blockers.append({"kind": "dispatchable_member", "task_id": tid})
     links_known = True  # a damaged row is called unlinked only once every link source answered
     try:
-        from ouroboros.owner_pause import tree_model_requests
-        attempts = tree_model_requests(custody_root, predecessor)  # read once for both uses
+        from ouroboros.owner_pause import tree_model_custody
+        model_members, attempts = tree_model_custody(custody_root, predecessor)
     except Exception as exc:
-        attempts, links_known = [], False
+        model_members, attempts, links_known = set(), [], False
         blockers.append({"kind": "attempt_custody_unreadable", "detail": str(exc)[:200] or type(exc).__name__})
     # The tree's durable facts come from the one memo; what depends on the moment is derived below.
-    facts = writer_facts(custody_root, predecessor, linked={
-        *members, *(str(attempt.get("task_id") or "") for attempt in attempts or ())})
+    facts = writer_facts(custody_root, predecessor, linked=members | model_members)
     members.update(facts.tree_ids)
     if facts.tree_error:
         links_known = False
@@ -386,14 +385,14 @@ def _model_handoff(attempt, member_results, for_continue):
 
 def model_handoffs(custody_root, predecessor, *, member_results=None, for_continue=False, attempts=None):
     """Read the same unresolved model recipients for admission and display. Never repairs.
-    ``attempts``: the root's open attempts the caller already read (``None``: read here). A tree with
-    none reads no member; one with some reads them from the census's memo (``tree_census``)."""
+    ``attempts``: the caller's in-flight sends (``None``: read the tree's model custody here)."""
     blockers = []
     try:
-        from ouroboros.owner_pause import tree_model_requests
-        if attempts is None:  # the root's open attempts only (the store's open-set index)
-            attempts = tree_model_requests(custody_root, predecessor)
-        if attempts and member_results is None:
+        from ouroboros.owner_pause import tree_model_custody
+        links = ()
+        if attempts is None:
+            links, attempts = tree_model_custody(custody_root, predecessor)
+        if (links or attempts) and member_results is None:
             facts = writer_facts(custody_root, predecessor)
             if facts.census_error:
                 raise ValueError(facts.census_error)

@@ -9,10 +9,12 @@ as by ``config``, which is why it holds no settings-file knowledge.
 
 from __future__ import annotations
 
-import dataclasses
 import copy
+import dataclasses
 import json
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import AbstractSet, Mapping
 
 from ouroboros.settings_defaults import SETTINGS_DEFAULTS
@@ -663,6 +665,12 @@ def processing_on_target(target: Mapping, tier: str | None, connection: tuple[st
     return tier
 
 
+def send_binding_options(account: str | None, tier: str | None, connection: tuple[str, str] | None) -> dict:
+    """Bind a logical send's account and tier together; their transport still verifies the actual recipient."""
+    return {"model_account_override": account, "processing_preference": tier,
+            **({"processing_connection": connection} if connection else {})}
+
+
 def moved_send_processing_options(task_metadata: object, captured: object, model: str, use_local: bool, role: str, *,
                                   overrides: dict | None = None) -> dict:
     """Keep the captured tier unless the wait card moved a destination-bound send: then resolve for its new route."""
@@ -850,6 +858,39 @@ def safety_route(read=None) -> tuple[str, bool]:
 
     model, local = following_route("safety", read=_runtime if read is None else read)
     return (model.removesuffix(" (local)") if local else model), local
+
+
+@dataclasses.dataclass
+class SafetySlotWatch:
+    """The selected or last applied Safety slot, distinct from a local fallback it might send to."""
+
+    binding: tuple[str, bool, str]
+
+
+SAFETY_SLOT_WATCH: ContextVar[SafetySlotWatch | None] = ContextVar("safety_slot_watch", default=None)
+
+
+@contextmanager
+def safety_slot_watch(watch: SafetySlotWatch | None):
+    token = SAFETY_SLOT_WATCH.set(watch)
+    try:
+        yield
+    finally:
+        SAFETY_SLOT_WATCH.reset(token)
+
+
+def apply_wait_rebind(kwargs: Mapping, binding: tuple[str, bool, str], *, explicit: bool = False) -> dict:
+    """Project a moved slot or an accepted Switch. Switch keeps the call's captured tier and caller-owned options."""
+    model, local, account = binding
+    role = str(kwargs.get("model_role") or "")
+    updated = {**kwargs, "model": model, "use_local": local}
+    if explicit or "model_account_override" in updated or account:
+        updated["model_account_override"] = account
+    if not explicit and "processing_preference" in updated:
+        updated["processing_preference"] = resolve_processing_preference(role, model=model, use_local=local)
+    if role == "safety" and not explicit and (watch := SAFETY_SLOT_WATCH.get()) is not None:
+        watch.binding = binding  # Advance the baseline only after preparing the replacement request.
+    return updated
 
 
 def get_safety_model() -> str:

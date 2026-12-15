@@ -326,9 +326,10 @@ def _open_remote_operations(root: Any) -> List[Tuple[str, str, dict]]:
     neither the store nor its journal never had money (``store_switch``'s rule) and holds no operation; a journal
     still waiting for its import (this read passes ``migrate=False``), contention or a damaged store raise: unknown,
     never none."""
-    from ouroboros import usage_store
+    from ouroboros import _usage_open_sets, usage_store
     from ouroboros.execution_domain import is_remote_ref
     from ouroboros.observability import call_manifest_path
+    from ouroboros.store_capture import capture
     from ouroboros.usage_ledger import LEDGER_REL
     from ouroboros.utils import read_json_dict
 
@@ -336,13 +337,14 @@ def _open_remote_operations(root: Any) -> List[Tuple[str, str, dict]]:
     if not (root / usage_store.STORE_REL).exists() and not (root / LEDGER_REL).exists():
         return []
     with usage_store.hold(root, write=False, migrate=False) as txn:
-        rows = usage_store.decode_attempts(txn.attempt_rows(usage_store._OPEN_PREDICATE))
+        sql = _usage_open_sets.working_select(txn.conn, "seq, task_id, attempt_id, "
+                                             "CASE WHEN task_id IS NULL THEN extra END AS legacy_task", remote=True)
+        selected = capture(txn.conn, sql,
+                           columns=("seq", "task_id", "attempt_id", "legacy_task"))
     out = []
-    for row in rows:
-        if row.get("provider") != "claudexor":
-            continue
-        request = read_json_dict(call_manifest_path(root, str(row.get("task_id") or ""),
-                                                    f"{row.get('attempt_id')}_model_request")) or {}
+    for _seq, task_id, attempt_id, extra in sorted(selected.tuples(), key=lambda row: row[0]):
+        key = _usage_open_sets.task_key(task_id, extra)
+        request = read_json_dict(call_manifest_path(root, key, f"{attempt_id}_model_request")) or {}
         ref, operation = request.get("engine_ref"), str(request.get("operation_id") or "")
         if is_remote_ref(ref) and operation:
             out.append(("operation", operation, dict(ref)))

@@ -1182,6 +1182,7 @@ class TaskDetailResponse(CompletionLineFields, total=False):
     cost_breakdown: TaskCostBreakdown
     history_retention: HistoryRetentionProjection  # routine progress is detail-only; only a problem appears on the collapsed card
     model_waits: Dict[str, Any]
+    review_wait: Optional[Dict[str, Any]]  # opt-in exact live view only: task_id, chat_id, project_id, wait; never stored detail
     question_rooms: Dict[str, QuestionRoom]  # keyed by the exact owner_quiz id
     # "pending" means "Cancelling…"; running/scheduled stays truthful. Absent when settled or unrequested.
     cancel_state: str

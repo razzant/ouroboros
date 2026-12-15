@@ -34,7 +34,7 @@ def review_operation_fields(actor: dict) -> dict:
 def parse_model_response(model: str, result: Any, headers_dict: Any) -> dict:
     usage = result.get("usage", {}) if isinstance(result, dict) else {}
     resolved_model = str(usage.get("resolved_model") or model)
-    provider = str(usage.get("provider") or "openrouter")
+    provider = str(usage.get("provider") or "").strip() or "unknown"
     slot_id = str(result.get("slot_id") or "") if isinstance(result, dict) else ""
     operation_fields = review_operation_fields(result if isinstance(result, dict) else {})
     cost = reported_review_cost(usage, headers_dict)
@@ -42,7 +42,7 @@ def parse_model_response(model: str, result: Any, headers_dict: Any) -> dict:
         return {
             "model": "" if operation_fields["operation_state"] == "not_dispatched" else str(usage.get("resolved_model", model) or ""),
             "request_model": model,
-            "provider": str(usage.get("provider") or "unknown"), "verdict": "PENDING" if operation_fields["late_result_pending"]
+            "provider": provider, "verdict": "PENDING" if operation_fields["late_result_pending"]
             and operation_fields["operation_state"] != "custody_lost" else "ERROR",
             "text": result if isinstance(result, str) else str(result.get("error") or ""),
             "tokens_in": 0, "tokens_out": 0, "cost_estimate": cost,

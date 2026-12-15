@@ -390,9 +390,11 @@ def test_test_reports_three_distinct_429s_without_retry(stub, answer, message):
     (429, "You've reached your concurrent request limit", 'provider_transient', True),
     (429, 'An unknown limit', 'provider_transient', True),
 ])
-def test_provider_refusals(stub, status, message, kind, retry):
+def test_provider_refusals(stub, tmp_path, status, message, kind, retry):
+    from ouroboros.failure_classification import confirmed_api_key_refusal
     from ouroboros.loop_llm_call import classify_llm_exception
     from ouroboros.model_wait import model_wait_reason
+    from ouroboros.route_health import API_KEY_AUTH, API_KEY_BILLING, active_connection_refusal
 
     server, _ = stub
     server.error = (status, message)
@@ -400,6 +402,16 @@ def test_provider_refusals(stub, status, message, kind, retry):
         chat()
     fact = classify_llm_exception(error.value)
     assert (fact.kind, fact.retry_same_request, fact.status_code) == (kind, retry, status)
+    expected = API_KEY_AUTH if status == 401 else API_KEY_BILLING if kind == 'quota_exhausted' else ''
+    assert confirmed_api_key_refusal(error.value, model=ROUTE, use_local=False) == expected
+    if status == 429:
+        revision = error.value.physical_attempt_capture.connection_revision
+        assert revision
+        episode = active_connection_refusal(tmp_path, 'openai-compatible', NAME, current_revision=revision)
+        if expected:
+            assert (episode['status_code'], episode['code'], episode['words']) == (429, 'quota_exhausted', message)
+        else:
+            assert episode is None
     if kind == 'subscription_window_exhausted':
         assert model_wait_reason(error.value) == 'quota'
     if status == 401:
@@ -462,7 +474,7 @@ def test_direct_main_only_parks_on_a_settled_membership_window(stub, tmp_path, w
 @pytest.mark.parametrize('cause', ['missing', 'unconfirmed-window'])
 def test_a_membership_wait_card_names_its_profile_and_only_a_received_window(stub, tmp_path, cause, model):
     """A Kimi Code wait card carries its row's profile. Its usage-window code (``refusal_code``) needs a received,
-    settled 429 (``model_wait._confirmed_resource_refusal``): an unavailable key, or the window's words with no
+    settled 429 (``failure_classification.confirmed_subscription_refusal``): an unavailable key, or the window's words with no
     response behind them, never shows it."""
     from threading import Event
     from queue import Queue

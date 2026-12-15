@@ -900,6 +900,15 @@ def _task_get_response(request: Request) -> JSONResponse:
     except ValueError as exc:
         return json_error(str(exc), 400)
     drive_root = request_drive_root(request)
+    if (wait := getattr(request, "query_params", {}).get("review_wait")) is not None:
+        from ouroboros.gateway.task_model_wait import review_wait_view
+
+        try:
+            wait_id = validate_task_id(wait)
+        except ValueError as exc:
+            return json_error(str(exc), 400)
+        return UTF8JSONResponse({"review_wait": review_wait_view(drive_root, task_id, wait_id)},
+                                headers={"Cache-Control": "no-store"})
     try:
         data = load_effective_task_result(drive_root, task_id)
         if not data:

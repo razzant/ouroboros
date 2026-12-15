@@ -813,6 +813,9 @@ test('a cause is said in the wait card\'s words where it has them, as its code w
     assert.equal(causeWords('quota_exhausted'), 'Waiting for quota');
     assert.equal(causeWords('auth_error'), 'Sign-in required');
     assert.equal(causeWords('connection_unavailable'), 'Key unavailable');
+    // A refusal its own attempt proved of an API key keeps the key card's title; the generic classes above stay theirs.
+    assert.equal(causeWords('api_key_auth'), 'API key rejected');
+    assert.equal(causeWords('api_key_billing'), 'Provider declined billing');
     // No card waits for a server engine this computer may not send to yet: that cause has words of its own.
     assert.equal(causeWords('remote_scope_unconfirmed'), 'Sending to the server engine is not confirmed here');
     assert.equal(causeWords('provider_transient'), 'provider_transient', 'a code this page has no words for is shown as it is');

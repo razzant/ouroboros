@@ -1,6 +1,6 @@
-// Task-local subscription recovery. The host owns waits, revisions and the
+// Task-local model access recovery. The host owns waits, revisions and the
 // application of an action; this view only preserves and presents those facts.
-import { APP_SETTINGS_ORIGIN, fetchJson, jsonPost } from './api_client.js';
+import { APP_SETTINGS_ORIGIN, fetchJson, fetchTaskDetailStrict, jsonPost } from './api_client.js';
 import { claudexorStatus } from './claudexor_status_store.js';
 import { startLogin } from './harness_accounts.js';
 import { createModelRolesEditor, MODEL_ACCOUNTS_KEY, modelRolesHost, parseModelSource } from './model_roles.js';
@@ -11,6 +11,7 @@ import { taskDoneIsTerminal } from './log_events.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
 import { keyPath } from './settings_connections.js';
 import { KIMI_CODE } from './kimi_code_preset.js';
+import { tr } from './i18n.js';
 
 /** Settings deep-link path for an API ``connection_id`` (``openrouter`` or ``openrouter@name``); empty for non-API rows. */
 export function connectionSettingsPath(connectionId = '') {
@@ -50,6 +51,11 @@ export function modelWaitRoleLabel(role = '') {
     return String(role || 'Model');
 }
 
+/** A typed API key refusal's words (a wait's `refusal_code`, a fallback's `cause`); '' for any other code. */
+export function apiKeyRefusalLabel(code) {
+    return code === 'api_key_auth' ? 'API key rejected' : code === 'api_key_billing' ? 'Provider declined billing' : '';
+}
+
 /** A wait's reason as its row names it; `''` proves no cause, and `observesAccess` false watches no access
  *  return: both wait on provider access. A work's card says a fallback's cause in the same words (card_model.js). */
 export function modelWaitReasonLabel(reason, observesAccess = true) {
@@ -63,7 +69,9 @@ export function modelWaitReasonLabel(reason, observesAccess = true) {
 export const MODEL_WAIT_REASONS = ['quota', 'auth', 'auth_quota', 'unavailable', 'connection_unavailable'];
 
 const sameWait = (left, right) => left?.wait_id === right.wait_id && left.task_attempt === right.task_attempt
-    && (left.model_wait_owner_id || '') === (right.model_wait_owner_id || '');
+    && (left.model_wait_owner_id || '') === (right.model_wait_owner_id || '')
+    && left.review_operation?.retry_key === right.review_operation?.retry_key
+    && left.review_operation?.slot_id === right.review_operation?.slot_id;
 
 /** A late snapshot cannot rewind a row or reopen a resolved wait episode. */
 export function mergeModelWaits(previous = {}, incoming = {}) {
@@ -95,15 +103,38 @@ export function mergeModelWaits(previous = {}, incoming = {}) {
     return result;
 }
 
-const liveReviewWait = (row) => row.review_operation?.owner_id
+const liveReviewWait = (row) => row?.review_operation?.owner_id
     && row.review_operation.owner_id === row.model_wait_owner_id
     && row.review_operation.retry_key && row.review_operation.slot_id;
+
+const liveWait = (row, finished, attempt) => row.state === 'waiting' && row.task_attempt === attempt
+    && (!finished || liveReviewWait(row));
+
+const sameWaitingRow = (row, current) => Boolean(row && current?.state === 'waiting'
+    && sameWait(row, current) && row.revision === current.revision);
+
+// Inert holds the same editor, including the keyboard's place. Restore focus only if the hold took
+// it and no other field or control now has it. Hidden copies never take back focus.
+const heldFocus = new WeakMap();
+const waitNotices = new WeakMap();
+export function setWaitInert(node, inert) {
+    if (node.inert === inert) return false;
+    const doc = node.ownerDocument || document;
+    if (inert && node.contains(doc.activeElement)) heldFocus.set(node, doc.activeElement);
+    node.inert = inert;
+    if (!inert) {
+        const focused = heldFocus.get(node);
+        heldFocus.delete(node);
+        if (!node.hidden && focused?.isConnected && doc.activeElement === doc.body) focused.focus({ preventScroll: true });
+    }
+    waitNotices.get(node)?.();
+    return true;
+}
 
 export function activeModelWaits(waits = {}, finished = false, currentAttempt = 0) {
     const rows = Object.values(waits);
     const attempt = currentAttempt || Math.max(0, ...rows.map((row) => row.task_attempt));
-    return rows.filter((row) => row.state === 'waiting' && row.task_attempt === attempt
-        && (!finished || liveReviewWait(row)));
+    return rows.filter(row => liveWait(row, finished, attempt));
 }
 
 export function modelWaitAction(taskId, row, action, fields, requestId) {
@@ -151,6 +182,7 @@ const requestIdentity = () => globalThis.crypto?.randomUUID?.()
 export const MAIN_KEEPS_TIER = "Main keeps its tier. To move Ultrafast to another model or account, confirm it in Settings › Models. Uncheck this option to switch only this task.";
 
 const CHOICE_NOT_ACCEPTED = 'Your choice was not accepted.';
+const CHOICE_NOT_SENT = 'Your choice was not sent.';
 const SENDING_CHOICE = 'Sending your choice…';
 
 const savedFor = (row, id, outcome) => id && row.saved_request_id === id ? true
@@ -202,15 +234,17 @@ function decisionView(taskId, row, view) {
     const repeat = unconfirmed && saved !== true ? null
         : pending ? (!same ? pendingRequest(taskId, row) : currentFailure ? sent : null)
             : currentFailure?.retry && row.revision === sent.revision ? sent : null;
-    // A conflict names the exact winner, even across revisions. Without it a snapshot can only
-    // relate a same-revision claim to this tab's choice, not prove a refusal.
+    // The local refusal to send and the host's acceptance can arrive in either order.
+    const withheld = view.withheld?.revision === row.revision ? view.withheld : null;
+    const notSent = withheld?.choice ? CHOICE_NOT_SENT : '';
     const winnerId = choice?.failure?.winnerId;
-    const earlier = pending && choice && pending.request_id !== choice.body.request_id
+    const competing = pending && choice && pending.request_id !== choice.body.request_id
         && choice.body.request_id !== row.applied_request_id
         && (winnerId ? pending.request_id === winnerId : pending.revision === choice.body.revision)
         ? competingChoiceWords(row, choice) : '';
+    const earlier = notSent && pending?.revision === row.revision ? notSent : competing;
     const warning = ((unconfirmed && saved === true) || currentFailure?.winnerId ? '' : currentFailure?.message) || view.error;
-    return { pending, repeat, sent, sending, warning, saveWords, earlier, retryingEarlier: earlier && same && sending };
+    return { pending, repeat, sent, sending, warning, saveWords, withheld, notSent, earlier, retryingEarlier: earlier && same && sending };
 }
 
 export function isModelWaitReference(value) {
@@ -219,13 +253,13 @@ export function isModelWaitReference(value) {
 
 /**
  * One controller per chat; one keyed view per wait inside the existing card.
- * getRecord may materialize the real task card, never an invented task identity.
+ * A wait can materialize its real task card, never an invented identity; its open/closed state feeds the block predicate.
  * No polling, timer, login job or task lifecycle is owned by this component.
  */
-export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn(),
+export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn) => fn(),
     onChange = () => {}, openSettings = () => {}, login = startLogin, notify = () => {},
     includeWait = () => true,
-    read = fetchJson, send = sendModelWaitDecision,
+    read = fetchJson, readDetail = fetchTaskDetailStrict, send = sendModelWaitDecision,
     // What a switch to a model on a server engine would send there is confirmed before the claim (remote_recipients).
     confirm = (preview) => confirmRecipients({ preview, confirmLabel: 'Confirm and switch' }),
     store = claudexorStatus, doc = () => document } = {}) {
@@ -235,6 +269,47 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
     let serial = 0;
     let settingsPromise = null;
     const readAbort = new AbortController();
+    const inProject = chatId > 1;
+    let roomActivities = new Map(), roomMembers = new Map();
+    const reviewPortal = (taskId, row) => chatId === 1 && liveReviewWait(row)
+        && getRecord(taskId, false)?.root?.dataset.portal === '1';
+
+    function projectControls(taskId, task) {
+        if (!inProject) return false;
+        const activity = roomActivities.get(taskId);
+        // The activity list contains roots, not helpers. A room member's owner-action ids identify
+        // its wait but not its revision; its own addressed task detail completes that evidence.
+        const member = getRecord(taskId, false)?.isSubagent ? roomMembers.get(taskId) : null;
+        const forMember = row => member?.queue_attempt === row.task_attempt && member.turn?.some(turn =>
+            turn.kind === 'action' && turn.code === 'model_access' && turn.task_id === taskId && turn.wait_id === row.wait_id);
+        if (task.projectDetail) task.projectDetail = Object.fromEntries(Object.entries(task.projectDetail)
+            .filter(([, row]) => forMember(row)));
+        if (task.projectRead?.rows.some(row => !forMember(row))) task.projectRead = null;
+        const needDetail = [];
+        let changed = false;
+        for (const { row, node } of task.views.values()) {
+            if (!apiKeyRefusalLabel(row.refusal_code)) continue;
+            const named = forMember(row);
+            const proof = activity?.task_attempt === row.task_attempt ? activity.model_waits?.[row.wait_id]
+                : named ? task.projectDetail?.[row.wait_id] : null;
+            const current = proof?.requires_owner_action === true && sameWaitingRow(row, proof);
+            changed = setWaitInert(node, !current) || changed;
+            if (named && !current) needDetail.push(row);
+        }
+        if (!needDetail.length) return changed;
+        const signature = JSON.stringify(needDetail.map(row => [row.wait_id, row.task_attempt, row.revision]));
+        if (task.projectRead?.signature === signature) return changed;
+        const reading = task.projectRead = { signature, rows: needDetail };
+        const readIsCurrent = () => !destroyed && tasks.get(taskId) === task && task.projectRead === reading;
+        void readDetail(taskId, { signal: readAbort.signal }).then(detail => {
+            if (!readIsCurrent()) return;
+            const rows = Object.fromEntries(needDetail.map(row => [row.wait_id, detail?.model_waits?.[row.wait_id]])
+                .filter(([, row]) => row && forMember(row)));
+            task.projectDetail = { ...task.projectDetail, ...rows };
+            if (!adopt(taskId, rows)) onDomWrite(() => projectControls(taskId, task));
+        }).catch(() => { if (readIsCurrent()) task.projectRead = null; });
+        return changed;
+    }
 
     // `waiting`: an admitted wait of the task's current attempt is open; `ownerAction`: one of them needs the owner
     // (the host's own revision-bound `requires_owner_action`, never read from its words).
@@ -319,8 +394,32 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         return true;
     }
 
+    function paintDecisionNotice(taskId, view, decision = decisionView(taskId, view.row, view)) {
+        const { node, row } = view;
+        const movedReview = reviewPortal(taskId, row);
+        // A losing press is history; whether this exact editor is vouched for now is not.
+        const unavailable = decision.withheld && !canSend(view) ? (movedReview
+            ? tr('model_wait.review_unconfirmed_project', 'Review status is unconfirmed. Check it in the project.')
+            : 'Status unavailable') : '';
+        const outcome = unavailable ? '' : movedReview
+            ? tr('model_wait.review_earlier_project', 'Check its outcome in the project.') : 'Waiting for the task to apply it.';
+        const stateWords = decision.pending ? (unavailable ? 'Request accepted.' : movedReview
+            ? tr('model_wait.review_pending_project', 'Request accepted. Check its outcome in the project.')
+            : 'Request accepted; waiting for the task to apply it.') : decision.sending ? SENDING_CHOICE : '';
+        const notice = node.querySelector('[data-wait-notice]');
+        const words = (decision.earlier
+            ? [decision.earlier, decision.pending.action === 'retry' ? 'Earlier accepted request: Try again.'
+                : 'Earlier accepted request:', decision.saveWords, outcome, decision.retryingEarlier ? 'Retrying the earlier request…'
+                : !unavailable && decision.repeat && 'Retry resends the earlier request.', decision.warning, unavailable]
+            : [decision.notSent, decision.saveWords, stateWords, decision.warning, unavailable]).filter(Boolean).join(' ');
+        if (notice.textContent !== words) notice.textContent = words;
+        const tone = decision.notSent || decision.earlier || decision.warning || unavailable ? 'warn' : 'neutral';
+        if (notice.dataset.tone !== tone) notice.dataset.tone = tone;
+    }
+
     function updateView(taskId, view, row) {
         view.row = row;
+        if (view.withheld?.revision < row.revision) view.withheld = null;
         const node = view.node;
         const decision = decisionView(taskId, row, view);
         const pending = decision.sending || Boolean(decision.pending);
@@ -334,6 +433,7 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         const mixed = reason === 'auth_quota';
         const pool = reason === 'unavailable';
         const keyOff = reason === 'connection_unavailable';
+        const apiRefusal = apiKeyRefusalLabel(row.refusal_code);
         const quota = reason === 'quota';
         // A wait whose refusal proved both causes carries its quota window too; the row's own evidence.
         const quotaClock = quota || mixed;
@@ -343,7 +443,7 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         const windowSpent = membership && row.refusal_code === 'subscription_window_exhausted';
         node.querySelector('[data-wait-role]').textContent = modelWaitRoleLabel(row.role);
         node.querySelector('[data-wait-reason]').textContent = windowSpent ? 'Membership usage limit reached'
-            : modelWaitReasonLabel(reason, observesAccess);
+            : apiRefusal || modelWaitReasonLabel(reason, observesAccess);
         // Amber only while the wait needs the owner (the host's revision-bound fact); a wait that goes on by itself is a
         // quiet tray with a neutral sentence (docs/DESIGN.md "Status marks").
         const owner = row.requires_owner_action === true;
@@ -351,7 +451,7 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         node.querySelector('[data-wait-reason]').dataset.tone = owner ? 'warn' : 'neutral';
         const model = parseModelSource(row.model).model || row.model;
         const key = routeConnectionId(row.model);
-        node.querySelector('[data-wait-model]').textContent = `${model || 'Model'} · ${keyOff
+        node.querySelector('[data-wait-model]').textContent = `${model || 'Model'} · ${keyOff || apiRefusal
             ? (key ? connectionLabel(key) : apiProviderLabel(parseModelSource(row.model).source))
             : windowSpent ? 'Kimi Code membership key' : !observesAccess ? 'Configured API access'
                 : row.credential_profile_id ? `Account: ${row.credential_profile_id}` : 'Auto rotation'}`;
@@ -362,7 +462,8 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         const managed = row.managed === true;
         node.querySelector('[data-wait-reset]').textContent = ((keyOff
             ? `This ${membership ? 'membership' : 'API'} key is turned off or removed in Accounts. ${managed ? 'Retry once it is back, or stop.'
-                : 'Turn it back on, choose another model, or stop.'}` : windowSpent
+                : 'Turn it back on, choose another model, or stop.'}` : apiRefusal
+            ? (managed ? 'Retry after access is restored, or stop.' : 'Check the key or billing in Accounts, then try again, change model, or stop.') : windowSpent
             ? `${known ? `The limit resets ${reset.toLocaleString()}.` : 'Reset time not reported; check it in Kimi Code Console.'} Try again after the reset, ${managed ? '' : 'choose another model, '}or stop.`
             : !observesAccess
             ? `Automatic access checks are unavailable. Retry after access is restored, ${managed ? '' : 'choose another model, '}or stop.` : (mixed
@@ -383,16 +484,8 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
             ? requested.auto_continue : row.auto_continue !== false;
         const auth = node.querySelector('[data-wait-login]');
         auth.hidden = reason !== 'auth' || !observesAccess;
-        node.querySelector('[data-wait-settings]').textContent = mixedWait || keyOff ? 'Accounts' : 'Settings';
-        const stateWords = decision.pending ? 'Request accepted; waiting for the task to apply it.'
-            : decision.sending ? SENDING_CHOICE : '';
-        const notice = node.querySelector('[data-wait-notice]');
-        notice.textContent = (decision.earlier
-            ? [decision.earlier, 'Earlier accepted request:', decision.saveWords,
-                'Waiting for the task to apply it.', decision.retryingEarlier ? 'Retrying the earlier request…'
-                    : decision.repeat && 'Retry resends the earlier request.', decision.warning]
-            : [decision.saveWords, stateWords, decision.warning]).filter(Boolean).join(' ');
-        notice.dataset.tone = decision.earlier || decision.warning ? 'warn' : 'neutral';
+        node.querySelector('[data-wait-settings]').textContent = mixedWait || keyOff || apiRefusal ? 'Accounts' : 'Settings';
+        paintDecisionNotice(taskId, view, decision);
         node.querySelector('[data-wait-repeat]').hidden = !decision.repeat;
         node.querySelectorAll('button, input, select').forEach((el) => { el.disabled = pending; });
         node.querySelector('[data-wait-repeat]').disabled = decision.sending;
@@ -450,8 +543,12 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
             if (!task.host) {
                 task.host = getDoc().createElement('section');
                 task.host.className = 'model-waits';
-                task.host.setAttribute('aria-label', 'Subscription access');
+                task.host.setAttribute('aria-label', 'Model access');
                 task.host.innerHTML = '<div data-wait-rows></div><div class="model-wait-footnote" data-wait-slot></div>';
+                // The System door can hold the entire section rather than one editor.
+                waitNotices.set(task.host, () => {
+                    for (const view of task.views.values()) if (view.withheld) paintDecisionNotice(taskId, view);
+                });
             }
             card.timelineEl.before(task.host);
             const focused = task.focused;
@@ -468,11 +565,16 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
             let view = task.views.get(row.wait_id);
             if (!view) {
                 view = createView(taskId, row);
+                if (chatId === 1 && card.root.dataset.portal === '1'
+                        && (row.requires_owner_action === true || liveReviewWait(row))) view.node.hidden = true;
                 task.views.set(row.wait_id, view);
                 task.host.querySelector('[data-wait-rows]').append(view.node);
+            } else if (chatId === 1 && liveReviewWait(row) && !sameWaitingRow(view.row, row)) {
+                setWaitInert(view.node, true); // A new offer needs its own proof; keep the same draft.
             }
             updateView(taskId, view, row);
         }
+        projectControls(taskId, task);
         task.host.querySelector('[data-wait-slot]').textContent = active.some((row) => row.worker_slot_held === true)
             ? 'This task keeps its worker slot. Queued tasks may wait. Completed steps are kept.'
             : 'Completed steps are kept. Continuation is available while Ouroboros remains running.';
@@ -502,10 +604,13 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         return ending ? finish(taskId, ending.completion_notice?.connection_refusal) : onDomWrite(() => paint(taskId));
     }
 
+    const canSend = ({ node, row }) => !destroyed && node.isConnected && !node.hidden && !node.inert
+        && !node.closest('.model-waits')?.inert && row.state === 'waiting';
+
     async function submit(taskId, view, action, fields = {}, retry = false) {
         const task = tasks.get(taskId);
         const row = task?.waits[view.row.wait_id];
-        if (destroyed || row?.state !== 'waiting') return;
+        if (!canSend(view) || !sameWaitingRow(view.row, row)) return;
         const stillHeld = () => !destroyed && tasks.get(taskId) === task;
         const decision = decisionView(taskId, row, view);
         if (decision.sending || (retry ? !decision.repeat : decision.pending)) return;
@@ -513,11 +618,12 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         try { body = retry ? decision.repeat : modelWaitAction(taskId, row, action, fields, requestIdentity()); }
         catch (error) { view.error = error.message; onDomWrite(() => paint(taskId)); return; }
         // A fresh choice replaces the draft's previous outcome. An exact retry updates only its own request.
-        let request = retry && [view.choice, view.replay].find((entry) => entry?.body.request_id === body.request_id);
+        const previous = retry && [view.choice, view.replay].find((entry) => entry?.body.request_id === body.request_id);
+        let request = previous;
         if (!request) {
             request = { body, persisted: null };
             if (retry) view.replay = request;
-            else { view.choice = request; view.replay = null; }
+            else { view.choice = request; view.replay = null; view.withheld = null; }
         }
         if (request.sending) return;
         const persisted = (saved) => {
@@ -525,12 +631,32 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
             request.persisted = { request_id: body.request_id, saved: typeof saved === 'boolean' || saved === null
                 ? saved : undefined }; // This attempt may have saved even if the prior attempt did not.
         };
+        const ownsRequest = () => stillHeld() && task.views.get(row.wait_id) === view
+            && (view.choice === request || view.replay === request);
+        const previousFailure = request.failure;
+        let withheld;
         request.sending = true;
         view.error = '';
         request.failure = null;
         onDomWrite(() => paint(taskId));
         try {
-            const answer = await sendDecision(body, { send, confirm, remember: (sent) => { request.body = sent; } });
+            const answer = await sendDecision(body, { confirm, send: async (sent) => {
+                // Both the confirmation and the addressed proof can outlive this view or claim.
+                const available = () => ownsRequest() && request.sending && canSend(view);
+                const proved = available() && (!view.reviewGuard || await view.reviewGuard());
+                const latest = task.waits[row.wait_id];
+                const pending = latest && pendingChoice(latest);
+                const current = sameWaitingRow(view.row, latest) && sameWait(row, latest);
+                const authorized = proved && available() && current;
+                if (!authorized
+                    || (pending ? (!retry || pending.request_id !== sent.request_id || pending.revision !== sent.revision)
+                        : decision.pending || latest.revision !== sent.revision || latest.applied_request_id === sent.request_id)) {
+                    withheld = true;
+                    throw new Error(CHOICE_NOT_SENT);
+                }
+                request.body = sent; // retain only the payload actually handed to the transport, including confirmation
+                return send(sent);
+            } });
             if (!stillHeld()) return;
             if (answer?.ok !== true || !answer.wait || !sameWait(row, answer.wait)) {
                 throw new Error('The request was not confirmed. Check the task state before retrying.');
@@ -539,6 +665,18 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
             adopt(taskId, { [answer.wait.wait_id]: answer.wait });
         } catch (error) {
             if (!stillHeld()) return;
+            if (withheld) {
+                // Nothing was submitted on this attempt (a recipient preview saves nothing).
+                // Withholding is not a lost reply and cannot replace evidence about a prior send.
+                request.failure = previousFailure;
+                if (ownsRequest()) {
+                    if (!previous) view[retry ? 'replay' : 'choice'] = null;
+                    if (sameWaitingRow(row, view.row) && (!retry || view.withheld?.revision !== row.revision)) {
+                        view.withheld = { revision: row.revision, choice: !retry };
+                    }
+                }
+                return;
+            }
             const failure = error?.body || error?.payload || {};
             const latest = failure.wait;
             const observed = latest && sameWait(row, latest) && Number.isInteger(latest.revision) && latest.revision >= 1;
@@ -602,6 +740,10 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         const node = getDoc().createElement('div');
         node.className = 'model-wait-row';
         node.dataset.waitId = row.wait_id;
+        // A frame can show the wait, but Main needs a census offer or a live review proof to act on it.
+        if ((chatId === 1 && liveReviewWait(row))
+                || (chatId && row.requires_owner_action === true && apiKeyRefusalLabel(row.refusal_code))) node.inert = true;
+        node.tabIndex = -1;  // Main's pill lands keyboard focus on this wait (main_waiting.js), beside its controls
         const editorId = `model-wait-editor-${++serial}-${requestIdentity()}`;
         const view = { node, row, editorId, editor: null, loading: false, ended: false, error: '', choice: null, replay: null };
         node.innerHTML = `<div class="model-wait-heading"><strong data-wait-role></strong><span class="ui-status" data-tone="neutral" data-wait-reason></span></div>
@@ -617,6 +759,7 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
                     <span class="model-wait-meta" data-wait-scope></span></div></div>
             <div class="model-wait-notice ui-status" data-wait-notice role="status" aria-live="polite"></div>
             <button class="btn btn-default" type="button" data-wait-repeat hidden>Retry request</button>`;
+        waitNotices.set(node, () => { if (view.withheld) paintDecisionNotice(taskId, view); });
         node.querySelector('[data-wait-auto]').addEventListener('change', (event) => {
             void submit(taskId, view, 'auto_continue', { auto_continue: event.target.checked });
         });
@@ -651,6 +794,37 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
     return {
         adopt,
         refresh(taskId) { return onDomWrite(() => paint(taskId)); },
+        roomSnapshot(data, connected) {
+            const activities = Array.isArray(data?.active_chat_activities) ? data.active_chat_activities : data?.active_direct_turns;
+            if (!inProject) return activities;
+            // An exact wait can be published during preparing or thinking. A lane still awaiting its carrier
+            // has no live owner; a connected, ready census must name the wait itself, not just an activity phase.
+            const current = connected && data?.supervisor_ready === true;
+            roomActivities = new Map((current && Array.isArray(activities) ? activities : []).filter(row => Number(row.chat_id) === chatId
+                && (row.phase === 'preparing' ? row.carrier !== 'awaiting' : ['thinking', 'working', 'finalizing'].includes(row.phase)))
+                .map(row => [row.activity_id, row]));
+            roomMembers = new Map((current && Array.isArray(data.works) ? data.works : [])
+                .filter(work => String(work.room) === String(chatId))
+                .flatMap(work => Object.entries(work.members?.states || {}).filter(([, member]) => member.confirmed === true)));
+            onDomWrite(() => {
+                let changed = false;
+                for (const [id, task] of tasks) changed = projectControls(id, task) || changed;
+                return changed;
+            });
+            return activities;
+        },
+        observeActivity(activity, room = chatId) {
+            const id = activity.activity_id;
+            if (Number(activity.chat_id ?? 1) === room) return this.observe(id, activity);
+            const task = tasks.get(id);
+            // The portal has already matched this activity to its room. Feed only its retained editors:
+            // Main's waiting navigator places them and uses main_attention for any new System door.
+            if (!task || getRecord(id, false)?.portalActivity !== activity) return false;
+            const rows = Object.entries(activity.model_waits || {}).filter(([key]) => task.views.has(key));
+            const attempt = Number.isInteger(activity.task_attempt) ? activity.task_attempt : 0;
+            return (rows.length > 0 || attempt > task.attempt)
+                && this.observe(id, { task_attempt: attempt, model_waits: Object.fromEntries(rows) });
+        },
         observe(taskId, value) {
             const attempt = Number.isInteger(value?.task_attempt) ? value.task_attempt : 0;
             if (attempt && attempt < (tasks.get(taskId)?.attempt || 0)) return false;
@@ -665,6 +839,67 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
             return false;
         },
         waiting(taskId) { const task = tasks.get(taskId); return Boolean(task && activeModelWaits(task.waits, task.finished, task.attempt).length); },
+        // The row this controller keeps for that exact wait (kept through a history rebuild), or null: one wait, one editor.
+        shownAt(taskId, waitId) { return tasks.get(taskId)?.views.get(waitId)?.node || null; },
+        *mountedWaits(taskId) {
+            for (const { row, node } of tasks.get(taskId)?.views.values() || []) yield { row, node };
+        },
+        matchesAt(taskId, evidence) {
+            const row = tasks.get(taskId)?.views.get(evidence?.wait_id)?.row;
+            return sameWaitingRow(row, evidence);
+        },
+        reviewAt(taskId, waitId) {
+            const row = tasks.get(taskId)?.views.get(waitId)?.row;
+            return liveReviewWait(row) ? row : null;
+        },
+        guardReviewAt(taskId, waitId, guard) {
+            const view = tasks.get(taskId)?.views.get(waitId);
+            if (view) view.reviewGuard = guard;
+        },
+        // Main has already selected and vouched for this mounted editor. Take an equal-revision receipt
+        // in place: painting the task would re-enter Main's placement from syncPhase's onChange.
+        mergeAttentionAt(taskId, evidence) {
+            const task = tasks.get(taskId), id = evidence.wait_id;
+            const view = task?.views.get(id), row = view?.row;
+            if (!(evidence.requires_owner_action === true || (evidence.requires_owner_action === false && liveReviewWait(row)))
+                    || !sameWaitingRow(row, evidence) || task.waits[id] !== row) return;
+            const next = mergeModelWaits({ [id]: row }, { [id]: evidence })[id];
+            if (next === row) return;
+            const node = view.node, focused = heldFocus.get(node) || getDoc().activeElement;
+            task.waits[id] = next;
+            updateView(taskId, view, next);
+            // A claimed request disables the old form. Keep its reading/focus place on the same row.
+            if (focused?.disabled && node.contains(focused)) {
+                if (node.inert) heldFocus.set(node, node);
+                else node.focus({ preventScroll: true });
+            }
+        },
+        *quietPortalWaits(id) {
+            for (const [taskId, task] of id ? [[id, tasks.get(id)]] : tasks) {
+                if (!task?.views.size) continue;
+                const card = getRecord(taskId, false);
+                if (card?.root?.dataset.portal !== '1') continue;
+                for (const { row, node } of task.views.values()) if (row.requires_owner_action === false) {
+                    yield { taskId, row, node, activity: card.portalActivity };
+                }
+            }
+        },
+        // The reader still has a draft, focus, confirmation or exact request here. Moving the door would discard it.
+        engagedAt(taskId, waitId) {
+            const view = tasks.get(taskId)?.views.get(waitId);
+            const decision = view && decisionView(taskId, view.row, view);
+            return Boolean(view && (view.choice?.sending || view.replay?.sending || view.loading || decision.earlier
+                || (decision.sent && (decision.warning || decision.pending?.request_id === decision.sent.request_id))
+                || (view.editor && !view.node.querySelector('[data-wait-picker]').hidden)
+                || heldFocus.has(view.node) || view.node.contains(getDoc().activeElement)));
+        },
+        // Newer card facts may withdraw an old census row; neither an unmounted view nor absence says it ended.
+        withdrawsAttention(taskId, said) {
+            const task = tasks.get(taskId);
+            const known = task?.waits[said.wait_id];
+            return Boolean(task && (task.attempt > said.task_attempt || (known && known.revision >= said.revision
+                && (!liveWait(known, task.finished, task.attempt) || known.requires_owner_action === false))));
+        },
         finish,
         forget(taskId) { const task = tasks.get(taskId); if (task) clearViews(task); tasks.delete(taskId); },
         // History replaces task cards, not the owner's unsubmitted form or

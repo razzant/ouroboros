@@ -293,6 +293,19 @@ def claudexor_error_fields(problem: dict, *, unknown: bool) -> Tuple[dict, str, 
     return dict(raw_failure), cause, retry_sec, other if isinstance(other, bool) else None
 
 
+def claudexor_no_model_work(result: dict) -> bool:
+    """A typed no-start receipt may omit usage and costs, but cannot contradict them or an answer."""
+    from ouroboros._usage_response import provider_cost_value
+
+    usage, cost = result.get("usage"), result.get("cost")
+    return (result.get("message") is None and not result.get("modelMismatch")
+            and (usage is None or (isinstance(usage, dict) and all(
+                count is None or (type(count) is int and count == 0) for count in usage.values())))
+            and (cost is None or (isinstance(cost, dict) and all(
+                cost.get(key) is None or provider_cost_value(cost[key]) == 0
+                for key in ("cashUsd", "estimatedUsd", "valuationUsd")))))
+
+
 def format_wait_duration(seconds: float) -> str:
     sec = max(1, int(round(seconds)))
     return f"{sec / 60.0:.1f} min" if sec >= 120 else f"{sec}s"
@@ -324,13 +337,108 @@ def avoid_profiles_scoped(fn):
     return wrapped
 
 
-def stamp_transport_wait_redial_flags(accumulated_usage: dict, transport_wait: Any, primary_refusal_kinds: Any) -> None:
-    """Record whether this round is a redial from an active refusal or vendor-paced wait episode."""
+def stamp_transport_wait_redial_flags(accumulated_usage: dict, transport_wait: Any, primary_refusal_kinds: Any) -> Any:
+    """Keep the wait stamps; return the live lost-answer grant separately, never in checkpointed usage."""
     accumulated_usage["_transport_wait_redial"] = transport_wait is not None
     accumulated_usage["_transport_wait_refusal_redial"] = bool(
         transport_wait is not None and getattr(transport_wait, "wait_cause", "") in primary_refusal_kinds)
     accumulated_usage["_transport_wait_vendor_paced"] = bool(
         transport_wait is not None and getattr(transport_wait, "vendor_paced", False))
+    if (getattr(transport_wait, "continuation_granted", False) is True
+            and transport_wait.wait_cause == "provider_outcome_unknown"):
+        return transport_wait
+    return None
+
+
+def _continuation_binding(model, local, pin):
+    from ouroboros.provider_models import parse_model_route
+
+    route = parse_model_route(model, use_local=False)
+    return (route, pin) if local is False and route.kind == "claudexor" and route.valid else None
+
+
+def continuation_send_options(call, role, account, *, ordinary):
+    """Consume the grant at the first ordinary dispatch, before any fallback or replacement view can use it."""
+    episode, call.transport_continuation = getattr(call, "transport_continuation", None), None
+    options = {"model_account_override": account}
+    if episode is None or not ordinary:
+        return options
+    from ouroboros.model_slots import route_binding
+    from ouroboros.model_wait import current_model_wait
+
+    ctx, waiter = call.tools._ctx, current_model_wait()
+    primary = getattr(ctx, "primary_route", None)
+    overrides = waiter.overrides if waiter is not None else None
+    actual = {role: {"model_account_override": account}} if account is not None else None
+    binding = route_binding(call.active_model, call.active_use_local, role, overrides=actual)
+    if (primary and primary["role"] == role and (key := _continuation_binding(*binding)) is not None
+            and key == _continuation_binding(*route_binding(primary["model"], primary["use_local"], role, overrides=overrides))):
+        options["continuation_retry"] = PrimaryContinuationRetry(episode, ctx, role, binding)
+    return options
+
+
+class PrimaryContinuationRetry:
+    """One call's bounded retry within an already-open wait, with no authority over its original unknown send."""
+
+    def __init__(self, episode, ctx, role, binding):
+        self.episode, self.ctx, self.role = episode, ctx, role
+        self.binding = _continuation_binding(*binding)
+
+    def _route_moved(self):
+        from ouroboros.model_wait import ModelWaitInterrupted
+        from ouroboros.route_choice import ROUTE_MOVED_WAKE
+
+        error = ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=self.role)
+        error.released_continuation_episode = self.episode
+        return error
+
+    def repeat_account(self, model, local, role, account):
+        """Check the live binding once, then carry its pin (including empty Auto) by value to dispatch."""
+        from ouroboros.model_slots import route_binding
+        from ouroboros.model_wait import current_model_wait
+        from ouroboros.route_choice import following_moved, live_route_scope
+
+        override = (getattr(current_model_wait(), "overrides", None) or {}).get(role) or {}
+        with live_route_scope():
+            if role != self.role or following_moved(self.ctx):
+                raise self._route_moved()
+            current = route_binding(model, local, role, overrides={role: {"model_account_override": account, **override}})
+            if _continuation_binding(*current) != self.binding:
+                raise self._route_moved()
+        return current[2]  # None would ask the transport to resolve Settings again, after this check.
+
+    def matches(self, error, capture=None):
+        """The adapter's actual send, with the wait owner's projection too when it has returned."""
+        route = getattr(error, "model_role_route", None)
+        capture = capture or getattr(error, "physical_attempt_capture", None)
+        return (self.binding is not None and getattr(capture, "provider", None) == "claudexor"
+                and getattr(error, "model_role", None) == self.role
+                and _continuation_binding(capture.model, False, getattr(error, "non_delivery_pin", None)) == self.binding
+                and (route is None or (isinstance(route, dict) and route.get("role") == self.role
+                     and _continuation_binding(route.get("model"), route.get("use_local"),
+                                               route.get("credential_profile_id") or "") == self.binding)))
+
+    def sleep(self, delay, deadline, wake, sleeper):
+        from ouroboros.loop_transport import _episode_remaining_window, transport_repeat_stop_requested
+        from ouroboros.model_wait import ModelWaitInterrupted, OWNER_WORDS_WAITING, current_model_wait
+        from ouroboros.route_choice import ROUTE_MOVED_WAKE, following_moved
+
+        def control():
+            owner = current_model_wait()
+            return (((owner.control_reason() or owner.pre_dispatch_pause()) if owner is not None else None)
+                    or (ROUTE_MOVED_WAKE if following_moved(self.ctx) else "")
+                    or (OWNER_WORDS_WAITING if transport_repeat_stop_requested(self.ctx) else ""))
+
+        if reason := control():
+            raise self._route_moved() if reason == ROUTE_MOVED_WAKE else ModelWaitInterrupted(reason, role=self.role)
+        left, _ = _episode_remaining_window(deadline, self.episode)
+        if self.episode.final_redial_done or (left is not None and left <= delay):
+            return False
+        slept = sleeper(delay, deadline, wake_check=lambda: bool(control()) or bool(wake and wake()))
+        if reason := control():
+            raise self._route_moved() if reason == ROUTE_MOVED_WAKE else ModelWaitInterrupted(reason, role=self.role)
+        left, _ = _episode_remaining_window(deadline, self.episode)
+        return slept and (left is None or left > 0)
 
 
 def sync_round_avoid_profiles(round_id: str) -> None:
@@ -397,14 +505,14 @@ class SafetyRateLimited(Exception):
         attempts: int = 2,
         retry_after_sec: Optional[float] = None,
         retry_after_skipped: bool = False,
-        exhausted_retry: bool = False,
+        retry_end: str = "",
     ) -> None:
         super().__init__(message)
         self.latched = latched
         self.attempts = 0 if latched else attempts
         self.retry_after_sec = retry_after_sec
         self.retry_after_skipped = retry_after_skipped
-        self.exhausted_retry = exhausted_retry
+        self.retry_end = retry_end
 
 
 def safety_primary_storm_until(
@@ -507,15 +615,17 @@ def is_throughput_rate_limit(kind: str, status_code: Optional[int], safe_error: 
 
 
 def safety_rate_limited_shape_action(
-    attempts: int, *, retry_after_skipped: bool = False, exhausted_retry: bool = False,
+    attempts: int, *, retry_after_skipped: bool = False, retry_end: str = "",
 ) -> Tuple[str, str]:
     """Return `(log_shape, durable_action)` for a rate-limited Safety block."""
     if not attempts:
         return "storm latch, no attempt", "blocked_unchecked_storm_latched"
     if retry_after_skipped:
         return "vendor Retry-After exceeds retry bound", "blocked_unchecked_vendor_retry_after"
-    if attempts >= 2 or exhausted_retry:
+    if attempts >= 2 or retry_end == "retried_binding":
         return "after one retry", "blocked_unchecked_after_retry"
+    if retry_end == "attempt_limit":
+        return "the check reached its attempt limit without retrying this route", "blocked_unchecked_attempt_limit"
     return "deadline expired before the retry", "blocked_unchecked_deadline_expired"
 
 
@@ -766,6 +876,88 @@ def exception_status_code(exc: Exception) -> Optional[int]:
     capture = getattr(exc, "physical_attempt_capture", None)
     value = getattr(capture, "provider_status_code", None)
     return value if isinstance(value, int) else None
+
+
+def confirmed_subscription_refusal(error: Exception, *, model: str = "", use_local: bool = False) -> bool:
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    capture = getattr(error, "physical_attempt_capture", None)
+    state = getattr(capture, "state", None)
+    if isinstance(error, ClaudexorModelError):
+        return state in {"released", "settled"}
+    # A received 429 can end a membership request even with an unresolved bill.
+    return bool(model and not use_local and state in {"settled", "unresolved"} and capture.attempt_id
+                and capture.provider == "openai-compatible" and capture.model == model
+                and capture.provider_status_code == 429
+                and getattr(getattr(error, "response", None), "status_code", None) == 429
+                and not (getattr(error, "stream_incomplete", False) or getattr(error, "receiver_abandoned", False))
+                and (getattr(error, "kimi_code_refusal", None) or (None,))[0] == "subscription_window_exhausted")
+
+
+PRIMARY_ACCESS_WAIT_REASONS = {"auth_error": "auth", "quota_exhausted": "quota"}
+
+
+def raised_refusal_conflicts(error: BaseException, status: Optional[int], *, payload: Any = None) -> bool:
+    """One work check on a raised wire refusal. Only router re-ask passes a body minus the routing receipt."""
+    from ouroboros._usage_response import provider_cost_value, refusal_body_conflicts, refusal_failure_payload
+    from ouroboros.llm_stream import ProviderStreamError
+    from ouroboros.transport_custody import stream_refusal_pre_output
+
+    if isinstance(error, ProviderStreamError):
+        return not stream_refusal_pre_output(getattr(error, "physical_attempt_capture", None), error, verdict_body=payload)
+    body = refusal_failure_payload(error) if payload is None else payload
+    cost = getattr(getattr(error, "response", None), "total_cost_usd", None)
+    return (bool(getattr(error, "refusal_envelope_conflict", False) or getattr(error, "model_output_received", False))
+            or (cost is not None and provider_cost_value(cost) != 0) or refusal_body_conflicts(body, status))
+
+
+def declared_wait_reason(error: Exception) -> str:
+    """A declared primary Wait keeps legacy sign-in/quota classes, never a wire refusal contradicted by work."""
+    from ouroboros.llm_stream import ProviderStreamError
+    from ouroboros.loop_llm_call import classify_llm_exception
+    from ouroboros.transport_custody import http_response_on_chain
+
+    reason = PRIMARY_ACCESS_WAIT_REASONS.get(classify_llm_exception(error).kind, "")
+    if reason and (isinstance(error, ProviderStreamError) or http_response_on_chain(error)) and raised_refusal_conflicts(
+            error, exception_status_code(error)):
+        return ""
+    return reason
+
+
+def confirmed_api_key_refusal(error: Exception, *, model: str, use_local: bool) -> str:
+    """A received API refusal proved before any work: read each usage report, not overwritten totals.
+
+    A stream frame without an HTTP-shaped status is read by its own typed codes alone."""
+    from ouroboros._usage_response import provider_answer, refusal_failure_payload
+    from ouroboros.llm_stream import ProviderStreamError
+    from ouroboros.provider_models import normalize_model_identity, parse_model_route
+    from ouroboros.route_health import ApiKeyBodyRefusal, api_key_refusal_reason
+    from ouroboros.transport_custody import (ProviderNotDispatched, attempt_end_known, http_response_on_chain,
+                                             stream_incomplete_on_chain)
+
+    capture = getattr(error, "physical_attempt_capture", None)
+    route, sent = parse_model_route(model, use_local=use_local), getattr(capture, "model", "")
+    if (use_local or not route.valid or capture is None or not capture.attempt_id
+            or capture.provider != route.kind or capture.state not in {"settled", "unresolved"}
+            or route.connection != parse_model_route(sent, use_local=False).connection
+            or normalize_model_identity(sent) != normalize_model_identity(model)
+            or sent.strip().endswith(" (local)") != model.strip().endswith(" (local)")
+            or isinstance(error, ProviderNotDispatched) or getattr(error, "processing_refusal_conflict", False)):
+        return ""
+    if isinstance(error, ApiKeyBodyRefusal):
+        return error.reason  # the returned wire body paired with this capture by SendRefusals
+    frame = isinstance(error, ProviderStreamError) and error.stream_rejected
+    status = None if frame else capture.provider_status_code
+    if not frame and not (type(status) is int and status >= 400 and attempt_end_known(capture, error)
+            and (isinstance(error, ProviderStreamError) or not stream_incomplete_on_chain(error) and http_response_on_chain(error))):
+        return ""
+    payload = refusal_failure_payload(error)
+    answer = provider_answer(payload)
+    if not answer.walk_complete or raised_refusal_conflicts(error, status, payload=payload):
+        return ""
+    return api_key_refusal_reason(status, [capture.provider_code, capture.provider_error_type, *answer.own_codes()],
+                                  provider=capture.provider, qwencloud=getattr(error, "qwencloud_attempt", False),
+                                  answer=answer, kimi_kind=(getattr(error, "kimi_code_refusal", None) or ("",))[0])
 
 
 def provider_code_kind(provider_code: str, non_retryable_markers: Mapping[str, Tuple[str, ...]]) -> str:

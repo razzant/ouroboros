@@ -865,6 +865,8 @@ def review_wave_admission(
                     prompt_tokens_estimate=max(0, int(chars[index] or 0)) // 4,
                     max_completion_tokens=max(0, int(outputs[index] or 0)), task_id=str(task_id or ""),
                 )
+                if not fetch_tariffs and request.cloudru_catalog is not None:
+                    return request, ua._reservation_cost(request, allow_stale_cloudru=True)
                 if not fetch:
                     return request, ua._reservation_cost(request)
                 request = replace(request, allow_live_fetch=True)
@@ -1104,8 +1106,12 @@ def _route_evidence(route: Tuple[str, bool, str, bool], read: str) -> tuple:
     if request.force_unknown_reservation or request.provider_reported_cost_only:  # ``_reservation_cost``'s unknowns
         zero = None if request.force_unknown_reservation else pinned_zero(request.cost_evidence)
         return request, None if zero is None else 0.0 if zero else math.inf
+    if request.provider == "cloudru" and request.cloudru_catalog is None:
+        return request, None
     shape = {"provider": request.provider,
              "processing_mode": "ordinary" if request.estimate_ordinary_pool else request.submitted_processing_mode}
+    if request.cloudru_catalog is not None:
+        shape["cloudru"] = request.cloudru_catalog
     price = functools.partial(pricing.zero_tariff, request.model, routing_pinned=request.provider_routing_pinned,
                               cache_ttl=reservation_cache_write(request), has_nontext_input=request.has_nontext_input,
                               **shape)

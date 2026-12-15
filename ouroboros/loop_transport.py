@@ -345,6 +345,8 @@ def fallback_chain_allowed(
     acting route's own Claudexor daemon left unanswered once its same-route repeats are spent (``engine_unanswered``;
     owner wait-first, 13.11): the round's episode waits; a candidate's daemon failure mid-walk stops no walk.
     """
+    from ouroboros.failure_classification import PRIMARY_ACCESS_WAIT_REASONS
+
     usage = accumulated_usage or {}
     if bool(getattr(ctx, "exact_model_route", False)):
         return False
@@ -360,7 +362,7 @@ def fallback_chain_allowed(
         return False  # the host withheld its own stale request after a queue wait: no model failed
     if getattr(ctx, "route_wait_on_primary", False) and (
             last_error_kind in ("transport_unavailable", "provider_outcome_unknown", "content_filter")
-            or usage.get("_last_llm_resource_refusal")):
+            or last_error_kind in PRIMARY_ACCESS_WAIT_REASONS or usage.get("_last_llm_resource_refusal")):
         return False
     if last_error_kind == "provider_outcome_unknown":
         return new_generation_after_unknown(ctx, accumulated_usage) and not (primary_acting and episode is None)

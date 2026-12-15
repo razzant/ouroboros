@@ -912,7 +912,259 @@ def _sse(*events):
     return b"".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events)
 
 
+@pytest.mark.parametrize("ending, public", [
+    pytest.param("failed-snapshot", False, id="failed-snapshot-private"),
+    pytest.param("failed-snapshot", True, id="failed-snapshot-public"),
+    pytest.param("raised-frame", False, id="raised-frame"),
+    pytest.param("field-refusal", False, id="field-refusal"),
+])
+@pytest.mark.parametrize("before, visible, work", [
+    pytest.param((), False, False, id="clean-refusal"),
+    pytest.param(({"type": "response.output_text.delta", "delta": "partial"},), True, True, id="delta"),
+    pytest.param(({"type": "response.in_progress", "response": _body(_message("partial"), status="in_progress", usage=None)},),
+                 True, True, id="output-snapshot"),
+    pytest.param(({"type": "response.in_progress", "response": _body(status="in_progress", usage=None)},),
+                 False, True, id="in-progress-without-output"),
+    pytest.param(({"type": "response.queued", "response": _body(status="queued", usage={"input_tokens": 10, "output_tokens": 0})},),
+                 False, True, id="usage-without-output"),
+    pytest.param(({"type": "response.queued", "response": _body(status="queued", usage=None, total_cost_usd=0.01)},),
+                 False, True, id="bill-without-output"),
+])
+def test_failed_terminal_does_not_erase_stream_work_for_recovery_or_accounts(
+    tmp_path, monkeypatch, ending, public, before, visible, work,
+):
+    import httpx
+    from openai import OpenAI
+
+    from ouroboros import usage_accounting as ua
+    from ouroboros.failure_classification import confirmed_api_key_refusal
+    from ouroboros.llm_observability import SendRefusals
+    from ouroboros.route_health import API_KEY_BILLING, active_connection_refusal, live_connection_revision_key
+    from ouroboros.transport_custody import track_physical_attempts
+    from tests._shared import saved_settings
+    from tests._usage_store_testing import ledger_rows
+
+    model = "openai::fixture"
+    raised, field = ending == "raised-frame", ending == "field-refusal"
+    error = ({"code": 400, "param": "temperature", "message": "Unsupported parameter: temperature is not supported."}
+             if field else {"code": "insufficient_quota", "message": "Fixture credit refusal"})
+    terminal = ({"type": "error", **error} if raised else
+                {"type": "response.failed", "response": _body(status="failed", error=error, usage=(
+                    {"input_tokens": 0, "output_tokens": 0} if ending == "failed-snapshot" else None))})
+    # Even a later snapshot that removes the only non-output clue cannot erase it before an error frame.
+    replacement = ({"type": "response.queued", "response": _body(status="queued", usage=None)},) if before else ()
+    posts = []
+
+    saved_settings(monkeypatch, tmp_path, TOTAL_BUDGET=100, OPENAI_API_KEY="synthetic")
+    revision = live_connection_revision_key(model)
+    assert revision
+    target = _target(resolved_model="fixture", usage_model=model, dispatch_account=revision)
+    if not public:
+        target["base_url"] = "https://responses.invalid/v1"
+
+    def serve(request):
+        assert (request.method, str(request.url)) == ("POST", f"{target['base_url']}/responses")
+        posts.append(json.loads(request.content))
+        events = (({"type": "response.completed", "response": _body(_message("recovered"))},) if len(posts) > 1
+                  else (*before, *replacement, terminal))
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=_sse(*events))
+
+    client = LLMClient(api_key="synthetic")
+    monkeypatch.setattr(ua, "_reservation_cost", lambda _: 1.0)
+    tracker = SendRefusals(None, tmp_path / "logs", None, {})
+    with (track_physical_attempts(tracker), httpx.Client(transport=httpx.MockTransport(serve), trust_env=False) as http,
+          ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="response-fixture", root_task_id="response-fixture"))):
+        sdk = OpenAI(api_key="synthetic", base_url=target["base_url"], http_client=http, max_retries=0)
+
+        def send():
+            return client._create_chat_completion_with_retries(sdk.responses.create, {
+                "model": "fixture", "input": [{"role": "user", "content": "go"}], "stream": True,
+                **({"temperature": 0.3} if field else {})}, target)
+
+        if raised:
+            with pytest.raises(ProviderStreamError) as failure:
+                send()
+            attempt = failure.value.physical_attempt_capture.attempt_id
+            receipt, key_refusal = failure.value.stream_receipt, failure.value
+        else:
+            result = send()
+            if field and not work:  # a real rider: the uncontradicted field rejection repairs and sends once more
+                assert len(posts) == 2 and posts[0]["temperature"] == 0.3 and "temperature" not in posts[1]
+                assert result.body["status"] == "completed"
+                return
+            attempt = ua.last_physical_attempt_capture().attempt_id
+            assert result.body["output"] == []
+            receipt = result.body["_stream_receipt"]
+            key_refusal = tracker.api_key_refusal(usage={"ledger_attempt_ids": [attempt]})
+    assert len(posts) == 1
+    assert receipt["attempt_id"] == attempt and receipt["model_output_received"] is visible
+    if not visible:
+        assert receipt["refusal_prior_work"] is work
+    episode = active_connection_refusal(tmp_path, "openai", current_revision=revision)
+    billed_before = bool(before and before[0].get("response", {}).get("total_cost_usd") == .01)
+    if billed_before or ending == "failed-snapshot":
+        row, = ledger_rows(tmp_path)
+        assert row["attempt_id"] == attempt
+        # Relocated endpoints require a reported price. Even on the public endpoint, counters on a
+        # refusal do not settle a zero if the same send already produced evidence of work.
+        amount = .01 if billed_before else 0.0 if public and not work else None
+        unresolved = work and amount is None
+        assert (row["state"], row.get("cost_usd"), bool(row.get("cost_final"))) == (
+            "unresolved" if unresolved else "settled", amount, amount is not None)
+        assert ua.usage_projection(tmp_path)["unresolved_upper_bound_usd"] == (1.0 if amount is None else 0.0)
+    if work:
+        assert episode is None
+        if raised:
+            assert not confirmed_api_key_refusal(key_refusal, model=model, use_local=False)
+        else:
+            assert key_refusal is None
+    else:
+        assert confirmed_api_key_refusal(key_refusal, model=model, use_local=False) == API_KEY_BILLING
+        assert (episode["status_code"], episode["code"]) == (None, "insufficient_quota")
+
+
 _CREATED = {"type": "response.created", "response": {"id": "resp_1", "status": "in_progress", "output": []}}
+
+
+@pytest.mark.parametrize("ending, amounts, reported, expected", [
+    pytest.param("failed", (.01,), {"usage": {"cost": 0}}, None, id="failed-contradicted-zero"),
+    pytest.param("failed", (.01, .02), {"usage": {"cost": .03}}, .03, id="failed-cumulative-total"),
+    pytest.param("error", (.01,), {"usage": {"cost": 0}}, None, id="raised-contradicted-zero"),
+    pytest.param("error", (.01,), {"total_cost_usd": .03}, .03, id="raised-final-envelope"),
+    pytest.param("eof", (.01, .02), {}, .02, id="eof-after-replacement"),
+    pytest.param("eof", (.02, .01), {}, None, id="eof-conflicting-history"),
+    pytest.param("read", (.01,), {}, .01, id="read-error-after-replacement"),
+    pytest.param("completed", (0,), {"usage": {"cost": 0}}, 0, id="completed-free"),
+    pytest.param("completed", (0,), {"usage": USAGE}, None, id="completed-provisional-zero"),
+    pytest.param("incomplete", (0,), {"usage": USAGE}, None, id="output-limit-provisional-zero"),
+    pytest.param("eof", (0,), {}, None, id="eof-provisional-zero-before-delta"),
+    pytest.param("read", (0,), {}, None, id="read-provisional-zero-before-delta"),
+    pytest.param("error", (0,), {}, None, id="raised-provisional-zero-before-delta"),
+])
+def test_replaced_responses_bill_flows_through_the_actual_client(tmp_path, monkeypatch, ending, amounts, reported, expected):
+    import httpx
+    from openai import OpenAI
+
+    from ouroboros import usage_accounting as ua
+    from tests._shared import saved_settings
+    from tests._usage_store_testing import ledger_rows
+
+    saved_settings(monkeypatch, tmp_path, TOTAL_BUDGET=100, OPENAI_API_KEY="synthetic")
+    monkeypatch.setattr(ua, "_reservation_cost", lambda _: 1.0)
+    model = "openai::fixture"
+    route = _target(resolved_model="fixture", usage_model=model, base_url="https://responses.invalid/v1")
+    events = [{"type": "response.queued", "response": _body(status="queued", usage={"cost": 0})
+               if cost == 0 and expected is None
+               else _body(status="queued", usage=None, total_cost_usd=cost)}
+              for cost in amounts]
+    events.append({"type": "response.queued", "response": _body(status="queued", usage=None)})
+    if amounts == (0,):
+        events.append({"type": "response.output_text.delta", "delta": "generated after the zero"})
+    refusal = {"code": "insufficient_quota", "message": "Fixture credit refusal"}
+    if ending == "error":
+        events.append({"type": "error", **refusal, **reported})
+    elif ending in {"failed", "completed", "incomplete"}:
+        items = (_message("ok", status=ending),) if ending != "failed" else ()
+        terminal = _body(*items, status=ending, reason="max_output_tokens", usage=None,
+                         **({"error": refusal} if not items else {}))
+        terminal.update(reported)
+        events.append({"type": f"response.{ending}", "response": terminal})
+    posts = []
+
+    class BrokenBody(httpx.SyncByteStream):
+        def __iter__(self):
+            yield _sse(*events)
+            raise httpx.ReadError("synthetic disconnection")
+
+    def serve(request):
+        assert (request.method, request.url.path) == ("POST", "/v1/responses")
+        posts.append(request)
+        body = {"stream": BrokenBody()} if ending == "read" else {"content": _sse(*events)}
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, **body)
+
+    client = LLMClient(api_key="synthetic")
+    monkeypatch.setattr(client, "_resolve_remote_target", lambda _: {**route, "api_key": "synthetic"})
+    with (httpx.Client(transport=httpx.MockTransport(serve), trust_env=False) as http,
+          ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="bill-fixture", root_task_id="bill-fixture"))):
+        sdk = OpenAI(api_key="synthetic", base_url=route["base_url"], http_client=http, max_retries=0)
+        monkeypatch.setattr(client, "_get_remote_client", lambda _: sdk)
+        failure_type = {"error": ProviderStreamError, "eof": IncompleteProviderStream, "read": httpx.ReadError}
+        kwargs = {"model": model, "messages": [{"role": "user", "content": "go"}], "tools": [_tool()], "stream": True}
+        if ending in failure_type:
+            with pytest.raises(failure_type[ending]):
+                client.chat(**kwargs)
+        else:
+            _, usage = client.chat(**kwargs)
+            assert usage.get("cost") == expected and usage["cost_final"] is (expected is not None)
+            assert usage["response_status"] == ending
+    row, = ledger_rows(tmp_path)
+    assert len(posts) == 1
+    assert (row["state"], row.get("cost_usd"), bool(row.get("cost_final"))) == (
+        "settled" if expected is not None else "unresolved", expected, expected is not None)
+    assert ua.usage_projection(tmp_path)["unresolved_upper_bound_usd"] == (0 if expected is not None else 1)
+
+
+@pytest.mark.parametrize("async_send", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("before, amount", [
+    pytest.param((), None, id="clean-tier-refusal"),
+    pytest.param(({"type": "response.output_text.delta", "delta": "partial"},), None, id="earlier-delta"),
+    pytest.param(({"type": "response.queued", "response": _body(status="queued", usage={"cost": .03})},),
+                 .03, id="earlier-bill"),
+])
+def test_responses_standard_retry_needs_its_assemblys_no_work(tmp_path, monkeypatch, async_send, before, amount):
+    import asyncio
+
+    import httpx
+    from openai import AsyncOpenAI, OpenAI
+
+    from ouroboros import usage_accounting as ua
+    from tests._shared import saved_settings
+    from tests._usage_store_testing import ledger_rows
+
+    saved_settings(monkeypatch, tmp_path, TOTAL_BUDGET=100, OPENAI_API_KEY="synthetic")
+    monkeypatch.setattr(ua, "_reservation_cost", lambda _: 1.0)
+    client = LLMClient(api_key="synthetic")
+    route = _target(resolved_model="fixture", usage_model="openai::fixture", base_url="https://responses.invalid/v1",
+                    processing_preference="fast", processing_native_origin="preference")
+    kwargs = {"model": "fixture", "input": [{"role": "user", "content": "go"}], "stream": True, "service_tier": "priority"}
+    refusal = {"status_code": 400, "code": "unsupported_value", "param": "service_tier"}
+    terminal = _body(status="failed", usage=None, error=refusal,
+                     _stream_receipt={"refusal_prior_work": not before, "model_output_received": not before})
+    posts = []
+
+    def serve(request):
+        assert (request.method, request.url.path) == ("POST", "/v1/responses")
+        posts.append(json.loads(request.content))
+        events = (*before, {"type": "response.failed", "response": terminal}) if len(posts) == 1 else (
+            {"type": "response.completed", "response": _body(_message("ok"), usage={"cost": 0})},)
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=_sse(*events))
+
+    async def send_async():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(serve), trust_env=False) as http:
+            sdk = AsyncOpenAI(api_key="synthetic", base_url=route["base_url"], http_client=http, max_retries=0)
+            return await client._create_chat_completion_with_retries_async(sdk.responses.create, kwargs, route)
+
+    def send():
+        if async_send:
+            return asyncio.run(send_async())
+        with httpx.Client(transport=httpx.MockTransport(serve), trust_env=False) as http:
+            sdk = OpenAI(api_key="synthetic", base_url=route["base_url"], http_client=http, max_retries=0)
+            return client._create_chat_completion_with_retries(sdk.responses.create, kwargs, route)
+
+    with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="tier-fixture", root_task_id="tier-fixture")):
+        if before:
+            with pytest.raises(RuntimeError) as denied:
+                send()
+            assert denied.value.processing_refusal_conflict is True
+        else:
+            assert send().body["status"] == "completed"
+    first, *rest = ledger_rows(tmp_path)
+    assert [post["service_tier"] for post in posts] == (["priority"] if before else ["priority", "default"])
+    assert (first["state"], first.get("cost_usd"), bool(first.get("cost_final"))) == (
+        "unresolved" if before and amount is None else "settled", amount, amount is not None)
+    if not before:
+        [second] = rest
+        assert first["settle_reason"] == "processing_not_started" and second["cost_usd"] == 0
 
 
 @pytest.mark.parametrize(("events", "outcome"), [

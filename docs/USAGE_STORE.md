@@ -91,10 +91,10 @@ network-bound runs inside it.
   `unresolved` and an abandoned settlement accept ONE late receipt
   (`settle_reason="late_receipt"`) or a typed never-started release. Ordinary
   terminal rows are immutable; an identical repeat returns the stored row, a
-  conflicting one is refused. A bound exact-attempt provider-price fact also
-  permits successful `settled` nonfinal → final refinement; it cannot release
-  that attempt or replace an already final price. This exception leaves the
-  open-set/continuation ownership predicate unchanged.
+  conflicting one is refused. A bound exact-attempt provider-price receipt can
+  finalize a nonfinal `settled` price, including after an error reply with a
+  malformed bill. It cannot release the attempt or replace a final price, and
+  leaves open-set/continuation ownership unchanged.
 - `mark_dispatched` re-checks known spend against the global, root and group
   limits and the owner Pause/admission fences in the same transaction. Reserve
   records a request's independent root maximum apart from the original root
@@ -111,11 +111,7 @@ network-bound runs inside it.
   matches it in its WHERE, and zero rows updated leaves the settlement
   authoritative.
 - `Txn.record_recovery` updates only custody metadata and the row revision; money
-  and late-receipt rights stay unchanged. The abandoned-usage duty selects (through
-  `Txn.attempts`) only open rows it can act on: no imported aggregate, review custody
-  or abandoned non-Claudexor row, and no abandoned row whose terminal/gone outcome is
-  recorded; such a row stays at unknown price and is not polled, while its ONE late
-  receipt stays open to an explicit writer.
+  and late-receipt rights stay unchanged.
 - `Txn.set_work_cap` writes one absolute whole-work cap from the checked conversational tool.
   The owner can fix the amount, optionally naming a larger finite `delegated_max_usd` for
   later Cyber Pro choices. With `choose_limit`, Cyber Pro chooses the current amount within
@@ -139,13 +135,11 @@ network-bound runs inside it.
   can point to work-cap control; a reached independent fence (including a request maximum)
   keeps its remedy even if another observed margin is smaller. An exhausted original cap with
   an unverified exported decision calls for verifying that record, not another raise.
-- `Txn.record_evidence` merges only physical-failure and opaque provider-binding
-  evidence under a revision check. These additive `extra` fields require no
-  column/index migration on an existing database. The original physical failure,
-  HTTP-200 body errors included, is retained in private CAS before retry. Failure, administrative
-  closure, answer completeness and monetary finality remain independent. A row's `duration_ms`/`ttft_ms` are
-  only its own attempt's host measurement (`physical_timing_fields`: the receipt or raised error bound to that
-  `attempt_id`), never a usage or provider field; a late receipt keeps the measured time.
+- `Txn.record_evidence` CAS-writes physical failure, its transport fact and opaque
+  provider bindings in `extra`, without changing money. Before retry, private CAS
+  retains the failure source, including HTTP-200 errors. Administrative closure,
+  answer completeness and final money are separate. Only bound host timings
+  (`physical_timing_fields`) supply `duration_ms`/`ttft_ms`; late receipts keep them.
 - One-shot kinds compare identity, not payload (`extra.run_id` names new subscription sessions): a later
   observation replays the stored row. New partial session receipts retain known
   cash and `cost_partial`, with no reservation bound; an exact subtotal remains
@@ -170,7 +164,23 @@ entry, then reports contention as unavailable. `read_usage_records` serves audit
 `test_bulk_readers_are_called_only_by_the_audit_and_the_export` in
 `tests/test_usage_store.py` pins its call sites. Consciousness selects
 roots by `(category, ts_last)` and window rows by `(root, ts_last)`, never lifetime
-history. Terminal maintenance reads open attempts and `Txn.dirty_owners()`.
+history. The open-set indexes (`_usage_open_sets.py`) distinguish:
+
+- Terminal maintenance: recoverable rows and `Txn.dirty_owners()`. The working
+  index skips non-attempts, review custody, `system:*` scopes without a task result,
+  and abandoned engine rows with current terminal/gone recovery. Import and writes stamp
+  the hint; optional boot maintenance refreshes it from open engine rows. Older
+  writers advancing the revision invalidate it. Without a matching hint or the
+  index, reads use the recovery record. The hint is not exported and changes
+  no amount, late-receipt right or task custody.
+- Root admission: a partial root index seeks possible handoffs (dispatched or
+  unresolved), with the old open index as fallback. Open member links include
+  reserved and abandoned rows tying damaged records to the tree; sleep needs only links.
+- Receiver repair: addressed by PID at worker exit, by root on Continue, or
+  across possible receivers at boot. Abandonment does not retire a bound receiver.
+- Remote stops: both partitions of the same index, without the cost filter or
+  upgrade work. Open Claudexor attempts still resolve their manifests after a
+  connection is removed.
 Finality/display consumers opt into `usage_breakdown(include_custody=True)`;
 amount-only admission, wave fit and pacing never read custody. The coverage owner
 `delegate_custody_usage` observes addressed custody before money, then joins each
@@ -246,23 +256,23 @@ contributes to several. Imported `usage_baseline_group` rows can carry a string
 amount in `extra` with NULL `attempts.cost_usd`, so summing that column alone
 can undercount even the known spend.
 
-From money to the round and its cause: a task result's `[SUBTASK_OUTCOME]`
-carries its `swarm_receipt`, whose `cost.attempts[]` names every physical
-attempt of the tree by `attempt_id` (one released before dispatch has no
-`accounted_upper_bound_usd`) and whose `supervisor_context_pressure[]` gives
-the task's own attempts their `physical_context.round_id`. The `attempts` row (`query_data(op="sql", db="money")`) is the authority: its state, and in
-`extra` the release `reason`, explicit API `connection` (`"default"` or named),
-`physical_context.round_id`, the sent request's `candidate_manifest_ref`, and
-`physical_failure` (`evidence_ref` pointing to the complete failure source in the
-observability CAS via `query_data(op="blob", sha256=...)`, plus bounded redacted
-`words` and OpenRouter `upstream` attempt pairs). OpenRouter HTTP 404 router-side
-guardrail/no-endpoint rejections with zero upstream attempts settle cleanly at
-`$0.00` final (`settle_reason="pre_routing_rejection"`).
-The worker's `llm_api_error` row names the same attempts
-(`physical_attempt_id`, `ledger_attempt_ids`) with the classification the loop
-acted on; a task with its own drive writes it there and in the installation's
-`logs/events.jsonl`, so it outlives the drive that retention or the owner's
-storage run deletes (`docs/PERSISTENCE.md`), as the attempt row and its blob do.
+In `[SUBTASK_OUTCOME].swarm_receipt`, `cost.attempts[]` names the tree's
+physical attempts (released sends have no `accounted_upper_bound_usd`);
+`supervisor_context_pressure[]` names the task's own `physical_context.round_id`.
+Read `attempts` via `query_data(op="sql", db="money")`: state, release `reason`,
+API `connection` (`"default"` or named), round, `candidate_manifest_ref` and
+`physical_failure` (`evidence_ref` opens the whole private source via
+`query_data(op="blob", sha256=...)`; `words` and `upstream` are redacted facts).
+`llm_api_error` joins those attempts (`physical_attempt_id`, `ledger_attempt_ids`)
+to the loop's classification. The installation's copy and the ledger/CAS
+outlive a task drive (`PERSISTENCE`).
+
+A bound public OpenRouter Chat HTTP 400 with a complete refusal records
+`transport_outcome="http_refused"` for the context report at once. This ends the
+HTTP exchange, not receiver custody or an unknown bill: bounds and late receipts
+stay. Infer $0 only with router `attempt: 0` (integer), no contrary routing, work
+or billing facts in any supported carrier, no BYOK, and a sealed text tariff
+bound without extras.
 
 ## 5. Lock tiers
 
@@ -346,10 +356,12 @@ cannot be read is `UsageLedgerCorrupt` for every caller and is never replaced.
 The server runs `migrate_from_journal(root, initialize_journal=True)` at lifespan
 start on every door (a providerless install included), before any request,
 worker or supervisor, which is also where an existing store gets this runtime's
-journal (§1) and missing `(root, ts_last)`/dirty-owner revision indexes once
-(failed builds keep broader scans until the next boot);
-the supervisor's liveness phase `startup:usage_store` then finds it completed and
-keeps the journal as it is.
+journal (§1) and missing read indexes. An index build scans its table once;
+later boots only check its presence. The working index also seeks unprojected
+abandoned engine revisions on boot; its first build derives hints via the old
+open index. A deferred build leaves the same selection for readers. JSON is
+read from rows, never required in index definitions. The supervisor's
+`startup:usage_store` phase reuses the published store without changing its journal.
 A display read (`allow_stale=True`) never imports: while a journal or a
 pre-ledger event chain awaits that job it reports the store unavailable, and with
 neither it creates the empty store. A non-display reader that finds no store (a tool or a test without a
@@ -506,6 +518,8 @@ least one selected attempt could not complete the requested action.
 New sends bind the original endpoint and credential SHA-256, then the first
 observed generation ID as soon as headers or body expose it, so a later stream
 failure does not lose the price lookup identity; contradictory IDs record a conflict.
+On a non-stream HTTP error to the original Chat POST, headers precede the body
+and the ID or conflict is stored with the physical failure.
 Ordinary generation makes no `GET /generation`; `--fetch` requires the recorded
 SDK API base (repeated separators kept) and exact key fingerprint. Legacy bindings
 stripped all trailing slashes, even on canonical-looking public records. They do
@@ -528,34 +542,40 @@ prices/receipts require no key or confirmation. Missing, incompatible or ambiguo
 bindings are not guessed. The built-in base is source-editable; named connections stay public.
 `openai-compatible` connections bind no OpenRouter receipt.
 
-Received prices, zero included, outrank absent token counters and error shape.
-A price is what the reply consumed, whichever wallet paid
-(`_usage_response.consumed_cost_value`, shared by the ledger, the loop lane and
-this receipt): a reply whose own usage says `is_byok` is true ran on the caller's
-provider key, so its `upstream_inference_cost` (the provider-billed share) adds
-to the gateway charge and the row carries `cost_basis` `byok_gateway_plus_upstream`;
-without a valid upstream figure it is unknown, never $0. Every other reply keeps
-its charge (OpenRouter repeats it in that field), and settled history is not
-rewritten. `_usage_response.provider_cost_value` validates incoming cash; malformed prices
-stay unknown despite available tariffs. The host-derived `cost_invalid` fact
-survives settlement, loop and Safety telemetry. Valid alternate evidence wins. Absent prices permit nonfinal
-text-token estimates, never text tariffs for media usage. A sealed OpenRouter request
-with an `unpriced_add_on` requires a reported total even after reconciliation.
-`provider_reported_cost_only` attempts (non-public namespaces, compatible or
-relocated endpoints) get no tariff reservation or estimate, and Costs splits no
-such total by public ratios. A call no catalog prices may carry the owner's `OUROBOROS_MANUAL_PRICING`
-tariff, read live and pinned as it is built (`manual_tariff`, `manual_pricing.attempt_fields`): it reserves (an
-unknown write rate or a non-finite amount leaves the bound unknown), settles an unreported bill and splits a recorded total by that pin alone, never for Cloud.ru or DeepSeek (relocated too), public
-OpenRouter, OpenCode Go Chat or the Z.ai Coding Plan, nor where settlement's one verdict (`cost_evidence.tariff_pricing`)
-finds the text counts cannot carry the bill: a provider-run tool asked or reported, media, a special or conflicting processing mode,
-a partial bill, a missing or contradicted total, or reads and writes beyond it.
+Received prices, zero included, outrank missing counts and error shape. The ledger, loop and receipt share
+`_usage_response.consumed_cost_value`: a reply with `is_byok: true` adds its provider-billed `upstream_inference_cost`
+to the gateway charge (`cost_basis: byok_gateway_plus_upstream`), or stays unknown without a valid upstream figure.
+Other replies keep their own charge (that field repeats it), without rewriting settled history. Invalid cash
+(`_usage_response.provider_cost_value`) stays unknown despite tariffs; `cost_invalid` survives settlement, loop and
+Safety. Raised HTTP, returned body errors and SSE read the envelope's and nested error's usage and routing metadata
+together for billing and pre-work refusal. A BYOK label alone does not show work. Partial charges constrain a whole
+bill and keep its late-receipt right. An attributed, fully read typed refusal can support a wire repair, while its
+routing evidence still vetoes a bare `usage.cost: 0`. A consistent
+explicit total (`total_cost_usd` on the envelope, `total_cost` or `total_cost_usd` in usage) or a complete wallet pair
+can still settle, including at zero. A received empty 401 establishes access refusal, not a bill.
+Absent cash permits nonfinal text-token estimates, never media pricing;
+OpenRouter's sealed `unpriced_add_on` needs a reported total even after reconciliation.
+`provider_reported_cost_only` (non-public namespaces, compatible or relocated endpoints) bars public rates for
+reserves, estimates and Costs ratios. Where a catalog cannot price, `OUROBOROS_MANUAL_PRICING` can pin a live owner
+tariff per candidate (`manual_pricing.attempt_fields`) for all three purposes; a missing write rate or a non-finite
+amount does not bound a request. No manual price for Cloud.ru or DeepSeek (relocated too), public OpenRouter, OpenCode
+Go Chat or Z.ai Coding Plan. Settlement's `cost_evidence.tariff_pricing` rules out pricing by text counts that cannot
+carry the bill: an asked or reported server tool, media, special or conflicting mode, partial bill, absent or
+inconsistent total, or cache reads and writes beyond the prompt.
 The client returns the last top-level `service_tier` of a Chat stream, including an explicit null.
 On success without a usable manual tariff (`manual_pricing.pinned`), that field alone supplies the tier.
 With a usable tariff or on failure (including an error finish), `StreamTiers` also contributes frame reports;
 conflicting tiers give `mixed`. For example, on OpenAI with a usable tariff, a billed `priority` followed by
 null leaves `priority` in the ledger and `fast` in both `processing` receipts. The public `service_tier` stays null.
-Older unflagged rows are neither guessed nor repriced; an OpenRouter one whose binding names a non-public
-endpoint is not split by public ratios either.
+Cloud.ru `/models` quotes bind the public recipient and key revision (rechecked on fetch) and captured FX.
+A reservation may fetch once without FX even with budget left; other admission checks do so only at the limit.
+An empty result defers refetches for 30 s; a later reservation can wait on `/models` again.
+Only `is_billable: false` proves free. The cache bounds idle revisions per connection. Binding estimates need
+fresh quotes; passive reviews may use expired ones offline. Without FX, Settings uses only a fresh cached free
+row; Test can fetch for an unchanged saved binding, never a changed draft or private address.
+Reserve pins rates, not keys, for settlement and Costs. Provider bills win; paid rates exclude Vision.
+An absent or unknown provider cannot select a catalog for Costs, nor can an unpinned Cloud.ru attempt or a
+non-public OpenRouter endpoint. A requested model's spelling is not evidence of who answered; history is not relabelled.
 
 On the exact OpenCode Go Chat route, only a valid `usage.cost` supplies a price.
 `usage.opencode.estimated` marks an estimate; list price, plan allowance and
@@ -614,9 +634,10 @@ ownership recheck and monetary revision CAS cannot atomically fence a task
 restart in another process; that cross-process race remains.
 
 An exact price received before a later read, close, rejection or cancellation
-error settles money without proving
-that the response completed. The existing `stream_incomplete` fact keeps running
-turns' shared unknown-response recovery (Presence included), revoked-control
+error settles without proving completion. Billing keeps ordered reports across Responses, Chat and Messages.
+A Messages start count or a zero before later work does not establish a bill. A malformed price cannot confirm
+a zero without another valid final total. A later actual bill can settle; conflicts retain the hold.
+`stream_incomplete` keeps turns' shared unknown-response recovery (Presence included), revoked-control
 no-resend and diagnostic response outcomes independent of monetary capture state.
 The low-level paid transport-death repeat is retired. Saved `_transport_deaths`
 records keep their original shape for older readers; their count is neither
@@ -633,10 +654,8 @@ its joined async worker use the existing bounded money-lock acquisition (up to
 45 seconds), not the sliced pre-send wait. Stop/cancellation may wait for that
 bound at this point; no new timeout or retry policy is introduced.
 
-Ordinary sends, normalizers, startup and maintenance perform no OpenRouter
-generation GET. There is no automatic historical correction or automatic
-application of fetch-only previews. Explicit use on live history requires the
-operator's separate authorization; installation alone changes no old money.
+Only the operator's explicit, separately authorized action on live history
+fetches a generation or applies a price. Fetch-only previews make no changes.
 
 ## 10. Residuals
 
