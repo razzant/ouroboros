@@ -379,7 +379,8 @@ def merge_owner_words_layers(
     return canonicalize_provider_routing(merged)
 
 
-def _filter_by_processing_mode(rows: Dict[str, Any], processing_mode: str = "", *, model: str = "") -> Dict[str, Any]:
+def _filter_by_processing_mode(rows: Dict[str, Any], processing_mode: str = "", *, model: str = "",
+                               prompt_tokens: int = 0) -> Dict[str, Any]:
     """Model OpenRouter funnel Step 1 (Tier Endpoint Rows, Probe P-R3 2026-12-05).
 
     When an explicit ``processing_mode`` is supplied, keep only endpoints eligible in
@@ -394,7 +395,7 @@ def _filter_by_processing_mode(rows: Dict[str, Any], processing_mode: str = "", 
     pm = str(processing_mode or "").strip().lower()
     mode = _POOL_MODES.get(pm) if pm else None
     if mode:
-        eligible = {id(r) for r in processing_pool(rows, mode, pinned=False)}
+        eligible = {id(r) for r in processing_pool(rows, mode, pinned=False, prompt_tokens=prompt_tokens)}
         return {tag: row for tag, row in rows.items() if id(row) in eligible}
     if model and openrouter_pool_sort(model):
         return dict(rows)
@@ -418,6 +419,7 @@ def admitted_endpoints(
     *,
     processing_mode: str = "",
     model: str = "",
+    prompt_tokens: int = 0,
     parameters: frozenset = frozenset(),
     unproven: bool = False,
 ) -> Optional[Dict[str, Any]]:
@@ -433,7 +435,7 @@ def admitted_endpoints(
 
     if not catalog or isinstance(catalog, PartialEndpointCatalog) or not isinstance(catalog, Mapping):
         return None
-    base_rows = _filter_by_processing_mode(dict(catalog), processing_mode=processing_mode, model=model)
+    base_rows = _filter_by_processing_mode(dict(catalog), processing_mode, model=model, prompt_tokens=prompt_tokens)
     if not routing:
         return base_rows
     if not isinstance(routing, Mapping):
@@ -895,14 +897,15 @@ def compose_openrouter_routing_for_dispatch(
     request_input: Optional[Callable[[], int]] = None,
     reply_tokens: int = 0,
     request_parameters: frozenset = frozenset(),
-    reply_for: Optional[Callable[[Mapping[str, Any]], int]] = None,
+    reply_for: Optional[Callable[[Mapping[str, Any], int, Callable[..., int]], int]] = None,
+    catalog: Any = None,
 ) -> ComposedRouting:
     """Compose OpenRouter routing at send time with layer-wise degradation (work -> standing -> owner_words).
 
     Never fails open by discarding a higher authority's binding restriction when a lower layer conflicts: owner words
     that conflict lose only the constraints a higher layer contradicts (``_composable_owner_words``, ``_dropped_keys``),
     and a mind layer compatible with what stays still composes under them. Selector names meet through the cached
-    endpoint catalogue read here once (``names``), which never refuses a pool at the send. A send's own request
+    endpoint catalogue (``names``), which never refuses a pool at the send. A send's own request
     (``request_input``, its input counted as its reply allowance counts it; its sent ``request_parameters`` and reply
     allowance) also drops a mind layer whose pool that catalogue proves to serve it worse than the pool without that
     layer (``openrouter_serving_fit.serving_shortfall``): the mind's serving choice never makes a send fail, shrink
@@ -915,7 +918,8 @@ def compose_openrouter_routing_for_dispatch(
     from ouroboros.openrouter_serving_fit import send_window_check
     from ouroboros.pricing import PartialEndpointCatalog, _read_endpoint_catalog
 
-    catalog = _read_endpoint_catalog(route_model, allow_live_fetch=False)  # the cache only: a send never fetches it
+    if catalog is None:  # no dispatch tariff already in hand: cache only
+        catalog = _read_endpoint_catalog(route_model, allow_live_fetch=False)
     compose = functools.partial(
         compose_openrouter_routing, model=route_model, host_pins=host_pins, owner_floor=owner_floor,
         cyber_pro=cyber_pro, processing_mode=processing_mode,

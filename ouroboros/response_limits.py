@@ -8,6 +8,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
+_UNREAD = object()
+
 
 @dataclass(frozen=True)
 class ResponseLimit:
@@ -28,7 +30,30 @@ class ResponseLimit:
                 return min(requested, pinned[1])
         return self.ceiling(requested)
 
-    def proven_output_tokens(self, target: dict | None = None, routing: Any = None) -> int:
+    def main_owner_maximum(self, target: dict | None = None, routing: Any = None, *, processing_mode=None,
+                           parameters=frozenset(), catalog=_UNREAD) -> int:
+        """The owner's own maximum where a Main reply may ask past ``MAIN_REPLY_CEILING_TOKENS`` (#4392): stated fresh
+        for this API route above that ceiling, else 0. A fresh complete OpenRouter catalog, including the ordinary
+        unfiltered pool, may lower the static figure at zero input. R3 passes its existing catalog; a live
+        send passes ``catalog=None`` here for the acknowledgement alone and sizes its own pool against its input."""
+        from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS, NATIVE_REPLY_PROVIDERS, reply_allowance_tokens
+
+        provider = (target or {}).get("provider")
+        if (self.source != "owner_ack" or self.max_output_tokens <= MAIN_REPLY_CEILING_TOKENS or provider in NATIVE_REPLY_PROVIDERS
+                or not self.proven_output_tokens(target, routing)):
+            return 0
+        if catalog is not None and provider == "openrouter" and _public_openrouter_target(target):
+            from ouroboros.openrouter_serving_fit import reply_offer
+
+            endpoints = _openrouter_offer_endpoints(target, routing, processing_mode, parameters, catalog)
+            if endpoints is not None:
+                offer = reply_offer(endpoints, 0, self.max_output_tokens, room=lambda cap, total: reply_allowance_tokens(
+                    caller_max_tokens=cap, nano=False, owner_nano=False, input_tokens=0, window_tokens=total)).fitted
+                # No reply fits a known pool: keep the existing refusal path without buying the raised reserve.
+                return offer if offer > 0 else MAIN_REPLY_CEILING_TOKENS
+        return self.max_output_tokens
+
+    def proven_output_tokens(self, target: dict | None = None, routing: Any = None, *, catalog=_UNREAD) -> int:
         from types import SimpleNamespace
 
         from ouroboros.capability_evidence import is_known
@@ -38,10 +63,10 @@ class ResponseLimit:
                           require_fresh=True)
             return self.max_output_tokens if ok else 0
         if target and target.get("provider") == "openrouter" and self.source != "legacy_owner_ceiling":
-            pinned = _pinned_openrouter_endpoint_limits(target, routing)
+            pinned = _pinned_openrouter_endpoint_limits(target, routing, catalog=catalog)
             if pinned is not None:
                 return pinned[0]
-        return self.max_output_tokens if self.proven(target, routing) else 0
+        return self.max_output_tokens if self._proven_unpinned(target, routing) else 0
 
     def proven(self, target: dict | None = None, routing: Any = None) -> bool:
         """A fresh maximum the route's metadata or its owner stated: the evidence a Main request needs to ask for more
@@ -49,13 +74,16 @@ class ResponseLimit:
         catalog states its top provider (``record_catalog_limits``), which OpenRouter's default routing honours; for
         pinned ``only`` routing with ``allow_fallbacks: false``, the pinned endpoints' own catalog limits prove the
         intersection."""
+        if target and target.get("provider") == "openrouter" and self.source not in {"owner_ack", "legacy_owner_ceiling"}:
+            if _pinned_openrouter_endpoint_limits(target, routing) is not None:
+                return True
+        return self._proven_unpinned(target, routing)
+
+    def _proven_unpinned(self, target, routing) -> bool:
         from types import SimpleNamespace
 
         from ouroboros.capability_evidence import is_known
 
-        if target and target.get("provider") == "openrouter" and self.source not in {"owner_ack", "legacy_owner_ceiling"}:
-            if _pinned_openrouter_endpoint_limits(target, routing) is not None:
-                return True
         # The one predicate of current, sourced evidence (``is_known``), the output maximum as its magnitude.
         if not is_known(SimpleNamespace(status=self.status, window_tokens=self.max_output_tokens, stale=self.stale),
                         require_fresh=True):
@@ -103,8 +131,32 @@ def _target_or_provider(target: dict, routing: Any = None, *, drive_root: Any = 
     return _resolve_or_provider(target.get("provider_routing"))
 
 
-def _pinned_openrouter_endpoint_limits(target: dict, routing: Any = None, *, drive_root: Any = None) -> tuple[int, int] | None:
-    """``(proven_min, ceiling_max)`` completion tokens across admitted OpenRouter endpoints, or ``None``.
+def _public_openrouter_target(target) -> bool:
+    from ouroboros.openrouter_attribution import is_public_openrouter_api
+
+    base = (target.get("capability_route") or {}).get("dispatch_base_url") or target.get("base_url")
+    return not base or is_public_openrouter_api(base)
+
+
+def _openrouter_offer_endpoints(target, routing, processing_mode, parameters, catalog=_UNREAD, *, prompt_tokens=0):
+    from ouroboros.openrouter_serving_fit import offer_endpoints
+    from ouroboros.pricing import _POOL_MODES, _read_endpoint_catalog
+
+    route = target.get("capability_route") or {}
+    mode = str((target.get("processing_preference") if processing_mode is None else processing_mode) or "").strip().lower()
+    if mode and mode not in _POOL_MODES:
+        return None
+    model = str(route.get("model") or target.get("model") or target.get("resolved_model") or "")
+    if catalog is _UNREAD:
+        catalog = _read_endpoint_catalog(model, allow_live_fetch=False)
+    pool = offer_endpoints(catalog, _target_or_provider(target, routing), processing_mode=mode, model=model,
+                           parameters=parameters, unproven=True, prompt_tokens=prompt_tokens)
+    return None if pool is None else pool[0]
+
+
+def _pinned_openrouter_endpoint_limits(target: dict, routing: Any = None, *, drive_root: Any = None,
+                                       processing_mode=None, catalog=_UNREAD) -> tuple[int, int] | None:
+    """``(proven_min, ceiling_max)`` across admitted OpenRouter endpoints, or ``None``.
 
     Grounded in Probe P-R3 (2026-12-05): OpenRouter runs ``Tier Endpoint Rows -> Filter by Context
     Length -> order / Filter by Fallback``.
@@ -117,36 +169,32 @@ def _pinned_openrouter_endpoint_limits(target: dict, routing: Any = None, *, dri
       before ranking, so known positive limits prove ``(max(known), max(known))``.
     """
     from ouroboros.llm_routing import routing_admits_any_endpoint
-    from ouroboros.openrouter_attribution import is_public_openrouter_api
+    from ouroboros.model_slots import resolve_processing_preference
     from ouroboros.openrouter_routing import admitted_endpoints
-    from ouroboros.pricing import PartialEndpointCatalog, _read_endpoint_catalog
+    from ouroboros.pricing import _read_endpoint_catalog
 
-    base_url = str((target.get("capability_route") or {}).get("dispatch_base_url") or target.get("base_url") or "")
-    if base_url and not is_public_openrouter_api(base_url):
+    if not _public_openrouter_target(target):
         return None
     effective = _target_or_provider(target, routing, drive_root=drive_root)
     if not isinstance(effective, dict):
         return None
     cleaned = {k: v for k, v in effective.items() if v not in ([], {}, "", None)}
-    if not cleaned or not routing_admits_any_endpoint(cleaned):
+    if not routing_admits_any_endpoint(cleaned):
         return None
+    hard_order = cleaned.get("allow_fallbacks") is False and cleaned.get("order")
+    proc_mode = processing_mode
+    if proc_mode is None:
+        proc_mode = target["processing_preference"] if "processing_preference" in target else resolve_processing_preference()
+    proc_mode = str(proc_mode or "").strip().lower()
     model = str((target.get("capability_route") or {}).get("model") or target.get("model")
                 or target.get("resolved_model") or "")
-    catalog = _read_endpoint_catalog(model, allow_live_fetch=False) if model else {}
-    if not catalog or isinstance(catalog, PartialEndpointCatalog):
-        return None
-    from ouroboros.model_slots import resolve_processing_preference
-
-    proc_mode = (
-        str(target["processing_preference"] or "").strip()
-        if "processing_preference" in target
-        else str(resolve_processing_preference() or "").strip()
-    )
+    if catalog is _UNREAD:
+        catalog = _read_endpoint_catalog(model, allow_live_fetch=False) if model else {}
     matched = admitted_endpoints(catalog, cleaned, processing_mode=proc_mode, model=model)
     if not matched:
         return None
     limits = [positive_limit(getattr(row, "source", {}).get("max_completion_tokens")) for row in matched.values()]
-    if cleaned.get("allow_fallbacks") is False and (cleaned.get("only") or cleaned.get("order")):
+    if hard_order or (cleaned.get("allow_fallbacks") is False and cleaned.get("only")):
         if not limits or not all(limits):
             return None
         return min(limits), max(limits)

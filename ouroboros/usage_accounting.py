@@ -23,7 +23,8 @@ from typing import Any, Callable, Dict, Iterator, Literal, Optional, Tuple, get_
 from ouroboros._usage_settlement import failure_settlement_price, openrouter_free_rejection, openrouter_http_400, unresolved_fields
 from ouroboros.manual_pricing import pinned, pinned_bound
 from ouroboros.physical_attempt_context import PhysicalAttemptContext, dispatched as _observe_dispatched, with_dispatch_stamp
-from ouroboros.pricing import cloudru_cost, cloudru_request_tariff, estimate_cost_optional, openrouter_has_conditional_media, pin_cloudru_request
+from ouroboros.pricing import (cloudru_cost, cloudru_request_tariff, estimate_cost_optional, ordinary_reservation_second_look,
+                              openrouter_has_conditional_media, pin_cloudru_request)
 from ouroboros._usage_response import (
     _plain, _provider_exception_facts, _reported_token_count, chat_usage_fields,
     chat_usage_receipt, failed_chat_completion, observed_processing_mode, physical_failure_evidence,
@@ -41,7 +42,7 @@ from ouroboros import _usage_settlement, usage_store
 from ouroboros.usage_origin import UsageScope
 from ouroboros.usage_store import hold as _locked  # noqa: F401 — the money acquisition primitive
 from ouroboros._usage_rows import (  # noqa: F401  (re-exported substrate vocabulary)
-    REVIEW_ATTRIBUTION_KEYS, _summary, _with_integrity, _with_limit)
+    BINDING_KEYS, REVIEW_ATTRIBUTION_KEYS, _summary, _with_integrity, _with_limit)
 log = logging.getLogger(__name__)
 __all__ = (
     "AttemptRequest", "AttemptReservation", "BillingAuthorityUnavailable", "BudgetExceeded", "ControlAuthorityUnavailable", "PhysicalAttemptCapture",
@@ -286,6 +287,8 @@ class AttemptRequest:
     connection_revision: str = ""
     connection_profile: str = ""  # process-local health evidence from the resolved send
     cloudru_catalog: Any = field(default=None, repr=False, compare=False)  # process-local, secret-free quote binding
+    openrouter_catalog: Any = field(default=None, repr=False, compare=False)  # the raised candidate's quote binding
+    reseal_ordinary_chat: bool = False  # its sender can adopt a quote learned in the cold second look
     def settlement_policy(self) -> dict:  # what its settlement reads: pricing flags, the owner's tariff it pinned
         flags = {k: True for k in ("provider_reported_cost_only", "unpriced_add_on", "has_nontext_input")
                  if getattr(self, k)}
@@ -463,16 +466,11 @@ def _merge_scope(request: AttemptRequest) -> Tuple[AttemptRequest, UsageScope]:
         consciousness_cause=bound.consciousness_cause if same_root else "",
         **{key: str(getattr(bound, key, "") or "") for key in REVIEW_ATTRIBUTION_KEYS},
         global_limit_usd=limit_owner.global_limit_usd,
-        root_limit_usd=bound.root_limit_usd if same_root else None,
-        root_limit_source=bound.root_limit_source if same_root else "",
-        root_limit_revision=bound.root_limit_revision if same_root else None,
         root_cost_ceiling_usd=bound.root_cost_ceiling_usd if same_root else None,
         global_limit_source=limit_source if limit_owner.global_limit_usd is not None else "",
         global_limit_revision=limit_owner.global_limit_revision if limit_owner.global_limit_usd is not None else None,
-        billing_group_id=bound.billing_group_id if same_root else "",
-        billing_group_limit_usd=bound.billing_group_limit_usd if same_root else None,
-        billing_group_limit_source=bound.billing_group_limit_source if same_root else "",
-        billing_group_limit_revision=bound.billing_group_limit_revision if same_root else None,
+        **({key: getattr(bound, key) for key in BINDING_KEYS if key != "root_task_id"}
+           if same_root else {}),
     )
     # Bare AttemptRequest is the ledger primitive; task consumers bind a UsageScope.
     # Only task-bound execution resolves durable lineage here (a synthetic raw
@@ -606,6 +604,7 @@ def _reservation_cost(request: AttemptRequest, *, allow_ordinary_lookup: bool = 
         **({"processing_mode": pricing_mode} if pricing_mode else {}),
         **({"routing_pinned": request.provider_routing_pinned} if request.provider_routing_pinned is not None else {}),
         **({"require_fresh": True} if request.require_fresh_pricing else {}),
+        **({"openrouter_catalog": request.openrouter_catalog} if request.openrouter_catalog is not None else {}),
     )
     return estimate if estimate is not None else pinned_bound(request.cost_evidence, prompt_tokens, completion_tokens)
 
@@ -718,9 +717,8 @@ def reserve_attempt(request: AttemptRequest) -> AttemptReservation:
                         "reservation_basis": (
                             "opaque_unknown"
                             if request.force_unknown_reservation and bound is None
-                            else ("unknown_pricing" if bound is None
-                            else ("explicit_upper_bound" if request.max_budget_usd is not None else "linear_pricing")
-                            )
+                            else "unknown_pricing" if bound is None
+                            else "explicit_upper_bound" if request.max_budget_usd is not None else "linear_pricing"
                         ),
                         "task_id": scope.task_id,
                         "root_task_id": scope.root_task_id,
@@ -782,10 +780,9 @@ def reserve_attempt(request: AttemptRequest) -> AttemptReservation:
         if refused.limit_scope != "global" or bound is not None or not (
                 request.estimate_ordinary_pool and request.allow_live_fetch):
             raise
-        bound = _reservation_cost(request, allow_ordinary_lookup=True)
+        bound = _reservation_cost(ordinary_reservation_second_look(request), allow_ordinary_lookup=True)
         retry_presend(reserve, check=False)
-    bucket = _ATTEMPT_COLLECTOR.get()
-    if bucket is not None:
+    if (bucket := _ATTEMPT_COLLECTOR.get()) is not None:
         bucket.append(attempt_id)
     return AttemptReservation(attempt_id, root, request.model, request.provider, bound,
                               request.processing_preference, request.submitted_processing_mode,
@@ -1230,6 +1227,9 @@ def _retain_physical_failure(reservation, *, exc=None, response=None, request=No
                 row = view.attempt(reservation.attempt_id)
                 if http_ids:
                     evidence.update(generation_evidence(row, *http_ids))
+                    binding = evidence.get("provider_receipt_binding", row.get("provider_receipt_binding") or {})
+                    if binding.get("conflict"):
+                        exc.http_generation_conflict = True
                 view.record_evidence(reservation.attempt_id, evidence, expected_revision=row["revision"])
         if exc is None:
             from ouroboros.route_health import observe_attempt_outcome
