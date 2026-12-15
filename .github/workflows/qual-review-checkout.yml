@@ -1,0 +1,360 @@
+name: "Review checkout and recovery qualification"
+
+'on':
+  push:
+    branches: [qual/review-checkout-20261215]
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: >-
+      github.repository == 'razzant/ouroboros' &&
+      github.event.created == true && github.run_attempt == 1
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, interpreter: shipped}
+          - {os: windows-latest, interpreter: setup-python}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      PRODUCT_SHA: 'fd9f9f8aef9f2ea9e4a39cf987278c3c65a91a81'
+      PRODUCT_TREE: 'a2d42d7a8e8c9e25296216ec2603bca11daf003a'
+      TARGET_BASE: '9f1993fa63fed05bd43a05f5dcf1d8ec1fb6a5f9'
+      QUAL_CASES: |
+        6 tests/test_review_checkout_retirement.py::test_an_unconfirmed_removal_is_held_even_when_both_spellings_and_registrations_are_gone
+        9 tests/test_review_checkout_retirement.py::test_a_removal_git_began_and_ended_is_never_read_again_only_removed_again
+        1 tests/test_review_change_end_to_end.py::test_disabled_adviser_rejoin_matches_the_requested_round_when_prefixes_overlap
+        1 tests/test_result_review.py::test_a_lost_rejoin_shows_the_recorded_outcomes_and_an_explicit_finish_keeps_that_review_pending
+        1 tests/test_review_change_end_to_end.py::test_a_failed_custody_read_keeps_the_retained_checkout_and_the_next_rerun_rejoins
+        2 tests/test_review_change_end_to_end.py::test_a_pending_legacy_system_index_rejoins_the_original_seat_after_restart
+        2 tests/test_review_change_end_to_end.py::test_a_legacy_index_panel_with_a_dropped_seat_proves_neither_match_nor_replacement
+        1 tests/test_review_checkout_retirement.py::test_a_legacy_unlocked_preparing_checkout_with_a_git_link_can_still_retire
+        1 tests/test_review_checkout_retirement.py::test_a_legacy_preparing_checkout_locked_initializing_stays
+        2 tests/test_review_change_end_to_end.py::test_an_open_narrow_index_panel_cannot_answer_an_omitted_pool_with_coupling
+        6 tests/test_review_change_historical_pool.py::test_public_collection_keeps_paid_request_and_operation
+        1 tests/test_review_change_end_to_end.py::test_an_external_index_rejoins_only_the_original_role_selection
+        8 tests/test_review_change_end_to_end.py::test_an_external_index_does_not_buy_a_replacement_for_an_unresolved_round
+        4 tests/test_review_explicit_continuation.py::test_a_reproducible_diff_does_not_prove_its_retained_working_files
+        3 tests/test_review_no_verdict_retry.py::test_a_paid_stamp_with_no_physical_seat_send_allows_a_fresh_commit_gate_wave
+        5 tests/test_review_no_verdict_retry.py::test_a_withheld_packet_does_not_mask_a_proved_non_send_of_the_rest_of_the_wave
+        2 tests/test_review_no_verdict_retry.py::test_a_not_dispatched_commit_aggregate_cannot_vouch_for_its_adviser
+        2 tests/test_review_unbound_start_rejoin.py::test_a_damaged_checkout_only_looks_up_the_original_start_even_after_a_miss
+        1 tests/test_review_unbound_start_rejoin.py::test_a_settled_change_recovers_an_advisers_lost_ack_without_reposting
+        2 tests/test_commit_historical_collection.py::test_commit_pending_start_replays_original_token_request_and_rights
+        1 tests/test_commit_historical_collection.py::test_commit_pending_start_without_original_record_is_lookup_only
+        4 tests/test_review_explicit_continuation.py::test_two_selected_seats_share_one_restored_checkout
+        1 tests/test_delegate_prestart_cleanup.py::test_a_handoff_mark_that_did_not_land_sends_nothing_and_claims_nothing
+        5 tests/test_review_explicit_continuation.py::test_unchanged_commit_continuation_can_leave_the_wait_without_leaving_its_reviewer
+        1 tests/test_delegate_prestart_cleanup.py::test_checked_handoff_notes_the_sending_call_first_or_repost[unsent-True]
+        1 tests/test_delegate_prestart_cleanup.py::test_checked_handoff_notes_the_sending_call_first_or_repost[entered-False]
+        2 tests/test_review_checkout_retirement.py::test_windows_checkout_stop_is_not_an_ordinary_git_exit
+        10 tests/test_review_checkout_retirement.py::test_checkout_interruption_recovery_requires_writer_proof_and_retires_only_its_copy
+        2 tests/test_review_explicit_continuation.py::test_a_partial_checkout_with_unreadable_pinned_source_is_not_sent
+        1 tests/test_review_change_end_to_end.py::test_the_exact_open_index_request_precedes_a_historical_counted_match
+        1 tests/test_review_change_end_to_end.py::test_a_pending_index_adviser_keeps_its_delivery_after_the_catalog_changes
+        2 tests/test_review_no_verdict_retry.py::test_a_newer_proved_non_send_does_not_hide_an_earlier_usable_commit_review
+        3 tests/test_review_ledger.py::test_corrupt_record_file_is_unreadable_never_absent
+        1 tests/test_review_ledger.py::test_the_hot_index_keeps_a_reviews_custody_key_beside_its_purchase_id
+        6 tests/test_review_ledger.py::test_a_reading_seats_light_verdict_call_leaves_the_bill_a_subtotal
+        1 tests/test_review_ledger.py::test_a_join_or_a_continuation_prices_only_the_starts_it_handed_off_first
+        2 tests/test_review_reference_collection.py::test_explicit_continuation_storage_failure_reuses_the_same_reference
+        4 tests/test_delegated_start_contention.py::test_current_controls_end_the_unsent_wait_without_post
+        2 tests/test_delegated_start_contention.py::test_actual_review_start_retains_one_request_and_post
+        1 tests/test_two_part_brief.py::test_a_frozen_packet_keeps_its_changed_names_when_live_head_advances
+        1 tests/test_two_part_brief.py::test_a_live_gate_rechecks_the_index_after_assembling_retrieving_seats
+        1 tests/test_plan_organ_03_port.py::test_cold_collection_reads_a_delegated_seat_attach_only_and_names_a_dead_api_seat_unknown
+        1 tests/test_plan_organ_03_port.py::test_a_v2_wave_still_owed_at_upgrade_reaches_the_author_as_history_without_writing_state
+        2 tests/test_review_operation_collection.py::test_proven_existing_run_is_read_attach_only_and_parsed_locally
+        5 tests/test_review_checkout_retirement.py::test_a_measured_abnormal_add_releases_only_its_own_initializing_registration
+        3 tests/test_review_checkout_retirement.py::test_a_direct_removal_reads_keep_under_its_task_custody_lock
+        1 tests/test_review_checkout_retirement.py::test_the_checkout_populates_only_the_pinned_tree_in_its_own_domain
+        2 tests/test_review_checkout_retirement.py::test_a_copy_at_the_frozen_tree_is_read_without_a_marker_never_with_one_no_reader_parses
+        2 tests/test_review_checkout_retirement.py::test_a_call_with_no_task_removes_only_the_failed_preparation_it_wrote
+        6 tests/test_review_checkout_retirement.py::test_an_executor_runtime_error_is_a_refusal_only_when_it_proves_nothing_started
+        1 tests/test_process_identity.py::test_darwin_local_writer_witness_is_scoped_to_the_intent_host_and_boot
+        2 tests/test_receptive_commit_review.py::test_the_public_reference_collects_a_closed_wave_at_zero_and_a_refused_reference_undoes_nothing
+        2 tests/test_receptive_commit_review.py::test_a_failed_checkout_preparation_reviews_live_once_and_its_rerun_collects_that_wave
+        3 tests/test_receptive_commit_review.py::test_overlap_depends_on_the_reserved_read_root_not_a_legacy_checkout
+        3 tests/test_receptive_commit_review.py::test_a_transiently_restaged_checkout_is_not_dispatched_under_the_original_binding
+        1 tests/test_review_change_end_to_end.py::test_a_settled_legacy_system_index_review_is_reused_from_its_archive
+        2 tests/test_review_change_end_to_end.py::test_an_explicit_index_base_does_not_hold_the_implicit_head_request
+        9 tests/test_review_change_end_to_end.py::test_an_open_round_is_not_selected_by_its_old_catalog_handle
+        1 tests/test_review_ledger.py::test_an_exact_unreadable_purchase_blocks_only_its_buyers_miss_not_a_readable_answer
+        1 tests/test_review_ledger.py::test_reuse_lookup_reads_the_hot_index_first_and_opens_the_archive_only_on_a_miss
+        1 tests/test_review_subject_spec.py::test_pending_or_refused_records_are_never_reused
+        1 tests/test_review_no_verdict_retry.py::test_a_plain_review_change_repeat_after_an_empty_answer_is_a_new_paid_attempt
+        2 tests/test_review_change_end_to_end.py::test_a_change_ledger_keeps_a_fit_withheld_seat_outside_the_vote_during_collection
+        2 tests/test_review_checkout_retirement.py::test_the_local_git_runner_keeps_spawn_provenance
+        2 tests/test_review_checkout_retirement.py::test_a_settled_failed_add_does_not_discard_unowned_files
+        1 tests/test_review_checkout_retirement.py::test_an_add_refused_an_existing_registration_does_not_adopt_it
+        2 tests/test_review_checkout_retirement.py::test_a_read_tree_that_returned_is_confirmed_either_way
+        2 tests/test_review_checkout_retirement.py::test_an_interrupted_read_tree_retires_only_after_its_tree_ended
+        1 tests/test_review_checkout_retirement.py::test_retained_checkout_names_an_unreadable_marker_at_its_final_check
+        2 tests/test_review_explicit_continuation.py::test_a_gate_continuation_on_the_reviewed_bytes_posts_with_every_paged_view
+        2 tests/test_review_no_verdict_retry.py::test_the_commit_gate_review_repeat_after_an_empty_answer_is_a_new_paid_attempt
+        2 tests/test_review_no_verdict_retry.py::test_a_cut_commit_with_a_fit_withheld_seat_recovers_its_two_admitted_operations
+        1 tests/test_review_change_wave_failure.py::test_a_note_survives_pending_settlement_and_stays_readable
+        1 tests/test_review_no_verdict_retry.py::test_a_compacted_adviser_only_commit_stays_readable_without_reconciling_an_empty_roster
+        5 tests/test_review_no_verdict_retry.py::test_the_paid_commit_round_survives_git_patch_spelling_without_lending_its_verdict
+        4 tests/test_review_no_verdict_retry.py::test_a_cold_commit_repeat_does_not_buy_over_unavailable_paid_evidence
+        1 tests/test_review_no_verdict_retry.py::test_a_prepared_checkout_with_no_seat_expires_at_the_original_boundary
+        3 tests/test_review_session_scope_wiring.py::test_required_source_uses_the_original_staged_tree_not_dirty_file_bytes
+        3 tests/test_review_subject_spec.py::test_system_index_subject_is_the_gate_binding
+        1 tests/test_review_subject_spec.py::test_restaging_between_tree_and_diff_reads_does_not_change_the_frozen_gate_subject
+        2 tests/test_review_subject_spec.py::test_the_gate_binding_hashes_the_patch_bytes_the_subject_froze
+        1 tests/test_review_unbound_start_rejoin.py::test_an_ended_commit_review_with_a_lost_seat_authorizes_no_replacement_wave
+        2 tests/test_scope_required_sources.py::test_the_touched_manifest_carries_dispositions_and_candidate_sizes
+        9 tests/test_two_part_brief.py::test_the_zero_context_rung_of_a_staged_index_is_the_reviewed_trees
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind the workflow carrier and detach at the reviewed product
+        id: bind
+        run: |
+          set -euo pipefail
+          for id in "$PRODUCT_SHA" "$PRODUCT_TREE" "$TARGET_BASE"; do
+            [[ "$id" =~ ^[0-9a-f]{40}$ ]]
+          done
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PRODUCT_SHA"
+          test "$(git diff --no-renames --name-status "$PRODUCT_SHA" HEAD)" = \
+            $'A\t.github/workflows/qual-review-checkout.yml'
+          test "$(git rev-parse --verify "$TARGET_BASE^{commit}")" = "$TARGET_BASE"
+          test "$(git show -s --format=%P "$PRODUCT_SHA")" = "$TARGET_BASE"
+          git checkout --detach "$PRODUCT_SHA"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SHA"
+          test "$(git write-tree)" = "$PRODUCT_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          mkdir -p "$RUNNER_TEMP/qual-review-checkout"
+          printf 'workflow=%s product=%s tree=%s base=%s run=%s attempt=%s os=%s\n' \
+            "$GITHUB_SHA" "$PRODUCT_SHA" "$PRODUCT_TREE" "$TARGET_BASE" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$RUNNER_OS" |
+            tee "$RUNNER_TEMP/qual-review-checkout/binding.txt"
+
+      - name: Put Windows test temp on the work disk
+        if: ${{ runner.os == 'Windows' }}
+        run: |
+          printf 'TEMP=%s\nTMP=%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: ${{ matrix.interpreter }}
+          install-project: 'false'
+
+      - name: Qualify the exact checkout with synthetic inputs
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from collections import Counter, defaultdict
+          import os
+          from pathlib import Path
+          import platform
+          import sqlite3
+          import subprocess as sp
+          import sys
+          sys.excepthook = lambda cls, _exc, _tb: print(
+              f"qualification harness failed ({cls.__name__}); see last recorded phase", file=sys.stderr)
+
+          from tests.ci_verdicts import final, write_json
+
+          out = Path(os.environ["RUNNER_TEMP"]) / "qual-review-checkout"
+          proof = {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version}
+          product, tree, base = (os.environ[k] for k in ("PRODUCT_SHA", "PRODUCT_TREE", "TARGET_BASE"))
+          event = {k: os.environ["GITHUB_" + k.upper()] for k in ("sha", "run_id", "run_attempt")}
+          assert sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == product
+          assert sp.check_output(["git", "write-tree"], text=True).strip() == tree
+          sp.run(["git", "diff", "--quiet", "--"], check=True)
+
+          def record(phase, **facts):
+              proof[phase] = facts
+              write_json(out / "proof.json", proof)
+
+          def covers(selector, node):
+              bare = node.split("[", 1)[0]
+              return node == selector or bare == selector or bare.startswith(selector + "::")
+
+          passed_phases = Counter({"setup": 1, "call": 1, "teardown": 1})
+
+          def run(phase, selectors, *, skips=(), marker=None, expected_count=None, required=(), counts=None):
+              assert len(selectors) == len(set(selectors)), phase
+              directory = out / phase
+              directory.mkdir()  # No stale evidence or retries.
+              listed = directory / "requested.txt"
+              listed.write_text("\n".join(selectors) + "\n", encoding="utf-8")
+              files = sorted({s.split("::", 1)[0] for s in selectors})
+              args = ["-m", marker] if marker else []  # Otherwise keep default live-lane exclusions.
+              record(phase, result="started", requested=selectors)
+              rc = sp.run([sys.executable, "-m", "pytest", *files, *args, "-q", "-n", "0",
+                           "--timeout=300", f"--ci-evidence-dir={directory}", f"--ci-listed={listed}"],
+                          stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode
+              try:
+                  data, error = final(directory)
+              except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                  record(phase, result="unproven", process_exit=rc, reason=type(exc).__name__)
+                  return False
+              env = data.get("environment")
+              reason = (error or
+                        ("wrong_run" if data.get("github") != event else "") or
+                        ("wrong_os" if not isinstance(env, dict) or
+                         env.get("platform") != os.environ["RUNNER_OS"] else ""))
+              if reason:
+                  record(phase, result="unproven", process_exit=rc, reason=reason)
+                  return False
+              selected = data.get("selected_nodeids")
+              if (not isinstance(selected, list) or not all(isinstance(n, str) for n in selected)
+                      or type(data.get("tests_collected")) is not int
+                      or type(data.get("session_exit_code")) is not int
+                      or not isinstance(data.get("collection_failures"), list)
+                      or not isinstance(data.get("collection_skips"), list)):
+                  record(phase, result="unproven", process_exit=rc, reason="invalid_session_facts")
+                  return False
+              rows = data["reports"]
+              phases = defaultdict(Counter)
+              for r in rows:
+                  if not r.get("is_subtest"):
+                      phases[r["nodeid"]][(r["phase"], r["outcome"], r.get("wasxfail") is not None)] += 1
+              passed = {n for n, p in phases.items()
+                        if p == Counter({(k, "passed", False): v for k, v in passed_phases.items()})}
+              missing_required = sorted(set(required) - passed)
+              skipped = {n for n, p in phases.items() if p in (
+                  Counter({("setup", "skipped", False): 1, ("teardown", "passed", False): 1}),
+                  Counter({("setup", "passed", False): 1, ("call", "skipped", False): 1,
+                           ("teardown", "passed", False): 1}),
+              )}
+              coverage_drift = {}
+              if counts is not None:
+                  assert set(counts) == set(selectors), phase
+                  for selector, expected in counts.items():
+                      observed = sum(covers(selector, node) for node in selected)
+                      if observed != expected:
+                          coverage_drift[selector] = [expected, observed]
+              missed = [s for s in selectors if s not in skips and not any(covers(s, n) for n in passed)]
+              ok = (rc == data["session_exit_code"] == 0 and bool(selected)
+                    and not coverage_drift and set(phases) == set(selected)
+                    and len(set(selected)) == len(selected) == data["tests_collected"]
+                    and (expected_count is None or len(selected) == expected_count)
+                    and not data["collection_failures"] and not data.get("collection_skips")
+                    and data.get("listed") == {"unmatched": []} and not data.get("worker_crash")
+                    and skipped == set(skips) and passed | skipped == set(selected)
+                    and all(any(covers(s, n) for s in selectors) for n in selected)
+                    and not missed and not missing_required and all(r["nodeid"] in phases and r["outcome"] == "passed" and r.get("wasxfail") is None
+                                           for r in rows if r.get("is_subtest")))
+              wanted = (*selectors, *required, *skips)
+              def label(n):
+                  return max((s for s in wanted if covers(s, n)), key=len, default="outside_selection")
+
+              bad = []
+              for n in dict.fromkeys([*selected, *phases]):
+                  if n in passed or (n in skipped and n in skips):
+                      continue
+                  seen = {name for name, _outcome, _xfail in phases[n]}
+                  bad.append({"check": label(n),
+                              "missing_phases": sorted({"setup", "call", "teardown"} - seen)})
+              errors = Counter((label(r["nodeid"]), r["phase"], r["outcome"],
+                                r.get("error_type") or "no_exception_type")
+                               for r in rows
+                               if r["outcome"] != "passed" or r.get("wasxfail") is not None)
+              listed = data.get("listed")
+              unmatched = listed.get("unmatched") if isinstance(listed, dict) else None
+              record(phase, result="passed" if ok else "failed", process_exit=rc, coverage_drift=coverage_drift,
+                     pytest_exit=data["session_exit_code"], selected=len(selected),
+                     collected=data["tests_collected"], passed=len(passed),
+                     expected_count=expected_count, duplicate_selection=len(selected) - len(set(selected)),
+                     collection_failed=len(data["collection_failures"]),
+                     collection_skipped=len(data["collection_skips"]),
+                     listed_valid=isinstance(unmatched, list),
+                     unmatched=[s for s in selectors if isinstance(unmatched, list) and s in unmatched],
+                     crash=bool(data.get("worker_crash")),
+                     skipped=[s for s in skips if s in skipped],
+                     unexpected_skips=len(skipped - set(skips)),
+                     missing_expected_skips=[s for s in skips if s not in skipped],
+                     missing=missed, missing_required=missing_required,
+                     incomplete_cases=len(bad), incomplete=bad[:20],
+                     errors=[[*key, count] for key, count in errors.most_common(20)])
+              return ok
+
+          cases = {}
+          for line in os.environ['QUAL_CASES'].splitlines():
+              if not line.strip(): continue
+              count, node = line.split(maxsplit=1)
+              assert count.isdecimal() and int(count) > 0
+              assert node.startswith('tests/') and '.py::' in node and node not in cases
+              cases[node] = int(count)
+          assert cases
+          windows = platform.system() == 'Windows'
+          skips = ()
+          checks = [run('targeted', list(cases), skips=skips, counts=cases, expected_count=sum(cases.values()))]
+
+          if not windows:
+              from tests import test_reference_book_budgets as books
+
+              book_file = "tests/test_reference_book_budgets.py"
+              skipped_growth = [f"{book_file}::{name}" for name in (
+                  "test_a_change_does_not_grow_the_body_map",
+                  "test_a_change_does_not_grow_bible_or_the_prompts",
+                  "test_a_change_does_not_grow_first_request_low_max",
+                  "test_a_change_does_not_grow_first_request_nano",
+              )]
+              os.environ["OURO_SIZE_RATCHET_BASE_REF"] = base
+              os.environ["OURO_BOOK_GROWTH_MODE"] = "block"
+              checks.append(run("size", ["tests/test_smoke.py", "tests/test_repo_health_smoke.py", book_file],
+                                skips=skipped_growth, marker="size_ratchet", expected_count=11))
+              checks.append(run("structure_docs", [
+                  "tests/test_domain_manifest.py", "tests/test_domain_report.py",
+                  "tests/test_architecture_facts.py", "tests/test_generated_inventories.py",
+                  "tests/test_docs_sync.py",
+              ]))
+
+              # This remains a qual-branch push. Evaluate the four skipped rules
+              # separately with their production measurement/verdict functions.
+              repo = Path.cwd()
+              measures = {k: lambda ref, k=k: books.ruled_text_bytes(repo, k, ref)
+                          for k in books.RULED_TEXTS}
+              measures[books.BODY_MAP_TEXT] = lambda ref: books.body_map_bytes(repo, ref)
+              for mode in ("low", "max", "nano"):
+                  key = "first_request_" + mode
+                  measures[key] = lambda ref, key=key: books.first_request_bytes(repo, key, ref)
+              pairs = {}
+              for key, measure in measures.items():
+                  before, after = (books._measured(measure, ref) for ref in (base, ""))
+                  numeric = all(type(n) is int and n > 0 for n in (before, after))
+                  ok, _ = books.book_growth_verdict(key, before, after, "block")
+                  pairs[key] = [before, after, ok] if numeric else [None, None, False]
+              ok = all(row[2] for row in pairs.values())
+              record("paired_growth", result="passed" if ok else "failed", base_tip_bytes=pairs)
+              checks.append(ok)
+
+          assert sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == product
+          assert sp.check_output(["git", "write-tree"], text=True).strip() == tree
+          sp.run(["git", "diff", "--quiet", "--"], check=True)
+          record("complete", result="passed" if all(checks) else "failed")
+          for phase, facts in proof.items():
+              if isinstance(facts, dict):
+                  print(phase, facts["result"], facts.get("reason", ""),
+                        "pytest_exit=", facts.get("pytest_exit", facts.get("process_exit")))
+          sys.exit(0 if all(checks) else 1)
+          PY
+
+      - name: Retain qualification facts only
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qual-review-checkout-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qual-review-checkout/binding.txt
+            ${{ runner.temp }}/qual-review-checkout/proof.json
+          retention-days: 7
+          if-no-files-found: error
