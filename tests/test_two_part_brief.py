@@ -315,8 +315,11 @@ MEASURED_DELIVERY = [
     # On 2102adad9f, swapping just the shorter chapter 05 (−545 characters) gives the same 262/263 edge as #5131.
     # On 433b900226 with chapter 10 enlarged (#5364), the shorter chapter 05 moves the whole section
     # from 255 to 261 and the last whole source from 261 to 268. The last diff still omits 05 at 564.
-    (150, 261, 100_000, "diff"),     # the last size with the whole design section
-    (150, 262, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
+    (150, 261, 100_000, "diff"),
+    # #5528 shortened invariant 32 by 60 characters. Restoring only chapter 10 restores the 261/262 edge.
+    # Both the development and release titles now give the whole section at 262 and the principles at 263.
+    (150, 262, 100_000, "diff"),
+    (150, 263, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
                                      # This pair moves with the inlined text (the 06-1 preamble lost 3
                                      # characters; the docs/ARCHITECTURE.md title loses "-alpha.0", 8 more, at the
                                      # release cut). Before row 26's paragraph, 272, 273 (whole) and 274 (principles)
@@ -352,7 +355,8 @@ SELECTED = {
     (150, 256): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
     (150, 257): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
     (150, 261): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 262): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
+    (150, 262): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 263): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
     (150, 400): [*_RULES, _PROTOCOL],
     (150, 564): _RULES,
 }
