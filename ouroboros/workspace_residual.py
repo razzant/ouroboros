@@ -365,8 +365,7 @@ def inspect_and_stage_workspace_path(
             if stat.S_ISDIR(st.st_mode):
                 raise ResidualCaptureRefused("nested_repository", f"nested repository or directory cannot be captured: {rel}")
             if stat.S_ISLNK(st.st_mode):
-                target_link = _readlink_confined_leaf(directory, root, parts)
-                return {"type": "symlink", "target": target_link}
+                return {"type": "symlink", "target": _readlink_confined_leaf(directory, root, parts)}
             if not stat.S_ISREG(st.st_mode):
                 raise ResidualCaptureRefused("capture_unproven", f"special file cannot be captured: {rel}")
             fh, opened_st = directory.open(parts[-1])
