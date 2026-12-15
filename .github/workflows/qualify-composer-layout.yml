@@ -1,0 +1,286 @@
+# One-use, keyless qualification of C and P20. Keep this workflow off the product branch.
+name: D21 composer fractional prefixes and hit edges
+'on':
+  push:
+    branches: [qual/composer-prefix-fractions]
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 105
+    env:
+      D21_BASE: 51086ecb9f42b13f5733f2f156fb4f91e8ef9bcb
+      D21_C: e04b6d827726b520c82189af5e1ab60ccb1966bd
+      D21_CONTROL_TREE: 18f132c18fbd4ec9dc6bb5bb99f40596e30b00df
+      D21_P19: 201c87c9de01df1e06597d5f05dbc9cd66b95df7
+      D21_P: abc6982038a8ba0d2cc2c0ca21b36585efe02bf2
+      D21_TREE: a4fd92bb2d297076d90cbd7f46daeff53a716372
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Bind the exact base, control, product and workflow
+        id: subject
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS" = Linux
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          parents() { git cat-file commit "$1" | sed -n '/^$/q; s/^parent //p'; }
+          test "$(parents HEAD)" = "$D21_P"
+          test "$(parents "$D21_P")" = "$D21_P19"
+          test "$(parents "$D21_P19")" = "$D21_C"
+          test "$(parents "$D21_C")" = "$D21_BASE"
+          test "$(git rev-parse "$D21_P^{tree}")" = "$D21_TREE"
+          test "$(git rev-parse "$D21_C^{tree}")" = "$D21_CONTROL_TREE"
+          test "$(git diff --name-status --no-renames "$D21_P19" "$D21_P")" = $'M\tweb/style.css'
+          test "$(git diff --name-status --no-renames "$D21_C" "$D21_P")" = $'M\tweb/modules/composer_owner_controls.js\nM\tweb/style.css'
+          test "$(git diff --name-status --no-renames "$D21_P" HEAD)" = $'A\t.github/workflows/qualify-composer-layout.yml'
+          git checkout --detach "$D21_P"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          root=$(mktemp -d "$RUNNER_TEMP/d21-r20.XXXXXX")
+          mkdir "$root/selected"
+          printf 'D21=%s\nPLAYWRIGHT_BROWSERS_PATH=%s/browsers\n' "$root" "$root" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Install the pinned browser and Node toolchain
+        timeout-minutes: 60
+        run: |
+          git diff --exit-code HEAD --
+          python -I -S scripts/ci_browser_install.py --pinned-node --pinned-chromium chromium webkit
+          node-standalone/bin/node --version > "$D21/node-version"
+          python -c 'import importlib.metadata as m, platform, sys; assert sys.version_info[:2] == (3,12) and m.version("playwright") == "1.62.0"; print(platform.python_version(), m.version("playwright"))' > "$D21/python-playwright"
+      - name: Compare the translated cases, then qualify the product lanes
+        id: cases
+        timeout-minutes: 35
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$D21_P"
+          git diff --exit-code HEAD --
+          browser=tests/test_composer_first_frame_browser.py
+          for engine in webkit chromium; do
+            printf '%s::test_stack_touch_main_keeps_remote_translated_words_with_one_question[%s]\n' "$browser" "$engine"
+          done > "$D21/control-list"
+          for engine in webkit chromium; do
+            for stem in \
+              test_docked_touch_main_keeps_waiting_pill_and_remote_fast_on_one_line \
+              test_stack_touch_main_keeps_navigation_and_remote_fast_question_on_one_line \
+              test_stack_mouse_main_keeps_navigation_and_remote_fast_question_on_one_line \
+              test_docked_touch_main_keeps_waiting_pill_and_fast_on_one_line \
+              test_remote_model_tier_and_destination_fit_together \
+              test_translated_tier_fits_beside_model \
+              test_restored_project_width_and_real_splitter_fit_before_paint; do
+              printf '%s::%s[%s]\n' "$browser" "$stem" "$engine"
+            done
+          done > "$D21/browser-list"
+          cat "$D21/control-list" >> "$D21/browser-list"
+          printf '%s::test_stack_touch_main_keeps_remote_words_with_ten_questions\n' "$browser" >> "$D21/browser-list"
+          for kind in effort context; do
+            printf '%s::test_project_escape_reserves_the_fitted_row_after_lane_change[%s]\n' "$browser" "$kind"
+          done >> "$D21/browser-list"
+          printf '%s\n' tests/{test_smoke,test_reference_book_budgets,test_repo_health_smoke}.py > "$D21/size-list"
+          printf '%s\n' tests/{test_docs_sync,test_domain_manifest,test_domain_report,test_architecture_facts,test_generated_inventories,test_design_system_css_static,test_shell_layout_static,test_web_typography_static}.py > "$D21/structure-list"
+          result=0
+          safe=(python -I -S scripts/safe_test.py)
+          record() {
+            local lane=$1 expected=$2 code=0
+            shift 2
+            "$@" > "$D21/$lane-private.log" 2>&1 || code=$?
+            printf '%s\n' "$code" > "$D21/$lane-exit"
+            printf '%s process exit: %d\n' "$lane" "$code"
+            if ((code != expected)); then result=1; fi
+          }
+          cases() {
+            local lane=$1 seconds=$2 subject=$3 expected=$4
+            shift 4
+            local -a nodes prefix=()
+            mapfile -t nodes < "$D21/$lane-list"
+            if [[ $lane == browser || $lane == control ]]; then prefix=(xvfb-run -a); fi
+            test "$(git rev-parse HEAD)" = "$subject"
+            record "$lane" "$expected" "${prefix[@]}" "${safe[@]}" --timeout "$seconds" --evidence-dir "$D21/$lane-private" -- \
+              env -u GITHUB_EVENT_NAME GITHUB_SHA="$subject" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+              OURO_SIZE_RATCHET_BASE_REF="$D21_BASE" OURO_BOOK_GROWTH_MODE=block \
+              python -m pytest -o addopts= -q --tb=no --show-capture=no --timeout=300 \
+                --ci-evidence-dir="$D21/$lane" "$@" "${nodes[@]}"
+          }
+          export OUROBOROS_RUN_UI_SMOKE=1 OUROBOROS_EXPECT_BROWSER_ENGINES=chromium,webkit
+          export PLAYWRIGHT_NODEJS_PATH="$GITHUB_WORKSPACE/node-standalone/bin/node"
+          git checkout --detach "$D21_C"
+          git diff --exit-code HEAD --
+          cases control 360 "$D21_C" 1 -m ui_browser
+          git diff --exit-code HEAD --
+          git checkout --detach "$D21_P"
+          git diff --exit-code HEAD --
+          record node 0 "${safe[@]}" --timeout 180 --evidence-dir "$D21/node-private" -- \
+            "$GITHUB_WORKSPACE/node-standalone/bin/node" --test --test-concurrency=1 --test-reporter=tap \
+              web/tests/{capsule,capsule_fit,composer,composer_model,composer_owner_controls,main_waiting}.test.js
+          cases size 420 "$D21_P" 0 -m size_ratchet
+          cases structure 240 "$D21_P" 0
+          cases browser 720 "$D21_P" 0 -m ui_browser
+          git diff --exit-code HEAD --
+          test "$(git rev-parse HEAD)" = "$D21_P"
+          exit "$result"
+      - name: Verify lane evidence and select only synthetic diagnostics
+        id: evidence
+        if: ${{ !cancelled() && steps.subject.outcome == 'success' }}
+        env:
+          D21_CASES: ${{ steps.cases.outcome }}
+        shell: bash
+        run: |
+          python -B - <<'PY'
+          from collections import Counter
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+
+          from ouroboros.test_evidence import run_diagnostics
+          from tests.ci_verdicts import final, journal_rows, valid
+
+          root = Path(os.environ['D21'])
+          out = root / 'selected'
+          identity = dict(sha=os.environ['D21_P'], run_id=os.environ['GITHUB_RUN_ID'], run_attempt=os.environ['GITHUB_RUN_ATTEMPT'])
+          control_identity = {**identity, 'sha': os.environ['D21_C']}
+
+          def lines(name):
+              p = root / name
+              return p.read_text(encoding='utf-8').splitlines() if p.is_file() else []
+
+          def code(lane):
+              status = lines(f'{lane}-exit')
+              return int(status[0]) if len(status) == 1 and status[0].isdigit() else None
+
+          summary = dict(p=identity, event_tip=os.environ['GITHUB_SHA'], base=os.environ['D21_BASE'],
+                         tree=os.environ['D21_TREE'], p19=os.environ['D21_P19'],
+                         c=control_identity, control_tree=os.environ['D21_CONTROL_TREE'],
+                         version=Path('VERSION').read_text().strip(),
+                         cases_step=os.environ['D21_CASES'], python_playwright=lines('python-playwright'),
+                         node_version=lines('node-version'), lanes={})
+          tap = dict(re.findall(r'^# (tests|pass|fail|cancelled|skipped|todo) (\d+)$', '\n'.join(lines('node-private.log')), re.M))
+          summary['lanes']['node'] = dict(exit=code('node'), counts=tap, complete=(code('node') == 0 and
+              int(tap.get('tests', 0)) > 0 and tap.get('tests') == tap.get('pass') and
+              all(tap.get(k) == '0' for k in ('fail', 'cancelled', 'skipped', 'todo'))))
+
+          control_failures = set()
+          for lane, count in (('browser', 19), ('size', 11), ('structure', None), ('control', 2)):
+              control = lane == 'control'
+              requested = lines(f'{lane}-list')
+              receipt, gap = final(root / lane)
+              journal = journal_rows(root / lane)
+              source = receipt.get('reports', []) if not gap else [r for r in journal or [] if r.get('event') == 'report' and valid(r)]
+              key = (lambda n: n) if lane in ('browser', 'control') else (lambda n: n.split('::', 1)[0])
+              selected = receipt.get('selected_nodeids', [])
+              rows = [dict(nodeid=r['nodeid'], phase=r['phase'], outcome=r['outcome'],
+                           xfail=r.get('wasxfail') is not None, subtest=bool(r.get('is_subtest')),
+                           duration_seconds=r.get('duration_seconds'),
+                           **({'error_type': r.get('error_type')} if control else {}))
+                      for r in source if key(r['nodeid']) in requested]
+              seen = Counter((r['nodeid'], r['phase']) for r in rows if not r['subtest'])
+              expected = Counter((n, p) for n in selected for p in ('setup', 'call', 'teardown'))
+              failed_calls = [r for r in rows if r['phase'] == 'call' and r['outcome'] == 'failed'] if control else []
+              if control:
+                  control_failures = {r['nodeid'] for r in failed_calls}
+              complete = (not gap and journal is not None and code(lane) == receipt.get('session_exit_code') == (1 if control else 0)
+                          and receipt.get('github') == (control_identity if control else identity)
+                          and receipt.get('environment', {}).get('platform') == 'Linux'
+                          and receipt.get('collection_failures') == receipt.get('collection_skips') == []
+                          and len(requested) == len(set(requested)) > 0 and len(selected) == len(set(selected)) > 0
+                          and (count is None or len(selected) == count) and receipt.get('tests_collected') == len(selected)
+                          and {key(n) for n in selected} == set(requested) and len(rows) == len(source) and seen == expected
+                          and all(r['nodeid'] in selected and not r['xfail'] and
+                                  (r['outcome'] == 'passed' or (r in failed_calls and r['error_type'] == 'AssertionError'))
+                                  for r in rows)
+                          and (not control or (bool(control_failures) and len(rows) == 6)))
+              (out / f'{lane}.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+              summary['lanes'][lane] = dict(exit=code(lane), pytest_exit=receipt.get('session_exit_code'), complete=complete,
+                  gap=gap or None, requested=requested, selected=selected, journal_present=journal is not None)
+
+          allow = set()
+          def add(stem, phases):
+              allow.add(f'{stem}.json')
+              allow.update(f'{stem}-{phase}.png' for phase in phases)
+
+          control_names = set()
+          for engine in ('chromium', 'webkit'):
+              stem = f'stack-touch-remote-{engine}-ru'
+              add(stem, ('waiting', 'staged', 'landed'))
+              control_names.add(f'{stem}.json')
+              control_names.update(f'{stem}-{phase}.png' for phase in ('waiting', 'staged', 'landed'))
+              for kind in ('docked-touch', 'docked-touch-remote'):
+                  add(f'{kind}-{engine}', ('waiting', 'staged'))
+              for kind in ('touch', 'mouse'):
+                  add(f'stack-{kind}-remote-{engine}', ('waiting', 'staged', 'landed'))
+              add(f'remote-fit-{engine}', ('fast-dark', 'standard-light', 'wide-light'))
+              add(f'tier-fit-{engine}', ('narrow', 'wide'))
+              allow.update(f'first-frame-project-{engine}.{ext}' for ext in ('json', 'png'))
+          add('stack-touch-remote-webkit-10', ('waiting', 'staged', 'landed'))
+          for kind in ('effort', 'context'):
+              add(f'close-fit-webkit-{kind}', ('escape',))
+          def copy_ui(lane, destination, names):
+              destination.mkdir()
+              found, ok = set(), True
+              for run in (root / f'{lane}-private').glob('run-*'):
+                  files, _, gaps = run_diagnostics(run)
+                  ok &= not gaps
+                  for file in files:
+                      if file.parent.name != 'ui' or file.name not in names:
+                          continue
+                      if file.name in found or not file.stat().st_size:
+                          ok = False
+                          continue
+                      shutil.copyfile(file, destination / file.name)
+                      found.add(file.name)
+              missing = sorted(names - found)
+              return ok and not missing, missing
+
+          ui_ok, summary['missing_ui'] = copy_ui('browser', out / 'ui', allow)
+          control_ui = out / 'control-ui'
+          control_ok, summary['missing_control_ui'] = copy_ui('control', control_ui, control_names)
+          summary['diagnostics_complete'] = ui_ok and control_ok
+
+          def compare_control(engine):
+              name = f'stack-touch-remote-{engine}-ru.json'
+              cases = [n for n in lines('control-list') if n.endswith(f'[{engine}]')]
+              if len(cases) != 1 or not (control_ui / name).is_file():
+                  return False
+              facts = json.loads((control_ui / name).read_text(encoding='utf-8'))
+              if not all(facts.get(k) is True for k in ('drawer_round_trip', 'question_focused', 'wide_fit')):
+                  return False
+              observed = []
+              for phase in ('waiting', 'staged'):
+                  mark = facts[phase]
+                  words = mark['model']['words']
+                  needs = [min(w['full'], w['prefix']) for w in words]
+                  short = [w for w, need in zip(words, needs) if w['width'] < need - 0.05]
+                  if short:
+                      hit = mark['hit']
+                      available = hit['trailingRoom'] + sum(w['width'] for w in words)
+                      if len(words) != 3 or not hit['tightWords'] or sum(needs) > available:
+                          return False
+                      observed.append(dict(phase=phase, problem='closed model prefix', words=short))
+              return facts.get('problems') == observed and bool(observed) == (cases[0] in control_failures)
+
+          summary['control_matches'] = {e: compare_control(e) for e in ('chromium', 'webkit')}
+          summary['control_failed'] = sorted(control_failures)
+          summary['lanes']['control']['complete'] &= all(summary['control_matches'].values())
+          summary['complete'] = (summary['cases_step'] == 'success' and len(summary['python_playwright']) == len(summary['node_version']) == 1
+                                 and summary['diagnostics_complete'] and all(l['complete'] for l in summary['lanes'].values()))
+          (out / 'qualification.json').write_text(json.dumps(summary, indent=2) + '\n', encoding='utf-8')
+          print(' '.join(f'{n}={l["complete"]}' for n, l in summary['lanes'].items()))
+          print(f'P20 {identity["sha"]}: complete={summary["complete"]}, missing synthetic files={len(summary["missing_ui"])}')
+          raise SystemExit(0 if summary['complete'] else 1)
+          PY
+      - name: Upload only phase facts and selected synthetic JSON and PNG
+        if: ${{ !cancelled() && steps.evidence.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: d21-r20-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ env.D21 }}/selected/
+          if-no-files-found: error
+          retention-days: 14
