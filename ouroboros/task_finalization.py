@@ -406,7 +406,8 @@ def prepare_terminal_send_event(
             and (authorship := reply_authorship(usage, text))):  # the accepted call wrote exactly these words; else absent
         from ouroboros.auto_route import AUTO_SOURCE, auto_lead
 
-        if (auto_lead(task.get("metadata")) or {}).get("source") == AUTO_SOURCE:
+        live = getattr(ctx, "task_metadata", None)  # an owner's model act replaces the worker's lead, not the task's
+        if (auto_lead(live if isinstance(live, dict) else task.get("metadata")) or {}).get("source") == AUTO_SOURCE:
             authorship["basis"] = AUTO_SOURCE  # Auto chose this turn's model (CLIENT_CONTRACT basis ``auto``)
         usage["reply_authorship"] = authorship
         send_event.setdefault("progress_meta", {})["reply_model"] = authorship["model"]

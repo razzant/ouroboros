@@ -375,6 +375,21 @@ def test_an_answer_auto_chose_the_model_for_says_so_live_stored_and_redelivered(
     assert again["progress_meta"]["reply_basis"] == "auto"
 
 
+def test_an_owners_switch_after_autos_choice_takes_the_auto_basis_away(tmp_path):
+    """``owner_model`` replaces the worker's lead, not the task row the turn started from: the live one decides."""
+    usage = {**_accepted(_call(_ctx(tmp_path), _say("Words."), reported_model="writer")), "terminal_origin": "model_final"}
+    auto = {"lead": {"source": "auto", "model": "gpt-6.2-astra", "use_local": False}}
+    owner = SimpleNamespace(task_metadata={"lead": {"source": "owner", "model": "writer", "use_local": False}})
+    event = prepare_terminal_send_event(tmp_path, {"id": "t1", "chat_id": 1, "metadata": auto}, "Words.", dict(usage),
+                                        {"type": "send_message", "chat_id": 1, "text": "Words.", "task_id": "t1"},
+                                        presence=False, ctx=owner)
+    assert event["progress_meta"]["reply_model"] == "writer" and "reply_basis" not in event["progress_meta"]
+    kept = prepare_terminal_send_event(tmp_path, {"id": "t1", "chat_id": 1, "metadata": auto}, "Words.", dict(usage),
+                                       {"type": "send_message", "chat_id": 1, "text": "Words.", "task_id": "t1"},
+                                       presence=False, ctx=SimpleNamespace(task_metadata=dict(auto)))
+    assert kept["progress_meta"]["reply_basis"] == "auto"
+
+
 def test_an_answer_that_followed_main_has_no_auto_basis(tmp_path):
     usage = {**_accepted(_call(_ctx(tmp_path), _say("Words."), reported_model="writer")), "terminal_origin": "model_final"}
     event = _final(tmp_path, usage, "Words.", metadata={"lead": {"source": "main"}})
