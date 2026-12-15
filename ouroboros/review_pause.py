@@ -1146,7 +1146,8 @@ def _left_record(record: Dict[str, Any]) -> Dict[str, Any]:
     return payload or {}
 
 
-def _settle_left_record(record: Dict[str, Any], seats: List[Dict[str, Any]], *, final: bool, attempt: Any = None) -> Optional[Dict[str, Any]]:
+def _settle_left_record(record: Dict[str, Any], seats: List[Dict[str, Any]], *, final: bool, attempt: Any = None,
+                        writer=None) -> Optional[Dict[str, Any]]:
     """Settle the wave's ledger record from ``seats`` (``parse_seat_answers`` -> ``settle_from_collected``): in-flight, unsent
     or live ``START_UNBOUND`` seats stay pending, and so does a seat whose saved answer exists but did not read now
     (``UNREAD_OUTCOME``), final or not, so its duty waits and a later pass reads it at $0; ``final`` closes ended unsent
@@ -1200,7 +1201,7 @@ def _settle_left_record(record: Dict[str, Any], seats: List[Dict[str, Any]], *, 
     try:
         parsed = parse_seat_answers({"results": results}, row_parts)
         actors = [{**actor.to_dict(), "usage": result.get("usage")} for actor, result in zip(parsed.actor_records, results)]
-        settled = ledger.settle_from_collected(drive, record_id, actors, accept=settlement.get("accept"))
+        settled = ledger.settle_from_collected(drive, record_id, actors, accept=settlement.get("accept"), writer=writer)
         if settled is not None and (confirmed := settlement.get("confirmed_seats")):
             rest = dict(confirmed)
             seats[:] = [rest.pop(str(s.get("slot_id") or ""), s) for s in seats] + list(rest.values())
