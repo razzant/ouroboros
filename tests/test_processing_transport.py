@@ -1166,10 +1166,11 @@ def test_chat_estimates_tokens_only_when_they_cover_the_call(transport, monkeypa
 
 
 def test_plain_chat_can_still_reask_a_router_verdict(transport, monkeypatch):
+    from tests.test_router_verdict_reask import http_error
+
     root, client, sent = transport
-    error = RuntimeError("router verdict")
-    error.status_code = 502
-    error.openrouter_metadata = {"attempts": [{"provider": "upstream", "status": 504}]}
+    error = http_error(502, {"error": {"code": 502, "message": "router verdict"},
+                             "openrouter_metadata": {"attempts": [{"provider": "upstream", "status": 504}]}})
 
     def create(**candidate):
         sent.append(candidate)

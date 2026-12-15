@@ -260,7 +260,8 @@ def test_typed_refusal_with_charge_work_or_upstream_attempt_stops_auto_search(
     assert sent["service_tier" if provider == "openrouter" else "speed"] == ("flex" if provider == "openrouter" else "fast")
     assert leg["source"] == provider and leg["ledger_attempt_ids"] == [row["attempt_id"]]
     assert result["reason_code"] == leg["outcome"] == "provider_outcome_unknown"
-    assert row["state"] == ("settled" if delivery != "raised" or expected_cost is not None else "unresolved")
+    # An upstream attempt, a quoted timeout or a partial BYOK charge leaves the bill open even on a returned body.
+    assert row["state"] == ("settled" if expected_cost is not None else "unresolved")
     assert (row.get("cost_usd"), bool(row.get("cost_final"))) == (expected_cost, expected_cost is not None)
     if delivery != "raised":
         # A received reply is accounted once and shown once: one event, bound to that attempt, carrying its row's
@@ -271,18 +272,28 @@ def test_typed_refusal_with_charge_work_or_upstream_attempt_stops_auto_search(
         assert (event["cost"], event["cost_final"]) == (row.get("cost_usd"), bool(row.get("cost_final")))
 
 
-@pytest.mark.parametrize("metadata", [{}, {"provider_name": "upstream", "raw": 'data: {"error":{"type":"rate_limit_error"}}'}])
-def test_uncharged_router_body_refusal_can_reach_the_next_search_source(helpers, ctx, monkeypatch, metadata):
+_QUOTED_RATE_LIMIT = {"provider_name": "upstream", "raw": 'data: {"error":{"type":"rate_limit_error"}}'}
+
+
+@pytest.mark.parametrize("metadata,usage,amount", [
+    pytest.param({}, {"cost": 0}, 0, id="metadata0"),
+    pytest.param(_QUOTED_RATE_LIMIT, {"cost": 0}, None, id="metadata1"),
+    pytest.param(_QUOTED_RATE_LIMIT, {"cost": 0, "total_cost": 0}, 0, id="quoted-with-final-zero"),
+])
+def test_uncharged_router_body_refusal_can_reach_the_next_search_source(helpers, ctx, monkeypatch, metadata, usage, amount):
     root, state = helpers
     _auto_search_from(monkeypatch, "openrouter")
-    state.body = {"error": {"code": 429, "type": "rate_limit_error", "metadata": metadata}, "usage": {"cost": 0},
+    state.body = {"error": {"code": 429, "type": "rate_limit_error", "metadata": metadata}, "usage": usage,
                   "openrouter_metadata": {"attempt": 0, "attempts": []}}
     result = json.loads(search_module._web_search(ctx, "query"))
     assert result["answer"] == "answer" and len(state.sent) == 2
     first, second = ledger(root)
     assert [(leg["source"], leg["ledger_attempt_ids"]) for leg in result["legs_tried"]] == [
         ("openrouter", [first["attempt_id"]]), ("anthropic", [second["attempt_id"]])]
-    assert (first["state"], first["cost_usd"], first["cost_final"]) == ("settled", 0, True)
+    # The typed refusal permits another leg. Its quote alone cannot establish a free upstream call.
+    assert first["attempt_id"] != second["attempt_id"]
+    assert (first["state"], first.get("cost_usd"), bool(first.get("cost_final"))) == (
+        "settled" if amount is not None else "unresolved", amount, amount is not None)
 
 
 def test_openrouter_search_can_replace_a_free_flex_request_once(helpers):
