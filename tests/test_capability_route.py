@@ -263,7 +263,7 @@ def test_reviewer_scope_stays_on_the_target_probed(tmp_path, monkeypatch):
 ])
 def test_helper_uses_one_resolved_identity_without_any_settings_reread(
         tmp_path, monkeypatch, model, endpoint, capability_endpoint):
-    from ouroboros import llm_routing, response_limits
+    from ouroboros import llm_route_options, llm_routing, response_limits
     from ouroboros.provider_models import CONNECTIONS_KEY
     rows = [dict(kind='openai-compatible', name='lab', base_url='http://127.0.0.1:18080/v1'),
             dict(kind='openrouter', name='lab', api_key='fixture'),
@@ -286,6 +286,7 @@ def test_helper_uses_one_resolved_identity_without_any_settings_reread(
         pytest.fail('a resolved capability lookup must not resolve its route or read Settings again')
     monkeypatch.setattr(config, 'runtime_settings', forbidden)
     monkeypatch.setattr(llm_routing, 'runtime_setting', forbidden)
+    monkeypatch.setattr(llm_route_options, 'runtime_setting', forbidden)
     monkeypatch.setattr(response_limits, 'dispatch_target', forbidden)
     assert target['capability_route'] == expected
     assert bound_reply_allowance(target, {'messages': [{'role': 'user', 'content': 'intact'}],
@@ -315,7 +316,7 @@ def test_reviewer_reply_reserve_keeps_the_window_endpoint(tmp_path, monkeypatch)
 
 
 def test_main_probe_does_not_resolve_again_after_metadata_returns(tmp_path, monkeypatch):
-    from ouroboros import llm_routing, model_slots, response_limits, server_runtime
+    from ouroboros import llm_route_options, llm_routing, model_slots, response_limits, server_runtime
     model = 'openai-compatible::fixture'
     settings = {'OPENAI_COMPATIBLE_BASE_URL': 'http://127.0.0.1:18080/v1'}
     monkeypatch.setattr(config, 'DATA_DIR', tmp_path)
@@ -329,6 +330,7 @@ def test_main_probe_does_not_resolve_again_after_metadata_returns(tmp_path, monk
     def metadata(*args, **kwargs):
         settings['OPENAI_COMPATIBLE_BASE_URL'] = 'http://127.0.0.1:28080/v1'
         monkeypatch.setattr(llm_routing, 'runtime_setting', forbidden)
+        monkeypatch.setattr(llm_route_options, 'runtime_setting', forbidden)
         return 80000
     monkeypatch.setattr(ce, '_openai_compatible_metadata_window', metadata)
     route, evidence = context_fit.resolve_context_fit_route({'model': model}, allow_fetch=True)

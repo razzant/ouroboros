@@ -26,6 +26,7 @@ from ouroboros import (
     llm_ollama_policy,
     llm_ollama_wire,
     llm_probe,
+    llm_route_options,
     llm_routing,
     llm_stream,
     llm_substitution,
@@ -41,6 +42,7 @@ _LEAVES = (
     llm_capability_policy,
     llm_claudexor,
     llm_substitution,
+    llm_route_options,
     llm_routing,
     llm_messages,
     llm_fallback,
@@ -157,6 +159,10 @@ def test_llm_facade_reexports_every_moved_module_identity():
         for name in names.split():
             assert hasattr(llm, name), name
             assert getattr(llm, name) is getattr(owner, name), name
+    assert llm_attempt.recipient_scope is llm_helper_window.recipient_scope
+    assert llm_routing.openrouter_chat_routing is llm_route_options.openrouter_chat_routing
+    assert llm_routing._resolve_or_provider is llm_route_options._resolve_or_provider
+    assert llm_ollama.update_to is llm_ollama_wire.update_to
     # The shared context-budget seam stays reachable through llm.py as before.
     from ouroboros import context_budget
 

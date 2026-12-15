@@ -28,7 +28,7 @@ from ouroboros._usage_response import (
     _plain, processing_refusal_reason, provider_answer, provider_failure_payload, refusal_conflicts, typed_values,
 )
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, ROW_ONLY_HOST_KEYS, size_refusal
-from ouroboros.llm_helper_window import _helper_attempt_context, helper_context_for, priced_for
+from ouroboros.llm_helper_window import _helper_attempt_context, helper_context_for, priced_for, recipient_scope
 from ouroboros.opencode_go import is_go_chat_route
 from ouroboros.transport_custody import (  # noqa: F401 -- shared with the catalog and native send builders
     apply_processing_preference, attempt_pricing_fields, processing_transport_modes, provider_reported_cost_only,
@@ -731,24 +731,6 @@ def _provider_receipt_binding(target: Dict[str, Any]) -> dict | None:
             "credential_sha256": hashlib.sha256(key.encode("utf-8")).hexdigest()}
 
 
-def recipient_scope(target: Dict[str, Any]) -> str:
-    """The opaque binding of the physical target a request resolved (``context_window.bound_target_scope``, as its
-    window observations are scoped), "" where nothing binds it: no credential and no keyless route. The local runtime
-    is keyless, as its route is, and bound by the endpoint it dispatches to (``local_dispatch_base_url``) and the server
-    instance its window evidence already confirmed, if any: read, never asked over the network. A recipient a Max I ask
-    back compares (``compact_context.bound_for``)."""
-    from ouroboros.context_window import bound_target_scope
-
-    try:
-        local = {"keyless": True, "base_url": target.get("local_dispatch_base_url") or target.get("base_url", "")
-                 } if target["provider"] == "local" else {}
-        instance = str(target.get("window_instance_id") or "") if local and target.get("context_window_confirmed") else ""
-        model = target.get("requested_model") or target.get("resolved_model") or target.get("usage_model") or ""
-        return bound_target_scope({**target, **local}, f"{model}@{instance}" if instance else str(model))
-    except Exception:  # an unreadable target binds nothing; the send itself is unchanged
-        return ""
-
-
 def _attempt_request(
     target: Dict[str, Any],
     payload: Dict[str, Any],
@@ -931,7 +913,7 @@ def _finalized_physical_candidate(
     if (parameters := target.pop("_raised_openrouter_parameters", None)) is not None:
         from functools import cache
         from ouroboros.llm_helper_window import wire_input_counts
-        from ouroboros.llm_routing import openrouter_chat_routing
+        from ouroboros.llm_route_options import openrouter_chat_routing
         from ouroboros.openrouter_attribution import seal_openrouter_session_id
         from ouroboros.openrouter_serving_fit import request_parameters
         from ouroboros.pricing import _read_endpoint_catalog

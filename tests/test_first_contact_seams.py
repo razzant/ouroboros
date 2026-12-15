@@ -368,9 +368,9 @@ def test_real_numeric_refusal_records_and_rebinds_without_an_advisory_receipt(se
 
 
 def test_openrouter_advice_and_accepts_use_the_final_provider_filters(seam, monkeypatch):
-    from ouroboros import llm_routing
+    from ouroboros import llm_route_options, llm_routing
 
-    monkeypatch.setattr(llm_routing, "runtime_setting", lambda *_: '{"require_parameters": true}')
+    monkeypatch.setattr(llm_route_options, "runtime_setting", lambda *_: '{"require_parameters": true}')
     target = llm_routing.resolve_target("openrouter::anthropic/test", {"OPENROUTER_API_KEY": "synthetic-or-key"})
     a = {**target, "provider_routing": {"only": ["Provider-A"], "allow_fallbacks": False}}
     equivalent = {**target, "provider_routing": '{"allow_fallbacks":false,"only":["Provider-A"]}'}
