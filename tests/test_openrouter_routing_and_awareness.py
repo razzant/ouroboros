@@ -226,7 +226,7 @@ def test_serving_preferences_store_lifecycle_cap_and_pin(tmp_path, monkeypatch):
 
 
 def _router_refusal(provider_name=None):
-    from tests.test_router_verdict_reask import CREDITS, http_error
+    from tests._openrouter_wire import CREDITS, http_error
 
     # The SDK keeps only the inner error on .body. The full response carries the routing and billing facts.
     attempt = {"status": 400}

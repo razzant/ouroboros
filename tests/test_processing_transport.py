@@ -1166,7 +1166,7 @@ def test_chat_estimates_tokens_only_when_they_cover_the_call(transport, monkeypa
 
 
 def test_plain_chat_can_still_reask_a_router_verdict(transport, monkeypatch):
-    from tests.test_router_verdict_reask import http_error
+    from tests._openrouter_wire import http_error
 
     root, client, sent = transport
     error = http_error(502, {"error": {"code": 502, "message": "router verdict"},
