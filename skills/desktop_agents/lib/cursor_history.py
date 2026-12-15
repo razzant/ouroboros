@@ -17,7 +17,7 @@ INDEX_LOOKBACK = 32  # newest indexed turns inspected when needed; a cut at a ru
 MANIFEST = "agentHost:sessionManifest"  # the store's own JSON record of its latest root (``ItemTable``)
 HELD_TURN = "agentHost:heldTurn:"  # + a turn the daemon holds back: an ItemTable row and, same key, its request
 HELD_LOOKBACK = 16  # the held letters one look reads; a chat holding more proves nothing of ours
-PREPEND_LOOKBACK = 8  # input-only blocks a read gathers before the latest turn, whose run answers them too
+PREPEND_LOOKBACK = 8  # earlier input blocks a read gathers for the latest execution
 RUNNING, COMPLETED, FAILED, INTERRUPTED = 1, 2, 3, 4  # a turn run record's status (its field 2); 0 is unspecified
 
 
@@ -213,31 +213,16 @@ def read_head(conn, raw_root: bytes) -> Head:
     return Head(latest, (start, end), False)
 
 
-def prepended(conn, head: Head) -> list:
-    """The input-only blocks right before the latest turn, oldest first: inputs Cursor stored apart from the run
-    that answers them with the latest's own (seen live: an interrupted letter's block before the correction's).
-    Where more may precede them unseen (a block that cannot be read, a hole in the index, ``PREPEND_LOOKBACK``
-    reached) they start with ``{"gap": why}``, never as inputs that are all."""
+def prepended(conn, head: Head, latest: dict) -> list:
+    """The contiguous earlier input blocks of the latest execution, oldest first.
+    Where more may precede them unseen, they start with ``{"gap": why}`` rather than claiming all the inputs."""
     ids, cut, broken, conflict, _ = _history_ids(conn, head, PREPEND_LOOKBACK)
-    out, hole = [], "the chat's index skips a turn here: an earlier input of this turn may be missing"
     if conflict:
         return [{"gap": _ORDER_CONFLICT}]
-    if head.latest_id in broken:
-        return [{"gap": hole}]
-    for tid in ids[1:]:
-        if not tid:
-            return [{"gap": hole}, *out]
-        try:
-            turn = read_turn(conn, tid, words=False)
-        except Unreadable as exc:
-            return [{"gap": str(exc)}, *out]  # the read says it, in its place
-        if not _input_only(turn):
-            return out
-        out.insert(0, turn)
-        if tid in broken:
-            return [{"gap": hole}, *out]
-    return [{"gap": f"only {PREPEND_LOOKBACK} indexed turns are read: more inputs of this turn may precede"},
-            *out] if cut else out
+    edge = f"only {PREPEND_LOOKBACK} indexed turns are read: more inputs of this turn may precede" if cut else ""
+    earlier, gap = _earlier_inputs(ids[1:], latest, broken, lambda tid: read_turn(conn, tid, words=False),
+                                   edge)
+    return ([{"gap": gap}] if gap else []) + earlier[::-1]
 
 
 def _root_word(root: bytes) -> Optional[int]:
@@ -326,30 +311,81 @@ def _input_only(turn: dict) -> bool:
     return bool(turn["inputs"]) and not turn["steps"] and turn["run"] is None
 
 
-_SHARED = "Cursor answered this letter together with another input, so the answer is not this letter's alone"
+_SHARED = "Cursor completed a shared execution, so any answer is not this letter's alone"
 _TWICE = "more than one turn of the chat shows this letter"
 _WORDLESS = "the turn on this letter completed without final words after its last tool call"
 _NO_CURRENT_ROOT = "the chat's current manifest does not confirm this root"
+_INDEX_GAP = "an indexed turn cannot be read yet"
+_INDEX_HOLE = "the chat's index skips or repeats a turn here: the input order cannot be read in full"
+_INDEX_CUT = "the index cuts the turn before ours"
+_INPUT_GAP = "a request id is missing beside an unfinished turn with steps: its input may have been carried"
+_OPEN_SHARED = "the chat does not show how the shared execution on this letter ended"
+_HOOK_ENDED = "the hook completed and a later turn finished, but there is no separate answer to this letter"
+_UNFINISHED = (INTERRUPTED, RUNNING, None)
 
 
-def _displaced(mine: dict, newer: list, mark: dict) -> bool:
-    """Whether our unfinished turn (interrupted, a stale running record, or none: a host stop) lies behind a later
-    execution that completed without it, so no later take can carry it: every newer block is readable, none is the
-    pre-send watermark, none holds our letter's text or message id or shares our block's ``request_id``, and the
-    newest has its own request, input, steps and completed run. Its immediate predecessor cannot be input-only.
-    The caller supplies an ordered, readable span ending at the manifest's latest turn; ``progress`` asks the daemon.
+def _joins(older: dict, newer: dict) -> Optional[bool]:
+    """How two adjacent input blocks relate: joined, separate, or missing the id that would tell them apart.
+
+    An input-only block can be carried despite different ids. A block with steps can belong to the same request
+    even if Cursor stopped it halfway; a missing id there is not evidence of a separate execution.
     """
-    if not mine["request_id"] or mine["run"] not in (INTERRUPTED, RUNNING, None) or _input_only(mine):
+    if not older["inputs"] or not newer["inputs"]:
         return False
-    latest, *rest = newer
-    if not latest or latest["run"] != COMPLETED or not latest["steps"] or not latest["request_id"]:
-        return False
-    if not latest["inputs"] or not _alone(latest) or _input_only(rest[0] if rest else mine):
-        return False
+    if _input_only(older):
+        return True
+    if older["request_id"] and newer["request_id"]:
+        return older["request_id"] == newer["request_id"]
+    return None if older["steps"] and older["run"] in _UNFINISHED else False
+
+
+def _earlier_inputs(ids: list, newer: dict, broken: set, read, cut: str) -> tuple[list, str]:
+    """Known input blocks, nearest first, and any gap between them and a proven boundary."""
+    earlier = []
+    for tid in ids:
+        if not tid or newer["turn_id"] in broken:
+            return earlier, _INDEX_HOLE
+        try:
+            older = read(tid)
+        except Unreadable as exc:
+            return earlier, str(exc)
+        if older is None:
+            return earlier, _INDEX_GAP
+        joined = _joins(older, newer)
+        if joined is not True:
+            return earlier, _INPUT_GAP if joined is None else ""
+        earlier.append(older)
+        newer = older
+    return earlier, _INDEX_HOLE if newer["turn_id"] in broken else cut
+
+
+def _mentions_letter(turn: dict, mark: dict) -> bool:
+    """A later block may be another take even when it does not prove our exact letter."""
     sent = mark.get("sent_message_id")
-    return not any(t["turn_id"] == mark.get("turn_id") or t["request_id"] == mine["request_id"]
-                   or any((sent and sent == e["message_id"]) or c.is_our_letter(e["text"], mark) for e in t["inputs"])
-                   for t in newer)
+    return any((sent and sent == e["message_id"]) or c.is_our_letter(e["text"], mark) for e in turn["inputs"])
+
+
+def _completed_alone(turn: dict) -> bool:
+    return turn["run"] == COMPLETED and turn["steps"] > 0 and bool(turn["inputs"]) and _alone(turn)
+
+
+def _displaced(group: list, newer: list, mark: dict) -> str:
+    """Find a later separate completion from the end of a whole, ordered execution and its readable suffix.
+
+    Nothing in the suffix can be our watermark, repeat either identity of our input, or reuse a request id of the
+    group. This does not prove the daemon has no queued or held work: ``progress`` still owns that check.
+    """
+    end = group[0]  # newest block of the execution, not necessarily the one holding our input
+    if not end["request_id"] or end["run"] not in _UNFINISHED or _input_only(end):
+        return ""
+    requests = {t["request_id"] for t in group}
+    if any(not t or not t["request_id"] or t["turn_id"] == mark.get("turn_id") or t["request_id"] in requests
+           or _mentions_letter(t, mark)
+           for t in newer):
+        return ""
+    return next((turn["turn_id"] for following, turn, older in zip([None, *newer], newer, [*newer[1:], end])
+                 if _completed_alone(turn) and _joins(older, turn) is False
+                 and (following is None or _joins(turn, following) is False)), "")
 
 
 def observe_letter(conn, look: dict, head: Head, mark: dict, *, hook: bool, current_root: bool
@@ -357,85 +393,113 @@ def observe_letter(conn, look: dict, head: Head, mark: dict, *, hook: bool, curr
     """Return matched input, verdict (if any), words and why (a gap, or why it is ambiguous). Inspect adjacent turn
     blocks in the same snapshot, decoding steps only of the turn that may answer (``_words``).
 
-    Cursor may store prepended input in a separate block without steps or a run; its next block owns the run.
-    An unreadable predecessor, an index cut before it or a hole right below ours cannot establish that the answer is
-    separate. A socket letter's unfinished turn proven passed (``_displaced``) is noted in
-    ``look["displaced"]`` for ``progress``. A legacy metadata root can display or answer but cannot prove displacement.
+    The newest block decides how a contiguous execution ended, for every known input in it. Closing it without
+    an individual answer needs less evidence than forwarding its words. For socket letters only, displacement
+    evidence goes in ``look["displaced"]`` for ``progress``; this snapshot never asserts that the daemon is idle.
     """
     latest_id, latest = head.latest_id, look["turn"]
     mine = latest if latest is not None and _match(latest, mark) else None
+    latest_run = latest["run"] if latest else None
+    if hook and latest and latest_run is None:
+        latest_run = _root_word(look["root"])
     if mine:
         if head.span is not None and not current_root:
             return mine, "", None, _NO_CURRENT_ROOT
-        if not _alone(mine):
-            return mine, "ambiguous", None, _SHARED
-        if mine["run"] == FAILED or hook and mine["run"] == INTERRUPTED:
+        if latest_run == FAILED or hook and latest_run == INTERRUPTED:
             return mine, "interrupted", None, ""
-        if mine["run"] != COMPLETED and not (hook and mine["run"] is None):
+        if latest_run != COMPLETED and not (hook and latest_run is None):
             return mine, "", None, ""  # no possible reply yet; no index reads
     if not mine and latest_id and latest_id == mark.get("turn_id"):
         return None, "", None, "the chat's store shows nothing newer than before the send"
     try:
         ids, cut, broken, conflict, positioned = _history_ids(conn, head, INDEX_LOOKBACK)
-        if mark.get("turn_id") in ids:
-            ids, cut = ids[:ids.index(mark["turn_id"]) + 1], False  # keep the predecessor as a possible carry
+        if (watermark := mark.get("turn_id")) and watermark in ids:
+            ids, cut = ids[:ids.index(watermark) + 1], False  # keep the predecessor as a possible carry
+
+        observed = {latest_id: latest}
 
         def read(tid):
-            if tid == latest_id:
-                return latest
-            try:
-                return read_turn(conn, tid, words=False) if tid else None
-            except Unreadable:
-                return None
+            if tid not in observed:
+                try:
+                    observed[tid] = read_turn(conn, tid, words=False) if tid else None
+                except Unreadable:
+                    observed[tid] = None
+            return observed[tid]
 
-        if mine:
-            if conflict:
-                return mine, "", None, _ORDER_CONFLICT
-            older = read(ids[1]) if len(ids) > 1 else None
-            if older is None and (len(ids) > 1 or cut):
-                return mine, "", None, "the turn before ours cannot be read yet"
-        else:
-            turns = [read(tid) for tid in (ids[1:] if latest_id else ids)]
-            matches = [(i, t) for i, t in enumerate(turns) if t is not None and _match(t, mark)]
+        pos, twice = 0, False
+        if mine is None:
+            start = int(bool(latest_id))
+            turns = [read(tid) for tid in ids[start:]]
+            matches = [(i, t) for i, t in enumerate(turns, start) if t is not None and _match(t, mark)]
             # A later take can carry a previously interrupted input. A historical interruption cannot decide it.
             candidates = [(i, t) for i, t in matches if t["run"] != INTERRUPTED] or matches[:1]
             if not candidates:
-                return None, "", None, ("an indexed turn cannot be read yet" if None in turns else look["error"])
-            i, mine = candidates[0]
+                return None, "", None, (_INDEX_GAP if None in turns else look["error"])
+            pos, mine = candidates[0]
+            twice = len(candidates) > 1
             if head.span is not None and not current_root:
                 return mine, "", None, _NO_CURRENT_ROOT
-            if len(candidates) > 1 or not _alone(mine):
-                return mine, "ambiguous", None, _TWICE if len(candidates) > 1 else _SHARED
-            if conflict:
-                return mine, "", None, _ORDER_CONFLICT
-            newer = turns[i - 1] if i else latest
-            if _input_only(mine) and newer and newer["inputs"] and newer["run"] == COMPLETED:
-                return mine, "ambiguous", None, _SHARED
             if None in turns:
-                return mine, "", None, "an indexed turn cannot be read yet"
-            if i + 1 == len(turns) and cut:
-                return mine, "", None, "the index cuts the turn before ours"
-            older = turns[i + 1] if i + 1 < len(turns) else None
-            if not hook and current_root and positioned and not broken and latest_id \
-                    and _displaced(mine, [latest, *turns[:i]], mark):
-                look["displaced"] = latest_id
+                return mine, "", None, _INDEX_GAP
+        if conflict:
+            return mine, "", None, _ORDER_CONFLICT
+
+        group, newer = [mine], [read(tid) for tid in ids[:pos]]
+        joined = False
+        while newer:
+            successor = newer[-1]
+            if successor is None or successor["turn_id"] in broken:
+                # An unpositioned legacy latest can be missing while an older indexed completion is readable.
+                if successor is None and not positioned and len(newer) == 1 and group[0]["run"] in (COMPLETED, FAILED):
+                    break
+                return mine, "", None, _INDEX_GAP
+            joined = _joins(group[0], successor)
+            if joined is not True:
+                break
+            group.insert(0, newer.pop())
+        end = group[0]
+        earlier, gap = _earlier_inputs(ids[pos + 1:], mine, broken, read, _INDEX_CUT if cut else "")
+        group.extend(earlier)
+        run = latest_run if end is latest else end["run"]
+        shared = len(group) > 1 or not _alone(mine)
+        ended = run in (COMPLETED, FAILED) or hook and run == INTERRUPTED
+        if gap and not (ended and shared and gap in (_INDEX_CUT, _INPUT_GAP)):
+            return mine, "", None, gap
+
+        if joined is None:
+            # Older hooks can positively stop even though neither of two separate stored blocks exposes a
+            # request id. Preserve the historical no-answer result only with a later recorded completion;
+            # this is not proof of separation, and cannot be used to reply or to retire a socket letter.
+            if (hook and current_root and head.span is None and not broken and not twice and not shared
+                    and len(newer) == 1 and look.get("held") == {} and not end["request_id"]
+                    and not newer[0]["request_id"] and _completed_alone(newer[0])
+                    and not _mentions_letter(newer[0], mark)):
+                return mine, "ambiguous", None, _HOOK_ENDED
+            return mine, "", None, _INPUT_GAP
+
+        if not ended and newer and current_root and positioned and not broken and latest_id:
+            if displaced := _displaced(group, newer, mark):
+                if not hook:
+                    look["displaced"] = displaced
+                elif look.get("held") == {}:
+                    return mine, "ambiguous", None, _HOOK_ENDED
     except Exception as exc:  # a changing/locked store is not a missing letter or a terminal run
         return mine, "", None, f"the chat's turn index cannot be read: {type(exc).__name__}"
 
-    run = mine["run"]
-    if hook and mine is latest and run is None:
-        word = _root_word(look["root"])  # only the hook's own completed follow-up allows a missing word
-        run = COMPLETED if word is None else word  # an unspecified 0 is no completion
-    if run == COMPLETED:
-        if mine["turn_id"] in broken:  # the missing number could be our prepend
-            return mine, "", None, "the chat's index skips the turn before ours"
-        if older and (_input_only(older) or _match(older, mark) and older["run"] == COMPLETED):
-            return mine, "ambiguous", None, _SHARED if _input_only(older) else _TWICE
+    if run == FAILED or hook and run == INTERRUPTED:
+        return mine, "interrupted", None, ""
+    implicit_hook = hook and end is latest and run is None  # a stop can certify its own separate follow-up only
+    if run == COMPLETED or implicit_hook:
+        if shared:
+            return (mine, "", None, _OPEN_SHARED) if implicit_hook else (mine, "ambiguous", None, _SHARED)
+        older = read(ids[pos + 1]) if pos + 1 < len(ids) else None
+        if twice or older and _match(older, mark) and older["run"] == COMPLETED:
+            return mine, "ambiguous", None, _TWICE
         try:
             mine = _words(conn, mine)
         except Unreadable as exc:
             return mine, "", None, str(exc)
         return (mine, "replied", mine["reply"], "") if mine["reply"] else (mine, "ambiguous", None, _WORDLESS)
-    if run == FAILED or hook and run == INTERRUPTED:
-        return mine, "interrupted", None, ""
-    return mine, "", None, ""
+    if shared or _input_only(mine):
+        return mine, "", None, _OPEN_SHARED
+    return mine, "", None, "no record shows how the turn on this letter ended" if hook and newer else ""

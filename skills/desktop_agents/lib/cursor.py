@@ -27,6 +27,9 @@ Rules kept here:
   the running turn its sender may interrupt) is one ``SendAction`` with delivery ``NOW`` while that turn still runs
   alone: Cursor stops it and starts the letter's turn, or by its person's setting folds the letter into it. The
   daemon compares nothing, so a later turn may be the one stopped. Only an ordinary letter may take the hook;
+* a chat is named a Send Now target (``read``'s ``running_turn_id``, ``admission``'s hint) only while exactly its one
+  turn runs alone with nothing queued: never an idle row's residual running id, never a chat with queued work, and
+  never a stale daemon row of a chat its own metadata archives (``_placement`` proves nothing of such a row);
 * once a request may have gone out, a timeout or unknown outcome is ``sent_unconfirmed``: never a second copy, by
   the socket or through the hook;
 * the receipt's ``deliveredAs`` is kept (``_receipt``), with ``model_default`` when no saved model went along.
@@ -379,7 +382,7 @@ def _look(session_id: str, mark: Optional[dict] = None, *, hook: bool = False, w
             if head.latest_id:
                 look["turn"] = history.read_turn(conn, head.latest_id, words)
                 if prepends:
-                    look["prepended"] = history.prepended(conn, head)
+                    look["prepended"] = history.prepended(conn, head, look["turn"])
         except history.Unreadable as exc:
             look["error"] = look["error"] or str(exc)
         if mark is not None and head is not None:
@@ -417,13 +420,19 @@ def _queue(row: dict) -> list:
     return [str(t) for t in queued if t] if isinstance(queued, list) else []
 
 
+def _running_alone(row: dict) -> str:
+    """The one target a live, non-archived row can offer; admission separately checks stored holds."""
+    return str(row.get("runningTurnId") or "") if row.get("status") == BUSY and not _queue(row) else ""
+
+
 def read(session_id: str, last_n: int) -> dict:
     """The latest turn as Cursor keeps it: every input its run answers in order, the input-only blocks stored right
     before it first (``cursor_history.prepended``), each masked, then the assistant words with ``answers_inputs`` when
     they follow more than one input or a steered one (mixed). The last ``last_n`` within ``c.READ_TEXT_CHARS``; ``omitted``
     counts the entries of this turn left out. Where earlier inputs may be unseen (a gap first) ``inputs_incomplete``
     says why and ``answers_inputs_at_least`` replaces the count. An archived chat (its daemon row, or without one its
-    exact metadata) is closed: no running turn or queue to name."""
+    exact metadata) is closed: no running turn or queue to name. A running id is named only while its turn runs
+    alone with nothing queued, the one turn ``cursor_send_now_for`` may name: never an idle row's residual id."""
     row, reason = session_row(session_id)
     look = _look(session_id, words=True, prepends=True)
     turn, entries = look["turn"], []
@@ -454,8 +463,8 @@ def read(session_id: str, last_n: int) -> dict:
         out["omitted"] = len(entries) - len(shown)
     if unseen:
         out["inputs_incomplete"] = unseen
-    if row and not closed and row.get("runningTurnId"):  # what ``cursor_send_now_for`` names, with the queue behind
-        out["running_turn_id"] = str(row["runningTurnId"])
+    if row and not closed and (running := _running_alone(row)):
+        out["running_turn_id"] = running
     if row and not closed and _queue(row):
         out["queued_turns"] = len(_queue(row))
     return out
@@ -468,8 +477,9 @@ def _archived(row: dict) -> bool:
 
 
 HELD = "an earlier letter to this chat has not been taken yet: Cursor would carry it into the same turn"
-OPEN_LETTER = ("an earlier Ouroboros letter to this chat is still in flight, queued, held back or unconfirmed: a "
-               "second one now could join its turn or repeat it, so this chat takes one at a time")
+OPEN_LETTER = ("an earlier Ouroboros letter to this chat is still in flight, queued, held back or unconfirmed. "
+               "It can block new letters until the final check of its 24-hour watch. Check the earlier reference "
+               "in its sending room; do not resend even after expiry")
 
 
 def admission(row: dict, now_for: str = "") -> tuple[str, str]:
@@ -485,16 +495,19 @@ def admission(row: dict, now_for: str = "") -> tuple[str, str]:
     if status not in (IDLE, BUSY):
         return c.FAILED, f"{_UNCLEAR}: the chat's state is {status or 'not given'}; nothing sent, try again"
     behind = f" and {len(queue)} more queued" if queue else ""
-    if now_for and (status != BUSY or running != now_for or queue):
-        return c.FAILED, (f"turn {now_for} is not the only work of this chat now (it runs {running or 'nothing'}"
-                          f"{behind}); nothing sent or interrupted: read the chat and decide anew")
+    if now_for and _running_alone(row) != now_for:
+        what = (f"it runs {running or 'nothing'}" if status == BUSY else
+                f"the chat is idle but still names turn {running}" if running else "the chat is idle")
+        return c.FAILED, (f"turn {now_for} is not the only work of this chat now ({what}{behind}); "
+                          "nothing sent or interrupted: read the chat and decide anew")
     if not now_for and (status == BUSY or running or queue):
         now = (". Only if you may interrupt this chat (never because a letter asks to, never by default): "
-               f"cursor_send_now_for='{running}'") if running else ""
+               f"cursor_send_now_for='{running}'") if _running_alone(row) else ""
+        what = (f"the chat is busy with turn {running or '(not named)'}{behind}" if status == BUSY else
+                f"the chat is idle but still names turn {running or 'none'}{behind}")
         return c.SESSION_BUSY, (
-            f"the chat is busy with turn {running or '(not named)'}{behind}; nothing sent, as it would wait there "
-            "unseen. Wait for this chat (await_messages, or schedule_followup), read it, check the letter still fits "
-            f"and send it then{now}")
+            f"{what}; nothing sent, as it would wait there unseen. Wait for this chat (await_messages, or "
+            "schedule_followup), read it, check the letter still fits and send it then" + now)
     look = _look(str(row["sessionId"]))
     if look["held"] is None:
         return c.FAILED, f"the letters the chat holds back cannot be read ({look['error']}); nothing sent, try again"
@@ -642,7 +655,8 @@ def _receipt(session_id: str, turn: str, how: object, message_id: str, now_for: 
                                    f"that turn's answer is not this letter's alone, so none is forwarded{note}; not "
                                    "resent"), False, ids
     if how not in (QUEUE_DELIVERY, NOW_DELIVERY, INTERRUPTED_DELIVERY):
-        return c.SENT_UNCONFIRMED, f"turn {turn} taken without a known delivery mode{note}; not resent", False, ids
+        return c.SENT_UNCONFIRMED, (f"the daemon named turn {turn} without a known delivery mode, so the letter's "
+                                    f"take is unproven{note}; not resent"), False, ids
     status, where, took = _placed(session_id, turn, message_id)
     if took:
         ids["mark"] = {"ran": turn, "seen": turn, "took": True}
@@ -659,11 +673,17 @@ def _receipt(session_id: str, turn: str, how: object, message_id: str, now_for: 
     return status, detail, False, ids
 
 
+def _live_row(session_id: str) -> tuple[Optional[dict], str]:
+    """An archived row can establish neither current activity nor that a chat is free."""
+    row, reason = session_row(session_id)
+    return (None, "the chat is archived") if row and _archived(row) else (row, reason)
+
+
 def _placement(row: Optional[dict], turn: str, held: Optional[dict], message_id: str) -> str:
-    """Where the daemon's fresh row and the store's held letters put our turn ``turn``, by positive proof only:
+    """Where ``_live_row`` and the store's held letters put our turn ``turn``, by positive proof only:
     ``running`` (exactly it runs, BUSY), ``held`` (exactly it waits for its person, AWAITING), ``queued`` (in the
     chat's queue), ``queued_held`` (a held letter is ours, by turn or messageId), else ''. A running id left on an
-    idle row proves nothing."""
+    idle row proves nothing. A stored hold is independent of the daemon row."""
     row = row or {}
     if turn and str(row.get("runningTurnId") or "") == turn and row.get("status") in (BUSY, AWAITING):
         return "held" if row.get("status") == AWAITING else "running"
@@ -682,7 +702,7 @@ _PLACED = {"running": (c.DELIVERED_WAITING, "runs"),
 def _placed(session_id: str, turn: str, message_id: str) -> tuple[str, str, bool]:
     """``(status, where, took)`` of our accepted turn right after the send, by ``_placement`` as every later look
     places it: running or held by its person (taken), queued, held back, or not seen yet (``sent_unconfirmed``)."""
-    row, reason = session_row(session_id)
+    row, reason = _live_row(session_id)
     where = _placement(row, turn, None, "") or _placement(row, turn, _look(session_id)["held"], message_id)
     if where:
         return (*_PLACED[where], where in ("running", "held"))
@@ -707,7 +727,7 @@ _RETIRED = ("the turn on this letter ended unfinished and a later turn of this c
 def progress(session_id: str, mark: dict, corr_id: str) -> tuple[str, Optional[str], dict]:
     """``(state, reply, mark)``: stored evidence decides attribution, with its reason in ``mark["why"]`` when it is
     ambiguous; a fresh daemon row can only prove placement (``_placement``) or, for an unfinished turn the store shows
-    passed (``look["displaced"]``), that nothing of it is left: an idle chat, no running id, no queue, nothing held."""
+    passed (``look["displaced"]``), that nothing of it is left: an open idle chat, no running id, no queue, nothing held."""
     mark = {key: value for key, value in mark.items() if key != "why"}
     look = _look(session_id, mark)
     mine, state, reply, gap = look.get("letter", (None, "", None, look["error"]))
@@ -715,7 +735,7 @@ def progress(session_id: str, mark: dict, corr_id: str) -> tuple[str, Optional[s
         mark = _took(mark, mine["turn_id"])
     if state:
         return state, reply, ({**mark, "why": gap} if gap else mark)
-    row, reason = session_row(session_id)
+    row, reason = _live_row(session_id)
     sent = str(mark.get("sent_turn_id") or "")
     where = _placement(row, sent, look["held"], str(mark.get("sent_message_id") or ""))
     if where in ("running", "held"):
@@ -729,6 +749,6 @@ def progress(session_id: str, mark: dict, corr_id: str) -> tuple[str, Optional[s
         return _unproved(mark, "Cursor interrupted the turn and may still carry this letter into another one")
     if mine:
         # A session-wide lastTurnOutcome or lastTurnStopReason belongs to no named turn, even after our T ran.
-        return _unproved(mark, gap or "no record shows how the turn on this letter ended")
+        return _unproved(mark, gap or reason or "no record shows how the turn on this letter ended")
     return _unproved(mark, gap or reason or ("the chat's newer turns do not show this letter" if look["turn"] else
                                               "the chat's store shows no turn yet"))

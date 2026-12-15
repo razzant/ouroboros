@@ -25,7 +25,7 @@ tools:
 when_to_use: "When the person asks Ouroboros to talk to or check on one of their own desktop agent chats, or to answer a note such a chat sent with `ouroboros chat send --from-agent`."
 model_experience:
   what_model_sees: "Four tools: list chats, read a chat or a send, send a signed message (typed status, correlation_id, the reply when it came in time), and manage two optional connections."
-  token_effect: "The four tool schemas cost about 3,000 characters per round while enabled. Turns are capped at four thousand characters each."
+  token_effect: "About 3,600 characters for all four tool descriptions and schemas when loaded. A history page shows up to 12,000 characters of turn text, at most 4,000 per entry."
 ---
 
 # Desktop agents
@@ -110,8 +110,9 @@ an unconfirmed send may still have arrived, and a partial setup may already have
   right after it, Cursor could stop its successor. If that risk is unacceptable, do not use this option.
   Do not combine it with `current_turn_only`. Report a confirmed interruption and any missed urgent correction
   immediately. If the outcome is unclear, say so and check by reference; never try a second route.
-- An open letter blocks a second one to the same chat. Send Now can supersede an ordinary letter whose receipt
-  identifies the running turn. Neither route advances an old queue entry. If Cursor stops a turn, it can carry
+- An open letter blocks a second one to the same chat. Send Now can supersede an ordinary letter only if its
+  saved receipt names both `QUEUE` and the running turn ID. Older receipts without a delivery mode keep their
+  hold. Neither route advances an old queue entry. If Cursor stops a turn, it can carry
   its input into a later one. Wait for evidence that the old input was carried or superseded. If evidence stays
   incomplete, a letter can hold the chat for the 24-hour watch, until its final check. A sender lost mid-send
   leaves an `unknown` record instead; that hold lasts to the original deadline. Neither expiry permits a resend.

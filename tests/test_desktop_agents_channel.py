@@ -1302,6 +1302,106 @@ def test_cursor_service_sends_once_through_the_adapter_and_keeps_its_receipt(ski
     assert service.read(correlation_id=letter, ctx=_ctx())["correlation"]["model_default"] is True
 
 
+@pytest.mark.parametrize("lookup", ["exact", "old-interface", "access-refused"])
+def test_cursor_send_looks_up_only_the_chosen_chat_and_does_not_guess_a_take(skill, monkeypatch, lookup):
+    """Exercise real selection, admission and send over a synthetic transport, including an older listing API."""
+    cu, c = skill.cursor, skill.common
+    monkeypatch.setattr(cu, "gate", lambda: "")  # handshake and socket ownership have separate tests
+    mine = {"sessionId": SID, "status": cu.IDLE, "requestedModel": {"modelId": "chosen"}}
+    other = {"sessionId": OTHER, "status": cu.IDLE, "requestedModel": {"modelId": "other"}}
+    asked = []
+
+    def call(method, body, **kwargs):
+        asked.append((method, body))
+        if method == "ListSessions":
+            if body == {"allWorkspaces": True}:
+                assert lookup == "old-interface"
+                return 200, {"sessions": [other, mine]}
+            assert body == {"allWorkspaces": True, "sessionId": SID, "limit": 1, "includeArchived": True}
+            if lookup == "access-refused":
+                return 401, {"code": "unauthenticated"}
+            if lookup == "old-interface":
+                return 404, {"code": "unimplemented"}
+            return 200, {"sessions": [mine]}
+        assert method == "SendMessage" and body["sessionId"] == SID
+        assert body["requestedModel"] == mine["requestedModel"] and body["text"] == ASK
+        return 200, {"turnId": "t-acc", "deliveredAs": "AGENT_HOST_SEND_DELIVERY_UNSPECIFIED"}
+
+    monkeypatch.setattr(cu, "_call", call)
+    status, detail, incompatible, ids = cu.send({"sessionId": SID}, ASK)
+    names = [name for name, _ in asked]
+    assert not incompatible
+    if lookup == "access-refused":
+        assert (status, ids, names) == (c.ACCESS_REFUSED, {}, ["ListSessions"])
+        return
+    assert names == ["ListSessions"] * (2 if lookup == "old-interface" else 1) + ["SendMessage"]
+    assert status == c.SENT_UNCONFIRMED and "t-acc" in detail and "unproven" in detail
+    assert (ids["turn_id"], ids["message_id"]) == ("t-acc", asked[-1][1]["messageId"])
+    assert ids["receipt"] == {"delivered_as": "AGENT_HOST_SEND_DELIVERY_UNSPECIFIED"}
+
+
+def test_cursor_offers_send_now_only_for_the_one_live_turn_running_alone(skill, monkeypatch):
+    cu, c = skill.cursor, skill.common
+    row = {"sessionId": SID, "status": cu.BUSY, "runningTurnId": "t-run"}
+    monkeypatch.setattr(cu, "session_row", lambda sid: (row, ""))
+    monkeypatch.setattr(cu, "_call", lambda *a, **kw: pytest.fail("refused before sending"))
+    assert cu.read(SID, 1)["running_turn_id"] == "t-run"
+    assert "cursor_send_now_for='t-run'" in cu.admission(row)[1]
+    assert cu.admission(row, now_for="t-run") == ("", "")
+    for status, queue in ((cu.IDLE, []), (cu.BUSY, ["t-q", "t-q2"])):
+        row.update(status=status, queuedTurnIds=queue)
+        shown = cu.read(SID, 1)
+        assert "running_turn_id" not in shown and shown.get("queued_turns", 0) == len(queue)
+        refused, detail = cu.admission(row)
+        assert refused == c.SESSION_BUSY and "cursor_send_now_for" not in detail
+        assert cu.send({"sessionId": SID}, ASK)[:2] == (refused, detail)
+    folder = cu._session_dir(SID)
+    folder.mkdir(parents=True)
+    (folder / "meta.json").write_text(json.dumps({"sessionId": SID, "isArchived": True}), encoding="utf-8")
+    for turn in ("t-run", "t-q"):
+        status, _, took = cu._placed(SID, turn, "")
+        assert (status, took) == (c.SENT_UNCONFIRMED, False)
+    closed = cu.read(SID, 1)
+    assert closed["state"] == "closed" and "running_turn_id" not in closed and "queued_turns" not in closed
+    assert cu.admission(row)[0] == c.SESSION_CLOSED
+
+
+def test_cursor_send_now_refusal_does_not_say_an_idle_chat_runs_its_residual_id(skill, monkeypatch):
+    """An idle row's residual running id is no work the chat does (``read``'s rule): a Send Now refusal says the
+    chat is idle, while a busy row still names the turn that actually runs."""
+    cu, c = skill.cursor, skill.common
+    row = {"sessionId": SID, "status": cu.IDLE, "runningTurnId": "t-run"}
+    monkeypatch.setattr(cu, "session_row", lambda sid: (row, ""))
+    monkeypatch.setattr(cu, "_call", lambda *a, **kw: pytest.fail("stale turn must not be interrupted"))
+    refused, detail = cu.admission(row, now_for="t-run")
+    assert refused == c.FAILED and "it runs t-run" not in detail
+    assert "idle" in detail and "t-run" in detail
+    assert cu.send({"sessionId": SID}, ASK, now_for="t-run")[:2] == (refused, detail)
+    row.update(status=cu.BUSY, runningTurnId="t-other")
+    refused, busy = cu.admission(row, now_for="t-run")
+    assert refused == c.FAILED and "it runs t-other" in busy
+
+
+def test_cursor_progress_does_not_retire_a_displaced_letter_on_an_archived_row(skill, monkeypatch):
+    """A daemon row of a chat its own metadata archives is stale: its IDLE is archival, not evidence the chat is
+    free, so a displaced letter stays taken and watched; a live idle row still retires it."""
+    cu = skill.cursor
+    mine = {"turn_id": "t-own", "run": None}
+    look = {"letter": (mine, "", None, ""), "displaced": "t-later", "held": {}, "turn": None, "error": ""}
+    monkeypatch.setattr(cu, "session_row", lambda sid: ({"sessionId": SID, "status": cu.IDLE}, ""))
+    monkeypatch.setattr(cu, "_look", lambda sid, mark, **kw: look)
+    mark = {"turn_id": "t-pre", "sent_turn_id": "t-own", "sent_message_id": "m-own", "text": ASK, "took": True}
+    assert cu.progress(SID, mark, "dag-1")[:2] == ("ambiguous", None)
+    folder = cu._session_dir(SID)
+    folder.mkdir(parents=True)
+    (folder / "meta.json").write_text(json.dumps({"sessionId": SID, "isArchived": True}), encoding="utf-8")
+    state, reply, out = cu.progress(SID, mark, "dag-1")
+    assert (state, reply, out["took"]) == ("taken", None, True)
+    assert "archived" in out["why"]
+    look["held"] = {"t-own": {"m-own"}}
+    assert cu.progress(SID, mark, "dag-1")[:2] == ("queued_held", None)
+
+
 def test_a_letter_without_a_reference_goes_only_while_the_project_or_main_that_sent_it_is_still_that_room(skill,
                                                                                                          seam):
     """The host's reference ties a letter to its room. A send that got none (no captured route, a store that failed

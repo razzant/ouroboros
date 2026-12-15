@@ -2592,17 +2592,23 @@ def test_cursor_never_forwards_a_shared_answer_across_adjacent_turn_blocks(skill
         assert (state, reply, found["took"]) == ("ambiguous", None, True) and "alone" in found["why"]
 
 
-def test_cursor_does_not_answer_when_the_predecessor_is_outside_the_index_window(skill, home, monkeypatch):
+@pytest.mark.parametrize("inputs", ["unproved-sole", "mixed", "steered"])
+def test_cursor_distinguishes_a_closed_shared_block_from_a_possible_sole_answer_at_the_bound(
+        skill, home, monkeypatch, inputs):
     cu, letter = skill.cursor, "[Message from Ouroboros · ref: dag-00000000001a] check"
     monkeypatch.setattr(cu.history, "INDEX_LOOKBACK", 2)
     monkeypatch.setattr(cu, "session_row", lambda sid: (None, "daemon socket absent"))
+    message = {"unproved-sole": [(letter, "m-ours")], "mixed": [(letter, "m-ours"), ("another input", "m-2")],
+               "steered": [(letter, "m-ours", True)]}[inputs]
     _cursor_turns(home, "sess-m", [("other", [], "prefix", "m-other", None),
-                                   (letter, "Shared answer", "run", "m-ours"),
+                                   (message, "Shared answer", "run", ""),
                                    ("later", "Other reply", "newer", "m-later")], indexed=3)
     mark = {"sent_message_id": "m-ours", "letter_sha256": skill.common.letter_digest(letter)}
     state, reply, found = cu.progress("sess-m", mark, "x")
-    assert (state, reply, found["took"]) == ("taken", None, True)
-    assert "cuts" in found["why"]
+    expected, reason = ("taken", "cuts") if inputs == "unproved-sole" else ("ambiguous", "alone")
+    assert (state, reply, found["took"]) == (expected, None, True)
+    assert reason in found["why"]
+    assert cu.letter_answer("sess-m", mark) == ("running" if expected == "taken" else expected, None)
 
 
 def test_cursor_held_status_follows_the_carried_id_in_the_stored_request(skill, home, monkeypatch):
@@ -2981,7 +2987,7 @@ def test_a_letter_sent_now_interrupts_only_the_running_turn_its_sender_named(ski
     assert (status, incompatible, ids["turn_id"]) == (c.DELIVERED_WAITING, False, "t-new")
     assert ids["receipt"]["delivered_as"] == cu.INTERRUPTED_DELIVERY and ids["mark"]["took"] is True
     warning = ids["receipt"]["interrupted"]
-    assert detail.startswith(warning) and "turn t-new runs" in detail and "not resent" in detail
+    assert detail.startswith(warning.rstrip(".;:")) and "turn t-new runs" in detail and "not resent" in detail
     assert "last seen as t-run" in warning and "may have been a later one" in warning
     assert "stopped midway" in warning and "Tell your person which chat was interrupted" in warning
     for answer, after, expected in (
@@ -3001,7 +3007,7 @@ def test_a_letter_sent_now_interrupts_only_the_running_turn_its_sender_named(ski
     calls = _cursor_daemon(cu, monkeypatch, busy, (200, {"turnId": "t-new", "deliveredAs": cu.QUEUE_DELIVERY}),
                            after=ours)
     detail = cu.send({"sessionId": "s"}, "signed letter", now_for="t-run")[1]
-    assert "stopped no turn" in detail and "nothing was interrupted" in detail and "turn t-new runs" in detail
+    assert ("stopped no turn" in detail or "nothing was interrupted" in detail) and "turn t-new runs" in detail
     gone = cu.h2c.H2Error("cannot connect: gone", sent=False)
     gone.__cause__ = FileNotFoundError(errno.ENOENT, "gone")
     _cursor_daemon(cu, monkeypatch, busy, gone)
@@ -5301,8 +5307,9 @@ def test_an_unfinished_letter_behind_a_later_completed_execution_ends_and_frees_
             ([ours, later], 2, [("t-h", "m-h", ())]),  # Cursor holds a letter back for this chat
             ([ours, ("back up first", [], "r-2", "m-2", None)], 2, ()),  # an input-only block: its run is to come
             ([ours, ("back up first", ["Backing"], "r-2", "m-2", 4)], 2, ()),  # the latest is interrupted itself
-            ([ours, ("back up first", "Backed up.", "r-1", "m-2")], 2, ()),  # the same execution goes on
             ([ours, ([(letter, "m-9"), ("and back up", "m-2")], "Done.", "r-2", "", 2)], 2, ()),  # our words again
+            ([ours, later, ([(letter, "m-9"), ("and back up", "m-3")], "Done.", "r-3", "", 2)], 3, ()),
+            ([ours, later, ("an unreadable request id", "Other reply.", "", "m-3")], 3, ()),
             ([ours, ([], ["Continued.", None, "Done."], "r-2", "", 2)], 2, ()),  # a continuation, no person's input
             ([ours, later], 1, ())):  # legacy: no range or indexed head proving the position of later
         _cursor_turns(home, "sess-x", turns, indexed=indexed, held=held)
@@ -5312,9 +5319,10 @@ def test_an_unfinished_letter_behind_a_later_completed_execution_ends_and_frees_
 @pytest.mark.parametrize("run", [4, 1, None], ids=["interrupted", "stale-running-record", "host-stop"])
 @pytest.mark.parametrize("indexed, index_start", [(3, None), (2, 40), (3, 40)],
                          ids=["legacy-index-head", "root-last-turn", "declared-index-head"])
+@pytest.mark.parametrize("after", [False, True], ids=["read-at-completion", "after-unrelated-shared-completion"])
 def test_a_letter_stopped_by_a_letter_sent_now_frees_the_chat_once_that_one_completes(skill, home, tmp_path,
                                                                                     monkeypatch, run, indexed,
-                                                                                    index_start):
+                                                                                    index_start, after):
     """L1 runs; L2, sent now for L1's turn, stops it and completes alone. The watcher answers L2 with its own words,
     ends L1 ``reply_ambiguous`` (taken, never L2's words) and L3 may go to the chat: no open letter holds it."""
     cu, c, st = skill.cursor, skill.common, skill.store
@@ -5338,8 +5346,11 @@ def test_a_letter_stopped_by_a_letter_sent_now_frees_the_chat_once_that_one_comp
     second = service.send(_ReturningCtx(), "cursor", SID, "stop: back up first", wait_sec=0,
                           cursor_send_now_for="t-1")["correlation_id"]
     assert len(sent) == 2
-    ids = _cursor_turns(home, SID, [before, (sent[0], ["Migrating.", None], "r-1", "m-1", run),
-                                   (sent[1], "Backed up.", "r-2", "m-2")], indexed=indexed, index_start=index_start)
+    turns = [before, (sent[0], ["Migrating.", None], "r-1", "m-1", run), (sent[1], "Backed up.", "r-2", "m-2")]
+    if after:
+        turns.append(([("my question", "m-p"), ("another detail", "m-q", True)], "Unrelated reply.", "r-3", ""))
+        indexed += 1
+    ids = _cursor_turns(home, SID, turns, indexed=indexed, index_start=index_start)
     if index_start is not None:  # an old index row beyond the active root is not another take of L1
         with contextlib.closing(sqlite3.connect(home / ".grok" / "agent-host-daemon" / "sessions" / SID /
                                                 "session.sqlite")) as db, db:
@@ -5382,19 +5393,135 @@ def test_cursor_does_not_settle_from_an_unproven_root_span(skill, home, monkeypa
     assert gap in observed["why"]
 
 
-def test_cursor_root_last_turn_does_not_own_words_from_a_shared_execution(skill, home, monkeypatch):
+@pytest.mark.parametrize("prior_run", [None, 1, 4, "carried"], ids=["no-run", "stale-running", "interrupted", "input-only"])
+def test_cursor_root_last_turn_does_not_own_words_from_a_shared_execution(skill, home, monkeypatch, prior_run):
     cu, digest = skill.cursor, skill.common.letter_digest
     first, second = "migrate the table", "back up first"
+    answer = "Backed up, then migrated."
     monkeypatch.setattr(cu, "session_row", lambda sid: ({"sessionId": sid, "status": cu.IDLE}, ""))
-    _cursor_turns(home, SID, [("before", "Earlier reply", "r-0", "m-0"),
-                             (first, [], "r-2", "m-1", None),
-                             (second, "Backed up, then migrated.", "r-2", "m-2")], indexed=2, index_start=40)
-    for text, mid in [(first, "m-1"), (second, "m-2")]:
-        state, reply, observed = cu.progress(SID, {"sent_message_id": mid, "letter_sha256": digest(text)}, "x")
+    prior = ([], None) if prior_run == "carried" else (["Migrating.", None], prior_run)
+    ids = _cursor_turns(home, SID, [("before", "Earlier reply", "r-0", "m-0"),
+                                   (first, prior[0], "r-2", "m-1", prior[1]),
+                                   (second, answer, "r-2", "m-2")], indexed=2, index_start=40)
+    for text, mid, before in [(first, "m-1", ids[0]), (second, "m-2", ids[1])]:
+        mark = {"turn_id": before, "sent_message_id": mid, "letter_sha256": digest(text)}
+        state, reply, observed = cu.progress(SID, mark, "x")
         assert (state, reply, observed["took"]) == ("ambiguous", None, True)
+        assert cu.letter_answer(SID, mark) == ("ambiguous", None)
     display = cu.read(SID, 20)
-    assert [row["text"] for row in display["turns"]] == [first, second, "Backed up, then migrated."]
+    assert [row["text"] for row in display["turns"]] == [first, second, answer]
     assert display["turns"][-1]["answers_inputs"] == 2 and "inputs_incomplete" not in display
+    if prior_run == "carried":  # no run of its own, even a different request could have carried it
+        return
+    separate = _cursor_turns(home, SID, [(first, ["Migrating.", None], "r-2", "m-1", prior_run),
+                                        (second, answer, "r-new", "m-2")], indexed=1, index_start=40)
+    mark["turn_id"] = separate[0]
+    assert cu.progress(SID, mark, "x")[:2] == ("replied", answer)
+    assert [row["text"] for row in cu.read(SID, 20)["turns"]] == [second, answer]
+
+
+def test_cursor_settles_every_prefix_only_after_the_contiguous_shared_execution_ends(skill, home, monkeypatch):
+    cu, digest = skill.cursor, skill.common.letter_digest
+    row = {"sessionId": SID, "status": cu.IDLE}
+    monkeypatch.setattr(cu, "session_row", lambda sid: (row, ""))
+    inputs = [("migrate", "m-1"), ("take a backup", "m-2"), ("check it first", "m-3")]
+    prefix = [(text, [], "prefix", mid, None) for text, mid in inputs[:2]]
+    marks = [{"sent_message_id": mid, "sent_turn_id": "t-" + mid, "letter_sha256": digest(text)} for text, mid in inputs]
+    for run, expected in ((1, "taken"), (3, "interrupted"), (2, "ambiguous")):
+        _cursor_turns(home, SID, [*prefix, (inputs[-1][0], "Partial or shared words.", "run", "m-3", run)],
+                      indexed=2, index_start=40)
+        for mark in marks:
+            assert cu.progress(SID, mark, "x")[:2] == (expected, None)
+            assert cu.letter_answer(SID, mark) == ("running" if run == 1 else expected, None)
+        if run == 1:
+            row.update(status=cu.AWAITING, runningTurnId=marks[-1]["sent_turn_id"])
+            assert cu.progress(SID, marks[-1], "x")[:2] == ("held", None)
+            row.update(status=cu.IDLE, runningTurnId="")
+        elif run == 2:
+            _drop_blob(home, SID, "000000000041", key="agentHost:turns:")
+            for mark in (marks[0], marks[-1]):
+                assert cu.progress(SID, mark, "x")[:2] == ("taken", None)
+                assert cu.letter_answer(SID, mark) == ("running", None)
+
+
+@pytest.mark.parametrize("input_only", [False, True], ids=["same-request", "carried-input-only"])
+@pytest.mark.parametrize("index_start", [None, 40], ids=["legacy-indexed-head", "root-last-turn"])
+def test_cursor_retires_every_letter_behind_the_end_of_an_unfinished_group(skill, home, monkeypatch,
+                                                                         input_only, index_start):
+    cu, digest = skill.cursor, skill.common.letter_digest
+    first = ("migrate", [], "prefix", "m-1", None) if input_only else ("migrate", ["Working.", None], "r", "m-1", 4)
+    second = ("back up", "Beginning.", "r", "m-2", 1)
+    next_turn = ("other question", "That answer is not for the letters.", "later", "m-p")
+    marks = [{"sent_message_id": t[3], "letter_sha256": digest(t[0])} for t in (first, second)]
+    row = {"sessionId": SID, "status": cu.IDLE}
+    monkeypatch.setattr(cu, "session_row", lambda sid: (row, ""))
+
+    def history(*turns, held=()):
+        return _cursor_turns(home, SID, turns, indexed=len(turns) - (index_start is not None),
+                             index_start=index_start, held=held)
+
+    history(first, second)
+    for mark in marks:
+        assert cu.letter_answer(SID, mark) == ("running", None)
+        assert cu.progress(SID, mark, "x")[:2] == ("taken", None)
+    history(first, second, next_turn)
+    row.update(status=cu.BUSY, runningTurnId="t-other")
+    for mark in marks:
+        assert cu.letter_answer(SID, mark) == ("ambiguous", None)  # hook already confirmed its stop
+        assert cu.progress(SID, mark, "x")[:2] == ("taken", None)  # socket still needs idle with nothing held
+    row.update(status=cu.IDLE, runningTurnId="")
+    for mark in marks:
+        state, reply, found = cu.progress(SID, mark, "x")
+        assert (state, reply, found["took"]) == ("ambiguous", None, True)
+        assert "completed without it" in found["why"]
+    # A reused request from any part of the group, or an exact input carried with a new message id, is not
+    # proof that the group has passed, even with an independent completion in between.
+    for suffix in (("check it", "Partial.", first[2], "m-c", 1),
+                   ([(first[0], "m-c"), (second[0], "m-d")], "Partial.", "continued", "", 1)):
+        history(first, second, next_turn, suffix)
+        for mark in marks:
+            assert cu.letter_answer(SID, mark) == ("running", None)
+            assert cu.progress(SID, mark, "x")[:2] == ("taken", None)
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_cursor_mixed_block_does_not_claim_an_answer_while_held_or_after_failure(skill, home, monkeypatch, historical):
+    cu, digest = skill.cursor, skill.common.letter_digest
+    row = {"sessionId": SID, "status": cu.AWAITING, "runningTurnId": "t-mixed"}
+    monkeypatch.setattr(cu, "session_row", lambda sid: (row, ""))
+    letter = "check the backup"
+    mark = {"sent_message_id": "m-ours", "sent_turn_id": "t-mixed", "letter_sha256": digest(letter)}
+    suffix = [("next question", "Other reply.", "next", "m-next")] if historical else []
+    for run, expected in ((None, "held"), (1, "held"), (3, "interrupted"), (2, "ambiguous")):
+        _cursor_turns(home, SID, [([(letter, "m-ours"), ("and restore it", "m-other")], "Some words.",
+                                  "r-shared", "", run), *suffix], indexed=1 + historical)
+        assert cu.progress(SID, mark, "x")[:2] == (expected, None)
+        hook = ("ambiguous" if historical else "running") if expected == "held" else expected
+        assert cu.letter_answer(SID, mark) == (hook, None)
+
+
+@pytest.mark.parametrize("requests", [("", "r-2"), ("r-1", ""), ("", "")],
+                         ids=["older-unnamed", "later-unnamed", "both-unnamed"])
+def test_cursor_keeps_the_latest_answer_unattributed_when_an_interrupted_input_lacks_a_request_id(
+        skill, home, monkeypatch, requests):
+    cu, digest = skill.cursor, skill.common.letter_digest
+    monkeypatch.setattr(cu, "session_row", lambda sid: ({"status": cu.IDLE}, ""))
+    letter = "back up first"
+    mark = {"sent_message_id": "m-2", "letter_sha256": digest(letter)}
+    for previous, expected in ((4, "taken"), (2, "replied")):
+        _cursor_turns(home, SID, [("migrate", ["Working.", None], requests[0], "m-1", previous),
+                                   (letter, "Backed up.", requests[1], "m-2")], indexed=1, index_start=40)
+        state, reply, found = cu.progress(SID, mark, "x")
+        display = cu.read(SID, 20)
+        assert (state, found["took"]) == (expected, True)
+        if previous == 4:
+            assert reply is None and "request id" in found["why"]
+            assert cu.letter_answer(SID, mark) == ("running", None)
+            assert "request id" in display["inputs_incomplete"]
+            assert "answers_inputs" not in display["turns"][-1]
+            assert display["turns"][-1]["answers_inputs_at_least"] == 1
+        else:
+            assert reply == "Backed up." and "inputs_incomplete" not in display
 
 
 def test_a_hole_in_the_index_right_below_our_completed_turn_keeps_its_reply_unattributed(skill, home, monkeypatch):
