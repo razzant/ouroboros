@@ -1323,6 +1323,22 @@ def _target_key(target: Mapping[str, Any]) -> Any:
     return address or (str(target.get("author") or ""), _plain(target.get("text")))
 
 
+def destination_lines(shown, raw_place=None):
+    """The return's destinations as the masked reading saw them; raw facts only indicate a gap."""
+    from ouroboros.place_guard import destination_line
+
+    def rows(place):
+        place = place if isinstance(place, dict) else {}
+        return {row["place_id"]: row for row in [*(place.get("places") or []), place]
+                if isinstance(row, dict) and row.get("place_id")}
+    try:
+        notes = shown["standing_delegation"]["place_notes"] or ()
+        return [destination_line(row.get("place_label") or pid, [n for n in notes if n.get("place_id") == pid])
+                for pid, row in rows(shown["subject"]["place"]).items()]
+    except Exception:  # never the raw label or notes: the gap is named
+        return ["[DESTINATION] not shown: the host could not mask its facts"] if rows(raw_place) else []
+
+
 def returned_sources(bundle: Mapping[str, Any], *, ctx: Any = None) -> dict[str, str]:
     """For a flagged reading's return: what it read after "It read this call " (``read``), the owner's sources to compare
     before a repeat by address (``refs``) and a bounded copy of them (``copy``), all from ``bundle``, the masked
@@ -1473,7 +1489,9 @@ def returned_sources(bundle: Mapping[str, Any], *, ctx: Any = None) -> dict[str,
                                          ("this organization's rules", standing.get("organization_rules"))) if present]
     read = "; ".join(filter(None, (
         "and the host's facts about it" + (f" ({', '.join(facts)})" if facts else ""), owner,
-        _counted(others, "other source") if others else "", ", ".join(held)))) + f". {NOT_READ}"
+        _counted(others, "other source") if others else "", ", ".join(held),
+        "an addressed wake overview and its visible exchange, not the whole observation"
+        if occasion.get("wake_projection") else ""))) + f". {NOT_READ}"
     cites = {i for i, (own, _) in subjects if own}
     ordinary = {i for i, (_, current) in subjects if current}
     first = sorted(cites or [moved[i] for i in cited_rows] or (ordinary if len(ordinary) == 1 else ()))
