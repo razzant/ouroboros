@@ -1,0 +1,296 @@
+# Temporary QA only. Do not merge this workflow.
+name: Delegated start settlement · Ubuntu
+'on':
+  push:
+    branches: ['qa/claimed-start-041a47a7-1']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: claimed-start-verification
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 105
+    defaults:
+      run:
+        shell: bash
+    env:
+      QA_BRANCH: 'qa/claimed-start-041a47a7-1'
+      BASE: '083a37bf14088c7535ff67c0e749aecf7b60ac09'
+      TIP: 'e1866107e00ec3467c7e4196dd7aabef6bf9272b'
+      TIP_TREE: '041a47a704f3fe5f2ad46652f2e537e8012fbc48'
+      MERGE_TREE: '0dfbbeeeda6a56f65d6402b0e552cc1806948b6f'
+      WORKFLOW: .github/workflows/qa-claimed-start.yml
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the wrapper and materialize only the product tree
+        id: compose
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = "refs/heads/$QA_BRANCH"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$TIP"
+          test "$(git diff --no-renames --name-status "$TIP" HEAD --)" = "$(printf 'A\t%s' "$WORKFLOW")"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test "$(git rev-parse --verify "$BASE^{commit}")" = "$BASE"
+          test "$(git rev-parse --verify "$TIP^{commit}")" = "$TIP"
+          test "$(git rev-parse "$TIP^{tree}")" = "$TIP_TREE"
+
+          computed="$(git merge-tree --write-tree "$BASE" "$TIP")"
+          test "$computed" = "$MERGE_TREE"
+          test -z "$(git ls-tree "$MERGE_TREE" -- "$WORKFLOW")"
+          git diff --check "$BASE" "$MERGE_TREE"
+          integration="$(printf '%s\n' 'Temporary local QA composition' |
+            git -c user.name=Verification -c user.email=verification@example.invalid \
+                -c commit.gpgsign=false commit-tree "$MERGE_TREE" -p "$BASE" -p "$TIP")"
+          git switch --detach "$integration"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$MERGE_TREE"
+          test "$(git write-tree)" = "$MERGE_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+
+          mkdir -p "$RUNNER_TEMP/checks"
+          {
+            printf 'event=%s\nref=%s\nwrapper=%s\nrun=%s\nattempt=%s\n' \
+              "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            git show -s --format='%H %P %T' "$BASE" "$TIP" "$integration"
+            git diff --binary --full-index --no-renames "$BASE" "$MERGE_TREE" | sha256sum
+          } | tee "$RUNNER_TEMP/checks/identity.txt"
+
+      - uses: ./.github/actions/setup-python-env
+        id: python
+        with:
+          interpreter: shipped
+          install-project: 'false'
+
+      - name: Size ratchet and books against the explicit base
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 'HEAD^{tree}')" = "$MERGE_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          # A push to the QA ref would skip the pairwise book checks. Run this
+          # one pytest process as an explicit-base check without an event override.
+          python -I -S scripts/safe_test.py --timeout 420 --evidence-dir "$RUNNER_TEMP/qa-raw/size" -- \
+            env -u GITHUB_EVENT_NAME OURO_SIZE_RATCHET_BASE_REF="$BASE" OURO_BOOK_GROWTH_MODE=block \
+            python -m pytest -c pyproject.toml -o addopts='' -p no:cacheprovider -m size_ratchet \
+              --timeout=180 --tb=short --ci-evidence-dir "$RUNNER_TEMP/checks/size" \
+              tests/test_smoke.py tests/test_repo_health_smoke.py tests/test_reference_book_budgets.py
+
+      - name: Changed Python tests and adjacent consumers, maps and contracts
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 'HEAD^{tree}')" = "$MERGE_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          if ! command -v rg >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/qa-rg"
+            (cd "$RUNNER_TEMP/qa-rg"; apt-get download ripgrep; dpkg-deb -x ripgrep_*.deb .)
+            export PATH="$RUNNER_TEMP/qa-rg/usr/bin:$PATH"
+          fi
+          rg --version
+
+          mkdir -p "$RUNNER_TEMP/qa-input"
+          git diff --no-renames --name-only --diff-filter=ACMRT -z "$BASE" "$MERGE_TREE" -- tests/ \
+            > "$RUNNER_TEMP/qa-input/changed.z"
+          changed=()
+          while IFS= read -r -d '' path; do
+            if [[ "$path" =~ ^tests/test_[^/]+\.py$ ]]; then
+              changed+=("$path")
+            fi
+          done < "$RUNNER_TEMP/qa-input/changed.z"
+          test "${#changed[@]}" -eq 14
+          printf '%s\n' "${changed[@]}" > "$RUNNER_TEMP/qa-input/changed-tests.txt"
+
+          python -m ruff check --select F $(git diff --name-only "$BASE" "$MERGE_TREE" -- '*.py')
+          # Keep pyproject.toml's default marker exclusions; no xdist or auto-retry.
+          python -I -S scripts/safe_test.py --timeout 3000 --evidence-dir "$RUNNER_TEMP/qa-raw/core" -- \
+            env -u OUROBOROS_E2E_DEEP -u OUROBOROS_RUN_UI_SMOKE -u OUROBOROS_REQUIRE_REAL_SSHD \
+            python -m pytest -c pyproject.toml -p no:cacheprovider \
+              --timeout=180 --ci-evidence-dir "$RUNNER_TEMP/checks/core" \
+              "${changed[@]}" \
+              tests/test_delegate_continuation.py \
+              tests/test_delegate_continuation_sources.py tests/test_delegate_ephemeral_registration.py \
+              tests/test_delegate_owner_facades.py tests/test_delegate_pending_recovery.py \
+              tests/test_delegate_plan_promotion.py tests/test_delegate_prestart_cleanup.py \
+              tests/test_delegate_registration_lifetime.py tests/test_delegate_registration_persistence.py \
+              tests/test_delegate_registration_recovery.py tests/test_delegate_registration_sweep.py \
+              tests/test_delegate_request_storage.py tests/test_delegate_retained_recovery.py \
+              tests/test_delegate_retry_consumers.py tests/test_delegate_retry_replay.py \
+              tests/test_delegate_shared_registration.py tests/test_delegate_state_sweep.py \
+              tests/test_delegate_store_identity.py tests/test_delegate_plural_recovery.py \
+              tests/test_delegate_terminal_receipt_merge.py tests/test_delegate_workspace_hold.py \
+              tests/test_delegated_cancellation_settlement.py tests/test_delegated_drift_regressions.py \
+              tests/test_delegated_execution_binding.py tests/test_delegated_full_access.py \
+              tests/test_delegated_in_place.py tests/test_delegated_reconciliation.py \
+              tests/test_delegated_run_accounting.py tests/test_delegated_run_custody.py \
+              tests/test_delegated_start_admission.py tests/test_delegated_start_contention.py \
+              tests/test_delegated_start_resume.py tests/test_delegated_subagent_transport.py \
+              tests/test_cost_evidence_handoff.py tests/test_custody_open_selector.py \
+              tests/test_ended_work_helpers.py tests/test_execution_domain.py \
+              tests/test_exit_does_not_admit.py tests/test_hot_facts_custody.py \
+              tests/test_owner_pause.py tests/test_owner_pause_ended_members.py \
+              tests/test_owner_pause_participants.py tests/test_pause_review_session_handoff.py \
+              tests/test_remote_deadline.py tests/test_remote_downgrade.py \
+              tests/test_remote_engines.py tests/test_remote_review_seats.py \
+              tests/test_restart_delegated_custody.py tests/test_review_agent_session_route.py \
+              tests/test_review_continuation_author_bounds.py tests/test_review_continuation_checking.py \
+              tests/test_review_custody_malformed_facts.py tests/test_review_custody_rejoin_window.py \
+              tests/test_review_custody_replay_policy.py tests/test_review_engine_lookup_contract.py \
+              tests/test_review_invocation_current.py tests/test_review_operation_collection.py \
+              tests/test_review_owner_loss_collection.py tests/test_review_reconciliation_custody.py \
+              tests/test_review_session_continuation.py tests/test_review_session_delivery.py \
+              tests/test_review_session_ephemeral_scope.py tests/test_review_session_prestart_collection.py \
+              tests/test_review_session_rights.py tests/test_review_state_extraction.py \
+              tests/test_review_state_persistence.py tests/test_review_substrate_custody.py \
+              tests/test_review_thread_retention.py tests/test_commit_historical_collection.py \
+              tests/test_settled_tree_run_stop.py tests/test_start_refusal_fate.py \
+              tests/test_two_part_brief.py tests/test_session_earlier_output.py \
+              tests/test_supervisor_loop_offthread.py tests/test_session_usage_recovery.py \
+              tests/test_queue_lock_io_inventory.py tests/test_module_handle_extraction.py \
+              tests/test_task_ownership_reads.py \
+              tests/test_code_shape_facts.py tests/test_domain_manifest.py \
+              tests/test_domain_report.py tests/test_architecture_facts.py \
+              tests/test_generated_inventories.py tests/test_docs_sync.py \
+              tests/test_contracts.py tests/test_gateway_parity.py \
+              tests/test_packaging_sync.py tests/test_process_custody.py \
+              tests/test_hermetic_data_root.py tests/test_preflight_process_containment.py \
+              tests/test_smoke.py tests/test_safety_policy.py \
+              tests/test_cost_contract.py tests/test_cost_live_set.py \
+              tests/test_authority_pause_composition.py tests/test_resume_hold_exits.py \
+              tests/test_review_price.py tests/test_review_wave_attribution.py \
+              tests/test_review_wave_custody.py tests/test_review_explicit_continuation.py \
+              tests/test_review_operation_lifetime.py tests/test_review_reference_collection.py \
+              tests/test_review_ledger.py tests/test_review_record_reads.py \
+              tests/test_session_cost_coverage.py tests/test_review_continue_separate_drive.py \
+              tests/test_review_no_verdict_retry.py tests/test_remote_permission_boundaries.py \
+              tests/test_remote_panic_gate.py tests/test_review_cost_knowledge.py \
+              tests/test_contributor_review_verdict.py tests/test_plan_organ_03_port.py \
+              tests/test_cost_presentation_scope.py tests/test_plan_collection_index.py tests/test_update_abort_retention.py
+
+      - name: Require the machine outcomes for the inspected changes
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 'HEAD^{tree}')" = "$MERGE_TREE"
+          test "$(git write-tree)" = "$MERGE_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          python -I -S - "$RUNNER_TEMP" <<'PY'
+          from collections import Counter
+          import json
+          import os
+          from pathlib import Path
+          import sys
+
+          temp = Path(sys.argv[1])
+          checks = temp / "checks"
+          identity = {k: os.environ[f"GITHUB_{k.upper()}"] for k in ("sha", "run_id", "run_attempt")}
+
+          def result(lane):
+              data = json.loads((checks / lane / "results.json").read_text(encoding="utf-8"))
+              assert data["github"] == identity, (lane, data["github"])
+              assert data["session_exit_code"] == 0, lane
+              assert not data["collection_failures"], lane
+              assert not data["collection_skips"], lane
+              selected = data["selected_nodeids"]
+              assert 0 < data["tests_collected"] == len(selected) == len(set(selected)), lane
+              assert all(r["outcome"] in ("passed", "skipped") and r["phase"] != "crash" for r in data["reports"]), lane
+              return data
+
+          def require_passes(data, nodes):
+              for node in sorted(nodes):
+                  rows = [r for r in data["reports"] if r["nodeid"] == node and not r["is_subtest"]]
+                  assert Counter(r["phase"] for r in rows) == {"setup": 1, "call": 1, "teardown": 1}, (node, rows)
+                  assert all(r["outcome"] == "passed" and "wasxfail" not in r for r in rows), (node, rows)
+
+          size = result("size")
+          book = "tests/test_reference_book_budgets.py::"
+          required_size = {
+              "tests/test_smoke.py::test_size_ratchet_transition_against_explicit_base",
+              book + "test_a_change_does_not_grow_the_body_map",
+              book + "test_a_change_does_not_grow_bible_or_the_prompts",
+              book + "test_a_change_does_not_grow_first_request_low_max",
+              book + "test_a_change_does_not_grow_first_request_nano",
+          }
+          assert required_size <= set(size["selected_nodeids"])
+          require_passes(size, size["selected_nodeids"])
+
+          core = result("core")
+          changed = set((temp / "qa-input/changed-tests.txt").read_text(encoding="utf-8").splitlines())
+          covered = {row["nodeid"].split("::", 1)[0] for row in core["reports"]
+                     if row["phase"] == "call" and row["outcome"] == "passed" and "wasxfail" not in row}
+          assert changed <= covered, sorted(changed - covered)
+          controls = ('test_actual_review_continuations_emit_each_run_once','test_claimed_review_continuation_prices_only_this_calls_create','test_cold_review_collection_retains_the_original_claim_quota_reset','test_commit_pending_start_replays_original_token_request_and_rights','test_current_controls_end_the_unsent_wait_without_post','test_a_review_start_the_reset_read_bound_gets_the_normal_owner_stop','test_a_change_purchase_sends_its_own_reservation_where_another_purchase_settled_the_seat','test_a_claimed_probe_is_only_observed_until_its_exact_sender_returns','test_runless_claim_retirement_survives_keep_permission_and_ssh_failures','test_claimed_input_withdrawal_closes_only_proven_staging','test_claimed_panic_staging_can_close_offline_but_cannot_create_or_clean_now','test_recorded_review_collection_resolves_only_the_admitted_exact_claim','test_claim_cost_indexes_cover_existing_rows_and_seek_from_cost_readers','test_read_only_lookup_and_admitted_claim_settlement_are_different_steps')
+          controls += ('test_a_transient_custody_failure_leaves_the_return_available_to_recovery', 'test_a_verified_remote_stop_keeps_its_job_until_started_and_bills_the_binding_once', 'test_an_addressed_plan_read_can_resolve_its_returned_original_start', 'test_posting_stop_closes_only_an_empty_exact_slot_after_the_checked_sender_is_over', 'test_addressed_resume_of_a_queued_retry_resolves_the_logical_roots_original_claim', 'test_retry_keeps_its_recorded_claim_acceptance_when_later_proof_is_unavailable', 'test_wave_price_keeps_closed_diagnostic_gap_beside_priced_evidence')
+          controls += ('test_periodic_pause_settles_the_returned_claim_without_resuming_any_member', 'test_periodic_pause_observes_without_deciding_when_handoff_proof_changes', 'test_periodic_pause_keeps_the_exact_reply_after_the_handoff_even_if_pause_releases')
+          wanted = [node for node in core['selected_nodeids'] if node.startswith(('tests/test_delegate_engine_claims.py::','tests/test_review_claim_cost_projection.py::')) or any(key in node for key in controls)]
+          assert sum(n.startswith('tests/test_delegate_engine_claims.py::') for n in wanted) >= 37, wanted
+          for key, count in (('test_periodic_pause_settles_the_returned_claim_without_resuming_any_member', 2),
+                             ('test_periodic_pause_observes_without_deciding_when_handoff_proof_changes', 12),
+                             ('test_periodic_pause_keeps_the_exact_reply_after_the_handoff_even_if_pause_releases', 2),
+                             ("test_actual_review_continuations_emit_each_run_once", 5),
+                             ("test_claimed_review_continuation_prices_only_this_calls_create", 4),
+                             ("test_cold_review_collection_retains_the_original_claim_quota_reset", 3),
+                             ("test_an_addressed_plan_read_can_resolve_its_returned_original_start", 4),
+                             ("test_posting_stop_closes_only_an_empty_exact_slot_after_the_checked_sender_is_over", 5)):
+              assert sum(key in n for n in wanted) == count, (key, wanted)
+          for name in controls:
+              assert any(name in n for n in wanted), name
+          required = {
+              'delegate_engine_claims': {
+                  'first_tool_sender_returns_even_if_its_handoff_is_refused': 3,
+                  'ordinary_sender_lease_and_request_identity': 3,
+                  'a_repeated_store_busy_owes_only_the_original_sender_return': 2,
+                  'periodic_pause_resolves_a_completed_roots_real_delegate_start': 1,
+                  'a_verified_remote_stop_keeps_its_job_until_started_and_bills_the_binding_once': 3,
+                  'periodic_pause_claim_reads_durable_authority_off_the_queue_lock': 1,
+                  'periodic_pause_claim_rechecks_authority_at_the_handoff': 4,
+                  'continued_claim_issue_does_not_launch_and_create_checks_again': 3,
+                  'paused_expired_continuation_joins_original_receipt_without_reader_or_send': 2,
+                  'claim_refusal_releases_one_registration_and_its_two_uses_only_when_idle': 1,
+                  'live_foreign_process_hands_back_only_its_finished_send': 1},
+              'review_explicit_continuation': {'two_selected_seats_share_one_restored_checkout': 4},
+              'delegate_prestart_cleanup': {'a_handoff_mark_that_did_not_land_sends_nothing_and_claims_nothing': 1,
+                                            'checked_handoff_notes_the_sending_call_first_or_repost': 2},
+              'remote_start_outcome': {
+                  'panic_owed_remote_start_before_staging_closes_without_asking_engine': 13,
+                  'post_stop_reset_releases_only_the_dead_controllers_remote_unsent_reservation': 1},
+              'review_unbound_start_rejoin': {
+                  'settled_change_only_its_addressed_author_can_resolve_the_original_adviser': 8,
+                  'addressed_adviser_recollects_a_closed_empty_claim_after_a_panel_save_gap': 1,
+                  'addressed_change_only_observes_a_claim_whose_original_checkout_is_damaged': 2,
+                  'a_damaged_checkout_only_looks_up_the_original_start_even_after_a_miss': 2,
+                  'a_settled_change_recovers_an_advisers_lost_ack_without_reposting': 1,
+                  'recorded_review_collection_resolves_only_the_admitted_exact_claim': 13}}
+          for module, cases in required.items():
+              for case, count in cases.items():
+                  stem = f'tests/test_{module}.py::test_{case}'
+                  actual = {n for n in core['selected_nodeids'] if n.partition('[')[0] == stem}
+                  assert len(actual) == count, (stem, actual)
+                  wanted.extend(actual)
+          ownership = [n for n in core['selected_nodeids'] if n.startswith('tests/test_task_ownership_reads.py::')]
+          assert len(ownership) == 11, ownership
+          wanted = set(wanted).union(ownership)
+          require_passes(core, wanted)
+          print('Explicit-base checks and required control paths passed', len(wanted))
+          PY
+
+      - name: Retain the identity and redacted test outcomes
+        if: ${{ !cancelled() && steps.compose.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: claimed-start-verification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/checks/identity.txt
+            ${{ runner.temp }}/checks/*/results.json
+          if-no-files-found: error
+          retention-days: 7
