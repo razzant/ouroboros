@@ -311,7 +311,25 @@ for the first start of that child's work order. Each entry is an exact manifest 
 (`attachments/<name>`) of a staged, non-image row of the task's own inputs; images, rejected
 or unknown rows refuse typed. Omission keeps the work order's input paths and readonly
 copies and a byte-identical run body; `[]` adds none. API children refuse the selection. A
-`declared` child receives only its selected inputs, disclosed in its work order.
+`declared` child receives only its selected documents from the parent's manifest.
+
+With shared input sources, `schedule_subagent(inherited_attachment_paths=...)` controls
+automatic attachment copies for either route. Omit it for the usual copies, pass `[]`
+for none, or list up to 32 distinct staged `attachments/<name>` paths from the parent's
+initial input or owner mailbox manifest. Images can be copied. To import documents as
+well, name them separately in `attachment_paths` within the selected subset. A missing,
+ambiguous or changed selected file refuses before queueing. The empty selection requires
+no parent manifest or document custody read.
+
+The child keeps its owner's words, file references and marks. Birth rendering and
+relay of the same birth row do not stage those references again. A folderless session's automatic inputs
+include the child's eligible copies and skip ancestor attachment directories. Explicit
+`input_files` follow §3b. A named workspace or separately delivered owner message
+keeps its own file behavior. This governs host copies. Existing read authority,
+native filesystem reach, and files already in a workspace or engine thread still apply.
+Each new `schedule_subagent` call makes its own choice. An image copied to the child
+can appear in its native input and as a file in a folderless session. Engine
+document import remains limited to non-images.
 
 A scheduled selection, its `attachment_import` and the new-import intent saved for `new`
 are scheduling intent (`SUBAGENT_INTENT_FIELDS`): they cross admission, the queue snapshot

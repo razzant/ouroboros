@@ -48,6 +48,7 @@ def test_api_all_fields_form_queues_without_changing_write_surface(registry, acc
         "may_fan_out": True, "max_children": 0, "requested_depth": 0,
         "required_capabilities": [], "deadline_at": "", "acceptance_claims": [], "effort": "auto",
         "input_files": [],  # an explicit none gates no surface
+        "inherited_attachment_paths": [],  # skip attachment copies independently of shared context
         "memory_view": {},  # an explicit none widens no view; the child's start, not the schedule, judges it
         "knowledge_notes": [],  # an explicit none names no note, and says so
         "route_options": None,  # an explicit none inherits: a filled form's default never opts out (#4951)

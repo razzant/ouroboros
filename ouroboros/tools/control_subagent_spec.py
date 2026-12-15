@@ -42,18 +42,16 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "subagent_id": {
             "type": "string",
             "description": (
-                "Exact Available subagents actor id. The child snapshots that row; later Settings "
-                "edits cannot retarget it."
+                "Exact actor id from Available subagents. The child freezes that row against later Settings edits."
             ),
         },
         **computer_request_parameters(),
         "supervisor": {
             "type": "string",
             "description": (
-                "Optional enabled API-model row id from Available subagents for an Agent-session "
-                "child's supervisor, including subscription-backed models. Captures its model, "
-                "effort, account and processing preference. Omit to inherit my actual current "
-                "send binding. Agent-session rows cannot supervise; API children have no separate supervisor."
+                "Session children only. Choose an enabled API-model row id from Available subagents, "
+                "including subscriptions. Snapshots model, effort, account and processing preference. "
+                "Omit to inherit my current send binding."
             ),
         },
         "access": {"type": "string", "enum": ["inherit", *SESSION_ACCESS_LOWERING], "default": "inherit", "description":
@@ -64,10 +62,10 @@ def schedule_subagent_properties() -> Dict[str, Any]:
                 'private checking copy owes no apply: do not call integrate_delegated_patch to apply or reject its '
                 'changes.'
             )},
-        "objective": {"type": "string", "description": "Focused OUTCOME and scope, not a step-by-step script. A harness-dispatched child forwards work to its delegated run; a scripted objective can read as orders to execute natively."},
+        "objective": {"type": "string", "description": "Give the outcome and scope. A session child forwards the assignment to its run. A script here can read as orders to execute natively."},
         "expected_output": {"type": "string", "description": "Child's concrete handoff."},
-        "role": {"type": "string", "description": "Optional freeform lineage/UI role, e.g. architecture-reviewer; omission assigns no role."},
-        "context": {"type": "string", "description": "Optional reference context, not instructions: give the purpose, prior decisions and material paths. For a harness-dispatched child this goes in the work order. See input_sources for what the host adds; it does not attach the whole conversation. Put recipes and details here, not in objective."},
+        "role": {"type": "string", "description": "Freeform lineage/UI role (e.g. architecture-reviewer). Omit for no role."},
+        "context": {"type": "string", "description": "Purpose, prior decisions, material paths and recipes for reference. Sessions get this in their work order. See input_sources for host inputs. The whole conversation is never attached."},
         "input_sources": {
             "type": "string", "enum": ["shared", "declared"],
             "description": (
@@ -148,17 +146,22 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "description": "Agent-session ordinary folders: relative inputs for copy (nonempty required), or direct capture footprint including future outputs. ['.'] selects the whole folder. Native children declare outputs on file/process tools.",
         },
         **attachment_parameters(
-            "Your retained inputs, for an agent_session child only (API children refuse both): the first start of "
-            "the child's work order attaches them; its later starts, continuations and replacements select their own. "
-            "With input_sources=declared only these inputs are copied to the child."),
+            "Session children only (API children refuse both fields). The first start imports these retained "
+            "documents. Later starts, continuations and replacements choose anew. With declared inputs, "
+            "these are the only attachments copied."),
+        "inherited_attachment_paths": {
+            "type": "array", "items": {"type": "string"},
+            "description": "Shared inputs only. Omit for default copies, [] for none, or list up to 32 distinct staged "
+            "attachments/<name> paths (images allowed). Read access stays. Use attachment_paths for engine imports "
+            "within this selection.",
+        },
         **input_files_parameter(
-            "Omit write_surface or use read_only. Checked for caller and child before queueing; [] reports an empty "
-            "receipt. API children read each copy with read_file. The first session start verifies retained bytes "
-            "unless it explicitly replaces the selection."),
+            "Omit write_surface or use read_only. Checks caller and child before queueing. [] gives an empty receipt. "
+            "API children use read_file. The first session start verifies retained bytes unless it replaces the selection."),
         **knowledge_notes_parameter(
-            "Checked before queueing. The first session start uses these whole current notes unless it explicitly "
-            "selects its own. Continuations and replacements do not inherit the selection. An API child receives "
-            "only the addresses. Explicit selections work with declared input. Omit or pass [] to name none."),
+            "Checked before queueing. The first session start gets whole current notes unless it selects its own. "
+            "Continuations and replacements choose anew. API children get addresses. Works with declared inputs. "
+            "Omit or pass [] for none."),
         "protected_paths_grant": {"type": "boolean", "default": False, "description": "Allow the child to modify protected paths in its self_worktree, directly or by applying its own children's patches. Pro runtime mode needs it, Cyber Pro does not, lower modes refuse either way; you still re-check at integration."},
         "external_tool_grants": {"type": "array", "items": {"type": "string"}, "description": "Optional extension/MCP tool names to grant this mutative child. Denied by default."},
         "allowed_origins": {
@@ -196,10 +199,8 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "Concrete, checkable 'done' claims for this child as plain strings. Become contract "
-                "acceptance_claims, ids claim_1..N in list order; verify_and_record links receipts by "
-                "criterion_id for per-claim support at absorption. Parent claims are NEVER inherited. "
-                "Omit unless you can state real checks; omitted/empty/blank means no claims."
+                "Checkable done claims as strings. Contract assigns claim_1..N in order. verify_and_record links "
+                "receipts by criterion_id for absorption. No parent claims inherit. Omitted, empty or blank means no claims."
             ),
         },
         "route_options": {
@@ -437,6 +438,19 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
             input_source_fields["input_sources"] = selected
     except ValueError as exc:
         return {"reason": "INPUT_SOURCE_SELECTION_INVALID"}, f"⚠️ TOOL_ARG_ERROR (schedule_subagent): {exc}."
+    if "inherited_attachment_paths" in params:
+        from ouroboros.delegate_documents import DocumentSelectionError, validate_attachment_paths
+
+        paths = params["inherited_attachment_paths"]
+        try:
+            validate_attachment_paths(paths, "inherited_attachment_paths")
+        except DocumentSelectionError as exc:
+            return {}, SCHEDULE_REFUSAL + exc.detail
+        if input_source_fields.get("input_sources") == "declared":
+            return {}, SCHEDULE_REFUSAL + "inherited_attachment_paths requires shared input_sources."
+        if not set(directory_options.get("attachment_paths", ())).issubset(paths):
+            return {}, SCHEDULE_REFUSAL + "attachment_paths must be a subset of inherited_attachment_paths."
+        input_source_fields["inherited_attachment_paths"] = list(paths)
     resource_policy = normalize_resource_policy(parent.get("resource_policy") or metadata.get("resource_policy"))
     if "allowed_origins" in selections:
         origins = selections["allowed_origins"]

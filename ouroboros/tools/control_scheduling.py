@@ -725,6 +725,7 @@ def _build_child_subagent_contract(spec: Dict[str, Any]) -> Dict[str, Any]:
                 "resource_policy": spec.get("resource_policy", parent_contract.get("resource_policy", {})),
                 "attachment_manifest": spec.get("attachment_manifest") or [],
                 "attachment_manifest_ref": spec.get("attachment_manifest_ref"),
+                "inherited_attachment_paths": spec.get("inherited_attachment_paths"),
                 # Same lesson for the criteria carriers, re-stated even when EMPTY:
                 # without these, the parent's claims/criteria leak into every child and
                 # child verify receipts would "support" claims the child never owned.
@@ -739,6 +740,7 @@ def _build_child_subagent_contract(spec: Dict[str, Any]) -> Dict[str, Any]:
                 "acceptance_claims": child_claims,
                 "attachment_manifest": spec.get("attachment_manifest") or [],
                 "attachment_manifest_ref": spec.get("attachment_manifest_ref"),
+                "inherited_attachment_paths": spec.get("inherited_attachment_paths"),
                 **input_source_fields,
             },
         },
@@ -1093,13 +1095,14 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
     if _drive_err:
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ERROR", _drive_err)
     child_attachment_authority, attachment_error = ({"attachment_manifest": []}, "")
+    inherited_paths = fields.get("inherited_attachment_paths")
     input_error = _prepare_child_input_files(ctx, fields, tid, workspace_root, child_drive, resource_intent,
                                             parent_project_id)
-    if not input_error and (fields.get("input_sources") != "declared" or fields.get("attachment_paths")):  # selected documents are declared material
+    if not input_error and inherited_paths != [] and (fields.get("input_sources") != "declared" or fields.get("attachment_paths")):
         child_attachment_authority, attachment_error = _materialize_child_attachment_manifest(
             parent_contract, child_drive or status_drive_root, tid, owner_drive=Path(ctx.drive_root),
             owner_task_id=parent_task_id, custody_drive=canonical_data_root(ctx), selected=fields.get("attachment_paths"),
-            declared=fields.get("input_sources") == "declared")
+            declared=fields.get("input_sources") == "declared", inherited_paths=inherited_paths)
     if attachment_error or input_error:
         shutil.rmtree(task_state_dir(status_drive_root, tid), ignore_errors=True)
         return f"⚠️ SUBTASK_ATTACHMENT_ERROR: {attachment_error}" if attachment_error else input_error
@@ -1121,6 +1124,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         "child_delegation_budget": child_delegation_budget, "deadline_at": str(fields["deadline_at"] or ""),
         "acceptance_claims": fields["acceptance_claims"], "resource_policy": fields["resource_policy"],
         "context": context,
+        "inherited_attachment_paths": inherited_paths,
         **({"input_sources": fields["input_sources"]} if "input_sources" in fields else {}),
         **child_attachment_authority,
     })
@@ -1403,7 +1407,7 @@ def _context_task_depth(ctx: ToolContext) -> tuple[int, str]:
 def _materialize_child_attachment_manifest(
     parent_contract: Dict[str, Any], target_root: Path, task_id: str,
     *, owner_drive: Optional[Path] = None, owner_task_id: str = "", custody_drive: Optional[Path] = None,
-    selected: Optional[list] = None, declared: bool = False,
+    selected: Optional[list] = None, declared: bool = False, inherited_paths: Optional[list] = None,
 ) -> tuple[dict, str]:
     """Copy inherited task inputs into the child's own artifact store.
 
@@ -1414,17 +1418,21 @@ def _materialize_child_attachment_manifest(
     """
 
     from ouroboros.artifacts import materialize_inherited_attachment_manifest, remove_staged_attachments
-    from ouroboros.delegate_documents import DocumentSelectionError, carry_owner_receipts, select_inputs
+    from ouroboros.delegate_documents import DocumentSelectionError, carry_owner_receipts, retained_inputs, select_inputs
 
     copied = []
     try:
         if parent_contract.get("attachment_manifest_ref") and (owner_drive is None or not owner_task_id):
             return {}, "attachment manifest source owner is unavailable"
-        inherited = resolve_attachment_manifest(owner_drive, owner_task_id, parent_contract)
-        if owner_drive is not None and owner_task_id:
-            from ouroboros.owner_mailbox import owner_attachment_manifest
+        if inherited_paths is not None:
+            inherited = select_inputs(retained_inputs(owner_drive, owner_task_id, parent_contract),
+                                      inherited_paths, allow_images=True)
+        else:
+            inherited = resolve_attachment_manifest(owner_drive, owner_task_id, parent_contract)
+            if owner_drive is not None and owner_task_id:
+                from ouroboros.owner_mailbox import owner_attachment_manifest
 
-            inherited.extend(owner_attachment_manifest(owner_drive, owner_task_id))
+                inherited.extend(owner_attachment_manifest(owner_drive, owner_task_id))
         if selected:
             chosen = {row["relpath"] for row in select_inputs(inherited, selected)}
             if declared:

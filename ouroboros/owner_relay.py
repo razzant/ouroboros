@@ -20,7 +20,7 @@ from typing import Any
 
 from ouroboros import owner_held_state
 from ouroboros.chat_chain import _FULL_DIGEST, _row_chat_id, format_address
-from ouroboros.chat_uploads import row_attachments, upload_specs
+from ouroboros.chat_uploads import row_attachments, stage_quoted
 from ouroboros.context_budget import OWNER_WORDS_KIND
 from ouroboros.owner_held_state import flush_held_state as flush_held_state
 from ouroboros.owner_held_state import held_copy as _held_copy
@@ -837,10 +837,12 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
     proved in the ordinary helper's first usable input renders no words, only the host fact when a context row
     is now addressed to this work. Until that input is pinned its view is not known: a draft may be rebuilt before
     it is sent, so the quote is delivered as a row of the transcript, which no rebuilding of the view replaces (a
-    repeat beside the view's own copy is the cheaper error than a loss). Files are staged either way (by saved
-    hash, idempotent). Returns the addresses shown under ``reached this work``."""
+    repeat beside the view's own copy is the cheaper error than a loss). Files are staged by saved hash, except
+    when the scheduled selector already decided the copies for a birth row. Returns the addresses shown under
+    ``reached this work``."""
     from ouroboros import context_input_selection, loop, reply_source
     from ouroboros.answer_facts import card_input, mark_press_arrival, row_source
+    from ouroboros.delegate_documents import task_contract
     from ouroboros.owner_mailbox import passive_facts, passive_mail
     from ouroboros.owner_words import OWNER_PRESS, _chat_ref, task_governing_words
 
@@ -856,12 +858,16 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
     first = next(iter(state.get("anchors") or ()), {}) if state.get("task_id") == getattr(ctx, "task_id", None) else {}
     recovering = getattr(ctx, "_restore_accepted_owner_mail", False)
     restored = getattr(ctx, "_restored_owner_inputs", None)
+    limited_attachments = "inherited_attachment_paths" in task_contract(ctx)
     if helper:
         # A saved pin retains the first accepted view; neither the current system message nor a draft not yet
         # sent can stand for it.
         seen_rows = first.get("helper_owner_rows") if first.get("position") == "first" and first.get("source_ref") and (
             first.get("status") == "captured" and first.get("physical_source_status") == "observed_projection") else None
         seen_rows = seen_rows if isinstance(seen_rows, dict) else {}
+        if limited_attachments:
+            # The draft can identify a birth row for copy policy without proving its words were sent.
+            birth_rows = seen_rows.keys() | context_input_selection.helper_owner_rows_in_system(ctx, messages).keys()
     elif not recovering:
         stamps = first_request_stamps(messages)  # the other host carriage surfaces keep their own policy
     addressed, addressed_here = [], owner_held_state.is_addressed(fact_of)
@@ -908,6 +914,8 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
             seen, from_context = bool(sources), any(part.startswith("room_message") for part in sources)
         cited = (addressed_here and (not seen or from_context)  # the row its Reply answers, before its words or fact
                  and reply_source.append_carried_reply(messages, ctx, row, entry))
+        copy_files = not passive_mail(entry) and not (
+            limited_attachments and (digest in birth_rows if helper else seen and not in_transcript))
         if not seen:
             source_root = row.get("_owner_source_root") or entry.get("relay_canonical_root") or getattr(ctx, "drive_root", None)
             living = card_input(row, source_root)
@@ -915,12 +923,12 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
             line = carried_quote_line(quote, address=address, fact=fact_of, input_source=kind)
             read, bounded = (row, True) if cited else reply_source.carried_passage(ctx, row, source_root)
             body = _quote_body(read, line, living, source_root, once=helper, cited=bounded)
-            loop._append_or_merge_user_message(messages, body if passive_mail(entry) else quote_content(ctx, entry, row, body),
+            loop._append_or_merge_user_message(messages, quote_content(ctx, entry, row, body) if copy_files else body,
                                                slot=ctx, kind=OWNER_WORDS_KIND)
             owner_held_state.stamp_input(ctx, messages[-1], row, addressed=addressed_here, source=cited)
             if kind == OWNER_PRESS:
                 mark_press_arrival(ctx, messages[-1])
-        elif ctx is not None and not passive_mail(entry) and row_attachments(row, row.get("_owner_source_root") or entry.get("relay_canonical_root")):
+        elif ctx is not None and copy_files and row_attachments(row, row.get("_owner_source_root") or entry.get("relay_canonical_root")):
             stage_quoted(ctx, entry, row)  # its words stand in the first request; its bytes are on this drive
         if seen and (not addressed_here or not from_context):
             continue  # shown at birth under the standing it has now: nothing more
@@ -936,23 +944,13 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
     return addressed
 
 
-def stage_quoted(ctx, entry, row) -> list:
-    """Stage a quoted row's files on the recipient's drive from their saved uploads, by their saved hashes
-    (idempotent: a copy already there is kept); the manifest rows, staged or rejected under their names. The
-    uploads are read from the root the row was read from (``_owner_source_root``), else the entry's root."""
-    from ouroboros.artifacts import stage_task_attachments
-    from ouroboros.tool_access import canonical_data_root
-    root = row.get("_owner_source_root") or entry.get("relay_canonical_root") or canonical_data_root(ctx)
-    return stage_task_attachments(ctx.drive_root, ctx.task_id, upload_specs(row, root))
-
-
 def task_words_text(drive_root: Any, task: dict, *, audience: str = "child", indent: str = "",
                     stage: bool = False, marks: Any = None, source_metadata: dict | None = None,
                     rendered: list | None = None) -> str:
     """A task's set rendered from its record at its start (a helper's birth), ``owner_words``'s set in its rendering:
     the field it was scheduled with and the rows its record holds, then the live rows of its room, read once here;
     without ``drive_root`` the record alone. ``stage`` (a birth): the files the rows carry are staged on the task's
-    own drive and named by path.
+    own drive and named by path, subject to the scheduled attachment copy choice.
     ``marks``: the acting marks the caller's capture holds, so the marked rows are cut from them (``_live_words``).
     ``rendered`` receives the rows this rendering printed, as ``project_rows`` takes them: a brief of the same request
     points at a body one of them prints (``main_context_authority.project_main_task_authority``); never stored."""
@@ -993,7 +991,8 @@ def task_words_text(drive_root: Any, task: dict, *, audience: str = "child", ind
                 if row.get("row_sha256"):
                     row["_capture_row_sha256"] = row["row_sha256"]
         rows = _deduped(rows, addressed=addressed)
-        if stage and task_id:
+        contract = _mapping(record.get("task_contract")) or _mapping(meta.get("task_contract"))
+        if stage and task_id and "inherited_attachment_paths" not in contract:
             stage_birth_files(drive_root, record, task_id, rows)
     compressed = audience == "child" and (record.get(WORK_ORDER_PROJECTION) is True or meta.get(WORK_ORDER_PROJECTION) is True)
     rows = with_card_facts(rows, drive_root) if compressed else rows  # an answered card closes with what its answer's frame gives

@@ -773,6 +773,16 @@ def upload_specs(row: Any, root: Any) -> List[Dict[str, Any]]:
     return specs
 
 
+def stage_quoted(ctx, entry, row) -> list:
+    """Stage a quoted row's files on the recipient's drive from their saved uploads, by saved hash.
+    An existing copy is kept. The row's own source root takes precedence over the relay's."""
+    from ouroboros.artifacts import stage_task_attachments
+    from ouroboros.tool_access import canonical_data_root
+
+    root = row.get("_owner_source_root") or entry.get("relay_canonical_root") or canonical_data_root(ctx)
+    return stage_task_attachments(ctx.drive_root, ctx.task_id, upload_specs(row, root))
+
+
 def quoted_inputs(root, refs: list) -> list:
     """The owner files a relay's quoted rows carried (their saved chat uploads, which ``owner_relay.quote_content``
     stages on delivery), as rows another task's own copy reads (``artifacts.materialize_inherited_attachment_manifest``):

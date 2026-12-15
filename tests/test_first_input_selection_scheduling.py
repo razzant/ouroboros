@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -63,6 +64,163 @@ def test_public_selector_is_optional_and_closed(registry):
     schema = registry.get_schema_by_name("schedule_subagent")["function"]["parameters"]
     assert schema["properties"]["input_sources"]["enum"] == ["shared", "declared"]
     assert "input_sources" not in schema.get("required", [])
+
+
+def _stage_inputs(registry, tmp_path):
+    from ouroboros.artifacts import attachment_manifest_projection, stage_task_attachments
+
+    names = ("one.txt", "two.txt")
+    for name in names:
+        (tmp_path / name).write_text(name, encoding="utf-8")
+    ctx = registry._ctx
+    rows = stage_task_attachments(ctx.drive_root, ctx.task_id, [
+        {"path": str(tmp_path / name), "label": name} for name in names
+    ])
+    assert all(row["status"] == "staged" for row in rows), rows
+    ctx.task_contract.update(attachment_manifest_projection(ctx.drive_root, ctx.task_id, rows))
+    return rows
+
+
+@pytest.mark.parametrize("kind, indices, workspace", [
+    ("api_model", None, False), ("api_model", [], False), ("agent_session", [], False),
+    ("agent_session", [1], False), ("agent_session", [1], True),
+])
+def test_shared_attachment_copies(registry, tmp_path, monkeypatch, kind, indices, workspace):
+    from ouroboros.artifacts import resolve_attachment_manifest, task_artifact_dir_path
+    from ouroboros.chat_uploads import store_upload
+    from ouroboros.delegate_readonly_inputs import prepare_readonly_inputs
+    from ouroboros import owner_words
+    from ouroboros.context import _capture_context_core
+    from ouroboros.memory import Memory
+    from ouroboros.tools.core_file_tools import _read_file
+    from ouroboros.tools.registry import ToolContext
+    from tests._context_shared import _make_health_env
+
+    monkeypatch.setattr(control, "load_settings", lambda: _settings(kind))
+    rows = _stage_inputs(registry, tmp_path)
+    paths = [rows[index]["relpath"] for index in indices] if indices is not None else None
+    if paths == []:
+        registry._ctx.task_contract["attachment_manifest_ref"] = {"path": "unavailable.json"}
+    options = {"inherited_attachment_paths": paths} if paths is not None else {}
+    if workspace:
+        folder = tmp_path / "workspace"
+        folder.mkdir()
+        registry._ctx.workspace_root = str(folder)
+    else:
+        registry._ctx.task_metadata = {"resource_intent": {"kind": "explicit_none"}}
+    result = _schedule(registry, **options)
+    assert result.status == "ok", result.text
+    event = registry._ctx.pending_events[-1]
+    task = build_scheduled_task_payload({
+        **event, "tid": event["task_id"], "parent_id": "parent", "desc": event["objective"],
+    })
+    contract = build_task_contract(task)
+    drive, tid = Path(task["drive_root"]), task["id"]
+    copies = resolve_attachment_manifest(drive, tid, contract)
+    expected = [row["relpath"] for row in rows] if paths is None else paths
+    assert [row["relpath"] for row in copies] == expected
+    assert [Path(row["abs_path"]).read_bytes() for row in copies] == [
+        Path(row["abs_path"]).read_bytes() for row in rows if row["relpath"] in expected
+    ]
+    assert task_input_sources(task) == "shared"
+    assert contract["context"] == "PREVIOUS_CASE_CONTEXT"
+    assert drive != registry._ctx.drive_root
+    if paths is None:
+        assert "inherited_attachment_paths" not in contract
+        return
+
+    assert contract["inherited_attachment_paths"] == paths
+    canonical = registry._ctx.drive_root
+    _, upload = store_upload(b"birth-only", "room.txt", data_dir=canonical)
+    monkeypatch.setattr(owner_words, "_live_words", lambda *_args, **_kwargs: ([{
+        "text": "Owner words stay whole.", "carrier": "marked", "source": "marked_message",
+        "ref": "marked-row", "task_id": "parent", "ts": "2026-01-01", "attachments": [upload],
+    }], []))
+    env = _make_health_env(drive)
+    ctx = ToolContext(repo_dir=env.repo_dir, drive_root=drive, task_id=tid,
+                      task_metadata=task["metadata"], task_contract=contract)
+    ctx.workspace_root = task["workspace_root"]
+    ctx.budget_drive_root = canonical
+    core = _capture_context_core(env, Memory(drive, env.repo_dir), task, None, ctx)
+    assert "Owner words stay whole." in core.memory_view.owner_words
+    store = task_artifact_dir_path(drive, tid)
+    assert sorted(file.name for file in (store / "attachments").glob("*")) == [
+        Path(path).name for path in expected
+    ]
+    native = json.loads(core.user_content_json)
+    assert all(row["relpath"] not in str(native) for row in rows if row["relpath"] not in expected)
+    assert all(path in str(native) for path in expected)
+    if paths == []:
+        assert not (store / "attachments").exists()
+    if kind == "agent_session":
+        ordinary = task_artifact_dir_path(canonical, "parent") / "ordinary.txt"
+        ordinary.write_bytes(b"unchanged lineage evidence")
+        prepared = prepare_readonly_inputs(ctx, "selected-copy")
+        if workspace:
+            assert ctx.workspace_root == str(folder)
+            assert not prepared.scope_root and prepared.lineage is None
+            [copy] = copies
+            assert "two.txt" in _read_file(ctx, path=copy["relpath"], root="artifact_store")
+            assert list(folder.iterdir()) == []
+            return
+        scope = Path(prepared.scope_root)
+        manifest = json.loads((scope / "inputs.json").read_text(encoding="utf-8"))
+        attachments = [row for row in manifest if Path(row["source"]).parent.name == "attachments"]
+        assert [row["source"] for row in attachments] == [row["abs_path"] for row in copies]
+        assert [(scope / row["local"]).read_bytes() for row in attachments] == [b"two.txt"] * len(paths)
+        [evidence] = [row for row in manifest if row["source"] == str(ordinary)]
+        assert (scope / evidence["local"]).read_bytes() == b"unchanged lineage evidence"
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("unknown", "attachment_path_unknown"), ("duplicate", "distinct relpaths"),
+    ("traversal", "exact 'attachments/<name>'"), ("changed", "sha256"),
+    ("declared", "requires shared"), ("import_outside", "must be a subset"),
+])
+def test_invalid_shared_attachment_selection_refuses_without_queueing(
+        registry, tmp_path, case, expected):
+    left, right = _stage_inputs(registry, tmp_path)
+    path = left["relpath"]
+    paths, extra = [path], {}
+    if case == "unknown":
+        paths = ["attachments/unknown.txt"]
+    elif case == "duplicate":
+        paths = [path, path]
+    elif case == "traversal":
+        paths = ["attachments/.."]
+    elif case == "changed":
+        paths.append(right["relpath"])
+        Path(right["abs_path"]).write_bytes(b"new.txt")
+    elif case == "declared":
+        extra = {"input_sources": "declared"}
+    else:
+        extra = {"attachment_paths": [right["relpath"]]}
+    result = _schedule(registry, inherited_attachment_paths=paths, **extra)
+    assert result.status == "error" and expected in result.text, result.text
+    assert registry._ctx.pending_events == []
+    assert not list((registry._ctx.drive_root / "task_results").glob("*.json"))
+
+
+def test_a_selected_image_reaches_native_input_without_other_files(registry, tmp_path):
+    from PIL import Image
+
+    from ouroboros.artifacts import stage_task_attachments
+    from ouroboros.context import _first_user_content
+    from ouroboros.owner_mailbox import write_owner_message
+
+    ctx = registry._ctx
+    _stage_inputs(registry, tmp_path)
+    image = tmp_path / "pixel.png"
+    Image.new("RGB", (1, 1), "red").save(image)
+    rows = stage_task_attachments(ctx.drive_root, ctx.task_id, [{"path": str(image)}])
+    assert rows[0]["is_image"]
+    assert write_owner_message(ctx.drive_root, "A photo.", ctx.task_id, attachment_manifest=rows)
+    result = _schedule(registry, inherited_attachment_paths=[rows[0]["relpath"]])
+    assert result.status == "ok", result.text
+    event = ctx.pending_events[-1]
+    content = _first_user_content({**event, "id": event["task_id"]}, SimpleNamespace(drive_root=ctx.drive_root))
+    assert sum(block["type"] == "image_url" for block in content) == 1
+    assert "one.txt" not in str(content) and "two.txt" not in str(content)
 
 
 @pytest.mark.parametrize("context", ["COMMON_FACTS: specimen A has two marks.", ""])

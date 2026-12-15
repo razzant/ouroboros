@@ -587,6 +587,38 @@ def test_a_carried_entry_renders_the_carried_line_and_holds_the_row_outside_corp
     assert section["owner_quote_handles"] == [address]
 
 
+@pytest.mark.parametrize("already_at_birth", [False, True], ids=["new-row", "birth-row"])
+def test_carried_files_respect_the_birth_copy_selection(tmp_path, already_at_birth):
+    from ouroboros.chat_uploads import claim_refs, store_upload
+    from ouroboros.owner_relay import owner_quote, owner_row_identity
+
+    _, ref = store_upload(b"owner evidence", "evidence.txt", data_dir=tmp_path)
+    claim_refs([ref], tmp_path)
+    row, address = source(tmp_path)
+    row["attachments"] = [ref]
+    child = tmp_path / "child"
+    entry, created = _carried_entry(tmp_path, child, "helper", owner_quote(tmp_path, row, address=address))
+    assert created
+    helper = _helper(child)
+    helper.task_contract = {"inherited_attachment_paths": []}
+    messages = [{"role": "user", "content": "Your assignment."}]
+    if already_at_birth:
+        digest = owner_row_identity(entry["owner_rows"][0])["row_sha256"]
+        helper._historical_author_inputs = {"task_id": "helper", "anchors": [{
+            "position": "first", "status": "captured", "physical_source_status": "observed_projection",
+            "source_ref": "context_checkpoints/first", "helper_owner_rows": {digest: "context"},
+        }]}
+        messages.insert(0, {"role": "system", "content": row["text"]})
+    _drain_incoming_messages(messages, queue.Queue(), child, "helper", None, set(), owner_ctx=helper)
+    assert held_owner_messages(helper)[address]["text"] == row["text"]
+    copied = child / "task_results/artifacts/helper/attachments" / ref["upload"]
+    if already_at_birth:
+        assert "in your starting words was addressed" in messages[-1]["content"]
+        assert not copied.exists()
+    else:
+        assert copied.read_bytes() == b"owner evidence"
+
+
 @pytest.mark.parametrize("selected", [False, True], ids=["plain", "selected-reply"])
 def test_a_carried_row_told_on_keeps_the_address_its_store_answers_to(tmp_path, selected):
     """A row the host carried is held with its carriage fact beside it. Told on to another work, and on again, it

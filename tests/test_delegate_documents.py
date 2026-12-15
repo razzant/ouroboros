@@ -640,8 +640,9 @@ def test_api_children_refuse_document_selection(docs, monkeypatch):
     assert not [row for row in ctx.pending_events if row["type"] == "schedule_subagent"]
 
 
-@pytest.mark.parametrize("sources", ["shared", "declared"])
-def test_scheduled_session_child_receives_selection_inputs_and_the_parents_receipt(docs, monkeypatch, sources):
+@pytest.mark.parametrize("sources, copies", [("shared", {}), ("declared", {}),
+                                            ("shared", {"inherited_attachment_paths": ["attachments/brief.md"]})])
+def test_scheduled_session_child_receives_selection_inputs_and_the_parents_receipt(docs, monkeypatch, sources, copies):
     from ouroboros.subagent_work_order import compile_external_work_order
     from ouroboros.tools import control
     from tests._shared import configure_test_subagent
@@ -653,14 +654,14 @@ def test_scheduled_session_child_receives_selection_inputs_and_the_parents_recei
     ctx = _scheduler_ctx(docs)
     result = control._schedule_task(ctx, subagent_id=selected, objective="Read the brief",
                                     expected_output="A summary", attachment_paths=["attachments/brief.md"],
-                                    attachment_import="new", input_sources=sources)
+                                    attachment_import="new", input_sources=sources, **copies)
     events = [row for row in ctx.pending_events if row["type"] == "schedule_subagent"]
     assert len(events) == 1, result
     saved = read_result(ctx.drive_root, events[0]["task_id"])
     assert saved["attachment_paths"] == ["attachments/brief.md"]
     assert saved["attachment_import"] == "new" and len(saved["document_import_intent"]) == 32
     rows = saved["task_contract"]["attachment_manifest"]
-    expected = {"attachments/brief.md"} if sources == "declared" else set(docs.rows)
+    expected = {"attachments/brief.md"} if sources == "declared" or copies else set(docs.rows)
     assert {row["relpath"] for row in rows} == expected
     brief = next(row for row in rows if row["relpath"] == "attachments/brief.md")
     receipt, = brief["engine_imports"]
