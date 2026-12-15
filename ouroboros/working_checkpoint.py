@@ -15,10 +15,10 @@ every dict element of a list reached through dicts (messages, tool schemas, trac
 tool calls, owner directives, call refs, the copies inside the context
 observations) on which custody projection and redaction are no-ops is a blob of
 the observability CAS (the same part a request view stores,
-``shared_values``), listed once per attempt by the manifest
-``observability/calls/<task>/working-a<attempt>.json`` (``call_type``
-``working_parts``: the packer keeps and retires them with the task); this union
-of every part the attempt named is written before the checkpoint that names it.
+``shared_values``). The ``working_parts`` manifest is qualified by the task's digest
+and lists the union of every part the attempt named (address and lifetime: PERSISTENCE.md).
+A matching legacy manifest only seeds the union; the writer lists new parts before
+publishing the checkpoint that names them.
 Crashing between a part write and its manifest leaves an orphan of one element,
 the same class of orphan as a whole observability blob.
 Each part holds its ``_json_bytes`` and is named by ``{"$shared": <sha256>}``; the file
@@ -322,13 +322,13 @@ def save_terminal(limit_ctx: Any) -> None:
                     getattr(ctx, "task_id", ""), exc_info=True)
 
 
-def discard(root: Any, task_id: str) -> None:
-    """Remove a task's working states once its result, pause or recovery source is durable."""
+def discard(root: Any, task_id: str, attempt: int) -> None:
+    """Retire this attempt's rolling file once its result, pause or recovery source is durable; an earlier attempt's
+    file is the retirer's, under its holds (``saved_state_retirement.prune_worked_copies``)."""
     from ouroboros.saved_state_retirement import retire_rolling
 
     try:
-        for path in _working_dir(root, task_id).glob(f"{FILE_PREFIX}*.json"):
-            retire_rolling(root, task_id, path)
+        retire_rolling(root, task_id, checkpoint_path(root, task_id, attempt))
     except Exception:
         log.debug("Working checkpoint of %s not removed", task_id, exc_info=True)
 
@@ -530,16 +530,14 @@ def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, at
         "result": answer["text"] or notice,
     }
     if origin == TERMINAL_ORIGIN_HOST_SALVAGE:
-        # The owed text is the short receipt; the full bytes the host preserved before the
-        # send are the result an ordinary store would have written, with their path.
-        from ouroboros.observability import preserved_salvage_path
+        # The registry's text is a short receipt. Only its delivery ID can bind a full draft.
+        from ouroboros.observability import salvage_for_delivery
 
-        path = preserved_salvage_path(pathlib.Path(registry_root if registry_root is not None else root), task_id)
-        try:
-            if path:
-                fields.update(terminal_salvage_path=path, result=pathlib.Path(path).read_text(encoding="utf-8"))
-        except OSError:
-            log.warning("Preserved host salvage of %s could not be read; the receipt stays the result", task_id)
+        salvage_root = pathlib.Path(registry_root if registry_root is not None else root)
+        path, text = salvage_for_delivery(salvage_root, task_id, answer["delivery_id"])
+        fields["terminal_salvage_path"] = path  # the merge must not keep an earlier answer's path
+        if path:
+            fields["result"] = text
     if answer["text"] and origin:  # the producer's stamp travels; an unstamped legacy row claims none
         fields["terminal_origin"] = origin
     from ouroboros.dialogue_provenance import is_presence_task
@@ -633,7 +631,7 @@ def attach_recovery(root: Any, task: Dict[str, Any], *, source_task_id: str, fro
     queue/snapshot publication, so a crash or refused publication here must find
     the same file and freeze the same bytes again. Only the consumer that loaded
     the frozen source removes it (``consume_recovery``); terminal cleanup removes
-    whatever is left (``discard``)."""
+    its own attempt's file (``discard``), the retirer an earlier one's."""
     from ouroboros.store import StoreBusy
 
     prior = dict(prior_task or {})
@@ -832,8 +830,9 @@ def consume_recovery(ctx: Any, handoff: Dict[str, Any]) -> None:
     from ouroboros.saved_state_retirement import retire_rolling
 
     source_task = str(handoff.get("source_task_id") or ctx.task_id)
+    rolling = str(handoff.get("source_kind") or SOURCE_WORKING) == SOURCE_WORKING
     try:
-        if str(handoff.get("source_kind") or SOURCE_WORKING) == SOURCE_WORKING:
+        if rolling:
             path = checkpoint_path(_root(ctx), source_task, int(handoff.get("from_attempt") or 0))
             retire_rolling(_root(ctx), source_task, path)
             return
@@ -843,7 +842,11 @@ def consume_recovery(ctx: Any, handoff: Dict[str, Any]) -> None:
                                                       "resume_reason": "recovered_after_stop"},
                            expected_wait_id=str(handoff["wait_id"]))
     except Exception:
-        log.warning("Recovered source of %s was not retired; terminal cleanup retries", source_task, exc_info=True)
+        if rolling:
+            log.warning("Could not retire %s's earlier rolling checkpoint after recovery; maintenance can retire it once eligible",
+                        source_task, exc_info=True)
+        else:
+            log.warning("Could not mark the recovered owner wait of %s resumed", source_task, exc_info=True)
 
 
 def close_unanswered_calls(messages: List[Dict[str, Any]], kind: str) -> List[str]:

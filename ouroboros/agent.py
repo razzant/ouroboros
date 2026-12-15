@@ -247,10 +247,10 @@ def _retire_working_checkpoint(ctx: Any, task: Dict[str, Any]) -> None:
             if (row.get("status") in _TRULY_TERMINAL_STATUSES
                     and int(row.get("task_attempt") or 0) == attempt) or live_park(
                         source_root, task_id, attempt, verify_source=True):
-                discard(root, task_id)
+                discard(root, task_id, attempt)
                 return
         if terminal_answer_receipts(root, task_id).get("state") in {"owed", "delivered"}:
-            discard(root, task_id)
+            discard(root, task_id, attempt)
     except Exception:
         log.warning("Working checkpoint retained for %s: terminal persistence unconfirmed", task_id, exc_info=True)
 

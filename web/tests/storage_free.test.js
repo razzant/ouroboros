@@ -510,7 +510,7 @@ const CONTRACT_CAUSES = ['child_result_unadopted', 'adoption_deferred', 'child_r
     'capture_unproven', 'capture_incomplete', 'retained_process_environment', 'undeclared_environment', 'producer_retained',
     'changed', 'nothing_unsaved', 'nested_repository', 'commits_unprotected', 'unproven_excluded_inputs', 'owner_keep',
     'generation_closed', 'in_use', 'run_open', 'seat_open', 'seat_busy', 'custody_unreadable', 'capture_failed', 'removal_failed',
-    'younger_than_retention', 'source_recovery_pending', 'closed_set_unrecorded', 'prior_workers_unconfirmed',
+    'younger_than_retention', 'no_call_records', 'source_recovery_pending', 'closed_set_unrecorded', 'prior_workers_unconfirmed',
     'closed_set_changed', 'child_container_changed', 'child_artifact_store_unsafe', 'child_artifact_store_unreadable',
     'owner_receipt_owed',
     'artifact_registration_unreadable', 'unlistable_directory'];
@@ -536,6 +536,23 @@ test('a saved state the queue holds is said true whether a work may load it or t
     const said = holdsPhrase({ holds: [{ class: 'lent_to_receiver', count: 2 }] }, NOW);
     assert.match(said, /^holding 2: 2 a queued or running work may still load it/);
     assert.match(said, /or the queue could not be read$/);
+});
+
+test('a saved state held without request proof implies neither absence nor a promised future check', () => {
+    // #5376: missing, unreadable or oversized history provides no proof, even if the task made many model requests.
+    for (const count of [1, 2]) {
+        const said = holdsPhrase({ holds: [{ class: 'no_call_records', count }] }, NOW);
+        assert.ok(said.startsWith(`holding ${count}: ${count} `), said);
+        assert.match(said, /\bwithout\b.*\bverified model request\b.*\btask’s records\b/);
+        assert.doesNotMatch(said, /\b(awaiting|waiting|yet|will|none)\b/);
+    }
+});
+
+test('a busy store hold does not identify which store was busy', () => {
+    // A proof read can meet contention in the call container or pack index even when the task store was readable.
+    const said = holdsPhrase({ holds: [{ class: 'store_busy', count: 2 }] }, NOW);
+    assert.match(said, /\ba store\b.*\bbusy\b/);
+    assert.doesNotMatch(said, /\b(?:task store|call container|pack index)\b/);
 });
 
 test('saved-group items the pool leaves out are counted by the saved groups, not under what cannot go', () => {
