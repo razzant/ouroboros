@@ -22,7 +22,10 @@ from ouroboros import delegate_custody as custody
 from ouroboros import remote_retirement, remote_workspace
 from ouroboros.artifacts import immutable_artifact_name
 from ouroboros.delegate_start_instructions import FOLDER_RESULTS
-from tests._investigation_consumer import _consumer, _folderless, _scratch_files
+from tests._investigation_consumer import (
+    FUTURE_REPORT, SAMPLE_MARKER, _assert_unstaged_refusal, _consumer, _folderless, _sample_inputs, _scratch_files,
+    _task_input,
+)
 
 REF = {"kind": "remote", "connection": "vps", "ssh_host": "ouroboros@vps", "engine_home": "/srv/claudexor",
        "store": "store-1", "principal": "uid=501", "remote_root": "/srv"}
@@ -256,6 +259,24 @@ def test_a_readonly_helper_keeps_its_in_place_scope(tmp_path, monkeypatch):
     assert "execution" not in posted and posted["access"] == "readonly"
     assert "The engine makes its own private copy" not in posted["instructions"]  # the staged readonly copy, as before
     assert "printf '%s\\n' directory" not in sent["scripts"][0]
+
+
+def test_explicit_ask_on_a_writer_row_sends_selected_files_as_readonly(tmp_path, monkeypatch):
+    scratch, metadata = _sample_inputs(tmp_path)
+    originals = _scratch_files(scratch)
+    _, engine, start, sent = _remote(tmp_path, monkeypatch, "workspace_write", metadata=metadata)
+    wanted = (SAMPLE_MARKER, "notes.txt")
+
+    result = start(mode="ask", directory_strategy="direct", scope_paths=[], input_files=[_task_input(path) for path in wanted])
+
+    assert result["status"] == "started", result
+    [request] = engine.starts
+    assert (request["access"], request["mode"]) == ("readonly", "ask")
+    assert "execution" not in request and "DIRECTORY COPY" not in request["instructions"]
+    manifest = json.loads(sent["files"]["work/inputs.json"])
+    assert {row["selected_path"]: sent["files"][f"work/{row['local']}"] for row in manifest} == {
+        path: originals[str(Path(path))] for path in wanted}
+    assert _scratch_files(scratch) == originals
 
 
 def test_a_changed_or_foreign_copy_on_the_host_is_never_reused(tmp_path, monkeypatch):
@@ -3030,6 +3051,23 @@ def _files_card(detail, shown):
 
 
 @pytest.mark.parametrize("engine_at", ["here", "remote"])
+def test_a_folderless_copy_refuses_an_original_folder_before_staging(tmp_path, monkeypatch, engine_at):
+    scratch, metadata = _sample_inputs(tmp_path)
+    originals = _scratch_files(scratch)
+    if engine_at == "remote":
+        ctx, engine, start, sent = _remote(tmp_path, monkeypatch, "workspace_write", metadata=metadata)
+    else:
+        ctx, engine, start = _consumer(tmp_path, monkeypatch, "workspace_write", metadata=metadata)
+    assert ctx.active_repo_dir() == scratch
+
+    result = start(directory_strategy="copy", scope_paths=["sample-folder"], input_files=[_task_input("notes.txt")])
+
+    _assert_unstaged_refusal(result, scratch, originals, engine, "sample-folder")
+    if engine_at == "remote":
+        assert not sent["scripts"] and not sent["posted"]
+
+
+@pytest.mark.parametrize("engine_at", ["here", "remote"])
 def test_a_scope_narrower_than_the_copy_still_carries_its_explicit_selection(tmp_path, monkeypatch, engine_at):
     """``scope_paths`` naming only a future report still gives the engine the files the start selected:
     ``inputs.json`` and ``inputs/selected`` join the scope's own selectors, on this computer's engine and on another
@@ -3037,24 +3075,58 @@ def test_a_scope_narrower_than_the_copy_still_carries_its_explicit_selection(tmp
     travels."""
     from ouroboros.delegate_readonly_inputs import ADDRESS_HEX, SELECTED_DIR
 
-    scratch, metadata = _folderless(tmp_path)
+    scratch, metadata = _sample_inputs(tmp_path)
+    originals = _scratch_files(scratch)
     if engine_at == "remote":
         ctx, engine, start, sent = _remote(tmp_path, monkeypatch, "workspace_write", metadata=metadata)
     else:
         ctx, engine, start = _consumer(tmp_path, monkeypatch, "workspace_write", metadata=metadata)
-    result = start(input_files=_table(ctx), scope_paths=["out/report.md"])
+    paths = (SAMPLE_MARKER, "notes.txt")
+    result = start(input_files=[_task_input(path) for path in paths], scope_paths=[FUTURE_REPORT])
     assert result["status"] == "started", result
-    execution = engine.starts[-1]["execution"]
-    assert execution["scopePaths"] == ["out/report.md", "inputs.json", SELECTED_DIR], execution
+    [request] = engine.starts
+    assert request["execution"]["scopePaths"] == [FUTURE_REPORT, "inputs.json", SELECTED_DIR]
     staged = Path(custody.replay(ctx.drive_root)[result["run_id"]].resource_ref["source_root"])
     custody._CUSTODY.clear()
-    address = f"{SELECTED_DIR}/{sha256(TABLE).hexdigest()[:ADDRESS_HEX]}/table.csv"
-    assert (staged / address).read_bytes() == TABLE and (staged / "inputs.json").is_file()
-    assert "inputs.json maps the selected files" in engine.starts[-1]["instructions"]  # the copy holds it
+    manifest_bytes = (staged / "inputs.json").read_bytes()
+    selected = {row["selected_path"]: row["local"] for row in json.loads(manifest_bytes)}
+    assert set(selected) == set(paths)
+    expected = {selected[path]: originals[str(Path(path))] for path in paths}
+    for source, address in selected.items():
+        digest = sha256(originals[str(Path(source))]).hexdigest()[:ADDRESS_HEX]
+        assert address == f"{SELECTED_DIR}/{digest}/{Path(source).name}"
+    assert {path: (staged / path).read_bytes() for path in expected} == expected
+    assert "inputs.json maps the selected files" in request["instructions"]
+    assert "scope_paths selects from staged inputs" in request["instructions"]
+    assert (scratch / FUTURE_REPORT).parent.is_dir() and _scratch_files(scratch) == originals
     if engine_at == "remote":
-        work = {name for name in sent["files"] if name.startswith("work/")}
-        assert sent["files"][f"work/{address}"] == TABLE and "work/inputs.json" in work, work
-        assert all(name == "work/inputs.json" or name.startswith(f"work/{SELECTED_DIR}/") for name in work), work
+        assert {name: body for name, body in sent["files"].items() if name.startswith("work/")} == {
+            "work/inputs.json": manifest_bytes, **{f"work/{path}": body for path, body in expected.items()}}
+
+
+def test_a_continuation_tells_the_reader_that_its_scope_leaves_out_automatic_inputs(tmp_path, monkeypatch):
+    from ouroboros.delegate_readonly_inputs import SCOPED_OUT
+
+    scratch, metadata = _folderless(tmp_path)
+    ctx, engine, start, sent = _remote(tmp_path, monkeypatch, "workspace_write", metadata=metadata)
+    first = start()
+    assert first["status"] == "started", first
+    assert "work/inputs.json" in sent["files"] and SCOPED_OUT not in engine.starts[0]["instructions"]
+    assert custody.emit(ctx.drive_root, custody.SETTLED, {"run_id": first["run_id"], "state": "succeeded"})
+    custody._CUSTODY.clear()
+    sent["files"].clear()
+
+    direction = "Write only the follow-up report."
+    second = start(continue_from=first["run_id"], scope_paths=[FUTURE_REPORT], prompt=direction)
+
+    assert second["status"] == "started", second
+    _, request = engine.starts
+    assert request["continueFrom"] == first["run_id"]
+    assert request["execution"]["scopePaths"] == [FUTURE_REPORT]
+    assert SCOPED_OUT in request["instructions"] and SCOPED_OUT.strip() in request["prompt"]
+    assert direction in request["prompt"]
+    assert not [name for name in sent["files"] if name.startswith("work/")], sent["files"].keys()
+    assert (scratch / "notes.txt").read_bytes() == b"own notes\n"
 
 
 @pytest.mark.parametrize("scope", [None, ["out/report.md"], ["./out/report.md", "."]], ids=["whole", "part", "both"])
