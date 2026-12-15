@@ -929,6 +929,7 @@ def start_service(
                 purpose=f"workspace_service:{name}", scope="session" if record.keep_alive else "task",
                 owner_task_id=record.task_id, on_spawn=publish_process, cwd=str(host_cwd),
                 stdout=log_fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, scope_marker=record.scope_marker,
+                survive_worker=record.keep_alive,
                 # Host interpreter overlay applies only to the local executor; the scope
                 # marker (or its shedding) is the last word, after every overlay.
                 env={**scoped_child_env(overlay_env(overlay_env(base_env, env_overlay), env), scope_target),

@@ -205,6 +205,7 @@ def spawn_supervised(
     new_process_group: bool = True,
     on_spawn: Any = None,
     scope_marker: str = "",
+    survive_worker: bool = False,
     **popen_kwargs: Any,
 ) -> subprocess.Popen:
     """Popen + durable custody record (the single supervised chokepoint).
@@ -224,6 +225,12 @@ def spawn_supervised(
         merged = dict(subprocess_new_group_kwargs())
         merged.update(popen_kwargs)
         popen_kwargs = merged
+    from ouroboros import platform_layer
+
+    if platform_layer._inside_windows_worker_job and (survive_worker or scope == "daemon"):
+        # Installation-owned children keep their separate ledger custody.
+        flags = platform_layer.merge_hidden_kwargs(subprocess_new_group_kwargs(breakaway_from_job=True))
+        popen_kwargs["creationflags"] = popen_kwargs.get("creationflags", 0) | flags["creationflags"]
     from ouroboros.owner_pause import operation_start
 
     from ouroboros.tool_custody import external_handoff

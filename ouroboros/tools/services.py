@@ -817,6 +817,7 @@ def _start_service(
                 overlay_env(apply_env_path_prepend(service_base_env, active_node_resolution(ctx)), env), scope_target),
                 scope_marker: SCOPE_VALUE},
             scope_marker=scope_marker,
+            survive_worker=keep_alive,
         )
         log_fh.close()
     except OwnerPauseRefused as exc:

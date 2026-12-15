@@ -1412,9 +1412,11 @@ def _spare_rows_for_stop(lanes: Optional[frozenset], doomed: List[Worker],
 
 def _tear_down_slots(doomed: List[Worker]) -> None:
     """Kill, join and close the doomed slots' processes (an inline executor's pseudo-slot: a cooperative stop)."""
+    from supervisor.worker_pool_lifecycle import kill_owned_worker
+
     for w in doomed:
         if w.proc.pid:
-            kill_worker_tree(w.proc.pid)
+            kill_owned_worker(w.proc)
         elif w.proc.is_alive():
             w.proc.terminate()
     for w in doomed:
@@ -1427,11 +1429,13 @@ def _tear_down_slots(doomed: List[Worker]) -> None:
 
 def _confirm_dead_slots(doomed: List[Worker]) -> tuple:
     """Under Q: the pids confirmed dead (their consumers retired) and those whose death is unconfirmed."""
+    from supervisor.worker_pool_lifecycle import worker_tree_exited
+
     dead_pids: set[int] = set()
     unconfirmed_pids: list[int] = []
     for w in doomed:
         try:
-            if w.proc.pid and not w.proc.is_alive():
+            if w.proc.pid and worker_tree_exited(w.proc):
                 dead_pids.add(int(w.proc.pid))
                 from supervisor.worker_health import retire_confirmed_worker_consumers
                 retire_confirmed_worker_consumers(w, RUNNING.get(w.busy_task_id))

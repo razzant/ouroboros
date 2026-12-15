@@ -89,7 +89,7 @@ def test_only_a_preparatory_start_tells_its_child_to_warm_its_code():
     assert len(started[1]["args"]) == 8 and started[1]["kwargs"] == {"preload_base": "b" * 40}
 
 
-def _policy_entry(*args):
+def _policy_entry(*args, **kwargs):
     """The real ``worker_main`` in a real child with only the agent replaced: its task reports the child's policy."""
     from ouroboros import agent, extension_loader
     from supervisor.worker_process import worker_main
@@ -101,7 +101,7 @@ def _policy_entry(*args):
 
     agent.make_agent = lambda **_: PolicyAgent()
     extension_loader.reload_all = lambda *_a, **_k: None
-    worker_main(*args)
+    worker_main(*args, **kwargs)
 
 
 @pytest.mark.parametrize("method", ["spawn", "forkserver"])
