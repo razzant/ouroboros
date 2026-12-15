@@ -1365,16 +1365,22 @@ def test_a_rooms_open_sheets_soften_with_the_rest_and_the_room_still_takes_the_f
     is at full strength."""
     page = _desk(shell_ui)
     facts = {"engine": shell_ui["engine"]}
-    held = """async ([x, y, sheet]) => { const at = document.elementFromPoint(x, y), transfer = new DataTransfer();
+    held = """async ([x, y, sheet, softened]) => { const at = document.elementFromPoint(x, y), transfer = new DataTransfer();
         transfer.items.add(new File(['dropped'], 'dropped.txt', { type: 'text/plain' }));
         const fire = (type) => at.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer, clientX: x, clientY: y }));
-        const rest = (%s)(sheet);
+        const read = () => (%s)(sheet), rest = read();
         fire('dragenter'); fire('dragover');
         await new Promise((resolve) => setTimeout(resolve, 400));
-        const during = (%s)(sheet), lit = [...document.querySelectorAll('.drag-active')].map((area) => area.id);
+        // The sheet stays opaque. Its contents can still be fading on a slow frame.
+        let during = read();
+        for (const until = performance.now() + 5000; performance.now() < until && during?.holds.some(v => v !== softened);) {
+            await new Promise(requestAnimationFrame);
+            during = read();
+        }
+        const lit = [...document.querySelectorAll('.drag-active')].map((area) => area.id);
         fire('drop');
         return { rest, during, lit, receives_after: document.documentElement.dataset.fileDrop || null,
-            staged: document.querySelectorAll('#page-chat .attach-badge').length }; }""" % (SHEET, SHEET)
+            staged: document.querySelectorAll('#page-chat .attach-badge').length }; }""" % SHEET
     try:
         sidebar = page.evaluate(MIDDLE, "#primary-sidebar")
         # Open, its fade run.
@@ -1382,12 +1388,12 @@ def test_a_rooms_open_sheets_soften_with_the_rest_and_the_room_still_takes_the_f
         page.click("#chat-model-mode .chat-model-head")
         page.wait_for_function(opened, arg=".ui-popup.model-sheet")
         facts["modal"] = page.evaluate("() => document.querySelectorAll('dialog[open], [aria-modal=\"true\"]').length")
-        facts["model"] = page.evaluate(held, [*sidebar, ".ui-popup.model-sheet"])
+        facts["model"] = page.evaluate(held, [*sidebar, ".ui-popup.model-sheet", SOFTENED])
         page.keyboard.press("Escape")
         page.wait_for_selector(".ui-popup.model-sheet", state="detached")
         page.click("#page-chat #chat-plus")
         page.wait_for_function(opened, arg=".chat-plus-menu")
-        facts["plus"] = page.evaluate(held, [*sidebar, ".chat-plus-menu"])
+        facts["plus"] = page.evaluate(held, [*sidebar, ".chat-plus-menu", SOFTENED])
     finally:
         record(f"window-drop-open-sheets-{shell_ui['engine']}", facts)
         page.close()
