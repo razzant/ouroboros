@@ -547,21 +547,47 @@ def _upload(page, files, count):
                            arg=count, timeout=30_000)
 
 
+def _append_photo_history(page, feed, name):
+    """These live rows belong to this page's socket, not the stored history or another context."""
+    words = [f"Following conversation {i}" for i in range(24)]
+    page.wait_for_function("() => window.__testSockets?.some(s => s.readyState === WebSocket.OPEN)")
+    page.evaluate("""frames => {
+        const socket = window.__testSockets.find(s => s.readyState === WebSocket.OPEN);
+        for (const frame of frames) socket.dispatchEvent(new MessageEvent('message', {data: JSON.stringify(frame)}));
+    }""", [{"type": "chat", "role": "assistant", "chat_id": 1, "content": word,
+               "ts": f"2099-01-01T00:00:{i:02d}Z"} for i, word in enumerate(words)])
+    page.wait_for_function("""([feed, name, words]) => {
+        const root = document.querySelector(feed);
+        const photo = [...root.querySelectorAll('.chat-gallery-item img')].find(img => img.alt === name)?.closest('.chat-bubble.user');
+        const after = new Set([...root.querySelectorAll('.chat-bubble.assistant .message')]
+            .filter(node => photo?.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING)
+            .map(node => node.textContent.trim()));
+        return words.every(word => after.has(word));
+    }""", arg=[feed, name, words])
+
+
 def _hidden_above(page, opener, offset, feed="#chat-messages"):
     """Scroll the feed so ``offset`` px of the opener lie above the feed's top edge, and return a
-    point on its visible part that hit-tests to it (the press the owner makes)."""
+    point on its visible part that hit-tests to it (the press the owner makes). The room is laid out
+    first and moved by the owner's own gesture, as in `_half_visible`: a bare scroll leaves it
+    following its newest row, and its next reflow puts it back there (#4613)."""
+    page.wait_for_function("feed => [...document.querySelectorAll(feed + ' img')].every((img) => img.complete)", arg=feed)
+    _feed_scroll(page, feed)
     opener.evaluate("""(node, [feed, offset]) => {
         const root = document.querySelector(feed);
-        root.scrollTop += node.getBoundingClientRect().top - root.getBoundingClientRect().top + offset;
+        const by = node.getBoundingClientRect().top - root.getBoundingClientRect().top + offset;
+        root.dispatchEvent(new WheelEvent('wheel', {deltaY: Math.sign(by) || -1}));
+        root.scrollTop += by;
     }""", [feed, offset])
     _feed_scroll(page, feed)
     facts = opener.evaluate("""(node, feed) => {
-        const box = node.getBoundingClientRect(), view = document.querySelector(feed).getBoundingClientRect();
+        const root = document.querySelector(feed), box = node.getBoundingClientRect(), view = root.getBoundingClientRect();
         const x = box.left + box.width / 2, top = Math.max(box.top, view.top), bottom = Math.min(box.bottom, view.bottom);
         const ys = [(top + bottom) / 2];
         for (let y = top + 4; y < bottom - 4; y += 8) ys.push(y);
         const y = ys.find((value) => node.contains(document.elementFromPoint(x, value)));
-        return { hidden: view.top - box.top, height: box.height, top: box.top, point: y === undefined ? null : [x, y] };
+        return { hidden: view.top - box.top, height: box.height, top: box.top, point: y === undefined ? null : [x, y],
+                 fromEnd: root.scrollHeight - root.clientHeight - root.scrollTop };
     }""", feed)
     assert abs(facts["hidden"] - offset) <= 1 and facts["point"], f"the fixture must hide {offset}px of the opener: {facts}"
     return facts
@@ -572,6 +598,46 @@ FOCUSED_TRIGGER = """() => {
     return node?.matches('.chat-photo-actions summary') ? node.closest('.chat-gallery-item').querySelector('img').alt : null;
 }"""
 
+TAP_PLACE = """(trigger, feed) => {
+    const root = document.querySelector(feed), view = root.getBoundingClientRect();
+    const box = trigger.getBoundingClientRect(), photo = trigger.closest('.chat-gallery-item').getBoundingClientRect();
+    return {scroll: root.scrollTop, fromEnd: root.scrollHeight - root.clientHeight - root.scrollTop,
+        photo: [photo.left - view.left, photo.top - view.top], box: [box.left, box.top, box.width, box.height]}; }"""
+# One tap on a photo's •••: keep its live menu before it moves into body (a closed menu's inert picture also
+# matches `:not([hidden])`). Record every toggle of this menu and the place at the one trusted click on this trigger.
+TAP_ARM = f"""(trigger, feed) => {{ const menu = trigger.closest('details').querySelector('.chat-photo-menu');
+    const tap = window.__tap = {{clicks: [], hidden: [menu.hidden]}};
+    document.addEventListener('click', event => {{
+        if (trigger.contains(event.target)) tap.clicks.push({{...({TAP_PLACE})(trigger, feed), trusted: event.isTrusted}});
+    }}, true);
+    new MutationObserver(records => {{
+        for (const hidden of [...records.slice(1).map(record => record.oldValue !== null), menu.hidden]) {{
+            if (tap.hidden.at(-1) !== hidden) tap.hidden.push(hidden);
+        }}
+    }}).observe(menu, {{attributes: true, attributeOldValue: true, attributeFilter: ['hidden']}});
+    return menu; }}"""
+# Unlike a bare scroll, the upward gesture tells the room to stop following. Capture its result in the same task.
+TAP_POSITION = f"""(trigger, feed) => {{
+    const root = document.querySelector(feed), view = root.getBoundingClientRect();
+    const photo = trigger.closest('.chat-gallery-item').getBoundingClientRect();
+    const delta = (photo.top + photo.bottom - view.top - view.bottom) / 2;
+    root.dispatchEvent(new WheelEvent('wheel', {{deltaY: delta}}));
+    root.scrollTop += delta;
+    return {{...({TAP_PLACE})(trigger, feed), delta}}; }}"""
+TAP_STILL = f"""([trigger, feed]) => {{
+    if (!trigger.isConnected) return false;
+    const place = ({TAP_PLACE})(trigger, feed), tap = window.__tap;
+    const [x, y, w, h] = place.box, now = JSON.stringify(place);
+    if (place.fromEnd <= 48) tap.firstNearEnd ??= place;
+    tap.still = now === tap.last ? (tap.still || 0) + 1 : 0;
+    tap.last = now;
+    return tap.still >= 10 && trigger.contains(document.elementFromPoint(x + w / 2, y + h / 2)) && place; }}"""
+
+
+def _assert_tap_place(start, place):
+    assert place["fromEnd"] > 48 and abs(place["scroll"] - start["scroll"]) <= 1, (start, place)
+    assert all(abs(point - original) <= 1 for point, original in zip(place["photo"], start["photo"])), (start, place)
+
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_owner_files_and_photos_read_in_place_with_a_head_that_wraps(direct_server_with_data, tmp_path, engine):  # noqa: F811
@@ -581,6 +647,7 @@ def test_owner_files_and_photos_read_in_place_with_a_head_that_wraps(direct_serv
     owner's 320px photo partly above the feed's top edge opens from a press on its visible part
     and Escape and Close leave the conversation where it was. A tiny photo, whose `•••`
     covers its centre, views from that menu by pointer, keyboard and touch."""
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
     from playwright.sync_api import sync_playwright
 
     url = direct_server_with_data["url"]
@@ -599,12 +666,8 @@ def test_owner_files_and_photos_read_in_place_with_a_head_that_wraps(direct_serv
             _upload(page, [{"name": LONG_MD, "mimeType": "text/markdown", "buffer": OWNER_MD.encode()},
                            {"name": LONG_TXT, "mimeType": "text/plain", "buffer": b"first\tline\nsecond line\n"}], 2)
             _upload(page, [{"name": TINY, "mimeType": "image/png", "buffer": _png(8, 8, cell=2)}], 3)
-            page.evaluate("""frames => {
-                const socket = window.__testSockets.find(s => s.readyState === WebSocket.OPEN);
-                for (const frame of frames) socket.dispatchEvent(new MessageEvent('message', {data: JSON.stringify(frame)}));
-            }""", [{"type": "chat", "role": "assistant", "chat_id": 1, "content": f"Following conversation {i}",
-                    "ts": f"2099-01-01T00:00:{i:02d}Z"} for i in range(24)])
             feed = "#chat-messages"
+            _append_photo_history(page, feed, TINY)
             cards = page.locator(f"{feed} .chat-bubble.user.has-attachments .chat-file-card")
             md, txt = cards.filter(has_text=LONG_MD), cards.filter(has_text=LONG_TXT)
             assert [md.locator(".chat-file-more").inner_text(), txt.locator(".chat-file-more").inner_text()] == ["Read", "Read"]
@@ -713,6 +776,7 @@ def test_owner_files_and_photos_read_in_place_with_a_head_that_wraps(direct_serv
             phone = browser.new_context(viewport=NARROW, has_touch=True, is_mobile=engine == "chromium", color_scheme="light")
             try:
                 touch = phone.new_page()
+                touch.add_init_script(f"({_CAPTURE_TEST_SOCKET})()")
                 touch.add_init_script(f"({OPEN_RECORDER})()")
                 touch.goto(url, wait_until="domcontentloaded")
                 item = touch.locator(f'{feed} .chat-gallery-item:has(img[alt="{TINY}"])')
@@ -721,17 +785,44 @@ def test_owner_files_and_photos_read_in_place_with_a_head_that_wraps(direct_serv
                 # photos loads (chat.js reflows on an image's load while the room follows its newest message): the
                 # place is taken after that, or a photo that loads late moves the ••• under its open menu, which closes.
                 touch.wait_for_selector(f'{feed}[data-history-hydrated="true"]', state="attached")
+                _append_photo_history(touch, feed, TINY)
                 touch.wait_for_function("feed => [...document.querySelectorAll(feed + ' img')].every((img) => img.complete)", arg=feed)
-                _feed_scroll(touch)
-                # The owner reads back to the photo with their own gesture, as a swipe does: following ends, so a reflow
-                # while the preview opens or closes no longer lays the room out at its newest message again.
-                touch.locator(feed).evaluate("n => n.dispatchEvent(new WheelEvent('wheel', {deltaY: -1}))")
-                item.evaluate("el => el.scrollIntoView({ block: 'center' })")
                 item.locator("img").evaluate("img => img.decode()")
-                before = _feed_scroll(touch)
-                item.locator(".chat-photo-actions summary").tap()
-                touch.locator('.chat-photo-menu:not([hidden]) [data-photo-action="view"]').tap()
+                _feed_scroll(touch)
+                # One tap on a ••• that holds still (#4613), then View on that photo's own live menu: a menu that closes
+                # under the finger fails here, with no second tap and no reopening.
+                trigger = item.locator(".chat-photo-actions summary").element_handle()
+                menu = trigger.evaluate_handle(TAP_ARM, feed).as_element()
+                before = record[f"{engine}-touch-gesture"] = trigger.evaluate(TAP_POSITION, feed)
+                assert before["delta"] < -1 and before["fromEnd"] > 48, ("the photo must be read back from the latest", before)
+                try:
+                    still = touch.wait_for_function(TAP_STILL, arg=[trigger, feed], polling="raf",
+                                                    timeout=10_000).json_value()
+                except PlaywrightTimeout:
+                    raise AssertionError(f"the ••• never held still under the point a tap presses: {touch.evaluate('() => window.__tap')}") from None
+                record[f"{engine}-touch-at-rest"] = still
+                _assert_tap_place(before, still)
+                # Tap the exact point we measured; a locator tap could scroll and re-aim after the hit-test.
+                x, y, w, h = still["box"]
+                try:
+                    touch.touchscreen.tap(x + w / 2, y + h / 2)
+                    view = menu.wait_for_selector('[data-photo-action="view"]', state="visible", timeout=10_000)
+                    menu_place = record[f"{engine}-touch-menu-place"] = trigger.evaluate(TAP_PLACE, feed)
+                    _assert_tap_place(before, menu_place)
+                    view.tap(timeout=10_000)
+                except PlaywrightTimeout:
+                    record[f"{engine}-touch-menu"] = touch.evaluate("() => window.__tap")
+                    raise AssertionError(f"one tap on the •••, then View on its open menu: {record[f'{engine}-touch-menu']}") from None
+                touch.locator('dialog.document-reader[open]').wait_for(state="attached")
+                reader_place = record[f"{engine}-touch-reader-place"] = trigger.evaluate(TAP_PLACE, feed)
+                _assert_tap_place(before, reader_place)
                 touch.wait_for_function("() => document.querySelector('dialog.document-reader[open] .document-reader-image')?.naturalWidth > 0")
+                tap = record[f"{engine}-touch-menu"] = touch.evaluate("() => window.__tap")
+                clicks = tap["clicks"]
+                assert "firstNearEnd" not in tap, ("the feed returned to the latest message before the tap", before, tap)
+                assert len(clicks) == 1 and clicks[0]["trusted"], f"one trusted tap on the original •••: {tap}"
+                _assert_tap_place(before, clicks[0])
+                assert tap["hidden"] == [True, False, True], f"one opening followed by View closing the live menu: {tap}"
                 assert touch.evaluate(PREVIEW_STATE)["title"] == TINY
                 touch.locator('dialog.document-reader .document-reader-body').tap()
                 assert touch.locator('dialog.document-reader .document-reader-head').get_attribute('hidden') == ''
@@ -743,7 +834,9 @@ def test_owner_files_and_photos_read_in_place_with_a_head_that_wraps(direct_serv
                 touch.screenshot(path=str(evidence / f"{engine}-390-light-touch-tiny-view.png"))
                 touch.locator('dialog.document-reader [data-reader-action="close"]').tap()
                 touch.locator("dialog.document-reader").wait_for(state="detached")
-                assert abs(_feed_scroll(touch) - before) <= 1
+                _feed_scroll(touch)
+                returned = record[f"{engine}-touch-return"] = trigger.evaluate(TAP_PLACE, feed)
+                _assert_tap_place(before, returned)
             finally:
                 phone.close()
 

@@ -567,11 +567,12 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
     };
     const saveRoomEffort = async range => readback(await saveEffortRange(scoped(range)));
     const capsules = [];
+    let prefixInk;
     // Measure the settled, closed row synchronously: keep names while it fits, else rings and
     // values. If long translated values still wrap, cap the widest with an ellipsis; accessible
     // names and open strips keep full words. The closed names never flicker between fits. Contributed chips
-    // (composer_chips.js) take only the room the capsules leave, and the floating scroll-to-latest button sits
-    // in the row's reserved end pad, so neither enters the capsule measure or flex gap.
+    // (composer_chips.js) take only the room the capsules leave. Latest is out of flow; count only the end
+    // padding the row actually reserves for it.
     const isRowSlot = (kid) => !kid.hasAttribute?.('data-composer-chips')
         && !kid.classList?.contains?.('chat-scroll-bottom-btn');
     const shownKids = () => Array.from(row.children || []).filter((kid) => widthOf(kid) > 0 && isRowSlot(kid));
@@ -593,6 +594,14 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
         }
         return Math.max(0, Math.floor(cap));
     }
+    function clearFit() {
+        delete row.dataset.ownerCompact;
+        delete row.dataset.ownerGlyphs;
+        delete row.dataset.ownerTight;
+        delete row.dataset.ownerTightWords;
+        row.style.setProperty('--capsule-value-cap', '');
+        row.style.setProperty('--capsule-computer-cap', '');
+    }
     function fitNames() {
         if (destroyed || !row?.dataset || capsules.some((capsule) => !capsule.isSettled())) return;
         // Resetting a cap must reveal the full value at once, not the old width or margin mid-transition.
@@ -605,10 +614,7 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
         }
     }
     function measureNames() {
-        delete row.dataset.ownerCompact;
-        delete row.dataset.ownerGlyphs;
-        delete row.dataset.ownerTight;
-        row.style.setProperty('--capsule-value-cap', '');
+        clearFit();
         capsules.forEach((capsule) => { delete capsule.el.dataset.nameFit; capsule.measureName(); });
         if (!wraps()) return;
         // Names give way one at a time, the longest first, so two capsules of one value keep the words that tell them
@@ -619,41 +625,77 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
             if (!wraps()) return;
         }
         row.dataset.ownerCompact = 'true';
-        const rowStyle = win?.getComputedStyle?.(row);
-        const room = widthOf(row) - px(rowStyle?.paddingLeft) - px(rowStyle?.paddingRight);
-        if (!(room > 0) || !wraps()) return;  // not laid out (the unit-test DOM), or the line holds
-        // A capsule wider than the line is held to it (max-width): its own content's width is what must give way.
-        const natural = (kid) => Math.max(widthOf(kid), Number(kid.scrollWidth) || 0);
+        const rowStyle = () => win?.getComputedStyle?.(row);
+        const room = (style) => widthOf(row) - px(style?.paddingLeft) - px(style?.paddingRight);
+        if (!(room(rowStyle()) > 0) || !wraps()) return;  // not laid out, or the line holds
+        // A capsule wider than the line is held to it. Measure its unshrunk head and frame, not scrollWidth
+        // (which can count its invisible touch reach and omit the frame).
+        const natural = (kid) => {
+            const head = widthOf(kid.querySelector('.chat-capsule-head'));
+            const style = win?.getComputedStyle?.(kid);
+            return Math.max(widthOf(kid), head + px(style?.borderLeftWidth) + px(style?.borderRightWidth))
+                + Math.min(0, px(style?.marginInlineStart));  // a packed join gives back its gap; auto margins give no space
+        };
         // A gap stands between every child the row lays out, an empty one included; the chips' slot, empty or not, gives
         // the row its gap back (style.css: its negative start margin), and the absolute scroll button takes no flex gap.
         const laidOut = () => Array.from(row.children || []).filter((kid) => (kid.getClientRects?.().length ?? 1) > 0
             && isRowSlot(kid)).length;
-        const over = () => shownKids().reduce((sum, kid) => sum + natural(kid), 0)
-            + px(rowStyle?.columnGap) * Math.max(0, laidOut() - 1) - room + 1;  // 1 px of slack
-        const valueWidth = (capsule) => widthOf(capsule.el.querySelector('.chat-capsule-value'));
-        let cap = waterLevel(capsules.map(valueWidth), over());
-        // The model keeps its value (owner 10.11, «10. A»): where the cap would cut it, Subagents, Context and Effort
-        // fold to their glyphs first. Their touch spacing yields before the model's own value is cut.
+        const over = () => {
+            const style = rowStyle();
+            return shownKids().reduce((sum, kid) => sum + natural(kid), 0)
+                + px(style?.columnGap) * Math.max(0, laidOut() - 1) - room(style) + 1;  // 1 px of slack
+        };
         const model = capsules.find((capsule) => capsule.kind === 'model');
-        if (model && cap < valueWidth(model)) {
+        const value = (capsule) => capsule?.el.querySelector('.chat-capsule-value');
+        const modelWordNodes = [value(model), model?.el.querySelector('.chat-capsule-tier')]
+            .filter((word) => word && !word.hidden);
+        const modelWords = modelWordNodes.map(widthOf);
+        const computerWord = model?.el.querySelector('.computer-mark-name');
+        const computer = widthOf(computerWord);
+        const modelWidths = [...modelWords, computer];
+        let cap = waterLevel([...capsules.filter((item) => item !== model).map((item) => widthOf(value(item))), ...modelWidths], over());
+        // Before the cap reaches the closed model and its suffixes, fold the other capsules to glyphs
+        // (owner 10.11, «10. A»), then give up their extra touch spacing. Separators and glyphs do not take a cap.
+        if (model && cap < Math.max(...modelWidths)) {
             row.dataset.ownerGlyphs = 'true';
             if (!wraps()) return;
             row.dataset.ownerTight = 'true';
             if (!wraps()) return;
-            cap = waterLevel([valueWidth(model)], over());
+            // Give each word room for its prefix and ellipsis (or the whole short word), then let the
+            // destination give up its remaining width last. If even those prefixes compete, take the
+            // spare insets before sharing the shortfall; measure the new frame, not the old reserve.
+            const prefix = Math.ceil(2 * px(win?.getComputedStyle?.(value(model))?.fontSize));
+            const textWidth = modelWidths.reduce((sum, width) => sum + width, 0);
+            const prefixSum = (floor) => modelWords.reduce((sum, width) => sum + Math.min(width, floor), 0);
+            let modelPrefix = prefix, computerPrefix = prefix;
+            let excess = over();
+            if (textWidth - excess < prefixSum(prefix) + Math.min(computer, prefix)) {
+                row.dataset.ownerTightWords = 'true';
+                excess = over();
+                // Both layouts can be this tight. The shared model/tier cap is whole pixels (waterLevel);
+                // the destination has its own fractional cap. Rounding its minimum up can needlessly
+                // send all three words back to equal shares and starve a wider initial.
+                const ink = prefixInk ??= doc.createElement('canvas').getContext?.('2d');
+                if (ink) {
+                    const first = (word) => {
+                        if (!word?.textContent) return 0;
+                        const style = win.getComputedStyle(word);
+                        ink.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+                        return ink.measureText(`${Array.from(word.textContent)[0]}…`).width;
+                    };
+                    modelPrefix = Math.ceil(Math.max(...modelWordNodes.map(first)));
+                    computerPrefix = first(computerWord);
+                }
+            }
+            const prefixes = prefixSum(modelPrefix);
+            const wordBudget = textWidth - excess;
+            const sharesPrefix = wordBudget < prefixes + Math.min(computer, computerPrefix);
+            const computerCap = sharesPrefix ? waterLevel(modelWidths, excess) : Math.min(computer, wordBudget - prefixes);
+            cap = sharesPrefix ? computerCap : waterLevel(modelWords, excess - (computer - computerCap));
+            if (computer > computerCap) row.style.setProperty('--capsule-computer-cap', `${computerCap}px`);
         }
         row.style.setProperty('--capsule-value-cap', `${cap}px`);
         row.dataset.ownerCompact = 'values';
-        // Widths read before the cut can under-say what must go (a capsule held to the line, a word beside the value):
-        // measure the cut line again and cut further until it holds, a few passes at most.
-        // Each further cut goes through none, which never interpolates: a value's width transition (style.css) between
-        // two cuts would move the line under the observer and refit it forever.
-        for (let pass = 0; pass < 3 && cap > 0 && wraps(); pass += 1) {
-            cap = Math.max(0, Math.floor(cap - Math.max(1, over())));
-            row.style.setProperty('--capsule-value-cap', '');
-            void row.offsetWidth;
-            row.style.setProperty('--capsule-value-cap', `${cap}px`);
-        }
     }
     // A capsule settled closed refits the names and asks the fold again (a short keyboard room folds the row then).
     let fold = null;
@@ -719,6 +761,9 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
             if (!values) return;
             context?.syncState(values); effort?.syncState(values); fitNames();
         },
+        // The closed line refit inside a room's own write that narrows or widens it (chat.js: its feed's lane), before
+        // that frame paints; an open or moving capsule leaves it to the observers, as fitNames always does.
+        fit: fitNames,
         hasPendingSave: () => controls.some((control) => control.hasPendingSave()),
         pendingSave: async () => (await Promise.all(controls
             .filter(control => control.hasPendingSave()).map(control => control.pendingSave()))).every(ok => ok !== false),
@@ -731,8 +776,7 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
             textObserver?.disconnect();
             for (const control of controls) control.destroy();
             fold?.destroy();
-            if (row?.dataset) { delete row.dataset.ownerCompact; delete row.dataset.ownerGlyphs; delete row.dataset.ownerTight; }
-            row?.style?.setProperty?.('--capsule-value-cap', '');
+            if (row?.dataset) clearFit();
         },
     };
 }
