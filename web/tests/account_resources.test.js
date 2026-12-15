@@ -29,6 +29,36 @@ test('unknown quota is not zero, including a missing field; explicit zero remain
     assert.match(quotaSummary(windows, target.harness, target.profile_id).label, /^0% used/);
 });
 
+test('a failed usage read quoting Google\'s refusal the row already says is not quoted again; other words stay (#793)', () => {
+    // Claudexor #793, synthetic: the row's typed refusal and the engine's absence for the same account.
+    const sentence = 'Your current account is not eligible for Antigravity, because it is not currently available in your location.';
+    const abroad = { harness: 'agy', profile_id: 'abroad', enabled: true, identity: {}, location_refusal: sentence };
+    const absence = { subject: { harness: 'agy', credential_route: 'vendor_native', subject_id: 'abroad' }, reason: 'refresh_failed', detail: sentence };
+    const payload = { ...snapshot(), quota: [], resources: [], quota_absences: [absence] };
+    assert.ok(!accountResourcesMarkup(abroad, payload).includes(sentence), 'said once, on the row');
+    assert.ok(accountResourcesMarkup({ ...abroad, location_refusal: '' }, payload).includes(sentence), 'without the typed fact it stays');
+    const other = { ...payload, quota_absences: [{ ...absence, detail: 'Usage endpoint timed out.' }] };
+    assert.ok(accountResourcesMarkup(abroad, other).includes('Usage endpoint timed out.'), 'another gap keeps its words');
+});
+
+test('a usage check\'s sign-in rejection asked before Google\'s refusal is dated as that earlier answer; a later one stands (#793)', (t) => {
+    // Claudexor #793's race, synthetic: the engine dates the rejection by its usage check's question, and the refusal
+    // by Google's own (`last_verified_at`), asked four minutes ago.
+    const now = Date.parse('2026-04-16T12:00:00Z');
+    t.mock.method(Date, 'now', () => now);
+    const asked = now - 4 * 60_000;
+    const abroad = { harness: 'agy', profile_id: 'abroad', enabled: true, identity: {}, status: { last_verified_at: new Date(asked).toISOString() },
+        location_refusal: 'Your current account is not eligible for Antigravity, because it is not currently available in your location.' };
+    const revoked = (at) => ({ ...snapshot(), quota: [], resources: [], quota_absences: [{ reason: 'auth_revoked',
+        subject: { harness: 'agy', credential_route: 'vendor_native', subject_id: 'abroad' },
+        detail: 'authentication required. Run agy to log in', observed_at: new Date(at).toISOString() }] });
+    const earlier = accountResourcesMarkup(abroad, revoked(asked - 1000));
+    assert.match(earlier, /Usage check started 4m ago, before Google&#39;s refusal: authentication required\. Run agy to log in/);
+    assert.match(earlier, /Usage not reported/);
+    const later = accountResourcesMarkup(abroad, revoked(asked + 1000));
+    assert.ok(later.includes('>authentication required. Run agy to log in<') && !later.includes('before Google'), later);
+});
+
 test('amount strings, unknown limits and independently stale balance survive the rendered disclosure', () => {
     assert.equal(resourceAmount('123456789012345678.0010', { unit: 'credits' }), '123456789012345678.0010 credits');
     assert.equal(resourceAmount('2460', { unit: 'cents', currency: 'USD' }), '2460 cents (USD)');

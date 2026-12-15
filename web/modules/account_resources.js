@@ -1,6 +1,6 @@
 // Resources are engine facts, with independent clocks. This leaf presents them, one explicit confirmation,
 // and the Accounts list's reading place (the controller below); the shared Accounts store owns all transport.
-import { accountCapabilityMarks, accountName, quotaConstraintFact, resourceCapabilitiesRead,
+import { accountCapabilityMarks, accountName, quotaConstraintFact, refusalOutdates, resourceCapabilitiesRead,
     resetRecoverable, READ_OK } from './claudexor_status_store.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { isRestoringFocus, restoreFocusWithoutReveal } from './scroll_fade.js';
@@ -129,9 +129,14 @@ function usageMarkup(row, payload, { known, lastKnown }) {
             </div>`;
         }).join('');
     }).join('');
+    // A failed read quoting Google's refusal the row already says (#793) is not quoted again under it, and a sign-in
+    // rejection asked before that refusal (`refusalOutdates`) is dated as the earlier answer it is, never a current one.
     const absences = (payload?.quota_absences || []).filter(item => item.subject?.harness === row.harness
-        && item.subject?.subject_id === row.profile_id);
-    return (html || note('Usage not reported')) + absences.map(item => note(item.detail || item.reason,
+        && item.subject?.subject_id === row.profile_id && !(row.location_refusal && item.reason === 'refresh_failed'
+            && String(item.detail || '').trim() === row.location_refusal));
+    const words = item => (refusalOutdates(row, item) ? `Usage check started ${formatRelativeAge(Date.parse(item.observed_at),
+        'just now')}, before Google's refusal: ` : '') + (item.detail || item.reason);
+    return (html || note('Usage not reported')) + absences.map(item => note(words(item),
         readingKey('absence', item.subject?.credential_route, item.reason))).join('');
 }
 
@@ -549,7 +554,13 @@ export function createAccountResourcesController({ store }) {
         noticeScroll();
         const view = box.getBoundingClientRect();
         if (anchor && !visible(anchor.node.getBoundingClientRect(), view)) anchor = null;
-        const anchors = readingAnchors(host, view).filter(node => node !== anchor?.node).map(node => snapshot(node));
+        // A row's own control the repaint drops (Sign in, #793) hands the keyboard to the row's More
+        // (harness_account_rows.js): that More then stays where it stood, even at the list's top.
+        const heir = anchor?.node.matches(CONTROL) && !anchor.node.closest('.account-resource-panel')
+            && anchor.node.closest(ROW)?.querySelector('[data-resources]');
+        const anchors = readingAnchors(host, view).filter(node => node !== anchor?.node && node !== heir)
+            .map(node => snapshot(node));
+        if (heir && heir !== anchor.node) anchors.unshift(snapshot(heir));
         if (anchor) anchors.unshift(anchor);
         // A press still held on a control inside what is being read outranks that reading place: while the same
         // control stands it stays where it is pressed, and the card or fact around it is read again from there.
