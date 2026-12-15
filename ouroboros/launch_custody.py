@@ -250,7 +250,9 @@ def retained_processes(drive_root, custody, *, matches, watch=None, checkpoint=l
     identities = {} if pc.IS_WINDOWS or not legacy else read_identities(int(row["pid"]) for row in legacy)
     shared = {"read_spared_roots": read_spared_roots} if read_spared_roots is not None else {}
     for row, state in unsettled_selection(drive_root, launches, custody, **shared):
-        found.append((owners[id(row)], int(row["pid"]), "live" if state == "live" else "pending"))
+        # An unobserved launch still holds the copy, but its old leader is not a confirmed live process.
+        pid, reason = (int(row["pid"]), "live") if state == "live" else (0, "pending")
+        found.append((owners[id(row)], pid, reason))
     for row in rows:
         if id(row) in custody.unknown or pc.custody_record_id(row) in custody.damaged:
             found.append((owners[id(row)], 0, "unreadable"))
