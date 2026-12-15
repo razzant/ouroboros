@@ -58,7 +58,9 @@ def waiting_ui(subscription_ui):
         route.fulfill(status=code, content_type="application/json", body=json.dumps(body))
 
     page.route("**/api/state", lambda route: reply(route, {
-        "sha": "browser-fixture", "supervisor_ready": True, "projects": [], "active_chat_activities": [] if status["terminal"] else [{
+        "sha": "browser-fixture", "supervisor_ready": True, "projects": [],
+        "main_attention": [], "main_attention_complete": True,
+        "active_chat_activities": [] if status["terminal"] else [{
             "activity_id": TASK, "kind": "managed_task", "chat_id": 1, "phase": "working",
             "model_waits": rows,
         }],
@@ -142,6 +144,8 @@ def waiting_ui(subscription_ui):
         else:
             row["state"] = "resolved"
             row["resolution"] = "model_switched" if command["action"] == "switch" else "retry_requested"
+        if row.get("review_operation"):
+            row["requires_owner_action"] = row["state"] == "waiting" and not row["auto_continue"]
         emit(row)
 
     ui.update(rows=rows, controls=controls, logins=logins, emit=emit, apply=apply, wait_status=status,
@@ -650,14 +654,26 @@ def test_paid_review_controls_survive_author_terminal_and_reload(waiting_ui, tmp
     ui, page = waiting_ui, waiting_ui['page']
     monkeypatch.setenv('OUROBOROS_UI_EVIDENCE_DIR', str(tmp_path))
     print(f'PAID_REVIEW_UI_EVIDENCE {tmp_path}')
-    row = ui['rows']['light-wait']
-    row.update(revision=2, role='reviewer:one', worker_slot_held=False,
+    # A paid operation owns a new wait. It cannot take over Light's existing wait ID.
+    row = {**ui['rows']['light-wait'], 'wait_id': 'review-wait'}
+    row.update(role='reviewer:one', worker_slot_held=False, requires_owner_action=False,
                model_wait_owner_id='review-operation-one',
                review_operation={'owner_id': 'review-operation-one', 'surface': 'task_acceptance',
                                  'retry_key': 'paid-panel', 'slot_id': 'one'})
+    ui['rows'][row['wait_id']] = row
+    # History can name an editor. Only the live review can confirm its current revision.
+    proofs = []
+
+    def confirm_review(route):
+        proofs.append(row['revision'])
+        proof = {'task_id': TASK, 'chat_id': 1, 'project_id': '', 'wait': row}
+        route.fulfill(json={'review_wait': proof if row['state'] == 'waiting' else None})
+
+    page.route(f'**/api/tasks/{TASK}?review_wait=review-wait', confirm_review)
     ui['emit'](row)
-    waiter = page.locator('[data-wait-id="light-wait"]')
+    waiter = page.locator('[data-wait-id="review-wait"]')
     waiter.locator('[data-wait-role]').filter(has_text='Reviewer').wait_for()
+    assert page.locator('[data-wait-id="light-wait"] [data-wait-role]').inner_text() == 'Light'
     capture(page, 'paid-review-before-author-terminal')
     terminal = {'type': 'task_done', 'task_id': TASK, 'status': 'completed',
                 'artifact_status': 'ready', 'ts': '2026-09-06T22:02:00Z'}
@@ -667,12 +683,13 @@ def test_paid_review_controls_survive_author_terminal_and_reload(waiting_ui, tmp
     card = page.locator(f'.chat-live-card[data-task-id="{TASK}"][data-finished="1"]')
     card.wait_for()
     assert waiter.is_visible(), 'paid review outlives the terminal author'
-    assert page.locator('[data-wait-id="main-wait"]').count() == 0
+    assert page.locator('[data-wait-id="main-wait"], [data-wait-id="light-wait"]').count() == 0
     assert _chip_look(card) == {'tone': 'ok', 'shape': 'dot', 'hue': 'ok', 'animation': 'none'}
     waiter.locator('[data-wait-auto]').uncheck()
     waiter.locator('[data-wait-notice]').filter(has_text='Request accepted').wait_for()
-    assert ui['controls'][-1]['decision_id'] == f'model_wait:{TASK}:light-wait'
-    ui['apply']('light-wait')
+    assert ui['controls'][-1]['decision_id'] == f'model_wait:{TASK}:review-wait'
+    assert proofs[-1] == ui['controls'][-1]['revision'] == row['revision']
+    ui['apply']('review-wait')
     ui['errors'].watch(page)  # the reload may cut off the page's own reads (tests/ui_console_errors.py)
     page.reload()
     card.wait_for()
@@ -689,10 +706,11 @@ def test_paid_review_controls_survive_author_terminal_and_reload(waiting_ui, tmp
         waiter.locator('[data-wait-retry]').click()
     waiter.locator('[data-wait-notice]').filter(has_text='Request accepted').wait_for()
     assert ui['controls'][-1]['action'] == action
-    assert ui['controls'][-1]['decision_id'] == f'model_wait:{TASK}:light-wait'
+    assert ui['controls'][-1]['decision_id'] == f'model_wait:{TASK}:review-wait'
+    assert proofs[-1] == ui['controls'][-1]['revision'] == row['revision']
     if action == 'switch':
         assert ui['controls'][-1]['model'] == 'openai::replacement-reviewer'
-    ui['apply']('light-wait')
+    ui['apply']('review-wait')
     waiter.wait_for(state='detached')
     ui['emit']({**row, 'revision': 99, 'state': 'waiting'})
     assert waiter.count() == 0, 'resolved operation cannot be revived by a stale waiting row'

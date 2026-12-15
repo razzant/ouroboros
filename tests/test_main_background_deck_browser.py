@@ -1647,6 +1647,11 @@ def test_main_group_keeps_a_jump_and_the_reading_place(direct_server_with_data, 
             assert abs(after["top"] - down["top"]) <= 1.5, ("the pressed row stayed where it was drawn", down, after)
 
             if not touch:
+                def watch_moving_press(target):
+                    # The deck holds the start pose until its first frame. Observe native motion before aiming.
+                    page.evaluate(_PRESS_PROBE, target)
+                    page.wait_for_function("() => window.__running() > 0", timeout=4_000)
+
                 # 4b. The same press in real time: the button goes down on the moving row and comes up 100 ms later,
                 #     nothing paused by the test (a long opening keeps the row moving through the press). The deck holds
                 #     its motion while the button is down: the row stays under the pointer, takes one click, and the fold
@@ -1654,7 +1659,7 @@ def test_main_group_keeps_a_jump_and_the_reading_place(direct_server_with_data, 
                 page.evaluate("() => document.documentElement.style.setProperty('--motion-open', '1200ms')")
                 into_view("recent_front", 160)
                 _press(page, f'{row("recent_front")} .chat-relay-act', touch)
-                page.evaluate(_PRESS_PROBE, row("into"))
+                watch_moving_press(row("into"))
                 x, y = _point(page, row("into"), "Back to the recent group")
                 page.mouse.move(x, y)
                 page.mouse.down()
@@ -1680,9 +1685,13 @@ def test_main_group_keeps_a_jump_and_the_reading_place(direct_server_with_data, 
                     new MutationObserver(() => window.__more.toggles.push(el.getAttribute('aria-expanded')))
                         .observe(el, { attributeFilter: ['aria-expanded'] });
                     el.addEventListener('click', () => { window.__more.clicks += 1; }); }""", more)
-                assert page.evaluate("() => window.__running()") > 0, "pressed while the group moves"
+                watch_moving_press(more)
                 _press(page, more, touch)
                 still()
+                probe = page.evaluate(_PROBED, more)
+                down, up = probe["down"], probe["up"]
+                assert down and down["hit"] and down["trusted"] and down["moving"] > 0, down
+                assert up and up["held"] > 0, up
                 acted = page.evaluate("() => ({ ...window.__more, paused: window.__paused() })")
                 assert acted == {"toggles": ["true"], "clicks": 1, "paused": 0}, acted
                 page.locator(more).click()
@@ -1696,7 +1705,7 @@ def test_main_group_keeps_a_jump_and_the_reading_place(direct_server_with_data, 
                 for edge in ("drag", "lost", "cancel", "blur", "noclick"):
                     into_view("recent_front", 160)
                     _press(page, f'{row("recent_front")} .chat-relay-act', touch)
-                    page.evaluate(_PRESS_PROBE, row("into"))
+                    watch_moving_press(row("into"))
                     x, y = _point(page, row("into"), "Back to the recent group")
                     page.mouse.move(x, y)
                     page.mouse.down()
