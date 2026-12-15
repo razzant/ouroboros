@@ -11,6 +11,7 @@ import copy
 import json
 from typing import Any
 
+from ouroboros.review_history import note_read_gap
 from ouroboros.review_records import validate_author_disposition
 
 
@@ -58,6 +59,7 @@ def author_selections(drive_root: Any, task_id: str, state: dict) -> tuple[list,
                 chain.append({**value, "source_ref": ref})
                 ref = value.get("previous_author_subject") or {}
             except (OSError, KeyError, TypeError, ValueError) as exc:
+                note_read_gap(exc)
                 gaps.append({"source_ref": ref, "reason": str(exc)})
                 if ref == current_ref and validate_author_disposition(
                         selected.get("author_disposition"), subject_hash=attempt.get("fingerprint")) is not None:

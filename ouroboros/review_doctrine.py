@@ -618,7 +618,7 @@ def _when(text: Any) -> Optional[Any]:
 
 
 def concluded_records(drive_root: Any, tasks: Iterable[str], records: Dict[str, Dict[str, Any]],
-                      succeeds: Dict[str, List[str]]) -> Dict[str, Dict[str, Any]]:
+                      succeeds: Dict[str, List[str]], *, on_read_error=None) -> Dict[str, Dict[str, Any]]:
     """The work's code records whose change the data shows ended (owner 1A, 28.11), ``{record id: by what}``: a merged
     receipt naming the record (on an episode in ``tasks``, or recorded on the record by another task's merge,
     ``MERGED_UNDER_KEY``), a commit landed under it (on a private body candidate only once an adoption on those
@@ -636,7 +636,9 @@ def concluded_records(drive_root: Any, tasks: Iterable[str], records: Dict[str, 
     for task in tasks if drive_root is not None else ():
         try:
             row = load_task_result(drive_root, task) or {}
-        except Exception:  # noqa: BLE001 -- an unreadable store proves no merge or adoption
+        except Exception as exc:  # noqa: BLE001 -- an unreadable store proves no merge or adoption
+            if on_read_error is not None:
+                on_read_error(exc)
             continue
         receipts += [receipt for receipt in row.get("merge_receipts") or [] if isinstance(receipt, dict)]
         adopted.update(sha for fact in row.get("body_adoptions") or [] if isinstance(fact, dict)
