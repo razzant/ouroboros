@@ -412,12 +412,12 @@ class PixelWitness:
     def __enter__(self):
         stream = load_stream_module()
         capture = stream.capture
-        bridge = self.bridge = stream.StreamBridge()
+        bridge = self.bridge = stream.frames.StreamBridge()
         problem = bridge.load()
         assert not problem, problem
         witness = self
 
-        class Frames(stream.FrameStore):
+        class Frames(stream.frames.FrameStore):
             def accept(self, status, *, display_s=None, buffer=None, width=0, height=0, reported=None, rejected=""):
                 if buffer is None or display_s is None:
                     return self.stop is None
@@ -1043,8 +1043,9 @@ def test_a_witness_that_cannot_start_reports_where_it_was_aimed(monkeypatch):
         start(lambda value, error: box.append((value, error)))
         return (True, *box[0])
 
-    stream = SimpleNamespace(capture=SimpleNamespace(await_handler=await_handler), StreamBridge=Bridge,
-                             FrameStore=type("FrameStore", (), {"__init__": lambda self, _clock: None}))
+    stream = load_stream_module()
+    monkeypatch.setattr(stream.frames, "StreamBridge", Bridge)
+    monkeypatch.setattr(stream.capture, "await_handler", await_handler)
     monkeypatch.setattr(module, "load_stream_module", lambda: stream)
     monkeypatch.setattr(module, "display_bounds", lambda _content: {1: MAIN, 2: (1728, 0, 1920, 1080)})
     quartz = SimpleNamespace(CGMainDisplayID=lambda: 1)
