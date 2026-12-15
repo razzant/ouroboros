@@ -1,10 +1,9 @@
-// Activity dashboard subtab (P4): a single observability + minimal-control view for
-// cron/scheduled tasks, what is running/queued now, background consciousness and the services
-// tasks kept running. Controls act directly through existing APIs; each schedule button names its audited action.
+// Activity: scheduled, running and queued work, background consciousness and services kept running.
+// Controls use existing APIs; each schedule button names its audited action.
 
 import { fetchJson, isStoreMigrating, readStateJson } from './api_client.js';
 import { setInlineStatus } from './ui_helpers.js';
-import { errorWords, escapeHtmlAttr as esc } from './ui_primitives.js';
+import { errorWords, escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { fmt, tr } from './i18n.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { taskCancelPending } from './log_events.js';
@@ -30,6 +29,7 @@ import { waitForConsciousnessPosition } from './consciousness_api.js';
 import { continuedRunName as runName, verifiedRunTitle } from './task_episodes.js';
 import { patchMarkupRows } from './kept_rows.js';
 
+const esc = escapeHtml;
 const getJson = (url) => fetchJson(url, { cache: 'no-store' });
 const said = (text) => `<span data-i18n-skip>${esc(text)}</span>`;  // words a row already says in the owner's language
 
@@ -122,7 +122,7 @@ function presenceWorkName(census, taskId) {
  * the server's tail-only work supplies the ended episode, name, outcome and controls without a synthetic phase. */
 // Optional and never urgent: the neutral capsule. The button is described by its row's name, which says which task.
 function closeButtonHtml(taskId, token, nameId = '') {
-    return `<button type="button" class="btn btn-sm btn-default" data-act="close-expired" data-id="${esc(taskId)}" data-close-expired="${esc(token)}"${nameId ? ` aria-describedby="${esc(nameId)}"` : ''}>${esc(tr('task.control.close_expired', 'Close'))}</button>`;
+    return `<button type="button" class="btn btn-sm btn-default" data-act="close-expired" data-id="${esc(taskId)}" data-close-expired="${esc(token)}"${nameId ? ` aria-describedby="${esc(nameId)}"` : ''}>${escapeHtml(tr('task.control.close_expired', 'Close'))}</button>`;
 }
 
 export function liveActivityRowHtml(a, nowMs = Date.now(), slot = null, resume = false, work = null) {
