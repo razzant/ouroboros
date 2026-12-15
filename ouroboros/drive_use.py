@@ -93,13 +93,19 @@ def _load(root, task):
                     tuple(child_drive_candidates(row)))
 
 
-def _scope_stamp(path):
+def _scope_stamp(source):
+    """A filesystem path, or an importer's (drive, task id) before the store exists."""
     try:
-        info = path.lstat()
+        if isinstance(source, tuple):
+            from ouroboros.store_import import legacy_result_lstat
+
+            info = legacy_result_lstat(*source)
+        else:
+            info = source.lstat()
+            if source.name == "current.sqlite-wal" and info.st_size == 0 and stat.S_ISREG(info.st_mode):
+                return None  # an empty WAL can appear or vanish when our own connection closes
     except FileNotFoundError:
         return None
-    if path.name == "current.sqlite-wal" and info.st_size == 0 and stat.S_ISREG(info.st_mode):
-        return None  # an empty WAL can appear or vanish when our own connection closes
     return info.st_ino, info.st_dev, info.st_mode, info.st_mtime_ns, info.st_ctime_ns, info.st_size
 
 
@@ -543,7 +549,6 @@ class DriveUse:
         matching source stamps; a fresh move still observes the saved births.
         """
         from ouroboros.process_scope import task_scopes_dir
-        from ouroboros.task_results import task_result_path
 
         # A ledger row already names its owner, even for older launches
         # recorded where another member ran. A store/marker read needs its address.
@@ -561,8 +566,9 @@ class DriveUse:
         if stamps[database] is None:
             # Empty CURRENT is not proof if old task files or a store import
             # appeared since the read. Look only at these owners' addresses.
-            for path in (database.parent, *(task_result_path(drive, task, create=False) for task in sorted(owners))):
-                stamps[path] = _scope_stamp(path)
+            stamps[database.parent] = _scope_stamp(database.parent)
+            for task in sorted(owners):
+                stamps[drive, task] = _scope_stamp((drive, task))
         if any(use.scopes.setdefault(path, stamp) != stamp for path, stamp in stamps.items()):
             return PROCESS_PENDING, None
         cached = self._scope_reads.get(key)

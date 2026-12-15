@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from contextlib import nullcontext
 from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
 from ouroboros import store, store_task_cards
@@ -127,10 +128,8 @@ def signatures(root: Any, task_ids: Iterable[str], *, tree_ids: Iterable[str] = 
         sql += (" UNION " + select + "root_task_id IN (SELECT value FROM json_each(?))"
                 " UNION " + select + "parent_task_id IN (SELECT value FROM json_each(?))")
         args += (json.dumps(trees), args[0])
-    if txn is None:
-        with open_store(root, write=False) as claimed:
-            return signatures(root, ids, tree_ids=trees, txn=claimed)
-    captured = capture(txn.conn, sql, args, ("task_id", "write_seq", "updated_at"))
+    with open_store(root, write=False) if txn is None else nullcontext(txn) as reader:
+        captured = capture(reader.conn, sql, args, ("task_id", "write_seq", "updated_at"))
     return {str(task_id): (seq, updated) for task_id, seq, updated in captured.tuples()}
 
 
