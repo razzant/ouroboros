@@ -183,17 +183,50 @@ test('Activity rechecks each work control against accepted state before queue re
     await pressDuringRefresh('stop_now', ['/api/tasks/prior-two/cancel', '/api/tasks/prior-one/cancel']);
 });
 
+function setDictionary(applyPayload, payload) {
+    const dom = globalThis.document;
+    try { globalThis.document = undefined; applyPayload(payload); } finally { globalThis.document = dom; }
+}
+
+test('Activity translates reported queue clocks and suppresses time without a usable origin', async (t) => {
+    const { setup } = await import('./dashboard_dom_fixture.js');
+    const { applyPayload, currentPayload } = await import('../modules/i18n.js');
+    const previous = currentPayload();
+    let activity;
+    t.after(() => { try { activity?.destroy(); } finally { setDictionary(applyPayload, previous); } });
+    setDictionary(applyPayload, { language: 'ru', entries: {
+        'Elapsed {time}': { text: '{time} elapsed translated' },
+        'Execution time {time}': { text: '{time} execution translated' },
+        '{n} min': { text: '{n} minutes translated' },
+    } });
+    const { mount, routes, ws } = setup(t);
+    const response = (data) => ({ ok: true, status: 200, json: async () => data });
+    const rows = (entries) => Object.entries(entries).map(([id, clocks]) => ({ id, ...clocks, task: { id } }));
+    const recorded = { started_at: 1700000000, runtime_sec: 120, execution_sec: 0 };
+    routes.set('/api/tasks?queue_only=1', response({ queue: {
+        running: rows({ recorded, legacy: { runtime_sec: 120 }, missing: { started_at: 0, runtime_sec: 0, execution_sec: 600 },
+            invalid: { ...recorded, runtime_sec: null }, justStarted: { ...recorded, runtime_sec: 0 } }),
+        pending: rows({ pending: recorded }),
+    } }));
+    routes.set('/api/state', response({ bg_consciousness_enabled: false }));
+    routes.set('/api/schedules', response({ tasks: [] }));
+    routes.set('/api/services/kept', response({ services: [], complete: true }));
+    activity = initActivity({ mount, ws });
+    await activity.refresh();
+    const metadata = (id) => mount.querySelector(`[data-row-key="${id}"]`).querySelector('.activity-sub').textContent;
+    assert.match(metadata('recorded'), /2 minutes translated elapsed translated · 0s execution translated/);
+    assert.match(metadata('legacy'), /2 minutes translated elapsed translated$/);
+    assert.match(metadata('justStarted'), /0s elapsed translated$/);
+    for (const id of ['missing', 'invalid', 'pending']) assert.doesNotMatch(metadata(id), /translated/);
+});
+
 test('Activity uses only its own numbered wake title, without renaming a neighbour or a Continue', async (t) => {
     const { setup } = await import('./dashboard_dom_fixture.js');
     const { applyPayload, currentPayload } = await import('../modules/i18n.js');
-    const setDictionary = (payload) => {
-        const dom = globalThis.document;
-        try { globalThis.document = undefined; applyPayload(payload); } finally { globalThis.document = dom; }
-    };
     const previous = currentPayload();
     let activity;
-    t.after(() => { try { activity?.destroy(); } finally { setDictionary(previous); } });
-    setDictionary({ language: 'ru', entries: { 'code:task.title.own_time': { text: 'Своё время' } } });
+    t.after(() => { try { activity?.destroy(); } finally { setDictionary(applyPayload, previous); } });
+    setDictionary(applyPayload, { language: 'ru', entries: { 'code:task.title.own_time': { text: 'Своё время' } } });
     const { mount, routes, ws } = setup(t);
     const response = (data) => ({ ok: true, status: 200, json: async () => data });
     const queueTask = (id, attempt, suggested_name, metadata) => ({ id, attempt, type: 'task',

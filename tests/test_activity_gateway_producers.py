@@ -2,6 +2,8 @@
 
 import json
 import subprocess
+import time
+from types import SimpleNamespace
 
 from ouroboros import owner_wait
 from ouroboros.gateway.tasks import _queue_snapshot
@@ -18,7 +20,7 @@ def test_activity_renders_the_real_gateway_members_without_inventing_unknowns(tm
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
     _live_tree(tmp_path, workers)
     warm = {"id": "warm-author", "type": "task", "chat_id": 7, "root_task_id": "warm-author"}
-    workers.RUNNING[warm["id"]] = {"task": warm, "attempt": 1}
+    workers.RUNNING[warm["id"]] = {"task": {**warm, "_execution_consumed_sec": 600}, "attempt": 1}
     write_task_result(tmp_path, warm["id"], "running", chat_id=7)
     assert request_owner_pause(warm["id"], request_id="warm")["ok"]
     wait = owner_wait.set_owner_wait(tmp_path, warm["id"], {"state": "waiting", "reason": "owner_pause"})
@@ -28,7 +30,10 @@ def test_activity_renders_the_real_gateway_members_without_inventing_unknowns(tm
     write_task_result(tmp_path, sleeper["id"], "running", chat_id=7)
     sleeping = owner_wait.set_owner_wait(tmp_path, sleeper["id"], {
         "state": "waiting", "reason": "sleep", "sleep": {"mode": "warm"}, "task_attempt": 1})
-    workers.RUNNING[sleeper["id"]] = {"task": sleeper, "attempt": 1, "owner_wait": sleeping}
+    now = time.time()
+    monkeypatch.setattr("ouroboros.queue_observation.time", SimpleNamespace(time=lambda: now))
+    workers.RUNNING[sleeper["id"]] = {"task": {**sleeper, "_execution_consumed_sec": 1800}, "attempt": 1,
+                                      "owner_wait": sleeping, "started_at": now - 600, "sleep_parked_at": now - 480}
     registry = get_direct_activity_registry()
     registry.register("direct-turn", 42, phase="thinking")
     try:
@@ -72,6 +77,10 @@ try {
     assert rendered.returncode == 0, rendered.stderr
     rows = json.loads(rendered.stdout)
     assert set(rows) == set(members)
+    # The same real queue read times 10 minutes since the origin and 32 against the execution budget.
+    assert "Elapsed 10 min · Execution time 32 min" in rows["warm-sleeper"]["text"]
+    for task in ("warm-author", "child-new", "direct-turn"):
+        assert "Elapsed" not in rows[task]["text"] and "Execution time" not in rows[task]["text"]
     for task, word in {"direct-turn": "Thinking", "root-1": "Working", "child-run": "Working",
                        "child-new": "Queued", "warm-author": "Paused",
                        "warm-sleeper": "Waiting · Sleeping until it is woken"}.items():
@@ -114,8 +123,6 @@ try {
 def _reads_around_a_retry(tmp_path, monkeypatch, *, census_first):
     """The census and the queue read with one retry of ``retried`` between them (the same id, its next attempt, started
     now), and the attempt numbers each read names."""
-    import time
-
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
     started = time.time() - 1490
     for wid, task_id in enumerate(("retried", "steady")):
@@ -147,9 +154,9 @@ def test_a_census_behind_a_retry_lends_the_running_attempt_none_of_its_words(tmp
     assert (census["retried"], census["steady"], queued["retried"], queued["steady"]) == (1, 1, 2, 1)
     rows = _rendered_queue_rows(body, queue_body)
     retried, steady = rows["retried"]["text"], rows["steady"]["text"]
-    # The generic type word says nothing (owner 27.11.2026, #4368 item 5): the state is followed by the time alone.
-    assert "Working" not in retried and re.search(r"Activity unconfirmed · \d+s", retried), retried
-    assert "Working" in steady and re.search(r"Working · \d+ min", steady), steady
+    assert "Working" not in retried and re.search(r"Activity unconfirmed · Elapsed \d+s", retried), retried
+    assert "Working" in steady and re.search(r"Working · Elapsed \d+ min", steady), steady
+    assert "Execution time" not in steady, steady  # The two clocks agree at display precision.
     assert rows["retried"]["control"] == rows["steady"]["control"]
 
 
@@ -162,14 +169,13 @@ def test_a_queue_behind_a_retry_lends_the_census_words_no_time(tmp_path, monkeyp
     assert (census["retried"], census["steady"], queued["retried"], queued["steady"]) == (2, 1, 1, 1)
     rows = _rendered_queue_rows(body, queue_body)
     retried, steady = rows["retried"]["text"], rows["steady"]["text"]
-    assert "Working" in retried and not re.search(r"· \d", retried), retried
-    assert "Working" in steady and re.search(r"Working · \d+ min", steady), steady
+    assert "Working" in retried and "Elapsed" not in retried and "Execution time" not in retried, retried
+    assert "Working" in steady and re.search(r"Working · Elapsed \d+ min", steady), steady
     assert rows["retried"]["control"] == rows["steady"]["control"]
 
 
 def test_activity_joins_a_helpers_phase_and_time_only_for_the_same_attempt(tmp_path, monkeypatch):
     import re
-    import time
 
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
     root, kid = 'clock-root', 'clock-helper'
@@ -203,13 +209,13 @@ def test_activity_joins_a_helpers_phase_and_time_only_for_the_same_attempt(tmp_p
         return _rendered_queue_rows(census, queue_body)[kid]['text']
 
     old_phase = row(old, new_queue)
-    assert 'Sleeping' not in old_phase and re.search(r'Activity unconfirmed · \d+s', old_phase), old_phase
+    assert 'Sleeping' not in old_phase and re.search(r'Activity unconfirmed · Elapsed \d+s', old_phase), old_phase
     old_clock = row(new, old_queue)
-    assert 'Sleeping' in old_clock and not re.search(r'· \d', old_clock), old_clock
+    assert 'Sleeping' in old_clock and 'Elapsed' not in old_clock and 'Execution time' not in old_clock, old_clock
     matched = row(new, new_queue)
-    assert 'Sleeping' in matched and re.search(r'· \d+s', matched), matched
+    assert 'Sleeping' in matched and re.search(r'· Elapsed \d+s', matched), matched
     unknown_clock = row(unstamped, old_queue)
-    assert 'Sleeping' in unknown_clock and not re.search(r'· \d', unknown_clock), unknown_clock
+    assert 'Sleeping' in unknown_clock and 'Elapsed' not in unknown_clock and 'Execution time' not in unknown_clock, unknown_clock
 
 
 def test_activity_background_lists_the_gateways_kept_services_and_stops_one_by_its_launch(tmp_path):

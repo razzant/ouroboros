@@ -62,6 +62,8 @@ def _seed(root, monkeypatch):
         _store_task_result(env, task, text, usage, {"tool_calls": [], "reasoning_notes": []}, review_evidence={})
         workers.RUNNING[task_id] = {"task": task, "started_at": time.time() - 42, "attempt": 1}
     # A warm model sleep is a physical queue fact: the work projection must keep it beside the answer.
+    now = time.time()
+    workers.RUNNING["sleep-root"].update(started_at=now - 8 * 3600, sleep_parked_at=now - (8 * 3600 - 20 * 60))
     workers.RUNNING["sleep-root"]["owner_wait"] = {
         "state": "waiting", "reason": "sleep", "sleep": {"mode": "warm"}, "task_attempt": 1}
     child = {"id": "child-1", "type": "task", "chat_id": 1, "root_task_id": "failed-root",
@@ -86,6 +88,9 @@ def test_activity_outcome_rows_and_their_controls_in_a_real_browser(tmp_path, mo
     from tests.test_chat_history_paging_browser import _seed_project_terminal_history, _TERMINAL_CASES
 
     queue_store, workers = _seed(tmp_path, monkeypatch)
+    # All viewports read the same clock, even on a slow browser host.
+    observed = workers.RUNNING["sleep-root"]["started_at"] + 8 * 3600
+    monkeypatch.setattr("ouroboros.queue_observation.time", SimpleNamespace(time=lambda: observed))
     posts = []
     reads = {"state": "complete", "queue": "ok"}
 
@@ -168,6 +173,9 @@ def test_activity_outcome_rows_and_their_controls_in_a_real_browser(tmp_path, mo
                     # The queue's own wait outranks the census's generic finalization.
                     expect(row("sleep-root").locator(".chat-live-phase-secondary")).to_have_text("Waiting")
                     expect(row("sleep-root")).to_contain_text("Sleeping until it is woken")
+                    clocks = row("sleep-root").locator(".activity-sub")
+                    expect(clocks).to_contain_text("Elapsed 8 h · Execution time 20 min")
+                    assert clocks.evaluate("el => el.scrollWidth <= el.clientWidth")
                     # Its own row has no result yet: the child keeps its occupancy word.
                     expect(row("child-1").locator("[data-activity-phase]")).to_have_count(0)
                     expect(row("child-1")).to_contain_text("Working")

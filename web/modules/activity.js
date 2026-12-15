@@ -4,7 +4,7 @@
 
 import { fetchJson, isStoreMigrating, readStateJson } from './api_client.js';
 import { setInlineStatus } from './ui_helpers.js';
-import { errorWords, escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
+import { errorWords, escapeHtmlAttr as esc } from './ui_primitives.js';
 import { fmt, tr } from './i18n.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { taskCancelPending } from './log_events.js';
@@ -30,7 +30,6 @@ import { waitForConsciousnessPosition } from './consciousness_api.js';
 import { continuedRunName as runName, verifiedRunTitle } from './task_episodes.js';
 import { patchMarkupRows } from './kept_rows.js';
 
-const esc = escapeHtml;
 const getJson = (url) => fetchJson(url, { cache: 'no-store' });
 const said = (text) => `<span data-i18n-skip>${esc(text)}</span>`;  // words a row already says in the owner's language
 
@@ -123,7 +122,7 @@ function presenceWorkName(census, taskId) {
  * the server's tail-only work supplies the ended episode, name, outcome and controls without a synthetic phase. */
 // Optional and never urgent: the neutral capsule. The button is described by its row's name, which says which task.
 function closeButtonHtml(taskId, token, nameId = '') {
-    return `<button type="button" class="btn btn-sm btn-default" data-act="close-expired" data-id="${esc(taskId)}" data-close-expired="${esc(token)}"${nameId ? ` aria-describedby="${esc(nameId)}"` : ''}>${escapeHtml(tr('task.control.close_expired', 'Close'))}</button>`;
+    return `<button type="button" class="btn btn-sm btn-default" data-act="close-expired" data-id="${esc(taskId)}" data-close-expired="${esc(token)}"${nameId ? ` aria-describedby="${esc(nameId)}"` : ''}>${esc(tr('task.control.close_expired', 'Close'))}</button>`;
 }
 
 export function liveActivityRowHtml(a, nowMs = Date.now(), slot = null, resume = false, work = null) {
@@ -516,7 +515,6 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         if (!Array.isArray(queue?.running) || !Array.isArray(queue?.pending)) throw new Error('Queue unavailable');
         if (fresh && census !== lastCensus) acceptCensus(census);  // a drawn pair said again accepts nothing: doors read the newest
         const [closeOffers, expiredIds] = census === lastCensus ? [lastCloseOffers, lastExpiredIds] : [indexCloseOffers(census), indexDeadlineExpired(census)];
-        const { running, pending } = queue;
         const activities = Array.isArray(census?.active_chat_activities) ? census.active_chat_activities : [];
         const phases = new Map(activities.map((a) => [String(a?.activity_id || ''), a]));
         // Resume is offered only on a task a work's Resume control names (the server's door decision).
@@ -543,8 +541,10 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             const queueBehind = numbered && q.attempt < censusAttempt;
             const censusBehind = numbered && censusAttempt < q.attempt;
             const hideQueueFacts = queueBehind || (!censusRow && member?.confirmed === true && !numbered);
-            const spent = kind === 'running' && !hideQueueFacts ? elapsedWords(q.runtime_sec) : '';
-            const rt = spent ? ` · ${spent}` : '';
+            const started = Number.isFinite(q.started_at) && q.started_at > 0;
+            const elapsed = kind === 'running' && !hideQueueFacts && Number.isFinite(q.runtime_sec)
+                && (started ? q.runtime_sec >= 0 : q.started_at === undefined && q.runtime_sec > 0) ? elapsedWords(q.runtime_sec) : '';
+            const execution = elapsed && started && Number.isFinite(q.execution_sec) && q.execution_sec >= 0 ? elapsedWords(q.execution_sec) : '';
             const shown = censusBehind ? null : projected;  // the state the row may say; the controls keep `projected`
             const view = workRowView(shown || { activity: 'unknown', confirmed: false });
             const parked = projected?.activity === 'paused';
@@ -561,7 +561,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             const waiting = hideQueueFacts ? null : t._budget_pause_hold;
             const heldFacts = shown?.confirmed !== false && shown?.because?.[0]?.code === 'earlier_work_unconfirmed'
                 && waiting?.reason === 'continuation_writer_unsettled' && !waiting.selected ? heldWorkFacts(waiting.blockers, 3, { localized: true }) : '';
-            const meta = `${outcome ? phaseSlot(outcome, ownId) : stateMark(view)}${said(`${outcome ? '' : kindLabel}${secondary ? ` · ${secondary}` : ''}${heldFacts ? ` · ${heldFacts}` : ''}${q.type && q.type !== 'task' ? ` · ${q.type}` : ''}${rt}`)}`;
+            const meta = `${outcome ? phaseSlot(outcome, ownId) : stateMark(view)}${said(`${outcome ? '' : kindLabel}${secondary ? ` · ${secondary}` : ''}${heldFacts ? ` · ${heldFacts}` : ''}${q.type && q.type !== 'task' ? ` · ${q.type}` : ''}`)}`;
             const hold = hideQueueFacts ? null : t.project_admission_hold;  // its sentence read by its code, its detail as written
             const holdDetail = hold?.detail || hold?.reason || '';
             const lineSaid = secondary ? lineReason(shown) : null, labelShown = lineSaid?.code === 'project_admission' && lineSaid.text === hold?.label;  // the one reason its line says, as workLine chose it
@@ -589,7 +589,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             // The held cause is what the owner reads before Resume: it wraps, never ellipsized.
             const html = `<div class="ui-row activity-row${shown?.activity === 'waiting' ? ' activity-held' : ''}"${ownId ? ` data-row-key="${id}"` : ''}>
                 <span class="ui-row-title activity-name"${close ? ` id="${esc(nameId)}"` : ''}${named ? ' data-i18n-authored' : ''}>${label}</span>
-                <span class="ui-row-meta activity-sub">${meta}${projectWait}</span>
+                <span class="ui-row-meta activity-sub">${meta}${projectWait}${elapsed ? said(` · ${fmt('Elapsed {time}', { time: elapsed })}`) : ''}${execution && execution !== elapsed ? said(` · ${fmt('Execution time {time}', { time: execution })}`) : ''}</span>
                 <div class="ui-row-actions activity-row-actions">
                     ${close ? closeButtonHtml(ownId, close, nameId) : ''}${control}
                 </div>
@@ -603,12 +603,12 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         // missing identities; queued direct turns can appear in both sources. A live Presence turn its
         // conversation lane carries (the Host's admission facts, `_presence_run`) is its place's conversation:
         // only the census lists it, by its work, and a published queue row it already left never stands for it.
-        const queued = running.filter((q) => !q?.task?._presence_run);
-        const known = new Set([...queued, ...pending].map((q) => String(q.id || q.task?.id || '')));
+        const queued = queue.running.filter((q) => !q?.task?._presence_run);
+        const known = new Set([...queued, ...queue.pending].map((q) => String(q.id || q.task?.id || '')));
         const live = activities.filter((a) => a && !known.has(String(a.activity_id || '')));
         const represented = new Set([...known, ...live.map((a) => String(a.activity_id || ''))]);
         const tails = delegatedTailWorks(census).filter((work) => !represented.has(String(work.episode.task_id)));
-        const items = [...queued.map((q) => row(q, 'running')), ...pending.map((q) => row(q, 'pending')),
+        const items = [...queued.map((q) => row(q, 'running')), ...queue.pending.map((q) => row(q, 'pending')),
             ...live.map((a) => {
                 const id = String(a.activity_id || '');
                 const work = workOfEpisode(census, id);

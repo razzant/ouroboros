@@ -176,7 +176,7 @@ test('Activity names a continued run by its work and a nameless one as such, by 
     for (const id of ['cont-named', 'cont-unnamed', 'cont-census']) {
         assert.doesNotMatch(rowOf(mount, id).textContent, /Continue:/, `${id}: the mechanism's prefix is never a continuation's name`);
     }
-    assert.match(sub('cont-named'), / · 3 d 18 h$/, 'a run of days reads in days and hours');
+    assert.match(sub('cont-named'), / · Elapsed 3 d 18 h$/, 'a run of days reads in days and hours');
     assert.doesNotMatch(section(mount, 'queue').textContent, /· task\b/, 'the generic type says nothing');
     assert.match(sub('review-1'), / · review$/, 'a type that says something stays');
 });
@@ -514,7 +514,7 @@ test('Activity unites live direct turns with queue identities and preserves queu
     const rows = queue.querySelectorAll('.activity-row');
     assert.equal(rows.length, 3, 'partial positive census adds exactly the missing direct identity');
     // The list reads by state: what works now first, then paused work collapsed under its count.
-    assert.match(rows[0].textContent, /Queue title[\s\S]*Working · 9s/);
+    assert.match(rows[0].textContent, /Queue title[\s\S]*Working · Elapsed 9s/);
     const paused = queue.querySelector('details[data-open-key="paused"]');
     assert.equal(paused.querySelector('summary').textContent, 'Paused (1)');
     assert.equal(paused.hasAttribute('open'), true, 'open until the owner folds it: Resume stays one press away');
@@ -1434,13 +1434,13 @@ test('Activity shows a row\'s own known outcome first and its unfinished finaliz
     assert.deepEqual(chip(rowOf(mount, 'failed-root')), { text: 'Failed', phase: 'error',
         label: 'Task status: Failed, Finalizing…', secondary: 'Finalizing…' });
     assert.doesNotMatch(rowOf(mount, 'failed-root').textContent, /running/, 'the outcome replaces the occupancy word');
-    assert.match(rowOf(mount, 'failed-root').textContent, / · 9s/);
+    assert.match(rowOf(mount, 'failed-root').textContent, / · Elapsed 9s/);
     assert.deepEqual(chip(rowOf(mount, 'done-root')).text + chip(rowOf(mount, 'done-root')).secondary, 'DoneFinalizing…');
     assert.deepEqual(chip(rowOf(mount, 'warn-root')), { text: 'Done with warnings', phase: 'warn',
         label: 'Task status: Done with warnings', secondary: '' });
     assert.equal(chip(rowOf(mount, 'cancelled-root')).text, 'Stopped');
     // No known outcome: the queue's own words, exactly as before.
-    for (const [id, word] of [['live-root', /Working · 9s/], ['queued-root', /Queued work[\s\S]*Queued/]]) {
+    for (const [id, word] of [['live-root', /Working · Elapsed 9s/], ['queued-root', /Queued work[\s\S]*Queued/]]) {
         assert.equal(chip(rowOf(mount, id)), null, id);
         assert.match(rowOf(mount, id).textContent, word);
     }
@@ -1667,15 +1667,15 @@ test('A retried row says only what the read of its current attempt says, and kee
     // Done · Finalizing… nor that Paused is the running attempt's state. Each row says it is unconfirmed beside the
     // running attempt's own time and ranks by the queue, so no Paused group forms.
     for (const id of ['old-thinking', 'old-ending', 'old-paused']) {
-        assert.equal(sub(id), 'Activity unconfirmed · 9s', id);
+        assert.equal(sub(id), 'Activity unconfirmed · Elapsed 9s', id);
         assert.equal(chip(rowOf(mount, id)), null, id);
     }
     assert.equal(section(mount, 'queue').querySelector('details[data-open-key="paused"]'), null);
     // Both reads name one attempt: the census's word or outcome and the queue's time stand together.
-    assert.equal(sub('agreed'), 'Thinking · 9s');
+    assert.equal(sub('agreed'), 'Thinking · Elapsed 9s');
     const kept = chip(rowOf(mount, 'kept-ending'));
     assert.deepEqual([kept.text, kept.secondary], ['Done', 'Finalizing…']);
-    assert.match(sub('kept-ending'), / · 9s/);
+    assert.match(sub('kept-ending'), / · Elapsed 9s/);
     // The census already speaks for attempt 2 while the queue still times attempt 1: the word stays, the time goes.
     assert.equal(sub('ahead'), 'Thinking');
     // A legacy member has no attempt witness: keep its own phase without joining a clock or borrowing the root's attempt.
