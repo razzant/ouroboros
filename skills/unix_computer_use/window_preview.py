@@ -46,12 +46,17 @@ ANNOTATE_TOOL = {
         "required": ["action", "session_id"],
         "properties": {
             "action": {"type": "string", "enum": ["show", "clear"]},
-            "session_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+            "session_id": {"type": "string", "pattern": "^[0-9a-f]{32}$", "maxLength": 32},
             "seq": {"type": "integer", "minimum": 1},
             "x": {"type": "integer", "minimum": 0},
             "y": {"type": "integer", "minimum": 0},
-            "label": {"type": "string", "maxLength": 80},
+            "label": {"type": "string", "maxLength": 80,
+                      "description": "Single line of printable Unicode text (checked by str.isprintable).",
+                      "not": {"pattern": r"[\u0000-\u001f\u007f-\u00a0\u00ad\u2000-\u200f\u2028-\u202f\u2060-\u206f\ufeff]"}},
         },
+        "if": {"properties": {"action": {"const": "show"}}},
+        "then": {"required": ["seq", "x", "y"]},
+        "else": {"maxProperties": 2},
     },
 }
 
@@ -418,7 +423,7 @@ class Preview:
             label = raw.get("label", "")
             if (set(raw) - {"action", "session_id", "seq", "x", "y", "label"}
                     or any(type(value) is not int for value in (seq, x, y))
-                    or seq < 1 or not isinstance(label, str) or len(label) > 80 or (label and not label.isprintable())):
+                    or seq < 1 or x < 0 or y < 0 or not isinstance(label, str) or len(label) > 80 or not label.isprintable()):
                 return _refuse("bad_option", "Show takes integer seq, x and y and an optional plain-text label "
                                "of up to 80 characters.")
         with self._lock:

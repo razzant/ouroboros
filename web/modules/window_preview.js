@@ -265,7 +265,19 @@ function bridgeArrived() {
     listening = false;
     const rooms = [...awaiting];
     awaiting.clear();
-    for (const [records, { offers, viewport }] of rooms) applyOffers(records, offers, viewport);
+    for (const [records, { offers, viewport }] of rooms) {
+        const write = () => applyOffers(records, offers, viewport);
+        if (viewport) viewport(write);
+        else write();
+    }
+}
+
+function dropWait(records) {
+    awaiting.delete(records);
+    if (listening && !awaiting.size) {
+        globalThis.removeEventListener('pywebviewready', bridgeArrived);
+        listening = false;
+    }
 }
 
 function onHidden() {
@@ -306,8 +318,8 @@ const ageWords = (ms) => {
 
 const STATUS_WORDS = Object.freeze({
     opening: ['window_preview.opening', 'Opening the window…'],
-    unavailable: ['window_preview.unavailable', 'The window can’t be seen right now · trying again'],
-    unreachable: ['window_preview.unreachable', 'The window view isn’t answering · trying again'],
+    unavailable: ['window_preview.unavailable', 'Window unavailable · retrying'],
+    unreachable: ['window_preview.unreachable', 'No response · retrying'],
     ended: ['window_preview.ended', 'This window view has ended'],
     refused: ['window_preview.refused', 'The window view isn’t available here'],
     failed: ['window_preview.failed', 'The window view couldn’t be read'],
@@ -388,15 +400,17 @@ function mount(record) {
         return node;
     };
     const panelId = `chat-live-window-${String(record.groupId).replace(/[^A-Za-z0-9_-]/g, '-')}`;
-    const toggle = make('button', 'chat-live-window-toggle btn btn-sm btn-ghost', { type: 'button',
-        'data-window-preview-toggle': '', 'aria-expanded': 'false', 'aria-controls': panelId });
+    const toggle = doc.createElement('button');
+    toggle.className = 'chat-live-window-toggle btn btn-sm btn-ghost';
+    toggle.type = 'button';
+    toggle.setAttribute('data-window-preview-toggle', '');
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.setAttribute('aria-controls', panelId);
+    toggle.textContent = tr('window_preview.door', 'Window');
     const glyph = make('span', 'chat-live-window-glyph', { 'aria-hidden': 'true' });
     glyph.innerHTML = controlIcon('monitor', 14);
-    const word = make('span', 'chat-live-window-word');
-    word.textContent = tr('window_preview.door', 'Window');
-    const caret = make('span', 'chat-live-window-caret', { 'aria-hidden': 'true' });
-    caret.innerHTML = controlIcon('chevron', 11);
-    toggle.append(glyph, word, caret);
+    toggle.prepend(glyph);
+    toggle.append(make('span', 'ui-caret', { 'aria-hidden': 'true' }));
     const panel = make('div', 'chat-live-window', { id: panelId, 'data-window-preview': '', role: 'group',
         'aria-label': tr('window_preview.panel', 'The task’s window') });
     panel.hidden = true;
@@ -493,7 +507,6 @@ export function followWindowPreviews(records, state, { room, census = null, view
 }
 
 function applyOffers(records, offers, viewport) {
-    awaiting.delete(records);
     const ready = Boolean(bridge());
     if (!ready && offers.size) {
         awaiting.set(records, { offers, viewport });
@@ -501,7 +514,7 @@ function applyOffers(records, offers, viewport) {
             listening = true;
             globalThis.addEventListener('pywebviewready', bridgeArrived, { once: true });
         }
-    }
+    } else dropWait(records);
     const elsewhere = !ready && !desktopWindow() && !isTelegramHost();
     let changed = false;
     for (const record of records?.values?.() || []) {
@@ -514,7 +527,7 @@ function applyOffers(records, offers, viewport) {
 /** Ends the open view when its card is one of `records` (a room left, covered or destroyed); its next state's follow
  *  offers the door again. */
 export function closeWindowPreviews(records) {
-    awaiting.delete(records);
+    dropWait(records);
     if (open && [...(records?.values?.() || [])].includes(open.record)) closeView();
 }
 

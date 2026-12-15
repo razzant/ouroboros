@@ -7,7 +7,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createWindowStream, parseWindowFrame, readWindowPreview, windowPreviewTarget } from '../modules/window_preview.js';
+import { closeWindowPreviews, createWindowStream, followWindowPreviews, parseWindowFrame, readWindowPreview,
+    windowPreviewTarget } from '../modules/window_preview.js';
 
 const SESSION = 'a'.repeat(32);
 const OTHER = 'b'.repeat(32);
@@ -77,6 +78,40 @@ function works(member, extra = {}) {
 const MEMBER = { activity: 'working', transition: 'none', call: '', live: true, release: 'self', confirmed: true, turn: [],
     because: [], tails: [], mark: 'moving', task_attempt: 2, window_preview: SESSION };
 const card = (extra = {}) => ({ groupId: 't-cast', root: { dataset: {} }, finished: false, cardAttempt: 2, ...extra });
+
+test('late desktop bridge restores the reading position around the first disclosure and drops abandoned waits', () => {
+    const old = Object.getOwnPropertyDescriptors(globalThis);
+    const events = new EventTarget();
+    const record = card({ windowPreview: { toggle: { hidden: true }, note: { hidden: true } } });
+    const records = new Map([[record.groupId, record]]);
+    const changes = [];
+    const viewport = (write) => {
+        const before = record.windowPreview.toggle.hidden;
+        changes.push([before, write(), record.windowPreview.toggle.hidden]);
+    };
+    let removed = 0;
+    try {
+        globalThis.addEventListener = events.addEventListener.bind(events);
+        globalThis.removeEventListener = (...args) => { removed++; events.removeEventListener(...args); };
+        globalThis.pywebview = {};
+        followWindowPreviews(records, works(MEMBER), { room: 7, viewport });
+        globalThis.pywebview.api = { window_preview_ticket() {} };
+        events.dispatchEvent(new Event('pywebviewready'));
+        assert.deepEqual(changes, [[true, true, false]]);
+        globalThis.pywebview = {};
+        followWindowPreviews(records, works(MEMBER), { room: 7, viewport });
+        closeWindowPreviews(records);
+        assert.equal(removed, 1);
+        events.dispatchEvent(new Event('pywebviewready'));
+        assert.equal(changes.length, 1);
+    } finally {
+        closeWindowPreviews(records);
+        for (const key of ['addEventListener', 'removeEventListener', 'pywebview']) {
+            if (old[key]) Object.defineProperty(globalThis, key, old[key]);
+            else delete globalThis[key];
+        }
+    }
+});
 
 test('a card offers the view only from its own confirmed working or waiting member state for the attempt it shows', () => {
     assert.deepEqual(windowPreviewTarget(card(), works(MEMBER), 7), TARGET);

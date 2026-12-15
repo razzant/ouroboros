@@ -247,7 +247,8 @@ def _walk(page, url: str, shots: pathlib.Path, tag: str, transcript: int | None)
     # 7. 503: the pixels go and the card says so, at the same height; the view asks again by itself.
     cast.now = {"status": 503}
     seen = until("return root.querySelector('[data-window-preview-status]').dataset.state === 'unavailable';", "503")
-    assert seen["canvas"] == [0, 0] and seen["status"] == "The window can’t be seen right now · trying again", seen
+    assert seen["canvas"] == [0, 0] and seen["status"] == "Window unavailable · retrying", seen
+    assert page.locator(f"{CARD} [data-window-preview-status]").evaluate("el => el.scrollWidth <= el.clientWidth")
     assert seen["cardBox"][3] - seen["cardBox"][1] == height, seen
     shoot("4-unavailable")
     cast.show(10, LIVE, 480, 300)

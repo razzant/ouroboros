@@ -212,6 +212,28 @@ def test_binding_requires_host_configuration_private_directory_and_allowlisted_a
     assert Path(desk.path()).read_bytes() == b"occupied"
 
 
+def test_annotate_schema_and_handler_agree_on_action_fields(desk):
+    from jsonschema import Draft202012Validator
+
+    schema = desk.module.ANNOTATE_TOOL['inputSchema']
+    Draft202012Validator.check_schema(schema)
+    validator = Draft202012Validator(schema)
+    desk.begin()
+    desk.model_frame()
+    clear = {'action': 'clear', 'session_id': FIRST}
+    show = dict(clear, action='show', x=0, y=1, seq=1)
+    for raw in (show, dict(show, label='Café · Поле 2'), clear):
+        validator.validate(raw)
+        assert desk.preview.annotate(raw)[0]['ok']
+    invalid = [{k: v for k, v in show.items() if k != field} for field in ('seq', 'x', 'y')]
+    invalid += [dict(clear, **{field: show[field]}) for field in ('seq', 'x', 'y')]
+    invalid += [dict(clear, label='x'), dict(show, x=-1), dict(show, label='x\ny'),
+                dict(show, label='end\n'), dict(show, label='\u202e'), dict(show, session_id=FIRST+'\n')]
+    for raw in invalid:
+        assert not validator.is_valid(raw), raw
+        assert desk.preview.annotate(raw)[0]['reason'] == 'bad_option', raw
+
+
 def test_marker_pins_only_model_served_pixels_even_after_a_newer_viewer_sequence(desk):
     desk.begin()
     assert desk.poll()[0]["image"]
