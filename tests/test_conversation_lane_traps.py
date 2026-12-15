@@ -283,12 +283,20 @@ def test_the_clock_admits_with_its_facts_and_the_carrier_prepares_the_wake(monke
     monkeypatch.setattr(consciousness_wake, "observe_wake", lambda root, **kw: observed.append(kw) or observation)
     monkeypatch.setattr(consciousness_wake, "render_wake_message", lambda *a, **kw: rendered.append(kw) or f"RENDERED:{kw['events']}")
     monkeypatch.setattr(consciousness_wake, "previous_wake_text", lambda *a, **kw: "prev")
-    monkeypatch.setattr(consciousness_wake, "bind_wake_observation",
-                        lambda root, task, obs, render: {"task_id": task["id"], "seq": 4})
+
+    def bind(root, task, obs, render, *, opening, safety):
+        assert obs is observation and opening == "RENDERED:EVENTS"
+        assert safety[0] is observed[0]["safety_mask"]
+        return {"task_id": task["id"], "seq": 4}
+
+    monkeypatch.setattr(consciousness_wake, "bind_wake_observation", bind)
     monkeypatch.setattr("ouroboros.consciousness_view.place_views", lambda root, window: None)
     consciousness_wake.prepare_wake(task, tmp_path)
-    assert observed == [{"boundary": {"seq": 3}, "since": 10.0, "now": 20.0, "reason": "heartbeat",
-                         "clock": {"consciousness_appointment_at": 20.0, "floor": 900, "ceiling": 14400}}]
+    [observation_args] = observed
+    assert callable(observation_args.pop("safety_mask"))
+    assert callable(observation_args.pop("question_mask"))
+    assert observation_args == {"boundary": {"seq": 3}, "since": 10.0, "now": 20.0, "reason": "heartbeat",
+                                "clock": {"consciousness_appointment_at": 20.0, "floor": 900, "ceiling": 14400}}
     assert task["text"] == "RENDERED:EVENTS" and "_wake_prepare" not in task
     assert task["metadata"]["wake_observation"]["accepted_boundary"] == {"task_id": "w1", "seq": 4}
     assert rendered[0]["previous_wake"] == "prev" and rendered[0]["running"] == 0
