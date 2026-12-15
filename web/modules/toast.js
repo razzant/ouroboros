@@ -11,12 +11,14 @@ const stackObservers = new WeakMap();
 // started again, once nothing is above it. One watch, only while a notice is mounted: the attributes that make a surface
 // (`open`, `aria-modal`) anywhere, and what enters or leaves <body>, where every portal mounts: the feed's own rows are
 // never watched. A portal removed without a close says nothing else: the notices it hosted leave with it. It also sees
-// a layer's `inert` come or go, which changes whether a room sheet is seen beside the page's corner (`noticesBelow`).
+// a layer's `inert` come or go, which changes whether a room sheet or a composer is seen beside the page's column
+// (`noticesBelow`, `composersAcross`), and Back to reading shown or hidden above a composer.
 let modalWatch = null, watchedDoc = null;
-// The page's stack also waits while an open room sheet leaves its first notice no whole place below it and above its
-// room's composer (`noticesBelow`); `pageCovered` is what the last sync found of a blocking surface over it, `pageHeld`
-// whether the page's column currently waits (even before `#toast-stack` mounts), and `pendingFit` the box an
-// `onlyIfVisible` notice needed when an open room sheet left it no whole place.
+// The page's stack also waits while what its column is left leaves its first notice no place (`placeStack`): below an
+// open room sheet no whole place above that room's composer (`noticesBelow`), elsewhere none above a composer for its
+// close and first line. `pageCovered` is what the last sync found of a blocking surface over it, `pageHeld` whether the
+// page's column currently waits (even before `#toast-stack` mounts), and `pendingFit` the box an `onlyIfVisible` notice
+// needed when it was held.
 let pageCovered = false, roomless = false, pageHeld = false, pageWatches = 0, pendingFit = null, lastNatural = null, pendingOverflow = null;
 const scrollWatched = new WeakSet();
 
@@ -70,8 +72,10 @@ function connectModalWatch(doc) {
             if (record.attributeName !== 'hidden') { sync = true; continue; }
             const target = record.target;
             const blocker = '[aria-modal="true"],dialog[open]';
-            // A `hidden` change matters on the blocker itself or a box containing it, not on a child merely inside it.
+            // A `hidden` change matters on the blocker itself or a box containing it, not on a child merely inside it;
+            // on a float above a composer (Back to reading) it moves where the page's column ends.
             if (target?.matches?.(blocker) || target?.querySelector?.(blocker)) sync = true;
+            else if (target?.matches?.(FLOATS)) place = true;
         }
         if (sync) syncHeld();
         if (place) placeSoon();
@@ -181,20 +185,28 @@ export function modalNotice(origin, page = showToast) {
 // stands below it, and back at its own place once the sheet closes, shrinks, moves away or is covered. Measured where
 // the stack stands of itself, so no placement feeds on its own result. One watch over every such sheet, the box it is
 // laid out in and the room it belongs to: a sheet's box changes as it opens, closes or grows with its contents, and its
-// room's as the window or a sidebar beside it resizes, which moves a sheet of a fixed width without resizing it. While
-// the stack stands below a sheet the watch also holds that room's composers, which grow and shrink with a draft, a
-// reply or files while no other box changes. Whatever arrives or leaves sliding (a sheet, a Project laid over Main) is
-// read again where its motion ends, and a layer's inert where the page's watch above sees it.
+// room's as the window or a sidebar beside it resizes, which moves a sheet of a fixed width without resizing it. The
+// same watch holds the composers the column is placed against, which grow and shrink with a draft, a reply or files
+// while no other box changes, and come back from nothing with their room. Whatever arrives or leaves sliding (a sheet,
+// a Project laid over Main) is read again where its motion ends; ↓ where its class shows or hides it (`downMoved`); a
+// layer's inert and Back's `hidden` where the page's watch above sees them; a dictation's offer where its composer says
+// so (`ouro:composer-reserve`); the screen's height where the visible viewport resizes (a phone's keyboard).
 const sheets = new Map();  // a room's sheet -> [the box it is laid out in, the room it belongs to]
 const COMPOSERS = '#chat-input-area, .chat-input-area';
 // What floats above a composer as its own controls (style.css, composer_fold.js): ↓ to the latest (Retry once a read
-// of the latest failed), Back to reading on its baseline, a dictation's offer. ↓ comes and goes by opacity alone, its
-// place laid out drawn or not, and that place is kept for it, as composer_fold.js keeps it: the column does not jump as
-// the reader leaves the latest and returns. The other two count where they are shown when the stack is placed.
+// of the latest failed), Back to reading on its baseline, a dictation's offer, each counted where it is shown when the
+// stack is placed. ↓ comes and goes by opacity alone, its place laid out drawn or not: below a sheet that place is kept
+// for it, as composer_fold.js keeps it, so the column does not jump as the reader leaves the latest and returns;
+// elsewhere a ↓ not shown takes no room from the column, and where it would end the column is measured with the rest
+// (`placed`), so showing or hiding it reads nothing (`downMoved`).
 const FLOATS = '.chat-scroll-bottom-btn, .rw-back, .voice-offer';
-const composers = new Set();  // the composers of the rooms the stack stands below now
-const MOVES = ['resize', 'transitionend', 'animationend'];  // the window resizing, any motion ending
+const composers = new Set();  // the composers the column is placed against now, the hidden ones too
+const MOVES = ['resize', 'transitionend', 'animationend'];  // the window resizing, any motion ending but ↓'s own fade
 let sheetWatch = null, placing = false, lowered = false;
+// What the last placement measured for ↓: where the screen ends the column (`own`), where it ends with no ↓ shown
+// (`bare`), each ↓ across it with where it would end it (`downs`), the column's top (`from`), what its first notice
+// needs there (`need`) and the lift written (`lift`).
+let placed = null;
 
 // A sheet holds the stack only where it is seen: not made inert by a layer (the phone's drawer) nor lying under one
 // (a Project beside Main, slid over it), read where the sheet and the stack's own place cross.
@@ -208,20 +220,57 @@ function seen(sheet, box, at, stack) {
     return !over || sheet.contains(over);
 }
 
+// The column's box where it stands of itself; an empty one as the notice waiting for room would stand in it (held, or
+// too tall for the window it was given), so the end it waits on is still read as it was given.
 function naturalBox(stack) {
     if (stack.firstElementChild) return stack.getBoundingClientRect();
-    if (!pendingFit) return null;
+    const fit = pendingFit || pendingOverflow?.box;
+    if (!fit) return null;
     const raw = stack.getBoundingClientRect();
     const rtl = globalThis.getComputedStyle?.(stack)?.direction === 'rtl';
-    const left = rtl ? raw.left : raw.right - pendingFit.width;
-    return { top: raw.top, bottom: raw.top + pendingFit.height, left, right: left + pendingFit.width,
-        width: pendingFit.width, height: pendingFit.height };
+    const left = rtl ? raw.left : raw.right - fit.width;
+    return { top: raw.top, bottom: raw.top + fit.height, left, right: left + fit.width, width: fit.width, height: fit.height };
+}
+
+// The composers the column crosses where it stands of itself: one shown across it, not made inert by a layer (the
+// phone's drawer) nor lying under one (a Project slid over Main), read where its body and the column cross; a menu
+// open over it is the menu's place while it is open and leaves the composer its room's, as a floating command over it
+// does (a selection's Reply to quote: DESIGN §10, it leaves other available controls reachable). Every composer is
+// returned for the watch: one in a hidden room comes back from nothing.
+function composersAcross(at, stack) {
+    const doc = globalThis.document;
+    const bodies = [...(doc?.querySelectorAll?.('.chat-input-wrap') || [])].map((wrap) => [wrap.closest?.(COMPOSERS) || wrap, wrap]);
+    const shown = bodies.filter(([area, wrap]) => {
+        if (!area.getClientRects?.().length || area.closest?.('[inert]')) return false;
+        const box = wrap.getBoundingClientRect();
+        if (!(box.height > 0) || box.right <= at.left || at.right <= box.left) return false;
+        if (typeof doc.elementsFromPoint !== 'function') return true;
+        const x = (Math.max(box.left, at.left) + Math.min(box.right, at.right)) / 2;
+        const over = doc.elementsFromPoint(x, box.top + box.height / 2)
+            .find((node) => !stack.contains(node) && !node.closest?.('.ui-popup, .btn-float'));
+        return !over || area.contains(over);
+    });
+    return { shown: shown.map(([area]) => area), all: bodies.map(([area]) => area) };
+}
+
+// What of a notice must show for it to be read and dismissed at all: its close (sticky, it stays in a cut column's
+// window) with its reach under a finger (ui.css: 8px past its 28px, the 44px touch minimum; none for a mouse), and its
+// first line, from the column's start. Read from layout, which a sticky close or a glide does not move.
+function firstReach(toast) {
+    const read = (el, pseudo) => (el ? globalThis.getComputedStyle?.(el, pseudo) : null);
+    const words = read(toast.querySelector?.(':scope > .toast-words'));
+    const close = toast.querySelector?.(':scope > .toast-dismiss');
+    const reach = Math.max(0, -parseFloat(read(close, '::after')?.bottom) || 0);
+    const height = parseFloat(words?.lineHeight);
+    const line = String(words?.lineHeight).endsWith('px') ? height : (height || 1.2) * (parseFloat(words?.fontSize) || 0);
+    return (Number(toast.offsetTop) || 0) + (parseFloat(read(toast)?.paddingTop) || 0)
+        + Math.max((Number(close?.offsetHeight) || 0) + reach, (parseFloat(words?.paddingTop) || 0) + line);
 }
 
 function placeStack() {
     placing = false;
     const stack = globalThis.document?.getElementById?.('toast-stack');
-    if (!stack?.style || !(sheets.size || lowered)) return;
+    if (!stack?.style || typeof stack.getBoundingClientRect !== 'function') return;
     // The reader's place in a cut column: the column measured at its own place is a larger window, whose shorter
     // scroll would clamp it; it is given back once the column stands where it goes.
     const read = stack.scrollTop;
@@ -234,30 +283,40 @@ function placeStack() {
     lowered = below.length > 0;
     roomless = false;
     lastNatural = null;
-    // The composers of the rooms of those sheets; a Project panel keeps its other rooms there, hidden.
-    const areas = below.flatMap(([, room]) => [...(room?.querySelectorAll?.(COMPOSERS) || [])]);
-    if (lowered) {
-        // A notice never stands on the sheet (owner 30.11.2026: a sheet covers what lies under it while it owns the
-        // interaction), nor on its room's composer shown below it (a notice leaves other available controls reachable:
-        // the composer's capsules, field and Send, and what floats above it; a typing room's search ends right above its
-        // composer). The column ends where the screen ends it (style.css: above the screen's bottom, a phone's keyboard)
-        // or where that composer begins where it stands higher (--toast-lift), its later notices scrolling there; where
-        // that leaves its first notice no whole place below the sheet, the stack waits, held as under a modal, until the
-        // room returns: the keyboard goes down, the sheet shrinks, moves or closes, the composer shrinks, which resizes
-        // what is watched.
-        const top = Math.ceil(Math.max(...below.map(([, , box]) => box.bottom)));
-        const own = at.top + parseFloat(globalThis.getComputedStyle?.(stack).maxHeight);
-        const end = Math.min(own, ...areas.map((area) => composerStart(area, at, top)));
-        stack.style.setProperty('--toast-top', `calc(${top}px + var(--space-2))`);
-        if (own - end > 0) stack.style.setProperty('--toast-lift', `${own - end}px`);
-        const first = [...stack.children].find((toast) => !toast.classList.contains('is-hiding'));
-        if (first) pendingFit = null;
-        const firstEnd = first ? first.offsetTop + first.offsetHeight : pendingFit?.first || 0;
-        if (first) lastNatural = { width: at.width, height: at.height, first: firstEnd };
-        roomless = firstEnd > 0 && stack.getBoundingClientRect().top + firstEnd > end + 0.5;
+    // Where the screen ends the column at its own place (style.css: above the screen's bottom, a phone's keyboard); a
+    // column no engine lays out has no such end, and nothing is placed against it.
+    const own = at ? at.top + parseFloat(globalThis.getComputedStyle?.(stack)?.maxHeight) : NaN;
+    // The composers of the rooms of those sheets (a Project panel keeps its other rooms there, hidden), and those the
+    // column crosses.
+    const sheetAreas = below.flatMap(([, room]) => [...(room?.querySelectorAll?.(COMPOSERS) || [])]);
+    const across = Number.isFinite(own) ? composersAcross(at, stack) : { shown: [], all: [] };
+    // A notice never stands on the sheet (owner 30.11.2026: a sheet covers what lies under it while it owns the
+    // interaction), nor on a composer it would cross (a notice leaves other available controls reachable: the
+    // composer's capsules, field and Send, and what floats above it; a typing room's search ends right above its
+    // composer). The column ends where the screen ends it or where such a composer begins where it stands higher
+    // (--toast-lift), its later notices scrolling there. Below a sheet its first notice needs a whole place; elsewhere a
+    // place to read and dismiss it (its close and first line), the rest of it scrolling in the column. Where even that is
+    // not left, the stack waits, held as under a modal, until the room returns: the keyboard goes down, the window
+    // grows, the sheet shrinks, moves or closes, the composer shrinks, which resizes what is watched.
+    const top = lowered ? Math.ceil(Math.max(...below.map(([, , box]) => box.bottom))) : at?.top;
+    const downs = new Map();
+    const bare = Math.min(own, ...[...sheetAreas, ...across.shown].map((area) => composerStart(area, at, top, !lowered && downs)));
+    const end = downsEnd({ bare, downs });
+    if (lowered) stack.style.setProperty('--toast-top', `calc(${top}px + var(--space-2))`);
+    const lift = own - end > 0 ? own - end : 0;
+    if (lift) stack.style.setProperty('--toast-lift', `${lift}px`);
+    const first = [...stack.children].find((toast) => !toast.classList.contains('is-hiding'));
+    if (first) {
+        pendingFit = null;
+        lastNatural = { width: at.width, height: at.height, whole: first.offsetTop + first.offsetHeight, reach: firstReach(first) };
     }
+    const fit = first ? lastNatural : pendingFit;
+    const need = (lowered ? fit?.whole : fit?.reach) || 0;
+    const from = need > 0 ? stack.getBoundingClientRect().top : NaN;
+    roomless = need > 0 && from + need > end + 0.5;
+    placed = { own, bare, downs, from, need, lift };
     if (!roomless) pendingFit = null;
-    watchComposers(areas);
+    watchComposers([...new Set([...sheetAreas, ...across.all])]);
     if (stack.scrollTop !== read) stack.scrollTop = read;
     hold(stack, pageCovered || roomless);
     // Its cut is measured again where it now stands: a room that changed only in the shadow's padding (style.css caps
@@ -266,35 +325,148 @@ function placeStack() {
     markCut(stack);
 }
 
-// Where a composer shown below the sheets (`top`, their bottom) begins for the column: its own top, or the top of a
-// float of its own standing above it across the column (`at`). One wholly under the sheets is covered by them already;
-// one that reaches from under them leaves the column no place below them (`top`).
-function composerStart(area, at, top) {
+// Where a composer begins for the column (`at`) whose place starts at `top` (the sheets' bottom, or its own top): its
+// own top, or the top of a float of its own shown above it across the column. Below a sheet ↓ keeps its place shown or
+// not; elsewhere (`downs`) each ↓ is set aside with where it would end the column, which `downsEnd` takes while it is
+// shown. One wholly above that start leaves the column alone; one that reaches from above it leaves the column no place.
+function composerStart(area, at, top, downs) {
     const box = area.getBoundingClientRect();
     if (!box.height || box.bottom <= top) return Infinity;
-    const floats = [...area.querySelectorAll(FLOATS)]
-        .filter((el) => el.getClientRects().length && globalThis.getComputedStyle?.(el)?.visibility !== 'hidden')
-        .map((el) => el.getBoundingClientRect()).filter((f) => f.bottom > top && f.left < at.right && at.left < f.right);
-    return Math.max(top, Math.min(box.top, ...floats.map((f) => f.top)));
+    let start = box.top;
+    for (const el of area.querySelectorAll(FLOATS)) {
+        if (!el.getClientRects().length || globalThis.getComputedStyle?.(el)?.visibility === 'hidden') continue;
+        const f = el.getBoundingClientRect();
+        if (f.bottom <= top || f.left >= at.right || at.left >= f.right) continue;
+        if (downs && el.matches('.chat-scroll-bottom-btn')) downs.set(el, Math.max(top, f.top));
+        else start = Math.min(start, f.top);
+    }
+    return Math.max(top, start);
 }
 
-// The watch holds the composers the stack stands below, and only while it does: one that comes is watched (its first
-// report places the stack again, where it already stands), one that is no longer below is let go. Its border box: a
-// keyboard closing in place gives the composer back its air while what it holds keeps its size.
-function watchComposers(areas) {
+// The column's end as each ↓ measured with it stands now: the lesser of its end without one and theirs that are shown.
+function downsEnd({ bare, downs }) {
+    return Math.min(bare, ...[...downs].filter(([down]) => down.classList.contains('visible')).map(([, start]) => start));
+}
+
+// ↓'s own fade moves nothing (`downMoved` placed the column as its class changed); every other motion's end does.
+function moved(event) {
+    if (!event?.target?.closest?.('.chat-scroll-bottom-btn')) placeSoon();
+}
+
+// One watch, made with the first room sheet or composer to place the column against.
+function ensureWatch() {
+    if (!sheetWatch && typeof ResizeObserver === 'function') {
+        const win = globalThis.window;
+        sheetWatch = new ResizeObserver(resizeAgainst);
+        MOVES.forEach((type) => win?.addEventListener?.(type, moved));
+        win?.visualViewport?.addEventListener?.('resize', placeSoon);
+        // A composer's own word that what floats above it changed (an event that does not bubble passes the window on
+        // its way in).
+        win?.addEventListener?.('ouro:composer-reserve', placeSoon, true);
+    }
+    return sheetWatch;
+}
+
+// The watch leaves with the last room sheet and composer it holds, and the window's listeners with it.
+function releaseWatch() {
     if (!sheetWatch) return;
+    const win = globalThis.window;
+    sheetWatch.disconnect();
+    sheetWatch = null;
+    MOVES.forEach((type) => win?.removeEventListener?.(type, moved));
+    win?.visualViewport?.removeEventListener?.('resize', placeSoon);
+    win?.removeEventListener?.('ouro:composer-reserve', placeSoon, true);
+}
+
+// The watch holds the composers the column is placed against, and only while there is a column to place: one that
+// comes is watched (its first report places the stack again, where it already stands), one no longer there is let go
+// unless a room sheet's watch holds it. Its border box: a keyboard closing in place gives the composer back its air
+// while what it holds keeps its size.
+function watchComposers(areas) {
+    if (areas.length && !ensureWatch()) return;
     const now = new Set(areas);
-    for (const area of composers) if (!now.has(area)) { sheetWatch.unobserve?.(area); composers.delete(area); }
+    const kept = new Set([...sheets.keys(), ...[...sheets.values()].flat()]);
+    let changed = false;
+    for (const area of composers) if (!now.has(area)) {
+        if (!kept.has(area)) sheetWatch?.unobserve?.(area);
+        composers.delete(area);
+        changed = true;
+    }
     for (const area of now) if (!composers.has(area)) {
         sheetWatch.observe(area, { box: 'border-box' });
         composers.add(area);
+        changed = true;
+    }
+    if (changed) watchDowns();
+    if (!composers.size && !sheets.size) releaseWatch();
+}
+
+// ↓ comes and goes by its class alone (chat.js `updateScrollButton`; style.css draws it by opacity, at once under
+// reduced motion), which resizes no box and, without a motion, ends none: the ↓ of each composer the column is placed
+// against is watched for that class, and only while it is (`watchComposers`).
+let downWatch = null;
+function watchDowns() {
+    downWatch?.disconnect?.();
+    if (!composers.size || typeof MutationObserver !== 'function') return;
+    downWatch ||= new MutationObserver(downMoved);
+    for (const area of composers) {
+        const down = area.querySelector?.('.chat-scroll-bottom-btn');
+        if (down) downWatch.observe(down, { attributes: true, attributeFilter: ['class'] });
     }
 }
 
-// Watches answer in the next frame, never inside their own delivery (a stack resized there is a resize loop), and only
-// while there is something to place: a page notice beside the room sheets, or a stack still lowered.
+// A write during resize delivery would change the page's column above a box already reported. Let go of its watch
+// for the write; the first report when it is taken up again marks the column's cut but places nothing more.
+let rewatch = 0, retaken = false;
+function pauseStackWatch(stack) {
+    const watch = stackObservers.get(stack);
+    watch?.disconnect();
+    if (watch && !rewatch) rewatch = requestAnimationFrame(() => {
+        rewatch = 0;
+        if (!stack.isConnected) return;
+        [stack, ...stack.children].forEach((el) => watch.observe(el));
+        retaken = true;
+        requestAnimationFrame(() => { retaken = false; });
+    });
+}
+
+// The composer lays out independently of the fixed page column. Re-place before paint when it resizes: ↓ can move
+// without changing class, and a class change in the feed's own resize delivery may have used the previous geometry.
+function resizeAgainst(entries) {
+    const stack = globalThis.document?.getElementById?.('toast-stack');
+    if (stack?.firstElementChild && entries.some(({ target }) => composers.has(target))) {
+        pauseStackWatch(stack);
+        placeStack();
+    } else placeSoon();
+}
+
+// ↓ shown or hidden ends the column where the last placement measured it would (`placed`): shown, before the frame
+// that shows it paints, so it is never drawn under the column; hidden, its room given back. Below a sheet its place is
+// kept for it either way. Nothing is read here: the feed shows and hides ↓ as it scrolls, and a feed's scroll never
+// forces layout (docs/development/11-design-system.md). A first notice left no room for its close and first line waits
+// at once, as `placeStack` holds it (a hold reads nothing); one given its room back is let go where the next placement
+// measures it. A feed can also show or hide ↓ during resize delivery, so pause the column's watch here too.
+function downMoved() {
+    const stack = globalThis.document?.getElementById?.('toast-stack');
+    if (!placed?.downs.size || !stack?.style) return;
+    const end = downsEnd(placed);
+    const lift = placed.own - end > 0 ? placed.own - end : 0;
+    if (lift === placed.lift) return;
+    placed.lift = lift;
+    pauseStackWatch(stack);
+    stack.style.setProperty('--toast-lift', lift ? `${lift}px` : '');
+    const cramped = placed.need > 0 && placed.from + placed.need > end + 0.5;
+    if (cramped && !roomless) {
+        roomless = true;
+        hold(stack, true);
+    } else if (!cramped && roomless) placeSoon();
+}
+
+// Deferred placement runs only for a page notice or one waiting for room, beside room sheets or composers, or a stack
+// still lowered. In particular, the column's own watch never re-places it inside its delivery.
 function placeSoon() {
-    if (placing || !(lowered || (sheets.size && (pendingFit || globalThis.document?.getElementById?.('toast-stack')?.firstElementChild)))) return;
+    const stack = globalThis.document?.getElementById?.('toast-stack');
+    if (placing || !(lowered || ((sheets.size || composers.size) && (pendingFit || pendingOverflow || stack?.firstElementChild)))) return;
     placing = true;
     requestAnimationFrame(placeStack);
 }
@@ -302,11 +474,7 @@ function placeSoon() {
 /** The page's notices stand below `sheet`, a room's own sheet already placed in its room, while it is shown and they
  *  would cross it; the returned disposer ends that when the room goes. */
 export function noticesBelow(sheet) {
-    if (typeof ResizeObserver !== 'function') return () => {};
-    if (!sheetWatch) {
-        sheetWatch = new ResizeObserver(placeSoon);
-        MOVES.forEach((type) => globalThis.window?.addEventListener?.(type, placeSoon));
-    }
+    if (!ensureWatch()) return () => {};
     // The search hangs beside its room's feed, the work list and the consciousness sheet in their bar's anchor: the
     // room is the page or the Project panel around either, as composer_fold.js and keyboard_viewport.js find it.
     const box = sheet.parentElement;
@@ -317,8 +485,9 @@ export function noticesBelow(sheet) {
     return () => {
         sheets.delete(sheet);
         const kept = new Set([...sheets.values()].flat());
-        watched.filter((el) => !kept.has(el)).forEach((el) => sheetWatch.unobserve?.(el));
+        watched.filter((el) => !kept.has(el)).forEach((el) => sheetWatch?.unobserve?.(el));
         placeStack();
+        if (!sheets.size && !composers.size) releaseWatch();
     };
 }
 
@@ -346,7 +515,7 @@ function getStack(host = null) {
         stack.addEventListener('scroll', () => markCut(stack), { passive: true });
     }
     if (!host && !stackObservers.has(stack) && typeof ResizeObserver === 'function') {
-        const observer = new ResizeObserver(() => { markCut(stack); placeSoon(); });
+        const observer = new ResizeObserver(() => { markCut(stack); if (!retaken) placeSoon(); });
         observer.observe(stack);
         stackObservers.set(stack, observer);
     }
@@ -407,10 +576,11 @@ function pendingFits(stack) {
 }
 
 // While a notice waits for room the window's size is watched as well: a column shorter than its cap keeps its box as
-// the window grows, so the column's own watch says nothing then.
+// the window grows, so the column's own watch says nothing then. The column's box with the notice (`box`) keeps the end
+// it was given in place while it waits (`naturalBox`).
 let overflowResize = null;
-function setPendingOverflow(need) {
-    pendingOverflow = need > 0 ? { need, width: pageWidth() } : null;
+function setPendingOverflow(need, box = null) {
+    pendingOverflow = need > 0 ? { need, width: pageWidth(), box } : null;
     const win = globalThis.window;
     if (pendingOverflow && !overflowResize && typeof win?.addEventListener === 'function') {
         overflowResize = () => {
@@ -506,10 +676,14 @@ function refitCover() {
 }
 
 /** The arrival that waited for room is no longer wanted (withdrawn, claimed by a peer, its owner disposed): its wait,
- *  and the window watch it kept, end. */
+ *  and the window watch it kept, end, and the column is placed without it (the hold and the composers' watch it alone
+ *  kept are let go). */
 export function releasePendingArrival() {
+    const waited = Boolean(pendingOverflow || pendingCover || pendingFit);
     if (pendingOverflow) setPendingOverflow(0);
     if (pendingCover) setPendingCover(null);
+    pendingFit = null;
+    if (waited) placeStack();
 }
 
 function reconsiderOverflow(stack) {
@@ -563,6 +737,7 @@ function markCut(stack, { reconsider = true } = {}) {
     const cut = Boolean(last) && last.offsetTop + last.offsetHeight > stack.clientHeight + 0.5;
     if (!cut && stack.scrollTop > 0) stack.scrollTop = 0;
     fadeCutWords(stack, cut);
+    for (const toast of stack.children || []) toast.keepTime?.();
     if (cut !== stack.hasAttribute('tabindex')) {
         if (cut) {
             stack.tabIndex = 0;
@@ -656,12 +831,14 @@ export function showToast(message, tone = 'info', { ttl = 6000, action = null, h
         moved.forEach((el) => el.removeAttribute('data-gliding'));
         removalTimer = setTimeout(dispose, 180);
     };
-    // A held notice has no time running: `rearm` starts it when the notice can be seen.
+    // A held notice has no time running: `rearm` starts it when the notice can be seen. In the page's column its time
+    // runs only while its words and action show whole there: one the column's end cuts (below a notice kept open, in a
+    // room the composer narrowed) or the reader scrolled away keeps its time until it shows again (`keepTime`, markCut).
+    const runs = () => !hovered && !focused && !toast.classList?.contains?.('is-hiding') && !stack.hasAttribute?.('data-held')
+        && (Boolean(host) || !unreadableInScrollport(stack, toast));
     const arm = () => {
         clear();
-        if (ttl > 0 && !hovered && !focused && !toast.classList?.contains?.('is-hiding') && !stack.hasAttribute?.('data-held')) {
-            timer = setTimeout(dismiss, ttl);
-        }
+        if (ttl > 0 && runs()) timer = setTimeout(dismiss, ttl);
     };
     if (action?.label && typeof action.run === 'function') {
         const button = document.createElement('button');
@@ -696,7 +873,8 @@ export function showToast(message, tone = 'info', { ttl = 6000, action = null, h
     // next frame, where longer words could carry its action past the column's end after it was counted.
     if (!host && onlyIfVisible) translateNow(toast);
     if (observer) {
-        observer.observe(toast);
+        // A hold ending during placement can mount a notice before the column's watch is taken up again.
+        if (!rewatch) observer.observe(toast);
         observed = true;
     }
     if (!host && onlyIfVisible && stack.scrollTop !== savedScroll) stack.scrollTop = savedScroll;
@@ -716,7 +894,7 @@ export function showToast(message, tone = 'info', { ttl = 6000, action = null, h
         toast.remove();
         if (stack.scrollTop !== savedScroll) stack.scrollTop = savedScroll;
         markCut(stack, { reconsider: false });
-        if (overflowed) setPendingOverflow(need);
+        if (overflowed) setPendingOverflow(need, lastNatural);
         setPendingCover(covered);
         return null;
     }
@@ -732,6 +910,8 @@ export function showToast(message, tone = 'info', { ttl = 6000, action = null, h
         globalThis.window?.addEventListener?.('pagehide', onPageHide, { once: true });
         // Held or released: a hover or focus from before the modal says nothing about the notice now.
         toast.rearm = () => { hovered = false; focused = false; arm(); };
+        // Shown whole again or no longer: its time starts afresh or stops, a time already running runs on.
+        toast.keepTime = () => { if (runs() !== Boolean(timer)) arm(); };
         arm();
     }
     return toast;
