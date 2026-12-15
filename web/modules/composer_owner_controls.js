@@ -567,6 +567,7 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
     };
     const saveRoomEffort = async range => readback(await saveEffortRange(scoped(range)));
     const capsules = [];
+    let prefixInk;
     // Measure the settled, closed row synchronously: keep names while it fits, else rings and
     // values. If long translated values still wrap, cap the widest with an ellipsis; accessible
     // names and open strips keep full words. The closed names never flicker between fits. Contributed chips
@@ -597,6 +598,7 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
         delete row.dataset.ownerCompact;
         delete row.dataset.ownerGlyphs;
         delete row.dataset.ownerTight;
+        delete row.dataset.ownerTightWords;
         row.style.setProperty('--capsule-value-cap', '');
         row.style.setProperty('--capsule-computer-cap', '');
     }
@@ -623,27 +625,33 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
             if (!wraps()) return;
         }
         row.dataset.ownerCompact = 'true';
-        const rowStyle = win?.getComputedStyle?.(row);
-        const room = widthOf(row) - px(rowStyle?.paddingLeft) - px(rowStyle?.paddingRight);
-        if (!(room > 0) || !wraps()) return;  // not laid out (the unit-test DOM), or the line holds
+        const rowStyle = () => win?.getComputedStyle?.(row);
+        const room = (style) => widthOf(row) - px(style?.paddingLeft) - px(style?.paddingRight);
+        if (!(room(rowStyle()) > 0) || !wraps()) return;  // not laid out, or the line holds
         // A capsule wider than the line is held to it. Measure its unshrunk head and frame, not scrollWidth
         // (which can count its invisible touch reach and omit the frame).
         const natural = (kid) => {
             const head = widthOf(kid.querySelector('.chat-capsule-head'));
-            const style = head && win?.getComputedStyle?.(kid);
-            return Math.max(widthOf(kid), head + px(style?.borderLeftWidth) + px(style?.borderRightWidth));
+            const style = win?.getComputedStyle?.(kid);
+            return Math.max(widthOf(kid), head + px(style?.borderLeftWidth) + px(style?.borderRightWidth))
+                + Math.min(0, px(style?.marginInlineStart));  // a packed join gives back its gap; auto margins give no space
         };
         // A gap stands between every child the row lays out, an empty one included; the chips' slot, empty or not, gives
         // the row its gap back (style.css: its negative start margin), and the absolute scroll button takes no flex gap.
         const laidOut = () => Array.from(row.children || []).filter((kid) => (kid.getClientRects?.().length ?? 1) > 0
             && isRowSlot(kid)).length;
-        const over = () => shownKids().reduce((sum, kid) => sum + natural(kid), 0)
-            + px(rowStyle?.columnGap) * Math.max(0, laidOut() - 1) - room + 1;  // 1 px of slack
+        const over = () => {
+            const style = rowStyle();
+            return shownKids().reduce((sum, kid) => sum + natural(kid), 0)
+                + px(style?.columnGap) * Math.max(0, laidOut() - 1) - room(style) + 1;  // 1 px of slack
+        };
         const model = capsules.find((capsule) => capsule.kind === 'model');
         const value = (capsule) => capsule?.el.querySelector('.chat-capsule-value');
-        const modelWords = [value(model), model?.el.querySelector('.chat-capsule-tier')]
-            .filter((word) => word && !word.hidden).map(widthOf);
-        const computer = widthOf(model?.el.querySelector('.computer-mark-name'));
+        const modelWordNodes = [value(model), model?.el.querySelector('.chat-capsule-tier')]
+            .filter((word) => word && !word.hidden);
+        const modelWords = modelWordNodes.map(widthOf);
+        const computerWord = model?.el.querySelector('.computer-mark-name');
+        const computer = widthOf(computerWord);
         const modelWidths = [...modelWords, computer];
         let cap = waterLevel([...capsules.filter((item) => item !== model).map((item) => widthOf(value(item))), ...modelWidths], over());
         // Before the cap reaches the closed model and its suffixes, fold the other capsules to glyphs
@@ -653,13 +661,36 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
             if (!wraps()) return;
             row.dataset.ownerTight = 'true';
             if (!wraps()) return;
-            const excess = over();
-            // The suffix boxes have fixed spacing, measured above. Give each word room for its prefix and
-            // ellipsis (or the whole short word), then let the destination give up its remaining width last.
+            // Give each word room for its prefix and ellipsis (or the whole short word), then let the
+            // destination give up its remaining width last. If even those prefixes compete, take the
+            // spare insets before sharing the shortfall; measure the new frame, not the old reserve.
             const prefix = Math.ceil(2 * px(win?.getComputedStyle?.(value(model))?.fontSize));
-            const wordBudget = modelWidths.reduce((sum, width) => sum + width, 0) - excess;
-            const prefixes = modelWords.reduce((sum, width) => sum + Math.min(width, prefix), 0);
-            const sharesPrefix = wordBudget < prefixes + Math.min(computer, prefix);
+            const textWidth = modelWidths.reduce((sum, width) => sum + width, 0);
+            const prefixSum = (floor) => modelWords.reduce((sum, width) => sum + Math.min(width, floor), 0);
+            let modelPrefix = prefix, computerPrefix = prefix;
+            let excess = over();
+            if (textWidth - excess < prefixSum(prefix) + Math.min(computer, prefix)) {
+                row.dataset.ownerTightWords = 'true';
+                excess = over();
+                // The phone's question leaves only a few letters' worth of room. Reserve the ink it actually
+                // takes, rather than letting the same cap starve a wider first letter of the computer's name.
+                if (px(win?.getComputedStyle?.(model.el)?.marginInlineStart) < 0) {
+                    const ink = prefixInk ??= doc.createElement('canvas').getContext?.('2d');
+                    if (ink) {
+                        const first = (word) => {
+                            if (!word?.textContent) return 0;
+                            const style = win.getComputedStyle(word);
+                            ink.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+                            return Math.ceil(ink.measureText(`${Array.from(word.textContent)[0]}…`).width);
+                        };
+                        modelPrefix = Math.max(...modelWordNodes.map(first));
+                        computerPrefix = first(computerWord);
+                    }
+                }
+            }
+            const prefixes = prefixSum(modelPrefix);
+            const wordBudget = textWidth - excess;
+            const sharesPrefix = wordBudget < prefixes + Math.min(computer, computerPrefix);
             const computerCap = sharesPrefix ? waterLevel(modelWidths, excess) : Math.min(computer, wordBudget - prefixes);
             cap = sharesPrefix ? computerCap : waterLevel(modelWords, excess - (computer - computerCap));
             if (computer > computerCap) row.style.setProperty('--capsule-computer-cap', `${computerCap}px`);

@@ -2596,7 +2596,7 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
 }
 .chat-toolbar-row:has(> .chat-scroll-bottom-btn) {
     position: relative;
-    padding-inline-end: calc(var(--space-2) + var(--control-h-float) + var(--composer-row-gap));
+    padding-inline-end: calc(var(--composer-row-inset) + var(--control-h-float) + var(--composer-row-gap));
 }
 /* In the pad, centred on the line's last row of capsules. */
 .chat-toolbar-row > .chat-scroll-bottom-btn {
@@ -2609,7 +2609,7 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
 /* In a narrow dock Latest already floats above the line. Read the width outside the pad so reclaiming the pad
    cannot move the button back onto the line. Wider rows keep their existing stable end reserve. */
 @container composer-dock (max-width: 460px) {
-    .chat-toolbar-row:has(> .chat-scroll-bottom-btn) { padding-inline-end: var(--space-2); }
+    .chat-toolbar-row:has(> .chat-scroll-bottom-btn) { padding-inline-end: var(--composer-row-inset); }
 }
 /* A phone folds the capsule line into the field's row (it has no height of its own): there ↓ keeps its place above the
    composer's end. */
@@ -5771,9 +5771,10 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     justify-content: flex-start;
     flex-wrap: wrap;
     --composer-row-gap: var(--space-2);
+    --composer-row-inset: var(--composer-fit-inset, var(--space-2));
     gap: var(--composer-row-gap);
     min-width: 0;
-    padding: 0 var(--space-2);
+    padding: 0 var(--composer-row-inset);
     /* Size containment: the row's width never depends on what it holds, so the open effort
        strip's measured fit (composer_owner_controls.js) cannot feed back into it. */
     container: composer / inline-size;
@@ -6810,6 +6811,28 @@ textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
     overflow: hidden;
     text-overflow: ellipsis;
 }
+/* Last closed fit: spend the inner gutter and Model's spare spacing before cutting into a prefix.
+   The room's gutter, the gap between controls and every mark keep their usual size. */
+.chat-toolbar-row[data-owner-tight-words] { --composer-fit-inset: 0px; }
+.chat-toolbar-row[data-owner-tight-words] .chat-model-head { padding-inline-end: 2px; }
+[data-owner-tight-words] :is(.chat-model-head, .chat-capsule-computer) { column-gap: 1px; }
+[data-owner-tight-words] .chat-model-head > .chat-capsule-glyph { width: auto; padding-inline-start: var(--space-1); }
+[data-owner-tight-words] .chat-model-head > .chat-capsule-value { margin-inline-start: 0; }
+[data-owner-tight-words] .chat-model-head :is(.chat-capsule-sep, .chat-capsule-computer) {
+    margin-inline-end: 0;
+    padding-inline-start: 0;
+}
+/* Stack Main's last closed fit with a waiting question, for either pointer. Keep the gap between two small
+   targets; at the other joins only one touch reach extends sideways (at most 6px past a 32px body). */
+html[data-layout="stack"] .chat-toolbar-row[data-owner-tight-words]:has(> .chat-question-nav:not([hidden])) {
+    --composer-fit-join: calc(-1 * var(--composer-row-gap));
+    --composer-fit-mark-gap: 0px;
+    --composer-fit-computer-gap: 1px;
+}
+[data-owner-tight-words] > :is(.chat-model-mode, .chat-subagents-mode) { margin-inline-start: var(--composer-fit-join, 0px); }
+[data-owner-tight-words] > .chat-question-nav { margin-inline-start: var(--composer-fit-join, auto); }
+[data-owner-tight-words] .chat-model-head { column-gap: var(--composer-fit-mark-gap, 1px); }
+[data-owner-tight-words] .chat-model-head .computer-mark { column-gap: var(--composer-fit-computer-gap, 3px); }
 .chat-model-mode[data-sheet-open="true"] { border-color: var(--focus-accent-border); }
 .model-source-mark { display: block; flex: 0 0 auto; }
 /* The Model sheet: the popups' floating material above its anchor (a composer row, a work's fact), so nothing under it
@@ -10107,12 +10130,13 @@ html[data-layout="stack"] textarea.chat-input {
 
 html[data-layout="stack"] .chat-toolbar-row {
     --composer-row-gap: 6px;
+    --composer-row-inset: var(--composer-fit-inset, 6px);
     position: static;
     right: auto;
     bottom: auto;
     z-index: auto;
     justify-content: flex-start;
-    padding: 0 6px;
+    padding: 0 var(--composer-row-inset);
 }
 
 /* While the owner reads back through the history the row of capsules folds away (composer_fold.js; owner 19.10, 2A):
