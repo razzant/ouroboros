@@ -305,7 +305,7 @@ class FreeSpace:
             if state in ("listing", "measuring", "running") and operation and self._cancel.is_set():
                 stop = {"operation": operation, "phase": state, "state": "requested"}
         groups = [group_view(group) for group in plan["groups"]] if plan else []
-        shown = run_view(*self._settled(root, run), _free_bytes(root)) if run else None
+        shown = run_view(*self._settled(root, run), _free_bytes(root), say_payloads=True) if run else None
         view: StorageFree = {
             "state": state,  # type: ignore[typeddict-item]
             "plan": plan["id"] if plan else None,

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { apiClient } from '../modules/api_client.js';
+import { applyPayload, pendingMisses, setMissTransport } from '../modules/i18n.js';
 import { initStorage } from '../modules/storage.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 
@@ -1802,6 +1803,124 @@ test('Storage flow releases a proposal\'s files with the exact body it always ha
     assert.deepEqual(body, { plan: 'p1', manual: ['payload:t1'], accept_loss: true });
 });
 
+// Two proposals of one finished task: its id, store and title, each its own files and words. The second's disk image
+// reads zero blocks and its other file has no reading, and its path holds markup characters.
+const sameTask = () => {
+    const same = (offer, files, consequence) => {
+        const entry = proposalEntry(`t1+${offer}`);
+        return { ...entry, task_id: 't1', path: '/data/task_results/artifacts/t1', name: 'Compare sample catalogs',
+            bytes: files.reduce((sum, file) => sum + file.bytes, 0),
+            manual: { ...entry.manual, consequence, files: files.map((file) => ({ ...entry.manual.files[0], ...file })) } };
+    };
+    return [same('payload-p1', [{ path: 'evidence/catalog.sqlite', bytes: 7.4e9 }], 'The sample snapshot cannot be measured again on the same bytes.'),
+        same('payload-p2', [{ path: 'vm/disk.img', bytes: 2.8e9, allocated_bytes: 0, role: 'the smoke VM disk' },
+            { path: 'vm/<nvram> & state.bin', bytes: 1e6, allocated_bytes: null, role: 'the smoke VM state' }],
+        'The VM disk of the smoke run cannot be booted again.')];
+};
+const sameTaskFacts = { revision: 1, version: 'p1.1', pool: poolFacts(2, { manual: { count: 2, bytes: 10.201e9, bytes_complete: true, payloads: 2 },
+    excluded: [{ reason: 'payload_offer', count: 2, manual_count: 2 }] }) };
+const VM_FILES = ['vm/disk.img · File size 2.8 GB · On disk 0 bytes', 'vm/<nvram> & state.bin · File size 1.0 MB · On-disk size unknown'];
+
+test('Storage flow sends exactly the proposal chosen after a cancelled dialog, though another of the same task bears its title', async (t) => {
+    const items = sameTask();
+    const facts = sameTaskFacts;
+    const { mount, routes, calls, document } = await openVersioned(t, items, facts, 'data-free-payload-open');
+    let body = null;
+    routes.set(freeUrl, async (_url, init) => {
+        body = JSON.parse(init.body);
+        return response(freeBody('running', { ...facts, total: 1, run: freeRun({ selected: 1, done: 0, removed: 0, removed_bytes: 0 }) }), 202);
+    });
+    const release = async () => {
+        const click = storageTray(mount).fire('click', { target: trayButton(mount, 'data-free-payload-go') });
+        await settle();
+        return click;
+    };
+    const dialog = () => document.body.querySelector('[role="dialog"]');
+    // This fixture keeps the entities of parsed markup in its text, so an escaped path reads back as escaped.
+    const escaped = (words) => words.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const said = () => dialog().querySelectorAll('dd').map((value) => [value.hasAttribute('data-i18n-authored'), value.children.length, ...value.textContent.split('\n')]);
+    await pick(mount, 0);
+    await pick(mount, 1);
+    let click = await release();
+    assert.match(dialog().querySelector('[data-confirm-body]').textContent, /^This deletes the 3 chosen files for good/);
+    assert.doesNotMatch(dialog().textContent, /\btasks?\b/, 'two proposals of one task are not two tasks');
+    assert.ok(dialog().querySelector('dl').classList.contains('is-stacked'), 'the paths take the whole measure');
+    assert.deepEqual(said(), [
+        [true, 0, 'Compare sample catalogs', items[0].manual.consequence, 'evidence/catalog.sqlite · File size 7.4 GB · On-disk size unknown'],
+        [true, 0, 'Compare sample catalogs', items[1].manual.consequence, ...VM_FILES.map(escaped)],
+    ], 'title and consequence as written, then each file with its own path and reading; markup drawn as text');
+    assert.ok(['[data-confirm-body]', 'dt', '[data-confirm-ok]'].every((selector) => dialog().querySelectorAll(selector)
+        .every((node) => node.hasAttribute('data-i18n-fmt'))), 'Storage opens it composed: the overlay never takes its sizes for keys');
+    await confirmDialog(document, 'cancel');
+    await click;
+    await settle();
+    assert.equal(posts(calls), 0, 'a cancelled dialog sends nothing');
+    await pick(mount, 0, false);
+    click = await release();
+    assert.deepEqual(said(), [[true, 0, 'Compare sample catalogs', items[1].manual.consequence, ...VM_FILES.map(escaped)]], 'no file of the proposal not chosen');
+    assert.deepEqual(dialog().querySelectorAll('dt').map((label) => label.textContent), ['2 files · File size 2.8 GB · On-disk size unknown'], 'its own files');
+    await confirmDialog(document, 'ok');
+    await click;
+    await settle();
+    assert.equal(posts(calls), 1);
+    assert.deepEqual(body, { plan: 'p1', manual: ['payload:t1+payload-p2'], accept_loss: true });
+});
+
+// Another interface language while the release is asked (i18n.js applyPayload says it on the window): the dialog says its
+// composed words again over the same proposal, in place. Its open list and the focus stay; the title, the consequence and
+// the paths stay as written and are never asked of the translation memory; the exact id still goes.
+test('Storage flow says an open release dialog again in a new language, keeping its rows, what is open and the focus', async (t) => {
+    const items = sameTask();
+    const { mount, routes, document, window } = await openVersioned(t, items, sameTaskFacts, 'data-free-payload-open');
+    setMissTransport(() => Promise.resolve(null));
+    const take = (payload) => {
+        const page = globalThis.document;
+        globalThis.document = undefined;  // the producer alone: no overlay walks this stub
+        try { applyPayload(payload); } finally { globalThis.document = page; }
+        window.dispatchEvent({ type: 'ouro:language-changed' });
+    };
+    t.after(() => take({ language: '', english: true, entries: {} }));
+    let body = null;
+    routes.set(freeUrl, async (_url, init) => {
+        body = JSON.parse(init.body);
+        return response(freeBody('running', { ...sameTaskFacts, total: 1, run: freeRun({ selected: 1, done: 0, removed: 0, removed_bytes: 0 }) }), 202);
+    });
+    await pick(mount, 1);
+    const click = storageTray(mount).fire('click', { target: trayButton(mount, 'data-free-payload-go') });
+    await settle();
+    const dialog = document.body.querySelector('[role="dialog"]');
+    const disclosure = dialog.querySelector('details');
+    disclosure.setAttribute('open', '');
+    const cancel = dialog.querySelector('[data-confirm-cancel]');
+    cancel.focus();
+    const [label] = dialog.querySelectorAll('dt');
+    const [value] = dialog.querySelectorAll('dd');
+    take({ language: 'art-x-test', english: false, revision: 1, entries: {
+        'File size {size} · On disk {allocated}': { text: 'Ŝïžë {size} · Ðïšķ {allocated}' },
+        'File size {size} · On-disk size unknown': { text: 'Ŝïžë {size} · Ðïšķ ?' },
+        'Release {count} files': { text: 'Řëļëåšë {count}' },
+    } });
+    assert.equal(document.body.querySelector('[role="dialog"]'), dialog, 'the same dialog stays open');
+    const [labels, values] = [dialog.querySelectorAll('dt'), dialog.querySelectorAll('dd')];
+    assert.ok(labels.length === 1 && labels[0] === label && values.length === 1 && values[0] === value, 'the same rows, written in place');
+    assert.equal(label.textContent, '2 files · Ŝïžë 2.8 GB · Ðïšķ ?');
+    assert.deepEqual(value.textContent.split('\n'), ['Compare sample catalogs', items[1].manual.consequence,
+        'vm/disk.img · Ŝïžë 2.8 GB · Ðïšķ 0 bytes', 'vm/<nvram> & state.bin · Ŝïžë 1.0 MB · Ðïšķ ?']);
+    assert.ok(dialog.querySelector('[data-confirm-body]').textContent.includes('\nŜïžë 2.8 GB · Ðïšķ ?. '));
+    assert.equal(dialog.querySelector('[data-confirm-ok]').textContent, 'Řëļëåšë 2');
+    assert.deepEqual([label.hasAttribute('data-i18n-fmt'), value.hasAttribute('data-i18n-authored')], [true, true], 'still outside the overlay');
+    assert.ok(disclosure.hasAttribute('open'), 'the list stays open');
+    assert.equal(document.activeElement, cancel, 'the keyboard stays');
+    assert.deepEqual(pendingMisses().filter((key) => /nvram|Compare sample|cannot be booted/.test(key)), [], 'authored words are never asked for');
+    take({ language: '', english: true, entries: {} });
+    assert.deepEqual(value.textContent.split('\n').slice(2), VM_FILES, 'English again, as at first');
+    assert.equal(dialog.querySelector('[data-confirm-ok]').textContent, 'Release 2 files');
+    await confirmDialog(document, 'ok');
+    await click;
+    await settle();
+    assert.deepEqual(body, { plan: 'p1', manual: ['payload:t1+payload-p2'], accept_loss: true });
+});
+
 /** Another window counted: the summary moves to revision 2, the pool reads at once and the by-hand list waits on `reread`. */
 function countedElsewhere(routes, facts, reread) {
     routes.set(storageUrl, response(readyBody(2, { ...facts, revision: 2, version: 'p1.2' })));
@@ -1853,8 +1972,8 @@ test('Storage flow keeps a proposal chosen, focused and its files open while the
     await settle();
     assert.ok(tray().querySelector('[data-key="payload-files-payload:t1"]').hasAttribute('open'));
     assert.equal(document.activeElement?.getAttribute('data-key'), 'payload-payload:t1');
-    assert.equal(tray().querySelector('.storage-tray-sum').textContent, '1 chosen', 'nothing is summed from the rows read before the count');
-    assert.equal(tray().querySelector('.storage-free-size'), null, 'no old size beside the proposal');
+    assert.match(tray().textContent, /1 of 1 chosen/, 'the choice survives the reread');
+    assert.doesNotMatch(tray().textContent, /File size \d|On disk \d|On-disk size unknown/, 'no old size for the choice, the proposal or its files');
     assert.equal(trayButton(mount, 'data-free-payload-go'), null);
     assert.equal(trayButton(mount, 'data-free-manual-go').getAttribute('aria-disabled'), 'true', 'Release waits for the whole list');
     reread.resolve(manualPage([proposalEntry('t1')], { version: 'p1.2' }));
@@ -1862,7 +1981,7 @@ test('Storage flow keeps a proposal chosen, focused and its files open while the
     assert.equal(document.activeElement?.getAttribute('data-key'), 'payload-payload:t1');
     assert.ok(tray().querySelector('[data-key="payload-files-payload:t1"]').hasAttribute('open'));
     assert.ok(tray().querySelector('[data-key="payload-payload:t1"]').hasAttribute('checked'));
-    assert.match(tray().textContent, /1 chosen · 7\.4 GB[\s\S]*Release 1 file/);
+    assert.match(tray().textContent, /1 of 1 chosen · File size 7\.4 GB · On-disk size unknown[\s\S]*Release 1 file/);
 });
 
 test('Storage flow keeps the copy being read where it was drawn when a count moves it to the server\'s last page; rows not drawn yet follow the new order, and no old size shows meanwhile', async (t) => {
