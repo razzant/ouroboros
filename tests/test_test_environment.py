@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import signal
 import socket
@@ -595,6 +596,56 @@ pathlib.Path(sys.argv[1]).write_text(f"{os.getpid()} {child.pid}")
 time.sleep(600)
 """
 _LAUNCHER = [sys.executable, "-I", "-S", str(REPO / "scripts" / "safe_test.py")]
+
+
+@pytest.mark.parametrize(("value", "available", "exit_code"), [
+    (None, 0, 0),
+    ("0", 0, 0),
+    ("", 0, 2),
+    ("-1", 0, 2),
+    ("7", 6, 2),
+    ("7", None, 2),
+    ("7", 7, 0),
+])
+def test_safe_test_checks_only_opted_in_scratch(tmp_path, monkeypatch, capsys, value, available, exit_code):
+    main = runpy.run_path(_LAUNCHER[-1])["main"]
+    key = "OUROBOROS_TEST_MIN_FREE_BYTES"
+    if value is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, value)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(sys, "argv", [_LAUNCHER[-1], "--temp-parent", str(scratch), "--", "test-command"])
+    probed, launches = [], []
+
+    def disk_usage(path):
+        probed.append(path)
+        assert path.parent == scratch.resolve() and not list(path.iterdir())
+        if available is None:
+            raise PermissionError("synthetic capacity read failure")
+        return SimpleNamespace(free=available)
+
+    def wait(argv, repo, env):
+        launches.append(argv)
+        assert key not in env
+        return 0
+
+    monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+    monkeypatch.setitem(main.__globals__, "_wait_owning", wait)
+    if exit_code:
+        with pytest.raises(SystemExit) as stopped:
+            main()
+        assert stopped.value.code == exit_code and not launches and not list(scratch.iterdir())
+        err = capsys.readouterr().err
+        if probed:
+            assert f"scratch {probed[0]}" in err and "required 7 bytes" in err
+            assert ("available unknown" if available is None else "available 6 bytes") in err
+        else:
+            assert key in err
+    else:
+        assert main() == 0 and len(launches) == 1
+    assert len(probed) == (value == "7")
 
 
 def _final_root(stderr):

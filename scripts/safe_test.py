@@ -14,6 +14,9 @@ a retention marker keeps only its own test's folder.
 When no evidence destination is selected, a registered private copy's existing
 record sends the run to its owning task's source evidence; an operator checkout
 keeps the checkout-parent `.test-evidence` location.
+`OUROBOROS_TEST_MIN_FREE_BYTES` sets an optional minimum on each chosen
+filesystem before source capture or command launch (DEVELOPMENT "Safe local
+verification"). Unset or zero skips this check.
 The last stderr line names the root once: `SAFE_TEST_RETAINED` or
 `SAFE_TEST_RELEASED` describes that path, not every process anywhere.
 
@@ -37,12 +40,22 @@ import argparse
 import ast
 import json
 import os
-from pathlib import Path
 import runpy
 import signal
 import subprocess
 import sys
 import tempfile
+from contextlib import suppress
+from pathlib import Path
+
+
+_MIN_FREE_BYTES_ENV = "OUROBOROS_TEST_MIN_FREE_BYTES"
+
+
+def _minimum_free_bytes(value: str) -> int:
+    if not value.isascii() or not value.isdecimal():
+        raise ValueError
+    return int(value)
 
 
 def _default_data_root() -> str:
@@ -99,13 +112,17 @@ def main() -> int:
         parser.error("supply a verification command after --")
     if args.timeout is not None and not args.timeout > 0:
         parser.error("--timeout must be a positive number of seconds")
+    try:
+        minimum_free_bytes = _minimum_free_bytes(os.environ.get(_MIN_FREE_BYTES_ENV, "0"))
+    except ValueError:
+        parser.error(f"{_MIN_FREE_BYTES_ENV} must be a nonnegative decimal number of bytes")
     repo = Path(__file__).resolve().parents[1]
     helper = repo / "ouroboros" / "test_environment.py"
     tree = ast.parse(helper.read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         names = ([item.name for item in node.names] if isinstance(node, ast.Import)
                  else [node.module] if isinstance(node, ast.ImportFrom) else [])
-        if any(name not in {"__future__", "ast", "os", "pathlib", "sys", "tempfile"} for name in names):
+        if any(name not in {"__future__", "ast", "os", "pathlib", "shutil", "sys", "tempfile"} for name in names):
             raise RuntimeError("test environment helper must import only its audited stdlib leaves")
     environment = runpy.run_path(str(helper))
     boundary = environment["isolated_environment"]
@@ -148,6 +165,12 @@ def main() -> int:
     owner_data_root = (os.environ.get("OUROBOROS_DATA_DIR", "") or os.environ.get("OUROBOROS_OWNER_DATA_ROOT", "")
                        or _default_data_root())
     try:
+        try:
+            environment["require_test_disk_space"]("scratch", root, minimum_free_bytes)
+        except environment["TestDiskSpaceError"] as exc:
+            with suppress(OSError):
+                root.rmdir()  # This invocation made the empty directory and has no command to reap.
+            parser.exit(2, f"{exc}\n")
         env = boundary(root, repo, keep=(
             "OUROBOROS_RUN_UI_SMOKE", "OUROBOROS_EXPECT_BROWSER_ENGINES",
             # A person's explicit engine for env-driven UI tests. The hermetic gate keeps scrubbing it.
@@ -188,15 +211,15 @@ def main() -> int:
             "import sys; sys.dont_write_bytecode=True; "
             "sys.path.insert(0, sys.argv[1]); "
             "from ouroboros.safe_test_supervisor import main; "
-            "raise SystemExit(main(sys.argv[2], sys.argv[1], sys.argv[7:], "
+            "raise SystemExit(main(sys.argv[2], sys.argv[1], sys.argv[8:], "
             "evidence_parent=sys.argv[3] or None, keep=sys.argv[4]=='1', "
             "timeout=float(sys.argv[5]) if sys.argv[5] else None, "
-            "owner_data_root=sys.argv[6] or None))"
+            "owner_data_root=sys.argv[6] or None, minimum_free_bytes=int(sys.argv[7])))"
         )
         return _wait_owning(
             [sys.executable, "-I", "-S", "-c", bootstrap, str(repo), str(root),
              str(args.evidence_dir.resolve()) if args.evidence_dir else "", "1" if args.keep else "0",
-             repr(args.timeout) if args.timeout is not None else "", owner_data_root, *command],
+             repr(args.timeout) if args.timeout is not None else "", owner_data_root, str(minimum_free_bytes), *command],
             repo, env,
         )
     finally:

@@ -65,4 +65,4 @@ Only a measured birth/command mismatch retires other owned custody, journalled f
 
 ### Test runs
 
-Lanes/`safe_test`: `ProcessContainer`, scrubbed roots (`test_environment.py`); a passed test's `tmp_path` goes after its processes, a marker keeps its folder; private-copy records join its task (PERSISTENCE).
+Lanes/`safe_test`: `ProcessContainer`, scrubbed roots (`test_environment.py`); a passed test's `tmp_path` goes after its processes, a marker keeps its folder; private-copy records join its task (PERSISTENCE). The standalone launcher can require free space on its selected scratch and raw evidence filesystems before capture or command launch (DEVELOPMENT §14).

@@ -18,7 +18,8 @@ import time
 
 from ouroboros.process_containment import ProcessContainer
 from ouroboros.test_environment import (
-    _linked, isolated_environment, kept_facts, release_except_retained, retain_tree, retained_folders,
+    _linked, isolated_environment, kept_facts, release_except_retained, require_test_disk_space, retain_tree,
+    retained_folders,
 )
 from ouroboros.test_evidence import (
     EVIDENCE_DEFAULT_ENV, EVIDENCE_ENV, EVIDENCE_POINTER, FileOutput, describe_gaps, evidence_directory,
@@ -151,7 +152,8 @@ def _record_source(repo: Path, destination: Path) -> str:
     return gap
 
 
-def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, owner_data_root=None) -> int:
+def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, owner_data_root=None,
+         minimum_free_bytes=0) -> int:
     root, repo = Path(root), Path(repo)
     evidence = None
     proc = None
@@ -177,6 +179,7 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
         evidence, fallback = _evidence_directory(repo, root, evidence_parent, owner_data_root)
         if fallback:
             report_diagnostic(f"SAFE_TEST_EVIDENCE_FALLBACK {fallback}: {evidence}")
+        require_test_disk_space("evidence", evidence, minimum_free_bytes)
         (root / EVIDENCE_POINTER).write_text(str(evidence), encoding="utf-8")
         # The command's own runs record inside this run: an explicit parent, never a host default.
         env = {**{key: value for key, value in os.environ.items() if key != EVIDENCE_DEFAULT_ENV},

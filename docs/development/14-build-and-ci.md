@@ -55,6 +55,14 @@ OUROBOROS_RUN_UI_SMOKE=1 OUROBOROS_EXPECT_BROWSER_ENGINES=chromium,webkit \
 
 `--require-ui-browser` rejects narrow/empty collection, missing engines, unsettled cases and unapproved skips (`tests/browser_lane.py`). `--temp-parent` rejects Git ancestors; custom paths may exceed socket limits. Owners export streams, source and declared diagnostics (not runtime archives) to `SAFE_TEST_EVIDENCE` (`--evidence-dir`, `OUROBOROS_TEST_EVIDENCE_ROOT` or docstring default), then reap and release declared scratch on green or red. Unknown inputs stay. `--keep`, root markers and failed export/teardown keep the root; sub-markers keep their test folder. See `SAFE_TEST_RETAINED`/`RELEASED`, docstring for signals/`--timeout`, ARCHITECTURE §9 for bare or killed runs (no cleanup guarantee).
 
+Set `OUROBOROS_TEST_MIN_FREE_BYTES` on a local invocation to require that many available bytes on each filesystem used by the launcher for scratch and raw evidence. For example, require 1 GiB before a focused run:
+
+```bash
+OUROBOROS_TEST_MIN_FREE_BYTES=1073741824 python scripts/run_tests.py tests/test_test_environment.py
+```
+
+Use decimal digits only. Unset or zero disables the check. Malformed input exits 2. Low or unreadable capacity exits 2 before source capture or command launch and reports the selected path, required bytes and available bytes or `unknown` on stderr. The check uses the actual directories after normal allocation, which may create small setup files. Raw evidence can be directed with `OUROBOROS_TEST_EVIDENCE_ROOT`; the runner's own `--evidence-dir` and arbitrary pytest output arguments can write additional files elsewhere. The reading is point-in-time, with no space reserved for this run and no limit on what the run can write.
+
 Launcher and preflight scrub inherited provider/lane/run controls; only the launcher preserves `OUROBOROS_UI_BROWSER_ENGINE` and `OUROBOROS_PREFLIGHT_REQUIRE_{PLUGINS,NODE}`. Bare pytest keeps CI controls; `OUROBOROS_PYTEST_ACTIVE=1` blocks installs, `MAC_CHROMIUM_TMPDIR` confines Chromium staging.
 
 `tests/candidate_checkout.py` owns byte-faithful dirty capture, refusals and boot proof (`origin_proof=True` binds served static/Python by sentinel/VERSION suffix; installed distributions refuse; docstring); `ui_candidate_checkout` owns one copy/session, `direct_server_with_data` (`owned_process_temp`) isolates data/processes/ports/sockets, and `case_checkout` verifies source/copy and restores overlays after proven teardown.
