@@ -5,12 +5,9 @@ This module keeps only the live call's wait and role overrides. It neither
 schedules work nor records physical attempts: every resumed call still goes
 through LLMClient and the ordinary physical-attempt ledger.
 
-Resource recovery order (quota, sign-in, an engine-dated unavailable pool): the
-transport's Auto account rotation, then every configured route of the round,
-and only then the owner. A round whose later route exists returns its refusal
-instead of waiting (``ResourceDeferral``); the owner question is then opened
-from that retained refusal, never from another generation, and nothing sleeps
-to a reset. An inline Presence turn never waits for a resource or the owner.
+Resource recovery tries Auto rotation, configured routes, then the owner (a held primary can wait first).
+``ResourceDeferral`` binds the question to the refused send. Nothing sleeps to a reset;
+an inline Presence turn never waits for a resource or the owner.
 
 It also owns the one execution clock (#939) every finite execution bound reads:
 the narrower of the global ceiling and a task's API/CLI ``execution_timeout_sec``
@@ -106,9 +103,11 @@ def model_wait_reason(error: Exception, *, caller_reason: bool = True) -> str:
     A typed mixed pool means auth plus quota, excluding unknown readiness, disabled accounts and incompatibility.
     A generic pool needs a reported date to wait as unavailable; that date proves neither quota nor how long access is blocked.
     """
+    from ouroboros.route_health import API_KEY_WAIT_REASONS
+
     authored = getattr(error, "task_resource_wait_reason", "")
-    if caller_reason and authored in {"auth", "quota"}:
-        return authored  # a caller can also explicitly wait on unclassified access
+    if authored in API_KEY_WAIT_REASONS or (caller_reason and authored in {"auth", "quota"}):
+        return authored  # an attempt-bound API refusal also counts as a transport reason
     code = getattr(error, "code", "")
     if code in {"auth_required", "subscription_window_exhausted"}:
         return "auth" if code == "auth_required" else "quota"
@@ -128,17 +127,22 @@ def model_wait_reason(error: Exception, *, caller_reason: bool = True) -> str:
     return ""
 
 
-def owner_wait_allowed(waiter: Any, transport_reason: str) -> bool:
+def owner_wait_allowed(waiter: Any, transport_reason: str, *, caller_reason: str = "") -> bool:
     """Whether this refusal may open the owner's account-selection wait.
 
     Direct Presence turns and bounded program returns never open it. Work acting
     for a Place keeps the ordinary wait for auth, a lost connection, mixed or
-    dated-unavailable pools; a typed quota refusal stays off this wait and uses
-    manual Continue where that path is eligible.
+    dated pools. Even a caller-only quota reason bars a Place wait; it stays
+    separate from transport evidence for subscription Continue.
     """
-    if not getattr(waiter, "waits_allowed", False):
-        return False
-    return transport_reason != "quota" or not getattr(waiter, "place_bound", False)
+    from ouroboros.route_health import API_KEY_BILLING
+
+    return bool(getattr(waiter, "waits_allowed", False) and (
+        (transport_reason or caller_reason) not in {"quota", API_KEY_BILLING} or not getattr(waiter, "place_bound", False)))
+
+
+def deferred_owner_wait_allowed(waiter: Any, fact: dict) -> bool:
+    return owner_wait_allowed(waiter, fact.get("transport_reason", ""), caller_reason=fact.get("reason", ""))
 
 
 class RoundQuotaAttempt:
@@ -166,24 +170,6 @@ class RoundQuotaAttempt:
             self.record["attempt_ids"] = self.previous_ids
 
 
-def _confirmed_resource_refusal(error: Exception, *, model: str = "", use_local: bool = False) -> bool:
-    from ouroboros.llm_claudexor import ClaudexorModelError
-
-    capture = getattr(error, "physical_attempt_capture", None)
-    state = getattr(capture, "state", None)
-    if isinstance(error, ClaudexorModelError):
-        return state in {"released", "settled"}
-    # HTTP can conclusively refuse generation without telling the ledger its price.
-    # An unresolved bill is allowed only with that same received HTTP refusal,
-    # never a timeout, interrupted stream, or unsent/late dispatch.
-    return bool(model and not use_local and state in {"settled", "unresolved"} and capture.attempt_id
-                and capture.provider == "openai-compatible" and capture.model == model
-                and capture.provider_status_code == 429
-                and getattr(getattr(error, "response", None), "status_code", None) == 429
-                and not (getattr(error, "stream_incomplete", False) or getattr(error, "receiver_abandoned", False))
-                and (getattr(error, "kimi_code_refusal", None) or (None,))[0] == "subscription_window_exhausted")
-
-
 @dataclass
 class PreparedModelCall:
     """One caller-reprepared send and its existing Main fit authority."""
@@ -191,6 +177,7 @@ class PreparedModelCall:
     kwargs: dict
     physical_context: Any
     candidate_predicate: Any
+    routing_scope: Callable[[], Any] = contextlib.nullcontext
 
 
 @contextlib.contextmanager
@@ -198,7 +185,7 @@ def prepared_call_scope(preparation: dict | PreparedModelCall) -> Iterator[dict]
     if isinstance(preparation, PreparedModelCall):
         from ouroboros.usage_accounting import bind_physical_attempt_context
 
-        with bind_physical_attempt_context(preparation.physical_context, preparation.candidate_predicate):
+        with bind_physical_attempt_context(preparation.physical_context, preparation.candidate_predicate), preparation.routing_scope():
             yield preparation.kwargs
     else:
         yield preparation
@@ -483,7 +470,7 @@ def control_probe_requires_current() -> bool:
 
 def control_probe_active() -> bool:
     return _STRICT_CONTROL_PROBE.get() is not None
-_REPREPARE: contextvars.ContextVar[dict[str, tuple[Callable, Callable | None, bool]] | None] = contextvars.ContextVar(
+_REPREPARE: contextvars.ContextVar[dict[str, tuple[Callable, bool, bool, Callable | None]] | None] = contextvars.ContextVar(
     "ouroboros_model_wait_reprepare", default=None)
 _CALENDAR: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
     "ouroboros_model_wait_calendar", default=())
@@ -587,17 +574,16 @@ def owner_control_reason() -> str | None:
 
 
 class ResourceDeferral:
-    """One round's resource refusal, returned to the round instead of waited in its call.
+    """Retain a refusal for the round's remaining routes or as evidence of a denied wait.
 
-    The round tries its configured routes first. The owner question is then this
-    refusal's own wait, opened from the retained call: catalog checks only, so no
-    generation precedes the owner's answer. A turn that may not wait keeps the fact.
+    After the walk the retained call owns the question; catalog checks do not generate.
     """
 
-    def __init__(self, role: str):
-        self.role = role
+    def __init__(self, role: str, *, defer_allowed: bool = True):
+        self.role, self.defer_allowed = role, defer_allowed
         self.fact: dict = {}
         self._retained: tuple | None = None
+        self.after_wait = False  # a subsequent refusal belongs to the send that followed an in-call wait
 
     def retain(self, receiver: Any, error: Exception, values: dict) -> None:
         binding = (_REPREPARE.get() or {}).get(self.role)
@@ -813,15 +799,13 @@ class TaskModelWait:
                 self.started_monotonic = time.monotonic() - max(0.0, time.time() - float(started_at))
 
     @contextlib.contextmanager
-    def register_reprepare(self, role: str, callback: Callable[[dict], dict], *,
-                           resource_reason: Callable[[Exception], str] | None = None,
-                           owner_model_wake: bool = False) -> Iterator[None]:
-        """Bind one caller's reprepare and optional confirmed-refusal classification.
-
-        Only ordinary round calls opt into primary wakes. Nested helpers keep their waits.
-        """
+    def register_reprepare(self, role: str, callback: Callable[[dict], dict], *, api_key_wait: bool = False,
+                           owner_model_wake: bool = False, held_reason: Callable[[Exception], str] | None = None) -> Iterator[None]:
+        """Bind one caller's reprepare, its attempt-bound API key reading and a declared wait on the primary's own
+        classes (``held_reason``: auth or quota no other reading proved). Only ordinary round calls opt into primary
+        wakes. Nested helpers keep their waits."""
         bindings = dict(_REPREPARE.get() or {})
-        bindings[role] = (callback, resource_reason, owner_model_wake)
+        bindings[role] = (callback, api_key_wait, owner_model_wake, held_reason)
         token = _REPREPARE.set(bindings)
         try:
             yield
@@ -829,9 +813,9 @@ class TaskModelWait:
             _REPREPARE.reset(token)
 
     @contextlib.contextmanager
-    def defer_resource_wait(self, role: str) -> Iterator[ResourceDeferral]:
-        """A later route of this round, or a turn that may not wait, owns this role's refusal."""
-        deferral = ResourceDeferral(role)
+    def defer_resource_wait(self, role: str, *, defer_allowed: bool = True) -> Iterator[ResourceDeferral]:
+        """Retain a disallowed refusal, or an allowed one behind the caller's remaining routes."""
+        deferral = ResourceDeferral(role, defer_allowed=defer_allowed)
         token = _DEFERRED.set((*_DEFERRED.get(), deferral))
         try:
             yield deferral
@@ -1038,24 +1022,22 @@ class TaskModelWait:
     def wait(self, llm: Any, error: Exception, kwargs: dict,
              caller_cancel: threading.Event | None = None, *, after_fallback_walk: bool = False) -> dict:
         """Hold this call's live stack; metadata checks never generate an answer."""
-        from ouroboros import config
+        from ouroboros import config, failure_classification, route_health
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
         from ouroboros.kimi_code import PROFILE
-        from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option, saved_model_role_binding
+        from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, apply_wait_rebind, model_role_option, saved_model_role_binding
         from ouroboros.owner_model import waiting_wake
         from ouroboros.provider_connections import api_connection_for_model, model_connection_profile
         from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model
         from ouroboros.route_choice import (
-            CONNECTION_UPDATED_WAKE, ROUTE_MOVED_WAKE, apply_wait_rebind, wait_watch_change, wait_watch_entry,
+            CONNECTION_UPDATED_WAKE, ROUTE_MOVED_WAKE, wait_watch_change, wait_watch_entry,
         )
 
         role = kwargs["model_role"]
         binding = (_REPREPARE.get() or {}).get(role)
         owner_model_wake = bool(binding and binding[2])
-        watch_state = wait_watch_entry(
-            self, role, kwargs["model"], bool(kwargs.get("use_local")),
-            round_wake=owner_model_wake, after_fallback_walk=after_fallback_walk,
-        )
+        watch_state = wait_watch_entry(self, role, kwargs["model"], bool(kwargs.get("use_local")), round_wake=owner_model_wake,
+                                       after_fallback_walk=after_fallback_walk, refused=error)
         conn_id = api_connection_for_model(kwargs["model"], bool(kwargs.get("use_local")))
         member = model_connection_profile(kwargs["model"], use_local=bool(kwargs.get("use_local"))) == PROFILE
         try:  # a call on the local runtime has no subscription access to observe, whatever its model text names
@@ -1071,21 +1053,23 @@ class TaskModelWait:
         wait_id = uuid.uuid4().hex
         slot_id = str(getattr(current_usage_scope(), "review_slot_id", "") or "")
         reason = model_wait_reason(error)
+        api_reason = reason if reason in route_health.API_KEY_WAIT_REASONS else ""
         # For an observable route, admission alone cannot prove quota; direct routes keep their legacy clock.
         access_reason = model_wait_reason(error, caller_reason=False) if (
-            source and (_confirmed_resource_refusal(error) or reason == "connection_unavailable")) else ""
+            source and (failure_classification.confirmed_subscription_refusal(error) or reason == "connection_unavailable")) else ""
         quota_wait = reason in {"quota", "auth_quota"} and (
             not source or access_reason in {"quota", "auth_quota"})
         row = {"wait_id": wait_id, "task_attempt": self.attempt, "role": role,
                "_slot_id": slot_id,
                "model": kwargs["model"], "source": source,
                **({"connection": conn_id} if conn_id else {}), **({"connection_profile": PROFILE} if member else {}),
-               **({"refusal_code": "subscription_window_exhausted"} if member and _confirmed_resource_refusal(
+               **({"refusal_code": api_reason} if api_reason else {"refusal_code": "subscription_window_exhausted"} if member and failure_classification.confirmed_subscription_refusal(
                    error, model=kwargs["model"], use_local=bool(kwargs.get("use_local"))) else {}),
                # The tier this call captured before waiting, which its continuation pays (the picker's catalog price).
                "processing_preference": str(kwargs.get("processing_preference") or ""),
                "credential_profile_id":"" if reason == "auth_quota" else str(route.get("credentialProfileId") or problem_context.get("credentialProfileId") or account_intent or ""),
-               "credential_harness": "", "reason": reason, "reset_at": str(getattr(error, "reset_at", "") or ""),
+               "credential_harness": "", "reason": {route_health.API_KEY_AUTH: "auth", route_health.API_KEY_BILLING: "unavailable"}.get(reason, reason),
+               "reset_at": str(getattr(error, "reset_at", "") or ""),
                "auto_continue": bool(source) and self.auto_continue.get(role, True), "state": "waiting",
                **({"access_reason": access_reason} if source else {"availability_observation": "unavailable"}),
                "worker_slot_held": self.worker_slot_held, "started_at": utc_now_iso()}
@@ -1120,6 +1104,8 @@ class TaskModelWait:
                 raise ModelWaitInterrupted(control, role=role, cause=error)
 
         try:
+            if api_reason:
+                route_health.announce_api_key_wait(self, error, kwargs["model"], api_reason)
             self._publish(row)
             while True:
                 check_control()
@@ -1136,10 +1122,10 @@ class TaskModelWait:
                         raise ModelWaitInterrupted("task_ended", role=role, cause=error)
                     resolution = applied
                     if switched:
-                        self.overrides[role] = {"model": action["model"], "use_local": action["use_local"],
-                                                "model_account_override": action["credential_profile_id"]}
+                        model, local, account = selected = action["model"], action["use_local"], action["credential_profile_id"]
+                        self.overrides[role] = {"model": model, "use_local": local, "model_account_override": account}
                         self.recipients[role] = dict(action.get("recipient") or {})  # remote_recipients.admit_send
-                        return {**kwargs, **self.overrides[role]}
+                        return apply_wait_rebind(kwargs, selected, explicit=True)
                     return kwargs
                 passive, rebind = wait_watch_change(self, watch_state, ignored_slot=ignored_slot)
                 now = time.monotonic()
@@ -1193,9 +1179,8 @@ class TaskModelWait:
                         continue
                 (caller_cancel.wait if caller_cancel is not None else time.sleep)(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC)
         finally:
-            if row["state"] != "resolved":
-                if self._publish(row, resolution=resolution) is not None:
-                    self.quota_leave(wait_id, slot_id)  # custody was lost, but this call no longer waits
+            if row["state"] != "resolved" and self._publish(row, resolution=resolution) is not None:
+                self.quota_leave(wait_id, slot_id)  # custody was lost, but this call no longer waits
             if resolution in {"resource_available", "model_switched", "retry_requested",
                               ROUTE_MOVED_WAKE, CONNECTION_UPDATED_WAKE} and (
                     self.tool_context is not None or "review_operation" in self.row_facts):
@@ -1458,26 +1443,26 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
         return {**values, "model_poll_control": poll}
 
     def can_wait(context, receiver, error, values):
-        """Wait here, or raise; a deferring round first retains a quota refusal for its later routes."""
-        binding = (_REPREPARE.get() or {}).get(values.get("model_role"))
-        classified = binding[1](error) if binding and binding[1] is not None else ""
-        if classified:
-            error.task_resource_wait_reason = classified
-        reason = model_wait_reason(error)
-        if not (context and not context.closed and values.get("model_role") and reason
-                and (classified or reason == "connection_unavailable" or _confirmed_resource_refusal(
+        """Wait here, or let a deferring round retain the refusal for its later routes."""
+        if not (context and not context.closed and (role := values.get("model_role")) and values.get("wait_for_resources", True)):
+            return False
+        from ouroboros import failure_classification, route_health
+        binding = (_REPREPARE.get() or {}).get(role)
+        if held := (binding[3](error) if binding and binding[3] and not getattr(error, "task_resource_wait_reason", "") else ""):
+            error.task_resource_wait_reason = held  # a declared wait on the primary keeps its sign-in or quota refusal
+        if not ((reason := model_wait_reason(error)) and (held or reason in route_health.API_KEY_WAIT_REASONS
+                or reason == "connection_unavailable" or failure_classification.confirmed_subscription_refusal(
                     error, model=values.get("model", ""), use_local=values.get("use_local", False)))):
             return False
         if getattr(current_usage_scope(), "review_skill", "") and reason in {"auth", "connection_unavailable"}:
             return False  # the skill seat keeps a sign-in or connection refusal; its lifecycle job never parks
-        deferral = _deferral(values["model_role"])
-        # Account rotation, then every configured route, then the owner: sign-in too, so a
-        # healthy configured route keeps working while the refused account awaits repair.
-        if deferral is not None:
-            deferral.retain(receiver, error, values)
-            return False
-        return bool(owner_wait_allowed(context, model_wait_reason(error, caller_reason=False))
-                    and values.get("wait_for_resources", True))
+        allowed = owner_wait_allowed(context, model_wait_reason(error, caller_reason=False), caller_reason=reason)
+        if (deferral := _deferral(role)) is not None:
+            if deferral.defer_allowed or not allowed:
+                deferral.retain(receiver, error, values)
+                return False
+            deferral.after_wait = True
+        return allowed
 
     def merged(result, attempts):
         result[1]["ledger_attempt_ids"] = list(dict.fromkeys([*attempts, *result[1].get("ledger_attempt_ids", [])]))
@@ -1489,12 +1474,15 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
         role = str(values.get("model_role") or "")
         account = values.get("model_account_override")
         return {"role": role, "model": values["model"], "use_local": bool(values.get("use_local")),
+                **({"processing_preference": values.get("processing_preference")} if role == "safety" else {}),
                 "credential_profile_id": account if account is not None else model_role_option(
                     MODEL_ACCOUNTS_KEY, role, model=values["model"], use_local=bool(values.get("use_local")))}
 
-    def begin_wait(context, receiver, error, values, attempts, quota_ids):
+    def begin_wait(context, receiver, error, values, attempts, quota_ids, *, check_api_key_refusal=False):
         error.model_role_route = route_projection(values)
         propagate_model_control(error)
+        if check_api_key_refusal:
+            api_key_refusal(values, error=error)
         current_ids = getattr(error, "unstarted_quota_attempt_ids", None)
         quota_ids = (*quota_ids, *current_ids) if quota_ids is not None and current_ids else None
         error.unstarted_quota_attempt_ids = quota_ids
@@ -1505,6 +1493,17 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
         if attempt_id:
             attempts.append(attempt_id)
         return quota_ids
+
+    def api_key_refusal(values, **outcome):
+        from ouroboros import failure_classification, transport_custody
+
+        binding = (_REPREPARE.get() or {}).get(values.get("model_role"))
+        if binding and binding[1] and values.get("wait_for_resources", True) and not values.get("use_local", False):
+            read = getattr(transport_custody.physical_attempt_tracker(), "api_key_refusal", None)
+            if read and (error := read(**outcome)) is not None:
+                if reason := failure_classification.confirmed_api_key_refusal(error, model=values["model"], use_local=False):
+                    error.task_resource_wait_reason = reason
+                    return error
 
     if inspect.iscoroutinefunction(function):
         @functools.wraps(function)
@@ -1560,10 +1559,12 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
                     if control:
                         raise ModelWaitInterrupted(control, role=values["model_role"])
                     result = function(**{client_parameter: receiver, **values})
+                    if refusal := api_key_refusal(values, usage=result[1]):
+                        raise refusal
                     result[1]["model_role_route"] = route
                     return merged(result, attempts)
             except Exception as error:
-                quota_ids = begin_wait(context, receiver, error, values, attempts, quota_ids)
+                quota_ids = begin_wait(context, receiver, error, values, attempts, quota_ids, check_api_key_refusal=True)
                 values = context.wait(receiver, error, values)
                 preparation = context.reprepare(values["model_role"], values)
     return synchronous

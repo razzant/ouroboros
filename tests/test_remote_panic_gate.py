@@ -69,16 +69,22 @@ def test_a_sent_start_whose_answer_is_unknown_keeps_its_owed_stop(removed):
     assert remote_stops.owed(record) and record["engine_ref"] == _REF
 
 
-def test_an_open_remote_model_operation_keeps_the_gate_open(removed):
+@pytest.mark.parametrize("abandoned", [False, True])
+def test_an_open_remote_model_operation_keeps_the_gate_open(removed, abandoned):
     """An open model operation recorded on the removed engine holds the gate open too, so the boot after a Panic still
     asks its own engine to cancel it (here unreachable: nothing is sent elsewhere)."""
-    from ouroboros import usage_accounting as usage
+    from ouroboros import usage_accounting as usage, usage_store
     from ouroboros.observability import persist_call
 
     reservation = usage.reserve_attempt(usage.AttemptRequest(
         model="claudexor@removed::codex=m", provider="claudexor", drive_root=removed, task_id="t-op",
         root_task_id="t-op", parent_task_id="", reservation_usd=1.0, global_limit_usd=100.0))
     usage.mark_dispatched(reservation)
+    if abandoned:
+        usage.terminalize_abandoned_attempt(reservation, reason="fixture")
+        with usage_store.hold(removed) as txn:
+            attempt = txn.attempt(reservation.attempt_id)
+            assert txn.record_recovery(reservation.attempt_id, {"outcome": "terminal"}, expected_revision=attempt["revision"])
     persist_call(removed, task_id="t-op", call_id=f"{reservation.attempt_id}_model_request",
                  call_type="llm_claudexor_request", payload={}, keep_raw=True,
                  manifest={"invocation_id": reservation.attempt_id, "engine_ref": dict(_REF),

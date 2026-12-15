@@ -94,8 +94,8 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
     """The period's models (cost, calls, tokens and money by class) and its cache writes by what they followed."""
     from ouroboros.manual_pricing import pinned
     from ouroboros.openrouter_attribution import is_public_openrouter_api
-    from ouroboros.pricing import display_tariffs, write_lifetimes
-    from ouroboros.provider_models import normalize_model_identity, provider_for_model
+    from ouroboros.pricing import CATALOG_PROVIDERS, display_tariffs, write_lifetimes
+    from ouroboros.provider_models import normalize_model_identity
     from ouroboros.transcript_prefix import prefix_class
 
     until = time.time() if now is None else float(now)
@@ -115,7 +115,16 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
         if row["provider_reported_cost_only"]:
             return None  # the recorded total is real; public ratios cannot divide it
         model = row["model"]
-        route = str(row["provider"] or provider_for_model(model) or "openrouter").strip().lower()
+        route = str(row["provider"] or "").strip().lower()
+        if route not in CATALOG_PROVIDERS:
+            return None  # no recorded catalog provider; a model spelling cannot divide its recorded total
+        if route == "cloudru":
+            try:
+                rates = json.loads(row["cloudru_tariff"]) if not row["tariff_unpriced"] else None
+            except (TypeError, ValueError):
+                return None
+            return tuple(rates) if isinstance(rates, list) and len(rates) == 4 and all(
+                rate is None or type(rate) in (int, float) and 0 <= rate < math.inf for rate in rates) else None
         if route == "openrouter":
             if row["receipt_endpoint"] and not is_public_openrouter_api(row["receipt_endpoint"]):
                 return None  # an older relocated send has no reported-only flag, only the endpoint it went to

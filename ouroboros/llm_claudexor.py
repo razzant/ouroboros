@@ -20,10 +20,11 @@ from typing import Any
 
 from ouroboros import _usage_wait, config, context_fit
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, ROW_ONLY_HOST_KEYS
-from ouroboros._usage_response import model_operation_usage as _usage, preserve_round_finish, provider_cost_value
+from ouroboros._usage_response import model_operation_usage as _usage, preserve_round_finish
 from ouroboros.anthropic_native_custody import scrub_native_custody
 from ouroboros.claudexor_daemon import ensure_owned_gateway, owned_engine_version, read_owned_gateway
 from ouroboros.deadline_utils import llm_transport_timeout_sec
+from ouroboros.failure_classification import claudexor_no_model_work
 from ouroboros.kimi_code import ECHO_OWNER_KEY
 from ouroboros.gateways.claudexor import (ClaudexorUnavailable, engine_at_least, model_failure_evidence_supported,
                                           operation_query_supported, _READ_TIMEOUT_SEC)
@@ -832,19 +833,25 @@ class _ModelInvocation:
             except Exception as error:
                 log.warning("Model custody observer unavailable: %s", type(error).__name__)
 
-    def error(self, problem: dict | None, detail: dict | None = None, *, unknown: bool = False, rejoinable: bool = False):
+    def error(self, problem: dict | None, detail: dict | None = None, *, unknown: bool = False,
+              rejoinable: bool = False, result: dict | None = None):
         dispatch = (detail or {}).get("dispatch") or {}
         cls = ClaudexorModelError if unknown else ClaudexorModelNotDispatched
         if not unknown:  # an engine refusal on a limit asks the subscription census for a read
             _note_limit_failure(problem)
         error = cls(problem or {"code": "model_operation_failed", "message": "The engine returned no model result."}, model_role=self.role,
-                   operation_id=self.operation_id, route=dispatch.get("route") or {}, unknown=unknown,
+                   operation_id=self.operation_id, route=(result or {}).get("route") or dispatch.get("route") or {}, unknown=unknown,
                    same_operation_recoverable=rejoinable)
-        # The engine's typed answer, its body lost too.
         error.provider_response_received = dispatch.get("state") == "response_received"
-        error.dispatch_not_started = bool(self.operation_id and detail and detail.get("id") == self.operation_id
-                                          and detail.get("state") == "failed" and dispatch.get("state") == "not_started"
-                                          and dispatch.get("startedAt") is None)
+        not_started = bool(self.operation_id and detail and detail.get("id") == self.operation_id
+                           and detail.get("state") == "failed" and dispatch.get("state") == "not_started"
+                           and (result is None or result.get("outcome") == "failed"))
+        error.dispatch_not_started = not_started and dispatch.get("startedAt") is None
+        if not unknown and not_started and result is not None:
+            account = self.payload["account"]
+            pin = account["profileId"] if account.get("mode") == "pin" else ""
+            if _proved_non_delivery(detail, result, self.payload, pin):
+                error.non_delivery_operation, error.non_delivery_pin = self.operation_id, pin
         return error
 
     def receive(self) -> dict:
@@ -895,10 +902,7 @@ class _ModelInvocation:
                     if (detail.get("dispatch") or {}).get("state") == "not_started":
                         if _legacy_auth_reply_conflicts(detail, result):
                             raise self.error(result.get("problem"), detail, unknown=True)
-                        error = self.error(result.get("problem"), detail)
-                        error.dispatch_not_started &= result.get("outcome") == "failed"
-                        error.route = copy.deepcopy(result.get("route") or error.route)
-                        raise error
+                        raise self.error(result.get("problem"), detail, result=result)
                     if result.get("outcome") == "unknown" or (detail.get("dispatch") or {}).get("state") == "unknown":
                         raise self.error(result.get("problem"), detail, unknown=True)
                     if (detail.get("dispatch") or {}).get("state") != "response_received" or result.get("outcome") not in {"completed", "incomplete", "failed"}:
@@ -1234,17 +1238,6 @@ def _processing_failure(result: dict) -> bool:
     return (result.get("problem") or {}).get("code") == "processing_unavailable"
 
 
-def _no_model_work_in_result(result: dict) -> bool:
-    """A typed no-start receipt may omit usage and costs, but cannot contradict them or an answer."""
-    usage, cost = result.get("usage"), result.get("cost")
-    return (result.get("message") is None and not result.get("modelMismatch")
-            and (usage is None or (isinstance(usage, dict) and all(
-                count is None or (type(count) is int and count == 0) for count in usage.values())))
-            and (cost is None or (isinstance(cost, dict) and all(
-                cost.get(key) is None or provider_cost_value(cost[key]) == 0
-                for key in ("cashUsd", "estimatedUsd", "valuationUsd")))))
-
-
 def _legacy_auth_reply_conflicts(detail: dict, result: dict | None = None) -> bool:
     claim = single_send_claim()
     if not isinstance(claim, LegacyResumeSend) or not claim.auth_reissue:
@@ -1256,7 +1249,42 @@ def _legacy_auth_reply_conflicts(detail: dict, result: dict | None = None) -> bo
     return (detail.get("state") != "failed" or stated.get("code") not in (None, "auth_changed")
             or any(flag is not None and flag is not False for flag in started)
             or (result is not None and (result.get("outcome") != "failed" or problem.get("code") != "auth_changed"
-                                        or result.get("nativeContinuation") is not None or not _no_model_work_in_result(result))))
+                                        or result.get("nativeContinuation") is not None or not claudexor_no_model_work(result))))
+
+
+def _proved_non_delivery(detail: dict, result: dict, request: dict, pin: str) -> bool:
+    """A live retry needs consistent receipts, not a label or the accounting release alone.
+
+    The caller binds the terminal not-started operation first. Its ``startedAt`` may date
+    an upload; older engines need not carry ``requestDelivery`` beside the typed result.
+    """
+    if result.get("nativeContinuation") is not None or not claudexor_no_model_work(result):
+        return False
+    for problem, expected in ((detail.get("problem"), (None, "transport_not_delivered")),
+                              (result.get("problem"), ("transport_not_delivered",))):
+        if problem is None and None in expected:
+            continue
+        if not isinstance(problem, dict) or problem.get("code") not in expected:
+            return False
+        ctx = problem.get("context")
+        if ctx is None:
+            continue
+        if not isinstance(ctx, dict) or (ctx.get("generationStarted") is not None and ctx["generationStarted"] is not False):
+            return False
+        delivery = ctx.get("requestDelivery")
+        if delivery is not None and (not isinstance(delivery, dict) or delivery.get("state") != "not_delivered"
+                or delivery.get("responseReceived") is not False or delivery.get("generationStarted", False) is not False):
+            return False
+    routes = (detail["dispatch"].get("route"), result.get("route"))
+    if any(route is not None and not isinstance(route, dict) for route in routes):
+        return False
+    for field, wanted in (("source", request["source"]), ("model", request["model"]),
+                          ("credentialProfileId", pin or None), ("accountFingerprint", None)):
+        values = [route[field] for route in routes if route and route.get(field) is not None]
+        if values and (any(not isinstance(value, str) or value != values[0] for value in values)
+                       or (wanted is not None and wanted != values[0])):
+            return False
+    return True
 
 
 def _proved_processing_refusal(result: dict) -> bool:
@@ -1270,7 +1298,7 @@ def _proved_processing_refusal(result: dict) -> bool:
     return (result.get("outcome") == "failed" and context.get("generationStarted") is False
             and context.get("processingFallback") == "standard"
             and context.get("processingRefusal") in {"capacity", "unsupported"}
-            and _no_model_work_in_result(result)
+            and claudexor_no_model_work(result)
             and (result.get("appliedOptions") or {}).get("serviceTier") is None
             and processing.get("observed") in {None, "unknown"} and not processing.get("observedNative"))
 

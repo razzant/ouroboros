@@ -16,7 +16,7 @@ import time
 from typing import Tuple, Dict, Any, List, Optional
 
 from ouroboros.config import get_runtime_mode, get_safety_call_timeout_sec, get_safety_max_tokens, get_safety_mode
-from ouroboros.model_slots import safety_route
+from ouroboros.model_slots import SafetySlotWatch, safety_route, safety_slot_watch
 from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
 from ouroboros.llm import LLMClient
 from ouroboros.loop_llm_call import classify_llm_exception
@@ -696,9 +696,7 @@ def _light_model_has_reachable_provider(light_model: str) -> bool:
 
 
 def _safety_deadline_epoch(ctx: Optional[Any]) -> Optional[float]:
-    """Task deadline as epoch seconds from the live ToolContext metadata. ToolContext has no
-    ``deadline_ts`` field, so derive it the same way loop.py::_task_deadline_epoch does — this
-    bounds the model-concurrency slot wait by the REAL task deadline (else the 180s ceiling)."""
+    """Use the calendar deadline from ToolContext metadata, as the Main loop does."""
     meta = getattr(ctx, "task_metadata", {}) if ctx is not None else {}
     if not isinstance(meta, dict):
         return None
@@ -747,19 +745,8 @@ def _resolve_safety_routing(selection: tuple[str, bool] | None = None) -> Tuple[
     return False, False, "no Safety model is available: neither remote provider keys nor local routing are configured"
 
 
-# Only a genuine THROUGHPUT signal may wave a safety check through, so the predicate is
-# narrower than "retryable". `classify_llm_exception` folds every transient class —
-# 408, 5xx and timeouts included — into `provider_transient`, and those are outages, not
-# throttling: no retry, this route answered nothing. A `provider_transient`
-# therefore qualifies only when the provider actually said 429, by status code or by the
-# shared rate-limit text vocabulary (`is_rate_limit_text` — imported rather than copied,
-# so the two lanes cannot fork). Permanent classes are already excluded upstream: a
-# structured `insufficient_quota` wins over a 429 status inside that helper: no retry
-# either. On the HTTP-200 body lane (`llm._normalize_remote_response`) the qualifying
-# kind is exactly `rate_limit`, which that module assigns only to a transient body error
-# whose code IS 429; its other body transients are plain outages (no retry; the chain is asked next).
-# Backoff: one 2.0s sleep, inside the range the loop's own transient pattern
-# (`2.0 ** attempt`) spans; no new setting, because this lane has exactly one retry.
+# Retry only throughput limits, not every provider transient. Typed quota wins over 429;
+# statusless errors use the shared text fallback. A body transient qualifies only as `rate_limit` (429).
 _SAFETY_BODY_RATE_LIMIT_KIND = "rate_limit"
 
 
@@ -782,10 +769,8 @@ def _body_is_quota_refusal(body: Dict[str, Any]) -> bool:
 
 _SAFETY_RATE_LIMIT_BACKOFF_SEC = 2.0
 
-# Process-local storm latch: after a NON-fallback-lane check (remote, or a local
-# PRIMARY whose vLLM/proxy 429s) exhausted both attempts on a provider rate limit, every
-# Binding-keyed storm latches for non-Auto routes (Claudexor Auto pools never latch: engine handles
-# account ordering via AccountObservationLedger). Vendor Retry-After overrides the 30s default.
+# Binding-keyed storm latches for non-Auto routes; the engine orders Auto accounts.
+# Vendor Retry-After overrides the default.
 _SAFETY_STORM_COOLDOWN_SEC = 30.0
 _SAFETY_STORM_UNTIL = 0.0
 _LAST_MARKED_STORM_UNTIL = 0.0
@@ -805,16 +790,12 @@ def _mark_storm(error: BaseException, binding: tuple, *, own: bool, fail_open: b
     from ouroboros.failure_classification import safety_mark_storm_entry
     global _SAFETY_STORM_UNTIL, _LAST_MARKED_STORM_UNTIL
     updated = safety_mark_storm_entry(
-        error, binding, own=own, fail_open=fail_open, default_sec=_SAFETY_STORM_COOLDOWN_SEC,
+        error, _safety_attempt_binding(_safety_attempt_route(error), binding),
+        own=own, fail_open=fail_open, default_sec=_SAFETY_STORM_COOLDOWN_SEC,
         primary_storms=_PRIMARY_STORMS, chain_storms=_CHAIN_STORMS, current_global_until=_SAFETY_STORM_UNTIL,
         last_marked=_LAST_MARKED_STORM_UNTIL, now=time.time())
     if updated is not None:
         _SAFETY_STORM_UNTIL = _LAST_MARKED_STORM_UNTIL = updated
-
-
-def _is_throughput_rate_limit(kind: str, status_code: Optional[int], safe_error: str) -> bool:
-    from ouroboros.failure_classification import is_throughput_rate_limit
-    return is_throughput_rate_limit(kind, status_code, safe_error, body_rate_limit_kind=_SAFETY_BODY_RATE_LIMIT_KIND)
 
 
 def _safety_rate_limit_reason(
@@ -822,12 +803,14 @@ def _safety_rate_limit_reason(
 ) -> Optional[str]:
     """Sanitized bounded description when THIS attempt was rate-limited, else None."""
     if exc is not None:
-        from ouroboros.failure_classification import safety_claudexor_rate_limit_override
+        from ouroboros.failure_classification import is_throughput_rate_limit, safety_claudexor_rate_limit_override
         handled, override = safety_claudexor_rate_limit_override(exc, safe_error, is_auto=is_auto)
         if handled:
             return override
         found = classify_llm_exception(exc, safe_error)
-        return f"{found.kind}: {safe_error}"[:300] if _is_throughput_rate_limit(found.kind, found.status_code, safe_error) else None
+        if is_throughput_rate_limit(found.kind, found.status_code, safe_error, body_rate_limit_kind=_SAFETY_BODY_RATE_LIMIT_KIND):
+            return f"{found.kind}: {safe_error}"[:300]
+        return None
     body = usage.get("provider_error") if isinstance(usage, dict) else None
     if not isinstance(body, dict) or _body_is_quota_refusal(body) or str(body.get("kind") or "") != _SAFETY_BODY_RATE_LIMIT_KIND:
         return None
@@ -843,8 +826,7 @@ def _safety_rate_limit_backoff(ctx: Optional[Any]) -> None:
 
 
 def _rate_limited_outcome(
-    ctx: Optional[Any], tool_name: str, error: str, *, local_fallback: bool, attempts: int = 2,
-    first: Optional[dict] = None, retry_after_skipped: bool = False, exhausted_retry: bool = False,
+    ctx: Optional[Any], tool_name: str, error: _SafetyRateLimited, *, local_fallback: bool, first: Optional[dict] = None,
 ) -> "_Assessment":
     "Terminal outcome of a rate-limited check, split by lane; ``first``: the size refusal its repair retry followed."
     first = first or {}
@@ -857,26 +839,25 @@ def _rate_limited_outcome(
         cause = f"{before}the local fallback Safety Supervisor was rate-limited: {error}"
         opened = _Assessment(True, _let_through(cause), status="UNAVAILABLE", cause=cause)
         opened.audit = {"type": "safety_check_rate_limited", "tool": tool_name,  # said once it is let through
-                        "action": "fail_open_local_fallback", "error": error, **first.get("facts", {})}
+                        "action": "fail_open_local_fallback", "error": str(error), **first.get("facts", {})}
         return opened
-    return _safety_unavailable_blocked(ctx, tool_name, error, attempts=attempts, before=before, first=first,
-                                       retry_after_skipped=retry_after_skipped, exhausted_retry=exhausted_retry)
+    return _safety_unavailable_blocked(ctx, tool_name, str(error), attempts=error.attempts, before=before, first=first,
+                                       retry_after_skipped=error.retry_after_skipped, retry_end=error.retry_end)
 
 
 def _safety_unavailable_blocked(
     ctx: Optional[Any], tool_name: str, error: str, *, attempts: int = 2, before: str = "",
-    first: Optional[dict] = None, retry_after_skipped: bool = False, exhausted_retry: bool = False,
+    first: Optional[dict] = None, retry_after_skipped: bool = False, retry_end: str = "",
 ) -> "_Assessment":
     'Rate-limited safety lane: BLOCK this one call with a typed non-verdict outcome (``_mark_storm`` closes the route).'
     from ouroboros.failure_classification import safety_rate_limited_shape_action
     first = first or {}
-    shape, action = safety_rate_limited_shape_action(attempts, retry_after_skipped=retry_after_skipped, exhausted_retry=exhausted_retry)
+    shape, action = safety_rate_limited_shape_action(attempts, retry_after_skipped=retry_after_skipped, retry_end=retry_end)
     log.error("Safety check rate-limited for %s (%s); blocking unchecked: %s", tool_name, shape, error)
     _emit_durable_safety_event(ctx, {"type": "safety_check_rate_limited", "tool": tool_name, "action": action,
                                      "error": error, **first.get("facts", {})})
-    # The provider error goes on its own line: downstream status classification scans
-    # only the FIRST line for outcome markers, and a raw error body could carry one.
-    cause = before + "its provider is rate-limited"
+    # Keep provider text off the first line, where readers classify outcome markers.
+    cause = before + "its provider is rate-limited" + (f"; {shape}" if retry_end == "attempt_limit" else "")
     return _Assessment(False, f"{_unread(cause, again=first.get('again', ''))}\n(provider error: {error})",
                        status="UNAVAILABLE", cause=cause)
 
@@ -897,12 +878,22 @@ def _subject_too_large_blocked(ctx: Optional[Any], tool_name: str, subject_chars
     return _Assessment(False, _unread(cause, "TOO_LARGE"), status="TOO_LARGE", cause=cause)
 
 
+def _safety_attempt_route(evidence: Any) -> dict:
+    return (evidence.get("model_role_route") if isinstance(evidence, dict)
+            else getattr(evidence, "model_role_route", None)) or {}
+
+
+def _safety_attempt_binding(route: dict, sent: tuple) -> tuple:
+    """The wait wrapper stamps the attempted binding, not a provider's model label."""
+    return (route["model"], route["use_local"], route["credential_profile_id"] or "") if route else sent
+
+
 def _safety_model_call(
     *, client: Any, ctx: Optional[Any], tool_name: str, light_model: str,
     use_local: bool, call_type: str, user_prompt: str, on_usage: Any,
     model_role: str = "safety", effort: str = "low", account: Optional[str] = None,
     processing: Optional[str] = None, attempts_limit: int = 2, system_prompt: Optional[str] = None,
-    latch: bool = True, wait_for_resources: Optional[bool] = None,
+    latch: bool = True, wait_for_resources: Optional[bool] = None, slot_watch: SafetySlotWatch | None = None,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     """ONE safety model call, with ONE bounded retry when the provider rate-limits it.
 
@@ -924,11 +915,11 @@ def _safety_model_call(
         extract_retry_after_sec, is_claudexor_auto_binding, safety_overload_fast_retry, safety_retry_backoff_step,
     )
     binding = (light_model, use_local, account or "")
-    is_auto = is_claudexor_auto_binding(binding)
     if latch and time.time() < _primary_storm_until(binding):
         raise _SafetyRateLimited("safety lane cooling down after a recent rate-limit storm; no attempt made", latched=True)
-    with safety_check_wait(ctx, tool_name), checking():  # the tool waits on this check, its retry included
+    with safety_check_wait(ctx, tool_name), checking(), safety_slot_watch(slot_watch):
         reason, fast_retry, last_retry_after, attempts, last_overload, ra_skipped, physical = "", False, None, 0, None, False, 0
+        route: dict = {}
         for attempt in range(attempts_limit):
             if attempt:
                 deadline = _safety_deadline_epoch(ctx)
@@ -973,8 +964,13 @@ def _safety_model_call(
                 from ouroboros.llm_claudexor import propagate_model_error
                 propagate_model_error(e)
                 exc = e
+            route = _safety_attempt_route(exc if exc is not None else usage)
+            if (actual := _safety_attempt_binding(route, binding)) != binding:
+                light_model, use_local, account = binding = actual
+                reason, attempts, last_retry_after, last_overload = "", 0, None, None
+            processing = route.get("processing_preference", processing)
             safe_error = sanitize_tool_result_for_log(f"{type(exc).__name__}: {exc}") if exc else ""
-            rate_limited = _safety_rate_limit_reason(exc, usage, safe_error, is_auto=is_auto)
+            rate_limited = _safety_rate_limit_reason(exc, usage, safe_error, is_auto=is_claudexor_auto_binding(binding))
             on_usage(usage)
             if rate_limited is None:
                 if safety_overload_fast_retry(exc, binding=binding) and attempt < attempts_limit - 1:
@@ -986,11 +982,15 @@ def _safety_model_call(
                 return msg, usage
             reason, attempts = rate_limited, attempts + 1
             last_retry_after = extract_retry_after_sec(exc) if exc is not None else last_retry_after
-            log.warning("Safety check rate-limited for %s (attempt %d/2): %s", tool_name, attempts, reason)
+            log.warning("Safety check rate-limited for %s on %s (%d on this route): %s", tool_name, light_model, attempts, reason)
         if attempts == 0 and last_overload is not None:
             raise last_overload
-        raise _SafetyRateLimited(reason, attempts=attempts, retry_after_sec=last_retry_after,
-                                 retry_after_skipped=ra_skipped, exhausted_retry=physical >= attempts_limit)
+        retry_end = "" if physical < attempts_limit else (
+            "retried_binding" if attempts >= 2 or last_overload is not None else "attempt_limit")
+        error = _SafetyRateLimited(reason, attempts=attempts, retry_after_sec=last_retry_after,
+                                   retry_after_skipped=ra_skipped, retry_end=retry_end)
+        error.model_role_route = route
+        raise error
 
 
 def _safety_routes(model: str, use_local: bool, overrides: Optional[dict] = None) -> List[Tuple[str, bool, str, tuple]]:
@@ -1027,9 +1027,7 @@ def _unanswered(ctx: Optional[Any], tool_name: str, error: Exception, *, fail_op
     """The outcome of a route that answered nothing: the one-route rule. Only the Supervisor's own fallback
     local route may ``fail_open``; any storm is already marked (``_mark_storm``)."""
     if isinstance(error, _SafetyRateLimited):
-        return _rate_limited_outcome(ctx, tool_name, str(error), local_fallback=fail_open, attempts=error.attempts,
-                                     first=first, retry_after_skipped=error.retry_after_skipped,
-                                     exhausted_retry=error.exhausted_retry)
+        return _rate_limited_outcome(ctx, tool_name, error, local_fallback=fail_open, first=first)
     from ouroboros.llm_claudexor import propagate_model_error
     propagate_model_error(error)
     safe_error = sanitize_tool_result_for_log(f"{type(error).__name__}: {error}")
@@ -1066,6 +1064,7 @@ def _run_llm_check(
     if held:  # over the bound: the same capture smaller without loss (as it was when it fits), else held
         return _hold(ctx, tool_name, **held)
     # A deployment's walk judges each of its own routes (below): its primary's access never stops the others.
+    from ouroboros.model_slots import route_binding
     from ouroboros.model_wait import current_model_wait, model_wait_reason, propagate_model_control
     from ouroboros.route_choice import live_route_scope
     with live_route_scope():  # one reading of the routes, chain and accounts this check and its repair use (not the sends)
@@ -1080,6 +1079,7 @@ def _run_llm_check(
         fail_open = _use_local_light and _is_local_fallback and not _needs_checker(ctx)
         waiter = current_model_wait()
         routes = _safety_routes(light_model, _use_local_light, waiter.overrides if waiter else None)
+        watch = SafetySlotWatch(route_binding(*selection, "safety")) if waiter and managed is None else None
     client = LLMClient()
     system_prompt = _get_safety_prompt()
     log.info(f"Running safety check on {tool_name} using {light_model} (local={_use_local_light})")
@@ -1087,9 +1087,9 @@ def _run_llm_check(
     def _emit_safety_usage(usage_payload: Optional[Dict[str, Any]]) -> None:
         if not usage_payload:
             return
+        model, local, _ = _safety_attempt_binding(_safety_attempt_route(usage_payload), (light_model, _use_local_light, ""))
         cost, model_name, provider, _estimated = normalize_usage_cost(
-            usage_payload, model=light_model, use_local=_use_local_light,
-            provider=provider_for_model(light_model, use_local=_use_local_light),
+            usage_payload, model=model, use_local=local, provider=provider_for_model(model, use_local=local),
         )
         _eq = getattr(ctx, "event_queue", None) if ctx is not None else None
         if _eq is not None:
@@ -1104,9 +1104,7 @@ def _run_llm_check(
         else:
             _record_safety_usage(ctx, usage_payload)
 
-    # A route that answers nothing (a throttle after its retry, an outage, a quota or sign-in refusal, an error
-    # body) is an infrastructure fact, not a verdict: the check moves along the owner's chain. With no answer the
-    # Supervisor's own route decides the outcome exactly as before, its owner question (a model wait) included.
+    # Unavailability walks the chain; the Supervisor's own refusal decides after it, including any owner wait.
     from ouroboros.llm_claudexor import propagate_model_error
     from ouroboros.transport_custody import outcome_unknown_on_chain
 
@@ -1114,6 +1112,13 @@ def _run_llm_check(
 
     def pinned(binding: tuple) -> Dict[str, Any]:  # the walk's account, Auto too; a deployment's: no inherited tier
         return {"account": binding[2], **({"processing": ""} if managed is not None else {})}
+
+    call = partial(_safety_model_call, client=client, ctx=ctx, tool_name=tool_name, on_usage=_emit_safety_usage,
+                   system_prompt=system_prompt)
+
+    def local_warning(error: Exception) -> bool:
+        actual = _safety_attempt_binding(_safety_attempt_route(error), binding)
+        return fail_open and actual[1] and actual == routes[0][3]
 
     def record_skips(answered: Optional[Dict[str, str]]) -> None:  # None: no route of the walk answered
         _emit_durable_safety_event(ctx, {"type": "safety_route_fallback", "tool": tool_name,
@@ -1133,12 +1138,9 @@ def _run_llm_check(
         try:
             if index and time.time() < _CHAIN_STORMS.get(binding, 0.0):
                 raise _SafetyRateLimited("cooling down after this route's own rate-limit storm", latched=True)
-            msg, usage = _safety_model_call(
-                client=client, ctx=ctx, tool_name=tool_name, light_model=light_model, use_local=_use_local_light,
-                call_type="safety_supervisor", user_prompt=prompt, on_usage=_emit_safety_usage,
-                system_prompt=system_prompt, model_role=role, latch=not index,
-                wait_for_resources=None if alone else False, **pinned(binding),
-            )
+            msg, usage = call(light_model=light_model, use_local=_use_local_light, model_role=role, latch=not index,
+                              call_type="safety_supervisor", user_prompt=prompt, slot_watch=watch if not index else None,
+                              wait_for_resources=None if alone else False, **pinned(binding))
             failure = "" if alone else _answered_nothing(msg, usage)
             refused = provider_size_refusal(usage=usage) if failure else {}
             own_reply = (msg, usage) if failure and not index else own_reply
@@ -1156,7 +1158,8 @@ def _run_llm_check(
                         msg, usage = own_reply
                         break
                     use_own = index and fail_open and own_failure is not None
-                    return _unanswered(ctx, tool_name, own_failure if use_own else error, fail_open=fail_open and (not index or use_own))
+                    return _unanswered(ctx, tool_name, own_failure if use_own else error,
+                                       fail_open=bool(use_own) or (not index and local_warning(error)))
                 stops = True  # an interruption, unknown outcome or unconfirmed server never moves to another route
                 try:
                     propagate_model_error(error)
@@ -1165,18 +1168,19 @@ def _run_llm_check(
                     if stops and skipped:
                         record_skips(None)
                 if stops:  # never a new verdict, nor the local route's warning for another route's call
-                    return _unanswered(ctx, tool_name, error, fail_open=fail_open and not index)
-            _mark_storm(error, binding, own=not index, fail_open=fail_open)  # later checks skip it in its window
+                    return _unanswered(ctx, tool_name, error, fail_open=not index and local_warning(error))
+            _mark_storm(error, binding, own=not index, fail_open=local_warning(error))
             if alone:
                 if skipped:
                     record_skips(None)
-                return _unanswered(ctx, tool_name, error, fail_open=fail_open)
+                return _unanswered(ctx, tool_name, error, fail_open=local_warning(error))
             own_failure = own_failure if index else error
             failure, refused = f"{type(error).__name__}: {error}", provider_size_refusal(error)
         if not failure:
             if skipped:
-                log.warning("Safety check for %s answered by %s after %s", tool_name, light_model, skipped)
-                record_skips({"model": light_model, "role": role})
+                answered = _safety_attempt_binding(_safety_attempt_route(usage), binding)[0]
+                log.warning("Safety check for %s answered by %s after %s", tool_name, answered, skipped)
+                record_skips({"model": answered, "role": role})
             break
         skipped.append({"model": light_model, "role": role, **refused.get("facts", {}),  # a size refusal: its fact only
                         "error": refused.get("reason") or sanitize_tool_result_for_log(failure)[:300]})
@@ -1189,19 +1193,23 @@ def _run_llm_check(
             return _unanswered(ctx, tool_name, own_failure, fail_open=fail_open)
         else:
             try:  # its quota or sign-in refusal: the owner question comes after the chain, as Main's does
-                msg, usage = _safety_model_call(
-                    client=client, ctx=ctx, tool_name=tool_name, light_model=light_model, use_local=_use_local_light,
-                    call_type="safety_supervisor", user_prompt=prompt, on_usage=_emit_safety_usage,
-                    system_prompt=system_prompt, **pinned(binding))
+                msg, usage = call(light_model=light_model, use_local=_use_local_light, slot_watch=watch,
+                                  call_type="safety_supervisor", user_prompt=prompt, **pinned(binding))
             except Exception as error:
-                _mark_storm(error, binding, own=True, fail_open=fail_open)
-                return _unanswered(ctx, tool_name, error, fail_open=fail_open)
+                _mark_storm(error, binding, own=True, fail_open=local_warning(error))
+                return _unanswered(ctx, tool_name, error, fail_open=local_warning(error))
 
     result = _parse_safety_response(msg.get("content") or "")
     if result is None:
         raw_content = str(msg.get("content") or "")
         failure_class = _classify_safety_parse_failure(msg, usage)
         own = binding == routes[0][3]  # only the walk's first route consults and arms the process latch
+        route = _safety_attempt_route(usage)
+        resumed_lane = _safety_attempt_binding(route, binding)
+        kwargs = pinned(resumed_lane)
+        if resumed_lane != binding:
+            kwargs["processing"] = route.get("processing_preference")
+        light_model, _use_local_light, _ = binding = resumed_lane
         # The same capture fitted with the instruction included; a retry no lossless form of which fits is held, unsent.
         repair_prompt, repair = fit_check_prompt(evidence["render"], evidence["capture"], _SAFETY_BUNDLE_BYTE_BUDGET,
                                                  start=prompt, around=(REPAIR_INSTRUCTION, ""))
@@ -1211,18 +1219,15 @@ def _run_llm_check(
                         tool_name, failure_class)
             _emit_durable_safety_event(ctx, {"type": "safety_parse_retry", "tool": tool_name, "failure_class": failure_class})
             try:
-                repair_msg, repair_usage = _safety_model_call(
-                    client=client, ctx=ctx, tool_name=tool_name, light_model=light_model,
-                    use_local=_use_local_light, call_type="safety_supervisor_repair",
-                    user_prompt=repair_prompt, on_usage=_emit_safety_usage, system_prompt=system_prompt,
-                    model_role=role, latch=own, **pinned(binding),
-                )
+                repair_msg, repair_usage = call(light_model=light_model, use_local=_use_local_light,
+                    call_type="safety_supervisor_repair", user_prompt=repair_prompt,
+                    model_role=role, latch=own, slot_watch=watch if own else None, **kwargs)
                 result = _parse_safety_response(repair_msg.get("content") or "")
                 if result is None:
                     repair_class, repair = _classify_safety_parse_failure(repair_msg, repair_usage), "answered"
             except _SafetyRateLimited as e:  # a chain route's storm closes that route; it never takes the local warning
-                _mark_storm(e, binding, own=own, fail_open=fail_open)
-                return _unanswered(ctx, tool_name, e, fail_open=fail_open and own,
+                _mark_storm(e, binding, own=own, fail_open=local_warning(e))
+                return _unanswered(ctx, tool_name, e, fail_open=own and local_warning(e),
                                    first=provider_size_refusal(usage=usage) if failure_class == "empty" else None)
             except Exception as exc:
                 propagate_model_error(exc)
@@ -1259,10 +1264,9 @@ def _run_llm_check(
             failure = "its own prompt, the first verdict added, does not fit: " + over["reason"]
         else:
             try:
-                msg, usage = _safety_model_call(  # ``usage``: this second check's own, read only below
-                    client=client, ctx=ctx, tool_name=tool_name, light_model=light_model, use_local=_use_local_light,
-                    call_type="safety_second_check", user_prompt=second_prompt, on_usage=_emit_safety_usage,
-                    system_prompt=system_prompt, model_role="subagent:" + row.subagent_id, effort=row.effort or "low",
+                msg, usage = call(light_model=light_model, use_local=_use_local_light,
+                    call_type="safety_second_check", user_prompt=second_prompt,
+                    model_role="subagent:" + row.subagent_id, effort=row.effort or "low",
                     account=row.route.credential_profile_id, processing=row.processing_preference or None,
                     attempts_limit=1, latch=False, wait_for_resources=False)
                 second = _parse_safety_response(msg.get("content") or "")

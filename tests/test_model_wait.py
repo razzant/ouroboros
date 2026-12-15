@@ -500,6 +500,27 @@ def test_skill_reviewer_sign_in_returns_without_opening_a_wait(live_wait):
     assert not controller.waits and events.empty() and len(transport.accepted_operations) == 1
 
 
+@pytest.mark.parametrize("code", ["auth_unavailable", "auth_refresh_failed"])
+def test_a_declared_primary_wait_keeps_an_engine_sign_in_refusal(live_wait, code):
+    """``model_wait_reason`` types neither engine sign-in code; a declared Wait on the primary (the round's
+    ``held_reason``) keeps its classified sign-in on the card, while an undeclared call returns the refusal as it was."""
+    from ouroboros.failure_classification import declared_wait_reason
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    _root, transport, client, controller, events, _decide = live_wait
+    refusal = result(outcome="failed", problem={"code": code, "message": "fixture sign-in refusal", "context": {}})
+    transport.results, transport.dispatch = [refusal, refusal], ["not_started", "not_started"]
+    controller.owner_control = lambda: "cancelled" if controller.waits else None  # Stop once a card is open
+    for declared in (None, declared_wait_reason):  # the round's own binding (loop_model_call._dispatch_round_model)
+        with (controller.register_reprepare("main", lambda values: values, held_reason=declared),
+              pytest.raises((ClaudexorModelError, model_wait.ModelWaitInterrupted)) as raised):
+            client.chat([{"role": "user", "content": "hi"}], MODEL, model_role="main")
+        assert isinstance(raised.value, model_wait.ModelWaitInterrupted) is (declared is not None)
+    waits = [row for row in events.queue if row.get("type") == "task_model_wait"]
+    assert waits and waits[0]["state"] == "waiting" and waits[0]["reason"] == "auth"
+    assert waits[-1]["resolution"] == "cancelled" and len(transport.accepted_operations) == 2
+
+
 def test_confirmed_quota_pauses_the_clock_but_an_unconfirmed_declared_wait_does_not(elapsed_quota_wait):
     """Scenario pair for the clock's evidence: a typed engine refusal with released custody proves quota
     in ``access_reason`` and pauses execution; the same admission reason on an unconfirmed refusal (the
@@ -1385,8 +1406,9 @@ def test_call_can_decline_resource_wait_without_losing_task_binding(live_wait, c
         return (asyncio.run(client.chat_async(messages, MODEL, model_role="light", **kwargs)) if asynchronous
                 else client.chat(messages, MODEL, model_role="light", **kwargs))
 
-    with pytest.raises(ClaudexorModelError) as caught:
+    with controller.defer_resource_wait("light") as deferred, pytest.raises(ClaudexorModelError) as caught:
         call(wait_for_resources=False)
+    assert not deferred.fact  # an opted-out call cannot become a later round's owner wait
     error = caught.value
     assert error.code == code and error.operation_id == "op-0"
     assert error.physical_attempt_capture.state == "released"

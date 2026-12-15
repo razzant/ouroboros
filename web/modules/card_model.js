@@ -32,7 +32,7 @@ import { modelCatalog } from './model_catalog_store.js';
 import { closeModelSheet, openModelSheet } from './model_sheet.js';
 import { sourceMark } from './model_source_mark.js';
 import { receiptWords, resolvedTier, routeTiers, tierNamed, tierWord } from './processing_choice.js';
-import { modelWaitReasonLabel, modelWaitRoleLabel } from './model_wait.js';
+import { apiKeyRefusalLabel, modelWaitReasonLabel, modelWaitRoleLabel } from './model_wait.js';
 import { controlIcon } from './page_icons.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { modalNotice, showToast } from './toast.js';
@@ -63,8 +63,9 @@ const BASIS_WORDS = Object.freeze({
 // accessible name and Details.
 const FACE_BASES = new Set(['owner', 'owner_words', 'owner_press', 'mind']);
 // A fallback's cause is the failed call's code (lead_fact.fallback_cause). The codes whose condition the wait card
-// already names are said in its words (model_wait.js). No card waits for a server engine this computer may not send to
-// yet, so that condition has its own words here; any other code is shown as the server gave it.
+// already names are said in its words (model_wait.js), an API key's own refusal in its card's title. No card waits for
+// a server engine this computer may not send to yet, so that condition has its own words here; any other code is shown
+// as the server gave it.
 const CAUSE_WAIT_REASONS = Object.freeze({ subscription_window_exhausted: 'quota', quota_exhausted: 'quota',
     auth_error: 'auth', auth_required: 'auth', connection_unavailable: 'connection_unavailable' });
 const CAUSE_WORDS = Object.freeze({ remote_scope_unconfirmed: 'Sending to the server engine is not confirmed here' });
@@ -99,7 +100,7 @@ export function causeWords(cause) {
     const code = String(cause || '').trim();
     if (!code || CAUSES_SAID.has(code)) return '';
     const reason = CAUSE_WAIT_REASONS[code];
-    const words = reason ? modelWaitReasonLabel(reason) : CAUSE_WORDS[code];
+    const words = apiKeyRefusalLabel(code) || (reason ? modelWaitReasonLabel(reason) : CAUSE_WORDS[code]);
     return words ? translateString(words) : code;
 }
 

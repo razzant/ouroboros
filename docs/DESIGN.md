@@ -2994,11 +2994,11 @@ cannot be observed, an account not proven, the cases of the owner-action System
 message under Quiz card), never while it goes on by itself. Completed steps remain intact; a held worker slot and its
 effect on the queue are stated only when the host reports that fact.
 
-The quota row offers automatic continuation, initially enabled, and shows a
-known reset time or an explicit unknown; an authentication row instead offers
-the existing Accounts sign-in flow. Both can open Settings, retry explicitly, or
-choose a replacement model/account in the shared model-role editor. The
-replacement affects the named waiting role until its task or review operation
+Subscription quota offers automatic continuation (initially on) and names its reset
+or says it is unknown; sign-in opens the existing Accounts flow. A rejected API key
+or billing refusal names its connection and opens Accounts without a login or reset
+promise. Each supports Retry and the shared model/account editor; Stop uses the
+work's existing controls. A replacement affects the named role until its task or review operation
 ends; an unchecked "Also save this role in Settings" checkbox separately
 requests persistence. Fallback Local stays shared by its Settings group:
 changing Local for one waiting fallback makes the replacement task-only, its

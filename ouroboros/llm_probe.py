@@ -476,6 +476,10 @@ def probe_provider_readiness(
         if headers := go_chat_headers(target):
             candidate["extra_headers"] = headers
         provider = str(target.get("provider") or "")
+        if provider == "cloudru":
+            target["_cloudru_test_price_settings"] = {
+                "OUROBOROS_RUB_USD_RATE": settings.get("OUROBOROS_RUB_USD_RATE", ""),
+            }
 
         if provider == "openai-compatible":
             from ouroboros.llm_ollama import OllamaProgramChanged, chat_ollama, is_ollama

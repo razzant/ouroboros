@@ -1135,12 +1135,17 @@ def test_the_spend_gaps_follow_the_runtime_lane_of_each_role(monkeypatch):
         "openrouter", "anthropic", "ddgs"]
     assert known_spend_gaps(two_keys) == ["Web search"], "the first leg has a catalog price, the second none"
     assert known_spend_gaps({**two_keys, "OUROBOROS_WEBSEARCH_BACKEND": "openrouter"}) == []
-    rouble = {"OUROBOROS_RUB_USD_RATE": "0.012", "CLOUDRU_FOUNDATION_MODELS_API_KEY": "k", "OUROBOROS_WEBSEARCH_BACKEND": "ddgs"}
-    assert known_spend_gaps({**rouble, "OUROBOROS_MODEL": "cloudru::GigaChat-2-Max"}) == []
-    assert known_spend_gaps({**rouble, "OUROBOROS_MODEL": "cloudru@work::GigaChat-2-Max"}) == [], "one catalog for every connection"
-    rouble.pop("CLOUDRU_FOUNDATION_MODELS_API_KEY")
-    assert known_spend_gaps({**rouble, "OUROBOROS_MODEL": "cloudru@work::GigaChat-2-Max"}) == ["all model roles"], (
-        "the catalog is read with the built-in key")
+
+
+def test_cloudru_spend_coverage_uses_the_named_connections_own_key():
+    from ouroboros.provider_models import CONNECTIONS_KEY
+
+    setup = {"OUROBOROS_RUB_USD_RATE": "0.012", "OUROBOROS_WEBSEARCH_BACKEND": "ddgs",
+             "OUROBOROS_MODEL": "cloudru@work::GigaChat-2-Max"}
+    assert known_spend_gaps({**setup, "CLOUDRU_FOUNDATION_MODELS_API_KEY": "other-key"}) == ["all model roles"]
+    row = {"kind": "cloudru", "name": "work", "api_key": "own-key"}
+    assert known_spend_gaps({**setup, CONNECTIONS_KEY: [row]}) == ["Vision"]
+    assert known_spend_gaps({**setup, CONNECTIONS_KEY: [{**row, "enabled": False}]}) == ["all model roles"]
 
 
 def test_a_catalog_kind_on_a_private_endpoint_is_named_as_not_counted():
@@ -1150,14 +1155,14 @@ def test_a_catalog_kind_on_a_private_endpoint_is_named_as_not_counted():
 
     rouble = {"OUROBOROS_RUB_USD_RATE": "0.012", "CLOUDRU_FOUNDATION_MODELS_API_KEY": "k", "OUROBOROS_WEBSEARCH_BACKEND": "ddgs"}
     private = "https://private.invalid/v1"
-    assert known_spend_gaps({**rouble, "OUROBOROS_MODEL": "cloudru::GigaChat-2-Max"}) == []
+    assert known_spend_gaps({**rouble, "OUROBOROS_MODEL": "cloudru::GigaChat-2-Max"}) == ["Vision"]
     assert known_spend_gaps({**rouble, "OUROBOROS_MODEL": "cloudru::GigaChat-2-Max",
                              "CLOUDRU_FOUNDATION_MODELS_BASE_URL": private}) == ["all model roles"]
     rows = [{"kind": "cloudru", "name": "work", "api_key": "row", "base_url": private},
             {"kind": "cloudru", "name": "public", "api_key": "row"}]
     assert known_spend_gaps({**rouble, CONNECTIONS_KEY: rows, "OUROBOROS_MODEL": "cloudru@work::GigaChat-2-Max"}) == [
         "all model roles"]
-    assert known_spend_gaps({**rouble, CONNECTIONS_KEY: rows, "OUROBOROS_MODEL": "cloudru@public::GigaChat-2-Max"}) == []
+    assert known_spend_gaps({**rouble, CONNECTIONS_KEY: rows, "OUROBOROS_MODEL": "cloudru@public::GigaChat-2-Max"}) == ["Vision"]
 
 
 # --- processing tiers: the transport each API row rides, the engine's own words, one route's endpoints ---------

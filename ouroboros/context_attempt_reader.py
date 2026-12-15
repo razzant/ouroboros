@@ -13,6 +13,7 @@ from pathlib import Path
 from ouroboros import observability, usage_store
 from ouroboros.evidence_packs import EvidenceUnavailable
 from ouroboros.model_send_seal import SEAL_VERSION
+from ouroboros.usage_ledger import HTTP_REFUSED
 
 _PAGE_SIZE = 40
 _BODY_LIMIT = 16 * 1024 * 1024  # the request's default bound; --max-bytes only raises it
@@ -72,7 +73,8 @@ def _transport_observation(row: dict) -> str:
     if state == "released":
         return "ledger_released"
     failure = row.get("physical_failure")
-    if isinstance(failure, dict) and failure.get("stage") == "response_body_error":
+    if row.get("transport_outcome") == HTTP_REFUSED or (
+            isinstance(failure, dict) and failure.get("stage") == "response_body_error"):
         return "error_reply_recorded"
     if state == "dispatched":
         return "ledger_dispatch_mark"

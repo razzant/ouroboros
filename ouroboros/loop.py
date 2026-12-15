@@ -494,8 +494,12 @@ def _provider_unavailable_result(
         usage.pop(ROUND_REFUSALS_KEY, None)  # the round ended: its record of content refusals goes with it
         return text, usage, trace
 
+    from ouroboros.failure_classification import PRIMARY_ACCESS_WAIT_REASONS
+
     no_call, wall = provider_no_call_source(ctx.accumulated_usage, is_deadline_exhausted,
                                            compare_output_limit=not is_deadline_exhausted)
+    if not no_call and kind in PRIMARY_ACCESS_WAIT_REASONS and getattr(getattr(ctx.tools, "_ctx", None), "route_wait_on_primary", False):
+        no_call = "same_route_refusal_no_resend"  # keeping the primary does not grant a recap of its failed request
     quota_terminal = (no_call == "resource_refusal_no_resend"
                       and ctx.accumulated_usage["resource_refusal"].get("transport_reason") == "quota"
                       and not (is_transport_wait and not record or is_deadline_exhausted or control_reason))
@@ -887,6 +891,14 @@ def _note_low_start(ctx: Any, plan: Any, mode: str, task_id: str, event_queue: A
         log.warning("The Low-start line of task %s was not queued", task_id, exc_info=True)
 
 
+def _transport_wait_after_yield(episode: Any, error: Any, ctx: _RoundLimitContext) -> Any:
+    """A binding move ends only the released continuation, not an unknown operation's custody."""
+    if episode is not None and episode is getattr(error, "released_continuation_episode", None):
+        _end_episode_budget(episode, ctx.drive_logs, ctx.task_id, ctx.active_model, detail="continuation_route_moved")
+        return None  # Its old route cannot own the next probe or repeat.
+    return episode
+
+
 @avoid_profiles_scoped
 @task_timing_scope(reuse=True)
 def run_llm_loop(
@@ -1068,7 +1080,7 @@ def run_llm_loop(
                         event_queue=event_queue, accumulated_usage=accumulated_usage, task_type=task_type,
                         active_use_local=active_use_local, active_context_mode=active_context_mode,
                         drive_root=drive_root, emit_progress=emit_progress)
-                    stamp_transport_wait_redial_flags(accumulated_usage, transport_wait, PRIMARY_REFUSAL_KINDS)
+                    model_call.transport_continuation = stamp_transport_wait_redial_flags(accumulated_usage, transport_wait, PRIMARY_REFUSAL_KINDS)
                     with round_window(ctx), receiver_abandonable(), working_checkpoint.model_call_scope(limit_ctx):
                         msg, cost, active_context_mode = _call_round_model(model_call)
                     active_model, active_use_local = model_call.active_model, model_call.active_use_local
@@ -1098,7 +1110,7 @@ def run_llm_loop(
                 if model_call is not None:  # the redial starts from what the yielded call applied (wait card, view, low)
                     active_model, active_use_local = model_call.active_model, model_call.active_use_local
                     context_fit_plan, active_context_mode = model_call.context_fit_plan, model_call.active_context_mode
-                free_redial = True
+                transport_wait, free_redial = _transport_wait_after_yield(transport_wait, error, limit_ctx), True
                 continue
             # A wait-card switch can change the route within this very call.
             # Delivery/finalization in the same round must use that applied route.

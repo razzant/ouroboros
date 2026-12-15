@@ -1091,21 +1091,41 @@ def tree_member_results(root_drive: Any, root_task_id: str, *, linked: Iterable[
     return TreeCensus(members, dict(sorted(unresolved.items())))
 
 
-def tree_model_requests(root_drive: Any, root_task_id: str) -> list:
-    """The root's open model attempts (the usage store's open-set index): a census reads them
-    first so their task ids tie damaged rows to this tree. Raises when unreadable: unknown, never none."""
+def tree_model_requests(root_drive: Any, root_task_id: str, *, attempt_ids: Optional[Iterable[str]] = None) -> list:
+    """Full open model rows, including abandoned claims for an addressed owner decision."""
+    from json import dumps
+
     from ouroboros import usage_store
 
-    with usage_store.read(root_drive) as txn:  # captured in one step, decoded after the read closed
-        captured = txn.open_attempt_rows(root_task_id=str(root_task_id))
+    with usage_store.read(root_drive) as txn:
+        root_id = str(root_task_id)
+        captured = (txn.open_attempt_rows(root_task_id=root_id) if attempt_ids is None else
+                    txn.attempt_rows(f"{usage_store._OPEN_PREDICATE} AND root_task_id=? "
+                                     "AND attempt_id IN (SELECT value FROM json_each(?))",
+                                     (root_id, dumps(sorted(attempt_ids)))))
     return usage_store.decode_attempts(captured)
+
+
+def tree_model_custody(root_drive: Any, root_task_id: str, *, include_handoffs: bool = True) -> tuple[set[str], list]:
+    """One money snapshot: all open member links, with full rows only for possible answer handoffs.
+
+    Reserved and abandoned rows can tie damaged task records to the tree even when
+    they are not answer handoffs. Sleep needs only the links, not the send payloads.
+    """
+    from ouroboros import _usage_open_sets, usage_store
+
+    root_id = str(root_task_id)
+    with usage_store.read(root_drive) as txn:
+        links = _usage_open_sets.linked_tasks(txn.conn, root_id)
+        requests = txn.handoff_attempt_rows((root_id,)) if include_handoffs else None
+    members = {_usage_open_sets.task_key(task_id, extra) for task_id, extra in links.tuples()} - {""}
+    return members, usage_store.decode_attempts(requests) if requests is not None else []
 
 
 def trees_model_requests(root_drive: Any, root_task_ids: Iterable[str]) -> Dict[str, list]:
     """The model requests still awaiting an answer (dispatched, unresolved) of many roots in ONE read: the
-    handoffs a display names over every paused tree, one transaction, not one per tree. Admission's
-    ``tree_model_requests`` keeps the whole open set, whose reserved rows tie damaged members to their
-    tree. Raises when unreadable: unknown, never none."""
+    handoffs a display names over every paused tree, one transaction, not one per tree. Admission adds
+    the links in ``tree_model_custody``. Raises when unreadable: unknown, never none."""
     from ouroboros import usage_store
 
     roots = sorted({str(root) for root in root_task_ids})

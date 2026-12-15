@@ -2,7 +2,7 @@
 
 ``owner_pause.trees_model_requests`` answers every paused root in one read of the usage store's open-set index,
 narrowed to dispatched and unresolved rows: the only states ``tree_census.model_handoffs`` names. Admission's
-``tree_model_requests`` keeps the whole open set, whose reserved rows tie damaged members to their tree
+``tree_model_custody`` also reads open member links, including reserved and abandoned attempts
 (``tests/test_tree_census_damage.py``). Attempts are written by the store's own writer, cloned from rows the real
 accounting API produced; the display's consumer (``work_status.model_tails``) is read beside each answer. The mind's
 roster (``peer_roster``) draws the same tails from the same one read, made only when a tree asks.
@@ -199,8 +199,8 @@ def _attempt_reads(monkeypatch):
 @pytest.mark.parametrize("state", ["dispatched", "unresolved", "reserved", "abandoned", "unreadable", "shared_read_fails"])
 def test_a_roster_reads_its_trees_unanswered_sends_once_and_says_what_each_tree_alone_says(tmp_path, monkeypatch, state):
     """Three listed roots that wait and two ended roots whose helpers still run: the roster makes ONE attempt read
-    for its listed roots and one for its unlisted live work (each tree's own read, which walks the tree's whole
-    attempt history, made three and two), and every row says exactly what the tree's own read says, an unreadable
+    for its listed roots and one for its unlisted live work (each tree's own active-row read made three and two),
+    and every row says exactly what the tree's own read says, an unreadable
     store included. When only the shared read fails, every tree reads its own and no tail is lost."""
     from ouroboros import owner_pause, peer_roster, usage_store
     from ouroboros.task_results import write_task_result
