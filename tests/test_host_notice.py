@@ -254,7 +254,8 @@ def test_a_second_boot_after_a_rollback_and_a_deferred_rollback_say_what_happene
     monkeypatch.setattr(update_merge, "_log_supervisor", lambda _row: True)
     monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "")
     monkeypatch.setattr(update_merge, "clear_update_tx", lambda: True)
-    monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: ("ok", {
+    monkeypatch.setattr(update_merge._checkout, "boot_checkout_refusal", lambda _repo: "")
+    monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: ("valid", {
         "phase": update_merge.MARKER_CLEANUP_RETRY_PHASE, "gate_blocked_reason": "rollback_restart_pending",
         "gate_blocked_detail": "rolled back to 0123456789ab", "attempt_id": "a1", "pre_update_sha": "0123456789ab"}))
     cleanup = update_merge._finalize_managed_update_locked(True)

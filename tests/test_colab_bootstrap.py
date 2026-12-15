@@ -303,7 +303,16 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
         read_lazy_dependency()
         return writer(name, result)
 
+    def checkout_path(args, options):
+        assert options["timeout"] == 5 and options["env"]["GIT_ALLOW_PROTOCOL"] == ""
+        if local_git.get("checkout_unverified"):
+            return subprocess.CompletedProcess(args, 128, b"", b"unverified fixture")
+        target = repo if args[-1] == "--show-toplevel" else repo / ".git"
+        return subprocess.CompletedProcess(args, 0, os.fsencode(target.resolve()) + b"\n", b"")
+
     def run(args, **kwargs):
+        if args in (["git", "rev-parse", "--show-toplevel"], ["git", "rev-parse", "--absolute-git-dir"]):
+            return checkout_path(args, kwargs)
         if args[:2] == ["git", "--no-replace-objects"]:
             assert kwargs["env"]["GIT_ALLOW_PROTOCOL"] == "" and kwargs["env"]["GIT_NO_LAZY_FETCH"] == "1"
             if args[2] == "show":
@@ -352,6 +361,8 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
                 events.append("child_settings")
 
             def child_git(argv, **options):
+                if argv[1:2] == ["rev-parse"]:
+                    return checkout_path(argv, options)
                 if argv[1] == "--no-replace-objects":
                     assert options["env"]["GIT_ALLOW_PROTOCOL"] == "" and options["timeout"] == 4
                     return code_copy_git(argv[2:])
@@ -371,7 +382,8 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
                 if name == "sys":
                     return SimpleNamespace(argv=["-c", *args[3:]], path=[])
                 if name == "os":
-                    return SimpleNamespace(environ=env, execv=lambda program, argv: execs.append((program, argv)))
+                    return SimpleNamespace(environ=env, name=os.name, path=os.path, fsdecode=os.fsdecode,
+                                           execv=lambda program, argv: execs.append((program, argv)))
                 return builtins.__import__(name, *a, **kw)
 
             execs = []
@@ -511,7 +523,7 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
     scope = dict(REPO_DIR=repo, DATA_DIR=settings_path.parent, pathlib=pathlib, json=json, contextmanager=contextmanager,
                  deepcopy=deepcopy, re=re,
                  importlib=SimpleNamespace(invalidate_caches=lambda: None),
-                 os=SimpleNamespace(path=os.path, chdir=lambda _: None, environ=environ),
+                 os=SimpleNamespace(path=os.path, name=os.name, fsdecode=os.fsdecode, chdir=lambda _: None, environ=environ),
                  sys=SimpleNamespace(path=[], executable="python", modules=cached),
                  subprocess=SimpleNamespace(run=run, Popen=start_server, SubprocessError=subprocess.SubprocessError),
                  _bootstrap_git=bootstrap_git, _bootstrap_capture=resolve_bridge,
@@ -563,6 +575,19 @@ def test_quickstart_uses_drive_choice_on_a_clean_checkout(tmp_path, drive, env_r
     written = json.loads(path.read_bytes())
     assert written.get("GITHUB_REPO", "") == drive.get("GITHUB_REPO", "")
     assert written.get("_github_local_revision") == drive.get("_github_local_revision")
+
+
+@pytest.mark.parametrize("failure", ["overrides", "checkout_unverified"])
+def test_quickstart_refuses_before_prechannel_fetch_or_settings(tmp_path, failure):
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    settings = tmp_path / "settings.json"
+    events, scope = _run_notebook_launch(
+        repo, settings, {"OUROBOROS_UPDATE_CHANNEL": "development"}, expect_stop=True,
+        environ={"GIT_DIR": str(repo / ".git")} if failure == "overrides" else {},
+        local_git={"checkout_unverified": failure == "checkout_unverified"},
+    )
+    assert events == ["lock"] and "Colab Git checkout could not be verified" in scope["stopped"]
 
 
 # An older checkout's server (a released Stable) connects or creates a code copy from a GitHub token alone.
@@ -1571,8 +1596,11 @@ def test_personal_origin_restore_uses_its_bounded_fetch_not_the_latest_check(tmp
 
 def test_colab_official_fetch_preserves_a_separate_push_address(tmp_path, monkeypatch):
     from ouroboros import colab_bootstrap as bootstrap, repo_remotes
+    from supervisor import git_ops_updates
 
     (tmp_path / ".git").mkdir()
+    # This unit's fake Git answers remote commands only; real checkout proof has a separate consumer test.
+    monkeypatch.setattr(git_ops_updates, "local_boot_checkout", lambda repo: repo == tmp_path)
     source = bootstrap.DEFAULT_OFFICIAL_REPO_URL
     split = repo_remotes.OriginEndpoints((source,), ("git@github.com:studio/manual.git",), separate_push=True)
     monkeypatch.setattr(repo_remotes, "origin_endpoints", lambda _: split)
@@ -1603,8 +1631,10 @@ def test_colab_official_fetch_preserves_a_separate_push_address(tmp_path, monkey
 def test_colab_takes_origin_for_the_update_source_only_on_the_same_server(tmp_path, monkeypatch, origin_url,
                                                                            source_url, renamed):
     from ouroboros import colab_bootstrap as bootstrap, repo_remotes
+    from supervisor import git_ops_updates
 
     (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(git_ops_updates, "local_boot_checkout", lambda repo: repo == tmp_path)
     origin = repo_remotes.OriginEndpoints((origin_url,), (origin_url,))
     monkeypatch.setattr(repo_remotes, "origin_endpoints", lambda _: origin)
     commands = []
@@ -1624,6 +1654,21 @@ def test_colab_takes_origin_for_the_update_source_only_on_the_same_server(tmp_pa
     moved = [["git", "remote", "rename", "origin", "managed"], ["git", "remote", "set-url", "managed", source_url]]
     kept = [["git", "remote", "add", "managed", source_url]]  # another server's origin stays the person's
     assert [args for args in commands if args[:2] == ["git", "remote"]] == [["git", "remote"], *(moved if renamed else kept)]
+
+
+def test_colab_refuses_empty_local_git_before_falling_into_outer_repository(tmp_path, monkeypatch):
+    from ouroboros import colab_bootstrap as bootstrap
+    from tests._workspace_git import git_repository, world_git
+
+    outer = git_repository(tmp_path / "outer")
+    checkout = outer / "source"
+    (checkout / ".git").mkdir(parents=True)
+    config_before = (outer / ".git" / "config").read_bytes()
+    monkeypatch.setattr(bootstrap, "_run_colab_git_network", lambda *_a, **_k: pytest.fail("Colab fetched"))
+    with pytest.raises(RuntimeError, match="Git could not identify|another worktree"):
+        bootstrap.clone_or_update_repo(checkout, source_url=str(outer))
+    assert (outer / ".git" / "config").read_bytes() == config_before
+    assert world_git(outer, "remote") == b""
 
 
 def test_clone_or_update_repo_fast_forwards_existing_checkout(tmp_path, monkeypatch):

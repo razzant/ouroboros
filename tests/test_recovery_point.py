@@ -115,7 +115,7 @@ def _arm_colab_server_phase(server, monkeypatch, repo, drive, served_sha, ready,
 
 @pytest.mark.parametrize("case", ["legacy_idle", "bound_idle", "applied_legacy_tx", "providerless", "unready", "failed_import",
                                   "moved_legacy", "ordinary_source", "wrong_source_snapshot", "wrong_executing_repo",
-                                  "not_applied", "pending_store_switch"])
+                                  "not_applied", "pending_store_switch", "git-override-at-finalization"])
 def test_colab_recovery_point_follows_only_a_ready_smoked_generation(colab_boot, monkeypatch, case):
     from supervisor import git_ops_updates, update_merge
 
@@ -193,7 +193,15 @@ def test_colab_recovery_point_follows_only_a_ready_smoked_generation(colab_boot,
         store_switch.record_switch_intent(drive, target_sha=first, target_ref=first, reason="test", door="update_replace")
         switch_intent = drive / store_switch.INTENT_REL
         pending = switch_intent.read_bytes()
-    server._boot_managed_update_tasks()
+    if case == "git-override-at-finalization":
+        # The launch's witnessed HEAD still matches; the inherited Git target must stop promotion.
+        with monkeypatch.context() as redirected:
+            redirected.setenv("GIT_DIR", str(repo / ".git"))
+            server._boot_managed_update_tasks()
+        assert observed == [{"finalized": False, "reason": "colab_boot_source_mismatch"}] and not settled
+        assert sent == [{"type": "update_status_ready", "available": False, "check_ok": False}]
+    else:
+        server._boot_managed_update_tasks()
     assert len(observed) == 1
     if case == "pending_store_switch":
         assert observed[0] == {"finalized": False, "reason": "no pending update"}

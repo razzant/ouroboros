@@ -3,6 +3,7 @@
 import base64
 import json
 import logging
+import os
 import traceback
 
 import pytest
@@ -12,6 +13,16 @@ from ouroboros import skill_source_git as transport
 TOKEN = "synthetic-github-source-token"
 ENCODED = base64.b64encode(f"x-access-token:{TOKEN}".encode("utf-8")).decode("ascii")
 AUTH_REFUSAL = "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
+
+
+def _fake_checkout(argv, cwd):
+    """Model the local checkout identity independently of fetch/token handling."""
+    if argv[1] == "init":
+        (cwd / ".git").mkdir()
+    if argv[1] == "rev-parse" and argv[2] in {"--show-toplevel", "--absolute-git-dir"}:
+        path = cwd if argv[2] == "--show-toplevel" else cwd / ".git"
+        return 0, os.fsencode(path.resolve()) + b"\n", b""
+    return None
 
 
 @pytest.fixture
@@ -49,8 +60,8 @@ def test_fetch_credentials_are_scoped_to_github_https(credentials, tmp_path, mon
 
     def run(argv, *, cwd, env, **kwargs):
         calls.append((argv, env))
-        if argv[1] == "init":
-            (cwd / ".git").mkdir()
+        if answer := _fake_checkout(argv, cwd):
+            return answer
         if argv[1] == "fetch" and authenticated and token_source != "none" and env["GIT_CONFIG_COUNT"] == "1":
             return 128, "", AUTH_REFUSAL
         return 0, "a" * 40, ""
@@ -82,8 +93,8 @@ def test_stale_token_does_not_break_public_reads(credentials, tmp_path, monkeypa
     fetches = []
 
     def run(argv, *, cwd, env, **kwargs):
-        if argv[1] == "init":
-            (cwd / ".git").mkdir()
+        if answer := _fake_checkout(argv, cwd):
+            return answer
         if argv[1] == "fetch":
             fetches.append(env)
             if env["GIT_CONFIG_COUNT"] != "1":
@@ -114,7 +125,9 @@ def test_only_authentication_refusals_retry_once_with_a_configured_token(
     monkeypatch.setenv("GITHUB_TOKEN", token)
     attempts = []
 
-    def run(argv, *, env, **kwargs):
+    def run(argv, *, env, cwd, **kwargs):
+        if answer := _fake_checkout(argv, cwd):
+            return answer
         if argv[1] == "fetch":
             attempts.append(env["GIT_CONFIG_COUNT"])
             return 128, "", failure if len(attempts) == 1 else "remote: Invalid username or token."
@@ -156,7 +169,9 @@ def test_token_retry_never_asks_this_computers_credential_helpers(credentials, t
     monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
     envs = []
 
-    def run(argv, *, env, **kwargs):
+    def run(argv, *, env, cwd, **kwargs):
+        if answer := _fake_checkout(argv, cwd):
+            return answer
         if argv[1] == "fetch":
             envs.append(env)
             return 128, "", AUTH_REFUSAL
@@ -192,6 +207,8 @@ def test_fetch_errors_redact_credentials_from_messages_logs_and_cache(
     message = f"synthetic failure: {TOKEN} AUTHORIZATION: basic {ENCODED}"
 
     def run(argv, **kwargs):
+        if answer := _fake_checkout(argv, kwargs["cwd"]):
+            return answer
         if argv[1] != "fetch":
             return 0, "", ""
         if phase == "authenticated" and kwargs["env"]["GIT_CONFIG_COUNT"] == "1":
@@ -314,6 +331,88 @@ def test_source_checkout_keeps_repository_authored_attributes(newline_source, tm
     transport.fetch_tree(target, str(source), "HEAD")
     assert (target / "run.cmd").read_bytes() == b"echo explicit\r\n"
     assert (target / "SKILL.md").read_bytes() == (source / "SKILL.md").read_bytes()
+
+
+@pytest.mark.parametrize("layout", ["broken-directory", "gitfile", "symlink"])
+def test_stale_skill_cache_does_not_fetch_into_its_enclosing_repository(newline_source, monkeypatch, layout):
+    source, git, _config = newline_source
+    target = source / "cache"
+    target.mkdir()
+    if layout == "gitfile":
+        (target / ".git").write_text("gitdir: ../.git\n")
+    elif layout == "symlink":
+        try:
+            (target / ".git").symlink_to(source / ".git", target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"Directory symlinks unavailable: {exc}")
+    else:
+        (target / ".git").mkdir()
+    sentinel = target / "SKILL.md"
+    sentinel.write_bytes(b"unsaved cache contents")
+    before = git(source, "show-ref"), (source / ".git" / "config").read_bytes()
+
+    def no_command(*_args, **_kwargs):
+        pytest.fail("an unverified cache must not reach the writer or fetch")
+
+    monkeypatch.setattr(transport, "_git", no_command)
+    monkeypatch.setenv("GIT_DIR", str(source / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(source))
+    with pytest.raises(transport.SkillSourceFetchError, match="Cannot use the skill source cache"):
+        transport.fetch_tree(target, str(source), "HEAD")
+    assert transport.fetch_signals(target) is None
+    assert (git(source, "show-ref"), (source / ".git" / "config").read_bytes()) == before
+    assert sentinel.read_bytes() == b"unsaved cache contents"
+
+
+def test_independent_source_cache_keeps_working_under_inherited_git_paths(newline_source, tmp_path, monkeypatch):
+    source, git, config = newline_source
+    outer = tmp_path / "another-project"
+    outer.mkdir()
+    git(outer, "init", "--quiet")
+    (outer / "local.txt").write_bytes(b"staged in the outer project\n")
+    git(outer, "add", "local.txt")
+    git(outer, "-c", "user.name=Outer", "-c", "user.email=outer@example.invalid", "commit", "-qm", "outer")
+    (outer / "local.txt").write_bytes(b"unstaged in the outer project\n")
+    branch = git(source, "symbolic-ref", "--short", "HEAD").decode().strip()
+    (source / "SKILL.md").write_bytes((source / "SKILL.md").read_bytes() + b"A newer change.\n")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Source", "-c", "user.email=source@example.invalid", "commit", "-qm", "second")
+    commit = git(source, "rev-parse", "HEAD").decode().strip()
+    # Model a hub with a separate signals branch. A depth-1 fetch of a tip that
+    # is also the source HEAD cuts the history at HEAD, and last_changed deliberately leaves out a path whose
+    # newest commit is such a boundary.
+    signals = b'{"skills": {"newline-skill": 1}}\n'
+    git(source, "switch", "--quiet", "--orphan", "signals")
+    (source / "signals.json").write_bytes(signals)
+    git(source, "add", "signals.json")
+    git(source, "-c", "user.name=Signals", "-c", "user.email=signals@example.invalid", "commit", "-qm", "signals")
+    git(source, "switch", "--quiet", branch)
+    assert git(source, "rev-parse", "signals").decode().strip() != commit
+    assert not (source / "signals.json").exists()
+    target = tmp_path / "cache"
+    gitdir = outer / ".git"
+
+    def outer_state():
+        return (git(outer, "show-ref"), (outer / "local.txt").read_bytes(),
+                [(gitdir / name).read_bytes() for name in ("config", "index", "HEAD")],
+                sorted(p.relative_to(gitdir) for p in (gitdir / "objects").rglob("*") if p.is_file()))
+
+    before, host_config = outer_state(), config.read_bytes()
+    with monkeypatch.context() as inherited:
+        inherited.setenv("GIT_ALLOW_PROTOCOL", "file")
+        for key, path in {"GIT_DIR": gitdir, "GIT_WORK_TREE": outer, "GIT_INDEX_FILE": gitdir / "index",
+                          "GIT_OBJECT_DIRECTORY": gitdir / "objects"}.items():
+            inherited.setenv(key, str(path))
+        env = dict(os.environ)
+        for _ in range(2):  # seed an independent cache, then prove the existing one before refreshing it
+            assert transport.fetch_tree(target, str(source), "HEAD", depth=10) == commit
+            assert (target / "SKILL.md").read_bytes() == (source / "SKILL.md").read_bytes()
+            assert transport.fetch_signals(target) == signals
+            shallow = target / ".git" / "shallow"  # fetch_signals' depth 1 may cut its own tip, never the source HEAD
+            assert commit not in (shallow.read_text(encoding="utf-8").split() if shallow.is_file() else [])
+            assert transport.last_changed(target, {"skill": "SKILL.md"})["skill"]
+        assert dict(os.environ) == env
+    assert outer_state() == before and config.read_bytes() == host_config
 
 
 def _interrupt_source_refresh(drive, row, *, checkout_number, interruption):

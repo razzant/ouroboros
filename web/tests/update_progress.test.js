@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { UPDATE_TOAST_SEEN_KEY } from '../modules/update_announcement.js';
-import { announceableTarget, announcementUnread, arrivalReading, assistedUpdatePhase, checkFailureReason, checkOutcome, dismissUpdateAttempt, initUpdateStatus, RECOVERY_RETRY, shareLocalRestart, unfinishedRecovery, updateAttemptView, updatePillWord, updateReadTicket } from '../modules/update_status.js';
+import { announceableTarget, announcementUnread, arrivalReading, assistedUpdatePhase, bindUpdateRefreshEvents, checkFailureReason, checkOutcome, dismissUpdateAttempt, initUpdateStatus, RECOVERY_RETRY, shareLocalRestart, unfinishedRecovery, updateAttemptView, updatePillWord, updateReadTicket } from '../modules/update_status.js';
 import { appendHtml, installDomDouble } from './dom_double.js';
 import { fluentIcon } from '../modules/page_icons.js';
 import { renderNavRail, renderNavRows } from '../modules/pages.js';
@@ -16,7 +16,6 @@ const CAVEAT_GLYPH = fluentIcon('warning', 16, 'filled');
 const STAGE_GLYPH = fluentIcon('arrow-sync', 16, 'filled');
 const RESTART_GLYPH = fluentIcon('arrow-clockwise', 16, 'regular');
 const UNRESOLVED_GLYPH = fluentIcon('alert', 16, 'filled');
-import { bindUpdateRefreshEvents } from '../modules/update_status.js';
 import { updateVerdict } from '../modules/updates.js';
 import { checkFailure } from '../modules/update_letter_view.js';
 import { apiClient } from '../modules/api_client.js';
@@ -133,7 +132,7 @@ test('progress invalidation refreshes an apply but cannot certify boot completio
     let phase = 'updating';
     const reads = [], restart = [];
     const binding = bindUpdateRefreshEvents({ ws, getPhase: () => phase,
-        loadStatus: (value) => reads.push(value), reconcileRestart: (value) => restart.push(value) });
+        loadStatus: (value) => reads.push(value), reconcileRestart: () => restart.push(binding.restartEvidence(updateReadTicket())) });
     listeners.get('update_progress_changed')();
     assert.deepEqual(reads, [{ fetchRemote: false, preservePhase: true }]);
     phase = 'restarting';
@@ -2634,8 +2633,53 @@ test('an after-ready unread GET keeps the verified offer on the row and in its b
     });
 });
 
-// A check that failed over a standing offer says so where it is shown and replaces nothing the row already verified;
-// the offer's facts stand together through the failed answer (Neon 1: the Dashboard\u2019s failed Check).
+test('a Git checkout refusal withdraws the sidebar offer and is shared from both GET and Check', async () => {
+    const sha = 'b'.repeat(40);
+    const offer = verifiedOffer(sha, { current_version: '7.13.4-alpha.0', checked_at: 't1' });
+    const refusal = { ...offer, available: false, safe_to_apply: false, current_sha: '', latest_sha: '',
+        checked_at: '', checked_target_sha: '', check_ok: false, from_cache: false, warnings: ['git_checkout_unverified:proof unavailable'] };
+    const restored = { ...offer, checked_at: 't4' };
+    for (const fromCheck of [false, true]) await withIndicator(async ({ env, show, pill, parts, world }) => {
+        const shared = [], dispatch = globalThis.window.dispatchEvent;
+        globalThis.window.dispatchEvent = (event) => {
+            if (event.type === 'ouro:update-status-read') shared.push(event.detail);
+            return dispatch(event);
+        };
+        await show(offer);
+        assert.equal(pill().hidden, false);
+        assert.equal(updateToastsIn(env.doc).length, 1);
+        const late = updateReadTicket();
+        if (fromCheck) {
+            // Check is reachable from the plain version, not the green Update capsule. An older GET can disclose
+            // another offer while this Check is out, but the Check's own answer must still withdraw it.
+            await show({ ...offer, available: false, checked_at: 't2' });
+            const earlierGet = updateReadTicket();
+            assert.equal(parts().check.hidden, false);
+            parts().check.click();
+            assert.equal(world.checks.length, 1);
+            assert.equal(world.checks[0].selection, 'development');
+            globalThis.window.emit('ouro:update-status-read', { detail: { status: { ...offer, checked_at: 't3' }, ticket: earlierGet, source: 'page' } });
+            assert.equal(pill().hidden, false, 'the earlier GET disclosed an offer while the Check was pending');
+            world.checks[0].resolve(refusal);
+            await settle();
+        } else await show(refusal);
+        const received = shared.at(-1)?.status;
+        assert.deepEqual([received?.available, received?.checked_at, received?.check_ok], [false, '', false]);
+        assert.equal(pill().hidden, true);
+        assert.equal(updateToastsIn(env.doc).length, 0);
+        assert.equal(parts().check.hidden, false, 'the install can check again');
+        world.status = restored;
+        globalThis.window.emit('ouro:update-status-read', { detail: { status: offer, ticket: late, source: 'page' } });
+        assert.equal(pill().hidden, true, 'an older read cannot resurrect the offer');
+        await show(restored);
+        assert.equal(pill().hidden, false, 'a new verified read can restore the offer');
+        assert.equal(parts().note.hidden, true);
+        globalThis.window.emit('ouro:update-status-read', { detail: { status: refusal, ticket: late, source: 'page' } });
+        assert.equal(pill().hidden, false, 'an older refusal cannot invalidate newer evidence');
+    });
+});
+
+// An ordinary failed check leaves the offer; it does not disprove the checkout that was used to find it.
 test('a failed Check answer shared by the Updates page never erases the standing verified offer from the row', async () => {
     const shaB = 'b'.repeat(40);
     await withIndicator(async ({ env, show, pill }) => {

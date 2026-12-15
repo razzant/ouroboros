@@ -476,7 +476,7 @@ def _stage_candidate_for_review(
         status = _git().run_cmd(["git", "status", "--porcelain", "--ignore-submodules=none"], cwd=ctx.repo_dir)
     except Exception as exc:
         return git_failure("status", exc)
-    if not status.strip():
+    if not status.strip() and not (paths is None and not came_from_detached_checkout and _clean_assisted_merge(ctx, repo)):
         return fail(
             "⚠️ GIT_LOST_WORKTREE_ON_DETACHED_CHECKOUT_FAILED: working tree is clean "
             "after detached HEAD reconciliation. The detached commits may have been "
@@ -496,6 +496,15 @@ def _stage_candidate_for_review(
                                     "left_out": sorted(uncertain - selected)}
         ctx._commit_attribution = attribution["selection"]
     return classification_paths, snapshot_paths, None
+
+
+def _clean_assisted_merge(ctx: ToolContext, repo: pathlib.Path) -> bool:
+    """Keeping ours may change only the parent vector; ordinary empty staging still refuses."""
+    from supervisor.git_ops import current_repo_dir
+    from supervisor.update_merge import authorized_assisted_task, managed_assisted_precommit_verify
+
+    tx = authorized_assisted_task(getattr(ctx, "task_id", ""), getattr(ctx, "task_metadata", None))
+    return bool(tx and repo.resolve() == current_repo_dir().resolve() and managed_assisted_precommit_verify(tx)[0])
 
 
 def _receptive_wave(ctx: ToolContext, wave: contextlib.ExitStack, *, review_only: bool, staged_binding=None) -> tuple:

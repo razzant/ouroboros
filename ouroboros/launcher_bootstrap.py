@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from ouroboros.desktop_media import host_environment
-from ouroboros.git_selection import selected_git
+from ouroboros.git_selection import BOOT_CHECKOUT_TIMEOUT_SEC, BootCheckoutUnverified, checkout_for_boot, selected_git
 from ouroboros.unindexed import bytecode_prefix
 
 
@@ -196,15 +196,29 @@ def checkout_sha(repo_dir: pathlib.Path) -> str:
     """HEAD of the checkout, or "" when Git or the repository is unavailable (never a guess)."""
     from ouroboros.platform_layer import merge_hidden_kwargs
 
+    env = _checkout_observation_env()
+    kwargs = {"cwd": str(repo_dir), "check": False, "env": env, "timeout": BOOT_CHECKOUT_TIMEOUT_SEC}
+
+    def capture(args):
+        result = subprocess.run([selected_git(env), *args], capture_output=True, **merge_hidden_kwargs(kwargs))
+        return result.returncode, result.stdout, result.stderr
+
     try:
+        if not checkout_for_boot(repo_dir, capture, env=env):
+            return ""
         shown = _capture_git(
-            subprocess.run, [selected_git(), "rev-parse", "HEAD"], machine_stdout=True,
-            **merge_hidden_kwargs({"cwd": str(repo_dir), "check": False,
-                                   **({"env": host_environment()} if sys.platform == "linux" else {})}),
+            subprocess.run, [selected_git(env), "rev-parse", "HEAD"], machine_stdout=True, **merge_hidden_kwargs(kwargs),
         )
-    except OSError:
+    except InterruptedError:
+        raise
+    except (BootCheckoutUnverified, OSError, subprocess.SubprocessError):
         return ""
     return shown.stdout.strip() if shown.returncode == 0 else ""
+
+
+def _checkout_observation_env() -> dict[str, str]:
+    return {**(host_environment() if sys.platform == "linux" else os.environ),
+            "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1"}
 
 
 _LOADED_CHECKOUT_SHA = ""  # the commit whose modules this launcher process imported (remember_loaded_checkout)
@@ -271,7 +285,7 @@ def launcher_sources_changed(repo_dir: pathlib.Path, loaded_sha: str | None = No
             loaded.add((relative.with_suffix(".py") if relative.suffix == ".pyc" else relative).as_posix())
     probe = subprocess.run([selected_git(), "diff", "--quiet", loaded_sha, head, "--", *sorted(loaded)],
                            **merge_hidden_kwargs({"cwd": str(repo_dir), "capture_output": True, "check": False,
-                               **({"env": host_environment()} if sys.platform == "linux" else {})}))
+                                                  "env": _checkout_observation_env()}))
     return probe.returncode == 1
 
 
@@ -475,15 +489,9 @@ def _run_git(context: BootstrapContext, args: list[str], *, cwd: pathlib.Path, c
     )
 
 
-def _remote_url(context: BootstrapContext, repo_dir: pathlib.Path, remote_name: str) -> str:
-    result = _run_git(context, ["git", "remote", "get-url", remote_name], cwd=repo_dir, check=False, machine_stdout=True)
-    return str(getattr(result, "stdout", "") or "").strip() if result.returncode == 0 else ""
-
-
 def _remote_names(context: BootstrapContext, repo_dir: pathlib.Path) -> set[str]:
-    result = _run_git(context, ["git", "remote"], cwd=repo_dir, check=False, machine_stdout=True)
-    lines = str(getattr(result, "stdout", "") or "").splitlines() if result.returncode == 0 else ()
-    return {line.strip() for line in lines if line.strip()}
+    result = _run_git(context, ["git", "remote"], cwd=repo_dir, machine_stdout=True)
+    return {name.strip() for name in result.stdout.splitlines() if name.strip()}
 
 
 def _sha256_file(path: pathlib.Path) -> str:
@@ -609,15 +617,14 @@ def _clone_repo_from_bundle(context: BootstrapContext, manifest: dict[str, Any])
 
 
 def _install_managed_repo(context: BootstrapContext, manifest: dict[str, Any], *, reason: str) -> str:
-    preserved_origin_url = _remote_url(context, context.repo_dir, "origin") if (context.repo_dir / ".git").exists() else ""
     archived_repo = _archive_existing_repo(context, reason)
-    temp_repo = _clone_repo_from_bundle(context, manifest)
+    temp_repo = None
     try:
+        temp_repo = _clone_repo_from_bundle(context, manifest)
         shutil.move(str(temp_repo), str(context.repo_dir))
-        if preserved_origin_url:
-            _run_git(context, ["git", "remote", "add", "origin", preserved_origin_url], cwd=context.repo_dir, check=False)
     except Exception:
-        _remove_if_exists(temp_repo)
+        if temp_repo is not None:
+            _remove_if_exists(temp_repo)
         if archived_repo is not None and not context.repo_dir.exists():
             shutil.move(str(archived_repo), str(context.repo_dir))
         raise
@@ -634,9 +641,26 @@ def ensure_managed_repo(context: BootstrapContext) -> str:
     if not (context.repo_dir.is_absolute() and context.data_dir.is_absolute()):
         raise RuntimeError("OUROBOROS_REPO_DIR and OUROBOROS_DATA_DIR must be absolute paths; nothing was moved.")
     manifest = load_bundle_manifest(context)
+
+    env = _checkout_observation_env()
+
+    def capture(args):
+        # Git pathnames are byte records; newline normalization belongs only to the text readers.
+        result = context.hidden_run([selected_git(env), *args], cwd=str(context.repo_dir), env=env,
+                                    capture_output=True, check=False, timeout=BOOT_CHECKOUT_TIMEOUT_SEC)
+        return result.returncode, result.stdout, result.stderr
+
+    try:
+        local_checkout = checkout_for_boot(context.repo_dir, capture, env=env)
+    except BootCheckoutUnverified as exc:
+        if not (context.repo_dir / "server.py").is_file():
+            raise
+        context.log.warning("Skipped managed Git bootstrap at %s: %s. Inspect Git and reopen the app to retry.",
+                            context.repo_dir, exc)
+        return "git-unverified"
     if not context.repo_dir.exists():
         return _install_managed_repo(context, manifest, reason="missing")
-    if not (context.repo_dir / ".git").exists():
+    if not local_checkout:
         from ouroboros.platform_layer import is_mount_point
 
         try:
@@ -767,7 +791,7 @@ def bootstrap_repo(context: BootstrapContext) -> bool:
         context.log.warning("World profile generation failed: %s", exc)
 
     deps_ok = True
-    if outcome != "unchanged":
+    if outcome not in {"unchanged", "git-unverified"}:
         deps_ok = install_deps(context)
         if not deps_ok:
             context.log.warning(

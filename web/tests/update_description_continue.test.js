@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { lastObservedAttempt, updateVerdict } from '../modules/updates.js';
 import { checkFailure, retainUnreadLetter, updateLetterView as projectLetter } from '../modules/update_letter_view.js';
-import { bindUpdateRefreshEvents, heldStatusOutranks, statusReadFailed, updateReadTicket } from '../modules/update_status.js';
+import { bindUpdateRefreshEvents, heldStatusOutranks, statusReadFailed, updateCheckoutUnverified, updateReadTicket } from '../modules/update_status.js';
 
 const source = readFileSync(new URL('../modules/updates.js', import.meta.url), 'utf8');
 const start = source.indexOf('    let statusRefreshPromise = null;');
@@ -38,7 +38,7 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
 // own: a press under way and its receipt.
 function harness(apiClient, initialStatus, operation = {}) {
     return new Function('apiClient', 'initialStatus', 'checkFailure', 'retainUnreadLetter', 'lastObservedAttempt',
-        'updateLetterView', 'updateVerdict', 'operation', 'updateReadTicket', 'heldStatusOutranks', 'statusReadFailed', `
+        'updateLetterView', 'updateVerdict', 'operation', 'updateReadTicket', 'heldStatusOutranks', 'statusReadFailed', 'updateCheckoutUnverified', `
         let latestStatus = initialStatus, latestTicket = 0;
         let phase = '';
         let restartNeeded = false;
@@ -57,7 +57,7 @@ function harness(apiClient, initialStatus, operation = {}) {
                 { pending: operation.pending, taskId: unrefreshedReceipt?.taskId,
                     pressRevision: operation.pressRevision, replacesRevision: unrefreshedReceipt?.replacesRevision }) };
     `)(apiClient, initialStatus, checkFailure, retainUnreadLetter, lastObservedAttempt, updateLetterView, updateVerdict, operation, updateReadTicket,
-        heldStatusOutranks, statusReadFailed);
+        heldStatusOutranks, statusReadFailed, updateCheckoutUnverified);
 }
 
 function client(name) {
