@@ -866,11 +866,12 @@ WINDOW_DRAG = """async ([x, y, how, name]) => {
         const room = lit[0] || rooms().find((r) => r.getClientRects().length && !r.closest('[inert]'));
         const field = room?.querySelector('.chat-field'), input = room?.querySelector('textarea'), hint = lit[0]?.querySelector('.chat-drop-hint');
         const words = input && getComputedStyle(input), quote = room?.querySelector('.chat-quote--composer');
+        const background = field && getComputedStyle(field).backgroundColor;
         return { lit: lit.map((r) => r.id), receives: document.documentElement.dataset.fileDrop || null,
             words: hint && getComputedStyle(hint).visibility === 'visible' ? hint.textContent : '', hint: hint ? box(hint) : null,
             named: hint ? drawn(hint, name) : null,
             fit: hint ? { small: hint.hasAttribute('data-wraps'), whole: hint.scrollWidth <= hint.clientWidth && hint.scrollHeight <= hint.clientHeight } : null,
-            field: field ? { shows: shows(field), lit: getComputedStyle(field).backgroundColor === soft, ...box(field) } : null,
+            field: field ? { shows: shows(field), lit: background === soft, background, soft, ...box(field) } : null,
             draft: input ? { value: input.value, shows: shows(input), scrolled: input.scrollTop,
                 top: input.getBoundingClientRect().top + (input.scrollTop ? 0 : parseFloat(words.paddingTop)),
                 line: input.getBoundingClientRect().top + parseFloat(words.paddingTop) + parseFloat(words.lineHeight) / 2 } : null,
@@ -885,9 +886,16 @@ WINDOW_DRAG = """async ([x, y, how, name]) => {
             scrim: getComputedStyle(document.querySelector('#project-panel-backdrop')).opacity }; };
     // The fade and the field's colour have run: 400 ms on a machine that draws on time. A slow one draws them late, so
     // the transitions themselves are waited for (a few seconds at most), and the picture is of where they end.
-    const settled = async () => { await new Promise((resolve) => setTimeout(resolve, 400));
-        for (const until = performance.now() + 5000; performance.now() < until && document.getAnimations().some(
-            (motion) => motion instanceof CSSTransition && motion.playState !== 'finished');) await new Promise(requestAnimationFrame); };
+    const settled = async () => {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        for (const until = performance.now() + 5000; performance.now() < until;) {
+            // A delayed frame can still show the old fill before WebKit lists the transitions.
+            await new Promise(requestAnimationFrame);
+            const field = document.querySelector('.drag-active .chat-field');
+            if (field && getComputedStyle(field).backgroundColor !== soft) continue;
+            if (!document.getAnimations().some(m => m instanceof CSSTransition && m.playState !== 'finished')) break;
+        }
+    };
     const taken = [fire('dragenter'), fire('dragover')];
     await settled();
     const held = picture();
@@ -994,7 +1002,8 @@ def test_with_two_rooms_on_screen_the_file_goes_to_the_room_under_the_pointer(sh
         held = seen["held"]
         assert all(seen["taken"]) and held["lit"] == [room] and held["receives"] == receives, (seen["at"], seen)
         assert held["words"] == f"Drop files to attach to {name}", ("with two rooms the words say no anywhere", seen)
-        assert held["field"]["lit"] and held["field"]["shows"] == 1, ("the receiving field lies in no softened box", seen)
+        assert held["field"]["lit"] and held["field"]["shows"] == 1, (
+            "the receiving field lights without dimming", seen["at"], held["field"], seen)
         assert seen["after"]["lit"] == [] and seen["after"]["scrim"] == "1", ("the end of the drag returns everything", seen)
     assert strip["held"]["scrim"] == "0" and panel["held"]["scrim"] == "1", ("the scrim lifts only while Main receives", facts)
     assert sidebar["staged"] == {"page-chat": 1, project: 1}, ("each drop is staged in the room that was lit", facts)
