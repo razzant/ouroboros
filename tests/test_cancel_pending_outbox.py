@@ -320,7 +320,7 @@ def test_capacity_eviction_and_a_failed_copy_are_worded_as_unconfirmed(tmp_path,
     def refuse(*_args, **_kwargs):
         raise OSError("Too many open files")
 
-    monkeypatch.setattr("ouroboros.observability.preserve_salvaged_output", refuse)
+    monkeypatch.setattr("ouroboros.observability.preserve_undelivered_output", refuse)
     row = {"task_id": "t-evicted", "chat_id": 9, "text": "owed", "delivery_id": "d-evicted"}
     td._disclose_exhausted_delivery(tmp_path, row, reason="outbox_capacity")
     (text,) = notices

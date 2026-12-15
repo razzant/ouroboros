@@ -61,6 +61,7 @@ import json
 import logging
 import pathlib
 import sqlite3
+import zlib
 from typing import Any, Dict, Mapping, NamedTuple, Optional
 
 from ouroboros.chronicle_store import LATE_REVIEW_OPERATION, ChronicleStore, is_late_review_mark
@@ -761,37 +762,57 @@ def _place_roomless(chronicle, stop):
             log.debug("late review %s placement deferred", mark["id"], exc_info=True)
 
 
-def _collect_ended_plan_asks(drive_root: Any, stop: Any, *, candidates=None, on_examined=None) -> int:
+def _collect_ended_plan_asks(drive_root: Any, stop: Any, *, candidates=None, on_check=None) -> int:
     """The crash window of a plan reply: a seat of an ended task whose producer completed while nobody was
     listening settles at $0 through the organ's own collector (``plan_ask.collect_pending``), whose settlement
-    keeps the reply in its room. The ask's pending seat is the duty, so nothing else is written for it; a seat
-    with no retained outcome stays pending and is never cleaned. Only contention keeps an examination
-    owed; deterministic failures rest until the task changes, without discharging any pending seat."""
-    from ouroboros.maintenance import _contention  # D15->D17 is lazy-only
+    keeps the reply in its room. An examination with no retained outcome leaves that seat pending.
+    ``on_check`` reports availability to the job, which owns retry and wake acknowledgement."""
     from ouroboros import plan_record  # D15->D06 is lazy-only
+    from ouroboros import store  # D15->D17 is lazy-only
     from ouroboros.task_store import plan_collection_candidates  # D15->D17 is lazy-only
     from ouroboros.tools.plan_ask import collect_pending  # D15->D06 is lazy-only
 
     root, settled = pathlib.Path(drive_root), 0
-    try:
-        for task_id in plan_collection_candidates(root, stop=stop) if candidates is None else candidates:
-            if stop is not None and stop():
-                break
-            try:
-                record = plan_record.load_plan_record(root, task_id)
-                pending = {(ask.get("ask_id"), seat.get("seat_id")) for ask, seat in plan_record.pending_participants(record)}
-                if pending and ended_task_row(root, task_id, strict=True) is not None:
-                    after = collect_pending(None, record, state_root=root, task_id=task_id)
-                    settled += sum(1 for ask in after.get("asks") or [] for seat in ask.get("participants") or []
-                                   if (ask.get("ask_id"), seat.get("seat_id")) in pending and seat.get("status") != "pending")
-            except Exception as exc:
-                log.warning("plan record of %s: its pending seats stay pending", task_id, exc_info=True)
-                if _contention(exc):
-                    continue
-            if on_examined is not None:
-                on_examined(task_id)
-    except Exception:
-        log.warning("plan records are unreadable; their pending seats stay pending", exc_info=True)
+
+    def discover():
+        try:
+            yield from plan_collection_candidates(root, stop=stop)
+        except (store.StoreError, OSError, ValueError):
+            log.warning("plan records are unreadable; their pending seats stay pending", exc_info=True)
+
+    seen = set()
+    read_failures = (store.StoreError, OSError, sqlite3.Error, EOFError, zlib.error)
+
+    def unavailable_seat(exc):
+        nonlocal failure, contention
+        if isinstance(exc, store.StoreBusy):
+            contention = True
+        else:
+            failure = failure or exc
+
+    for task_id in discover() if candidates is None else candidates:
+        if stop is not None and stop():
+            break
+        if task_id in seen:
+            continue
+        seen.add(task_id)
+        failure, contention = None, False
+        try:
+            record = plan_record.load_plan_record(root, task_id)
+            pending = {(ask.get("ask_id"), seat.get("seat_id")) for ask, seat in plan_record.pending_participants(record)}
+            if pending and ended_task_row(root, task_id, strict=True) is not None:
+                after = collect_pending(None, record, state_root=root, task_id=task_id, unattended=True,
+                                        on_unavailable=unavailable_seat)
+                settled += sum(1 for ask in after.get("asks") or [] for seat in ask.get("participants") or []
+                               if (ask.get("ask_id"), seat.get("seat_id")) in pending and seat.get("status") != "pending")
+        except (*read_failures, ValueError, TypeError, AttributeError, KeyError) as exc:
+            log.warning("plan record of %s: its unsettled seats stay pending", task_id, exc_info=True)
+            if isinstance(exc, plan_record.PlanRecordInvalid) and isinstance(exc.__cause__, store.StoreError):
+                failure = exc.__cause__  # the plan writer wraps typed store failures for its ordinary callers
+            elif isinstance(exc, read_failures):
+                failure = exc  # invalid stored inputs rest, but an unavailable read or write is not a successful check
+        if on_check is not None:
+            on_check(task_id, failure, contention)
     return settled
 
 

@@ -613,6 +613,8 @@ class TestCacheSplitOwnership:
         import asyncio
 
         from ouroboros import review_substrate
+        from ouroboros.configured_subagents import SUBAGENTS_SETTING
+        from ouroboros.settings_integrity import task_settings_scope, task_settings_snapshot
         from ouroboros.tools import plan_review_runtime
         from tests.test_reviewer_slot_identity import _fake_ctx, _substrate_stub
 
@@ -620,20 +622,28 @@ class TestCacheSplitOwnership:
         real = _substrate_stub(ran)
 
         def capture(request, **kwargs):
-            seen.append(dict(request.usage_attribution))
+            seen.append((request.retry_key, dict(request.usage_attribution), dict(kwargs["reserved_operations"])))
             return real(request, **kwargs)
 
         monkeypatch.setattr(review_substrate, "run_review_request", capture)
         monkeypatch.setattr(plan_review_runtime, "LLMClient", lambda *a, **k: object())
-        monkeypatch.delenv("OUROBOROS_REVIEWER_SLOTS", raising=False)
-        monkeypatch.setenv("OUROBOROS_REVIEW_MODELS", "m/one")
         ctx = _fake_ctx(tmp_path)
-        slots = plan_review_runtime.plan_review_slots()
+        seats = ("critic-a", "critic-b")  # two rows on the same model share neither seat nor operation identity
+        settings = {SUBAGENTS_SETTING: {"enabled": True, "items": [
+            {"subagent_id": seat, "route": {"kind": "api_model", "target_id": "m/one"},
+             "recommended_use": "Reviews plans.", "review_eligible": True, "delivery": "packet"} for seat in seats
+        ]}}
+        with task_settings_scope(task_settings_snapshot(settings, {})):
+            slots = plan_review_runtime.plan_review_slots()
+        assert tuple(slot.slot_id for slot in slots) == seats
         for key in ("plan_review:fp-a:1", "plan_review:fp-b:2"):
-            asyncio.run(plan_review_runtime.run_plan_review_slots(
-                ctx, slots, system_prompt="s", user_content="u", retry_key=key,
+            reserved = {seat: f"{key}:{seat}:operation" for seat in seats}
+            rows = asyncio.run(plan_review_runtime.run_plan_review_slots(
+                ctx, slots, system_prompt="s", user_content="u", retry_key=key, reserved_operations=reserved,
             ))
-        assert [row.get("review_wave_id") for row in seen] == ["plan_review:fp-a:1", "plan_review:fp-b:2"]
+            assert [(row["slot_id"], row["operation_id"]) for row in rows] == list(reserved.items())
+            assert seen[-1] == (key, {"review_wave_id": key}, reserved)
+        assert len(seen) == 2 and ran == list(seats) * 2
 
     def test_a_rebuilt_attempt_starts_from_a_cold_split(self, tmp_path, monkeypatch):
         import queue as queue_module

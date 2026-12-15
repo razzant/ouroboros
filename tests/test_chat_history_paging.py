@@ -635,7 +635,7 @@ def test_saved_delivery_warning_follows_its_attempt_across_history_pages(
                                   "shared-current-copy", "shared-old-copy"])
 def test_retry_on_an_older_page_shows_the_current_answers_outbox_disposition(tmp_path, monkeypatch, debt):
     from ouroboros.gateway import history_paging
-    from ouroboros.observability import preserve_salvaged_output
+    from ouroboros.observability import preserve_undelivered_output
     from ouroboros.terminal_outbox import _registry_document, _registry_path
     from ouroboros.terminal_projection import completion_notice
     from supervisor.terminal_delivery import delivery_id_for
@@ -645,7 +645,7 @@ def test_retry_on_an_older_page_shows_the_current_answers_outbox_disposition(tmp
     old_path, current_path = "saved/first.txt", "saved/second.txt"
     if debt.startswith(("shared-", "same-answer-")):
         copied = "First answer" if debt == "shared-old-copy" else "Second answer"
-        old_path = current_path = preserve_salvaged_output(tmp_path, f"{tid}.undelivered", copied)
+        old_path = current_path = preserve_undelivered_output(tmp_path, tid, copied)
     old_debt = {"state": "exhausted", "delivery_id": old_id, "preserved_path": old_path}
     old = {"status": "failed", "task_attempt": 2 if debt == "old-revision" else 1, "reason_code": "tool_error",
            "terminal_delivery": old_debt}
@@ -853,9 +853,9 @@ def test_source_delivery_across_project_main_late_card_and_history(tmp_path, mon
     registry.write_text(json.dumps(data), encoding="utf-8")
     assert all(outcome.get("terminal_delivery") == expected for outcome in revised())
     if current == "saved":
-        from ouroboros.observability import preserve_salvaged_output
+        from ouroboros.observability import preserve_undelivered_output
 
-        assert preserve_salvaged_output(tmp_path, f"{tid}.undelivered", old["text"]) == shared
+        assert preserve_undelivered_output(tmp_path, tid, old["text"]) == shared
         for outcome in revised():
             assert outcome["terminal_delivery"] == {**expected, "preserved_path": None}
             assert shared not in completion_notice(outcome)["detail"]
