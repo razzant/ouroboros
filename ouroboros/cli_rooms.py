@@ -31,6 +31,7 @@ class Room:
     project_id: str = ""
     name: str = "Main"
     root: str = ""
+    routing_generation: int | None = None
 
     @property
     def title(self) -> str:
@@ -62,7 +63,8 @@ def room_of(row: Any) -> Room:
     if (type(chat) is not int or chat in (0, MAIN_CHAT_ID) or not isinstance(pid, str)
             or not explicit_project_id_ok(pid) or not isinstance(root, str) or "\x00" in root):
         raise ValueError("the response did not identify a usable Project room")
-    return Room(chat, pid, str(row.get("name") or pid), root)
+    generation = row.get("routing_generation")
+    return Room(chat, pid, str(row.get("name") or pid), root, generation if type(generation) is int else None)
 
 
 def endpoint(base_url: str) -> urllib.parse.SplitResult:
@@ -76,7 +78,7 @@ def endpoint(base_url: str) -> urllib.parse.SplitResult:
     return parsed
 
 
-def _installed_client() -> Any:
+def installed_owner_client() -> Any:
     """The live main binding of the configured installation, independent of any port hint."""
     from ouroboros import cli_local_http
     from ouroboros.cli import ConnectionCLIError
@@ -101,84 +103,47 @@ def local_owner_client(base_url: str) -> Any:
         url = endpoint(base_url)
         if url.scheme != "http" or url.hostname != cli_local_http.LOOPBACK or url.port is None:
             return None
-        client = _installed_client()
+        client = installed_owner_client()
     except (ConnectionCLIError, ValueError):
         return None
     return client if client.binding["port"] == url.port else None
 
 
-def verified_local(base_url: str) -> bool:
-    return local_owner_client(base_url) is not None
+def installed_url() -> str:
+    from ouroboros.cli import ConnectionCLIError
+
+    try:
+        return installed_owner_client().base_url
+    except ConnectionCLIError:
+        return ""
 
 
 def named_url(args: Any) -> str:
     return args.url or os.environ.get("OUROBOROS_URL", "").strip()
 
 
-def session_endpoint(args: Any) -> tuple[str, bool]:
-    """Return the terminal origin and whether every exchange must use the checked local transport."""
-    from ouroboros.cli import ConnectionCLIError
-
-    if getattr(args, "start", False):
-        url = start_local(args).base_url
-        if not verified_local(url):
-            raise ConnectionCLIError("Could not verify this server after --start. Check the app and try again.")
-        return url, True
-    if url := named_url(args):
-        return url, verified_local(url)
-    try:
-        return _installed_client().base_url, True
-    except ConnectionCLIError as exc:
-        raise ConnectionCLIError("Could not verify this installation's local server. Open the app or run "
-                                 "`ouroboros interactive --start`. To choose another server, pass --url.") from exc
-
-
-def local_health(base_url: str) -> dict[str, Any] | None:
-    from ouroboros.cli import CLIError
-
-    local = local_owner_client(base_url)
-    try:
-        health = local.request("GET", "/api/health") if local is not None else None
-    except CLIError:
-        return None
-    return health if isinstance(health, dict) and health.get("status") == "ok" else None
-
-
-def start_local(args: Any) -> Any:
-    """Start only this installation, through its existing source or packaged lifecycle owner."""
+def session_endpoint(args: Any) -> tuple[str, bool, str | None]:
+    """Select an origin without starting anything. The third field is a cold start: its named origin or ''."""
     from ouroboros import cli
 
-    named = named_url(args)
-    if not named:
-        try:
-            return cli.OuroborosHTTPClient(_installed_client().base_url)
-        except cli.ConnectionCLIError:
-            pass  # only --start permits a launch; its port hint is not a client binding
-    default_url = cli._default_base_url(installation=True)
-    url = (named or default_url).rstrip("/")
-    try:
-        target = endpoint(url)
-        if target.scheme != "http" or target.hostname != cli.DEFAULT_HOST or target.port is None:
+    named = named_url(args).rstrip("/")
+    start = getattr(args, "start", False)
+    if named:
+        target = endpoint(named)
+        if start and (target.scheme != "http" or target.hostname != cli.DEFAULT_HOST or target.port is None):
             raise cli.CLIError("--start is for this local installation; omit --url and OUROBOROS_URL to start it.")
-        # An explicitly selected foreign or unconfirmed loopback is never permission to start an app on that port.
-        existing = verified_local(url)
-        if named and not existing and url != default_url:
-            raise cli.CLIError("--start cannot start a different installation; omit --url and OUROBOROS_URL.")
-        if os.environ.get("OUROBOROS_PACKAGED_CLI") == "1":
-            from ouroboros import packaged_cli
-
-            try:
-                runtime = packaged_cli.resolve_packaged_runtime()
-                return cli.OuroborosHTTPClient(packaged_cli.start_for_interactive(runtime, url))
-            except packaged_cli.PackagedCLIError as exc:
-                raise cli.CLIError(reason(exc)) from None
-        client = cli.OuroborosHTTPClient(url)
-        if existing:
-            # It is already running; do not acquire a second process on behalf of the terminal.
-            return client
-        return cli._wait_for_dialogue(client, cli._start_local_server(url), terminal=True)
-    except (ValueError, OSError) as exc:
-        raise cli.CLIError(safe_text(exc)) from None
+        if not start:
+            return named, local_owner_client(named) is not None, None
+    running = installed_url()
+    if running and (not named or endpoint(named).port == endpoint(running).port):
+        return named or running, True, None
+    if not start:
+        raise cli.ConnectionCLIError("Could not verify this installation's local server. Open the app or run "
+                                     "`ouroboros interactive --start`. To choose another server, pass --url.")
+    hint = cli._default_base_url(installation=True)
+    if named and (running or named != hint):
+        raise cli.CLIError("--start cannot start a different installation; omit --url and OUROBOROS_URL.")
+    return named or hint, True, named  # the hint is only for launching; a connection needs the binding
 
 
 def open_projects(client: Any) -> tuple[list[dict[str, Any]], bool]:
@@ -322,6 +287,31 @@ def attach(client: Any, name: str, folder: str) -> Room:
 Ask = Callable[[str], Awaitable[str | None]]
 
 
+async def _choose_attachment(client: Any, name: str, folder: str, ask: Ask, say: Callable[[str], None]) -> Room | None:
+    from ouroboros.cli import CLIError
+    from ouroboros.project_facts import project_id_from_display_name
+    from ouroboros.projects_registry import PROJECT_NAME_MAX
+
+    while True:
+        try:
+            return await asyncio.to_thread(attach, client, name, folder)
+        except CLIError as exc:
+            payload = getattr(exc, "payload", None)
+            if (getattr(exc, "status_code", None) != 409 or not isinstance(payload, dict)
+                    or payload.get("error_code") != "project_exists"):
+                raise
+            say(reason(exc))
+        while True:
+            replacement = ((await ask(f"New Project name for {safe_text(folder)} (Esc goes back): ")) or "").strip()
+            if not replacement:
+                return None
+            if len(replacement) <= PROJECT_NAME_MAX and (
+                    project_id_from_display_name(replacement) != project_id_from_display_name(name)):
+                name = replacement
+                break
+            say(f"Use a different name of at most {PROJECT_NAME_MAX} characters.")
+
+
 def _selection(answer: str, count: int) -> int | None:
     digits = answer.strip()
     if digits.isascii() and digits.isdecimal() and len(digits) <= len(str(count)):
@@ -377,8 +367,9 @@ async def choose(client: Any, placement: Placement, ask: Ask, say: Callable[[str
         if option.room is not None:
             return option.room
         try:
-            if option.attach is not None:
-                return await asyncio.to_thread(attach, client, *option.attach)
+            if option.attach is not None and (created := await _choose_attachment(
+                    client, *option.attach, ask, say)) is not None:
+                return created
             if option.pick and (picked := await pick_project(client, ask, say)) is not None:
                 return picked
         except Exception as exc:

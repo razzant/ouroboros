@@ -22,7 +22,7 @@ def bridge(tmp_path, monkeypatch):
     monkeypatch.delenv("OUROBOROS_URL", raising=False)
     monkeypatch.setenv("OUROBOROS_PACKAGED_CLI", "1")
     backend = ModuleType("ouroboros.cli_interactive")
-    backend.run = Mock(side_effect=lambda args: cli_rooms.start_local(args) and 0 if args.start else 0)
+    backend.run = Mock(side_effect=lambda args: cli_rooms.session_endpoint(args) and 0)
     monkeypatch.setitem(sys.modules, "ouroboros.cli_interactive", backend)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
@@ -51,23 +51,17 @@ def test_packaged_invalid_redirected_and_remote_requests_never_launch(bridge, mo
         run.assert_not_called()
 
 
-def test_packaged_start_is_a_validated_inner_action_follows_its_port_and_names_the_window(bridge, monkeypatch, capsys):
+def test_packaged_outer_entry_never_launches_on_behalf_of_interactive(bridge, monkeypatch):
     runtime, run = bridge
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
     runtime.port_file.parent.mkdir(parents=True)
     runtime.port_file.write_text("8765", encoding="utf-8")
     monkeypatch.setattr(cli, "_default_base_url", lambda **_: "http://127.0.0.1:8765")
-    launch = Mock(side_effect=lambda r: r.port_file.write_text("8766", encoding="utf-8"))
-    monkeypatch.setattr(packaged_cli, "_launch_desktop_app", launch)
-    monkeypatch.setattr(cli_rooms, "verified_local", lambda _: False)
-    health = Mock(return_value={"status": "ok", "boot": {"phase": "ready", "dialogue_ready": False}})
-    monkeypatch.setattr(cli_rooms, "local_health", health)
+    monkeypatch.setattr(cli_rooms, "installed_url", lambda: "")
     assert packaged_cli.main(["interactive", "--start"]) == 0
     assert run.call_args.args[0].start is True  # outer parser did not remove the option or launch first
-    launch.assert_called_once_with(runtime)
-    health.assert_called_once_with("http://127.0.0.1:8766")
-    assert "window appears" in capsys.readouterr().err
+    packaged_cli._launch_desktop_app.assert_not_called()
 
 
 def test_packaged_inner_keeps_caller_distinct_from_managed_repo(tmp_path, monkeypatch):

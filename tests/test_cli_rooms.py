@@ -133,15 +133,49 @@ def test_no_match_can_choose_main_another_room_or_create_once(tmp_path, monkeypa
         ("POST", "/api/projects", {"name": "caller", "path": str(folder)})]
 
 
-def test_lost_attach_response_is_not_main_or_replayed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("status, code", [(0, ""), (409, "different_conflict"), (503, "project_exists")])
+def test_other_attach_outcomes_are_not_main_or_replayed(tmp_path, monkeypatch, status, code):
+    from ouroboros.cli import CLIError
+
     gateway = ProjectGateway()
     client = resolve(monkeypatch, gateway)
     monkeypatch.setattr(rooms, "attach_folder", lambda path: path)
     placement = rooms.place(client, str(tmp_path))
-    gateway.request = Mock(return_value={})
+    if status:
+        error = CLIError("Project outcome is not a definite name conflict")
+        error.status_code, error.payload = status, {"error_code": code}
+        gateway.request = Mock(side_effect=error)
+    else:
+        gateway.request = Mock(return_value={})
     picked, lines = choose(client, placement, "1", None)
     assert picked is None and any("Check Projects" in line for line in lines)
     gateway.request.assert_called_once()
+
+
+def test_same_basename_offers_an_explicit_new_name_after_a_definite_conflict(tmp_path, monkeypatch):
+    from ouroboros.cli import CLIError
+
+    folder = tmp_path / "b" / "ui"
+    folder.mkdir(parents=True)
+    gateway = ProjectGateway([row("ui", tmp_path / "a" / "ui", "ui")])
+    client = resolve(monkeypatch, gateway)
+    monkeypatch.setattr(rooms, "attach_folder", lambda path: path)
+    place = rooms.place(client, str(folder))
+    existing = gateway.request
+    conflict = CLIError("project 'ui' already exists")
+    conflict.status_code, conflict.payload = 409, {"error_code": "project_exists"}
+
+    def request(method, path, body):
+        if body["name"] == "ui":
+            raise conflict
+        return existing(method, path, body)
+
+    gateway.request = Mock(side_effect=request)
+    room, _ = choose(client, place, "1", "UI for B")
+    assert room == rooms.Room(108, "new-room", "UI for B", str(folder))
+    assert [c.args[2] for c in gateway.request.call_args_list] == [
+        {"name": "ui", "path": str(folder)}, {"name": "UI for B", "path": str(folder)},
+    ]
 
 
 @pytest.mark.parametrize("url", [

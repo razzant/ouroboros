@@ -253,6 +253,24 @@ def _completed(oracle, task_id, answer):
         task_id, result["status"], str(result.get("result") or "")[-1000:])
 
 
+def _answer_quote(answer, origin, text, where):
+    """The stored answer quotes the owner message that began its turn (``answer_reference`` at the send seam):
+    the opening, not the clarification that joined the turn while it ran."""
+    quote = answer.get("reply_to") or {}
+    assert quote.get("snippet") == text and quote.get("address") == origin.get("row_address"), (
+        f"{where}: the answer does not quote the message that began its turn; "
+        f"answer={ {k: answer.get(k) for k in ('role', 'text', 'task_id', 'reply_to')} } origin={origin.get('row_address')}")
+    assert quote["author_label"], quote
+    return quote["author_label"]
+
+
+def _quoted_answer(label, text, answer):
+    """One answer as the terminal draws it (``Terminal.show_message``): the author, its quote of the owner's
+    message, then the answer on the next line. The quote must not replace or follow the answer."""
+    return re.compile(rb"Ouroboros: Reply to " + re.escape(label.encode("utf-8")) + rb": "
+                      + re.escape(text.encode("utf-8")) + rb"\r?\n" + re.escape(answer.encode("utf-8")))
+
+
 def test_s47_terminal_rejoins_project_conversation(e2e_clone, tmp_path):
     require_lane(LANE_MOCK)
     room = tmp_path / "terminal project"
@@ -324,19 +342,21 @@ def test_s47_terminal_rejoins_project_conversation(e2e_clone, tmp_path):
             _completed(oracle, target, stub.first_answer)
             found = _read_dialogue(server, chat_id, expected)
             assert found[-1]["task_id"] == target, "the held turn did not publish the answer"
+            label = _answer_quote(found[2], found[0], stub.opening, "the detached turn's answer")
             with _terminal(python, nested, terminal_env, tmp_path / "terminal-reopened.txt") as terminal:
                 terminal.expect(heading)
                 terminal.expect(f"You: {stub.opening}")
                 terminal.expect(f"You: {stub.clarification}")
-                terminal.expect(f"Ouroboros: {stub.first_answer}")
+                terminal.expect(_quoted_answer(label, stub.opening, stub.first_answer))
                 terminal.ready(server.base_url, f"Project {name}")
                 terminal.send(stub.followup)
-                terminal.expect(f"Ouroboros: {stub.next_answer}", timeout=180)
+                terminal.expect(_quoted_answer(label, stub.followup, stub.next_answer), timeout=180)
                 terminal.detach()
 
             expected += [("user", stub.followup), ("assistant", stub.next_answer)]
             found = _read_dialogue(server, chat_id, expected)
             assert found[2]["task_id"] != found[4]["task_id"], "the follow-up must be a new turn in the same room"
+            assert _answer_quote(found[4], found[3], stub.followup, "the follow-up's answer") == label
             _completed(oracle, found[4]["task_id"], stub.next_answer)
             texts = {text for _, text in expected}
             assert not any(row["text"] in texts for row in _history(server, 1)), "Project dialogue leaked into Main"

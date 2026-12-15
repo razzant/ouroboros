@@ -176,12 +176,14 @@ def test_terminal_can_page_older_and_find_a_missing_receipt_during_live_catchup(
                                 ingress_dispatched=True, client_message_id=frame["client_message_id"]),
                     gateway.row(1, "Second earlier page", store=False),
                 ]]
+                gateway.row(1, "Latest read witness")
                 send("/history latest\r")
-                await shown(" · Main.", 2)
+                await shown("Ouroboros: Latest read witness")
                 send("/history\r")
                 await shown("Ouroboros: First earlier page")
-                gateway.push({"type": "heartbeat"})  # includes a full newest read when no after cursor could be issued
-                await shown(" · Main.", 3)
+                gateway.row(1, "Heartbeat read witness")
+                gateway.push({"type": "heartbeat"})  # a newest read for the gap case; neither restarts earlier paging
+                await shown("Ouroboros: Heartbeat read witness")
                 send("/history\r")
                 await shown("Ouroboros: Second earlier page")
                 send("/again\r")

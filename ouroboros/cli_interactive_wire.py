@@ -12,19 +12,26 @@ import hashlib
 import json
 import mimetypes
 import ssl
+import threading
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 SURFACE = {"ua": "Ouroboros terminal"}
 HISTORY_QUOTA = {"n_human": 15, "n_progress": 12}
 STORED = {"chat", "photo", "video", "document", "links", "quiz", "card"}
 ATTACHMENTS = {"photo", "video", "document"}
 ANSWERABLE = {"open", "expired_terminal"}
-CONTROL_LABELS = {"stop": "Stop", "stop_earlier": "Stop earlier work", "wrap_up": "Wrap up, then stop",
-                  "pause": "Pause", "resume": "Resume", "hurry": "Hurry", "close": "Close"}
+UPLOAD_PATH = "/api/chat/upload"
+
+
+@dataclass(frozen=True)
+class Upload:
+    attachment: dict
+    origin: str
+    binding: dict | None
 
 
 class WireError(RuntimeError):
@@ -36,6 +43,10 @@ class WireError(RuntimeError):
 
 class WrongProfile(WireError):
     """No ordinary read can safely establish the selected profile on this socket."""
+
+
+class Unbound(WireError):
+    """The local installation has no verified address, distinct from a bound listener not serving yet."""
 
 
 def origin(value: str) -> str:
@@ -85,6 +96,24 @@ def assert_health(body: dict) -> None:
         raise WireError(f"Ouroboros did not finish starting: {mapping(body['boot']).get('error') or 'see the app'}")
 
 
+_T = TypeVar("_T")
+
+
+async def detachable_io(fn: Callable[..., _T], *args: Any) -> _T:
+    """One synchronous binding/socket operation; it must not keep the editor process alive on detach."""
+    work: Future[_T] = Future()
+
+    def run() -> None:
+        if work.set_running_or_notify_cancel():
+            try:
+                work.set_result(fn(*args))
+            except BaseException as exc:
+                work.set_exception(exc)
+
+    threading.Thread(target=run, name="terminal-checked-io", daemon=True).start()
+    return await asyncio.wrap_future(work)
+
+
 class Gateway:
     """A single HTTP origin, its optional checked local binding, and the ordinary WebSocket."""
 
@@ -95,19 +124,29 @@ class Gateway:
         self.http: Any = None
 
     def _bound(self) -> Any:
-        from ouroboros.cli_rooms import local_owner_client
+        from ouroboros.cli import ConnectionCLIError
+        from ouroboros.cli_local_http import LOOPBACK
+        from ouroboros.cli_rooms import installed_owner_client
 
-        client = local_owner_client(self.base_url)
-        if client is None:
-            raise WireError("This installation no longer owns the recorded address.")
+        parts = urllib.parse.urlsplit(self.base_url)
+        if parts.scheme != "http" or parts.hostname != LOOPBACK or parts.port is None:
+            raise WireError("This address is not the recorded local installation.")
+        try:
+            client = installed_owner_client()
+        except ConnectionCLIError as exc:
+            raise Unbound(str(exc)) from exc
+        if client.binding["port"] != parts.port:
+            raise WrongProfile(f"This installation no longer owns the recorded address; it is now at {client.base_url}. "
+                               "Exit and reopen the terminal using the new address or without a URL override.")
         return client
 
     @contextlib.contextmanager
-    def _local_request(self, *, timeout: float):
+    def _local_request(self, *, timeout: float, installation: bool = False):
         from ouroboros.cli import CLIError
+        from ouroboros.cli_rooms import installed_owner_client
 
         try:
-            client = self._bound()
+            client = installed_owner_client() if installation else self._bound()
             client.timeout = timeout
             yield client
         except CLIError as exc:
@@ -137,6 +176,8 @@ class Gateway:
 
     async def call(self, method: str, path: str, body: Any = None) -> dict:
         if self.local:
+            if path in ("/api/health", "/api/onboarding/bootstrap"):
+                return await detachable_io(self.request, method, path, body)
             return await asyncio.to_thread(self.request, method, path, body)
         import httpx
 
@@ -145,33 +186,74 @@ class Gateway:
         except httpx.RequestError as exc:
             raise WireError(str(exc)) from exc
 
-    def _upload_local(self, path: Path, mime: str) -> dict:
+    def _upload_local(self, path: Path, mime: str, url: str, allowed: Callable[[], bool]) -> tuple[dict, dict]:
         import httpx
 
-        route = "/api/chat/upload"
         with self._local_request(timeout=30) as client, path.open("rb") as handle:
             # Use httpx solely as a multipart encoder. The socket that actually writes the file
             # must pass the same accepted-peer check as every other local request.
-            request = httpx.Request("POST", self.base_url + route, files={"file": (path.name, handle, mime)})
-            return _gateway_object(client.request_body("POST", route, request.stream, dict(request.headers)))
+            request = httpx.Request("POST", url + UPLOAD_PATH, files={"file": (path.name, handle, mime)})
+            if client.base_url != url or not allowed():
+                raise WrongProfile("The room connection changed before upload.")
+            row = client.request_body("POST", UPLOAD_PATH, request.stream, dict(request.headers))
+            return _gateway_object(row), client.binding
 
-    async def upload(self, path: Path) -> dict:
+    async def upload(self, path: Path, allowed: Callable[[], bool]) -> Upload:
+        url, binding = self.base_url, None
         mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         if self.local:
-            row = await asyncio.to_thread(self._upload_local, path, mime)
+            def still_allowed() -> bool:
+                return waiting and allowed()
+
+            waiting = True
+            try:
+                row, binding = await detachable_io(self._upload_local, path, mime, url, still_allowed)
+            finally:
+                waiting = False
         else:
             import httpx
 
             try:
                 with path.open("rb") as handle:
-                    row = _object(await self.http.post(self.base_url + "/api/chat/upload", timeout=30,
+                    if not allowed():
+                        raise WrongProfile("The room connection changed before upload.")
+                    row = _object(await self.http.post(url + UPLOAD_PATH, timeout=30,
                                                        files={"file": (path.name, handle, mime)}))
             except httpx.RequestError as exc:
                 raise WireError(str(exc)) from exc
         if row.get("ok") is not True or not isinstance(row.get("filename"), str) or not row["filename"]:
             raise WireError("The server did not confirm a stored upload.")
-        return {"filename": row["filename"], "display_name": row.get("display_name") or path.name,
-                "mime": row.get("mime") or mime}
+        return Upload({"filename": row["filename"], "display_name": row.get("display_name") or path.name,
+                       "mime": row.get("mime") or mime}, url, binding)
+
+    async def delete_upload(self, upload: Upload, allowed: Callable[[], bool], *, timeout: float) -> dict:
+        """One DELETE on the upload's origin, with the original local binding if available."""
+        from httpx import RequestError
+
+        body = {"filename": upload.attachment["filename"]}
+        waiting = True
+
+        def check_origin() -> None:
+            if not waiting or self.base_url != upload.origin or not allowed():
+                raise WrongProfile("The original server connection is no longer confirmed.")
+
+        def delete_local() -> dict:
+            check_origin()
+            with self._local_request(timeout=timeout) as client:
+                if client.base_url != upload.origin or client.binding != upload.binding:
+                    raise WrongProfile("The local server binding changed after upload.")
+                check_origin()
+                return _gateway_object(client.request("DELETE", UPLOAD_PATH, body))
+
+        try:
+            if self.local:
+                return await detachable_io(delete_local)
+            check_origin()
+            return _object(await self.http.request("DELETE", upload.origin + UPLOAD_PATH, json=body, timeout=timeout))
+        except RequestError as exc:
+            raise WireError(str(exc)) from exc
+        finally:
+            waiting = False
 
     @contextlib.asynccontextmanager
     async def socket(self):
@@ -192,11 +274,11 @@ class Gateway:
             if self.local:
                 from ouroboros.cli_local_http import check_accepted
 
-                client = await asyncio.to_thread(self._bound)
+                client = await detachable_io(self._bound)
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 sock.setblocking(False)
                 await asyncio.wait_for(asyncio.get_running_loop().sock_connect(sock, ("127.0.0.1", parts.port)), 5)
-                await asyncio.to_thread(check_accepted, sock, client.binding)
+                await detachable_io(check_accepted, sock, client.binding)
                 options["sock"] = sock
             # Chat media frames can contain originals larger than websockets' 1 MiB default.
             async with DirectConnect(url, proxy=None, open_timeout=8, close_timeout=1, max_size=None, **options) as ws:
@@ -205,10 +287,11 @@ class Gateway:
             if sock is not None:
                 sock.close()
 
-    async def panic(self, ws: Any) -> bool | None:
+    async def panic(self, ws: Any, *, installation: bool = False) -> bool | None:
         """At most one attempt. Use the attached socket, or checked local HTTP when there is no socket.
 
-        ``None`` means this socket's independent receive loop may still receive a receipt.
+        ``None`` means this socket's independent receive loop may still receive a receipt. An implicit cold
+        launch can use the current installation binding before the session has pinned its origin.
         """
         from websockets.protocol import State
 
@@ -222,16 +305,12 @@ class Gateway:
             raise WireError("No connection to the selected server. Use Panic in the app or on the host computer.")
 
         def post() -> bool:
-            with self._local_request(timeout=5) as client:
+            with self._local_request(timeout=5, installation=installation) as client:
                 reply = client.request("POST", "/api/command", command)
                 return isinstance(reply, dict) and reply.get("persisted") is True
 
         # A local disconnect doesn't put Panic behind occupied ordinary request threads.
-        executor = ThreadPoolExecutor(max_workers=1)
-        try:
-            return await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(executor, post), 5)
-        finally:
-            executor.shutdown(wait=False)
+        return await asyncio.wait_for(detachable_io(post), 5)
 
 
 def mapping(value: Any) -> dict:
@@ -252,7 +331,15 @@ def chat_id(value: Any) -> int | None:
 
 def visible(frame: dict, room: int) -> bool:
     others = frame.get("also_rooms")
-    return chat_id(frame.get("chat_id")) == room or (isinstance(others, list) and room in others)
+    return ((isinstance(others, list) and room in others)
+            or (chat_id(frame.get("chat_id")) == room and not history_wakeup(frame, room)))
+
+
+def history_wakeup(frame: dict, room: int) -> bool:
+    """A Telegram frame may name a physical chat. Let the selected history decide its membership."""
+    written = chat_id(frame.get("chat_id"))
+    return (written not in (None, 1) and room in (1, written) and frame.get("source") == "skill:telegram"
+            and frame.get("role") == "user" and frame.get("type") in {"chat", "photo"})
 
 
 def words(row: dict) -> str:
@@ -275,7 +362,12 @@ def as_history(frame: dict) -> dict:
 def question(row: dict) -> dict:
     stored = mapping(row.get("quiz"))
     if stored:
-        return {**stored, "task_id": stored.get("task_id") or row.get("task_id")}
+        quiz = {**stored, "task_id": row.get("task_id") or stored.get("task_id")}
+        # A native live frame carries `question`; the saved card's question is its outer text.
+        # Answer/closure replay evidence has no question text of its own.
+        if row.get("msg_type") == "quiz" and row.get("type") != "quiz" and row.get("text"):
+            quiz["question"] = row["text"]
+        return quiz
     if row.get("quiz_id") and row.get("system_type") == "project_question_pointer":
         return {**row, "state": row.get("quiz_state"), "options": option_rows(row)}
     return {}
@@ -322,43 +414,6 @@ def history_path(room: int, *, cursor: str = "", older: bool = False, reason: st
     if cursor:
         query.update(cursor=cursor, mode="older" if older else "after")
     return "/api/chat/history?" + urllib.parse.urlencode(query)
-
-
-def work_controls(work: dict) -> list[dict]:
-    return [item for item in rows(work.get("controls"))
-            if item.get("action") in CONTROL_LABELS and isinstance(item.get("target"), str) and item["target"]
-            and (item["action"] != "close" or item.get("close_expired"))]
-
-
-@dataclass(frozen=True)
-class Control:
-    work_id: str
-    label: str
-    episode: str
-    action: str
-    target: str
-    scope: str = ""
-    offer: str = ""
-
-    @classmethod
-    def from_work(cls, work: dict, control: dict) -> Control:
-        return cls(work.get("work_id", ""), work.get("name") or "Current work", mapping(work.get("episode")).get(
-            "task_id", ""), control["action"], control["target"], control.get("scope", ""),
-            control.get("close_expired", ""))
-
-    def request(self, nonce: str) -> tuple[str, dict]:
-        base = task_path(self.target)
-        if self.action == "close":
-            return base + "/cancel", {"stop_policy": "close_expired", "close_expired": self.offer}
-        if self.action in {"stop", "stop_earlier", "wrap_up"}:
-            body = {"cascade": self.scope != "single", "stop_action_id": nonce}
-            if self.action == "wrap_up":
-                body["stop_policy"] = "finalize_then_cancel"
-            return base + "/cancel", body
-        body = {"request_id": nonce} if self.action in {"pause", "hurry"} else {}
-        if self.action == "pause":
-            body["actor"] = "owner"
-        return base + "/" + self.action, body
 
 
 def task_path(task: str) -> str:

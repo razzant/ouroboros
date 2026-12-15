@@ -14,6 +14,7 @@ import pytest
 
 from ouroboros import cli_interactive_wire as wire
 from ouroboros import cli_local_http
+from ouroboros import cli_work_controls
 from ouroboros.cli import ConnectionCLIError
 from tests._terminal_gateway import Gateway as Stub
 
@@ -52,9 +53,11 @@ def test_local_and_explicit_resume_keep_the_gateway_status_body_and_refusal(monk
     from supervisor import queue
 
     current = {"task_id": "paused-work", "activity": "paused", "resumable": True}
-    controls = controls_for(current, {"phase": "budget_paused"})
-    (resume,) = (control for control in controls if control["action"] == "resume")
-    path, body = wire.Control.from_work({"episode": current}, resume).request("press")
+    work = {"work_id": "work:paused-work", "episode": current,
+            "controls": controls_for(current, {"phase": "budget_paused"})}
+    (resume,) = (control for control in cli_work_controls.controls(work) if control.action == "resume")
+    (target,) = resume.targets
+    path, body = resume.request(target, "press")
     assert (path, body) == ("/api/tasks/paused-work/resume", {})
     cases = ((409, {"error": "checkpoint_lost", "message": "Saved point is unavailable."}),
              (503, {"error": "monetary_authority_unavailable", "message": "Billing read is unavailable."}),
@@ -113,7 +116,8 @@ def test_local_multipart_uses_the_checked_connection_and_publishes_only_the_atta
 
     async def check(stub):
         async with wire.Gateway(stub.url, local=True) as gateway:
-            item = await gateway.upload(source)
+            receipt = await gateway.upload(source, lambda: True)
+            item = receipt.attachment
             assert item == {"filename": item["filename"], "display_name": source.name, "mime": "text/plain"}
             (spec,) = ws._chat_attachment_uploads([item])
             (view,) = chat_uploads.attachment_views(chat_uploads.refs_for_frame([item], tmp_path), tmp_path)
@@ -125,7 +129,7 @@ def test_local_multipart_uses_the_checked_connection_and_publishes_only_the_atta
             assert parse_qs(download.query) == {"upload": [item["filename"]]}
             assert (tmp_path / "uploads" / item["filename"]).read_bytes() == content
             with pytest.raises(wire.WireError, match="checked peer changed"):
-                await gateway.upload(source)
+                await gateway.upload(source, lambda: True)
 
     with ProducerGateway() as stub:
         record = _bind(stub, monkeypatch)

@@ -210,24 +210,53 @@ def _quiz(gateway, task, quiz_id, question, *, secret=False, publish=False):
     if publish:
         gateway.push({"type": "quiz", "chat_id": 1, "task_id": task, **block})
     else:
-        gateway.row(1, question, task_id=task, msg_type="quiz", quiz=block)
+        gateway.row(1, question, task_id=task, msg_type="quiz", system_type="quiz",
+                    quiz={key: value for key, value in block.items() if key != "question"})
     return block
 
 
 def test_terminal_answer_retries_the_original_decision_and_reports_recorded_winner(tmp_path):
     with Gateway() as gateway:
-        _quiz(gateway, "answer-task", "quiz-a", "Which table layout?")
-        replies = iter([(503, {"error": "The answer was recorded. Delivery remains pending.",
-                               "reason_code": "mailbox_write_failed"}),
-                        (200, {"ok": True, "state": "answered", "duplicate": True, "comment": "Use one long column"})])
-        gateway.replies["POST", "/api/decisions"] = lambda _body: next(replies)
+        old = _quiz(gateway, "answer-task", "quiz-a", "Which table layout?")
+        owed = {"kind": "answer", "state": "owed", "reason_code": "mailbox_write_failed"}
+        words = "Use one long column"
+
+        def reply(body):
+            if body["decision_id"] == "quiz:answer-task:quiz-a" and not old.get("request_id"):
+                old.update(state="answered", request_id=body["request_id"], comment=words, delivery=owed)
+                # The producer broadcasts the accepted winner before returning its delivery error.
+                gateway.loop.create_task(gateway._broadcast({"type": "quiz_state", "task_id": "answer-task",
+                    "quiz_id": "quiz-a", "state": "answered", "question_delivery": owed, "comment": words}))
+                return 503, {"state": "answered", "reason_code": "mailbox_write_failed",
+                             "question_delivery": owed, "comment": words, "error": "Delivery remains pending."}
+            if body.get("request_id") == old.get("request_id"):
+                return 200, {"ok": True, "state": "answered", "duplicate": True, "comment": words,
+                             "question_delivery": {"kind": "answer", "state": "delivered"}}
+            return 200, {"ok": True, "state": "answered", "answered_index": 0}
+
+        gateway.replies["POST", "/api/decisions"] = reply
         with Pty(tmp_path, gateway.url) as tty:
             _main(tty)
-            tty.send("/answer Use one long column\r")
+            tty.send(f"/answer {words}\r")
             offset = tty.expect(r"delivery remains pending")
             assert len(_posts(gateway)) == 1
-            tty.send("/answer Use one long column\r")  # Retry the original request, not another press.
+            _quiz(gateway, "new-task", "quiz-b", "Which title?", publish=True)
+            gateway.state.update(current_questions_complete=True, current_questions=[{
+                "task_id": "new-task", "quiz_id": "quiz-b", "chat_id": 1, "native": True, "quiz_state": "open",
+            }])
+            tty.expect(r"Which title\?", after=offset)
+            tty.send("/answer 1\r")
+            tty.expect(r"1\. .*Which title\?", after=offset)
+            tty.expect(r"2\. Retry answer.*Which table layout\?", after=offset)
+            menu = tty.expect(r"Esc goes back", after=offset)
+            assert len(_posts(gateway)) == 1  # neither the old debt nor a new press is selected for us
+            tty.send("2\r")
+            tty.expect(r"Retry this exact answer", after=menu)
+            assert words in tty.text[menu:]
+            tty.send("y\r")
             tty.expect(r"Answer recorded[^\n]*Use one long column", after=offset)
+            tty.expect(r"› /answer 1", after=offset)  # the number was neither sent nor applied to the retry
+            tty.send("\x03")
             _leave(tty)
         first, second = _posts(gateway)
         assert first == second
@@ -246,6 +275,7 @@ def test_terminal_competing_answer_does_not_claim_our_choice_won(tmp_path):
             _main(tty)
             tty.send("/answer 1\r")
             tty.expect(r"Already answered: Use three.*Answer from another client")
+            tty.send("\x03")
             _leave(tty)
         assert len(_posts(gateway)) == 1 and _posts(gateway)[0][1]["option_index"] == 0
         assert "Answer recorded" not in tty.text

@@ -353,15 +353,11 @@ def _prepare_start_if_requested(args: list[str], runtime: PackagedRuntime) -> li
     return stripped
 
 
-def start_for_interactive(runtime: PackagedRuntime, base_url: str) -> str:
-    """The validated inner terminal client asked to open this app; the existing launcher owns its lifetime."""
-    from ouroboros.cli_rooms import verified_local
-
-    if not verified_local(base_url):
-        print("Opening the Ouroboros app; its window appears while this terminal connects.", file=sys.stderr,
-              flush=True)
-        _launch_desktop_app(runtime)
-    return _wait_for_ready(base_url, runtime, explicit_url=False, installation=True)
+def start_for_interactive() -> float:
+    """Open the app once. The terminal observes its binding; the desktop launcher owns the app's lifetime."""
+    deadline = time.monotonic() + float(os.environ.get("OUROBOROS_CLI_START_TIMEOUT", START_TIMEOUT_SEC))
+    _launch_desktop_app(resolve_packaged_runtime())
+    return deadline
 
 
 def _find_command(args: Sequence[str]) -> tuple[int, str]:
@@ -429,8 +425,8 @@ def _explicit_url(args: Sequence[str]) -> str:
     return ""
 
 
-def _base_url_from_args(args: Sequence[str], port_file: pathlib.Path, *, installation: bool = False) -> str:
-    explicit = "" if installation else _explicit_url(args) or os.environ.get("OUROBOROS_URL", "").strip()
+def _base_url_from_args(args: Sequence[str], port_file: pathlib.Path) -> str:
+    explicit = _explicit_url(args) or os.environ.get("OUROBOROS_URL", "").strip()
     if explicit:
         return explicit.rstrip("/")
     # The port file of the deployment this CLI resolved (resolve_packaged_runtime).
@@ -466,27 +462,16 @@ def _selected_ready(url: str, runtime: PackagedRuntime, *, explicit: bool) -> bo
     return (explicit or serves_data_root(url, runtime.data_dir)) and _gateway_supervisor_ready(url)
 
 
-def _wait_for_ready(base_url: str, runtime: PackagedRuntime, *, explicit_url: bool, installation: bool = False) -> str:
+def _wait_for_ready(base_url: str, runtime: PackagedRuntime, *, explicit_url: bool) -> str:
     deadline = time.time() + float(os.environ.get("OUROBOROS_CLI_START_TIMEOUT", START_TIMEOUT_SEC))
     current = base_url.rstrip("/")
     while time.time() < deadline:
         if not explicit_url:
-            current = _base_url_from_args([], runtime.port_file, installation=installation)
-        if installation:
-            from ouroboros.cli_rooms import local_health
-
-            if (health := local_health(current)) is not None:
-                boot = health.get("boot")
-                if not isinstance(boot, dict) or boot.get("dialogue_ready") is True or boot.get("phase") == "ready":
-                    return current
-                if boot.get("phase") == "failed":
-                    from ouroboros.cli_rooms import safe_text
-
-                    raise PackagedCLIError(f"desktop startup failed: {safe_text(boot.get('error') or 'unknown')}")
-        elif _selected_ready(current, runtime, explicit=explicit_url):
+            current = _base_url_from_args([], runtime.port_file)
+        if _selected_ready(current, runtime, explicit=explicit_url):
             return current
         time.sleep(0.5)
-    if not installation and not explicit_url and _gateway_supervisor_ready(current):
+    if not explicit_url and _gateway_supervisor_ready(current):
         raise PackagedCLIError(f"the Ouroboros answering at {current} is not the one for {runtime.data_dir}; "
                                "pass --url to use it")
     raise PackagedCLIError(f"desktop runtime did not become ready at {current}")

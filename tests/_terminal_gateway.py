@@ -13,7 +13,6 @@ import re
 import select
 import socket
 import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
@@ -25,6 +24,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
+
+from tests._shared import suite_python
 
 
 class Gateway:
@@ -220,7 +221,9 @@ class Pty:
 
     def __init__(self, root: Path, url: str, *, cols=100, rows=30, bare=False):
         self.env = cli_environment(root, url)
-        self.argv = [sys.executable, "-m", "ouroboros.cli"]
+        # The child's environment has no user site (isolated_environment). Under a commit gate the managed
+        # packages are this session's user site, which sys.executable would not give it.
+        self.argv = [suite_python(), "-m", "ouroboros.cli"]
         if not bare:
             self.argv += ["--url", url, "interactive"]
         self.cwd, self.cols, self.rows = root, cols, rows

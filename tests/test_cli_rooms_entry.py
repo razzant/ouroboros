@@ -87,6 +87,20 @@ async def _closed_session(gateway, folder):
     return 19
 
 
+def test_cold_cli_enters_the_editor_before_starting_any_process(terminal, monkeypatch):
+    _, session, invoke = terminal
+    monkeypatch.setattr(cli, "_default_base_url", lambda **_: "http://127.0.0.1:8765")
+
+    async def enter(gateway, folder, *, start_at):
+        assert gateway.local and gateway.base_url == "http://127.0.0.1:8765"
+        assert folder == cli._caller_folder() and start_at == ""
+        cli._start_local_server.assert_not_called()
+        return 19
+
+    session.side_effect = enter
+    assert invoke(["interactive", "--start"]) == 19
+
+
 @pytest.mark.parametrize("argv, hint", [([], ""), (["interactive"], "stale"), ([], "inherited")])
 def test_implicit_terminal_never_downgrades_an_unbound_port(terminal, tmp_path, monkeypatch, capsys, argv, hint):
     from ouroboros.launch_roots import data_dir
@@ -142,50 +156,28 @@ def test_named_terminal_origin_remains_available_without_a_local_binding(termina
     assert not gateway.local and not folder
 
 
-@pytest.mark.parametrize("bound_after_start", [False, True])
-def test_started_terminal_never_downgrades_the_ready_endpoint(terminal, monkeypatch, bound_after_start):
+def test_packaged_explicit_start_joins_verified_port_without_consulting_hint(terminal, monkeypatch):
+    from ouroboros import packaged_cli
+
     binding, session, invoke = terminal
-    if bound_after_start:
-        binding.side_effect = None
-        binding.return_value = {"host": "127.0.0.1", "port": 9877}
-    start = Mock(return_value=cli.OuroborosHTTPClient("http://127.0.0.1:9877"))
-    monkeypatch.setattr(cli_rooms, "start_local", start)
-    assert invoke(["interactive", "--start"]) == (19 if bound_after_start else 2)
-    start.assert_called_once()
-    if bound_after_start:
-        gateway, _ = session.call_args.args
-        assert (gateway.base_url, gateway.local) == ("http://127.0.0.1:9877", True)
-    else:
-        session.assert_not_called()
-
-
-def test_source_start_cannot_launch_remote_or_other_local_installation(monkeypatch):
-    monkeypatch.setattr(cli, "_default_base_url", lambda **_: "http://127.0.0.1:8765")
-    monkeypatch.setattr(cli_rooms, "verified_local", lambda _: False)
-    launch = Mock()
-    monkeypatch.setattr(cli, "_start_local_server", launch)
-    for url in ("http://remote.invalid:8765", "http://127.0.0.1:9001", "http://127.0.0.1"):
-        with pytest.raises(cli.CLIError, match="--start"):
-            cli_rooms.start_local(Namespace(url=url))
+    binding.side_effect = None
+    binding.return_value = {"port": 9877, "host": "127.0.0.1"}
+    monkeypatch.setenv("OUROBOROS_PACKAGED_CLI", "1")
+    monkeypatch.setattr(cli, "_default_base_url", Mock(side_effect=AssertionError("consulted a stale hint")))
+    launch = Mock(side_effect=AssertionError("started the already-running app"))
+    monkeypatch.setattr(packaged_cli, "resolve_packaged_runtime", launch)
+    assert invoke(["--url", "http://127.0.0.1:9877", "interactive", "--start"]) == 19
+    gateway, _folder = session.call_args.args
+    assert gateway.base_url == "http://127.0.0.1:9877" and gateway.local
     launch.assert_not_called()
 
 
-def test_source_start_follows_verified_fallback_port_and_never_uses_env_url(monkeypatch):
-    monkeypatch.delenv("OUROBOROS_URL", raising=False)
-    monkeypatch.delenv("OUROBOROS_PACKAGED_CLI", raising=False)
-    urls = iter(["http://127.0.0.1:8765", "http://127.0.0.1:8765", "http://127.0.0.1:8766"])
-    monkeypatch.setattr(cli, "_default_base_url", lambda *, installation: next(urls) if installation else pytest.fail())
-    monkeypatch.setattr(cli_rooms, "verified_local", lambda _: False)
-    process = Mock()
-    process.poll.return_value = None
-    launch = Mock(return_value=process)
-    monkeypatch.setattr(cli, "_start_local_server", launch)
-    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
-    health = Mock(side_effect=[None, {"boot": {"dialogue_ready": True}}])
-    monkeypatch.setattr(cli_rooms, "local_health", health)
-    client = cli_rooms.start_local(Namespace(url=""))
-    launch.assert_called_once_with("http://127.0.0.1:8765")
-    assert client.base_url == "http://127.0.0.1:8766"
+@pytest.mark.parametrize("url", ["http://remote.invalid:8765", "http://127.0.0.1:9001", "http://127.0.0.1"])
+def test_source_start_cannot_launch_remote_or_other_local_installation(terminal, monkeypatch, url):
+    monkeypatch.setattr(cli, "_default_base_url", lambda **_: "http://127.0.0.1:8765")
+    with pytest.raises(cli.CLIError, match="--start"):
+        cli_rooms.session_endpoint(Namespace(url=url, start=True))
+    cli._start_local_server.assert_not_called()
 
 
 def test_old_packaged_client_does_not_treat_managed_repo_as_caller_folder(tmp_path, monkeypatch):
@@ -198,4 +190,27 @@ def test_old_packaged_client_does_not_treat_managed_repo_as_caller_folder(tmp_pa
     monkeypatch.setenv(CALLER_DIR_ENV, "not-absolute")
     assert cli._caller_folder() == ""
     monkeypatch.delenv("OUROBOROS_PACKAGED_CLI")
+    assert cli._caller_folder() == str(tmp_path.resolve())
+
+
+def test_source_spawn_uses_its_code_root_and_resolves_overrides_in_the_caller(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from ouroboros.launch_roots import TUPLE_KEYS, WORK_ROOT_KEYS
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OUROBOROS_PACKAGED_CLI", raising=False)
+    for key in (*TUPLE_KEYS, *WORK_ROOT_KEYS):
+        monkeypatch.setenv(key, f"custom/{key}")
+    launch = Mock()
+    monkeypatch.setattr(cli.subprocess, "Popen", launch)
+
+    assert cli._start_local_server("http://127.0.0.1:9876") is launch.return_value
+    (command,), kwargs = launch.call_args
+    assert command == [sys.executable, "-m", "ouroboros.cli", "server", "--host", "127.0.0.1", "--port", "9876"]
+    source = Path(kwargs["cwd"])
+    assert source == Path(cli.__file__).resolve().parents[1] and (source / "server.py").is_file()
+    assert kwargs["env"]["PYTHONPATH"] == str(source)
+    for key in (*TUPLE_KEYS, *WORK_ROOT_KEYS):
+        assert Path(kwargs["env"][key]) == tmp_path.resolve() / "custom" / key
     assert cli._caller_folder() == str(tmp_path.resolve())

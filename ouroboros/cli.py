@@ -1094,7 +1094,7 @@ def _client(args: argparse.Namespace, *, start: bool = False) -> OuroborosHTTPCl
     return _wait_for_dialogue(client, proc, data_dir=own)
 
 
-def _wait_for_dialogue(client: OuroborosHTTPClient, proc, *, data_dir=None, terminal: bool = False) -> OuroborosHTTPClient:
+def _wait_for_dialogue(client: OuroborosHTTPClient, proc, *, data_dir=None) -> OuroborosHTTPClient:
     """Wait until the started server accepts owner messages (``/api/health`` answers and its
     ``boot`` says ``dialogue_ready``; an older core without ``boot`` counts at its first answer),
     or its boot is ``ready`` without them (no model provider configured yet).
@@ -1102,31 +1102,21 @@ def _wait_for_dialogue(client: OuroborosHTTPClient, proc, *, data_dir=None, term
     server process's exit. Started for ``data_dir`` with no URL named, it follows the port that
     root's server took (its port file; a busy port moves it to a fallback) and counts an answer
     only from that server, never from another installation on the port it left."""
-    if terminal:
-        from ouroboros.cli_rooms import local_health, safe_text
-    elif data_dir is not None:
+    if data_dir is not None:
         from ouroboros.server_process import serves_data_root
     last_phase = ""
     while proc.poll() is None:
-        if terminal:
-            url = _default_base_url(installation=True)
-            client = client if url == client.base_url else OuroborosHTTPClient(url)
-            health = local_health(client.base_url)
-            if health is None:
-                time.sleep(0.5)
-                continue
-        elif data_dir is not None:
+        if data_dir is not None:
             url = _default_base_url().rstrip("/")
             client = client if url == client.base_url else OuroborosHTTPClient(url)
             if not serves_data_root(url, data_dir):
                 time.sleep(0.5)
                 continue
-        if not terminal:
-            try:
-                health = client.request("GET", "/api/health")
-            except CLIError:
-                time.sleep(0.5)
-                continue
+        try:
+            health = client.request("GET", "/api/health")
+        except CLIError:
+            time.sleep(0.5)
+            continue
         boot = health.get("boot") if isinstance(health, dict) else None
         if not isinstance(boot, dict) or boot.get("dialogue_ready") is True:
             return client
@@ -1136,10 +1126,10 @@ def _wait_for_dialogue(client: OuroborosHTTPClient, proc, *, data_dir=None, term
             return client
         if boot.get("phase") == "failed":
             error = boot.get("error") or "unknown"
-            raise CLIError(f"server start failed at {client.base_url}: {safe_text(error) if terminal else error}")
+            raise CLIError(f"server start failed at {client.base_url}: {error}")
         phase = str(boot.get("phase") or "")
         if phase != last_phase:
-            print(f"server boot: {safe_text(phase) if terminal else phase}", file=sys.stderr, flush=True)
+            print(f"server boot: {phase}", file=sys.stderr, flush=True)
             last_phase = phase
         time.sleep(0.5)
     raise CLIError(f"server exited with code {proc.returncode} before it became ready at {client.base_url}")
@@ -1167,7 +1157,8 @@ def _default_base_url(*, installation: bool = False) -> str:
 def _start_local_server(base_url: str) -> subprocess.Popen:
     if os.environ.get("OUROBOROS_PACKAGED_CLI") == "1":
         raise CLIError("packaged CLI must launch the desktop app for --start, not source server.py")
-    from ouroboros.launch_roots import AmbiguousDataRoot, direct_data_dir
+    from ouroboros.launch_roots import TUPLE_KEYS, WORK_ROOT_KEYS, AmbiguousDataRoot, direct_data_dir
+    from ouroboros.platform_layer import subprocess_new_group_kwargs
 
     try:  # the server's own refusal would be lost with its discarded output
         direct_data_dir()
@@ -1176,11 +1167,22 @@ def _start_local_server(base_url: str) -> subprocess.Popen:
     parsed = urllib.parse.urlparse(base_url)
     host = parsed.hostname or DEFAULT_HOST
     port = int(parsed.port or DEFAULT_PORT)
+    # The caller's project is not an import root for this installation. Resolve its explicit path overrides
+    # before changing cwd; unselected roots still derive in the server's ordinary launch entry.
+    source = pathlib.Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": str(source)}
+    for key in TUPLE_KEYS:
+        if key in env and (key != "OUROBOROS_PORT_FILE" or env[key].strip()):
+            value = env[key].strip() if key == "OUROBOROS_PORT_FILE" else env[key]
+            env[key] = str(pathlib.Path(value).absolute())
+    for key in WORK_ROOT_KEYS:
+        if (value := env.get(key, "").strip()) and not value.startswith("~"):
+            env[key] = str(pathlib.Path(value).absolute())
     cmd = [sys.executable, "-m", "ouroboros.cli", "server", "--host", host, "--port", str(port)]
-    from ouroboros.platform_layer import subprocess_new_group_kwargs
-
     return subprocess.Popen(
         cmd,
+        cwd=source,
+        env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         **subprocess_new_group_kwargs(),

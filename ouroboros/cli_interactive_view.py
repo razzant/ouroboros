@@ -18,9 +18,12 @@ from ouroboros import cli_interactive_wire as wire
 if TYPE_CHECKING:
     from prompt_toolkit.document import Document
 
+RestoreDraft = Callable[[str, tuple | None], bool]
+
 _UNSAFE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]")
 _STYLES = {"owner": "1;34", "mind": "1;38;5;168", "system": "1;33", "strong": "1", "accent": "38;5;161"}
-HELP = """Enter sends, even while work runs.
+ATTACH_HELP = "Copies the file to this server immediately. PDF, video and audio are shared as links."
+HELP = f"""Enter sends, even while work runs.
 Alt+Enter, Ctrl+J or final \\: new line
 Esc: actions, back or cancel Reply
 Ctrl+C: clear input or leave a choice
@@ -29,8 +32,9 @@ Ctrl+D on an empty input: leave
 /room          Switch rooms
 /history       Read earlier saved messages (/history latest restarts from the newest page)
 /reply         Reply to running work
-/answer        Answer a question
-/attach <file> Add a file to the next send
+/answer        Answer a question or recover a previous answer
+/attach <file> {ATTACH_HELP}
+/attach clear  Remove files from this draft
 /again         Retry an unconfirmed send
 /actions       Show this room's actions
 /secret        Find the protected form
@@ -109,7 +113,7 @@ def answer_words(quiz: dict) -> str:
     ix = quiz.get("answered_index")
     parts = [one(options[ix].get("label"))] if type(ix) is int and 0 <= ix < len(options) else []
     if quiz.get("comment"):
-        parts.append(one(quiz["comment"]))
+        parts.append(str(quiz["comment"]))
     parts.extend(one(row.get("name") or "File") for row in wire.rows(quiz.get("attachments")))
     return " · ".join(parts) or one(quiz.get("closed_reason") or quiz.get("state") or "settled")
 
@@ -134,7 +138,7 @@ def work_label(name: str, target: str, names: list[str]) -> str:
 
 
 class Terminal:
-    def __init__(self, status: Callable[[int], str], submit: Callable[[str, tuple | None], None],
+    def __init__(self, status: Callable[[int], str], submit: Callable[[str, tuple | None, RestoreDraft], None],
                  escape: Callable[[], None], done: Callable[[str], bool], answer_target: Callable[[], tuple]):
         from prompt_toolkit import PromptSession
         from prompt_toolkit.history import DummyHistory
@@ -143,6 +147,7 @@ class Terminal:
         self.answer_target = answer_target
         self.drawn_target: tuple = ()
         self.draft_target: tuple | None = None  # None: no draft; (): began with no exact question
+        self.draft_revision = 0
         self.ending = False
         self.mark = prompt_mark(sys.stdout.encoding)
         self.color = "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
@@ -167,6 +172,7 @@ class Terminal:
 
     def _track_draft(self, buffer: Any) -> None:
         if self.question is None:
+            self.draft_revision += 1
             if not buffer.text:
                 self.draft_target = None
             elif self.draft_target is None:
@@ -213,7 +219,7 @@ class Terminal:
             original = buffer.document
             target, self.draft_target = self.draft_target, None
             buffer.reset()
-            self.submit(text, target)
+            self.submit(text, target, self.restore_slot(original))
             # Nothing typed in a borrowed editor is sent to chat. The main editor can be repopulated
             # synchronously by submit() when nothing could be sent, keeping both its words and caret.
             if buffer.text == text and text:
@@ -230,6 +236,7 @@ class Terminal:
         def clear(event: Any) -> None:
             if not self._end_question(None):
                 self.draft_target = None
+                self.draft_revision += 1  # Also invalidates a pending restoration when the editor was already empty.
                 event.current_buffer.reset()
 
         @keys.add("c-d")
@@ -252,6 +259,7 @@ class Terminal:
         except EOFError:
             pass
         finally:
+            self.ending = True
             self._flush_lines()
 
     def finish(self) -> None:
@@ -290,11 +298,37 @@ class Terminal:
     def keep(self, text: str) -> None:
         self.session.default_buffer.text = text
 
+    def restore_slot(self, original: Document | None = None) -> RestoreDraft:
+        """Restore the submitted words only if no one has edited or switched this composer since."""
+        room, revision = self.room, self.draft_revision
+
+        def restore(text: str, target: tuple | None) -> bool:
+            if self.room != room or self.draft_revision != revision:
+                return False
+            return self.restore_answer_draft(text, target, original=original)
+
+        return restore
+
+    def restore_answer_draft(self, text: str, target: tuple | None, *, original: Document | None = None) -> bool:
+        buffer = self.session.default_buffer
+        if self.question or self.ending or buffer.text:
+            return False
+        if original is not None and original.text == text:
+            buffer.reset(document=original)
+            buffer.selection_state = original.selection
+        else:
+            buffer.reset()
+            buffer.insert_text(text)
+        self.draft_target = target or ()  # A retained answer never inherits the question on today's screen.
+        self.refresh()
+        return True
+
     def has_draft(self) -> bool:
         return bool(self.session.default_buffer.text)
 
     def open_room(self, chat: int) -> None:
         buffer = self.session.default_buffer
+        self.draft_revision += 1
         if self.room is not None:
             self.drafts[self.room] = buffer.document, self.draft_target
             draft, target = self.drafts.pop(chat, (None, None))
@@ -351,28 +385,53 @@ class Terminal:
             text = f"Reply to {one(source.get('author_label') or 'a message')}: {one(source['snippet'])}\n{text}"
         self.say(f"\n{label}: {text}".rstrip(), tone)
 
-    @staticmethod
-    def quiz_form(quiz: dict) -> tuple:
-        return quiz.get("question"), tuple((row.get("label"), row.get("detail") or "") for row in wire.option_rows(quiz))
-
-    def show_question(self, quiz: dict, origin: str) -> None:
+    def show_question(self, quiz: dict, origin: str, *, hint: bool = True) -> None:
+        if project := quiz.get("project_name"):
+            self.say(f"From Project {one(project)}", "strong")
+        if quiz.get("choice_identity"):
+            self.say(f"Question reference: {one(quiz['choice_identity'])}")
         if quiz.get("secret_request"):
-            skill = one(wire.mapping(quiz["secret_request"]).get("plugin_name") or "An integration")
-            self.say(f"{skill} requested a secret. /secret shows where to enter it securely.")
+            self.show_secret_request(quiz)
             return
         self.say(str(quiz.get("question") or "Question"))
+        if quiz.get("stake"):
+            self.say(f"At stake: {quiz['stake']}")
         for ix, option in enumerate(wire.option_rows(quiz), 1):
             detail = f" — {one(option['detail'])}" if option.get("detail") else ""
             self.say(f"  {ix}. {one(option.get('label'))}{detail}" + (" (recommended)" if option.get("recommended") else ""))
         for item in wire.rows(quiz.get("materials")):
             self.say("  " + file_line(item, "Question material", origin))
+        if quiz.get("host_facts"):
+            self.say(f"Host facts: {quiz['host_facts']}")
         state = quiz.get("state", "open")
         if state in wire.ANSWERABLE:
+            if state == "expired_terminal":
+                self.say("The asking task finished. You can still answer the original question.")
             if quiz.get("assumption"):
                 self.say(f"Without an answer: {one(quiz['assumption'])}")
-            self.say("/answer: pick an option or type a reply.")
+            if hint:
+                self.say("/answer: pick an option or type a reply.")
         else:
             self.say(f"{str(state).capitalize()}: {answer_words(quiz)}")
+
+    def show_secret_request(self, quiz: dict) -> None:
+        skill = one(wire.mapping(quiz.get("secret_request")).get("plugin_name") or "An integration")
+        state = quiz.get("state", "open")
+        outcome = wire.mapping(quiz.get("secret_outcome"))
+        event = outcome.get("event")
+        if event in {"secret_filled", "secret_replaced"}:
+            verb = "replaced" if event == "secret_replaced" else "saved"
+            ending = " The asking task had already finished." if outcome.get("late") is True else ""
+            self.say(f"Secret for {skill} {verb} in Settings.{ending}")
+        elif event == "secret_cancelled" or state == "closed":
+            ending = " An earlier save was not confirmed." if outcome.get("interrupted_save") is True else ""
+            self.say(f"Secret request for {skill} was closed.{ending}")
+        elif state == "answered":
+            self.say(f"Secret request for {skill} was answered. Its save details are unavailable.")
+        elif state in wire.ANSWERABLE:
+            self.say(f"{skill} requested a secret. /secret shows where to enter it securely.")
+        else:
+            self.say(f"Secret request for {skill}: {one(state)}.")
 
     def width(self) -> int:
         return max(2, self.session.output.get_size().columns)
