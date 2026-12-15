@@ -514,7 +514,7 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
         base = identity(row)
         name = row["path"] if "git_range" in row else pathlib.PurePath(row["source"]).name
         staging, owned = None, None
-        copy_completed = False
+        failed = False
         try:
             recorded = {"sha256": row["sha256"], "size": row["size"]} if row.get("local") else {}
             expected = _agreed_input_identity(row.get("_expected", {}), recorded,
@@ -561,7 +561,10 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
                 else:
                     staging.replace(local)
                     owned = None
-        except (OSError, ValueError, sqlite3.Error) as exc:  # sqlite3.Error: a selected capture's container
+        except BaseException as exc:
+            failed = True
+            if not isinstance(exc, (OSError, ValueError, sqlite3.Error)):  # sqlite3.Error: a selected capture's container
+                raise
             status = ("changed" if isinstance(exc, ArtifactIdentityError) else
                       "denied" if isinstance(exc, PermissionError) else "copy_failed")
             earlier = [{key: value for key, value in row.items() if key not in ("local", "retained")}
@@ -570,16 +573,9 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
                 "A selected input could not be prepared unchanged, so nothing was started; earlier rows were copied "
                 "but are not delivered."), [*earlier, {**base, "status": status, "detail": str(exc)}, *(
                     {**identity(later), "status": "not_attempted"} for later in rows[index + 1:])]) from exc
-        else:
-            copy_completed = True
         finally:
             if staging is not None:
-                try:
-                    unlink_owned_temp(staging, owned)
-                except OSError:
-                    if copy_completed:
-                        raise
-                    log.warning("Could not remove selected input staging file at %s", staging, exc_info=True)
+                unlink_owned_temp(staging, owned, failed=failed)
         receipt.append({**base, "status": "prepared", "local": str(local),
                         "retained": str(row.get("retained") or local), **measured})
     return receipt

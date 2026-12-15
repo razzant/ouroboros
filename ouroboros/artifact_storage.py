@@ -14,6 +14,7 @@ names this module's exception)."""
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import pathlib
 import shutil
@@ -28,6 +29,8 @@ from typing import Any, Callable, Dict, Optional
 from ouroboros.platform_file_rename import publish_exclusive
 from ouroboros.temp_sweep import atomic_temp_path as temporary_sibling, is_atomic_temp
 from ouroboros.utils import file_identity
+
+log = logging.getLogger(__name__)
 
 _FICLONE = 0x40049409  # _IOW(0x94, 9, int), <linux/fs.h>
 _COPY_CHUNK = 1 << 20
@@ -59,14 +62,11 @@ def clone_file(source: pathlib.Path, destination: pathlib.Path) -> bool:
         info = os.stat(source)
         if not stat.S_ISREG(info.st_mode) or getattr(info, "st_flags", 0) & _REFUSES_TIMES:
             return False
-        if sys.platform == "darwin":
-            cloned = _clonefile(source, destination)
-        elif sys.platform.startswith("linux"):
-            cloned = _ficlone(source, destination)
-        else:
-            return False
+        cloned = sys.platform == "darwin" and _clonefile(source, destination)
     except OSError:
         return False
+    if sys.platform.startswith("linux"):
+        cloned = _ficlone(source, destination)  # a failed cleanup must stop copy fallback
     if cloned:
         with contextlib.suppress(OSError):  # the clone stands either way; the caller sets the published times
             os.utime(destination)
@@ -108,28 +108,40 @@ def _ficlone(source: pathlib.Path, destination: pathlib.Path) -> bool:
     except OSError:
         return False
     owned, cloned = None, False
+    failed = False
     try:
-        if not stat.S_ISREG(os.fstat(reader).st_mode):
+        try:
+            if not stat.S_ISREG(os.fstat(reader).st_mode):
+                return False
+            with open(destination, "xb") as writer:
+                owned = os.fstat(writer.fileno())
+                fcntl.ioctl(writer.fileno(), _FICLONE, reader)
+        except OSError:
             return False
-        with open(destination, "xb") as writer:
-            owned = os.fstat(writer.fileno())
-            fcntl.ioctl(writer.fileno(), _FICLONE, reader)
+        finally:
+            os.close(reader)
         cloned = True
         return True
-    except OSError:
-        return False
+    except BaseException:
+        failed = True
+        raise
     finally:
-        os.close(reader)
         if not cloned:
-            unlink_owned_temp(destination, owned)
+            unlink_owned_temp(destination, owned, failed=failed)
 
 
-def unlink_owned_temp(path: pathlib.Path, owned: Optional[os.stat_result]) -> None:
-    """Discard a temporary only while its name still identifies the file this attempt created."""
-    if owned is not None and owned.st_ino:
+def unlink_owned_temp(path: pathlib.Path, owned: Optional[os.stat_result], *, failed: bool) -> None:
+    """Discard only our temporary. Log removal errors when this attempt is already failing."""
+    if owned is None or not owned.st_ino:
+        return
+    try:
         with contextlib.suppress(FileNotFoundError):
             if os.path.samestat(path.lstat(), owned):
                 path.unlink()
+    except OSError:
+        if not failed:
+            raise
+        log.warning("Could not remove copy temporary at %s", path, exc_info=True)
 
 
 def compression_sibling(path: pathlib.Path) -> pathlib.Path:
@@ -448,6 +460,7 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
     from ouroboros.store import is_sqlite_file, is_wal_index  # a store file streams: a clone opens and closes it
 
     owned = None
+    failed = False
     try:
         if (clone and source_path is not None and not is_sqlite_file(source_path) and not is_wal_index(source_path)
                 and clone_file(source_path, temporary)):
@@ -469,5 +482,8 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
         if not exclusive or publish_exclusive(temporary, destination):
             temporary.replace(destination)
         return measured
+    except BaseException:
+        failed = True
+        raise
     finally:
-        unlink_owned_temp(temporary, owned)
+        unlink_owned_temp(temporary, owned, failed=failed)

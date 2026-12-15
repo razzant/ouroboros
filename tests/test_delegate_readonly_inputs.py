@@ -35,18 +35,22 @@ def test_admitted_placed_source_handle_carries_digest_to_copy(tmp_path, monkeypa
     assert receipt["sha256"] == ref["sha256"] and pathlib.Path(receipt["local"]).read_bytes() == data
 
 
-@pytest.mark.parametrize("identity_failure", [False, True], ids=["occupied-address", "artifact-identity"])
-def test_selected_input_refusal_survives_cleanup_error(tmp_path, monkeypatch, caplog, identity_failure):
-    from ouroboros import artifacts, delegate_readonly_inputs as inputs, work_domain
+@pytest.mark.parametrize("failure", ["occupied-address", "work-identity", "local-identity"])
+def test_selected_input_refusal_survives_cleanup_error(tmp_path, monkeypatch, caplog, failure):
+    from ouroboros import artifact_storage, artifacts, delegate_readonly_inputs as inputs, work_domain
 
     source = tmp_path / "brief.txt"
     source.write_bytes(b"selected bytes")
     row = {"root": "active_workspace", "path": source.name, "source": str(source)}
     root = tmp_path / "copies"
-    if identity_failure:
-        monkeypatch.setattr(work_domain, "is_work", lambda path: path == str(source))
-        monkeypatch.setattr(work_domain, "measure", artifacts.stream_artifact_file)
+    if failure.endswith("-identity"):
         row["_expected"] = {"size": source.stat().st_size + 1}
+        if failure == "work-identity":
+            monkeypatch.setattr(work_domain, "is_work", lambda path: path == str(source))
+            monkeypatch.setattr(work_domain, "measure", artifacts.stream_artifact_file)
+        else:
+            assert not work_domain.is_work(source)
+            monkeypatch.setattr(artifact_storage, "clone_file", lambda *_: False)
     else:
         [first] = inputs.copy_selection([row], root)
         occupant = pathlib.Path(first["local"])
@@ -54,9 +58,12 @@ def test_selected_input_refusal_survives_cleanup_error(tmp_path, monkeypatch, ca
 
     cleanup_error = PermissionError("selected staging file cannot be removed")
     unlink = pathlib.Path.unlink
+    prefix = f".{source.name}.tmp."
+    if failure == "local-identity":
+        prefix = "." + prefix
 
     def fail_owned_unlink(path, *args, **kwargs):
-        if path.parent == root / inputs.SELECTED_DIR and path.name.startswith(f".{source.name}.tmp."):
+        if path.parent == root / inputs.SELECTED_DIR and path.name.startswith(prefix):
             raise cleanup_error
         return unlink(path, *args, **kwargs)
 
@@ -68,13 +75,17 @@ def test_selected_input_refusal_survives_cleanup_error(tmp_path, monkeypatch, ca
     failed, later = error.results
     assert failed["source"] == str(source) and later["status"] == "not_attempted"
     assert failed["detail"] == str(error.__cause__)
-    if identity_failure:
+    if failure.endswith("-identity"):
         assert isinstance(error.__cause__, artifacts.ArtifactIdentityError)
         assert failed["status"] == "changed"
+        if failure == "local-identity":
+            assert error.__cause__.source_path == source
+            [staging] = (root / inputs.SELECTED_DIR).iterdir()
+            assert staging.name.startswith(prefix) and staging.read_bytes() == source.read_bytes()
     else:
         assert failed["status"] == "copy_failed" and "already holds other bytes" in failed["detail"]
         assert occupant.read_bytes() == b"unrelated bytes"
-    [warning] = [record for record in caplog.records if record.name == inputs.__name__]
+    [warning] = [record for record in caplog.records if record.name == artifact_storage.__name__]
     assert warning.exc_info[1] is cleanup_error
     assert str(root / inputs.SELECTED_DIR) in warning.getMessage()
 

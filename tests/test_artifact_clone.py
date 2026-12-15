@@ -312,6 +312,38 @@ def test_a_refused_linux_clone_leaves_no_empty_destination(tmp_path, monkeypatch
     assert artifact_storage.clone_file(source, destination) is False and not destination.exists()
 
 
+def test_linux_clone_cleanup_failure_stops_fallback_before_publication(tmp_path, monkeypatch):
+    if not sys.platform.startswith("linux"):
+        pytest.skip("FICLONE is a Linux ioctl")
+    import fcntl
+
+    source, destination, staging = (tmp_path / name for name in ("source", "destination", "staging"))
+    source.write_bytes(b"new bytes")
+    destination.write_bytes(b"previous result")
+    cleanup_error = PermissionError("failed to remove the incomplete clone")
+    unlink = pathlib.Path.unlink
+
+    def reject_clone(*_):
+        assert staging.is_file()
+        raise OSError(95, "not supported")
+
+    def fail_unlink(path, *args, **kwargs):
+        if path == staging:
+            raise cleanup_error
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(fcntl, "ioctl", reject_clone)
+    monkeypatch.setattr(artifact_storage, "temporary_sibling", lambda _: staging)
+    monkeypatch.setattr(pathlib.Path, "unlink", fail_unlink)
+    try:
+        raise ValueError("unrelated caller error")
+    except ValueError:
+        with pytest.raises(PermissionError) as caught:
+            artifacts.copy_artifact_file(source, destination)
+    assert caught.value is cleanup_error
+    assert staging.read_bytes() == b"" and destination.read_bytes() == b"previous result"
+
+
 # ---- clone_or_copy2: the reviewer folders' copytree function ---------------------------------------------------
 
 darwin = pytest.mark.skipif(sys.platform != "darwin", reason="real APFS clones")
