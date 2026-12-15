@@ -656,6 +656,34 @@ def _final_root(stderr):
     return final[0].split(" ", 1)
 
 
+@pytest.mark.parametrize("minimum", [1, 10**30], ids=["enough", "refuse-evidence"])
+def test_the_disk_floor_crosses_the_supervisor_process_boundary(tmp_path, monkeypatch, minimum):
+    from tests._shared import retire_synthetic_retention
+
+    # Give only stage one enough pretend scratch space. The fresh interpreter
+    # must receive the same minimum and check the real evidence volume itself.
+    boot = ("import runpy, shutil, sys, types; sys.argv.pop(0); "
+            "shutil.disk_usage = lambda path: types.SimpleNamespace(free=10**30); "
+            "runpy.run_path(sys.argv[0], run_name='__main__')")
+    monkeypatch.setenv("OUROBOROS_TEST_MIN_FREE_BYTES", str(minimum))
+    evidence, sentinel = tmp_path / "raw", tmp_path / "started"
+    result = run_in_group([*_LAUNCHER[:-1], "-c", boot, _LAUNCHER[-1], "--temp-parent", str(tmp_path),
+                           "--evidence-dir", str(evidence), "--", sys.executable, "-c",
+                           "import pathlib, sys; pathlib.Path(sys.argv[1]).touch()", str(sentinel)],
+                          cwd=REPO, timeout=60)
+    state, root = _final_root(result.stderr)
+    run, = evidence.iterdir()
+    record = json.loads((run / "result.json").read_text(encoding="utf-8"))
+    if minimum == 1:
+        assert result.returncode == 0 and sentinel.exists() and record["execution"] == "executed", result.stderr
+        assert state == "SAFE_TEST_RELEASED"
+    else:
+        assert result.returncode == 2 and not sentinel.exists() and record["execution"] == "not_run", result.stderr
+        assert "SAFE_TEST_DISK_SPACE evidence" in result.stderr and f"required {minimum} bytes" in result.stderr
+        assert not (run / "source").exists()
+        retire_synthetic_retention(Path(root), "command not started")
+
+
 def _recorded_tree(path, within=30.0):
     deadline = time.monotonic() + within
     while not (path.exists() and len(path.read_text(encoding="utf-8").split()) == 2):
