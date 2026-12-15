@@ -1,0 +1,301 @@
+name: "Joined review packet boundaries and input checks"
+
+'on':
+  push:
+    branches: [qual/review-inputs-joined-20261215]
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: >-
+      github.repository == 'razzant/ouroboros' &&
+      github.event.created == true && github.run_attempt == 1
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, interpreter: shipped}
+          - {os: windows-latest, interpreter: setup-python}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      PR_HEAD: 'b33b3c7129703d79b2a9ddc591ed1f0508e5c385'
+      PRODUCT_TREE: '3ddaffe843771fe569f5ebb83f7e23924eb75905'
+      TARGET_BASE: '8f3b6f4181e36ad5f8107e38cccbaeb7aed21471'
+      QUAL_CASES: |
+        1 tests/test_remote_review_seats.py::test_result_wave_opens_paged_inputs_at_the_posted_paths_and_rejoins
+        1 tests/test_remote_review_seats.py::test_a_writable_seat_of_a_folderless_result_is_refused_typed_before_anything_is_staged
+        11 tests/test_two_part_brief.py::test_a_framed_packet_fits_the_installed_screen_rules_at_the_actual_chat_boundary
+        1 tests/test_external_review_operator_lane.py::test_operator_lane_freezes_the_authors_frames_before_its_checkout_and_every_seat_gets_them
+        1 tests/test_review_contract_completeness.py::test_what_each_seat_is_told_of_its_means_and_readers_is_inside_its_contract
+        1 tests/test_preflight_receipts_consumers.py::test_the_contributor_lane_hands_every_seat_its_tested_base_before_dispatch
+        2 tests/test_git_review_tests_gate.py::TestCollectedRecordTestsFact::test_a_later_collection_reports_only_the_tests_it_ran
+        1 tests/test_two_part_brief.py::test_a_tool_less_packet_delivers_at_least_its_measured_delivery
+        1 tests/test_commit_review_task_evidence.py::test_real_packet_assembly_carries_the_frames_section_and_nothing_else_changes
+        1 tests/test_review_ledger.py::test_tests_evidence_lands_only_on_the_record_of_the_tested_tree
+        1 tests/test_review_contract_completeness.py::test_a_framed_body_packet_hashes_its_screen_navigation
+        1 tests/test_remote_review_seats.py::test_result_host_inputs_reach_the_mapped_post_at_its_text_limit
+        1 tests/test_preflight_receipts_consumers.py::test_a_lane_that_started_and_then_timed_out_is_interrupted_never_passed[node-full]
+        4 tests/test_remote_folder_copy.py::test_the_prepared_folder_travels_as_plain_files_and_the_engine_copies_it
+        2 tests/test_design_review_delivery.py::test_final_packet_preserves_design_delivery_and_omission_facts
+        1 tests/test_governance_context_layers.py::test_the_packets_own_room_settles_what_the_inline_share_selected
+        1 tests/test_governance_context_layers.py::test_a_unit_rides_its_documents_file_only_while_the_packet_carries_the_installed_text
+        1 tests/test_context_layout.py::test_a_packet_index_states_its_notation_once_and_keeps_an_annotated_chapter_list
+        1 tests/test_commit_review_task_evidence.py::test_a_framed_rounds_identity_covers_the_words_the_host_writes_around_the_frames
+        6 tests/test_commit_review_task_evidence.py::test_each_seat_receives_the_authors_frames_by_its_own_road
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind the workflow carrier and detach at the reviewed product
+        id: bind
+        run: |
+          set -euo pipefail
+          PRODUCT_SHA="$PR_HEAD"
+          for id in "$PRODUCT_SHA" "$PRODUCT_TREE" "$TARGET_BASE"; do
+            [[ "$id" =~ ^[0-9a-f]{40}$ ]]
+          done
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PRODUCT_SHA"
+          test "$(git diff --no-renames --name-status "$PRODUCT_SHA" HEAD)" = \
+            $'A\t.github/workflows/qual-review-inputs.yml'
+          test "$(git rev-parse --verify "$TARGET_BASE^{commit}")" = "$TARGET_BASE"
+          REVIEWED_SHA="$PRODUCT_SHA"
+          test "$(git merge-tree --write-tree "$TARGET_BASE" "$REVIEWED_SHA")" = "$PRODUCT_TREE"
+          PRODUCT_SHA="$(git -c user.name=Ouroboros -c user.email=311266734+ouroboros-agent@users.noreply.github.com commit-tree "$PRODUCT_TREE" -p "$TARGET_BASE" -p "$REVIEWED_SHA" -m 'Local integration check')"
+          test "$(git show -s --format=%P "$PRODUCT_SHA")" = "$TARGET_BASE $REVIEWED_SHA"
+          echo "PRODUCT_SHA=$PRODUCT_SHA" >> "$GITHUB_ENV"
+          git checkout --detach "$PRODUCT_SHA"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SHA"
+          test "$(git write-tree)" = "$PRODUCT_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          mkdir -p "$RUNNER_TEMP/qual-review-inputs"
+          printf 'workflow=%s product=%s tree=%s base=%s run=%s attempt=%s os=%s reviewed=%s\n' \
+            "$GITHUB_SHA" "$PRODUCT_SHA" "$PRODUCT_TREE" "$TARGET_BASE" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$RUNNER_OS" "$REVIEWED_SHA" |
+            tee "$RUNNER_TEMP/qual-review-inputs/binding.txt"
+
+      - name: Put Windows test temp on the work disk
+        if: ${{ runner.os == 'Windows' }}
+        run: |
+          printf 'TEMP=%s\nTMP=%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: ${{ matrix.interpreter }}
+          install-project: 'false'
+
+      - name: Qualify the exact checkout with synthetic inputs
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from collections import Counter, defaultdict
+          import os
+          from pathlib import Path
+          import platform
+          import sqlite3
+          import subprocess as sp
+          import sys
+          sys.excepthook = lambda cls, _exc, _tb: print(
+              f"qualification harness failed ({cls.__name__}); see last recorded phase", file=sys.stderr)
+
+          from tests.ci_verdicts import final, write_json
+
+          out = Path(os.environ["RUNNER_TEMP"]) / "qual-review-inputs"
+          proof = {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version}
+          product, tree, base = (os.environ[k] for k in ("PRODUCT_SHA", "PRODUCT_TREE", "TARGET_BASE"))
+          event = {k: os.environ["GITHUB_" + k.upper()] for k in ("sha", "run_id", "run_attempt")}
+          assert sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == product
+          assert sp.check_output(["git", "write-tree"], text=True).strip() == tree
+          sp.run(["git", "diff", "--quiet", "--"], check=True)
+
+          def record(phase, **facts):
+              proof[phase] = facts
+              write_json(out / "proof.json", proof)
+
+          def covers(selector, node):
+              bare = node.split("[", 1)[0]
+              return node == selector or bare == selector or bare.startswith(selector + "::")
+
+          passed_phases = Counter({"setup": 1, "call": 1, "teardown": 1})
+
+          def run(phase, selectors, *, skips=(), marker=None, expected_count=None, required=(), counts=None):
+              assert len(selectors) == len(set(selectors)), phase
+              directory = out / phase
+              directory.mkdir()  # No stale evidence or retries.
+              listed = directory / "requested.txt"
+              listed.write_text("\n".join(selectors) + "\n", encoding="utf-8")
+              files = sorted({s.split("::", 1)[0] for s in selectors})
+              args = ["-m", marker] if marker else []  # Otherwise keep default live-lane exclusions.
+              record(phase, result="started", requested=selectors)
+              rc = sp.run([sys.executable, "-m", "pytest", *files, *args, "-q", "-n", "0",
+                           "--timeout=300", f"--ci-evidence-dir={directory}", f"--ci-listed={listed}"],
+                          stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode
+              try:
+                  data, error = final(directory)
+              except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                  record(phase, result="unproven", process_exit=rc, reason=type(exc).__name__)
+                  return False
+              env = data.get("environment")
+              reason = (error or
+                        ("wrong_run" if data.get("github") != event else "") or
+                        ("wrong_os" if not isinstance(env, dict) or
+                         env.get("platform") != os.environ["RUNNER_OS"] else ""))
+              if reason:
+                  record(phase, result="unproven", process_exit=rc, reason=reason)
+                  return False
+              selected = data.get("selected_nodeids")
+              if (not isinstance(selected, list) or not all(isinstance(n, str) for n in selected)
+                      or type(data.get("tests_collected")) is not int
+                      or type(data.get("session_exit_code")) is not int
+                      or not isinstance(data.get("collection_failures"), list)
+                      or not isinstance(data.get("collection_skips"), list)):
+                  record(phase, result="unproven", process_exit=rc, reason="invalid_session_facts")
+                  return False
+              rows = data["reports"]
+              phases = defaultdict(Counter)
+              for r in rows:
+                  if not r.get("is_subtest"):
+                      phases[r["nodeid"]][(r["phase"], r["outcome"], r.get("wasxfail") is not None)] += 1
+              passed = {n for n, p in phases.items()
+                        if p == Counter({(k, "passed", False): v for k, v in passed_phases.items()})}
+              missing_required = sorted(set(required) - passed)
+              skipped = {n for n, p in phases.items() if p in (
+                  Counter({("setup", "skipped", False): 1, ("teardown", "passed", False): 1}),
+                  Counter({("setup", "passed", False): 1, ("call", "skipped", False): 1,
+                           ("teardown", "passed", False): 1}),
+              )}
+              coverage_drift = {}
+              if counts is not None:
+                  assert set(counts) == set(selectors), phase
+                  for selector, expected in counts.items():
+                      observed = sum(covers(selector, node) for node in selected)
+                      if observed != expected:
+                          coverage_drift[selector] = [expected, observed]
+              missed = [s for s in selectors if s not in skips and not any(covers(s, n) for n in passed)]
+              ok = (rc == data["session_exit_code"] == 0 and bool(selected)
+                    and not coverage_drift and set(phases) == set(selected)
+                    and len(set(selected)) == len(selected) == data["tests_collected"]
+                    and (expected_count is None or len(selected) == expected_count)
+                    and not data["collection_failures"] and not data.get("collection_skips")
+                    and data.get("listed") == {"unmatched": []} and not data.get("worker_crash")
+                    and skipped == set(skips) and passed | skipped == set(selected)
+                    and all(any(covers(s, n) for s in selectors) for n in selected)
+                    and not missed and not missing_required and all(r["nodeid"] in phases and r["outcome"] == "passed" and r.get("wasxfail") is None
+                                           for r in rows if r.get("is_subtest")))
+              wanted = (*selectors, *required, *skips)
+              def label(n):
+                  return max((s for s in wanted if covers(s, n)), key=len, default="outside_selection")
+
+              bad = []
+              for n in dict.fromkeys([*selected, *phases]):
+                  if n in passed or (n in skipped and n in skips):
+                      continue
+                  seen = {name for name, _outcome, _xfail in phases[n]}
+                  bad.append({"check": label(n),
+                              "missing_phases": sorted({"setup", "call", "teardown"} - seen)})
+              errors = Counter((label(r["nodeid"]), r["phase"], r["outcome"],
+                                r.get("error_type") or "no_exception_type")
+                               for r in rows
+                               if r["outcome"] != "passed" or r.get("wasxfail") is not None)
+              listed = data.get("listed")
+              unmatched = listed.get("unmatched") if isinstance(listed, dict) else None
+              record(phase, result="passed" if ok else "failed", process_exit=rc, coverage_drift=coverage_drift,
+                     pytest_exit=data["session_exit_code"], selected=len(selected),
+                     collected=data["tests_collected"], passed=len(passed),
+                     expected_count=expected_count, duplicate_selection=len(selected) - len(set(selected)),
+                     collection_failed=len(data["collection_failures"]),
+                     collection_skipped=len(data["collection_skips"]),
+                     listed_valid=isinstance(unmatched, list),
+                     unmatched=[s for s in selectors if isinstance(unmatched, list) and s in unmatched],
+                     crash=bool(data.get("worker_crash")),
+                     skipped=[s for s in skips if s in skipped],
+                     unexpected_skips=len(skipped - set(skips)),
+                     missing_expected_skips=[s for s in skips if s not in skipped],
+                     missing=missed, missing_required=missing_required,
+                     incomplete_cases=len(bad), incomplete=bad[:20],
+                     errors=[[*key, count] for key, count in errors.most_common(20)])
+              return ok
+
+          cases = {}
+          for line in os.environ['QUAL_CASES'].splitlines():
+              if not line.strip(): continue
+              count, node = line.split(maxsplit=1)
+              assert count.isdecimal() and int(count) > 0
+              assert node.startswith('tests/') and '.py::' in node and node not in cases
+              cases[node] = int(count)
+          assert cases
+          windows = platform.system() == 'Windows'
+          skips = (('tests/test_remote_review_seats.py::test_result_wave_opens_paged_inputs_at_the_posted_paths_and_rejoins', 'tests/test_remote_review_seats.py::test_a_writable_seat_of_a_folderless_result_is_refused_typed_before_anything_is_staged') if windows else ())
+          checks = [run('targeted', list(cases), skips=skips, counts=cases, expected_count=sum(cases.values()))]
+
+          if not windows:
+              from tests import test_reference_book_budgets as books
+
+              book_file = "tests/test_reference_book_budgets.py"
+              skipped_growth = [f"{book_file}::{name}" for name in (
+                  "test_a_change_does_not_grow_the_body_map",
+                  "test_a_change_does_not_grow_bible_or_the_prompts",
+                  "test_a_change_does_not_grow_first_request_low_max",
+                  "test_a_change_does_not_grow_first_request_nano",
+              )]
+              os.environ["OURO_SIZE_RATCHET_BASE_REF"] = base
+              os.environ["OURO_BOOK_GROWTH_MODE"] = "block"
+              checks.append(run("size", ["tests/test_smoke.py", "tests/test_repo_health_smoke.py", book_file],
+                                skips=skipped_growth, marker="size_ratchet", expected_count=11))
+              checks.append(run("structure_docs", [
+                  "tests/test_domain_manifest.py", "tests/test_domain_report.py",
+                  "tests/test_architecture_facts.py", "tests/test_generated_inventories.py",
+                  "tests/test_docs_sync.py",
+              ]))
+
+              # This remains a qual-branch push. Evaluate the four skipped rules
+              # separately with their production measurement/verdict functions.
+              repo = Path.cwd()
+              measures = {k: lambda ref, k=k: books.ruled_text_bytes(repo, k, ref)
+                          for k in books.RULED_TEXTS}
+              measures[books.BODY_MAP_TEXT] = lambda ref: books.body_map_bytes(repo, ref)
+              for mode in ("low", "max", "nano"):
+                  key = "first_request_" + mode
+                  measures[key] = lambda ref, key=key: books.first_request_bytes(repo, key, ref)
+              pairs = {}
+              for key, measure in measures.items():
+                  before, after = (books._measured(measure, ref) for ref in (base, ""))
+                  numeric = all(type(n) is int and n > 0 for n in (before, after))
+                  ok, _ = books.book_growth_verdict(key, before, after, "block")
+                  pairs[key] = [before, after, ok] if numeric else [None, None, False]
+              ok = all(row[2] for row in pairs.values())
+              record("paired_growth", result="passed" if ok else "failed", base_tip_bytes=pairs)
+              checks.append(ok)
+
+          assert sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == product
+          assert sp.check_output(["git", "write-tree"], text=True).strip() == tree
+          sp.run(["git", "diff", "--quiet", "--"], check=True)
+          record("complete", result="passed" if all(checks) else "failed")
+          for phase, facts in proof.items():
+              if isinstance(facts, dict):
+                  print(phase, facts["result"], facts.get("reason", ""),
+                        "pytest_exit=", facts.get("pytest_exit", facts.get("process_exit")))
+          sys.exit(0 if all(checks) else 1)
+          PY
+
+      - name: Retain qualification facts only
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qual-review-inputs-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qual-review-inputs/binding.txt
+            ${{ runner.temp }}/qual-review-inputs/proof.json
+          retention-days: 7
+          if-no-files-found: error
