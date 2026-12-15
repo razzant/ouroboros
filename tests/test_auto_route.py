@@ -315,6 +315,24 @@ def test_a_priced_main_is_not_the_fallback_of_a_failed_judgment(turn, reply, sou
     assert done.rows[0]["cause"] and (done.rows[0]["verdict"], done.rows[0]["model"]) == ("", ASTRA)
 
 
+def test_the_spent_budget_gate_prices_the_lead_auto_opens_on_never_a_priced_main(turn, monkeypatch):
+    """The gate runs before the judgment; every lead Auto can bind is a subscription, so a spent API budget does not
+    refuse the request. Work Auto does not judge is priced as before."""
+    from ouroboros import usage_admission
+
+    save_owner({"OUROBOROS_MODEL": PRICED})
+    task = request()
+    assert usage_admission.task_route(task)[0] == PRICED and usage_admission.task_route(auto_route.gate_work(task))[0] == ASTRA
+    priced = []
+    monkeypatch.setattr(usage_admission, "needs_paid_admission",
+                        lambda work, root: priced.append(usage_admission.task_route(work)[0]) or False)
+    usage_admission.start_gate_refuses(task, turn.root, None)
+    usage_admission.start_gate_refuses(request(metadata={"project_id": "p1"}), turn.root, None)
+    monkeypatch.setenv(AUTO_ROUTE_KEY, json.dumps({**ON, "enabled": False}))
+    usage_admission.start_gate_refuses(task, turn.root, None)
+    assert priced == [ASTRA, PRICED, PRICED] and task["metadata"]["lead"] == MAIN  # the turn's own row is untouched
+
+
 def test_a_priced_main_changes_nothing_for_a_verdict_or_while_auto_is_off(turn, monkeypatch):
     save_owner({"OUROBOROS_MODEL": PRICED})
     assert turn(llm=Evaluator("routine")).lead == {"source": "auto", "model": SOL, "use_local": False}

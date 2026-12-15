@@ -307,6 +307,24 @@ def unjudged_lead(choice: Mapping) -> dict:
     return {"source": AUTO_SOURCE, "model": choice["complex"], "use_local": False}
 
 
+def gate_work(task: Mapping) -> Mapping:
+    """The work the spent-budget start gate prices for ``task`` (``usage_admission.start_gate_refuses``). That gate runs
+    before the judgment, yet a request Auto judges never opens on Main's own route: every lead Auto binds is a
+    subscription route, and the one it holds before any verdict is ``unjudged_lead``. So the gate prices that lead, and
+    a spent API budget never refuses a request whose answer cannot reach a priced API. Any other work, and any failure to
+    read the choice, is priced as it is."""
+    from ouroboros.route_choice import LEAD_KEY
+
+    try:
+        choice = auto_route_setting()
+        if not choice or request_words(task) is None:
+            return task
+        return {**task, "metadata": {**_metadata(task), LEAD_KEY: unjudged_lead(choice)}}
+    except Exception:
+        log.warning("Auto's lead was not priced for %s; the gate prices the request as it is", task.get("id"), exc_info=True)
+        return task
+
+
 def auto_lead(metadata: Any) -> dict | None:
     """The lead Auto wrote for this root, a follow of Main under its limit included; None for any other work."""
     from ouroboros.route_choice import LEAD_KEY, NO_PRICED_KEY, lead_snapshot
