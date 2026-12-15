@@ -559,6 +559,8 @@ def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, at
         # bytes never inherit that source; an unnumbered legacy row stays unstamped.
         if "terminal_origin" not in projected and "terminal_origin" in existing:
             projected["terminal_origin"] = ""
+        if existing.get("reply_authorship"):  # nor does its author name them, also when the words are equal
+            projected["reply_authorship"] = {}
         # A Presence root's conversation hears what its result stamped before the death, explicit
         # emptiness included; the local final's text is never its speech, so without those facts it hears none.
         metadata = dict(existing.get("metadata") or {})

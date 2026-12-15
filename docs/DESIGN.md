@@ -1341,6 +1341,11 @@ literal. History, keys and exports keep the stored bytes; Copy keeps a notice's 
 older notice types, their translated text. Authored text, quoted evidence, names, documents, logs and author
 widget icons/interiors are not chrome and keep their characters.
 
+**The model that answered.** An Ouroboros answer names the model that wrote it after its time, `14:05 · model`, in the
+time line's own ink and size (`.msg-model`): the name that very answer's reply gave for itself, as written, the same live
+and after a reload. The requested, configured or priced model never stands in: an answer whose author is not
+known shows its time alone. The name carries no account, profile or reason for the choice, and is no control.
+
 Main's empty-chat greeting speaks in neither voice: it is host copy in a quiet
 `.chat-empty-welcome` placeholder (a `Welcome` label over one sentence), never a
 bubble, a history row or a model reply (`web/modules/welcome_preference.js`). It

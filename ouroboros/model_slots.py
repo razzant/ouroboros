@@ -514,7 +514,7 @@ def task_model_binding(task: dict, *, context_fit_plan: object = None,
 
     Callers may pass their live owner's overrides; this pure projection never
     captures another task's ambient wait or turns an observed Auto account into a pin.
-    Owner work carrying a lead uses Auto, never Main's pin.
+    Owner work carrying a lead uses Auto, never Main's pin; only a lead Auto chose names the account it keeps.
     """
     from ouroboros.route_choice import LEAD_KEY, LEAD_ROLE, lead_snapshot
     from ouroboros.supervisor_route import supervisor_binding
@@ -536,7 +536,7 @@ def task_model_binding(task: dict, *, context_fit_plan: object = None,
                or lead_role or metadata_role or actor_role)
     pin = task.get("credential_profile_id")
     if pin is None and role == LEAD_ROLE:
-        pin = ""
+        pin = (lead_snap or {}).get("account", "")
     elif pin is None and role == actor_role and actor_role != "main":
         followed = str((cognitive or {}).get("follows_role") or "")  # a nanny following its parent's role: that role's current pin
         if followed:  # on the engine that role runs on now (a pin is its engine's own)

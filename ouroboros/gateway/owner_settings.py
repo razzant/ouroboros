@@ -51,7 +51,7 @@ import pathlib
 import re
 import secrets
 import threading
-from typing import Any, Callable, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -373,19 +373,86 @@ def settings_change_text(changes: Dict[str, Dict[str, Any]], origin: Dict[str, s
     """The one System row of a change the app did not declare: what changed and who changed it, in one
     line, so a withheld value or a text of several lines (the owner's rules) is said by its key alone. The
     event keeps the text, the surface, the declared actor and its task."""
-    parts = [f"{key} changed." if "withheld" in change or any("\n" in str(value) for value in change.values())
+    parts = [auto_route_change_text(change) if key == AUTO_ROUTE_KEY and "withheld" not in change
+             else f"{key} changed." if "withheld" in change or any("\n" in str(value) for value in change.values())
              else _ROW_PHRASES.get(key, key + ": {old} → {new}.").format(old=_said(key, change, "old"), new=_said(key, change, "new"))
              for key, change in changes.items()]
     actor = _ROW_ACTORS.get(str(origin.get("actor") or ""), "outside the app")
     return " ".join([*parts, f"Changed {actor}."])
 
 
+# Auto in Main (``OUROBOROS_AUTO_ROUTE``) said field by field, its models by short name as the composer's Auto row names them.
+AUTO_ROUTE_KEY = "OUROBOROS_AUTO_ROUTE"
+_AUTO_FIELDS = (("evaluator", "router"), ("simple", "simple"), ("routine", "routine"), ("complex", "complex"))
+_VERSION_RE = re.compile(r"\d+(?:\.\d+)*")
+
+
+def auto_route_view(value: Any) -> Dict[str, Any] | None:
+    """The saved Auto setting reduced to what its row says: ``enabled`` and the route strings; ``None`` if unreadable."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value or "{}")
+        except ValueError:
+            return None
+    if not isinstance(value, dict):
+        return None
+    view: Dict[str, Any] = {"enabled": bool(value.get("enabled"))}
+    for field, _word in _AUTO_FIELDS:
+        route = value.get(field)
+        if isinstance(route, str) and route.strip():
+            view[field] = route.strip()[:200]
+    return view
+
+
+def _model_name(route: str) -> Tuple[str, str]:
+    """``(word, version)`` of a route's model: ``claudexor::codex=gpt-6.3-astra`` → ``("Astra", "6.3")``; a model
+    whose name ends in no word is said whole."""
+    model = re.split(r"=|::|/", route)[-1]
+    tokens = [t for t in re.split(r"[-_\s]+", model) if t]
+    words = [t for t in tokens if t.isalpha()]
+    version = next((t for t in tokens if _VERSION_RE.fullmatch(t)), "")
+    return (words[-1].capitalize(), version) if words else (model, "")
+
+
+def auto_route_change_text(change: Dict[str, Any]) -> str:
+    """``Auto on: router Luna, simple Terra, routine Sol, complex Astra 6.3.`` (English source, as every row) Only the fields that changed are
+    said, ``old → new``; a version is said when it is a point release (``Astra 6.3``) or the same name stands for two
+    models in this change."""
+    old, new = auto_route_view(change.get("old", "{}")), auto_route_view(change.get("new", "{}"))
+    if old is None or new is None:
+        return f"{AUTO_ROUTE_KEY} changed."
+    routes = {route for view in (old, new) for field, _w in _AUTO_FIELDS for route in [view.get(field)] if route}
+    names = {route: _model_name(route) for route in routes}
+    clash = {word for word, _v in names.values() if len({r for r, (w, _x) in names.items() if w == word}) > 1}
+
+    def said(route: str | None) -> str:
+        if not route:
+            return "none"
+        word, version = names[route]
+        return f"{word} {version}" if version and (word in clash or "." in version) else word
+
+    head = "Auto" if old["enabled"] == new["enabled"] else ("Auto on" if new["enabled"] else "Auto off")
+    parts = []
+    for field, word in _AUTO_FIELDS:
+        before, after = old.get(field), new.get(field)
+        if before == after:
+            continue
+        parts.append(f"{word} {said(after)}" if not before else f"{word} {said(before)} → {said(after)}")
+    return f"{head}: {', '.join(parts)}." if parts else f"{head}."
+
+
 def project_settings_changes(changes: dict, *, tokens: bool = False) -> dict:
     """The audit and HTTP share this whitelist; raw receipts can contain credentials."""
     projected = {}
     for key, change in changes.items():
-        reason = _withheld(key, {side: change[side] for side in ("old", "new") if side in change})
-        row = {"withheld": reason} if reason else {side: change[side] for side in ("old", "new") if side in change}
+        sides = {side: change[side] for side in ("old", "new") if side in change}
+        if key == AUTO_ROUTE_KEY:  # model routes only, no credentials: kept as its row says them, so the row can name them
+            views = {side: auto_route_view(value) for side, value in sides.items()}
+            sides = {side: value for side, value in views.items() if value is not None}
+            reason = "" if len(sides) == len(views) else "structure"
+        else:
+            reason = _withheld(key, sides)
+        row = {"withheld": reason} if reason else sides
         if tokens and reason != "secret":
             row.update({field: change[field] for field in (("token",) if reason else ("token", "old_absent")) if field in change})
         projected[key] = row

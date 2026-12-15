@@ -856,9 +856,14 @@ def handle_direct_turn_bound(evt: Dict[str, Any], ctx: Any) -> None:
             meta["task"]["metadata"] = {**(meta["task"].get("metadata") or {}), PROCESSING_KEY: carrier}
         # The admitted model likewise, so the row's next step never reads its room's or the Main chat's later choice;
         # a carrier the row already holds (new work's own, an owner's model act) is newer than any admission frame.
+        # Auto's choice alone replaces a held follow of Main, and the start stamp of the recipient Main had; an owner's
+        # act on the row, even one that follows Main, is newer than it.
         held = meta["task"].get("metadata") if isinstance(meta["task"].get("metadata"), dict) else {}
         if (lead := lead_snapshot(facts.get(LEAD_KEY))) and LEAD_KEY not in held:
             meta["task"]["metadata"] = {**held, LEAD_KEY: lead}
+        elif (lead and lead["source"] == "auto" and not meta["task"].get("owner_model")
+              and lead_snapshot(held.get(LEAD_KEY)) == {"source": "main"}):
+            meta["task"]["metadata"] = {**{key: value for key, value in held.items() if key != STARTED_KEY}, LEAD_KEY: lead}
         stamp = facts.get(STARTED_KEY)  # host first-step frame for this physical attempt; keep an admitted stamp
         if (STARTED_KEY not in held and not meta["task"].get("owner_model")
                 and isinstance(stamp, dict) and stamp.get("task_id") == task_id

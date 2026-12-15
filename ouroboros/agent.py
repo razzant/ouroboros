@@ -33,6 +33,7 @@ from ouroboros.utils import (
     truncate_for_log,
     utc_now_iso,
 )
+from ouroboros.auto_route import choose_lead
 from ouroboros.budget_pause import BudgetPauseRequested
 from ouroboros.usage_accounting import BudgetExceeded
 from ouroboros.llm import LLMClient
@@ -1141,6 +1142,8 @@ class OuroborosAgent:
         drive_logs = self.env.drive_path("logs")
         heartbeat_stop = self._start_task_heartbeat_loop(str(task.get("id") or ""))
         try:
+            if not authority_refusal:  # before the RUNNING record, the effort and the context read the lead
+                choose_lead(self, task)
             ctx, messages, cap_info = prepare_turn_step(self, task, self._prepare_task_context, task, authority_refusal)
             budget_remaining = cap_info.get("budget_remaining")
 

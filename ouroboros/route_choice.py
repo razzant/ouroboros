@@ -32,7 +32,9 @@ Lead. Admission records a room's choice once in ``metadata.lead`` (``capture_lea
 including a recorded follow of Main. The owner's work in the Main chat takes that chat's own
 saved choice the same way; a schedule born there keeps following Main. Continue, Resume and
 placement keep it; a separately started root reads its own destination. A carried model uses
-role ``lead``: Auto account, the model's own window and default processing. Place and circle
+role ``lead``: Auto account (a model ``auto_route`` chose keeps the account Main was pinned to, in the
+carrier's ``account``, and may open on the ``effort`` recommended with it), the model's own window and default processing. A follow of Main that ``auto_route``
+wrote because nothing judged the request stays a follow and carries ``no_priced_fallback``. Place and circle
 models use the same carrier and derived role for place turns. Other Presence turns, delegated
 and autonomous work, role-named tasks and call turns keep their own routing. Failures use the
 ordinary chain walk.
@@ -70,15 +72,17 @@ from ouroboros.model_slots import (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY
                                    MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ROLE_SETTINGS,
                                    model_role_local_key)
 from ouroboros.settings_defaults import SETTINGS_DEFAULTS, settings_env_keys
+from ouroboros.settings_scales import EFFORT_SCALE
 from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV, runtime_setting
 
 #: Why an acting route is the task's own: the record names the chooser, never a model string.
 CITED_LEAD_SOURCES = ("owner_words", "owner_press")
 OWNER_LEAD_SOURCES = ("room", "owner", *CITED_LEAD_SOURCES)
-LEAD_SOURCES = (*OWNER_LEAD_SOURCES, "mind", "place", "circle")
+LEAD_SOURCES = (*OWNER_LEAD_SOURCES, "mind", "place", "circle", "auto")  # auto: ``auto_route``, never an owner's pin
 ROUTE_SOURCES = ("task_argument", "configured_row", "switch_model", "wait_card", "fallback", "presence", *LEAD_SOURCES)
 LEAD_KEY = "lead"  # host-minted primary, including a recorded follow
 LEAD_ROLE = "lead"  # no settings slot or role options
+NO_PRICED_KEY = "no_priced_fallback"  # on a follow of Main: Auto judged nothing (``auto_route.unjudged_lead``)
 PROCESSING_KEY = "processing"  # host-minted processing tier of a root: its room's at admission, or the owner's
 PROCESSING_SOURCES = ("room", "owner")
 DEFAULT_PROCESSING = {"source": "default"}  # a decided Default: no tier of its own, the default resolution
@@ -438,7 +442,7 @@ def lead_snapshot(value: Any) -> Optional[dict]:
         return None
     source = value.get("source")
     if source == "main":
-        return {"source": "main"}
+        return {"source": "main", **({NO_PRICED_KEY: True} if value.get(NO_PRICED_KEY) is True else {})}
     if (source not in LEAD_SOURCES
             or not isinstance(value.get("model"), str) or not value["model"].strip()
             or not isinstance(value.get("use_local"), bool)):
@@ -448,6 +452,12 @@ def lead_snapshot(value: Any) -> Optional[dict]:
         carrier["cited"] = value["cited"]
     if source == "room" and value.get("copied") is True:
         carrier["copied"] = True  # the model the room started with: its owner did not choose it there
+    if source == "auto" and "account" in value:  # Main's pinned account, kept (``auto_route.lead_account``)
+        if not isinstance(value["account"], str) or not value["account"].strip():
+            return None  # an unreadable pin never degrades into automatic account selection
+        carrier["account"] = value["account"].strip()
+    if source == "auto" and value.get("effort") in EFFORT_SCALE:  # recommended with the model; unreadable: none
+        carrier["effort"] = value["effort"]
     return carrier
 
 

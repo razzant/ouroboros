@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 
 from ouroboros.context_timing import STEPS as _STEPS, carry_spans, host_step, measured_sections, section_spans, timed
 from ouroboros.observability import new_call_id, persist_call
+from ouroboros.reply_model import reply_attribution
 from ouroboros.anthropic_native_custody import public_custody_projection
 from ouroboros.utils import append_jsonl, emit_cognitive_operation_event, emit_log_event, sanitize_tool_result_for_log, utc_now_iso
 from ouroboros.physical_attempt_context import attempt_fact
@@ -717,8 +718,10 @@ def record_main_response(
                 "dispatch_account": getattr(physical.physical_context, "dispatch_account", ""),
                 **({"processing_preference": physical.processing_preference}
                    if hasattr(physical, "processing_preference") else {}),
+                **({"effort": dict(physical.effort)} if isinstance(getattr(physical, "effort", None), dict) else {}),
             } if bound and physical.state == "settled" else {}),
             **wire,
+            **reply_attribution(msg, usage),  # what confirms this call as an accepted answer's author
         },
         model=model, display_model=display_model, provider=provider,
         request_ref=request_ref, response_ref=response_ref,

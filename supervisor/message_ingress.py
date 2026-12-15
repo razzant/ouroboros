@@ -347,6 +347,10 @@ def _chat_record(
             record["answers_owner_rows"] = [str(address) for address in meta["answers_owner_rows"]]
         if direction == "out" and isinstance(meta.get("about_work_task_id"), str) and meta["about_work_task_id"]:
             record["about_work_task_id"] = meta["about_work_task_id"]
+        if direction == "out" and meta.get("role") != "system" and isinstance(meta.get("reply_model"), str) and meta["reply_model"]:
+            record["reply_model"] = meta["reply_model"]  # the model that wrote this answer (``reply_model.py``)
+            if meta.get("reply_basis") == "auto":
+                record["reply_basis"] = "auto"  # Auto chose that model (CLIENT_CONTRACT basis ``auto``)
         if isinstance(meta.get("presence_contact"), dict):
             record["presence_contact"] = dict(meta["presence_contact"])
         if meta.get("card_press"):

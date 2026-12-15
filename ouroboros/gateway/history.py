@@ -900,7 +900,7 @@ def _collect_chat_rows(
             # Lineage, the origin label, the host's card placement (card_row / card_row_id), a late-review row's evidence (#1369),
             # a call's spoken provenance (its caption identity) and the row it is a later version of replay verbatim, or are absent.
             rec.update({field: entry[field] for field in (*SUBAGENT_MESSAGE_FIELDS, "initiator", "continue_requester", "place_origin", "convertible_to_project", "main_message_sent",
-                        "card_row", "card_row_id", "card_row_revision", "late_evidence", "narration", "spoken", "version_of") if field in entry})
+                        "card_row", "card_row_id", "card_row_revision", "late_evidence", "narration", "spoken", "version_of", "reply_model", "reply_basis") if field in entry})
             rec.update(notice_view(entry))  # a host notice's step and details, and its line in the install's language
             combined.append(rec)
     except StoreMigrating:

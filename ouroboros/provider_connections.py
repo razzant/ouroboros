@@ -394,7 +394,9 @@ def _subagent_routes(raw: Any) -> list[tuple[str, str]]:
 
 
 def _named_routes(settings: Mapping[str, Any]) -> list[tuple[str, str, str]]:
-    """``(setting, entry, model route)`` of every route the settings name: each role, fallback and API agent row."""
+    """``(setting, entry, model route)`` of every route the settings name: each role, fallback and API agent row,
+    and the evaluator of Auto in Main, the one route of that setting a key can pay for."""
+    from ouroboros.auto_route import AUTO_ROUTE_KEY, saved_evaluator
     from ouroboros.configured_subagents import SUBAGENTS_SETTING
     from ouroboros.model_slots import MODEL_ROLE_SETTINGS
 
@@ -404,6 +406,8 @@ def _named_routes(settings: Mapping[str, Any]) -> list[tuple[str, str, str]]:
         # A chain entry is named by its 1-based position, so the receipt can say "Fallback 2".
         named += [(key, str(index + 1) if len(models) > 1 or "FALLBACK" in key else "", model)
                   for index, model in enumerate(models)]
+    if evaluator := saved_evaluator(settings):
+        named.append((AUTO_ROUTE_KEY, "evaluator", evaluator))
     return named + [(SUBAGENTS_SETTING, row_id, target) for row_id, target in _subagent_routes(settings.get(SUBAGENTS_SETTING))]
 
 

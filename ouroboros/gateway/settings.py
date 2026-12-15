@@ -1352,6 +1352,12 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         body, effort_error = _effort_range_tiers(body)
         if effort_error:
             return unsaved_error(effort_error, 400)
+        from ouroboros.auto_route import AUTO_ROUTE_KEY, normalize_auto_route
+        if AUTO_ROUTE_KEY in body:  # a read of a bad value is only "off"; a save names what is wrong
+            try:
+                body[AUTO_ROUTE_KEY] = normalize_auto_route(body[AUTO_ROUTE_KEY])[1]
+            except ValueError as exc:
+                return unsaved_error(str(exc), 400, code="auto_route_invalid")
         old_settings, document = settings_read_view(strict=True)
         subagents_key = "OUROBOROS_SUBAGENTS"
         catalog_saved = subagents_key in body and body.get(subagents_key) not in (None, "")

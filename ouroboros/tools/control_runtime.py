@@ -1580,6 +1580,7 @@ def _stage_checked_completion(ctx: ToolContext, checked: dict, *, source: str, r
     import json
 
     from ouroboros.loop_completion_schema import staged_selection
+    from ouroboros.reply_model import note_answer_call
 
     staged = staged_selection(ctx, checked, source=source, reply_later=reply_later)
     previous = getattr(ctx, "_completion_request", None)
@@ -1588,6 +1589,7 @@ def _stage_checked_completion(ctx: ToolContext, checked: dict, *, source: str, r
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
             text="ERROR: COMPLETION_CONFLICT: contradictory completion requests in one response; select again after seeing all results."))
     ctx._completion_request = staged
+    note_answer_call(ctx, "literal", "")  # this reply wrote the literal, also when a later start consumes it
     # A stop waits for nothing: an accepted pending_review is named as its own key, never in ``ignored``,
     # whose emptiness keeps a root's summary and fold (``completion_request``).
     inert = ({"pending_review": f"{staged['pending_review']}: no effect on a stop, which waits for nothing"}

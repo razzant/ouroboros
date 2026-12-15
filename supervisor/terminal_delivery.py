@@ -882,6 +882,7 @@ def build_completed_result_event(
     if not tid or not (core_text or quiet) or not chat_id:
         return None
     from ouroboros.owner_stop_receipt import terminal_event_fields
+    from ouroboros.reply_model import stored_reply_basis, stored_reply_model
     from ouroboros.task_finalization import terminal_custody_notice_text
     from ouroboros.terminal_time import source_task_attempt
 
@@ -900,6 +901,8 @@ def build_completed_result_event(
             "type": "send_message", "chat_id": chat_id, "text": core_text, "format": "markdown",
             **({"task_attempt": n} if (n := source_task_attempt(stored or {}, recovered=True)) is not None else {}),
             **({"terminal_custody_notice": custody} if custody and not quiet else {}),
+            **({"progress_meta": {"reply_model": model, **({"reply_basis": basis} if (basis := stored_reply_basis(stored or {})) else {})}}
+               if not quiet and (model := stored_reply_model(stored or {})) else {}),
             **({} if quiet else terminal_event_fields(drive_root, tid)),  # Wrap up's receipt row (#1564)
         },
         provider_notice=str((stored or {}).get("terminal_provider_notice") or ""),

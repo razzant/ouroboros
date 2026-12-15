@@ -207,7 +207,8 @@ def _held_display(content, limit_ctx, tools):
         return True, content, None
     flags = [(ctx, "_completion_held_sha256"), (ctx, "_completion_pair_appended"), (ctx, "_completion_pair_private"),
              (ctx, "_delivery_control_required"), (ctx._delivery_candidate, "control_episode_seen"),
-             (limit_ctx, "budget_tail"), (limit_ctx, "spent_round"), (ctx, "_delivery_repair"), (ctx, "_display_checked")]
+             (limit_ctx, "budget_tail"), (limit_ctx, "spent_round"), (ctx, "_delivery_repair"), (ctx, "_display_checked"),
+             (ctx, "_answer_calls")]
     before, published = [getattr(owner, name, None) for owner, name in flags], trace.get("delivery_candidate")
 
     def hold(text):  # held and offered as the caller holds them, saved for the next round: True once saved
@@ -776,6 +777,7 @@ def _reset_turn_state(ctx: Any) -> None:
     ctx._presence_forced_declaration = ctx._presence_forced_pending = ctx._forced_completion = None
     ctx._completion_request = ctx._completion_selected = ctx._completion_observation = ctx._completion_offered = None
     ctx._completion_conflict, ctx._completion_held_sha256, ctx._acceptance_pending_review_choice = False, "", ""
+    ctx._answer_calls = None  # no earlier turn's call wrote this turn's answer (``reply_model``)
     ctx._result_review_pending, ctx._result_review_shown, ctx._result_review_refused = "", [], {}  # this turn's result review step
     ctx._result_review_request_asked = []
     ctx._owner_reply_revision = ctx._answered_reply_rows = None  # no reply of an earlier turn answers this turn's rows

@@ -371,6 +371,7 @@ def chooser_words(basis: str, carrier: Any = None) -> str:
     words = {"room": "set by my human for this chat", "owner": "set by my human for this work",
             "owner_press": "selected by my human's press", "owner_words": "set by my human's words", "place": "set for this place",
             "circle": "inherited from this circle", "mind": "chosen by me",
+            "auto": "chosen by Auto, which my human turned on, from this request alone",
             "fallback": "fallback from Settings"}.get(basis, "")
     if basis == "room" and copied_fields(carrier):
         words = "the initial model of this room; my human did not choose it here"
