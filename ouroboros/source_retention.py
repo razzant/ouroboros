@@ -21,7 +21,7 @@ import sqlite3
 import uuid
 import zlib
 from collections import deque
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from typing import Any
 
@@ -98,8 +98,6 @@ def retained_task_roots(canonical: pathlib.Path, task_id: str, *, strict: bool =
     """Read-only source candidates for the task's own retained execution bytes. With ``strict=True``, unreadable
     placements or retry lookups raise (or report via ``on_error(path, exc)`` and stop before staler fallbacks);
     otherwise a ``gaps`` list receives each unreadable path while the same candidates are returned."""
-    from ouroboros.confined_files import physical_path, root_spellings
-    from ouroboros.task_custody import child_drive_candidates
     from ouroboros.task_store import read_document
 
     strict = bool(strict or on_error is not None)
@@ -114,37 +112,89 @@ def retained_task_roots(canonical: pathlib.Path, task_id: str, *, strict: bool =
             gaps.append(str(path))
         return False
 
+    def _row(path, owner):
+        try:
+            return read_document(path, owner) or {}
+        except Exception as exc:
+            _fail(path, exc)
+            return None
+
+    return list(_retained_task_roots(canonical, task_id, _row, _fail, strict=strict or gaps is not None))
+
+
+def _retained_task_roots(canonical, task_id, read_row, on_error, *, strict):
+    """Yield the task's fixed layouts before asking its row for additional placements."""
+    from ouroboros.confined_files import physical_path, root_spellings
+    from ouroboros.task_custody import child_drive_candidates
+
     try:
         spellings = root_spellings(canonical)
     except Exception as exc:
-        _fail(pathlib.Path(canonical), exc)
-        return []
-    root, found, seen = spellings[0], [], set()
+        on_error(pathlib.Path(canonical), exc)
+        return
+    root, seen = spellings[0], set()
     for path in (root / "state" / "headless_tasks" / task_id / "data", root / "task_drives" / task_id):
         seen.add(path)
         try:
-            if retained_child_root(canonical, path, task_id, strict=strict or gaps is not None):
-                found.append(path)
+            if retained_child_root(canonical, path, task_id, strict=strict):
+                yield path
         except Exception as exc:
-            if _fail(path, exc):
-                return found
-    try:
-        row = read_document(root, task_id) or {}
-    except Exception as exc:
-        _fail(root, exc)
-        return found
+            if on_error(path, exc):
+                return
+    row = read_row(root, task_id)
+    if row is None:
+        return
     for candidate in child_drive_candidates(row):  # configured spelling, matching the retry proof
         path = physical_path(spellings, candidate)
         if path in seen:
             continue
         seen.add(path)
         try:
-            if retained_child_root(canonical, path, task_id, strict=strict or gaps is not None, _canonical_row=row):
-                found.append(path)
+            if retained_child_root(canonical, path, task_id, strict=strict, _canonical_row=row):
+                yield path
         except Exception as exc:
-            if _fail(path, exc):
-                return found
-    return found
+            if on_error(path, exc):
+                return
+
+
+@contextmanager
+def _exact_source_locations(root, task_id, *, anchor=None):
+    """A refused placement stays unknown only if no admitted exact copy answers this read."""
+    unavailable = None
+    with ExitStack() as scope:
+        def refused(exc):
+            nonlocal unavailable
+            if unavailable is None:
+                scope.enter_context(store.acquisition_budget(0))  # remaining exact-copy probes do not wait again
+            if unavailable is None or unavailable.reason == "contention":
+                unavailable = exc
+
+        def placement_failure(exc):
+            reason = "busy" if exc.reason == "contention" else "unreadable"
+            return packs.EvidenceUnavailable(f"evidence_unavailable: retained source placement ({reason}): {exc}",
+                                             reason=reason)
+
+        def locations():
+            try:
+                yield from _source_locations(root, task_id, anchor=anchor, on_refusal=refused)
+            except store.StoreBusy as exc:
+                if unavailable is None:
+                    raise  # authoritative row reads already report a typed refusal to their callers
+                refused(exc)
+            if unavailable is not None:
+                raise placement_failure(unavailable) from unavailable
+
+        try:
+            yield locations()
+        except (store.StoreBusy, packs.EvidenceUnavailable, packs.SidecarCorrupt) as exc:
+            # An unreadable sidecar can carry a busy index fallback as its explicit cause.
+            cause = exc.__cause__ if isinstance(exc, packs.SidecarCorrupt) else exc
+            if unavailable is not None and unavailable.reason != "contention" and (
+                isinstance(exc, store.StoreBusy) and exc.reason == "contention"
+                or isinstance(cause, packs.EvidenceUnavailable) and cause.reason == "busy"
+            ):
+                raise placement_failure(unavailable) from unavailable
+            raise
 
 
 def read_retained_task_source(root, task_id, ref, *, anchor=None, admit_target=None):
@@ -153,13 +203,14 @@ def read_retained_task_source(root, task_id, ref, *, anchor=None, admit_target=N
     from ouroboros.saved_state_retirement import retired_message
 
     tried = []
-    for source_root, owner in _source_locations(root, task_id, anchor=anchor):
-        tried.append((source_root, owner))
-        try:  # loose or packed at this placement; damage is explicit, absence tries the next one
-            return read_actor_source_bytes(source_root, owner, ref, retained=False, anchor=anchor,
-                                           admit_target=admit_target)
-        except FileNotFoundError:
-            continue
+    with _exact_source_locations(root, task_id, anchor=anchor) as locations:
+        for source_root, owner in locations:
+            tried.append((source_root, owner))
+            try:  # loose or packed at this placement; damage is explicit, absence tries the next one
+                return read_actor_source_bytes(source_root, owner, ref, retained=False, anchor=anchor,
+                                               admit_target=admit_target)
+            except FileNotFoundError:
+                continue
     name = pathlib.PurePosixPath(str(ref["path"])).name
     for source_root, owner in tried:  # a retired saved state's record says when and why it went (its work ended or moved on) and where its content is
         note = retired_message(source_root, owner, name)
@@ -168,29 +219,44 @@ def read_retained_task_source(root, task_id, ref, *, anchor=None, admit_target=N
     raise FileNotFoundError(f"actor source unavailable: {ref['path']}")
 
 
-def _source_locations(root, task_id, *, anchor=None):
+def _source_locations(root, task_id, *, anchor=None, on_refusal=None):
     """Own sources first, then the reaper's exact, reciprocal retry links; no scan/copy."""
     from ouroboros.confined_files import physical_path, root_spellings
     from ouroboros.task_results import load_task_result, validate_task_id
 
     root, owner, seen = pathlib.Path(root), validate_task_id(task_id), set()
-    start = (load_task_result(root, owner, strict=True) or {}) if anchor is None else {}
+    start = (load_task_result(root, owner, strict=True) or {}) if anchor is None else None
     canonical = pathlib.Path(anchor if anchor is not None else start.get("budget_drive_root") or root)
     # An anchor stays as configured for its row facts; one physical root is read once.
     spellings = root_spellings(anchor) if anchor is not None else ()
+    separate = physical_path(spellings, root) != physical_path(spellings, canonical)
+    row = None if separate else start
+
+    def read_row(_root, task):
+        nonlocal row
+        if row is None:
+            row = load_task_result(canonical, task, strict=True) or {}
+        return row
+
+    def placement_error(_path, exc):
+        if on_refusal is not None and isinstance(exc, store.StoreBusy):
+            on_refusal(exc)
+        return False  # a different independently proven placement can still hold the exact bytes
+
     while owner not in seen:
         seen.add(owner)
-        if physical_path(spellings, root) != physical_path(spellings, canonical):
+        if separate:
             yield root, owner
         yield canonical, owner
-        yield from ((child, owner) for child in retained_task_roots(canonical, owner))
-        row = load_task_result(canonical, owner, strict=True) or {}
-        predecessor = row.get("timeout_retry_from")
-        if not predecessor or row.get("original_task_id") != predecessor:
+        for child in _retained_task_roots(canonical, owner, read_row, placement_error, strict=on_refusal is not None):
+            yield child, owner
+        canonical_row = read_row(canonical, owner)
+        predecessor = canonical_row.get("timeout_retry_from")
+        if not predecessor or canonical_row.get("original_task_id") != predecessor:
             return
         predecessor = validate_task_id(predecessor)
-        previous = load_task_result(canonical, predecessor, strict=True) or {}
-        if previous.get("retry_task_id") != owner:
+        row = load_task_result(canonical, predecessor, strict=True) or {}
+        if row.get("retry_task_id") != owner:
             return
         owner = predecessor
 
@@ -222,26 +288,27 @@ def retained_actor_source_read_target(root, task_id, relative, *, target_refused
     if not digest:
         return None
     retired = None
-    for source_root, owner in _source_locations(root, task_id):
-        path = task_artifact_dir_path(source_root, owner, create=False) / relative
-        target = path.resolve(strict=False)
-        if target_refused is not None and target_refused(target):
-            return target  # let the file-admission owner publish the refusal; no materialization
-        loose = path.exists() or path.is_symlink()
-        if defer_reads is not None:
-            if loose or packs.has_packed_handle(source_root, owner, relative):
-                defer_reads.setdefault(target, {}).setdefault(
-                    digest, partial(_verify_retained_handle, source_root, owner, relative, digest, path,
-                                    restore=not loose, exact=target))
-                return target
-        elif not loose and not materialize:
-            virtual = verify_virtual_retained_handle(source_root, owner, relative, digest, target)
-            if virtual is not None:
-                return virtual
-        elif loose or packs.materialize_handle(source_root, owner, relative) is not None:
-            _verify_retained_handle(source_root, owner, relative, digest, path)
-            return path.resolve(strict=True)
-        retired = retired or (path if retired_message(source_root, owner, pathlib.PurePosixPath(relative).name) else None)
+    with _exact_source_locations(root, task_id) as locations:
+        for source_root, owner in locations:
+            path = task_artifact_dir_path(source_root, owner, create=False) / relative
+            target = path.resolve(strict=False)
+            if target_refused is not None and target_refused(target):
+                return target  # let the file-admission owner publish the refusal; no materialization
+            loose = path.exists() or path.is_symlink()
+            if defer_reads is not None:
+                if loose or packs.has_packed_handle(source_root, owner, relative):
+                    defer_reads.setdefault(target, {}).setdefault(
+                        digest, partial(_verify_retained_handle, source_root, owner, relative, digest, path,
+                                        restore=not loose, exact=target))
+                    return target
+            elif not loose and not materialize:
+                virtual = verify_virtual_retained_handle(source_root, owner, relative, digest, target)
+                if virtual is not None:
+                    return virtual
+            elif loose or packs.materialize_handle(source_root, owner, relative) is not None:
+                _verify_retained_handle(source_root, owner, relative, digest, path)
+                return path.resolve(strict=True)
+            retired = retired or (path if retired_message(source_root, owner, pathlib.PurePosixPath(relative).name) else None)
     return retired
 
 
@@ -495,12 +562,12 @@ class RetentionWalk:
                 source_id=source_id, data=raw, extension=extension)
         except PublicationClosed:
             raise
-        except OSError:
+        except OSError as exc:
             # Another publisher may have won a Windows create/replace race.
             # Check the actual destination, never the retained-child fallback.
             if rel.parts[1] == "context_checkpoints":
                 from ouroboros.task_source_views import verify_parent_source_race
-                if not verify_parent_source_race(self.parent, task, ref, raw):
+                if not verify_parent_source_race(self.parent, task, ref, raw, write_error=exc):
                     raise
                 stored = ref
             else:

@@ -790,10 +790,18 @@ if hasattr(os, "register_at_fork"):
                         after_in_child=_after_fork_child)
 
 
-def busy(exc: BaseException) -> bool:
+def busy(exc: BaseException, *, exact: bool = False) -> bool:
+    """Classify a SQLite lock refusal; evidence callers require typed or exact SQLite diagnostics."""
     if isinstance(exc, StoreOpenUnavailable):
         return False  # a path can contain 'locked', which is not a kernel contention fact
     code = getattr(exc, "sqlite_errorcode", None)
+    if exact:
+        if not isinstance(exc, sqlite3.Error):
+            return False
+        if code is not None:
+            return code & 0xFF in {5, 6}  # SQLite BUSY / LOCKED, including extended codes
+        # CPython 3.10 has no numeric error metadata; require SQLite's own lock wording.
+        return str(exc).partition(":")[0] in {"database is locked", "database table is locked", "database schema is locked"}
     return code in {5, 6} or "locked" in str(exc).lower()
 
 

@@ -89,6 +89,11 @@ def read_menu_json(ctx, source, *, multipage=False):
     return json.loads(raw)
 
 
+def review_menu_entries(ctx, menu):
+    """Read the complete decision menu from either of its actual delivery forms."""
+    return (read_menu_json(ctx, menu['source']) if 'remaining_entries' in menu else menu)['entries']
+
+
 def delivery_ctx(tmp_path: pathlib.Path, task_id: str = "delivery-task"):
     from ouroboros.tools.registry import ToolContext
 
