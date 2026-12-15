@@ -1509,7 +1509,8 @@ def test_poll_wraps_metadata_above_pressed_more_on_phone(more_ui):
     assert_at(page.locator(selector), point)
 
 
-def test_unchanged_poll_near_the_end_keeps_the_program_and_quota_in_place(more_ui):
+@pytest.mark.parametrize("translated", [False, True])
+def test_unchanged_poll_near_the_end_keeps_the_program_and_quota_in_place(more_ui, translated):
     """Rebuilding unchanged content above the list can end an animated wheel just short of the last account."""
     from playwright.sync_api import expect
 
@@ -1518,13 +1519,22 @@ def test_unchanged_poll_near_the_end_keeps_the_program_and_quota_in_place(more_u
     details = level.locator("[data-maintenance-details]")
     turns = level.locator("[data-provider-turns]")
     expect(turns).to_contain_text("in rotation")
+    if translated:
+        lead = level.locator("[data-provider-lead]")
+        sentence = "20 comptes se relaient pour continuer même quand un quota est atteint."
+        page.evaluate("""async ([source, text]) => {
+            const {applyPayload} = await import('/static/modules/i18n.js');
+            applyPayload({language: 'fr', english: false, revision: 1, entries: {[source]: {text}}});
+        }""", [lead.inner_text(), sentence])
+        expect(lead).to_have_text(sentence)
     for expanded in (False, True):
         if expanded:
             details.click()
         level.evaluate("""box => {
             box.scrollTop = box.scrollHeight - box.clientHeight;
             window.__settingsWrites.length = 0;
-            window.__kept = [box.querySelector('[data-maintenance-details]'),
+            window.__kept = [box.querySelector('[data-provider-lead]').firstChild,
+                             box.querySelector('[data-maintenance-details]'),
                              box.querySelector('[data-provider-turns]').firstChild];
         }""")
         page.evaluate(SETTLED)
