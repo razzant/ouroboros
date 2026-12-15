@@ -891,6 +891,20 @@ def real_finished(tmp_path):
     return root, store_dir
 
 
+def test_payload_release_rechecks_the_ending_census_for_a_terminal_owner(real_finished):
+    from ouroboros.utils import utc_now_iso
+    from tests._shared import write_queue_document
+
+    root, store_dir = real_finished
+    assert _propose(root)["ok"]
+    write_queue_document(root / "state" / "queue_snapshot.json", {"ts": utc_now_iso(), "pending": [], "running": [],
+                         "ending": [{"id": TASK, "task": {"id": TASK, "root_task_id": TASK, "parent_task_id": None}}]})
+    [held] = pr.candidates(root, lambda _tid: False)
+    assert held["hold"] == "tree_live" and held["manual"] is None and (store_dir / SNAP).is_file()
+    write_queue_document(root / "state" / "queue_snapshot.json", {"ts": utc_now_iso(), "pending": [], "running": []})
+    assert _choose(_ready(root), root)["started"] and not (store_dir / SNAP).exists()
+
+
 def test_author_stop_real_continue_offer_holds_release_then_finished_work_is_offered(real_finished):
     from ouroboros.owner_continue import continuation_offer
 

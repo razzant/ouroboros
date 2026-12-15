@@ -326,6 +326,8 @@ class TurnEventQueue:
             from supervisor.conversation_lane import beat_rss
 
             data["_carrier_rss"] = beat_rss(self._phase_generation)
+        if self._phase_generation and kind in ("budget_pause", "task_done") and data.get("phase") != "consumed":
+            data["phase_generation"] = self._phase_generation  # every park or end this handoff puts, returned or direct
         if self._on_frame is not None:
             try:
                 self._on_frame(kind, data)

@@ -15,6 +15,11 @@ from ouroboros import launcher_background as background, launcher_bootstrap as b
 
 @pytest.fixture
 def native_guard(monkeypatch):
+    from ouroboros import store
+
+    # Store creation can probe the Windows volume via WinDLL to select a journal.
+    # Supply the fixture's local-drive fact; leave SQLite and the native fence in use.
+    monkeypatch.setattr(store, "_windows_filesystem", lambda _path: "fixed")
     attempts = []
     for name in ("OUROBOROS_PLANNED_RESTART_PARENT_HANDLE", "OUROBOROS_PLANNED_RESTART_BINDING_HANDLE"):
         monkeypatch.delenv(name, raising=False)

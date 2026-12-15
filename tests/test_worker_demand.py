@@ -233,6 +233,33 @@ def test_unconfirmed_retirement_keeps_reservation_and_never_becomes_crash(assign
     assert queue._reap_queue.empty()
 
 
+def test_an_unconfirmed_idle_stop_is_loud_once_then_quiet_and_disclosed_once(assigning, monkeypatch):
+    """An idle stop that has not ended shares the dead Job's one diagnosis (``unsettled_end``): its health replays
+    raise loud only the first time, and ~30s into the hold it is disclosed once, a ``worker_job_unsettled`` row
+    naming its kind; the reservation stays charged throughout."""
+    import json
+
+    from supervisor.task_reaper import TerminalFileRecoveryPending
+
+    workers.RUNNING.clear()
+    assigning.original.busy_task_id = None
+    acknowledge(assigning.original)
+    lifecycle.retire_quiescent_worker(assigning.original)
+    monkeypatch.setattr(lifecycle, "kill_worker_tree", lambda *a, **kw: None)
+    (assigning.root / "logs").mkdir(exist_ok=True)
+    job, quiet = queue._reap_queue.get_nowait(), []
+    for replay in range(4):
+        if replay == 2:
+            job["_held_since"] -= 31  # the hold has lasted ~30s
+        with pytest.raises(TerminalFileRecoveryPending, match="not yet confirmed") as pending:
+            lifecycle.reap_idle_worker(job)
+        quiet.append(pending.value.quiet)
+    assert quiet == [False, True, True, True] and assigning.original.retiring
+    rows = [json.loads(line) for line in (assigning.root / "logs" / "supervisor.jsonl").read_text().splitlines()]
+    [disclosed] = [row for row in rows if row.get("type") == "worker_job_unsettled"]
+    assert (disclosed["kind"], disclosed["worker_id"], disclosed["replays"]) == ("idle_worker_retirement", 0, 3)
+
+
 @pytest.mark.parametrize("reason", ["owner_stop", "managed_update", "worker_readiness_exhausted"])
 def test_elasticity_does_not_reopen_disabled_pool(assigning, monkeypatch, reason):
     monkeypatch.setenv("OUROBOROS_MAX_WORKERS", str(3))

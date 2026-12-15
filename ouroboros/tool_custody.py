@@ -294,6 +294,9 @@ def external_handoff(kind: str):
     except BaseException:
         confirmed()  # no caller acquired this external start
         raise
+    # Its exact durable token, for a server that ledgers the start itself (``worker_starts``); () when not durable.
+    confirmed.receipt = ((str(outcome["claim_root"]), str(outcome["claim_task"]), str(outcome["operation_id"]), token)
+                         if outcome.get("durable_attempted") else ())
     return confirmed
 
 
@@ -306,6 +309,32 @@ def _without_token(token: str):
         pending.pop(token, None)
         return {**claim, "external_pending": pending}
     return remove
+
+
+def start_unborn(exc: BaseException, popen: Any = None) -> bool:
+    """Proof that a start raised before any process existed: its creation boundary's own word
+    (``process_not_started``), or plain ``subprocess.Popen``'s OSError/ValueError. Anything else is unknown."""
+    import subprocess
+
+    stated = getattr(exc, "process_not_started", None)
+    return stated is True or (stated is None and popen is subprocess.Popen and isinstance(exc, (OSError, ValueError)))
+
+
+def discharge_receipt(receipt: Any) -> None:
+    """Remove one exact durable token (``external_handoff``'s ``receipt``) once its start is proven unborn or in
+    custody; its write stays owed on failure, never replayed as another duty."""
+    from ouroboros import custody_owed
+
+    if not receipt:
+        return
+    root, holder, op, token = receipt
+    remove = _without_token(token)
+    try:
+        _patch_owed(root, holder, op, remove)
+    except Exception:
+        log.warning("External custody confirmation owed for %s; retried by this process", token, exc_info=True)
+        custody_owed.owe(("confirm", str(root), str(holder), str(op), token),
+                         lambda: _patch_owed(root, holder, op, remove), label=str(op))
 
 
 def _owe_confirmation(outcome: dict, token: str, remove) -> None:

@@ -63,10 +63,14 @@ def _await_inline(slot):
     assert not slot.proc.is_alive()
 
 
-@pytest.mark.parametrize("fact", ["spawn_refused", "marker_window"])
+@pytest.mark.parametrize("fact", ["spawn_refused", "job_refused", "marker_window"])
 def test_a_physical_fact_runs_the_turn_inline_and_discloses_it(degraded, monkeypatch, fact):
+    from supervisor import worker_process
+
     if fact == "spawn_refused":
         monkeypatch.setattr(conversation_lane, "_SPAWN_REFUSED", ["carrier_spawn_refused:OSError"])
+    elif fact == "job_refused":  # a refused Windows worker Job: no carrier starts until a Restart
+        monkeypatch.setattr(worker_process, "_JOB_REFUSED", ["OSError: [WinError 5] Access is denied"])
     else:
         monkeypatch.setattr(worker_chat_lane, "marker_window_closed", lambda: True)
     worker_chat_lane.handle_chat_direct(1, "hello", None, task_metadata={"client_message_id": "cm-d"})
@@ -82,7 +86,8 @@ def test_a_physical_fact_runs_the_turn_inline_and_discloses_it(degraded, monkeyp
     vitals = inline_carrier.inline_vitals()
     assert vitals["degraded_total"] == 1 and vitals["inline_executions"][-1]["task_id"] == tid
     reason = vitals["inline_executions"][-1]["reason"]
-    assert reason == ("carrier_spawn_refused:OSError" if fact == "spawn_refused" else "repo_writer_gate_closed")
+    assert reason == {"spawn_refused": "carrier_spawn_refused:OSError", "job_refused": "worker_job_refused",
+                      "marker_window": "repo_writer_gate_closed"}[fact]
     notice = [k for a, k in degraded.sent if k.get("progress_meta", {}).get("task_incident") == "conversation_degraded_executor"]
     assert len(notice) == 1
     rows = [json.loads(line) for line in (degraded.root / "logs" / "supervisor.jsonl").read_text().splitlines()]

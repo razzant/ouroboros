@@ -211,10 +211,12 @@ def windows(agent, monkeypatch, native_guard):
     monkeypatch.setattr(launcher, "resume_process", lambda pid: calls.append("resume") or True)
     monkeypatch.setattr(launcher, "create_kill_on_close_job", lambda **kw: calls.append("create job") or "job")
     # Every retirement drains its Job before closing it (``QuitEngineStop.retire``): the fake Job is empty once
-    # terminated, so its query is faked like the Job itself and never reaches the native call native_guard denies.
+    # terminated, so its queries are faked like the Job itself (no process joined it, none active) and never reach
+    # the native call native_guard denies.
     quit_ = reaper.QuitEngineStop()
     monkeypatch.setattr(launcher, "_quit", quit_)
     monkeypatch.setattr(reaper._pl, "job_members_running", lambda job, held: False if job == "job" else None)
+    monkeypatch.setattr(reaper._pl, "job_process_counts", lambda job: (1, 0) if job == "job" else None)
     monkeypatch.setattr("ouroboros.process_logging.copy_capped_output", lambda *a, **kw: None)
     server = _FakeServer(calls)
     monkeypatch.setattr(launcher, "_hidden_popen", lambda cmd, **kw: server)

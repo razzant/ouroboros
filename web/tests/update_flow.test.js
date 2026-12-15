@@ -12,7 +12,7 @@ import {
     statusReadFailed,
 } from '../modules/updates.js';
 import { hostLivePage, settingsShows } from '../modules/live_pages.js';
-import { NodeStub, setup } from './dashboard_dom_fixture.js';
+import { NodeStub, orderedText, setup } from './dashboard_dom_fixture.js';
 
 
 test('update failure renders the rollback stash disclosure without losing diagnostics', () => {
@@ -548,6 +548,208 @@ test('a showing of Updates reads the server under either list: at rest it says t
     await underDashboard();
     assert.deepEqual(panel(), waiting, 'back under the Dashboard: a pending restart stays pending');
     assert.deepEqual(asked.sent, ['POST /api/update/preflight', 'POST /api/update/apply', 'POST /api/command'], 'each action was asked once');
+});
+
+const keptFence = {
+    reason: 'update_writer_fence_blocked', restart_required: true,
+    error: 'Could not prove every repository writer stopped. The repository was not changed, but runtime shutdown may be incomplete.'
+        + ' In Activity › Background, use Stop if offered. If every affected service is confirmed stopped, restart'
+        + ' Ouroboros before retrying. Otherwise choose Restart in Windows (not Shut down with Fast Startup) and'
+        + ' reopen Ouroboros promptly. A reboot can confirm a stop only if the new uptime is below the service\'s'
+        + ' saved uptime. Other blockers may still keep the operation from completing.',
+    blockers: ['kept_service:launch-fixture', 'kept_start_in_flight'],
+};
+const keptAttempt = { ...keptFence, operation_id: 'op-kept', generation: 'before-restart', current_generation: true,
+    active: false, stage: 'stopping_services', result: 'failed', outcome: 'not_applied', concluded_by: 'executor', work_stop: 'invoked' };
+
+function keptServicePanel(t) {
+    const fixture = setup(t);
+    orderedText(t); // Parse character references in HTML text as the browser does, rather than compare entity spelling.
+    const { mount, window, ws, routes } = fixture;
+    const reply = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
+    const offer = { managed: true, update_channel: 'stable', available: true, check_ok: true, safe_to_apply: true, latest_version: '2.0' };
+    const status = (progress) => reply({ ...offer, update_tx: { active: false }, update_progress: progress });
+    routes.set('/api/settings', reply({ OUROBOROS_UPDATE_CHANNEL: 'stable' }));
+    routes.set('/api/git/log', reply({ commits: [], tags: [] }));
+    routes.set('/api/update/preflight', reply({ merge_plan: {
+        kind: 'clean', available: true, base_sha: 'a'.repeat(40), target_sha: 'b'.repeat(40), local_dirty_count: 0,
+    } }));
+    routes.set(`/api/update/remote-impact?target=${'b'.repeat(40)}`, reply({ supported: true, lines: [] }));
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates', settingsPath: '' };
+    initUpdates({ mount, ws, state });
+    const open = () => window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'updates' } }));
+    const node = (id) => mount.querySelector(`#${id}`);
+    return { ...fixture, open, node, reply, status, visibleHelp: () => [node('updates-hint'), node('updates-attempt-text')]
+        .filter((el) => !el.hidden).map((el) => el.textContent).join(' ') };
+}
+
+function assertKeptServiceDetails(facts) {
+    assert.equal(facts.closest('details')?.hidden, false, 'the diagnostic belongs in an available disclosure');
+    for (const [label, value] of [['Blocked by', keptFence.blockers.join(', ')], ['Error', keptFence.error]]) {
+        const cell = facts.querySelectorAll('dt').find((dt) => dt.textContent === label)?.nextElementSibling;
+        assert.equal(cell?.tagName, 'dd', `${label} has its own value`);
+        assert.equal(cell.textContent, value, `${label} retains the exact response text`);
+    }
+}
+
+async function checkKeptServiceRefusal(t, replace) {
+    const { document, routes, calls, toasts, open, node, reply, status, visibleHelp } = keptServicePanel(t);
+    routes.set('/api/update/status', status());
+    open();
+    await settle();
+    let finishStatus;
+    const pendingStatus = new Promise((resolve) => { finishStatus = resolve; });
+    const sent = [];
+    routes.set('/api/update/apply', (_url, init) => {
+        sent.push([init.method, JSON.parse(init.body)]);
+        routes.set('/api/update/status', () => pendingStatus);
+        return reply(keptFence, 409);
+    });
+    const operation = node(replace ? 'btn-update-replace' : 'btn-update-primary').fire('click');
+    await settle();
+    const dialog = document.body.querySelector('[role="dialog"]');
+    assert.ok(dialog, 'the verified preflight reached confirmation');
+    assert.deepEqual(sent, [], 'preflight does not apply without confirmation');
+    await dialog.parentElement.fire('click', { target: dialog.querySelector('[data-confirm-ok]') });
+    await settle();
+
+    const assertInstruction = () => {
+        const restart = node('btn-update-primary');
+        assert.deepEqual([restart.textContent, restart.dataset.action, restart.hidden, restart.disabled], ['Restart now', 'restart', false, false]);
+        const text = visibleHelp();
+        assert.match(text, /Activity › Background, use Stop if offered/);
+        assert.match(text, /If all affected services are confirmed stopped, use Restart now to restart Ouroboros before retrying/);
+        assert.match(text, /Otherwise choose Restart in Windows \(not Shut down\) and reopen Ouroboros right away/);
+        assert.equal(text.split('choose Restart in Windows').length, 2);
+        assert.match(text, /Other issues also blocked this update/);
+        assert.doesNotMatch(text, /restart, then retry|kept_service:|new uptime/);
+    };
+    try {
+        assertInstruction();  // the follow-up GET has not returned
+        assert.deepEqual(toasts(), ['The update could not confirm that a Windows service stopped.']);
+        assertKeptServiceDetails(node('updates-facts'));
+    } finally {
+        routes.set('/api/update/status', status(keptAttempt));
+        finishStatus(status(keptAttempt));
+        await operation;
+        await settle();
+    }
+    assertInstruction();
+    assert.match(node('updates-attempt-text').textContent, /Running work may have been interrupted/);
+    assertKeptServiceDetails(node('updates-attempt-facts'));
+    assert.doesNotMatch(node('updates-facts').textContent, /kept_service:/);
+    assert.deepEqual(sent, [['POST', { strategy: replace ? 'replace' : 'auto_merge',
+        expected_base_sha: 'a'.repeat(40), expected_target_sha: 'b'.repeat(40), ...(replace ? { confirm_recovery: true } : {}) }]]);
+    assert.ok(!calls.includes('/api/command'), 'the hint does not restart anything');
+    const commands = [];
+    routes.set('/api/command', (_url, init) => { commands.push([init.method, JSON.parse(init.body)]); return reply({ ok: true }); });
+    await node('btn-update-primary').fire('click');
+    await settle();
+    assert.deepEqual(commands, [['POST', { cmd: '/restart', ui_control: { name: 'restart' } }]]);
+}
+
+for (const action of ['Apply', 'Replace']) {
+    test(`${action}: the kept Windows service 409 shows one instruction and keeps exact blockers in Details`,
+        (t) => checkKeptServiceRefusal(t, action === 'Replace'));
+}
+
+const restoreTarget = 'c'.repeat(40);
+function restorePanel(t, refusal) {
+    const panel = keptServicePanel(t);
+    const { document, routes, calls, open, node, reply, status } = panel;
+    routes.set('/api/update/status', status());
+    routes.set('/api/git/log', reply({ commits: [{ sha: restoreTarget, message: 'Fixture version' }], tags: [] }));
+    routes.set(`/api/update/remote-impact?target=${restoreTarget}&engine=1`, reply({ supported: true, lines: [] }));
+    const sent = [];
+    routes.set('/api/git/rollback', (_url, init) => {
+        sent.push([init.method, JSON.parse(init.body)]);
+        return reply(refusal, 409);
+    });
+    open();
+    const restore = async (confirm) => {
+        const operation = node('updates-commits').querySelector('button').fire('click');
+        await settle();
+        const dialog = document.body.querySelector('[role="dialog"]');
+        assert.ok(dialog, 'Restore opens its own confirmation');
+        assert.match(dialog.textContent, new RegExp(restoreTarget));
+        assert.ok(!calls.includes('/api/git/rollback'), 'confirmation precedes the request');
+        await dialog.parentElement.fire('click', { target: dialog.querySelector(confirm ? '[data-confirm-ok]' : '[data-confirm-cancel]') });
+        await operation;
+    };
+    return { ...panel, restore, sent };
+}
+
+test('Restore: the kept Windows service 409 owns one instruction and its own Details, even with the same failed Update in history', async (t) => {
+    const { routes, calls, toasts, open, node, status, visibleHelp, restore, sent } = restorePanel(t, keptFence);
+    await settle();
+    assert.equal(node('updates-attempt').hidden, true);
+    await restore(false);
+    assert.deepEqual(sent, []);
+    await restore(true);
+    const refused = 'The earlier version was not restored. A Windows service may still be running.';
+    const assertRestoreRefusal = () => {
+        assert.equal(node('updates-summary').textContent, refused);
+        const restart = node('btn-update-primary');
+        assert.deepEqual([restart.textContent, restart.dataset.action, restart.hidden, restart.disabled], ['Restart now', 'restart', false, false]);
+        assert.match(visibleHelp(), /Activity › Background, use Stop if offered\. If all affected services are confirmed stopped, use Restart now to restart Ouroboros before retrying\. Otherwise choose Restart in Windows \(not Shut down\) and reopen Ouroboros right away\./);
+        assert.equal(visibleHelp().split('choose Restart in Windows').length, 2);
+        assert.match(node('updates-hint').textContent, /Other issues also blocked this restore\. See Details\./);
+        assert.doesNotMatch(visibleHelp(), /restart, then retry|kept_service:|new uptime/);
+        const facts = node('updates-facts');
+        assert.equal(node('updates-facts-more').hidden, false);
+        assert.ok(facts.textContent.includes(keptFence.reason));
+        assertKeptServiceDetails(facts);
+        assert.deepEqual(toasts(), [refused]);
+    };
+    assertRestoreRefusal();
+    assert.equal(node('updates-attempt').hidden, true, 'the Restore response creates no Update attempt');
+
+    routes.set('/api/update/status', status({ ...keptAttempt, current_generation: false }));
+    open();
+    await settle();
+    assert.equal(node('updates-attempt-headline').textContent, 'No update was applied.');
+    assertKeptServiceDetails(node('updates-attempt-facts')); // the prior Update retains its own Details
+    assertRestoreRefusal();
+    assert.deepEqual(sent, [['POST', { target: restoreTarget, label: restoreTarget.slice(0, 8) }]]);
+    assert.ok(!calls.includes('/api/command') && !calls.includes('/api/update/apply'), 'no restart or update is sent');
+});
+
+test('Restore: an index lock 409 keeps its existing failure without a restart', async (t) => {
+    const refusal = { reason: 'restore_not_applied', error: 'the restore was not applied: Git refused its reset: index locked' };
+    const { toasts, node, visibleHelp, restore } = restorePanel(t, refusal);
+    await settle();
+    await restore(true);
+    assert.deepEqual(toasts(), [`Rollback failed: ${refusal.error}`]);
+    assert.equal(node('btn-update-primary').textContent, 'Update to 2.0');
+    assert.doesNotMatch(visibleHelp(), /Restart in Windows/);
+});
+
+test('reopened Updates shows the same service instruction only while it belongs to the current server', async (t) => {
+    const { routes, node, open, status, visibleHelp } = keptServicePanel(t);
+    routes.set('/api/update/status', status(keptAttempt));
+    open();
+    await settle();
+    assert.equal(node('btn-update-primary').textContent, 'Restart now');
+    assert.equal(visibleHelp().split('choose Restart in Windows').length, 2);
+    assert.doesNotMatch(visibleHelp(), /new uptime/);
+    assertKeptServiceDetails(node('updates-attempt-facts'));
+
+    routes.set('/api/update/status', status({ ...keptAttempt, current_generation: false }));
+    open();
+    await settle();
+    assert.equal(node('btn-update-primary').textContent, 'Update to 2.0');
+    assert.equal(node('updates-attempt-headline').textContent, 'No update was applied.');
+    assert.match(visibleHelp(), /The update could not confirm that a Windows service stopped/);
+    assert.doesNotMatch(visibleHelp(), /Restart now|Restart in Windows|new uptime/);
+    assertKeptServiceDetails(node('updates-attempt-facts'));
+
+    const groupOnly = { ...keptAttempt, current_generation: true, blockers: ['kept_services:unconfirmed'], error: 'A group still holds its writers.' };
+    routes.set('/api/update/status', status(groupOnly));
+    open();
+    await settle();
+    assert.equal(node('btn-update-primary').textContent, 'Restart now');
+    assert.match(visibleHelp(), /A group still holds its writers/);
+    assert.doesNotMatch(visibleHelp(), /Restart in Windows/);
 });
 
 

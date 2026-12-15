@@ -172,6 +172,7 @@ def test_api_edit_preserves_accepted_or_unprovable_occurrence(q, monkeypatch, ev
 @pytest.mark.parametrize("cron,successor", [(False, False), (True, False), (True, True), (False, True)])
 def test_worker_crash_retry_survives_settlement_and_successor(q, monkeypatch, cron, successor):  # noqa: F811
     from supervisor import state, worker_health, workers
+    from tests._worker_recovery_helpers import _pool_events
     from tests.test_worker_crash_retry import _make_worker
     from tests.worker_pool_support import affirm_ready
 
@@ -186,7 +187,7 @@ def test_worker_crash_retry_survives_settlement_and_successor(q, monkeypatch, cr
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 10.0)
     monkeypatch.setattr(workers, "send_with_budget", lambda *_a, **_k: None)
     monkeypatch.setattr(workers, "_reconcile_confirmed_dead_review_owner", lambda *_a: None)
-    monkeypatch.setattr(workers, "get_event_q", stdqueue.Queue)
+    _pool_events(workers, monkeypatch)  # the death door reads the bus off Q (``create=False``)
     monkeypatch.setattr(workers, "reconstruct_task_cost", lambda *_a, **_k: {})
     jobs = stdqueue.Queue()
     monkeypatch.setattr(q.queue, "_reap_queue", jobs)

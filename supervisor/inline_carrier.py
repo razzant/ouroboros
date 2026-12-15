@@ -331,10 +331,12 @@ def refused_carrier_reason() -> str:
 
     No started pool generation (``conversation_lane.armed``: a Host serving without a pool),
     a marker window (``worker_chat_lane.marker_window_closed``), a lane carrier parked after
-    exhausting its readiness attempts, or a spawn the lane could not make.
+    exhausting its readiness attempts, a refused Windows worker Job (until a Restart), or a
+    spawn the lane could not make.
     """
     from supervisor.conversation_lane import armed, lane_carriers, spawn_refusal
     from supervisor.worker_chat_lane import marker_window_closed
+    from supervisor.worker_process import job_refused
 
     if not armed():
         return spawn_refusal() or "pool_not_started"  # a failed boot spawn, or a Host without a pool
@@ -342,7 +344,7 @@ def refused_carrier_reason() -> str:
         return "repo_writer_gate_closed"
     if any(getattr(slot, "readiness_exhausted", False) for slot in lane_carriers()):
         return "carrier_readiness_exhausted"
-    return spawn_refusal()
+    return spawn_refusal() or ("worker_job_refused" if job_refused() else "")
 
 
 # ---------------------------------------------------------------------------

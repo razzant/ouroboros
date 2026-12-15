@@ -38,6 +38,16 @@ def stops(monkeypatch):
     return calls
 
 
+@pytest.fixture
+def fake_job_accounting(monkeypatch):
+    """Only pure Python Job doubles need synthetic accounting. The ABI and native tests read their own counts."""
+    def counts(job):
+        assert job == "job"
+        return 1, 0
+
+    monkeypatch.setattr(reaper._pl, "job_process_counts", counts)
+
+
 class _Job:
     """Kill-on-close Job semantics in miniature: members end some time after terminate or close."""
 
@@ -74,7 +84,7 @@ def test_without_quit_the_engine_is_never_stopped(stops):
 
 
 @pytest.mark.parametrize("quitting", [False, True])
-def test_every_windows_retirement_empties_its_job_before_closing_it(stops, monkeypatch, quitting):
+def test_every_windows_retirement_empties_its_job_before_closing_it(stops, fake_job_accounting, monkeypatch, quitting):
     events = []
     job = _Job(events, die_after=0.05)
     quit_ = reaper.QuitEngineStop()
@@ -89,7 +99,7 @@ def test_every_windows_retirement_empties_its_job_before_closing_it(stops, monke
 
 
 @pytest.mark.parametrize("failure", ["never", "unreadable", "close"])
-def test_an_unconfirmed_job_drain_still_closes_and_is_disclosed(stops, monkeypatch, caplog, failure):
+def test_an_unconfirmed_job_drain_still_closes_and_is_disclosed(stops, fake_job_accounting, monkeypatch, caplog, failure):
     events = []
     job = _Job(events, die_after=None)
     quit_ = reaper.QuitEngineStop()
@@ -109,7 +119,7 @@ def test_an_unconfirmed_job_drain_still_closes_and_is_disclosed(stops, monkeypat
     assert "starters UNCONFIRMED" in caplog.text
 
 
-def test_an_unconfirmed_drain_is_logged_when_it_happens_even_without_a_quit(stops, monkeypatch, caplog):
+def test_an_unconfirmed_drain_is_logged_when_it_happens_even_without_a_quit(stops, fake_job_accounting, monkeypatch, caplog):
     """Restart and recycle retire generations too: their unconfirmed drain is disclosed at once, not only by a Quit
     that may never come; a repeated gap is disclosed once in that Quit's list."""
     job = _Job([], die_after=None)
@@ -121,7 +131,95 @@ def test_an_unconfirmed_drain_is_logged_when_it_happens_even_without_a_quit(stop
         quit_.retire("job", terminate=job.terminate, close=job.close)
     assert caplog.text.count("did not confirm its exit") == 2 and "Generation Job retirement" in caplog.text
     assert quit_.stop_engine(server_stopped=True) == "not_requested" and stops == []
-    assert quit_._gaps == ["a generation Job member did not confirm its exit"]
+    assert quit_._gaps == ["a Job member did not confirm its exit"]
+
+
+COUNT_GAPS = {"joined": "a process joined the Job after its first census",
+              "active": "the Job still counts an active process",
+              "unread-first": "the Job's process count was unreadable before its terminate",
+              "unread-after": "the Job's process count was unreadable"}
+
+
+@pytest.mark.parametrize("ending", ["proven", "close-failed", "panic", "terminate-failed", "drain-unconfirmed",
+                                    "forced", "read-again", *COUNT_GAPS])
+def test_only_a_proven_retirement_hands_its_servers_job_name_to_the_next_start(native_guard, monkeypatch, ending):
+    """Each Windows start names the Job holding its server; the next start carries that name only after a retirement
+    without Panic proved every member gone (``launch_custody._generation_ended`` settles by it what a crashed server
+    kept running): every member held from before the first terminate signalled, and the Job's accounting, read at the
+    generation's first hold (a forced stop's, before its terminate) and again after that drain, counts no process
+    joined since and none active. Panic reads nothing more and hands nothing on; nor does a failed terminate or an
+    unconfirmed drain. A process that joined after the first read (born after one census, delisted before the next:
+    on no list), a count still active, a first count unread or one still unread at the drain's deadline leaves the
+    drain unconfirmed, a gap Quit discloses, and hands nothing on; a count unread once after the drain is read again
+    and decides. A close failing after a proven drain does not undo the proof. A second retirement of that generation
+    has no Job and consumes nothing. Off Windows a start carries no name."""
+    from ouroboros.platform_process_target import ENDED_JOBS_ENV, SERVER_JOB_ENV
+
+    posix = reaper.QuitEngineStop()
+    posix.windows = False
+    assert posix.server_env() == {}
+    events, reads = [], []
+    job = _Job(events, die_after=None if ending == "drain-unconfirmed" else 0.01)
+    counts = {"joined": [(3, 2), (4, 0)], "active": [(3, 2), (3, 1)], "unread-first": [None, (3, 0)],
+              "unread-after": [(3, 2), None], "read-again": [(3, 2), None, (3, 0)]}.get(ending, [(3, 2), (3, 0)])
+
+    def accounting(handle):  # its last answer repeats
+        reads.append((handle, list(events)))
+        return counts[min(len(reads), len(counts)) - 1]
+
+    quit_ = reaper.QuitEngineStop()
+    quit_.windows, quit_.CONFIRM_SEC = True, 0.2
+    monkeypatch.setattr(reaper._pl, "job_members_running", job.query)
+    monkeypatch.setattr(reaper._pl, "job_process_counts", accounting)
+    first = quit_.server_env()
+    assert first[SERVER_JOB_ENV] and first[ENDED_JOBS_ENV] == ""
+    terminate = (lambda handle: "terminate refused") if ending == "terminate-failed" else job.terminate
+    close = (lambda handle: 1 / 0) if ending == "close-failed" else job.close
+    if ending == "forced":
+        quit_.force("job", terminate=terminate)
+    proven = quit_.retire("job", terminate=terminate, close=close, panic=ending == "panic")
+    assert proven is (ending in ("proven", "close-failed", "forced", "read-again"))
+    drained = {"panic": 0, "terminate-failed": 1, "drain-unconfirmed": 1,
+               "unread-first": 1, "read-again": 3}.get(ending, 2)
+    assert {handle for handle, _ in reads} <= {"job"}
+    assert len(reads) == drained or ending in {"unread-after", "active"} and len(reads) >= drained, (
+        "read at the first hold and after the drain, retrying an unproved result within its deadline")
+    assert not reads or reads[0][1] == [], "the first count precedes the generation's first terminate"
+    assert (COUNT_GAPS.get(ending) in quit_._gaps) is (ending in COUNT_GAPS)
+    assert quit_.retire(None) is False, "a generation retired again (or one whose start failed) proves nothing"
+    second = quit_.server_env()
+    assert second[SERVER_JOB_ENV] not in ("", first[SERVER_JOB_ENV])
+    assert second[ENDED_JOBS_ENV].split() == ([first[SERVER_JOB_ENV]] if proven else [])
+
+
+@pytest.mark.parametrize("missed", ["unreadable", "raised"])
+def test_a_member_a_forced_stop_could_not_hold_leaves_only_its_own_generation_unproven(
+        native_guard, fake_job_accounting, monkeypatch, missed):
+    """A forced stop's hold missed a member before its terminate (a read answering None, or raising): that member
+    may have outlived the terminate unseen, so the generation's later retirement proves nothing although its drain
+    then reads empty, and its name is never handed on. The next generation is judged afresh."""
+    from ouroboros.platform_process_target import ENDED_JOBS_ENV, SERVER_JOB_ENV
+
+    misses = [ZeroDivisionError() if missed == "raised" else None]
+
+    def members(job, held):
+        if not misses:
+            return False  # every member held has signalled: an empty drain
+        if isinstance(miss := misses.pop(), Exception):
+            raise miss
+        return miss
+
+    quit_ = reaper.QuitEngineStop()
+    quit_.windows, quit_.CONFIRM_SEC = True, 0.2
+    monkeypatch.setattr(reaper._pl, "job_members_running", members)
+    unproven = quit_.server_env()[SERVER_JOB_ENV]
+    quit_.force("job", terminate=lambda handle: "")
+    assert quit_.retire("job", terminate=lambda handle: "", close=lambda handle: "") is False
+    assert "before its terminate" in quit_._gaps[0]
+    second = quit_.server_env()
+    assert second[ENDED_JOBS_ENV] == "" and unproven != second[SERVER_JOB_ENV]
+    assert quit_.retire("job", terminate=lambda handle: "", close=lambda handle: "") is True
+    assert quit_.server_env()[ENDED_JOBS_ENV].split() == [second[SERVER_JOB_ENV]]
 
 
 def test_an_engine_module_that_cannot_import_is_an_unconfirmed_stop_never_a_raise(monkeypatch, caplog):
@@ -145,12 +243,13 @@ def test_an_engine_module_that_cannot_import_is_an_unconfirmed_stop_never_a_rais
 
 
 def test_a_generation_that_exited_by_panic_is_retired_without_waiting(windows_launcher, monkeypatch):
-    """Panic's exit owns the stop: its retirement terminates and closes the Job, never polls it."""
+    """Panic's exit owns the stop: its retirement terminates and closes the Job, never polls or counts it."""
     world = windows_launcher
     events = world.events
     job = _Job(events, die_after=None)  # a member that would never confirm its exit
     world.install(job)
     monkeypatch.setattr(reaper._pl, "job_members_running", lambda *_: pytest.fail("Panic waited on its Job"))
+    monkeypatch.setattr(reaper._pl, "job_process_counts", lambda *_: pytest.fail("Panic read its Job's count"))
     world.proc.returncode = world.launcher.PANIC_EXIT_CODE
     started = time.monotonic()
     assert world.launcher._retire_agent(world.proc, "agent_exit") is True
@@ -249,7 +348,7 @@ class _Exited:
 
 
 @pytest.fixture
-def windows_launcher(monkeypatch):
+def windows_launcher(monkeypatch, fake_job_accounting):
     """The real ``_retire_agent``/``stop_agent`` over a published generation whose Job is ``_Job``."""
     import launcher
 
@@ -400,7 +499,8 @@ def test_a_held_job_member_counts_until_its_process_signals(monkeypatch):
     assert held == {} and 1007 in world["closed"]
 
 
-def test_a_retirement_holds_its_members_before_the_terminate_and_releases_them_before_the_close(monkeypatch):
+def test_a_retirement_holds_its_members_before_the_terminate_and_releases_them_before_the_close(
+        monkeypatch, fake_job_accounting):
     events, reads = [], []
     job = _Job(events, die_after=0.05)
 
@@ -612,7 +712,8 @@ def test_windows_engine_leaves_its_generation_job_through_a_silent_job_but_not_a
 def win32_job(native_guard, monkeypatch):
     """The real ``job_members_running`` over ``platform_layer``'s Job ABI faked on any host, behind ``native_guard``.
     The Job lists ``listed``; its terminate delists every member at once, and a member's process signals on its
-    ``signals_after[pid]``-th wait after that terminate (``None``: never). ``events`` records every call in order."""
+    ``signals_after[pid]``-th wait after that terminate (``None``: never). Its accounting counts ``total`` processes
+    ever and those listed as active. ``events`` records every call in order."""
     import ctypes
 
     from ouroboros import platform_layer
@@ -621,10 +722,20 @@ def win32_job(native_guard, monkeypatch):
         _fields_ = [("NumberOfAssignedProcesses", ctypes.c_uint32), ("NumberOfProcessIdsInList", ctypes.c_uint32),
                     ("ProcessIdList", ctypes.c_size_t * 1024)]
 
+    class Accounting(ctypes.Structure):  # likewise: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+        _fields_ = [(name, ctypes.c_int64) for name in (
+            "TotalUserTime", "TotalKernelTime", "ThisPeriodTotalUserTime", "ThisPeriodTotalKernelTime")] + [
+            (name, ctypes.c_uint32) for name in (
+                "TotalPageFaultCount", "TotalProcesses", "ActiveProcesses", "TotalTerminatedProcesses")]
+
     world = SimpleNamespace(listed=[7], refused={}, unreadable=set(), signals_after={7: 2}, terminated=False,
-                            error=0, events=[])
+                            error=0, events=[], total=1)
 
     def query(job, info_class, buffer, size, returned):
+        if info_class == 1:  # JobObjectBasicAccountingInformation
+            buffer._obj.TotalProcesses, buffer._obj.ActiveProcesses = world.total, len(world.listed)
+            world.events.append(("count", world.total, len(world.listed)))
+            return True
         world.events.append(("query", tuple(world.listed)))
         listed = buffer._obj
         listed.NumberOfAssignedProcesses = listed.NumberOfProcessIdsInList = len(world.listed)
@@ -659,13 +770,14 @@ def win32_job(native_guard, monkeypatch):
         get_last_error=lambda: world.error), raising=False)
     monkeypatch.setattr(platform_layer, "_JOBOBJECT_BASIC_PROCESS_ID_LIST", ProcessIdList, raising=False)
     monkeypatch.setattr(platform_layer, "_JOBOBJECTINFOCLASS_PROCESS_ID_LIST", 3, raising=False)
+    monkeypatch.setattr(platform_layer, "_JobAccounting", Accounting, raising=False)
     monkeypatch.setattr(platform_layer, "_kernel32", SimpleNamespace(
         QueryInformationJobObject=query, OpenProcess=open_process, IsProcessInJob=in_job, WaitForSingleObject=wait,
         CloseHandle=lambda handle: world.events.append(("release", handle)) or True), raising=False)
     return world
 
 
-UNREADABLE_BEFORE_TERMINATE = "a generation Job member was unreadable before its terminate"
+UNREADABLE_BEFORE_TERMINATE = "a Job member was unreadable before its terminate"
 
 
 @pytest.mark.parametrize("listed,refused,unreadable,gap", [
@@ -694,6 +806,70 @@ def test_a_member_never_held_stays_unconfirmed_though_every_held_one_exits(win32
     assert events.count(("close",)) == 1 and events[-1] == ("close",)
     if 7 in listed:
         assert events.index(("wait", 7, 0)) < events.index(("release", 1007)), "the held member was awaited"
+
+
+@pytest.mark.parametrize("born_late", [False, True], ids=["control", "born-after-the-census"])
+def test_a_process_born_after_the_first_census_and_delisted_unseen_leaves_the_drain_unconfirmed(
+        win32_job, monkeypatch, caplog, born_late):
+    """The real retirement over the real reads (``job_members_running``, ``job_process_counts``) of a faked ABI. A
+    process born into the Job after its first census and delisted before the next read is on no list the drain
+    reads, so the held member's signal alone would prove the Job empty and hand its name on. The Job's own
+    accounting, read before that census and again after the drain, counts its birth: the drain stays unconfirmed, a
+    gap Quit discloses, and the next start is not told this generation ended. The control, without that birth, is
+    proven and handed on."""
+    from ouroboros.platform_process_target import ENDED_JOBS_ENV, SERVER_JOB_ENV
+
+    world = win32_job
+    world.signals_after = {7: 1}
+    terminate = world.terminate
+
+    def racing(job):
+        if born_late:
+            world.total += 1  # a member forked it after the census; the terminate ends it before any later read
+        return terminate(job)
+
+    quit_ = reaper.QuitEngineStop()
+    quit_.windows, quit_.CONFIRM_SEC = True, 1.0
+    named = quit_.server_env()[SERVER_JOB_ENV]
+    with caplog.at_level(logging.WARNING, logger=reaper.__name__):
+        proven = quit_.retire("job", terminate=racing, close=world.close)
+    counts = [event for event in world.events if event[0] == "count"]
+    assert world.events[0] == ("count", 1, 1), "read before the first census and terminate"
+    assert counts == [("count", 1, 1), ("count", 1 + born_late, 0)]
+    assert {event[1] for event in world.events if event[0] == "open"} == {7}, "the late birth was on no list"
+    assert ("wait", 7, 0) in world.events and proven is not born_late, "the held member signalled either way"
+    assert quit_._gaps == (["a process joined the Job after its first census"] if born_late else [])
+    assert ("joined the Job" in caplog.text) is born_late
+    assert quit_.server_env()[ENDED_JOBS_ENV].split() == ([] if born_late else [named])
+
+
+def test_retirement_reuses_the_forced_stops_census_when_the_next_list_read_fails(win32_job, monkeypatch):
+    from ouroboros.platform_process_target import ENDED_JOBS_ENV, SERVER_JOB_ENV
+
+    world, refused = win32_job, []
+    kernel = reaper._pl._kernel32
+    query = kernel.QueryInformationJobObject
+
+    def query_once_refused(job, info_class, *args):
+        if world.terminated and info_class == 3 and not refused:
+            refused.append(job)
+            world.events.append(("unread",))
+            return False
+        return query(job, info_class, *args)
+
+    monkeypatch.setattr(kernel, "QueryInformationJobObject", query_once_refused)
+    quit_ = reaper.QuitEngineStop()
+    quit_.windows = True
+    named = quit_.server_env()[SERVER_JOB_ENV]
+    quit_.force("job", terminate=world.terminate)
+    assert quit_.retire("job", terminate=world.terminate, close=world.close)
+    assert refused == ["job"] and quit_._gaps == []
+    assert world.events == [
+        ("count", 1, 1), ("query", (7,)), ("open", 7, 0), ("wait", 7, 0x102),
+        ("terminate",), ("terminate",), ("unread",), ("query", ()), ("wait", 7, 0x102),
+        ("query", ()), ("wait", 7, 0), ("count", 1, 0), ("release", 1007), ("close",),
+    ]
+    assert quit_.server_env()[ENDED_JOBS_ENV].split() == [named]
 
 
 class _Lingering:
@@ -752,7 +928,7 @@ def test_a_forced_stop_holds_its_generations_members_before_its_first_terminate(
     if ending != "never signals":
         assert quit_._gaps == [], events
         return
-    assert quit_._gaps == ["a generation Job member did not confirm its exit"], events
+    assert quit_._gaps == ["a Job member did not confirm its exit"], events
     quit_.requested.set()
     with caplog.at_level(logging.INFO, logger=reaper.__name__):
         assert quit_.stop_engine(server_stopped=True) == "stopped"

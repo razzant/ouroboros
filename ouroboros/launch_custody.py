@@ -40,20 +40,24 @@ class LaunchCustody(NamedTuple):
     blind: str  # why a launch no row here names may exist (the set unreadable, a damaged copy nothing attributes)
     previous: bytes  # the ledger bytes its rows came from, for that ledger's compaction
     records: List[Dict[str, Any]]  # the ownership set as read
+    legacy: Optional[Dict[int, tuple[pathlib.Path, Dict[str, Any]]]] = None  # exact Windows executor sources
 
 
-def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = False) -> LaunchCustody:
+def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = False,
+                 windows_legacy: bool = False) -> LaunchCustody:
     """A launch's row is its own drive's latest (one read per drive) or, once that is gone, its ownership copy's; what
     the copy names beside it comes with it (``process_custody._launch_target``). Rows are as stored, so a sweep's
     survivors still match its ledger. Without ``every_drive`` a launch of another drive stays out: a sweep compacts
     only this drive's ledger. What cannot be read makes its launch ``unknown``; what no row can attribute (a damaged
-    copy of a launch nothing else names, an unreadable set) makes the selection ``blind`` for every owner."""
+    copy of a launch nothing else names, an unreadable set) makes the selection ``blind`` for every owner.
+    Ordinary Windows recovery also reads indexed legacy executor files; Panic's selection does not."""
     from ouroboros.owned_shutdown import _ledgered_launch, owned_records
 
     here = pathlib.Path(drive_root).resolve(strict=False)
     readable, stored, previous = pc._read_ledger_records(pathlib.Path(drive_root), strict=strict)
     rows = list(stored)
     ledgers = {here: (readable, {pc.custody_key(row): row for row in rows})}
+    selected = {(here, key): row for key, row in ledgers[here][1].items()}
     copies: Dict[int, List[Dict[str, Any]]] = {}
     unknown: set = set()
     blind = ""
@@ -65,39 +69,122 @@ def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = Fa
         log.warning("ownership set of %s could not be read: %s", drive_root, exc)
         blind = "the ownership set cannot be read: it may name more launches"
         unknown.update(id(row) for row in rows if pc.custody_key(row)[0] == "launch")
+
+    def select(home, copy):
+        key = pc.custody_key(copy)
+        if home not in ledgers:  # a Windows launch's home ledger is its one proof: never another installation's
+            found, other, _bytes = (False, [], b"") if pc.IS_WINDOWS and not _owned(home) else \
+                pc._read_ledger_records(home, strict=strict)
+            ledgers[home] = (found, {pc.custody_key(row): row for row in other})
+        found, by_key = ledgers[home]
+        if (home, key) not in selected:
+            row = selected[home, key] = by_key.get(key, copy)
+            rows.append(row)
+        row = selected[home, key]
+        if not found:
+            unknown.add(id(row))
+        return row
+
     for record in records:
         if not _ledgered_launch(record):
             continue
         copy = record["ledger_entry"]
-        key = pc.custody_key(copy)
-        local = key in ledgers[here][1]
+        local = not pc.IS_WINDOWS and pc.custody_key(copy) in ledgers[here][1]
         home = here if local else pathlib.Path(record.get("drive_root") or here).resolve(strict=False)
-        if home != here and not every_drive:
-            continue
-        if home not in ledgers:
-            found, other, _bytes = pc._read_ledger_records(home, strict=strict)
-            ledgers[home] = (found, {pc.custody_key(row): row for row in other})
-        found, by_key = ledgers[home]
-        row = by_key.get(key, copy)
-        if not local:
-            rows.append(row)
-        copies[id(row)] = pc._copy_names(copy)
-        if not found:
-            unknown.add(id(row))
+        if home == here or every_drive:
+            row = select(home, copy)
+            copies[id(row)] = pc._copy_names(copy)
+            if (windows_kept_row(row) or windows_kept_row(copy)) and not _same_launch(row, copy):
+                unknown.add(id(row))  # a kept row answers for its copy only as that same launch
+
+    legacy = {}
+    if windows_legacy and pc.IS_WINDOWS:
+        from ouroboros.workspace_executor import _launch_row
+
+        for record in records:
+            if record.get("kind") != "service" or record.get("executor_type") != "local":
+                continue
+            home = pathlib.Path(record.get("drive_root") or here).resolve(strict=False)
+            if home != here and not every_drive:
+                continue
+            try:
+                source = _legacy_executor_source(record, home)
+                if source is None:
+                    continue
+                path, stored = source
+                derived = {**_launch_row(stored), "ts": stored.get("created_at", "")}
+            except (OSError, TypeError, ValueError):
+                blind = f"local executor record {record.get('record_id')} cannot be verified"
+                continue
+            if pc.custody_key(derived)[0] != "launch":
+                blind = f"local executor record {record.get('record_id')} has no launch identity"
+                continue
+            row = select(home, derived)
+            if not _same_launch(row, derived):
+                unknown.add(id(row))
+            legacy[id(row)] = (path, stored)
+        by_marker = {}
+        for (_home, key), row in selected.items():
+            if key[0] == "launch" and (other := by_marker.setdefault(key, row)) is not row:
+                unknown.update((id(other), id(row)))  # no home can borrow another's proof or choose its stop
     launches = {pc.custody_record_id(row): row for row in rows if pc.custody_key(row)[0] == "launch"}
     for record_id in damaged:
         if record_id in launches:
             unknown.add(id(launches[record_id]))
-        elif record_id.startswith("launch-"):
+        elif record_id.startswith("launch-") or (windows_legacy and pc.IS_WINDOWS and record_id.startswith("service-")):
             blind = f"a pending ownership copy ({record_id}) cannot be read, and no other store says whose launch it is"
-    return LaunchCustody(readable, rows, copies, unknown, blind, previous, records)
+    return LaunchCustody(readable, rows, copies, unknown, blind, previous, records, legacy)
+
+
+def _legacy_executor_source(record: Dict[str, Any], home: pathlib.Path) -> Optional[tuple]:
+    """Read the indexed local file, without borrowing a different path, registration or PID's proof."""
+    from ouroboros.install_identity import check_store_root, StoreError
+    from ouroboros.owned_shutdown import _executor_entry
+    from ouroboros.workspace_executor import _PROCESS_STATE_DIR, _load_process_record, _valid_process_record
+
+    path = pathlib.Path(record.get("record_path") or "")
+    if path.parent != home / "state" / _PROCESS_STATE_DIR or path.stem != record.get("record_id"):
+        raise ValueError("local executor record has a different home or id")
+    try:
+        check_store_root(path.parent, write=False)
+        local_service_log_stamp(path)  # regular file, not a reparse point
+    except StoreError as exc:
+        raise ValueError("executor record is not local to this installation") from exc
+    except FileNotFoundError:
+        return None  # the file went before the index entry
+    stored = _load_process_record(path)
+    if not stored or not _valid_process_record(path, stored, check_identity=False):
+        raise ValueError("local executor record is not readable and valid")
+    current = _executor_entry(path, stored)
+    if any(record.get(k) != current[k] for k in ("kind", "executor_type", "host_pid", "birth", "task_id")):
+        raise ValueError("local executor record was replaced")
+    if "keep_alive" in stored and type(stored["keep_alive"]) is not bool:
+        raise ValueError("invalid kept-service scope")
+    return (path, stored) if stored.get("keep_alive") else None
+
+
+def _owned(home: pathlib.Path) -> bool:
+    """Read-only (``check_store_root``): a home another installation owns, or whose ownership cannot be read, is not."""
+    from ouroboros.install_identity import check_store_root, StoreError
+
+    try:
+        check_store_root(home, write=False)
+    except (StoreError, OSError):
+        return False
+    return True
+
+
+def _same_launch(row: Dict[str, Any], named: Dict[str, Any]) -> bool:
+    birth, expected = (entry.get("scope_birth") or entry.get("kernel_birth") for entry in (row, named))
+    return (all(row.get(k) == named.get(k) for k in ("scope_marker", "pid", "purpose", "scope", "owner_task"))
+            and not (birth and expected and birth != expected))
 
 
 def unsettled_rows(drive_root: Any, owners: Any, *, gaps: Optional[List[str]] = None) -> List[tuple]:
     """What ``owners``' launches and older rows may still run: ``(row, "live" | "unknown")``. Read only, never a stop.
     Raises when the drive's ledger cannot be read, or when nothing else answers and a launch may exist that no row
     attributes. A reader filtering by member needs both the named launches and any unattributed gap."""
-    custody = read_custody(drive_root, every_drive=True)
+    custody = read_custody(drive_root, every_drive=True, windows_legacy=True)
     if not custody.readable:
         raise OSError("process_custody_unreadable")
     found = unsettled_selection(drive_root, [row for row in custody.rows if str(row.get("owner_task") or "") in owners],
@@ -125,13 +212,16 @@ def unsettled_selection(drive_root: Any, entries: List[Dict[str, Any]], custody:
     if launches:
         states = observe_owned_processes([pc._launch_target(entry, custody.copies.get(id(entry))) for entry in launches],
                                          spared=(read_spared_roots or pc.spared_daemon_roots)(drive_root))
-        states = {key: "unknown" if state == "settled" and key in custody.unknown else state
-                  for key, state in states.items()}
+    windows = [entry for entry in entries if windows_kept_row(entry) and id(entry) not in custody.unknown]
+    states.update(_windows_launch_states(drive_root, windows))
     found = []
     for entry in entries:
-        if id(entry) in states:
-            if states[id(entry)] != "settled":
-                found.append((entry, states[id(entry)]))
+        if pc.IS_WINDOWS and id(entry) in custody.unknown:
+            found.append((entry, "unknown"))  # the selected shape cannot override a Windows ownership gap
+        elif id(entry) in states:
+            state = states[id(entry)]
+            if state != "settled" or id(entry) in custody.unknown:
+                found.append((entry, "unknown" if state == "settled" else state))
         elif alive(int(entry.get("pid") or 0)) or pc._service_group_survives_leader(entry):
             found.append((entry, "live"))
     return found
@@ -240,6 +330,378 @@ def _kept_row(row: Dict[str, Any]) -> bool:
     return str(row.get("purpose") or "").startswith(_KEPT_PURPOSES) and row.get("scope") == "session"
 
 
+def windows_kept_row(row: Dict[str, Any]) -> bool:
+    """A Windows kept launch needs Job evidence: a legacy row without a witness is unknown, not a PID target."""
+    return pc.IS_WINDOWS and _kept_row(row)
+
+
+def name_kept_job(proc: Any, drive_root: pathlib.Path, consumer: Any) -> None:
+    """These coordinates come from the admitted writer, never from an observation or stop request."""
+    from ouroboros.owned_shutdown import installation_root
+
+    proc._kept_drive = drive_root.resolve(strict=False)
+    proc._kept_root = installation_root(drive_root)
+    proc._consumer = consumer
+
+
+def _windows_launch_states(drive_root: Any, rows: List[Dict[str, Any]]) -> Dict[int, str]:
+    from ouroboros import platform_process_target as jobs
+    from ouroboros.owned_shutdown import installation_root
+    from ouroboros.worker_starts import server_kept_observation
+
+    if not rows:
+        return {}
+    root = installation_root(drive_root)
+    wanted = {pc.custody_record_id(row) for row in rows if row.get("windows_job_settled") is not True}
+    if jobs.inside_worker_job():
+        observed = server_kept_observation(wanted)
+    else:
+        observed = job_observations(root, wanted)
+    now: Dict[str, Any] = {}
+    return {id(row): ("settled" if row.get("windows_job_settled") is True else observed[launch]
+                      if (launch := pc.custody_record_id(row)) in observed else
+                      "settled" if _generation_ended(row, now) else "unknown") for row in rows}
+
+
+def _generation_ended(row: Dict[str, Any], now: Optional[Dict[str, Any]] = None) -> bool:
+    """A kept launch no server holds ended with its generation: the launcher proved the Job holding that server empty
+    (named to this server at its start, ``QuitEngineStop.retire``), or this kernel's tick count is below a count its
+    row saved at or after its birth (``kept_job_birth``, a sweep's sample: ``_settle_or_anchor``): no kernel counts
+    down, so a later boot began. Nothing else proves it: not a PID, a session, a deadline or a larger count."""
+    from ouroboros import platform_process_target as jobs
+
+    job, saved = row.get("server_job"), row.get("uptime_ms")
+    if isinstance(job, str) and job in jobs._ENDED_JOBS:
+        return True
+    return _valid_ticks(saved) and (ticks := _ticks(now)) is not None and ticks < saved
+
+
+def _valid_ticks(ticks: Any) -> bool:
+    return type(ticks) is int and 0 <= ticks < 2**64
+
+
+def _ticks(now: Optional[Dict[str, Any]]) -> Optional[int]:
+    """This kernel's ``GetTickCount64`` (monotonic through sleep, hibernation and a fast start, untouched by the wall
+    clock, restarted by a boot), read once per pass keeping ``now``; None when unread."""
+    from ouroboros import platform_process_target as jobs
+
+    if now is not None and "uptime_ms" in now:
+        return now["uptime_ms"]
+    ticks = jobs.uptime_ms()
+    measured = ticks if _valid_ticks(ticks) else None
+    return measured if now is None else now.setdefault("uptime_ms", measured)
+
+
+def job_observations(root: pathlib.Path, launches: Any) -> Dict[str, str]:
+    """Query only exact launches of this installation that the server actually holds and has ledgered."""
+    from ouroboros.platform_process_target import held_launch
+
+    observed: Dict[str, str] = {}
+    for launch in launches:
+        proc = held_launch(launch)
+        if proc is not None and getattr(proc, "_kept_root", None) == root and hasattr(proc, "_ouroboros_custody"):
+            members = proc._launch_job.members()
+            observed[launch] = "live" if members > 0 else "settled" if members == 0 else "unknown"
+    return observed
+
+
+def stop_windows_kept(drive_root: Any, row: Dict[str, Any], deadline: float,
+                      now: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """One physical stop by Job (or an already settled exit), then hand its exact proof to the existing ledger.
+    A failed publication keeps the record; a missing Job or failed census can never authorize a signal by PID.
+    A launch no server here holds is never signalled: only its generation's proven end (``now``) settles it."""
+    from ouroboros.owned_shutdown import installation_root
+    from ouroboros.platform_process_target import held_launch
+
+    drive = pathlib.Path(drive_root).resolve(strict=False)
+    proc = held_launch(pc.custody_record_id(row))
+    if proc is not None:
+        if getattr(proc, "_kept_root", None) != installation_root(drive) or proc._kept_drive != drive:
+            return None
+        if (stamped := getattr(proc, "_ouroboros_custody", None)) is not None and not _same_launch(stamped, row):
+            return None
+        if not proc.stop_launch(max(0.0, deadline - time.monotonic())):
+            return None
+    readable, rows = pc._read_ledger_strict(drive)
+    if not readable:
+        return None
+    key = pc.custody_key(row)
+    latest = next((entry for entry in rows if pc.custody_key(entry) == key), None)
+    if latest is not None and not _same_launch(latest, row):
+        return None
+    if latest is None:  # do not recreate a marker that has lost its last ledger row
+        return None
+    return (_publish_job_exit(drive, latest, deadline)
+            if proc is not None or latest.get("windows_job_settled") is True or _generation_ended(latest, now) else None)
+
+
+def _publish_job_exit(drive: pathlib.Path, row: Dict[str, Any], deadline: float) -> Optional[Dict[str, Any]]:
+    from ouroboros.utils import utc_now_iso
+
+    if row.get("windows_job_settled") is True:
+        return row
+    proof = {**row, "windows_job_settled": True, "ts": utc_now_iso()}
+    return proof if _append_kept_row(drive, row, proof, deadline) else None
+
+
+def _append_kept_row(drive, expected, update, deadline, source=None):
+    """Compare-and-append under the existing ledger lock, including the source when introducing a legacy key. A ledger
+    another installation owns is refused before its lock (``require_owned_root``): a copied pointer writes nothing."""
+    from ouroboros.install_identity import require_owned_root, StoreError
+    from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
+    from ouroboros.utils import append_jsonl, jsonl_append_lock_path
+
+    try:
+        require_owned_root(drive)
+    except (StoreError, OSError):
+        return False
+    path = pc.ledger_path(drive)
+    lock = jsonl_append_lock_path(path)
+    fd = acquire_exclusive_file_lock(lock, timeout_sec=max(0.0, min(2.0, deadline - time.monotonic())),
+                                     stale_sec=10.0, owner_aware_stale=True)
+    if fd is None:
+        return False
+    try:
+        readable, rows = pc._read_ledger_strict(drive)
+        key = pc.custody_key(update)
+        latest = next((row for row in rows if pc.custody_key(row) == key), None)
+        if not readable or latest != expected:
+            return False
+        if source:
+            from ouroboros.workspace_executor import _load_process_record
+
+            if _load_process_record(source[0]) != source[1]:
+                return False
+        return append_jsonl(path, update, ensure_record_boundary=True, lock_held=True)
+    finally:
+        release_exclusive_file_lock(lock, fd)
+
+
+def _settle_or_anchor(home: Any, row: Dict[str, Any], deadline: float, now: Dict[str, Any],
+                      homes: Dict[str, Any], source: Optional[tuple] = None) -> Optional[Dict[str, Any]]:
+    """The sweep's and the Update fence's one provenance for a kept launch: its home ledger's latest row (its record's
+    ``drive_root``, else the drive a ledger-only row was read from; one read per home per pass). A held launch stops by
+    its Job, a proven end is published there. Otherwise that row keeps this kernel's count: once if it saved none,
+    then only one above twice its own, so its largest sample lets a later boot's smaller count prove its end; keeping
+    one proves nothing. Appended under the ledger's lock only while that row is still its launch's last there (nothing
+    written since is overwritten), its ``ts`` kept; a malformed count stays untouched. Only a verified, still-named
+    legacy executor source can supply a missing row; it adds no ``launch-*`` ownership record."""
+    from ouroboros.platform_process_target import held_launch
+
+    if held_launch(pc.custody_record_id(row)) is not None:
+        return stop_windows_kept(home, row, deadline, now)
+    drive = pathlib.Path(home).resolve(strict=False)
+    key = str(drive)
+    if key not in homes:
+        readable, rows = pc._read_ledger_strict(drive)
+        homes[key] = {pc.custody_key(item): item for item in rows} if readable else None
+    if (ledger := homes[key]) is None:
+        return None
+    prior = ledger.get(pc.custody_key(row))
+    if prior is None:
+        if source is None:
+            return None  # no unreachable marker from an index copy alone
+        from ouroboros.workspace_executor import _launch_row
+
+        latest = {**_launch_row(source[1]), "ts": source[1].get("created_at", "")}
+    else:
+        latest = prior
+    if not _same_launch(latest, row):
+        return None
+    if latest.get("windows_job_settled") is True or _generation_ended(latest, now):
+        return stop_windows_kept(drive, latest, deadline, now)
+    ticks, saved = _ticks(now), latest.get("uptime_ms")
+    if ticks is not None and ("uptime_ms" not in latest or (_valid_ticks(saved) and ticks > 2 * saved)):
+        _append_kept_row(drive, prior, {**latest, "uptime_ms": ticks}, deadline, source)
+    return None
+
+
+def retire_settled_jobs(drive_root: Any) -> None:
+    """The existing custody sweep moves naturally settled Jobs to their confirmed durable state, then compacts.
+    Unpublished failed births whose own Jobs settled have nothing to publish. No wait, new timer or history sweep.
+    A launch no server here holds settles only by its generation's proven end; its record goes from its own home."""
+    from ouroboros.owned_shutdown import forget_ledgered_rows, installation_root
+    from ouroboros.platform_process_target import held_launch, held_launches, release_settled_launch
+
+    root = installation_root(drive_root)
+    ledgers: Dict[pathlib.Path, Optional[dict]] = {}
+    for launch, proc in held_launches():
+        if proc._publication_pending:
+            continue  # a wrapper may already have exited before the start has named it to its consumer
+        drive = getattr(proc, "_kept_drive", None)
+        if drive is not None and getattr(proc, "_kept_root", None) != root:
+            continue
+        if proc._launch_job.members() != 0:
+            continue
+        if proc._settlement_published:
+            release_settled_launch(launch)
+            continue
+        if drive is None:
+            continue
+        if drive not in ledgers:
+            readable, rows = pc._read_ledger_strict(drive)
+            ledgers[drive] = {pc.custody_record_id(row): row for row in rows} if readable else None
+        ledger = ledgers[drive]
+        if ledger is None:
+            continue
+        row = getattr(proc, "_ouroboros_custody", None)
+        latest = ledger.get(launch)
+        if row is None or latest is None:
+            if row is None and latest is None:  # the launch never entered durable custody
+                release_settled_launch(launch, published=True)
+            continue
+        if not _same_launch(latest, row) or any(latest.get(key) != row.get(key) for key in (
+                "session_id", "server_job", "scope_birth", "kernel_birth")):
+            continue  # an empty Job proves only the launch this holder recorded
+        if held_launch(launch) is not proc:
+            continue
+        proved = _publish_job_exit(drive, latest, time.monotonic())
+        if proved is not None and forget_ledgered_rows(drive, [row, latest, proved], timeout_sec=0.0):
+            release_settled_launch(launch, published=True)
+    custody = read_custody(drive_root, every_drive=True, windows_legacy=True)
+    records = _records_by_key(custody)
+    now, homes = {}, {}  # this kernel's readings and each home's latest rows: one read each per sweep
+    for row in custody.rows:
+        launch = pc.custody_record_id(row) if windows_kept_row(row) else ""
+        if not launch or id(row) in custody.unknown or held_launch(launch) is not None:
+            continue
+        record = records.get(pc.custody_key(row)) or {}
+        source = (custody.legacy or {}).get(id(row))
+        home = source[0].parents[2] if source else record.get("drive_root") or drive_root
+        proved = _settle_or_anchor(home, row, time.monotonic(), now, homes, source)
+        if proved is not None and record and not custody.blind:
+            forget_ledgered_rows(home, [row, proved, record["ledger_entry"]], timeout_sec=0.0)
+
+
+def _records_by_key(custody: LaunchCustody) -> Dict[Any, Dict[str, Any]]:
+    """Each launch's ownership record by its row's custody key: its home ledger (``drive_root``) and its copy."""
+    from ouroboros.owned_shutdown import _ledgered_launch
+
+    return {pc.custody_key(record["ledger_entry"]): record
+            for record in custody.records if record.get("drive_root") and _ledgered_launch(record)}
+
+
+def quiesce_services(drive: pathlib.Path, timeout_sec: float) -> tuple[bool, List[str]]:
+    """The Update writer fence consumes the same selection. Windows kept writers use only their own Job proof, which
+    goes to their home ledger as in the sweep (``_settle_or_anchor``; this drive's compaction drops a forked copy and
+    keeps its record); legacy POSIX writers keep the shared census and exact ledger reconciliation."""
+    from ouroboros.platform_layer import kill_pid_tree, pid_provably_gone
+    from ouroboros.utils import append_jsonl, utc_now_iso
+
+    custody = read_custody(drive, every_drive=pc.IS_WINDOWS, windows_legacy=True)
+    if not custody.readable:
+        return False, ["custody_ledger:unreadable"]
+    if custody.blind:
+        return False, [f"custody_ownership:unknown: {custody.blind}"]
+    targets, survivors, blockers, settled = [], [], [], []
+    records = _records_by_key(custody)
+
+    def live(entry: Dict[str, Any]) -> bool:
+        return pc._fingerprint_matches(entry) or pc._service_group_survives_leader(entry)
+
+    deadline, now, homes = time.monotonic() + max(0.0, float(timeout_sec)), {}, {}
+    for entry in custody.rows:
+        if pc.IS_WINDOWS and id(entry) in custody.unknown:
+            survivors.append(entry)
+            kind = "kept_service" if windows_kept_row(entry) else "custody_ownership:unknown"
+            blockers.append(f"{kind}:{pc.custody_record_id(entry)}")
+            continue
+        if windows_kept_row(entry):
+            source = (custody.legacy or {}).get(id(entry))
+            home = source[0].parents[2] if source else (records.get(pc.custody_key(entry)) or {}).get("drive_root") or drive
+            proof = _settle_or_anchor(home, entry, deadline, now, homes, source)
+            if proof is None:
+                survivors.append(entry)
+                blockers.append(f"kept_service:{pc.custody_record_id(entry)}")
+            else:  # a proof some record still names stays in its ledger until the sweep forgets that record
+                (survivors if source or id(entry) in custody.copies else settled).append(proof)
+            continue
+        purpose = str(entry.get("purpose") or "")
+        in_scope = (purpose.startswith(pc._LAUNCH_PURPOSES) or purpose == "maintenance") and entry.get("scope") in {
+            "task", "session"}
+        if pc.IS_WINDOWS and in_scope and purpose.startswith(_KEPT_PURPOSES):
+            # The worker fence ended ordinary worker-owned services first. A still named unheld executor isn't a
+            # license to terminate a reused numeric PID, even if its old command is still common on this host.
+            if not pid_provably_gone(int(entry.get("pid") or 0)):
+                survivors.append(entry)
+                blockers.append(f"custody_service:{int(entry.get('pid') or 0)}")
+            continue
+        if in_scope and (pc._owned_service_row(entry) or live(entry)):
+            targets.append(entry)
+        elif live(entry):
+            survivors.append(entry)
+        elif (mismatch := pc.measured_identity_mismatch(entry)) and not pc.record_not_ours(drive, entry, mismatch):
+            survivors.append(entry)
+            blockers.append(f"custody_identity_unrecorded:{int(entry.get('pid') or 0)}")
+
+    measured = [entry for entry in targets if pc._owned_service_row(entry)]
+    for entry in targets:
+        if not pc._owned_service_row(entry):
+            if pgid := int(entry.get("pgid") or 0):
+                pc.kill_process_group_id(pgid)
+            else:
+                kill_pid_tree(int(entry.get("pid") or 0))
+    ended = pc.end_service_rows(drive, measured, retained=pc.live_daemon_root_pids(drive)) if measured else {}
+    while time.monotonic() < deadline and any(live(entry) for entry in targets):
+        time.sleep(0.05)
+    for entry in targets:
+        outcome = ended.get(id(entry))
+        if (outcome is not None and not outcome["exit_confirmed"]) or live(entry):
+            survivors.append(entry)
+            blockers.append(f"custody_service:{int(entry.get('pid') or 0)}")
+            continue
+        mismatch = pc.measured_identity_mismatch(entry) if outcome is not None else {}
+        if mismatch and not pc.record_not_ours(drive, entry, mismatch):
+            survivors.append(entry)  # its own reach is gone; still owe the record that refutes its former leader
+            blockers.append(f"custody_identity_unrecorded:{int(entry.get('pid') or 0)}")
+            continue
+        if outcome is not None and outcome.get("row"):
+            settled.append(outcome["row"])
+        if outcome is None or outcome["ended"]:
+            append_jsonl(drive / "logs" / "supervisor.jsonl", {
+                "ts": utc_now_iso(), "type": "process_reaped_for_update", "pid": int(entry.get("pid") or 0),
+                "pgid": int(entry.get("pgid") or 0), "purpose": entry.get("purpose"),
+            })
+    pc._rewrite_ledger(drive, survivors, previous=custody.previous, settled=settled)
+    return not blockers, blockers
+
+
+def kept_service_help(blockers: List[str]) -> str:
+    """Name the recovery steps for a Windows ``kept_service:`` blocker without promising stop proof."""
+    if not pc.IS_WINDOWS or not any(str(item).startswith("kept_service:") for item in blockers):
+        return ""
+    return (" In Activity › Background, use Stop if offered. If every affected service is confirmed stopped, restart"
+            " Ouroboros before retrying. Otherwise choose Restart in Windows (not Shut down with Fast Startup) and"
+            " reopen Ouroboros promptly. A reboot can confirm a stop only if the new uptime is below the service's"
+            " saved uptime. Other blockers may still keep the operation from completing.")
+
+
+def worker_job_popen(purpose: str, scope: str, scope_marker: str = "", receipt: Any = None) -> Any:
+    """``spawn_supervised``'s Popen on Windows for a start that outlives its starter; None for the plain Popen. Every
+    Windows pool worker is gated, so elsewhere this is the server (an inline carrier included): a kept service is born
+    in its kept-services Job and its own (``platform_process_target.kept_popen``), or refused unborn, never plain.
+    Inside a gated worker, whose strict Job ends all it starts, its server starts a kept service
+    (``worker_starts.server_popen``; ``receipt``: the start's durable duty) and a daemon root is refused: the owned
+    engine and a remote tunnel ask that server first."""
+    from ouroboros.platform_layer import IS_WINDOWS
+    from ouroboros.platform_process_target import inside_worker_job, kept_popen
+
+    kept = _kept_row({"purpose": purpose, "scope": scope})
+    if not inside_worker_job():
+        return kept_popen(scope_marker) if kept and IS_WINDOWS else None
+    if kept:
+        from ouroboros.worker_starts import server_popen
+
+        return server_popen(purpose, scope_marker, receipt)
+    return _refused_daemon if scope == "daemon" else None
+
+
+def _refused_daemon(cmd: Any, **_kwargs: Any) -> Any:
+    from ouroboros.worker_starts import _unborn
+
+    raise _unborn("a daemon root outlives its worker: only its server starts one")
+
+
 def _log_address(path: str) -> str:
     """The first loopback URL a dev server printed at its start, or ''."""
     try:
@@ -341,7 +803,7 @@ def _kept_selection(drive_root: Any) -> tuple:
     from ouroboros.process_custody import custody_key, custody_record_id, ledger_path
 
     root = installation_root(drive_root)
-    custody = read_custody(root, every_drive=True)
+    custody = read_custody(root, every_drive=True, windows_legacy=True)
     notes = [note for note in (custody.blind, "" if custody.readable else "the process ledger cannot be read") if note]
     drives = {custody_key(record["ledger_entry"]): pathlib.Path(record.get("drive_root") or root)
               for record in custody.records if isinstance(record.get("ledger_entry"), dict)}
@@ -350,11 +812,12 @@ def _kept_selection(drive_root: Any) -> tuple:
     row_keys = {custody_key(row) for row in rows}
     attached: Dict[tuple, Dict[str, Any]] = {}
     docker: List[tuple] = []
+    legacy_files = {path: stored for path, stored in (custody.legacy or {}).values()}
     for record in custody.records:
         if record.get("kind") != "service":
             continue
         path = pathlib.Path(str(record.get("record_path") or ""))
-        stored = executor._load_process_record(path)
+        stored = legacy_files.get(path) or executor._load_process_record(path)
         if stored is None or not stored.get("keep_alive"):
             continue
         if _durable_launch(stored):  # its ledger row and this record are one launch, on every platform
@@ -363,6 +826,8 @@ def _kept_selection(drive_root: Any) -> tuple:
                 rows.append(launch)
                 row_keys.add(custody_key(launch))
                 drives[custody_key(launch)] = path.parents[2]
+            if windows_kept_row(launch):
+                drives.setdefault(custody_key(launch), path.parents[2])
             attached[custody_key(launch)] = {**record, "_stored": stored}
         else:
             docker.append((record, stored))
@@ -395,8 +860,11 @@ def _kept_selection(drive_root: Any) -> tuple:
                        "pid": int(row.get("pid") or 0)}, entries))
     for record, stored in docker:
         if stored.get("executor_type") == "local":
-            alive = executor._host_pid_matches_record(stored)
-            state = "running" if alive else ("" if _exit_proven(int(stored.get("host_pid") or 0)) else "unknown")
+            if pc.IS_WINDOWS:
+                state = "unknown"  # unmarked local legacy record; a PID cannot describe the kept service's reach
+            else:
+                alive = executor._host_pid_matches_record(stored)
+                state = "running" if alive else ("" if _exit_proven(int(stored.get("host_pid") or 0)) else "unknown")
         else:
             probed = executor._docker_pid_state(str(stored.get("container_name") or ""), str(stored.get("backend_pid") or ""))
             state = {"running": "running", "exited": ""}.get(probed, "unknown")
@@ -622,6 +1090,12 @@ def stop_kept_service(drive_root: Any, launch_id: str, *, reason: str, actor: st
         return {**receipt, "outcome": "refused", "detail": (
             "a reason is required" if not reason else f"the reason is longer than {REASON_MAX_CHARS} characters"
             if len(reason) > REASON_MAX_CHARS else "not a kept service launch id")}
+    from ouroboros.platform_process_target import inside_worker_job
+
+    if inside_worker_job():  # the server holds the launch's own Job: it stops it, with this task's authority
+        from ouroboros.worker_starts import server_kept_stop
+
+        return {**receipt, **server_kept_stop(launch_id, reason, timeout_sec)}
     root = installation_root(drive_root)
     try:
         found, complete, note = _kept_selection(root)
@@ -653,7 +1127,7 @@ def stop_kept_service(drive_root: Any, launch_id: str, *, reason: str, actor: st
         drive = pathlib.Path(entries[0].get("drive_root") or root)
         ids = {entry["record_id"] for entry in entries}
         _stamp(root, "stop_requested_at", lambda entry: entry.get("record_id") in ids)
-        _stop_records(root, entries, time.monotonic() + max(0.0, float(timeout_sec)))
+        remaining = _stop_records(root, entries, time.monotonic() + max(0.0, float(timeout_sec)))
         try:
             after, complete, note = _kept_selection(root)
             still = next((left for left, _entries in after if left["launch_id"] == launch_id), None)
@@ -662,9 +1136,10 @@ def stop_kept_service(drive_root: Any, launch_id: str, *, reason: str, actor: st
         receipt["outputs"] = {"task_id": item["task_id"], "state": "not_attempted",
                               "detail": "declared outputs are captured once its stop is confirmed; its declaration "
                                         "stays, and a later stop of this launch id captures them once it has ended"}
-        if still is not None:
+        if still is not None or ids.intersection(remaining):
+            state = still["state"] if still is not None else "custody remains"
             receipt.update(outcome="not_confirmed", detail=(
-                f"its processes are not confirmed ended ({still['state']}); the stop stays recorded and the next "
+                f"its processes are not confirmed ended ({state}); the stop stays recorded and the next "
                 "start retries it"))
         elif not complete:
             receipt.update(outcome="unknown", detail=f"after the stop {note}")

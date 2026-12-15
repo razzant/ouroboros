@@ -60,14 +60,16 @@ def _continue_lead(data, status="running"):
     _next(data, status)
 
 
-def _queue(data, running=(), ts=None):
+def _queue(data, running=(), ts=None, *, ending=()):
     """The queue snapshot the supervisor publishes: the trash pass's probe in the maintenance child."""
     from ouroboros.utils import utc_now_iso
     from tests._shared import write_queue_document
 
     (data / "state").mkdir(parents=True, exist_ok=True)
     write_queue_document(data / "state" / "queue_snapshot.json", {"ts": ts or utc_now_iso(), "pending": [],
-                         "running": [{"id": task, "task": {"id": task}} for task in running]})
+                         "running": [{"id": task, "task": {"id": task}} for task in running],
+                         "ending": [{"id": tid, "task": {"id": tid, "root_task_id": tid, "parent_task_id": None}}
+                                    for tid in ending]})
 
 
 def _classes(report):
@@ -642,6 +644,20 @@ def test_a_trash_pass_reads_one_queue_and_one_shared_parent_view(tmp_path, monke
     monkeypatch.setattr(session_scratch, "_line_member_open", member)
     assert _classes(task_custody.remove_custody_trash(data)) == [PENDING]
     assert calls == {"queue": 1, "parent": 1} and scratch.is_dir()
+
+
+def test_trash_keeps_child_scratch_until_the_terminal_parents_physical_end_is_proven(tmp_path):
+    data, scratch, entry = _handed_child(tmp_path)
+    seed_result(data, LEAD, {"status": "completed"})
+
+    for stamp, hold in ((None, PENDING), (STALE, UNREADABLE)):
+        _queue(data, ts=stamp, ending=[LEAD])
+        report = task_custody.remove_custody_trash(data)
+        assert _classes(report) == [hold] and report["removed"] == 0
+        assert entry.is_dir() and (scratch / "env" / "pyvenv.cfg").is_file()
+
+    _queue(data, ending=["unrelated-parent"])
+    assert task_custody.remove_custody_trash(data)["removed"] == 1 and not scratch.exists()
 
 
 def test_child_release_requires_a_durable_acceptance_before_removal(tmp_path, monkeypatch):

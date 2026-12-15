@@ -521,7 +521,8 @@ def _process_blockers(drive_root: pathlib.Path) -> list[str]:
     from ouroboros.claudexor_daemon import CUSTODY_PURPOSE
 
     try:
-        custody = launch_custody.read_custody(drive_root, every_drive=True)
+        # The sweep's, the Update fence's and a candidate's selection: an indexed Windows executor-only launch included
+        custody = launch_custody.read_custody(drive_root, every_drive=True, windows_legacy=True)
         if not custody.readable:
             return ["process_custody_unreadable"]
         spared = pc.spared_daemon_roots(drive_root)  # None: the daemon roots are unknown, nothing is spared
@@ -529,7 +530,8 @@ def _process_blockers(drive_root: pathlib.Path) -> list[str]:
         # row under the same retained purpose; a companion row stays held either way, and only a live
         # fingerprint-matching pid that ``spared_daemon_roots`` named spares, never the scope or purpose alone.
         work = [row for row in custody.rows
-                if str(row.get("purpose") or "").startswith("companion:")
+                if (pc.IS_WINDOWS and id(row) in custody.unknown)
+                or str(row.get("purpose") or "").startswith("companion:")
                 or not (row.get("scope") == "daemon" or row.get("purpose") == CUSTODY_PURPOSE)
                 or spared is None or int(row.get("pid") or 0) not in spared]
         if alive := launch_custody.unsettled_selection(drive_root, work, custody):

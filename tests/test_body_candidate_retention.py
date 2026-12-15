@@ -248,7 +248,7 @@ def test_the_owner_checks_decode_only_rows_their_columns_cannot_answer(tmp_path,
     records = [{"owner_task": owner, "host_pid": pid, "unconfirmed_since": "2026-11-15T00:00:00Z", "record_id": owner}
                for owner, pid in (("kid", 4242), ("other", 4343), ("unrooted", 4444), ("moved", 4545))]
     monkeypatch.setattr(launch_custody, "read_custody", lambda *_a, **_k: SimpleNamespace(
-        records=records, rows=[], blind=False, readable=True))
+        records=records, rows=[], blind=False, readable=True, legacy=None))
     decoded, materialize = [], store.materialize
     monkeypatch.setattr(store, "materialize", lambda tid, *rest: decoded.append(tid) or materialize(tid, *rest))
     asked, capture = [], task_store.capture

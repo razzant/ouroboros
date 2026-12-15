@@ -17,11 +17,12 @@ dedup stay the gate's, inside the body.
 A turn the owner moved to a Project (``moved_text_turn``) takes that work's lifecycle with no
 generic owner-wait capability: its exact pause on the owner and money/authority rails parks the
 SAME id in the queue as the turn's own record (``saved_turn_record``), its waiting transport hears
-the park as soon as that custody is durable (``answer_parked_turn``) while the carrier keeps the
+the park as soon as that custody is durable (``bind_parked_turn``) while the carrier keeps the
 conversation and its slot until its own effects settled (``park_moved_turn``), and a Resume or a
 restart's return runs the saved work in the worker the queue gives it (``carry_saved_turn``),
-which takes the conversation and a slot before any restore or call. Each settlement frame names
-its sender's slot, process, attempt and park, so a late one never touches a newer execution.
+which takes the conversation and a slot before any restore or call. A refused return with a stored
+terminal settles its Host waiter separately; its stamped ``task_done`` releases the row and slot.
+A settlement frame's slot, process, attempt and park guard which row and slot it may release.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ import contextvars
 import copy
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -357,7 +359,7 @@ def handle_presence_turn_initial(evt: dict[str, Any], ctx: Any) -> None:
 
 
 def handle_presence_turn_settled(evt: dict[str, Any], ctx: Any) -> None:
-    """A carrier's turn ended: resolve the Host's waiter, release the lane row and its slot.
+    """Resolve the Host waiter and release the row and slot unless its stamped ``task_done`` follows.
 
     A frame naming its sender (``_frame_identity``) acts on that sender's own execution only: its row
     when RUNNING still binds the same slot, attempt and process, and its slot while that slot is the same
@@ -370,19 +372,43 @@ def handle_presence_turn_settled(evt: dict[str, Any], ctx: Any) -> None:
 
     turn_id = str(evt.get("turn_id") or "")
     registry, execution = _find_execution(turn_id)
-    if execution is not None and registry is not None:
-        error_payload = evt.get("error")
+    named = "worker_id" in evt
+    parked = evt.get("parked")
+    error_payload = evt.get("error")
+    park_exit = None
+    if named and parked:
+        from supervisor.worker_health import HELD_WORDS
+        from supervisor.worker_pool_lifecycle import settling
+
+        with _queue_lock:
+            sender = ctx.WORKERS.get(evt.get("worker_id"))
+            if sender is None or sender.busy_task_id != turn_id or not _same_process(sender, evt.get("pid")):
+                return  # a delayed parked frame cannot settle another Host execution by id
+            binding = getattr(sender, "_presence_park", None)
+            if binding and (binding[:2] != (turn_id, parked) or settling(sender) or sender.reaping):
+                return  # another park, or the exact exit door will supply proof
+            held = row.get(HELD_WORDS) if isinstance(row := ctx.RUNNING.get(turn_id), dict) else None
+            if held and held.carrier is sender and held.words and not sender.proc.is_alive():
+                return  # its Pause waits, held for this dead sender's exit proof: that word's park answers the turn
+            if binding and isinstance(error_payload, dict) and error_payload.get("code") == "presence_turn_parked":
+                if parked == "before_task_start" and evt.get("attempt") != 1:
+                    return
+                park_exit = take_parked_turn_exit(sender, turn_id)
+                sender.busy_task_id = None  # the frame ended this holder; the ticket still owns publication
+    if park_exit is not None:
+        park_exit(ended=True)
+    elif execution is not None and registry is not None:
         if isinstance(error_payload, dict):
             registry.settle_from_frame(execution, error=_error_from_payload(error_payload))
         elif isinstance(evt.get("result"), dict):
             registry.settle_from_frame(execution, result=PresenceTurnResult(**evt["result"]))
         else:
             registry.settle_from_frame(execution, error=PresenceTurnNotStarted("presence turn settled without a result"))
-    named = "worker_id" in evt
+    done_follows = evt.get("task_done_follows") is True
     with _queue_lock:
         current = ctx.RUNNING.get(turn_id)
         if not named:
-            meta = ctx.RUNNING.pop(turn_id, None)
+            meta = current
             wid = meta.get("worker_id") if isinstance(meta, dict) else None
         else:
             wid = evt.get("worker_id")
@@ -390,20 +416,26 @@ def handle_presence_turn_settled(evt: dict[str, Any], ctx: Any) -> None:
             own = (isinstance(current, dict) and not evt.get("parked") and current.get("worker_id") == wid
                    and int(current.get("attempt") or 1) == int(evt.get("attempt") or 1)
                    and (sender is None or _same_process(sender, evt.get("pid"))))
-            meta = ctx.RUNNING.pop(turn_id, None) if own else None
-        slot = ctx.WORKERS.get(wid) if wid is not None else None
-        newer = ctx.RUNNING.get(turn_id)
-        if (slot is not None and slot.busy_task_id == turn_id and not getattr(slot, "reaping", False)
-                and (not named or _same_process(slot, evt.get("pid")))
-                and not (isinstance(newer, dict) and newer.get("worker_id") == wid)):
-            slot.busy_task_id = None
+            meta = current if own else None
+        if not done_follows and park_exit is None:
+            if meta is not None or not named:
+                ctx.RUNNING.pop(turn_id, None)
+            slot = ctx.WORKERS.get(wid) if wid is not None else None
+            newer = ctx.RUNNING.get(turn_id)
+            if (slot is not None and slot.busy_task_id == turn_id and not getattr(slot, "reaping", False)
+                    and (not named or _same_process(slot, evt.get("pid")))
+                    and not (isinstance(newer, dict) and newer.get("worker_id") == wid)):
+                take_parked_turn_exit(slot, turn_id)  # the body's own frame already settled its Host execution
+                slot.busy_task_id = None
     if meta is not None or not named:
-        try:  # the row ended here: a remote Host offers nothing more to this author, whatever its carrier did
+        try:  # a remote Host offers nothing more to this author, whatever its carrier did
             from ouroboros.conversation_lease import close_author_intake
 
             close_author_intake(Path(getattr(ctx, "DRIVE_ROOT", None) or queue.DRIVE_ROOT), turn_id)
         except Exception:
             log.debug("author intake of %s not closed at settlement", turn_id, exc_info=True)
+    if done_follows:  # the ordinary terminal owns both queue publication and peer replies
+        return
     if meta is not None:
         try:
             queue.persist_queue_snapshot(reason="presence_turn_settled")
@@ -424,6 +456,15 @@ def _same_process(slot: Any, pid: Any) -> bool:
         return not is_worker_slot(slot) or int(getattr(slot.proc, "pid", 0) or 0) == int(pid or 0)
     except Exception:
         return False
+
+
+def take_parked_turn_exit(carrier: Any, task_id: str):
+    """Under Q in an exact exit door: take only the park receiver this carrier holds."""
+    binding = getattr(carrier, "_presence_park", None)
+    if binding and binding[0] == task_id:
+        del carrier._presence_park
+        return binding[2]
+    return None
 
 
 def settle_ended_turn(turn_id: str) -> bool:
@@ -691,46 +732,75 @@ def adopt_saved_records(rows: Any, drive_root: Any) -> None:
             log.warning("Presence turn %s: its saved record was not adopted at restore", task.get("id"), exc_info=True)
 
 
-def park_record(task: Mapping[str, Any], drive_root: Any, carried: Any = None) -> dict[str, Any]:
+def park_record(task: Mapping[str, Any], drive_root: Any, carried: Any = None, *, project_hold: bool = True) -> dict[str, Any]:
     """The row a Presence turn's park or restart keeps in the queue: its saved record, else (no complete
-    record) the row it had under a typed hold that never dispatches, so no seed runs wider than admitted."""
+    record) its seed under a typed hold that never dispatches. For an exact park, the park ticket projects
+    that hold after the queue claims it, never while this read is still provisional."""
     record = saved_turn_record(task, drive_root, carried=carried)
     if record is not None:
         return record
     from supervisor.events_budget import hold_budget_row
 
     held = dict(task)
-    hold_budget_row(held, reason="presence_record_unavailable", result_root=Path(drive_root),
+    hold_budget_row(held, reason="presence_record_unavailable", result_root=Path(drive_root) if project_hold else None,
                     detail="the turn's own saved record could not be read; it is held, never run from its seed")
     return held
 
 
-def answer_parked_turn(drive_root: Any, task_id: str) -> None:
-    """The queue now durably keeps this moved turn (its park's snapshot is on disk): the transport waiting on it
-    hears so at once, while its carrier still holds the conversation for its own effects. Versions 1 and 2 take
-    the write-once initial envelope, every other waiter the typed retained answer. Nothing settles, returns
-    capacity or releases here. Never raises."""
-    try:
-        _registry, execution = _find_execution(str(task_id or ""))
-        if execution is None:
-            return
+def bind_parked_turn(drive_root: Any, task_id: str, *, carrier_ended: bool, event_identity: str = ""):
+    """Bind the exact Host execution before transferring the queue row. The certified ticket publishes the reply;
+    its reservation retires after both the reply and the holder's own frame or positive exit proof."""
+    registry, execution = _find_execution(task_id)
+    if registry is None or execution is None or (event_identity and execution.identity
+                                                 and event_identity != execution.identity):
+        return None
+    publishing = published = False
+    lock = threading.Lock()
+
+    def answer(*, ended=False):
+        nonlocal carrier_ended, publishing, published
+        if not ended:
+            with lock:
+                if publishing:
+                    return  # the publisher or Resume already owns this exact reply
+                publishing = True
+            try:
+                publish()
+            except Exception:
+                with lock:
+                    publishing = False
+                raise
+        with lock:
+            carrier_ended |= ended
+            published |= not ended
+            retire = carrier_ended and published
+            if retire:
+                published = False  # one caller takes retirement; do not hold the lock across a Future callback
+        if retire:
+            registry.settle_from_frame(execution)  # both futures already carry the park's own answer
+
+    def publish():
         from ouroboros.presence_recovery import CUSTODY_QUEUED, custody_refusal
         from ouroboros.task_results import load_task_result
 
-        stored = load_task_result(Path(drive_root), str(task_id)) or {}
-        record = stored.get("presence_continuation") if isinstance(stored.get("presence_continuation"), dict) else {}
-        initial = record.get("initial") if isinstance(record.get("initial"), dict) else None
-        if initial is not None:
-            presence = (stored.get("metadata") or {}).get("presence") or {}
-            execution.publish_initial(PresenceTurnResult(
-                outcome=str(initial.get("outcome") or "deferred"), text=str(initial.get("text") or ""),
-                task_id=str(task_id), work_ref=str(initial.get("work_ref") or ""),
-                delivery_reporting_version=int(presence.get("delivery_reporting_version") == 1), status="continuing",
-                continuation_ref=str(task_id), output_ref=str(initial.get("output_ref") or ""),
-                continuation_version=int(record.get("continuation_version") or 1)), return_capacity=False)
-        execution.publish_retained(custody_refusal(stored, str(task_id), CUSTODY_QUEUED))
-    except Exception:
-        log.warning("Parked Presence turn %s: its waiting transport was not answered early", task_id, exc_info=True)
+        try:
+            stored = load_task_result(Path(drive_root), task_id) or {}
+            record = stored.get("presence_continuation") or {}
+            if initial := record.get("initial"):
+                presence = (stored.get("metadata") or {}).get("presence") or {}
+                execution.publish_initial(PresenceTurnResult(
+                    outcome=str(initial.get("outcome") or "deferred"), text=str(initial.get("text") or ""),
+                    task_id=task_id, work_ref=str(initial.get("work_ref") or ""),
+                    delivery_reporting_version=int(presence.get("delivery_reporting_version") == 1),
+                    status="continuing", continuation_ref=task_id, output_ref=str(initial.get("output_ref") or ""),
+                    continuation_version=int(record.get("continuation_version") or 1)), return_capacity=False)
+            retained = custody_refusal(stored, task_id, CUSTODY_QUEUED)
+        except Exception:
+            log.warning("Parked Presence turn %s: its saved envelope is unavailable", task_id, exc_info=True)
+            retained = custody_refusal({}, task_id, CUSTODY_QUEUED)  # the certified queue, not the card, owns this fact
+        execution.publish_retained(retained)
+
+    return answer
 
 
 def _record_yield(root: Path, task: Mapping[str, Any], ctx: Any, lease: Any, event: Any, identity: str) -> None:
@@ -975,9 +1045,10 @@ def carry_saved_turn(task: dict[str, Any], out_q: Any, repo_dir: Any, drive_root
     metadata = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
     identity = _identity(task)
 
-    def settle(error: Exception) -> list:
+    def settle(error: Exception, *, task_done_follows: bool = False) -> list:
         out_q.put({"type": "presence_turn_settled", "turn_id": turn_id, "task_id": turn_id, "physical_id": turn_id,
-                   "result": None, "error": _error_payload(error), **_frame_identity(task, worker_id, error)})
+                   "result": None, "error": _error_payload(error), **_frame_identity(task, worker_id, error),
+                   **({"task_done_follows": True} if task_done_follows else {})})
         return []
 
     # A row that cannot be read raises into ``run_worker_task``: its failure rail and the dead worker's recovery keep
@@ -989,7 +1060,7 @@ def carry_saved_turn(task: dict[str, Any], out_q: Any, repo_dir: Any, drive_root
         return settle(_refused_turn(root, turn_id, stored, "presence_attempt_outcome_unknown"))
     if refused:
         ended = _end_refused_attempt(root, turn_id)
-        settle(_refused_turn(root, turn_id, ended, "presence_attempt_outcome_unknown"))
+        settle(_refused_turn(root, turn_id, ended, "presence_attempt_outcome_unknown"), task_done_follows=True)
         return [{"type": "task_done", "task_id": turn_id, "task_type": "presence", "chat_id": task.get("chat_id"),
                  "_is_direct_chat": True, "status": str(ended.get("status") or ""),
                  "reason_code": str(ended.get("reason_code") or ""), "outcome_axes": ended.get("outcome_axes") or {}}]
@@ -1038,7 +1109,7 @@ def carry_saved_turn(task: dict[str, Any], out_q: Any, repo_dir: Any, drive_root
     return [dict(row) for row in events if isinstance(row, dict) and row.get("type") != "presence_result"]
 
 
-__all__ = ["PRESENCE_RUN_KEY", "FrameExecution", "adopt_saved_records", "answer_parked_turn", "carry_presence_turn",
+__all__ = ["PRESENCE_RUN_KEY", "FrameExecution", "adopt_saved_records", "bind_parked_turn", "carry_presence_turn",
            "carry_saved_turn", "dispatch_presence_turn", "handle_presence_turn_initial",
            "handle_presence_turn_settled", "kept_allowance_lift", "lift_allowance", "lift_live_allowance", "lifted_record",
            "moved_text_turn", "owner_allowance_lift", "owner_resume_decision", "owner_resume_lift", "park_moved_turn",

@@ -252,23 +252,26 @@ def verify_owned_home(*, require_marker: bool = False) -> str:
     return ""
 
 
+def _require_owned_home() -> None:
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    if problem := verify_owned_home():
+        raise ClaudexorUnavailable("foreign_daemon_home", problem)
+
+
 def _write_ownership_marker() -> None:
     """Atomically create missing evidence under the shared JSON publication lock."""
     from ouroboros.config import DATA_DIR
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.utils import update_json_locked, utc_now_iso
 
-    problem = verify_owned_home()
-    if problem:
-        raise ClaudexorUnavailable("foreign_daemon_home", problem)
+    _require_owned_home()
     path = ownership_marker_path()
 
     def create_missing(current: Dict[str, Any]) -> Any:
         # Revalidate inside the lock: another publisher may have claimed the
         # home after the first check. Existing ownership is never rewritten.
-        problem = verify_owned_home()
-        if problem:
-            raise ClaudexorUnavailable("foreign_daemon_home", problem)
+        _require_owned_home()
         if current:
             return None
         return {
@@ -483,8 +486,6 @@ class OwnedClaudexorDaemon:
 
         deadline = getattr(self._attach, "deadline", None)
         if deadline is not None and time.monotonic() >= deadline:
-            # The attaching caller's allowance ended: no request starts after it. The last
-            # probe's facts stand, so the start's typed outcome is the one it already earned.
             return None, "allowance_spent", "the caller's allowance ended before this probe"
         self._silent_listener = False
         if not owned_daemon_provisioned():
@@ -495,9 +496,13 @@ class OwnedClaudexorDaemon:
         except ClaudexorUnavailable as exc:
             return None, "stale", f"{exc.code}: {exc}"
         sink = getattr(self._attach, "sink", None)
-        timeout_sec = self._attach_bound(timeout_sec)
         gateway = ClaudexorGateway(endpoint)
         try:
+            self._check_attach_control()
+            timeout_sec = self._attach_bound(timeout_sec)
+            if timeout_sec == 0:
+                _release(gateway)
+                return None, "allowance_spent", "the caller's allowance ended before this probe"
             handshake = gateway.handshake(**({} if timeout_sec is None else {"timeout_sec": timeout_sec}))
             self._engine_version = gateway.engine_version
             self._proven_engine_version = str(gateway.engine_version or "")
@@ -533,11 +538,7 @@ class OwnedClaudexorDaemon:
             raise
 
     def _attach_bound(self, bound: Optional[float] = None) -> Optional[float]:
-        """The probe's read bound under the attaching caller's clock (``ensure_owned_gateway``):
-        the phase's own bound (``bound`` when the phase names one, as a readiness poll or the
-        re-probe after runtime preparation does; else a passive sweep's short bound, else the
-        gateway's default read bound) clamped to what remains of the caller's allowance,
-        floored so a loopback handshake can complete; outside an attach, the bound as given."""
+        """Clamp the phase's, passive sweep's or gateway's usual probe bound to the caller's remaining allowance."""
         from ouroboros.gateways.claudexor import _READ_TIMEOUT_SEC
 
         if bound is None:
@@ -545,8 +546,8 @@ class OwnedClaudexorDaemon:
         deadline = getattr(self._attach, "deadline", None)
         if deadline is None:
             return bound
-        return max(min(_READ_TIMEOUT_SEC if bound is None else bound, deadline - time.monotonic()),
-                   _ADMISSION_POLL_SEC / 3.0)
+        floor = 0.0 if getattr(self._attach, "forwarded", False) else _ADMISSION_POLL_SEC / 3.0
+        return max(floor, min(_READ_TIMEOUT_SEC if bound is None else bound, deadline - time.monotonic()))
 
     @property
     def engine_version(self) -> str:
@@ -601,8 +602,13 @@ class OwnedClaudexorDaemon:
 
     # -- lifecycle ----------------------------------------------------------
 
+    def _check_attach_control(self) -> None:
+        """Caller or server-side task control, at a preparation boundary outside the manager lock."""
+        if (control := getattr(self._attach, "control", None)) is not None:
+            control()
+
     def _check_start_generation(self, generation: int) -> None:
-        """A Stop retires in-flight callers, never a later explicit start."""
+        """A Stop or deadline retires the caller, never its right to join an already-custodied startup later."""
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
         if self._panic_requested or self._stopping or generation != self._generation:
@@ -610,6 +616,9 @@ class OwnedClaudexorDaemon:
                 "daemon_start_cancelled", "owned daemon startup was cancelled by Stop",
                 status_code=503,
             )
+        if (getattr(self._attach, "forwarded", False) and self._attach.deadline is not None
+                and time.monotonic() >= self._attach.deadline):
+            raise ClaudexorUnavailable("daemon_startup_unknown", "the caller's startup allowance ended", status_code=503)
 
     def _startup_pids(self) -> set[int]:
         """Join only this lifecycle's existing custody; election stays in the engine."""
@@ -633,6 +642,7 @@ class OwnedClaudexorDaemon:
         return pids
 
     def _accept_endpoint(self, endpoint: Any, generation: int) -> Any:
+        self._check_attach_control()
         self._check_start_generation(generation)
         _write_ownership_marker()
         self._remember_stop_targets(endpoint)
@@ -647,6 +657,8 @@ class OwnedClaudexorDaemon:
         with self._lock:
             self._last_error = ""
         self.clear_start_failure_latch(cleared_by="live_daemon_attached")
+        self._check_attach_control()
+        self._check_start_generation(generation)
         return endpoint
 
     def _settle_exited_child(self, *, attaching: bool = False) -> Optional[Dict[str, Any]]:
@@ -724,7 +736,8 @@ class OwnedClaudexorDaemon:
             status_code=503,
         )
 
-    def ensure_running(self, *, startup_wait_sec: Optional[float] = None) -> Any:
+    def ensure_running(self, *, startup_wait_sec: Optional[float] = None, start_source: Any = None,
+                       deadline: Optional[float] = None, startup_control: Any = None) -> Any:
         """Attach or join an installation-owned startup within this caller's wait.
 
         A live child or another manager's custodied daemon survives wait expiry.
@@ -732,19 +745,39 @@ class OwnedClaudexorDaemon:
         Stop retires this manager's current callers before taking its process
         snapshot; a later explicit ensure may start again after Stop completes.
         A live authenticated old engine stays serving while a new pin is staged.
+        A forwarded start carries its task's admission and caller's clock (``worker_starts``). The clock
+        bounds new probes, birth and readiness; it cannot interrupt runtime preparation or in-flight I/O.
         """
+        control = startup_control if startup_control is not None else getattr(start_source, "check_active", None)
+        if deadline is None and control is None:
+            return self._ensure_running(startup_wait_sec, start_source)
+        previous = getattr(self._attach, "deadline", None)
+        forwarded = getattr(self._attach, "forwarded", False)
+        old_control = getattr(self._attach, "control", None)
+        if deadline is not None:
+            self._attach.deadline = deadline if previous is None else min(previous, deadline)
+            self._attach.forwarded = True
+        self._attach.control = control if control is not None else old_control
+        try:
+            return self._ensure_running(startup_wait_sec, start_source)
+        finally:
+            self._attach.deadline, self._attach.forwarded, self._attach.control = previous, forwarded, old_control
+
+    def _ensure_running(self, startup_wait_sec: Optional[float], start_source: Any) -> Any:
         from ouroboros.claudexor_runtime import ClaudexorRuntimeError, get_runtime_manager, release_below
         from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC, ClaudexorUnavailable
+        from ouroboros.worker_starts import ensure_server_engine, server_starts
 
         if attach_home() is not None or run_cap_from_env() is not None:  # attached, or an isolated review
             raise ClaudexorUnavailable("attach_only_engine", "an isolated review never starts or prepares an engine")
         with self._lock:
             generation = self._generation
             self._check_start_generation(generation)
-        problem = verify_owned_home()
-        if problem:
-            raise ClaudexorUnavailable("foreign_daemon_home", problem)
+        self._check_attach_control()
+        self._check_start_generation(generation)
+        _require_owned_home()
         endpoint, state, detail = self._classify_liveness()
+        self._check_attach_control()
         self._check_start_generation(generation)
         runtime_manager = get_runtime_manager()
         if endpoint is not None:
@@ -754,10 +787,15 @@ class OwnedClaudexorDaemon:
                 return self._accept_endpoint(endpoint, generation)  # the pin's build, or a newer one: no lower pin
         elif self._startup_pids():
             return self._wait_for_start(generation, startup_wait_sec)
+        elif server_starts():  # a gated Windows worker's strict Job ends all it starts: its server starts it (#5361)
+            return self._wait_for_start(generation, ensure_server_engine(
+                _SPAWN_WAIT_SEC if startup_wait_sec is None else startup_wait_sec, self._attach))
         else:
             self._refuse_latched_spawn()  # before preparation: the refusal is immediate
         if state == "foreign_daemon" and detail:
             log.warning("owned-daemon startup leaves the foreign responder untouched: %s", detail)
+        self._check_attach_control()
+        self._check_start_generation(generation)
         try:
             selected = served_runtime.select_daemon_runtime(runtime_manager, cold_start=endpoint is None)
         except ClaudexorRuntimeError as exc:
@@ -766,25 +804,24 @@ class OwnedClaudexorDaemon:
                 log.warning("managed runtime ensure failed while the owned daemon remains live: %s", exc)
                 return self._accept_endpoint(endpoint, generation)
             raise ClaudexorUnavailable(exc.code, str(exc)) from exc
+        self._check_attach_control()
         self._check_start_generation(generation)
         if endpoint is not None:
             return self._accept_endpoint(endpoint, generation)
         # Preparation may take much longer than a concurrent startup. Re-read
         # both owners before spawning; engine writer election closes the remaining
         # first-launch race between independent Python processes.
-        problem = verify_owned_home()
-        if problem:
-            raise ClaudexorUnavailable("foreign_daemon_home", problem)
+        _require_owned_home()
         endpoint = self._alive_endpoint(timeout_sec=SHORT_POLL_TIMEOUT_SEC)
         self._check_start_generation(generation)
         if endpoint is not None:
             return self._accept_endpoint(endpoint, generation)
         if not self._startup_pids():
             self._refuse_latched_spawn()  # a peer's failure may have latched during preparation
-            self._spawn(selected, generation)
+            self._spawn(selected, generation, start_source)
         return self._wait_for_start(generation, startup_wait_sec)
 
-    def _spawn(self, selected: Any, generation: int) -> None:
+    def _spawn(self, selected: Any, generation: int, start_source: Any = None) -> None:
         """Publish our own startup of the selected runtime through the existing marker and process custody."""
         config_dir = owned_config_dir()
         config_dir.mkdir(parents=True, exist_ok=True)
@@ -818,6 +855,7 @@ class OwnedClaudexorDaemon:
                     purpose=CUSTODY_PURPOSE,
                     scope="daemon",
                     on_spawn=self._publish_child,
+                    start_source=start_source,
                     env=env,
                     stdin=subprocess.DEVNULL,
                     stdout=sink,
@@ -844,6 +882,7 @@ class OwnedClaudexorDaemon:
         if caller is not None and caller < deadline:
             deadline, wait = caller, max(0.0, caller - started)
         while True:
+            self._check_attach_control()
             self._check_start_generation(generation)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -854,6 +893,7 @@ class OwnedClaudexorDaemon:
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 time.sleep(min(_SPAWN_POLL_SEC, remaining))
+        self._check_attach_control()
         self._check_start_generation(generation)
         pids = self._startup_pids()
         detail = self._startup_diagnostic(pids)
@@ -935,25 +975,19 @@ class OwnedClaudexorDaemon:
             proc = self._proc
         if proc is None:
             return False
-        if proc.poll() is not None:
-            with self._lock:
-                if self._proc is proc:
-                    self._proc = None
-                    self._startup_attempt = {}
-            return False
-        from ouroboros.platform_layer import kill_process_tree
+        if not (exited := proc.poll() is not None):
+            from ouroboros.platform_layer import kill_process_tree
 
-        kill_process_tree(proc)
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            log.warning("owned daemon child %s stop is unconfirmed; handle retained", proc.pid)
-            return False
+            kill_process_tree(proc)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                log.warning("owned daemon child %s stop is unconfirmed; handle retained", proc.pid)
+                return False
         with self._lock:
             if self._proc is proc:
-                self._proc = None
-                self._startup_attempt = {}
-        return True
+                self._proc, self._startup_attempt = None, {}
+        return not exited
 
     def reconcile_rotation(self, gateway: Any) -> None:
         """D28 as reconciliation (B3): default the MISSING limit-action
@@ -1365,13 +1399,9 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
     its open gateway comes back to this thread, so START never classifies by a second one
     (27.10: that second, five-second handshake failed every review seat of a live, busy
     daemon). A silent listener keeps its typed custody (``daemon_not_answering`` with
-    ``observation_reason=observation_read_timeout``); a START caller with no explicit wait
-    retries it within ITS OWN logical allowance (``_caller_allowance``), which no handshake
-    resets and which bounds EVERY probe and wait of the start: each probe's read (its phase's
-    bound clamped to the remainder, the re-probe after runtime preparation included; no probe
-    starts after the allowance), the readiness wait, the backoff (re-checked before another
-    probe) and the admission window below. Runtime preparation itself is not a probe and is
-    not clamped. A passive sweep (``admission_wait_sec=0``) bounds
+    ``observation_reason=observation_read_timeout``). The caller's allowance bounds new
+    probes, readiness, backoff and admission, never resetting on retries. Runtime preparation
+    is not interrupted. A passive sweep (``admission_wait_sec=0``) bounds
     its probe by ``SHORT_POLL_TIMEOUT_SEC`` and never retries. ADMISSION (``recovery_only``)
     is re-polled on the same gateway under ``admission_wait_sec``, expiring into the typed
     refusal the 503 produces (D28). ``startup_wait_sec`` narrows the readiness wait as before.
@@ -1384,6 +1414,7 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
 
     from ouroboros.delegate_recovery import owner_restart_in_progress
     from ouroboros.config import DATA_DIR
+    from ouroboros.worker_starts import server_starts
     if owner_restart_in_progress(DATA_DIR):
         raise ClaudexorUnavailable("owner_restart", "The owning generation is restarting.")
 
@@ -1392,8 +1423,10 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
     daemon = get_owned_daemon()
     home = attach_home()
     sweep = admission_wait_sec is not None and wait <= 0
-    allowance = _caller_allowance() if admission_wait_sec is None and home is None else None
-    deadline = None if allowance is None else time.monotonic() + max(0.0, allowance)
+    forwarded = home is None and server_starts()
+    started = time.monotonic()
+    allowance = _caller_allowance() if home is None and (forwarded or admission_wait_sec is None) else None
+    deadline = None if allowance is None else started + max(0.0, allowance)
     gateway = body = None
     if home is not None:  # attach-only: no start, no runtime pin, no ownership claim
         gateway = ClaudexorGateway(attached_endpoint(home))
@@ -1408,13 +1441,14 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
         proven = False
         if attach is not None:  # the probe, the readiness wait and the admission poll all end at ``deadline``
             attach.sink, attach.bound, attach.deadline = fresh, (SHORT_POLL_TIMEOUT_SEC if sweep else None), deadline
+            attach.forwarded = forwarded
         try:
             endpoint = (daemon.ensure_running() if startup_wait_sec is None
                         else daemon.ensure_running(startup_wait_sec=startup_wait_sec))
             proven = True
         except ClaudexorUnavailable as exc:
             unanswered = exc.code in ("daemon_not_answering", "daemon_starting")
-            if deadline is None or not unanswered or time.monotonic() >= deadline:
+            if admission_wait_sec is not None or deadline is None or not unanswered or time.monotonic() >= deadline:
                 raise
             time.sleep(min(_ADMISSION_POLL_SEC, max(0.0, deadline - time.monotonic())))
             if time.monotonic() >= deadline:
@@ -1423,6 +1457,7 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
         finally:
             if attach is not None:
                 attach.sink = attach.bound = attach.deadline = None
+                attach.forwarded = False
             for extra, _body in (fresh[:-1] if proven else fresh):
                 _release(extra)
         if fresh:
@@ -1430,7 +1465,11 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
         else:  # a replaced probe proved nothing this caller can reuse: handshake once, as before
             gateway = ClaudexorGateway(endpoint)
             try:
-                body = gateway.handshake(timeout_sec=max(wait, SHORT_POLL_TIMEOUT_SEC))
+                remaining = deadline - time.monotonic() if forwarded and deadline is not None else None
+                if remaining is not None and remaining <= 0:
+                    raise ClaudexorUnavailable("daemon_startup_unknown", "the caller's startup allowance ended", status_code=503)
+                bound = max(wait, SHORT_POLL_TIMEOUT_SEC)
+                body = gateway.handshake(timeout_sec=bound if remaining is None else min(bound, remaining))
             except Exception:
                 gateway.close()
                 raise
@@ -1451,19 +1490,19 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
             if remaining <= 0:
                 raise _expired()
             time.sleep(min(_ADMISSION_POLL_SEC, remaining))
-            # The WHOLE window is usable (each read's bound reaches the window's end, the last one
-            # floored so a loopback handshake can complete) and no read starts after it; a transport
-            # failure inside the window's last read is expiry, mid-window propagates.
+            # Legacy attaches floor this poll for loopback; a forwarded caller keeps its own clock.
             remaining = admission - time.monotonic()
             if remaining <= 0:
                 raise _expired()
             try:
                 body = gateway.handshake(
-                    timeout_sec=max(remaining, _ADMISSION_POLL_SEC / 3.0))
+                    timeout_sec=remaining if forwarded else max(remaining, _ADMISSION_POLL_SEC / 3.0))
             except ClaudexorUnavailable:
                 if admission - time.monotonic() <= 0:
                     raise _expired() from None
                 raise
+        if forwarded and deadline is not None and time.monotonic() >= deadline:
+            raise ClaudexorUnavailable("daemon_startup_unknown", "the caller's startup allowance ended", status_code=503)
     except Exception:
         gateway.close()
         raise
