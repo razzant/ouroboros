@@ -59,7 +59,9 @@ def test_shutdown_task_cleanup_args_never_reports_crash_storm():
 
 def test_managed_update_restart_preserves_pending_queue(monkeypatch, tmp_path):
     import server
+    from tests._workspace_git import restart_checkout
 
+    repo = restart_checkout(tmp_path, monkeypatch)
     worker_calls = []
     state = {"owner_chat_id": 0}
     ctx = SimpleNamespace(
@@ -71,7 +73,7 @@ def test_managed_update_restart_preserves_pending_queue(monkeypatch, tmp_path):
         # The evolution restart-receipt check reads pending_restart_verify.json
         # from ctx.DRIVE_ROOT before any restart proceeds.
         DRIVE_ROOT=tmp_path,
-        REPO_DIR=tmp_path,
+        REPO_DIR=repo,
     )
     monkeypatch.setattr(
         server,

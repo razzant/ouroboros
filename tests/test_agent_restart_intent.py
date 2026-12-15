@@ -1358,7 +1358,9 @@ def test_update_lock_open_failure_releases_only_restart_before_effects(runtime, 
     from ouroboros.server_liveness import drain_worker_events
     from ouroboros.task_results import write_task_result
     from supervisor import git_ops, worker_chat_lane
+    from tests._workspace_git import restart_checkout
 
+    runtime.host.REPO_DIR = runtime.ctx.repo_dir = restart_checkout(runtime.root, monkeypatch)
     intent = accept(runtime)
     queued = enqueue(runtime, "after-failed-restart")
     _, delivered = worker(runtime, monkeypatch)
@@ -1431,7 +1433,9 @@ def test_update_lock_open_failure_releases_only_restart_before_effects(runtime, 
 def test_unknown_restart_effects_keep_independent_work_held(runtime, monkeypatch, phase):
     from ouroboros.task_results import write_task_result
     from supervisor import git_ops
+    from tests._workspace_git import restart_checkout
 
+    runtime.host.REPO_DIR = runtime.ctx.repo_dir = restart_checkout(runtime.root, monkeypatch)
     intent = accept(runtime)
     queued = enqueue(runtime, "after-unknown-restart")
     _, delivered = worker(runtime, monkeypatch)

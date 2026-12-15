@@ -54,6 +54,15 @@ def git_repository(destination: Path, *, unborn: bool = False, identity: bool = 
     return clone(world(key, build), destination)
 
 
+def restart_checkout(tmp_path: Path, monkeypatch) -> Path:
+    """Give the restart context and the supervisor's independent checkout check the same real HEAD."""
+    from supervisor import git_ops
+
+    repo = git_repository(tmp_path / "restart-repo")
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
+    return repo
+
+
 def _subcommand(args):
     """The git subcommand of ``args``: the first word that is no option (``-c``/``-C`` take a value)."""
     words = iter(args)
