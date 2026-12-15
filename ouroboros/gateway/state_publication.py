@@ -141,9 +141,9 @@ def _failure(exc: BaseException) -> Tuple[str, str]:
     return ("unavailable", type(exc).__name__)
 
 
-def _queue_revision() -> Tuple[Any, ...]:
+def _queue_revision(folder_waits: Optional[dict] = None) -> Tuple[Any, ...]:
     """The queue's revision, the live ids, each RUNNING row's model activity, sent attempt context, lead, tier receipt
-    and start step (``turn_phase``, #2862: in-memory facts the documents omit), and the admission reservations (id and
+    and Preparing phase/reason (in-memory facts the documents omit), and the admission reservations (id and
     token: one withholds an expired park's Close offer, and its arrival or release moves no document). A work's Standard
     retry is its stored row's, which the store revision covers. Read without Q: ``list()``/``dict()`` copy a dict or
     list whole."""
@@ -154,9 +154,13 @@ def _queue_revision() -> Tuple[Any, ...]:
     running = []
     for task_id, meta in list(queue.RUNNING.items()):
         meta = meta if isinstance(meta, dict) else {}
+        attempt = meta.get("attempt")
+        wait = dict(meta.get("_placement_folder_wait") or {})
+        if folder_waits is not None and wait:
+            folder_waits[str(task_id), attempt] = wait
         live = [(meta.get("active_llm_call") or {}).get("model_activity"), *(meta.get(key) for key in (
-            "context_attempt", "lead", "_lead_request_id", "processing_last"))]
-        running.append((str(task_id), meta.get("attempt"), json.dumps(live, sort_keys=True, default=str),
+            "context_attempt", "lead", "_lead_request_id", "processing_last")), wait]
+        running.append((str(task_id), attempt, json.dumps(live, sort_keys=True, default=str),
                         str(meta.get("turn_phase") or "")))
     reserved = tuple(sorted((str(tid), str(token)) for tid, token in dict(queue.ADMISSION_RESERVATIONS).items()))
     return (queue_revision(), tuple(pending), tuple(running), reserved)
@@ -309,7 +313,8 @@ def checkout_identities(builtin_dir: Any) -> Tuple[Any, Any]:
 
 
 def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bool]] = None,
-          builtin_dir: Any = None, checkout: Optional[Tuple[Any, Any]] = None, authors: Any = None) -> Tuple[Any, ...]:
+          builtin_dir: Any = None, checkout: Optional[Tuple[Any, Any]] = None, authors: Any = None,
+          folder_waits: Optional[dict] = None) -> Tuple[Any, ...]:
     """The revision of everything the body reads (module docstring), read before the production; ``checkout`` and
     ``authors`` are a refresh's observations (``checkout_identities``, ``live_presence_roots``), read here if absent."""
     from ouroboros.cancel_intents import _intents_path_read
@@ -319,7 +324,7 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
     every = sorted({str(drive_root), *map(str, roots)})
     direct_rows, complete = direct if direct is not None else _direct_turns_source()
     return (
-        ("queue", _queue_revision()),
+        ("queue", _queue_revision(folder_waits)),
         ("stores", tuple((root, _store_revision(root)) for root in every)),
         ("usage", tuple((root, _usage_revision(root)) for root in every)),
         ("dialogue", _dialogue_revision(str(drive_root))),
@@ -387,10 +392,8 @@ class Publisher:
 
     def refresh(self, produce: Callable[..., Dict[str, Any]], *, tasks_ready: bool = False,
                 supervisor_failed: bool = False, builtin_dir: Any = None) -> Publication:
-        """Probe, then reuse the held publication or produce a new one (the executor job). The direct turns, the
-        checkouts and the live Presence authors are observed once: the key and the production
-        (``produce(direct, checkout, authors)``) carry the same observation, so a gap the body explains by an author
-        is one the key moves past when that author ends."""
+        """On the executor, probe and reuse or produce. Both key and body share one observation of direct turns,
+        checkout identities, Presence authors and live folder waits (including their absence)."""
         from ouroboros.conversation_lease import live_presence_roots
 
         with self._lock:
@@ -398,8 +401,9 @@ class Publisher:
         panic_queue = _panic_queue_state(self.drive_root, tasks_ready)
         direct, checkout = _direct_turns_source(), checkout_identities(builtin_dir)
         authors = live_presence_roots(self.drive_root)
+        folder_waits: dict = {}
         key = (*probe(self.drive_root, held.roots if held else frozenset(), direct=direct, checkout=checkout,
-                      authors=authors),
+                      authors=authors, folder_waits=folder_waits),
                ("panic_recovery_ready", panic_queue), ("supervisor_start", tasks_ready, supervisor_failed))
         if (held is not None and held.key == key and held.settings_revision == settings_revision
                 and held.covers_clock(time.time())):
@@ -409,7 +413,7 @@ class Publisher:
 
             if held.member_run_activity == current_activities(self.drive_root, held.member_run_activity):
                 return held
-        produced = produce(direct, checkout, authors)
+        produced = produce(direct, checkout, authors, folder_waits)
         bindings = produced.pop("task_bindings") or {}
         if produced.get("census_reusable") is False:  # a census read failed or stayed unconfirmed: never reused (#4788)
             key = (*key, ("census", _unprovable()))

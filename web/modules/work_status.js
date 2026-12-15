@@ -247,7 +247,8 @@ const COUNTED_REASONS = {
 // Closed hold labels (gateway/work_status.py _SHARED_CODE_TEXTS); first asks by code. Keep the literal JSON for parity.
 const SHARED_HOLD_LABELS = {
     "project_admission": ["Waiting for Project verification", "Waiting for task scope verification",
-        "Waiting: previous run unconfirmed", "Held: original Project not recorded", "Ending: its outcome is being recorded"],
+        "Waiting: previous run unconfirmed", "Held: original Project not recorded", "Ending: its outcome is being recorded",
+        "Waiting for the Project folder"],
     "peer_answer": ["Waiting for the linked Ouroboros's answer"]
 };
 

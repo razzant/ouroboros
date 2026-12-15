@@ -545,6 +545,7 @@ class BackgroundConsciousness:
         return min(self._next_wake_at, max(basis[2], self._booted_at) + self.floor)
 
     def _launch(self, now: float, chat_id: int, window: Dict[str, Any]) -> str:
+        from ouroboros import display_projections
         from ouroboros.usage_admission import TARIFF_READING
         from supervisor import workers
 
@@ -579,7 +580,7 @@ class BackgroundConsciousness:
         # Only the facts that live in this process travel with the admission.
         from supervisor.queue import live_consciousness_roots
 
-        persisted = self._read_state()
+        persisted = display_projections.owner_clock_state(self._drive_root, self._read_state)
         preparation = {
             "boundary": persisted.get(OBSERVATION_STATE_KEY), "since": self._observation_bootstrap_since,
             "now": now, "reason": reason, "level": level, "repo_dir": str(self._repo_dir),

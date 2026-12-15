@@ -416,10 +416,21 @@ def test_restore_of_old_execution_scope_readmits_committed_move(host, tmp_path, 
     folder = tmp_path / "destination"
     folder.mkdir()
     create_project(host.root, "room", working_dir=str(folder))
+    real_publish, attempted = queue.persist_queue_snapshot, []
+
+    def failed_placement(**kwargs):
+        if kwargs.get("reason") == "project_placement":
+            assert not queue._queue_lock._is_owned()
+            attempted.append(True)
+            raise OSError("failed placement projection")
+        return real_publish(**kwargs)
+
+    monkeypatch.setattr(queue, "persist_queue_snapshot", failed_placement)
     move_task_to_project(host.root, "one", "room", origin=ORIGIN,
                          basis=placement_basis(host.root, "one", "room"),
                          running=workers.RUNNING, pending=host.pending)
-    queue.QUEUE_SNAPSHOT_PATH.write_bytes(saved)
+    assert attempted == [True] and queue.QUEUE_SNAPSHOT_PATH.read_bytes() == saved
+    assert project_binding_for_task(host.root, "one")["project_id"] == "room"
     host.pending.clear()
     reads, real = [], sw._records  # the copy records: whether a read held Q
     monkeypatch.setattr(sw, "_records", lambda *a, **kw: reads.append(queue._queue_lock._is_owned()) or real(*a, **kw))
@@ -433,6 +444,256 @@ def test_restore_of_old_execution_scope_readmits_committed_move(host, tmp_path, 
     assert sent[0]["workspace_root"] == str(folder) and sent[0]["project_id"] == "room"
     # Restore and the passes read no copy record under Q: the chooser once off Q, the launch's readmission as before.
     assert reads == [False, True]
+
+
+@pytest.mark.parametrize("reopen_failure", [False, True])
+def test_preparing_turn_moves_before_carrier_ownership(runtime, tmp_path, monkeypatch, reopen_failure):
+    from ouroboros import projects_registry as registry
+    from supervisor import conversation_lane, queue
+
+    root, _repo, workers = runtime
+    folder = tmp_path / "destination"
+    folder.mkdir()
+    room = create_project(root, "room", working_dir=str(folder))
+    if reopen_failure:
+        update_project(root, room["id"], closed={"at": "2026-01-01T00:00:00Z", "by": "owner", "note": "older"})
+        real_save = registry._save
+
+        def fail_reopen(drive, data, *, cell=None):
+            if cell is None and any(row["id"] == room["id"] and "closed" not in row for row in data["projects"]):
+                raise OSError("reopen write failed after bind")
+            return real_save(drive, data, cell=cell)
+
+        monkeypatch.setattr(registry, "_save", fail_reopen)
+    task = {"id": "one", "type": "task", "chat_id": 1, "text": "owner input", "_project_scope_none": True}
+    with queue._queue_lock:
+        seed = conversation_lane.admit_turn(task, chat_id=1, standalone_host=True)
+    assert seed["worker_id"] is None
+    moved = place(root, "one", room["id"], workers)
+    out = []
+    with queue._queue_lock:
+        assert conversation_lane.hand_to_carrier(seed, SimpleNamespace(wid=9, in_q=SimpleNamespace(put=out.append)))
+    [dispatched] = out
+    assert dispatched["text"] == task["text"] and dispatched["id"] == "one"
+    assert (dispatched["project_id"], dispatched["chat_id"]) == (room["id"], room["chat_id"])
+    assert dispatched["workspace_root"] == str(folder) and dispatched["workspace_mode"] == "external"
+    assert dispatched["placement_applied_at"] == moved["binding"]["bound_at"] and "_project_scope_none" not in dispatched
+    assert ("closed" in get_project(root, room["id"])) == reopen_failure
+
+
+@pytest.mark.parametrize("interleaving", ["created_during_bind", "replaced_during_folder_read", "folder_during_touch"])
+@pytest.mark.parametrize("executor", ["carrier", "inline"])
+def test_placement_rechecks_the_preparing_row_at_real_handoff(runtime, tmp_path, monkeypatch, interleaving, executor):
+    from ouroboros import project_placement as placement, projects_registry as registry
+    from supervisor import conversation_lane as lane, inline_carrier, queue
+
+    root, _repo, workers = runtime
+    folder, explicit = tmp_path / "destination", tmp_path / "explicit"
+    folder.mkdir()
+    explicit.mkdir()
+    current = folder
+    room = create_project(root, "room", working_dir=str(folder))
+    packets, latest = [], []
+
+    def admit(text, owned_resource=False):
+        task = {"id": "one", "type": "task", "chat_id": 1, "text": text, "_project_scope_none": True,
+                "workspace_root": str(explicit), "workspace_mode": "external", "task_contract": {"objective": text},
+                "metadata": {"resource_intent": {"kind": "explicit_resource"} if owned_resource else {"kind": "room_default"}}}
+        with queue._queue_lock:
+            meta = lane.admit_turn(task, chat_id=1, standalone_host=True)
+        return meta
+
+    def replace_seed():
+        latest.append(admit("current seed", owned_resource=interleaving == "replaced_during_folder_read"))
+        with queue._queue_lock:
+            assert not lane.hand_to_carrier(latest[0], SimpleNamespace(wid=9, in_q=SimpleNamespace(put=packets.append)))
+
+    if interleaving == "created_during_bind":
+        bind = registry.bind_task_to_project
+
+        def during_bind(*args, **kwargs):
+            replace_seed()
+            return bind(*args, **kwargs)
+
+        monkeypatch.setattr(registry, "bind_task_to_project", during_bind)
+    elif interleaving == "folder_during_touch":
+        current = tmp_path / "current-destination"
+        current.mkdir()
+        touch = registry.touch_project
+
+        def after_binding(*args, **kwargs):
+            # The binding has committed, but _place has not returned its earlier Project row.
+            assert project_binding_for_task(root, "one")["project_id"] == room["id"]
+            replace_seed()
+            update_project(root, room["id"], working_dir=str(current))
+            return touch(*args, **kwargs)
+
+        monkeypatch.setattr(registry, "touch_project", after_binding)
+    else:
+        admit("obsolete seed")
+        prepare = placement._prepare_moved_turn
+
+        def during_folder_read(*args, **kwargs):
+            if not latest:
+                replace_seed()
+            return prepare(*args, **kwargs)
+
+        monkeypatch.setattr(placement, "_prepare_moved_turn", during_folder_read)
+    moved = place(root, "one", room["id"], workers)
+    [meta] = latest
+    assert not packets
+    if executor == "carrier":
+        with queue._queue_lock:
+            assert lane.hand_to_carrier(meta, SimpleNamespace(wid=9, in_q=SimpleNamespace(put=packets.append)))
+    else:
+        monkeypatch.setattr(workers, "get_event_q", lambda *a, **kw: None)
+        monkeypatch.setattr(inline_carrier, "_disclose", lambda *a: None)
+        monkeypatch.setattr("supervisor.worker_process.run_worker_task", lambda _agent, task, **kw: packets.append(task))
+        with queue._queue_lock:
+            slot = inline_carrier.start_inline_turn(meta, executor=inline_carrier.EXECUTOR_INLINE_DEGRADED,
+                                                    reason="no_carrier", agent=SimpleNamespace())
+        slot.proc.join(5)
+        assert not slot.proc.is_alive()
+    [sent] = packets
+    workspace = {"root": str(explicit if interleaving == "replaced_during_folder_read" else current), "mode": "external"}
+    assert sent["text"] == "current seed" and (sent["project_id"], sent["chat_id"]) == (room["id"], room["chat_id"])
+    assert sent["task_contract"]["workspace"] == workspace
+    assert (sent["workspace_root"], sent["workspace_mode"]) == (workspace["root"], workspace["mode"])
+    assert sent["placement_applied_at"] == sent["metadata"]["placement_applied_at"] == moved["binding"]["bound_at"]
+    assert sent["_project_admission"]["project"]["working_dir"] == str(current)
+
+
+def test_preparing_placement_retries_after_destination_temporarily_disappears(runtime, tmp_path, monkeypatch):
+    from ouroboros import project_placement as placement, projects_registry as registry
+    from ouroboros.gateway.state import _chat_activities_snapshot_safe
+    from ouroboros.gateway.work_status import classify_member
+    from supervisor import conversation_lane as lane, queue
+
+    root, _repo, workers = runtime
+    monkeypatch.setattr(queue, "RUNNING", workers.RUNNING)  # init_queue_refs: census and lane share this row
+    folder, offline = tmp_path / "destination", tmp_path / "offline"
+    folder.mkdir()
+    room = create_project(root, "room", working_dir=str(folder))
+    bind = registry.bind_task_to_project
+
+    def bind_then_lose_folder(*args, **kwargs):
+        result = bind(*args, **kwargs)
+        folder.rename(offline)  # real validation after the durable move now meets a missing folder
+        return result
+
+    monkeypatch.setattr(registry, "bind_task_to_project", bind_then_lose_folder)
+    clock, jobs, packets, writes, probes = [10.0], [], [], [], []
+    monkeypatch.setattr(placement, "monotonic", lambda: clock[0], raising=False)
+    monkeypatch.setattr(placement, "submit_project_write", lambda job, **_kw: jobs.append(job) or True)
+    monkeypatch.setattr(queue, "persist_queue_snapshot", lambda **kw: writes.append(kw["reason"]) or True)
+    monkeypatch.setattr(queue, "publish_queue_snapshot", queue.persist_queue_snapshot)
+    carriers = [SimpleNamespace(wid=wid, busy_task_id=None, in_q=SimpleNamespace(put=packets.append)) for wid in (9, 10)]
+    monkeypatch.setattr(lane, "ready_idle_carrier", lambda **_kw: next(c for c in carriers if c.busy_task_id is None))
+    prepare = placement._prepare_moved_turn
+
+    def probe(*args):
+        probes.append(args[1]["id"])
+        return prepare(*args)
+
+    monkeypatch.setattr(placement, "_prepare_moved_turn", probe)
+    with queue._queue_lock:
+        meta = lane.admit_turn({"id": "one", "type": "task", "chat_id": 1, "text": "owner input",
+                               "task_contract": {"objective": "owner input"}, "_project_scope_none": True},
+                               chat_id=1)
+
+    moved = place(root, "one", room["id"], workers)
+    assert moved["status"] == "delivered" and not folder.exists()
+    binding = project_binding_for_task(root, "one")
+    assert binding["project_id"] == room["id"] and meta["task"]["chat_id"] == 1
+    assert meta["_placement_retry"] == binding["bound_at"]
+
+    def activity():
+        bindings = {"one": {"project_id": binding["project_id"], "chat_id": binding["project_chat_id"]}}
+        rows = _chat_activities_snapshot_safe(root, bindings, question_details=False)
+        return next(row for row in rows if row["activity_id"] == "one")
+
+    def tick():
+        assert lane.publish_awaiting_rows() is True
+        with queue._queue_lock:
+            return lane.dispatch_awaiting_turns()
+
+    row = activity()
+    assert row["chat_id"] == room["chat_id"] and row["phase"] == "preparing"
+    assert row["project_admission_hold"]["reason"] == "project_folder_unavailable"
+    status = classify_member(row)
+    assert (status["activity"], status["release"], status["reasons"][0]["code"]) == ("waiting", "self", "project_admission")
+    assert "folder" in status["reasons"][0]["text"]
+
+    lane.dispatch_admitted_turn(meta)
+    assert "_unpublished" not in meta and not packets and tick() == 0  # first publication but no carrier put
+    with queue._queue_lock:
+        lane.admit_turn({"id": "next", "type": "task", "chat_id": 1, "text": "independent Main input"}, chat_id=1)
+    assert tick() == 1
+    [next_turn] = packets
+    assert next_turn["id"] == "next" and next_turn["text"] == "independent Main input"
+    assert meta["worker_id"] is None and not jobs and probes == ["one"]
+
+    writes_before_retry = list(writes)
+    clock[0] += placement._PREPARING_RETRY_SEC
+    assert tick() == tick() == 0  # a queued probe is single-flight even when multiple ticks are already due
+    assert len(jobs) == 1
+    jobs.pop()()
+    assert tick() == tick() == 0 and not jobs
+    assert writes == writes_before_retry and probes == ["one", "one"]
+    assert activity()["project_admission_hold"] == row["project_admission_hold"]
+
+    offline.rename(folder)
+    clock[0] += placement._PREPARING_RETRY_SEC
+    assert tick() == 0 and len(jobs) == 1
+    jobs.pop()()
+    assert len(packets) == 1 and "_placement_retry" not in meta
+    assert "project_admission_hold" not in activity()
+    assert project_binding_for_task(root, "one") == binding  # the retry only updates the carrier, never binds again
+
+    assert tick() == 1 and tick() == 0
+    _, sent = packets  # no second put and no further probes after the original id was readmitted
+    assert not jobs and probes == ["one", "one", "one"]
+    workspace = {"root": str(folder.resolve()), "mode": "external"}
+    assert (sent["id"], sent["text"], sent["project_id"], sent["chat_id"]) == ("one", "owner input", "room", room["chat_id"])
+    assert sent["task_contract"]["workspace"] == workspace
+    assert (sent["workspace_root"], sent["workspace_mode"]) == (workspace["root"], workspace["mode"])
+    assert sent["placement_applied_at"] == sent["metadata"]["placement_applied_at"] == binding["bound_at"]
+
+
+def test_repeated_conversion_of_placed_preparing_turn_never_rearms_folder_retry(runtime, tmp_path, monkeypatch):
+    from ouroboros.gateway.projects import api_project_from_task
+    from supervisor import conversation_lane as lane, queue
+    from tests.conversation_carrier_support import dispatched_tasks, install_lane_spare
+    from tests.test_project_lease_ui_conversion import _request
+
+    root, _, workers = runtime
+    folder, offline = tmp_path / "destination", tmp_path / "offline"
+    folder.mkdir()
+    room = create_project(root, "room", working_dir=str(folder))
+    monkeypatch.setattr(workers, "WORKERS", {})
+    spare = install_lane_spare(workers)
+    with queue._queue_lock:
+        meta = lane.admit_turn({"id": "repeat-placement", "type": "task", "text": "owner input", "chat_id": 1,
+                               "task_contract": {"objective": "owner input"}}, chat_id=1, standalone_host=True)
+
+    def convert():
+        response = asyncio.run(api_project_from_task(_request(root, {"task_id": "repeat-placement", "id": room["id"]})))
+        assert response.status_code == 200, response.body
+        return json.loads(response.body)["binding"]
+
+    first = convert()
+    admitted = copy.deepcopy(meta["task"])
+    assert admitted["placement_applied_at"] == first["bound_at"] and not spare.in_q
+    folder.rename(offline)
+    assert convert() == first  # the repeated owner request uses exactly the original stamp
+    assert meta["task"] == admitted and "_placement_retry" not in meta
+    offline.rename(folder)
+    lane.dispatch_admitted_turn(meta)
+    lane.dispatch_admitted_turn(meta)
+    [sent] = dispatched_tasks(spare)
+    assert sent["id"] == admitted["id"] and sent["_phase_generation"] == meta["phase_generation"]
+    for key in ("project_id", "chat_id", "_project_admission", "placement_applied_at", "workspace_root", "task_contract"):
+        assert sent[key] == admitted[key]
 
 
 def test_a_lane_wait_names_only_work_holding_the_folder_now_never_a_row_a_walk_picked(tmp_path, monkeypatch):

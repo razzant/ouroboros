@@ -98,7 +98,7 @@ def bind_body_lifespan(drive_root: Any, stop_event: Any, *, collection_ready=Non
 
 def _reconcile_cold_custody(drive_root: Any, stop_event: Any = None, *, saved=()) -> set[str]:
     """Current identities only; requests remain discoverable without an event."""
-    from ouroboros.sleep_custody import carrier_receipt, reconcile
+    from ouroboros.sleep_custody import carrier_keeps_custody, reconcile
     from supervisor import queue
     from supervisor.active_activity import get_direct_activity_registry
 
@@ -110,7 +110,7 @@ def _reconcile_cold_custody(drive_root: Any, stop_event: Any = None, *, saved=()
         root = getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None) or drive_root
         direct.append({"id": activity.activity_id, "project_id": activity.project_id,
                        "budget_drive_root": str(root)})
-    return reconcile(queue, direct=[*direct, *(task for task in saved if carrier_receipt(task))],
+    return reconcile(queue, direct=[*direct, *(task for task in saved if carrier_keeps_custody(task))],
                      stop_requested=lambda: _stop_requested(stop_event))
 
 

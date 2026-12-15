@@ -134,20 +134,22 @@ def _process_owner() -> Dict[str, Any]:
 
 COPY_LANE, ADMISSION_LANE = "workspace-preparation", "workspace-preparation-validation"
 VALIDATION_LANE = ADMISSION_LANE  # the admission lane's historical name (existing folders validate there)
+PROJECT_WRITE_LANE = "project-placement"
 # The resolver of these surfaces only validates an existing folder and reads its
 # Git HEAD (``_resolve_subagent_constraint``): no copy, no shared worktree lock.
 _VALIDATION_SURFACES = frozenset({"external_workspace"})
 
 
 class PreparationGeneration:
-    """One supervisor generation's admission owner: two FIFO lanes, one daemon thread each at a time.
+    """One generation's FIFO lanes, one daemon thread each at a time.
 
     The copy lane keeps every surface that may copy or create a write root in
     acceptance order; the admission lane runs only steps that copy nothing (an
     existing folder's validation, a readonly child, every claim's final
     admission step, launch marks, warm Resumes), so none of them waits behind
-    another task's copy, and their storage writes are serialized in one place. A
-    claim's later cleanup joins its own lane, after its job. ``submit`` never
+    another task's copy or Project registry writer. The Project lane also
+    keeps placement receipts off the worker-event drain. A claim's later
+    cleanup joins its own lane, after its job. ``submit`` never
     waits: it appends and starts the lane's thread when none runs; the thread
     drains in order and exits when the lane is empty. Closing never joins: a
     running copy keeps its custody until it returns.
@@ -161,7 +163,7 @@ class PreparationGeneration:
         self._pauses = 0  # process-ending stops under way, each its own (``pause_admission``)
         self._lock = threading.Lock()
         self._idle = threading.Condition(self._lock)
-        self._jobs = {lane: collections.deque() for lane in (COPY_LANE, VALIDATION_LANE)}
+        self._jobs = {lane: collections.deque() for lane in (COPY_LANE, VALIDATION_LANE, PROJECT_WRITE_LANE)}
         self._threads: Dict[str, Optional[threading.Thread]] = dict.fromkeys(self._jobs)
 
     def closed(self) -> bool:

@@ -270,6 +270,13 @@ def awaiting_turns() -> List[Dict[str, Any]]:
     return sorted(rows, key=lambda meta: float(meta.get("started_at") or 0.0))
 
 
+def _placement_waiting(meta: Dict[str, Any]) -> bool:
+    """Under Q: a Preparing turn whose binding or execution tuple cannot be handed off yet."""
+    from ouroboros.project_placement import placement_blocked
+
+    return bool(meta.get("_placement_retry") or placement_blocked(_pool().DRIVE_ROOT, meta["task"]))
+
+
 _STOPS_READ: Dict[str, Any] = {"identity": None, "read": ({}, [])}
 
 
@@ -311,22 +318,30 @@ def publish_awaiting_rows() -> bool | None:
     """Outside Q: publish the lane rows awaiting their first carrier.
 
     Only True clears their marks. False means a failed write; None preserves a prior queue or names no queue.
-    The capture covers rows collected before the barrier, never a row admitted meanwhile.
+    A moved crash retry publishes its readmitted tuple, not the obsolete tuple its dead actor held.
+    The capture covers rows collected before the barrier, never a newer placement or row admitted meanwhile.
     """
+    from ouroboros.project_placement import applied_placement, submit_preparing_placement_retry
     from supervisor import queue
 
     with _queue_lock:
-        pending = [meta for meta in _pool().RUNNING.values() if conversation_row(meta) and meta.get("_unpublished")]
+        pending = [(meta, applied_placement(meta["task"])) for meta in _pool().RUNNING.values()
+                   if conversation_row(meta) and meta.get("_unpublished")
+                   and (int(meta.get("attempt") or 1) == 1 or not _placement_waiting(meta))]
+        moved = [meta for meta in _pool().RUNNING.values() if meta.get("_placement_retry")]
+    for meta in moved:
+        submit_preparing_placement_retry(_pool().DRIVE_ROOT, _pool().RUNNING, meta)
     if not pending:
         return True
     published = queue.publish_queue_snapshot(reason="conversation_turn_admitted")
     if published is not True:
         log.warning("Conversation turns %s have no confirmed queue publication: no carrier holds them",
-                    [str(meta["task"].get("id") or "") for meta in pending])
+                    [str(meta["task"].get("id") or "") for meta, _ in pending])
         return published
     with _queue_lock:
-        for meta in pending:
-            meta.pop("_unpublished", None)
+        for meta, stamp in pending:
+            if applied_placement(meta["task"]) == stamp:
+                meta.pop("_unpublished", None)
     return True
 
 
@@ -360,6 +375,8 @@ def dispatch_admitted_turn(meta: Dict[str, Any]) -> None:
             _pool().RUNNING.pop(task_id)
             mark_dirty_locked("conversation_turn_unpublished")
             raise ConversationAdmissionUnconfirmed()
+        if _placement_waiting(meta):
+            return  # still Preparing: this actor has not entered a carrier or the inline fallback
         slot = ready_idle_carrier(for_owner=owner_turn(meta["task"]))
         if slot is not None and hand_to_carrier(meta, slot):
             return
@@ -452,7 +469,7 @@ def _awaiting_row(task: Dict[str, Any], *, attempt: int, client_message_id: Any,
             "fresh_identity": bool(fresh_identity), "phase_generation": uuid.uuid4().hex}
 
 
-def readmit_after_crash(task: Dict[str, Any], prior: Dict[str, Any]) -> Dict[str, Any]:
+def readmit_after_crash(task: Dict[str, Any], prior: Dict[str, Any], *, placement: dict | None = None) -> Dict[str, Any]:
     """Under Q: a dead carrier's retry (the same id, its next attempt, saved work attached) returns to the lane.
 
     Never PENDING: the conversation's recovery is independent of the project pool's capacity and crash
@@ -460,7 +477,8 @@ def readmit_after_crash(task: Dict[str, Any], prior: Dict[str, Any]) -> Dict[str
     published by the caller outside Q (``dispatch_admitted_turn``: a ready idle carrier takes it then, the
     disclosed degraded executor on a physical fact, otherwise the lane's reconcile hands it the next carrier,
     the dead slot's replacement among them). Until that barrier lands the retry is visibly unstarted, held
-    from every carrier, as an admission's (``admit_turn``).
+    from every carrier, as an admission's (``admit_turn``). An unapplied move, read ahead by the reaper, additionally
+    holds that Preparing row for the same off-Q readmission as a moved first turn.
     """
     from supervisor.queue_publication import mark_dirty_locked
 
@@ -471,6 +489,8 @@ def readmit_after_crash(task: Dict[str, Any], prior: Dict[str, Any]) -> Dict[str
     meta = _awaiting_row(task, attempt=int(task.get("_attempt") or 1), client_message_id=prior.get("client_message_id"),
                          reply_expected=prior.get("reply_expected"), fresh_identity=prior.get("fresh_identity"))
     meta["_unpublished"] = True
+    if placement:
+        meta["_placement_retry"] = placement["bound_at"]
     _pool().RUNNING[str(task["id"])] = meta
     mark_dirty_locked("conversation_turn_retried")
     return meta
@@ -567,6 +587,8 @@ def hand_to_carrier(meta: Dict[str, Any], slot: Any) -> bool:
     from supervisor import queue
 
     task = meta["task"]
+    if _placement_waiting(meta):
+        return False
     dispatched = dict(task)
     # Attempt and worker slot can both be reused by a supported Resume.  A
     # buffered phase frame from the previous physical dispatch must not claim
@@ -608,12 +630,13 @@ def dispatch_awaiting_turns() -> int:
     held = _held_by_a_stop(waiting) | _unpublished(waiting)
     moved = 0
     for meta in waiting:  # a wake waiting for the spare never holds up the owner's turn behind it
-        if str(meta["task"].get("id") or "") in held:
+        if str(meta["task"].get("id") or "") in held or _placement_waiting(meta):
             continue
         slot = ready_idle_carrier(for_owner=owner_turn(meta["task"]))
         if slot is not None and hand_to_carrier(meta, slot):
             moved += 1
-    waiting = [meta for meta in awaiting_turns() if str(meta["task"].get("id") or "") not in held]
+    waiting = [meta for meta in awaiting_turns() if str(meta["task"].get("id") or "") not in held
+               and not _placement_waiting(meta)]
     if waiting and not any(w.booting and w.busy_task_id is None for w in lane_carriers()):
         reason = refused_carrier_reason()
         if reason:
@@ -663,7 +686,7 @@ def reconcile_conversation_lane() -> None:
         idle = [w for w in carriers if w.busy_task_id is None and worker_ready(w) and not w.retiring]
         booting = [w for w in carriers if w.busy_task_id is None and w.booting and not w.retiring]
         # The reserved spare, plus one carrier per turn still waiting: admitted, or returned and dispatchable.
-        wanted = 1 + len(awaiting_turns()) + _RETURNS_WAITING[0]
+        wanted = 1 + sum(not _placement_waiting(meta) for meta in awaiting_turns()) + _RETURNS_WAITING[0]
         missing = max(0, wanted - len(idle) - len(booting))
         if len(idle) > 1:
             # Ask every idle carrier: a resident with late duties is not the spare. Only

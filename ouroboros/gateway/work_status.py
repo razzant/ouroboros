@@ -40,6 +40,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional
 from ouroboros.model_sleep import SLEEP_CLAUSES, named_tasks, sleep_text, sleep_wake
 from ouroboros.pause_notices import AUTHORITY_WAIT_TEXTS
 from ouroboros.project_admission import ENDING_LABEL, HOLD_LABELS
+from ouroboros.project_placement import PROJECT_FOLDER_WAIT_LABEL
 from ouroboros.work_stop import STOP_TEXT, activity_stop_view, control_identity, door_holders, last_resume, writer_wait
 
 ACTIVITY_ORDER = ("working", "queued", "waiting", "paused", "unknown")
@@ -859,7 +860,8 @@ ACTIVITY_CHIP_KEYS = {"working": "task.chip.working", "finalizing": "task.chip.f
 # Sentences several of which share one catalogue code in the window (a Project hold's labels,
 # ``project_admission.project_hold_fact``; a peer without a name): told apart by their exact text.
 _SHARED_CODE_TEXTS = {"project_admission": ("Waiting for Project verification", "Waiting for task scope verification",
-                                            *HOLD_LABELS.values(), ENDING_LABEL), "peer_answer": (PEER_ANSWER,)}
+                                            *HOLD_LABELS.values(), ENDING_LABEL, PROJECT_FOLDER_WAIT_LABEL),
+                      "peer_answer": (PEER_ANSWER,)}
 
 
 def _clause_parts(wake: Mapping[str, Any]) -> Any:

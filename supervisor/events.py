@@ -301,6 +301,7 @@ from supervisor.events_evolution_done import (  # noqa: E402, F401 -- intentiona
     _handle_evolution_task_done,
 )
 from supervisor.events_project_routing import (  # noqa: E402, F401 -- intentional public re-exports
+    _dispatch_ensure_project_scope,
     _emit_routing_receipt,
     _handle_ensure_project_scope,
     _handle_project_digest,
@@ -455,7 +456,7 @@ EVENT_HANDLERS = {
     # pairing this closes.
     "schedule_subagent": _handle_schedule_task,
     "promote_chat_to_task": _handle_promote_chat_to_task,
-    "ensure_project_scope": _handle_ensure_project_scope,
+    "ensure_project_scope": _dispatch_ensure_project_scope,
     "steer_task": _handle_steer_task,
     "project_digest": _handle_project_digest,
     "cancel_task": _handle_cancel_task,
