@@ -671,7 +671,7 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
     // The room's Model, first in the row. Its endpoint answers the room's own choice, so it scopes and checks itself.
     const modelEl = row && saveChatModel ? byId('model-mode') : null;
     const model = modelEl ? createModelControl({ el: modelEl, row, projectId, chatId, save: saveChatModel,
-        openSettings: () => openSettings('accounts'), ...shared, ...modelDeps }) : null;
+        openSettings: () => openSettings('accounts'), openAutoSettings: () => openSettings('models/auto'), ...shared, ...modelDeps }) : null;
     const controls = [model, subagents, context, effort].filter(Boolean);
     for (const control of controls) capsules.push(control.capsule);
     // One capsule is open at a time.

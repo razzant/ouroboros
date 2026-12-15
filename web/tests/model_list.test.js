@@ -535,3 +535,37 @@ test('a connected computer\'s source leads a work in the sheet: its models, its 
     const main = html.slice(html.indexOf('data-row="main"'), html.indexOf('role="row"', html.indexOf('data-row="main"')));
     assert.match(main, /Follows Settings › Models · gpt-6-remote · <span class="computer-mark" data-computer="vps">[\s\S]*build-box/);
 });
+
+test('Auto stands first where Auto is on: it follows Main like Main\'s row, and a pinned scope is told Auto does not apply', () => {
+    const auto = { enabled: true, facts: 'Luna decides: Terra / Sol / Astra' };
+    const opened = [];
+    const m = mountList({ auto: () => auto, onAutoSettings: () => opened.push('auto') });
+    const first = m.grid.querySelectorAll('.chat-model-row')[0];
+    assert.equal(first.dataset.row, 'auto');
+    assert.equal(first.getAttribute('aria-selected'), 'true', 'a scope following Main is on Auto');
+    assert.match(first.textContent, /Auto/);
+    assert.match(first.textContent, /Luna decides: Terra \/ Sol \/ Astra/);
+    assert.equal(m.grid.querySelectorAll('.chat-model-auto-hint').length, 0);
+    m.press('auto');
+    assert.deepEqual(m.said.routes, [null], 'choosing Auto follows Main, as Main\'s row does');
+    // A pinned scope: Auto is not selected and the one-line hint says why.
+    m.state.follows = false;
+    m.list.paint();
+    assert.equal(m.row('auto').getAttribute('aria-selected'), 'false');
+    assert.match(m.grid.querySelectorAll('.chat-model-auto-hint')[0].textContent, /Auto does not apply/);
+    // Off: the row says so and opens Settings › Models › Auto in Main, choosing nothing.
+    auto.enabled = false;
+    m.list.paint();
+    assert.match(m.row('auto').textContent, /Auto \(off\)/);
+    assert.equal(m.grid.querySelectorAll('.chat-model-auto-hint').length, 0);
+    m.press('auto');
+    assert.deepEqual([m.said.routes, opened], [[null], ['auto']]);
+    m.list.destroy();
+});
+
+test('no Auto row where Auto is not read, and none in a list without Main\'s row', () => {
+    const unread = mountList({ auto: () => null });
+    assert.equal(unread.row('auto'), null);
+    const card = mountList({ mainRow: false, auto: () => ({ enabled: true, facts: '' }) });
+    assert.equal(card.row('auto'), null);
+});

@@ -53,6 +53,32 @@ export function bubbleWords(text, role, { markdown = false, systemType = '', sou
     return { rendered, rich, shown, skillReview, unparsed };
 }
 
+/** Puts `· model` (`· Auto · model` where Auto chose it) after the time of an Ouroboros answer whose row names the model that wrote it (`reply_model`: what that
+ *  very reply named, ouroboros/reply_model.py). A row without one says nothing; a progress note never has one. */
+export function markReplyModel(bubble, row, { role = '', isProgress = false } = {}) {
+    const model = role === 'assistant' && !isProgress && typeof row?.reply_model === 'string' ? row.reply_model.trim() : '';
+    const time = model ? bubble?.querySelector('.msg-time') : null;
+    if (!time || time.querySelector('.msg-model')) return false;
+    const doc = time.ownerDocument || document;
+    const dot = doc.createElement('span');
+    dot.className = 'msg-time-sep';
+    dot.setAttribute('aria-hidden', 'true');
+    dot.textContent = '·';
+    const name = doc.createElement('bdi');
+    name.className = 'msg-model';
+    // A reply Auto chose the model for says so (`reply_basis: "auto"`, CLIENT_CONTRACT basis `auto`), and tells its room's
+    // composer which model Auto chose last (composer_model.js: the capsule's Auto · model).
+    const auto = row?.reply_basis === 'auto';
+    name.textContent = auto ? `${tr('model.reply.auto', 'Auto')} · ${model}` : model;
+    if (auto) name.dataset.basis = 'auto';
+    time.append(dot, name);
+    if (auto) {
+        const View = doc.defaultView?.CustomEvent || globalThis.CustomEvent;
+        if (typeof View === 'function') bubble.dispatchEvent?.(new View('ouro:auto-reply', { bubbles: true, detail: { model, ts: String(row?.ts || '') } }));
+    }
+    return true;
+}
+
 /**
  * One room's text bubbles. `chatMedia` is the room's media owner (chat_media.js: a row's attachments, its Copy and the
  * room's hold on what a row's action opens), `replies` its replies (chat_reply.js) and `feed` its column of rows;
@@ -158,6 +184,7 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
         if (projectRow ? !(isMain && ['project_handoff', 'project_started'].includes(systemType))
             : role === 'assistant' && projectId !== ownProjectId) decorateProjectRow(bubble, { ...meta, ...opts, role,
             fold: projectRow && role === 'assistant', addedAt: ts });
+        markReplyModel(bubble, opts.reply, { role, isProgress });  // last: a Project's ending redraws its time line
         syncSavedProjectContext(bubble, opts.originProjected, opts.originId);
         if (skillReview) wireSkillReviewDisclosure(bubble, { onDomWrite, own: dispose => chatMedia.own(dispose, bubble) });
         if (isHistoryWrite(opts)) recordRevision(bubble, opts, false);
@@ -252,7 +279,8 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
         const origin = syncSavedProjectContext(node, opts.originProjected, opts.originId);
         // A completion copy drawn before its answer's row was known (a legacy copy has no delivery id) learns it here.
         const named = openAnswerAt(node, opts.projectRowAddress);
-        return revised || adopted || quoted || origin || named;
+        const modelled = markReplyModel(node, opts.reply, { role, isProgress });
+        return revised || adopted || quoted || origin || named || modelled;
     };
     return draw;
 }

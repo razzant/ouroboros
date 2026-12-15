@@ -520,6 +520,10 @@ export const HAND_WRITTEN = [
     // Supervisor, their Local flags and the three maps of per-role choices are the checker's keys.
     { id: 'models:main', keys: ['OUROBOROS_MODEL', 'USE_LOCAL_MAIN'], page: 'models', name: 'Main model',
         meta: 'Leads your chats and tasks.', aliases: ['Main', 'Model Routing'], writer: 'checker' },
+    // Auto in Main (settings_auto_route.js): one setting of a switch and its routes, on a page of its own.
+    { id: 'models:auto', keys: ['OUROBOROS_AUTO_ROUTE'], page: 'models', name: 'Auto in Main',
+        meta: 'Chooses a model for each new request in Main. A model you choose yourself comes first.',
+        aliases: ['Auto model', 'Auto route', 'Evaluator', 'Simple model', 'Routine model', 'Complex model'], writer: 'autoRoute' },
     { id: 'models:fallbacks', keys: ['OUROBOROS_MODEL_FALLBACKS', 'USE_LOCAL_FALLBACK'], page: 'models', name: 'Fallback models',
         meta: 'Ouroboros tries these in order. A wait starts only when none of them answers.',
         aliases: ['Fallback', 'Add fallback', 'If Main cannot answer'], writer: 'generic' },

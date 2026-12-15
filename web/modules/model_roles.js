@@ -29,7 +29,7 @@ import { engineConnectionRows, readRemoteEngines } from './settings_engine_conne
 import { MAC_NAME, mainFallbackWords } from './computers.js';
 import { modelChooserHtml, bindModelChoosers, updateModelChooser } from './model_chooser.js';
 import { SHELL_ICONS } from './page_icons.js';
-import { MAP_KEYS, MODEL_CONTEXT_KEY, bindWindowField, fallbackBody, fallbackEntries, followerOptions, inheritTargetOf, modelRoleLocal,
+import { AUTO_ROUTE_FIELDS, MAP_KEYS, MODEL_CONTEXT_KEY, autoKeySource, autoRouteOf, autoSourceGroups, autoSourceProblem, bindWindowField, fallbackBody, fallbackEntries, followerOptions, inheritTargetOf, modelRoleLocal,
     localFallbackValue, modelRoleMap, modelRoleOption, modelRoleRow, modelRoleRows, modelRoleTarget, modelRoleValue, moveRoleOptions,
     markChosenTiers, modelRolesDraft, modelWindowDraft, retainedTierOf, roleBody, roleBreaksFollow, roleSummaryWords,
     safetyChain, tickLocal, usesLocalSuffix, LOCAL_FALLBACK_ONLY_KEY } from './model_role_values.js';
@@ -73,9 +73,11 @@ export const MAIN_FOLLOW_NOTE = 'Running work that follows Main switches at its 
  *  "Composer owner controls"); `tierStore` holds a key model's own endpoints, asked for a role's page alone, and
  *  `askUltrafast` is the question before Main's draft takes Ultrafast, which only Main's page offers. A host that
  *  supplies the sources and the general catalog (setup's draft discovery) reads them again with
- *  `readHostCatalog({ sources, catalog })` when a row's Read again finds one of them failed. */
+ *  `readHostCatalog({ sources, catalog })` when a row's Read again finds one of them failed. `accounts: false`: a host
+ *  that stores a route alone (Auto in Main) offers no account to pin; `autoSources`: which of its
+ *  routes this editor holds, offering that route's sources alone (autoSourceGroups); '' for every other host. */
 export function createModelRolesEditor({ hostId, store = claudexorStatus,
-    doc = () => document, onChange = () => {}, catalogFetch = fetchJson, supportsScopes, legacyCatalog = () => modelCatalog.catalog(), readApiCatalog = null, apiCatalogAllowed = () => true, showContext = true, mainNote = false, only = null,
+    doc = () => document, onChange = () => {}, catalogFetch = fetchJson, supportsScopes, legacyCatalog = () => modelCatalog.catalog(), readApiCatalog = null, apiCatalogAllowed = () => true, showContext = true, accounts: pinsAccounts = true, autoSources = '', mainNote = false, only = null,
     tierStore = modelCatalog, askUltrafast = confirmMainUltrafast, localSlot = () => false, readHostCatalog = null, responseHold = null, onOptionsMoved = () => {} } = {}) {
     const getDoc = typeof doc === 'function' ? doc : () => doc;
     let slots = [];
@@ -181,7 +183,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     const heldOption = (row, field) => modelRoleOption(row, rows, field, localSlot, retained);
     const tierOf = (row) => row.processing_preference || retainedTierOf(row, rows, retained, localSlot);  // as a Save keeps it
     const heldLocal = (row) => modelRoleLocal(row, rows, localSlot, inheritedRow(row));
-    const hasAccount = row => !heldLocal(row) && isSubscriptionSource(effectiveSource(row));
+    const hasAccount = row => pinsAccounts && !heldLocal(row) && isSubscriptionSource(effectiveSource(row));
     const savedAccount = row => heldLocal(row) || hasAccount(row) ? row.account : '';  // a local toggle keeps a dormant choice
     // The revision of the API connection the row's route sends to, as this page read it ('' none, null not named).
     const sourceRevision = (row, { model, local } = responseBinding(row)) => revisionIn(settings, { model, use_local: local });
@@ -190,6 +192,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         return selected ? modelRoleValue(selected) : '';
     }
     function sourceId(row) { const source = effectiveSource(row); return source.startsWith('subscription:') ? source.slice(13) : ''; }
+    const sourceDeclared = (source) => (sources?.read_state === 'ok' ? descriptors().some((entry) => `subscription:${entry.id}` === source) : null);
     // ``{engine, source}`` of a row on a named remote engine (its pins are that engine's accounts), else null.
     function remoteOf(row, selected = row.source) {
         const [kind, engine, source] = String(selected || '').split(':');
@@ -200,6 +203,8 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     }
     // Where a remote row's requests go and what that means, said under the row itself (docs/DESIGN.md §3).
     function remoteNote(row) {
+        if (autoSources) return !row.model || keyNote(row) ? '' : autoSourceProblem(autoSources, row.source, sourceDeclared(row.source))
+            || (autoKeySource(autoSources, row.source) ? 'Every judged request is paid from this key. Answers stay on subscriptions.' : '');
         const remote = remoteOf(row);
         if (!remote) return '';
         const entry = remoteEngines.find((item) => item?.name === remote.engine);
@@ -216,7 +221,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     // only widens the list, it never rewrites the owner's assignment. A computer's engine is offered to Main alone (the
     // server refuses it for any other role, `remote_route_role_invalid`); another role's saved one stays, said.
     function sourceGroupsFor(row, facts = {}) {
-        return modelSourceGroups({ sources: descriptors(), sourceDescriptors: sources?.sourceDescriptors,
+        return (autoSources ? (args) => autoSourceGroups(autoSources, args) : modelSourceGroups)({ sources: descriptors(), choice: sourceChoice(row.source), saved: Boolean(row.savedRouteValue), chosen: Boolean(row.sourceChosen || row.model || row.savedRouteValue), sourceDescriptors: sources?.sourceDescriptors,
             providers: apiProviders, connections, providerProfiles, current: row.source,
             inheritLabel: `Uses ${inheritName(row)}`, offerInherit: Boolean(only) && !['main', 'fallback'].includes(row.slot.slot),
             remoteEngines: row.slot.slot === 'main' ? remoteEngines : [], ...facts });
@@ -763,7 +768,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 changed(row.slot.slot); updateCatalogViews(); void refreshRow(row);
             });
             node.querySelector('[data-model-role-source]').addEventListener('change', (event) => {
-                const followers = following([row]); row.source = sourceFromChoice(event.target.value); row.model = ''; row.routeValue = ''; row.account = ''; row.context = 0;
+                const followers = following([row]); row.source = sourceFromChoice(event.target.value); row.sourceChosen = true; row.model = ''; row.routeValue = ''; row.account = ''; row.context = 0;
                 followers(); changed(row.slot.slot, true); render();
                 host()?.querySelector(`[data-model-role="${row.id}"] [data-model-role-model]`)?.focus();
             });
@@ -1010,7 +1015,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         },
         refreshResponseBindings: updateCatalogViews,
         retainedTier: () => retained && { tier: retained.tier, launch: retained.launch },  // the kept old tier shown, or null
-        collect,
+        collect, sourceDeclared, modelListed: () => rows.every((row) => (catalogs.get(catalogKey(row))?.current?.items || []).some((item) => catalogEntryIdentity(item).source === row.source && catalogEntryIdentity(item).model === row.model.trim())),
         validateAll,
         /** The one role of `only` as its Save writes it, its refusals, the slot a deployment fixes, its `localLane` (localFallbackValue);
          *  `processing` its own tier, `tier` the one it shows (a kept old tier fills it), `tierChosen` a pick, Default too. */
@@ -1099,7 +1104,7 @@ export async function writeModelKeys(id, body, fresh, { ask, unless = [], held =
 }
 
 // What a Save says (PINS section 5, an editor's line): when it applies, a refusal, another device's change.
-function saveWords(outcome, saved = 'Saved') {
+export function saveWords(outcome, saved = 'Saved') {
     if (outcome.state === 'unchanged') return { text: 'Nothing to save.', tone: 'muted' };
     const line = outcomeLine({ id: 'models', keys: [], control: { kind: 'custom' } }, { ...outcome, old: undefined, withheld: 'structure' });
     const words = line ? { text: line.note ? `${line.text}. ${line.note}` : line.text, tone: line.tone, details: line.details } : { text: 'Saved', tone: 'ok' };
@@ -1120,6 +1125,7 @@ function mountModels(container, { path, ctx }) {
     const door = (row) => settingsRow(row).replace('data-setting-door', `data-setting-door data-entry-id="${row.id.split(':')[1]}"`);
     // How images reach a model stands right under the model that describes them: two rows, one writer each.
     const roles = doors.map((row) => door(row) + (row.id === 'models:vision' ? settingsRow(IMAGES) : '')).join('');
+    doors.push({ ...wordsOf('models:auto'), control: { kind: 'door', to: 'models/auto' } });  // not a role: its own card under Main
     const plain = rowsOf('models', { fold: false }).filter((row) => row !== IMAGES).map((row) => settingsRow(row, { custom })).join('');
     // The catalogue a model sheet already holds: its descriptors brand the routes they name, and no read of its
     // own starts for a mark (the home's Models door reads the same held list, settings_home.js).
@@ -1141,6 +1147,7 @@ function mountModels(container, { path, ctx }) {
             <p class="settings-card-note">${escapeHtml(MAIN_FOLLOW_NOTE)}</p>
             ${mainMemoryDisclosure}
         </section>
+        <section class="ui-card settings-card"><div class="settings-rows">${settingsRow(doors.at(-1))}</div></section>
         <section class="ui-card settings-card" data-setting-row="models:fallbacks">
             <div class="settings-card-head"><h3 class="settings-card-title">Fallback models</h3>
                 <span class="ui-result" data-entry-result role="status" aria-live="polite"></span>
@@ -1261,6 +1268,9 @@ function mountModels(container, { path, ctx }) {
             say(`models:${slot}`, words.name, words.follows);
             warn(`models:${slot}`, keyWords(settings[slots[slot]?.settingKey], local(slot)));
         }
+        const auto = autoRouteOf(settings);
+        say('models:auto', auto.enabled ? 'On' : 'Off');
+        warn('models:auto', auto.enabled ? AUTO_ROUTE_FIELDS.map((field) => keyWords(auto[field], false)).find(Boolean) : '');
         say('models:websearch', Object.fromEntries(SEARCH_SOURCES)[settings.OUROBOROS_WEBSEARCH_BACKEND || 'auto'] || String(settings.OUROBOROS_WEBSEARCH_BACKEND));
         say('models:context', CONTEXT_WORDS[String(settings.OUROBOROS_CONTEXT_MODE || '').toLowerCase()] || String(settings.OUROBOROS_CONTEXT_MODE || ''));
         // The fold's rows are drawn once their values are read.
@@ -1328,7 +1338,7 @@ const ROUTE_FIELDS = [['value', (slot) => slot.settingKey], ['local', (slot) => 
 const boundRoute = (settings, slot) => ({ value: String(settings[slot.settingKey] ?? ''),
     local: truthy(settings[`USE_LOCAL_${slot.slot.toUpperCase()}`]), account: String(modelRoleMap(settings[MODEL_ACCOUNTS_KEY])[slot.slot] || '') });
 
-const SAVE_ROW = `<div class="ui-action-row"><button type="button" class="btn btn-save" data-editor-save>Save</button>
+export const SAVE_ROW = `<div class="ui-action-row"><button type="button" class="btn btn-save" data-editor-save>Save</button>
     <button type="button" class="btn btn-default" data-editor-discard hidden>Discard changes</button>
     <span class="ui-result" data-editor-result role="status" aria-live="polite"></span></div>`;
 let hosts = 0;
