@@ -157,7 +157,9 @@ export function createCapsule({
         settleTimer = 0;
         state.collapsing = false;
         releaseWidths();
-        if (!state.destroyed) onSettled();
+        if (state.destroyed) return;
+        onSettled();                 // the closed row refits before the room reads its height
+        onLayout();
     }
     const onBodyTransitionEnd = (event) => {
         if (event.target !== body || event.propertyName !== 'max-width') return;
@@ -197,8 +199,8 @@ export function createCapsule({
         preview = '';
         if (hint && open) { sayHint(); hint.show(); } else hint?.hide();
         if (open && focus) focusTarget()?.focus({ preventScroll: true });
-        onLayout();
-        if (!open && !collapses) settled();
+        if (open) onLayout();
+        else if (!collapses) settled();
         morph?.play(open);
     }
     // Closed at once, a running collapse included: the other capsule is opening and measures this one.

@@ -79,7 +79,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
     const owner = () => decision() || {};
     const pill = document.createElement('button');
     pill.type = 'button';
-    pill.className = 'chat-question-nav';
+    pill.className = 'chat-question-nav ui-hit-area';
     pill.hidden = true;
     pill.innerHTML = `${GLYPH}<span class="chat-question-nav-count"></span><span class="chat-question-nav-word"></span>${ARROW}`;
     toolbar?.append(pill);

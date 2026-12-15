@@ -293,7 +293,7 @@
     --sidebar-min-width: 270px;
     /* The widest sidebar column (style.css adds --nav-rail-extra for the docked box; panel_widths.js reads this). */
     --sidebar-max-width: 560px;
-    /* A docked room holds the fully folded composer, a question count and Latest's reserved end on one line. */
+    /* A docked room holds the folded composer and a question count on one line; Latest floats above the narrow line. */
     --room-min-width: 320px;
     /* A wide room's reading column (DESIGN "A wide room reads in one column"): px like the type, so a line keeps its
        characters; 960 keeps the left voice's 760px measure, its 80 %. */

@@ -2545,7 +2545,7 @@ export function createChatInstance({
 
     function updateMessagesPadding(preserveStickiness = true) {
         // Off screen, keep the last nonzero reserves.
-        if (leaving || !page.getClientRects().length) return false;
+        if (leaving || !page.getClientRects().length) return;
         // Stage only changed CSS properties; then apply the measurements in one timeline transaction.
         const changes = [];
         const setProperty = (name, value, el = page) => el.style.getPropertyValue(name) !== value && (changes.push([el, name, value]), true);
@@ -2553,7 +2553,7 @@ export function createChatInstance({
         let chromeMoved = false;
         if (pageHeader) {
             // The bar's own height: what floats under it hangs there, and the transcript clears it.
-            const bar = Math.ceil(pageHeader.offsetHeight || 0);
+            const bar = pageHeader.offsetHeight;
             setProperty('--chat-header-bar', `${bar}px`);
             setProperty('--chat-header-reserve', `${Math.max(56, bar)}px`);
         }
@@ -2571,11 +2571,11 @@ export function createChatInstance({
         // give the lane back at their inline end, keeping the bar's edges (style.css "A wide room reads in one column").
         const laneMoved = setProperty('--chat-feed-lane', `${messagesDiv.offsetWidth - messagesDiv.clientWidth}px`, focusPanel || page);
         placeRoomEdges(pageHeader, inputArea);  // a room's edges end at its capsules (page_header.js)
-        if (changes.length || shortMoved) {
-            const write = () => { for (const [el, name, value] of changes) el.style.setProperty(name, value); };
-            const apply = () => preserveStickiness ? withStableViewport(write) : write();
+        if (changes.length || shortMoved && composer) {
+            const write = () => { for (const [el, name, value] of changes) el.style.setProperty(name, value); if (laneMoved) composer?.fit(); };
+            const apply = preserveStickiness ? () => withStableViewport(write) : write;
             if ((chromeMoved || shortMoved) && composer) composer.remeasureInput(apply);
-            else if (changes.length) apply();
+            else apply();
         }
         if (laneMoved && !reading.settled) requestAnimationFrame(reflowViewport);  // a box no ResizeObserver hears
         updateScrollButton();
