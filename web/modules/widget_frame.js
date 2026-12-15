@@ -272,6 +272,7 @@ export function moduleResizeScript(frameFloor, maxHeight, borderReserve,
             const goesOn = (excess, inner) => excess >= echoed
                 && (!carried || excess <= echoed * inner / asked.window + 1);
             let confirming = null;
+            let movingEcho = false;
             // The height the parent last named (namedFrame), and the one a fit named, measured only there
             // (awaitedFrame).
             let namedFrame = 0;
@@ -305,6 +306,7 @@ export function moduleResizeScript(frameFloor, maxHeight, borderReserve,
             const endEpisode = () => {
                 echoed = null;
                 confirming = null;
+                movingEcho = false;
                 probing = false;
             };
             // The board's window (above); the height last asked, as asked or as the parent lays it out.
@@ -353,6 +355,7 @@ export function moduleResizeScript(frameFloor, maxHeight, borderReserve,
                 }
                 if (echo) {
                     confirming = excess;
+                    if (echoed !== null) movingEcho ||= settling();
                     scheduleReport();
                     return true;
                 }
@@ -362,13 +365,22 @@ export function moduleResizeScript(frameFloor, maxHeight, borderReserve,
                 }
                 confirming = null;
                 if ((echoed !== null && goesOn(excess, inner)) || probing) {
-                    held = { inner, excess, height: lastHeight, moving: !probing && settling() };
+                    const moving = !probing && settling();
+                    // A finite transition can end between the two echoes or before confirmation.
+                    // Take its one last look now, while there is still a measurement to give it.
+                    if (movingEcho && !moving) {
+                        endEpisode();
+                        probing = true;
+                        return false;
+                    }
+                    held = { inner, excess, height: lastHeight, moving };
                     endEpisode();
                     setVerticalOverflowSuppressed(false);
                     tell(lastHeight, { held: excess });
                     return true;
                 }
                 echoed = excess;
+                movingEcho = settling();  // Only a confirmed echo carries motion into the next measurement.
                 carried = false;
                 return false;
             };

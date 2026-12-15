@@ -959,6 +959,41 @@ test('real content that changes under a held frame takes the hold off, and a hol
     assert.equal(capped.overflowState().html.value, '');
 });
 
+for (const [extra, endBetween] of [[3, true], [2, false]]) {
+    test(`a placed box finishes easing ${endBetween ? 'between echoes' : 'before the last confirmation'}`, () => {
+        const ease = { playState: 'running', effect: { getTiming: () => ({ iterations: 1 }) } };
+        let bottom = 240 - 2 * extra;
+        let running = endBetween ? [ease] : [];
+        const frame = resizeHarness({ ...boardPage, initialHeight: 100, innerHeight: 100,
+            placed: [{ top: () => bottom - 20, height: 20 }], animations: () => running });
+        bottom += extra;
+        frame.frame(240 - 2 * extra);
+        frame.flushFrame();
+        assert.equal(frame.messages.at(-1).echoed, extra);
+        bottom = 240;
+        running = endBetween ? [] : [ease];
+        frame.frame(240 - extra);
+        running = [];
+        frame.documentListeners.get('transitionend')();
+        frame.flushFrame();
+        settleBoard(frame, 0);
+        assert.equal(frame.messages.at(-1).height, bottom);
+        assert.equal(frame.messages.at(-1).held, undefined);
+        assert.equal(frame.overflowState().html.value, 'hidden');
+    });
+}
+
+test('a fade over before the first confirmation gives a follower no extra step', () => {
+    let running = [{ playState: 'running', effect: { getTiming: () => ({ iterations: 1 }) } }];
+    const frame = resizeHarness({ ...boardFollower, innerHeight: 320, animations: () => running });
+    frame.frame(336);
+    running = [];
+    frame.flushFrame();
+    settleBoard(frame, 0);
+    assert.deepEqual(frame.messages.map(row => row.height), [336, 352, 352]);
+    assert.equal(frame.messages.at(-1).held, 16);
+});
+
 test('a stop made while an animation runs stands until nothing moves, then looks once more and stays', () => {
     const fade = { playState: 'running', effect: { getTiming: () => ({ iterations: 1 }) } };
     let running = [fade];
