@@ -410,6 +410,43 @@ def container_blob_bytes(
     return raw
 
 
+def container_parts(root: pathlib.Path, task_id: Any, digests: List[str], *,
+                    limit: int = 8 << 20) -> Tuple[Dict[str, Optional[bytes]], int]:
+    """``(found, covered)``: of the first ``covered`` positions in ``digests`` (repeats included), ``found`` maps each
+    digest read to the bytes of its direct ``<digest>.json`` row in ``task_id``'s private call container (pieces, row
+    and requested sha256 verified), else ``None``, all in one transaction that never waits and stops before a part that
+    would carry it past ``limit`` bytes (the first is always read). A part without such a row or a busy or unreadable
+    container gives no verdict: the caller reads that part alone (``evidence_packs.blob_bytes``), whose typed outcome
+    stands at its own position. Callers must already allow the private SQLite container; no admission runs here."""
+    from ouroboros import task_source_store as tss
+    from ouroboros.store import acquisition_budget
+
+    found: Dict[str, Optional[bytes]] = {}
+    task = _call_task(task_id) if digests else ""
+    if not task:
+        return found, len(digests)
+    container, held, covered = tss.call_container_path(root, task), 0, 0
+    try:
+        with acquisition_budget(0), tss._ro_conn(root, task, container, txn=True) as (conn, _path, _rel):
+            for digest in digests if conn is not None else ():
+                if digest not in found:
+                    name = call_body_name(digest, "json")
+                    snapshot = tss._read_snapshot_chunks(conn, name, include_retired=False)
+                    if snapshot is not None and covered and held + snapshot[0] > limit:
+                        return found, covered
+                    found[digest] = None
+                    if snapshot is not None and snapshot[1] == digest:
+                        try:
+                            found[digest] = tss._snapshot_bytes(snapshot, name, max_bytes=snapshot[0])
+                            held += snapshot[0]
+                        except ValueError:  # this row failed verification: the part's own read names it
+                            pass
+                covered += 1
+    except (sqlite3.Error, OSError, ValueError):  # busy, locked or unreadable now: nothing waited
+        pass
+    return found, len(digests)
+
+
 def export_call_bodies_for_older_body(drive: Any, target_kind: str, report: Dict[str, Any]) -> None:
     """The private call containers' share of the export at a version switch (``store_switch._export_drive``): a body
     that reads call bodies only as loose files (``BEFORE_CONTAINERS``, ``STEP_1``) gets them back as private gzip
