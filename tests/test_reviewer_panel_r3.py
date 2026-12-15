@@ -303,6 +303,93 @@ def test_a_displaced_councils_callback_writes_nothing_into_the_ask_now_holding_i
     assert [frame["msg_id"] for frame in _mailbox_entries(harness.drive, "task-1")] == [f"plan-complete:task-1:a1:{ask['record_id']}"]
 
 
+@pytest.mark.parametrize("route", ["api", "session"])
+def test_displaced_released_masked_reply_keeps_its_exact_source_and_cost(harness, monkeypatch, route):
+    """The released actor's own masked producer receipt must settle the old ledger even when Plan reuses a1."""
+    from dataclasses import replace
+
+    from ouroboros import review_ledger, review_substrate, task_store
+    from ouroboros.observability import read_call_payload
+    from ouroboros.review_dispatch import review_operation_binding
+
+    h, ctx = harness, harness.make_ctx()
+    task = ctx.task_id
+    h.state["slots"] = _slots(("s1", "cursor=grok", "session") if route == "session" else ("s1", "m/a"))
+    first = h.install({"s1": PENDING})
+
+    def release(request, *, reserved_operations, bind_pending_invocation=None, **kwargs):
+        if bind_pending_invocation is None:
+            operation = reserved_operations["s1"]
+        else:
+            operation = "first-session-operation"
+            bind_pending_invocation("s1", operation, "first-invocation")
+        reply = first(request, **kwargs)
+        reply.actors[0]["operation_id"] = operation
+        return reply
+
+    monkeypatch.setattr(review_substrate, "run_review_request", release)
+    _write(ctx, ask=["s1"])
+    request, slot = first.calls[0]["request"], first.calls[0]["slots"][0]
+    [old_ask] = _record(h)["asks"]
+    [pending] = old_ask["participants"]
+    assert pending["status"] == "pending"
+    operation, own = pending["operation_id"], old_ask["record_id"]
+    binding = review_operation_binding(request, slot, operation)
+    if route == "session":
+        assert pending["pending_invocation_id"] == "first-invocation"
+        binding["pending_invocation_id"] = pending["pending_invocation_id"]
+
+    _lose_plan_record(h.drive)
+    second = h.install({"s1": PENDING})
+    _write(ctx, ask=["s1"])
+    current = _record(h)
+    newer = current["asks"][0]
+    assert newer["ask_id"] == old_ask["ask_id"] == "a1" and newer["retry_key"] != old_ask["retry_key"]
+    assert newer["participants"][0]["operation_id"] != operation
+    signature = task_store.signature(h.drive, task)
+    old_before, new_before = (review_ledger.load_record(h.drive, rid) for rid in (own, newer["record_id"]))
+
+    monkeypatch.delenv("OUROBOROS_OBSERVABILITY_KEEP_RAW", raising=False)
+    original = _reply("First council only.", objections=[("rollback", "https://example.test/login?token=example")])
+    actor = ReviewActorRecord(slot_id="s1", model=slot.model, status="ok", raw_text=original, operation_id=operation,
+                              operation_state="settled", usage={"cost": 0.25}, recovery_binding=binding)
+    actor.response_ref = review_substrate.ReviewCoordinator(drive_root=h.drive)._persist_producer_outcome(
+        request, actor, operation, request.call_type, {"message": {"content": original}})
+    manifest, body, _ = read_call_payload(h.drive, task_id=task, call_id=actor.response_ref["call_id"])
+    assert manifest["producer_complete"] and manifest["review_operation_binding"] == binding
+    assert "token=***REDACTED***" in body["message"]["content"] and "token=example" not in body["message"]["content"]
+    sha = manifest["plan_original"]["sha256"]
+    progress = list(h.progress)
+
+    def publish(result):
+        plan_ask.settle_released_reply(ctx, request=request, task_id=task, actor=result, slot=slot,
+                                       settled_wave={"s1": "ok"}, settled_actors={"s1": {"actor": result, "slot": slot}})
+
+    publish(replace(actor, recovery_binding={**binding, "request_key": "different-dispatch"}))
+    assert review_ledger.load_record(h.drive, own) == old_before
+    publish(actor)
+    settled = review_ledger.load_record(h.drive, own)
+    [seat] = settled["rows"]
+    assert (seat["status"], seat["operation_id"], seat["usd"]) == ("responded", operation, 0.25)
+    assert seat["intention"]["objections"] == ["rollback"]
+    assert settled["cost"]["usd"] == 0.25 and not settled["cost"]["unknown"]
+    assert review_ledger.read_selected_source(h.drive, task, own, "s1", role="response", part="intention", sha256=sha) == original.encode()
+    publish(actor)
+    assert review_ledger.load_record(h.drive, own) == settled
+
+    def reopen(record):
+        record["rows"][0].update(operation_id="old-council-successor", superseded_operation_ids=[operation])
+        return record
+
+    successor = review_ledger.revise_record(h.drive, own, reopen)
+    publish(actor)
+    assert review_ledger.load_record(h.drive, own) == successor
+    assert review_ledger.load_record(h.drive, newer["record_id"]) == new_before
+    assert _record(h) == current and task_store.signature(h.drive, task) == signature
+    assert h.progress == progress and not _mailbox_entries(h.drive, task)
+    assert len(first.calls) == len(second.calls) == 1
+
+
 def test_a_displaced_councils_unwritten_frame_releases_no_claim_of_the_later_council(harness, monkeypatch):
     """The earlier council claimed its frame; while that write is under way the record is lost and the later ``a1``
     settles and announces itself; the earlier write then fails. Releasing the unwritten claim for a retry must not
@@ -441,15 +528,15 @@ def test_an_asks_receipt_names_its_own_dispatch_when_a_later_ask_holds_its_numbe
 
 
 def test_displacement_at_the_barrier_uses_the_locked_snapshot_even_if_the_old_ask_looked_complete(harness, monkeypatch):
-    """One seat reached the plan through custody before the barrier. The other lands, then an `a1` with
-    the SAME seat replaces it during the final write. An additional read cannot repair a stale receipt."""
+    """One seat is already answered before the barrier; the other answers concurrently just before the
+    final compare-and-set. That write finds a replacement `a1` with the SAME seat, not a completed ask."""
     from ouroboros import review_ledger
     from ouroboros.loop_tool_execution import _typed_result_metadata
     from ouroboros.store import StoreBusy
     from ouroboros.task_finalization import _prior_tools_allow_quota_continue
 
     h, ctx = harness, harness.make_ctx()
-    s1, s2 = h.state["slots"][:2]
+    s1 = h.state["slots"][0]
     _write(ctx)
 
     at_barrier = False
@@ -461,11 +548,10 @@ def test_displacement_at_the_barrier_uses_the_locked_snapshot_even_if_the_old_as
                              row=plan_ask._actor_row(actor, slot), retry_key=request.retry_key)
         return _reply(prose)
 
-    def second(request):
+    def second(_request):
         nonlocal at_barrier
-        answer = reply_before_barrier(request, s2, "Second seat.")
         at_barrier = True
-        return answer
+        return _reply("Second seat.")
 
     real_update, real_read = plan_record.update_participant, plan_record.load_plan_record
     later = {}
@@ -473,7 +559,11 @@ def test_displacement_at_the_barrier_uses_the_locked_snapshot_even_if_the_old_as
     def replace_at_last_write(root, task_id, **kwargs):
         if at_barrier and kwargs["seat_id"] == "s2" and kwargs["facts"].get("reply_ref"):
             old = real_read(root, task_id)
-            assert [p["status"] for p in old["asks"][0]["participants"]] == ["answered", "answered"]
+            assert [p["status"] for p in old["asks"][0]["participants"]] == ["answered", "pending"]
+            # Leave the second seat pending until the barrier's unlocked read has taken its snapshot.
+            # A second collector then accepts this exact reply, before the old ask is displaced.
+            settled = real_update(root, task_id, **{**kwargs, "on_reply": None})
+            assert [p["status"] for p in settled["asks"][0]["participants"]] == ["answered", "answered"]
             later["record"] = _replace_lost_a1(root, task_id, seat_id="s2")
         return real_update(root, task_id, **kwargs)
 
@@ -488,6 +578,7 @@ def test_displacement_at_the_barrier_uses_the_locked_snapshot_even_if_the_old_as
         race.setattr(plan_record, "load_plan_record", read)
         text, result = _call(ctx, ask=["s1", "s2"])
     own = sub.calls[0]["request"].reconciliation_identity["plan_record_id"]
+    assert later  # the compare-and-set was reached; an unchanged answered observation does not count
     assert (result.meta["plan_ask_id"], result.meta["plan_ask_record"], result.meta["operation_outcome"]) == ("a1", own, "unknown")
     summary, _, plan = text.partition("\n\n")
     assert "dispatch outcome unknown" in summary and "A new ask may pay twice" in summary and "m/replacement" in plan
@@ -501,28 +592,67 @@ def test_displacement_at_the_barrier_uses_the_locked_snapshot_even_if_the_old_as
         assert review_ledger.read_source(h.drive, "task-1", ref) == _reply(prose).encode("utf-8")
 
 
-@pytest.mark.parametrize("second_pending", [False, True], ids=["two-ready-replies", "next-seat-still-pending"])
-def test_a_displacement_on_the_first_reply_keeps_its_barrier_snapshot(harness, monkeypatch, second_pending):
+@pytest.mark.parametrize("second_state", ["two-ready-replies", "next-seat-still-pending", "masked", "masked-superseded"])
+def test_a_displacement_on_the_first_reply_keeps_its_barrier_snapshot(harness, monkeypatch, second_state):
     """After the first locked write sees another a1, even an unreadable Plan cannot cost us the receipt
     or any of the other replies returned at this barrier. A pending echo has no Plan write left to do."""
     from ouroboros import review_ledger, task_store
     from ouroboros.loop_tool_execution import _typed_result_metadata
+    from ouroboros.observability import read_call_payload
+    from ouroboros.plan_intention_ledger import producer_answer
+    from ouroboros.review_dispatch import review_operation_binding
+    from ouroboros.review_substrate import ReviewCoordinator
     from ouroboros.store import StoreBusy
     from ouroboros.task_finalization import _prior_tools_allow_quota_continue
 
     h, ctx = harness, harness.make_ctx()
     _write(ctx)
     first, second = _reply("First seat."), _reply("Second seat.")
-    sub = h.install({"s1": first, "s2": PENDING if second_pending else {"raw_text": second, "usage": {"cost": 0.02}}})
+    pending = second_state == "next-seat-still-pending"
+    masked = second_state in {"masked", "masked-superseded"}
+    if masked:
+        monkeypatch.delenv("OUROBOROS_OBSERVABILITY_KEEP_RAW", raising=False)
+        second = _reply("Second seat.", objections=[("followup", "https://example.test/login?token=example")])
     later, reads, writes, announcements, invalidations = {}, [], [], [], []
     real_update, real_read = plan_record.update_participant, plan_record.load_plan_record
     real_reference = plan_ask._reference
+    producer = {}
+
+    def masked_reply(request):
+        slot = h.state["slots"][1]
+        [ask] = real_read(h.drive, "task-1")["asks"]
+        operation = ask["participants"][1]["operation_id"]  # the API address reserved by the real ask
+        actor = ReviewActorRecord(slot_id="s2", model=slot.model, status="ok", raw_text=second,
+                                  operation_id=operation, operation_state="settled", usage={"cost": 0.02},
+                                  recovery_binding=review_operation_binding(request, slot, operation))
+        ref = ReviewCoordinator(drive_root=h.drive)._persist_producer_outcome(
+            request, actor, operation, request.call_type, {"message": {"content": actor.raw_text}})
+        producer.update(operation_id=operation, response_ref=ref, record_id=ask["record_id"])
+        return {"raw_text": second, "usage": actor.usage, "response_ref": ref, "operation_id": operation}
+
+    sub = h.install({"s1": first, "s2": masked_reply if masked else PENDING if pending else {
+        "raw_text": second, "usage": {"cost": 0.02}}})
 
     def replace_at_first_reply(root, task_id, **kwargs):
         if not later and kwargs["seat_id"] == "s1" and kwargs["facts"].get("reply_ref"):
             assert [p["status"] for p in real_read(root, task_id)["asks"][0]["participants"]] == ["pending", "pending"]
             later["record"] = _replace_lost_a1(root, task_id, seat_id="s2")
             later["signature"] = task_store.signature(root, task_id)
+            if masked:
+                replacement = later["record"]["asks"][0]
+                original = review_ledger.load_record(root, producer["record_id"])
+                later["replacement_ledger"] = review_ledger.write_record(root, {
+                    **original, "record_id": replacement["record_id"], "review_wave_id": replacement["retry_key"],
+                    "subject": {**original["subject"], "plan_revision": None},
+                    "rows": [{**original["rows"][1], "operation_id": "op-replacement", "source_refs": []}],
+                })
+            if second_state == "masked-superseded":
+                # Simulate the original ledger's seat already having been reopened by a successor.
+                def reopen(record):
+                    record["rows"][1].update(operation_id="op-successor", superseded_operation_ids=[producer["operation_id"]])
+                    return record
+
+                later["ledger"] = review_ledger.revise_record(root, producer["record_id"], reopen)
         writes.append(kwargs["seat_id"])
         return real_update(root, task_id, **kwargs)
 
@@ -554,9 +684,26 @@ def test_a_displacement_on_the_first_reply_keeps_its_barrier_snapshot(harness, m
     assert _record(h) == later["record"] and task_store.signature(h.drive, "task-1") == later["signature"]
     assert len(sub.calls) == 1 and not _mailbox_entries(h.drive, "task-1")
 
-    seats = review_ledger.load_record(h.drive, own)["rows"]
+    ledger = review_ledger.load_record(h.drive, own)
+    seats = ledger["rows"]
     assert [seat["seat_id"] for seat in seats] == ["s1", "s2"]
-    expected = [(first, 0.01), (None, None) if second_pending else (second, 0.02)]
+    if masked:
+        assert review_ledger.load_record(h.drive, later["replacement_ledger"]["record_id"]) == later["replacement_ledger"]
+        assert "token=example" not in text
+        operation, ref = producer["operation_id"], producer["response_ref"]
+        manifest, payload, _ = read_call_payload(h.drive, task_id="task-1", call_id=ref["call_id"])
+        assert manifest["producer_complete"] and manifest["plan_original"] == ref["plan_original"]
+        assert "token=***REDACTED***" in payload["message"]["content"] and "token=example" not in payload["message"]["content"]
+        source, exact = producer_answer(h.drive, "task-1", own, "s2", operation,
+                                        {"response_ref": {**ref, "producer_projection": True}})
+        assert exact == second
+        if second_state == "masked-superseded":
+            assert ledger == later["ledger"]  # the successor's seat and cost are undisturbed
+        else:
+            assert seats[1]["operation_id"] == operation
+            assert [r for r in seats[1]["source_refs"] if r["role"] == "response"] == [source]
+            assert ledger["cost"]["usd"] == 0.03 and not ledger["cost"]["unknown"]
+    expected = [(first, 0.01), (None, None) if pending or second_state == "masked-superseded" else (second, 0.02)]
     for seat, (answer, usd) in zip(seats, expected):
         refs = [ref for ref in seat["source_refs"] if ref["role"] == "response"]
         assert seat["status"] == ("pending" if answer is None else "responded") and seat["usd"] == usd
@@ -613,7 +760,8 @@ def test_a_siblings_copy_finding_its_ask_displaced_ends_the_callback_before_any_
     monkeypatch.setattr(plan_record, "claim_ask_completion", claim_busy)
     plan_ask.settle_released_reply(ctx, request=request, task_id="task-1", actor=_answer(slots["s1"], "First seat."),
                                    slot=slots["s1"], settled_wave={"s1": "ok", "s2": "ok"},
-                                   settled_actors={"s2": {"actor": _answer(slots["s2"], "Second seat."), "slot": slots["s2"]}})
+                                   settled_actors={"s2": {"actor": _answer(slots["s2"], "Second seat.", operation_id="op-s2-1"),
+                                                          "slot": slots["s2"]}})
     assert absorbed == [None] and _mailbox_entries(harness.drive, "task-1") == []
     assert [ask["record_id"] for ask in _record(harness)["asks"]] == ["rl-replacement"]
 
@@ -652,7 +800,7 @@ def test_a_reply_reference_write_observing_a_displaced_ask_does_not_send_a_fallb
         race.setattr(plan_record, "claim_ask_completion", busy_after_link(claim))
         plan_ask.settle_released_reply(ctx, request=request, task_id="task-1", actor=_answer(slots["s1"], "Old council."),
                                        slot=slots["s1"], settled_wave=dict.fromkeys(seat_ids, "ok"),
-                                       settled_actors={sid: {"actor": _answer(slots[sid], "Sibling answer."),
+                                       settled_actors={sid: {"actor": _answer(slots[sid], "Sibling answer.", operation_id=f"op-{sid}-1"),
                                                               "slot": slots[sid]} for sid in seat_ids[1:]})
     assert link_observations == ["rl-replacement"]
     new_ask = _record(harness)["asks"][0]

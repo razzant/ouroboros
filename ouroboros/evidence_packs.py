@@ -87,6 +87,26 @@ class EvidenceUnavailable(OSError):
         self.reason, self.copy = reason, copy
 
 
+def evidence_read_contended(exc: BaseException | None) -> bool:
+    """A busy source, including one masked by the preferred diagnostic of this blob lookup."""
+    if getattr(exc, "_evidence_read_contended", False) is True:
+        return True
+    if isinstance(exc, EvidenceUnavailable):
+        return exc.reason == "busy"
+    if isinstance(exc, sqlite3.Error):
+        code = getattr(exc, "sqlite_errorcode", None)
+        if code is not None:
+            return code & 0xFF in {5, 6}  # SQLITE_BUSY / SQLITE_LOCKED, including extended codes
+        # On Python 3.10 the SQLite code is not exposed. Match only SQLite's lock diagnostics.
+        return isinstance(exc, sqlite3.OperationalError) and str(exc).lower().partition(":")[0] in {
+            "database is locked", "database table is locked", "database schema is locked",
+        }
+    from ouroboros.task_source_store import ContainerLockBusy, SourceContainerBusy
+
+    return (isinstance(exc, (store.StoreBusy, ContainerLockBusy, SourceContainerBusy))
+            or isinstance(exc, OSError) and getattr(exc, "winerror", None) in (32, 33))
+
+
 def packs_dir(root: Any) -> pathlib.Path:
     return pathlib.Path(root) / PACKS_REL
 
@@ -546,7 +566,7 @@ def _indexed_placements(root: pathlib.Path, query: str, params: tuple, *, blob_l
         raise  # its own reason (another lock tier above all) reaches the caller as it was
     except (store.StoreError, sqlite3.Error, OSError, ValueError) as exc:
         if exc is not hint_error:  # a failed hint alone leaves the resolved placements usable
-            reason = ("busy" if isinstance(exc, store.StoreBusy) or store.busy(exc) else
+            reason = ("busy" if evidence_read_contended(exc) else
                       "damaged" if _damaged(exc) or isinstance(exc, ValueError) else "unreadable")  # a ValueError: its own fault row
             raise EvidenceUnavailable(f"evidence_unavailable: the evidence index cannot answer now ({reason}); "
                                       "the address stays good", reason=reason) from exc
@@ -702,6 +722,7 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
     only then each root's shared index, one copy per question (the next once that one fails). Any copy found
     is right: its size and sha256 are checked. Without bytes, a typed placement gap (index, sidecar I/O or view part)
     outranks copy failures; its ``copy`` names the last pack copy confirmed missing or corrupt, if any.
+    A contended source is retained as a separate, in-memory fact on the selected error (``evidence_read_contended``).
 
     ``admit`` (optional) sees each loose, placement, call container or pack file before it is opened; what it
     raises propagates, so a refusal never becomes a miss, corruption or fallback. A read a pack answered
@@ -716,8 +737,9 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
         raise ValueError("blob exceeds byte limit")
     task_id = task_id or ref.get("task_id") or None  # before the view's parts and the call container ask for it
     failure: Optional[Exception] = None
-    unknown: Optional[OSError] = None  # first copy I/O failure, not proof of corrupt bytes
+    unknown: Optional[Exception] = None  # first copy I/O failure, not proof of corrupt bytes
     unavailable: Optional[EvidenceUnavailable] = None
+    contended = False
     copy = ""  # only a known pack placement can give a copy verdict; a loose miss cannot
     roots = _blob_roots(root, ref, sha256, kind)
     try:
@@ -737,6 +759,7 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
                     failure = exc
                 except OSError as exc:
                     unknown = unknown or exc
+                    contended |= evidence_read_contended(exc)
                 if kind == "json":
                     shared_refused = False
 
@@ -753,12 +776,13 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
                                             admit_shared if admit is not None else None, task_id)
                         if raw is not None:
                             return raw
-                    except (ValueError, OSError, EOFError, zlib.error) as exc:
+                    except (ValueError, OSError, EOFError, zlib.error, sqlite3.Error) as exc:
                         if shared_refused:
                             raise
+                        contended |= evidence_read_contended(exc)
                         if isinstance(exc, EvidenceUnavailable):
                             unavailable = unavailable or exc
-                        elif isinstance(exc, OSError) and not isinstance(exc, (FileNotFoundError, gzip.BadGzipFile)):
+                        elif isinstance(exc, (OSError, sqlite3.Error)) and not isinstance(exc, (FileNotFoundError, gzip.BadGzipFile)):
                             unknown = unknown or exc
                         else:
                             failure = exc  # a part gone or damaged names itself; the whole may still be packed below
@@ -784,6 +808,7 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
                     except (ValueError, OSError, sqlite3.Error) as exc:
                         if container_refused:
                             raise
+                        contended |= evidence_read_contended(exc)
                         if isinstance(exc, EvidenceUnavailable):
                             unavailable = unavailable or exc
                         elif isinstance(exc, (OSError, sqlite3.Error)) and not isinstance(exc, FileNotFoundError):
@@ -799,6 +824,7 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
                         placements = _placements(candidate, sha256=sha256, kind=kind, after=after, seek=True)
                     else:
                         placements, unreadable = _own_placements(candidate, task_id, key=(sha256, kind), seek=True)
+                        contended |= any(evidence_read_contended(error.__cause__) for error in unreadable)
                         if unavailable is None:
                             for error in unreadable:
                                 cause = error.__cause__
@@ -813,12 +839,14 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
                         failure = unreadable[0] if unreadable else failure  # the task's own damage is never an absence
                 except EvidenceUnavailable as exc:
                     unavailable = unavailable or exc  # neither absence nor a copy's damage is proven
+                    contended |= evidence_read_contended(exc)
                     break
                 except (FileNotFoundError, EvidenceCorrupt) as exc:
                     failure = exc
                     break
                 except OSError as exc:
                     unknown = unknown or exc
+                    contended |= evidence_read_contended(exc)
                     break
                 for located in placements:
                     if admit is not None:
@@ -829,12 +857,14 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
                         raw = member_bytes(*located)
                     except EvidenceUnavailable as exc:
                         unavailable = unavailable or exc
+                        contended |= evidence_read_contended(exc)
                     except FileNotFoundError as exc:
                         failure, copy = failure or exc, "absent"
                     except ValueError as exc:  # a byte limit is this copy's record, never its verdict
                         failure, copy = exc, ("corrupt" if isinstance(exc, EvidenceCorrupt) else copy)
                     except OSError as exc:
                         unknown = unknown or exc  # opening a pack can fail before any bytes are verified
+                        contended |= evidence_read_contended(exc)
                     else:  # the verified digest, not this placement, now answers the ref
                         if size not in (-1, len(raw)):
                             raise EvidenceCorrupt(f"evidence_corrupt: packed blob {sha256[:12]} size differs from its ref")
@@ -842,15 +872,18 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
                         return raw
                 after = (located[1]["task_id"], located[1]["generation"]) if indexed and placements and located else ()
         if unavailable is not None and copy:  # that copy's verdict stays beside the wait, in fixed words: no path, no file
-            raise EvidenceUnavailable(f"evidence_unavailable: a known pack copy is {copy}; other copies may exist",
-                                      reason=unavailable.reason, copy=copy) from unavailable
-        if unavailable is not None:
-            raise unavailable
-        raise unknown or failure or FileNotFoundError(str(root / "observability" / "blobs" / f"{sha256}.{kind}.gz"))
+            failure = EvidenceUnavailable(f"evidence_unavailable: a known pack copy is {copy}; other copies may exist",
+                                          reason=unavailable.reason, copy=copy)
+            failure.__cause__ = unavailable
+        else:
+            failure = unavailable or unknown or failure or FileNotFoundError(str(root / "observability" / "blobs" / f"{sha256}.{kind}.gz"))
+        if contended:
+            failure._evidence_read_contended = True
+        raise failure
     finally:
         # The kept error's traceback holds this frame: kept past an exit, it is a cycle retaining the callers'
         # frames and payloads until a GC pass. Every exit drops it; a raised error keeps its object and traceback.
-        failure = unknown = unavailable = None
+        failure = unknown = unavailable = unreadable = cause = error = None
 
 
 def _handle_path(root: Any, task_id: str, rel_path: str) -> pathlib.Path:

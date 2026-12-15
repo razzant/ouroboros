@@ -332,7 +332,8 @@ class ReviewCoordinator:
         )
 
     def run(self, request: ReviewRequest, slots: List[ReviewSlot], *,
-            bind_pending_invocation: Callable[[str, str, str], None] | None = None) -> ReviewRunResult:
+            bind_pending_invocation: Callable[[str, str, str], None] | None = None,
+            reserved_operations: Dict[str, str] | None = None) -> ReviewRunResult:
         from ouroboros.review_records import apply_review_model_override
         from ouroboros.model_wait import current_model_wait
 
@@ -443,7 +444,7 @@ class ReviewCoordinator:
         record_id = self._rejoined_record_id(request)
         actors = run_custodied_review_slots(
             request=request, slots=slots,
-            usage_ctx=custody_usage_ctx,
+            usage_ctx=custody_usage_ctx, reserved_operations=reserved_operations,
             task_id=task_id,
             usage_meta=usage_meta,
             review_usage_scope=review_usage_scope,
@@ -834,12 +835,14 @@ class ReviewCoordinator:
 
     def _persist_producer_outcome(self, request, actor, call_id, call_type, payload):
         """Stamp the completed producer beside its existing full response body."""
+        from ouroboros.plan_intention_ledger import persist_plan_producer
+
         actor._producer_payload = payload
         outcome = {key: value for key, value in asdict(actor).items()
                    if key not in {"raw_text", "usage", "prompt_ref", "response_ref"}}
         try:
-            return persist_call(
-                self._custody_drive_root(), task_id=request.task_id or "review",
+            return persist_plan_producer(
+                persist_call, self._custody_drive_root(), request, actor, task_id=request.task_id or "review",
                 call_id=f"{call_id}_{'error' if actor.status == 'error' else 'response'}",
                 call_type=f"{call_type}_{'error' if actor.status == 'error' else 'response'}",
                 payload={**payload, "usage": actor.usage, "producer_outcome": outcome},
@@ -892,12 +895,14 @@ def run_review_request(
     llm: LLMClient | None = None,
     usage_ctx: Any = None,
     bind_pending_invocation: Callable[[str, str, str], None] | None = None,
+    reserved_operations: Dict[str, str] | None = None,
 ) -> ReviewRunResult:
     """Run ONE review wave on ``slots`` — the rows the caller took from the pool
     (``review_pool_slots`` / ``triad_delivery_slots``) or composed for its wave;
     the substrate never picks reviewers itself."""
     coordinator = ReviewCoordinator(llm=llm, drive_root=drive_root, usage_ctx=usage_ctx)
-    return coordinator.run(request, slots, bind_pending_invocation=bind_pending_invocation)
+    return coordinator.run(request, slots, bind_pending_invocation=bind_pending_invocation,
+                           reserved_operations=reserved_operations)
 
 
 # v7next F2.3a (D06): moved spans live in their owner leaves; re-exported

@@ -13,11 +13,14 @@ route and ``review_execution._review_route_executor`` binds it.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import asdict
 from hashlib import sha256
 import json
 import logging
 import pathlib
+import sqlite3
 import time
+import zlib
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from ouroboros.config import EFFORT_SCALE
@@ -25,6 +28,7 @@ from ouroboros.deadline_utils import parse_deadline_ts, utc_now
 from ouroboros.llm import LLMClient
 from ouroboros.review_execution_projection import api_reply_model, plan_request_model, review_executions_from_actor_usage
 from ouroboros.review_records import reported_review_cost
+from ouroboros.review_seat_outcome import UNREAD_OUTCOME, raise_review_read_contention, unread_outcome_actor
 from ouroboros.tools.registry import ToolContext, active_repo_dir_for
 from ouroboros.utils import utc_now_iso
 
@@ -47,6 +51,7 @@ HOST_FILE_READ_ASSEMBLED = "host_assembled_packet"
 HOST_FILE_READ_UNOBSERVED = "unobserved"
 # The ``observed_role`` of the one observed source that is the ask's own-room snapshot.
 ROOM_SNAPSHOT_ROLE = "own_room_snapshot"
+PLAN_CALL_READ_ERRORS = (EOFError, zlib.error, sqlite3.DatabaseError)  # outside the shared collector's OSError path
 
 log = logging.getLogger(__name__)
 
@@ -184,12 +189,14 @@ async def run_plan_review_slots(
     reconciliation_identity: Optional[dict] = None,
     release_at_dispatch: bool = False,
     bind_pending_invocation: Callable[[str, str, str], None] | None = None,
+    reserved_operations: Optional[Dict[str, str]] = None,
 ) -> list[dict]:
     """ONE ``ReviewRequest`` fanned across the named participants through the substrate.
 
     ``release_at_dispatch`` returns at the dispatch barrier (drain window 0): slots
     still running come back as typed ``pending_dispatch`` rows and settle through
     process-local custody into the plan record (``plan_ask.settle_released_reply``).
+    ``reserved_operations`` (seat -> operation id the ask row already names) is what each new send runs under.
 
     api_chat rows read ``messages`` (system + user packet); agent_session rows read
     ``session_task``/``session_root``/``policy.output_contract`` and retrieve the
@@ -229,6 +236,7 @@ async def run_plan_review_slots(
     loop = asyncio.get_running_loop()
     wait_context = copy_wait_context()
     parent_usage = current_usage_scope() or UsageScope()
+    operations = dict(reserved_operations or {})
 
     def run():
         # Carry the admitted root wallet and live wait owner, but no parent
@@ -236,7 +244,7 @@ async def run_plan_review_slots(
         with usage_scope(parent_usage):
             return run_review_request(
                 request, slots=list(slots), drive_root=pathlib.Path(ctx.drive_root),
-                llm=LLMClient(), usage_ctx=ctx,
+                llm=LLMClient(), usage_ctx=ctx, reserved_operations=operations,
                 **({"bind_pending_invocation": bind_pending_invocation} if bind_pending_invocation is not None else {}),
             )
 
@@ -278,10 +286,18 @@ def _missing_plan_checkpoint(seat: Mapping[str, Any]) -> bool:
                          bound_invocation, seat.get("superseded_operation_ids"))))
 
 
+def _reserved_address_only(ask: Mapping[str, Any], seat: Mapping[str, Any]) -> bool:
+    # An API seat's operation its ask row named before the send (``plan_ask.dispatch_ask``) that no barrier or
+    # settlement write has bound since: no wave binding or released wait of its own, only the ask's dispatcher.
+    return (seat.get("route") != "agent_session" and seat.get("operation_state") == "pending_dispatch"
+            and not (seat.get("recovery_binding") or seat.get("late_result_pending"))
+            and isinstance(ask.get("dispatch_controller"), Mapping))
+
+
 def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str, Any], participant: Mapping[str, Any],
-                             *, usage_ctx: Any) -> Optional[Dict[str, Any]]:
+                             *, usage_ctx: Any, unattended: bool = False) -> Optional[Dict[str, Any]]:
     """Project a pending seat for collection without sending, using its original dispatch facts.
-    Both paths name the seat's requested model (``plan_request_model``), never its mutable label."""
+    An unreadable call leaves this seat owed, not its siblings; `StoreBusy` asks for another pass."""
     from types import SimpleNamespace
 
     from ouroboros import plan_record
@@ -317,9 +333,21 @@ def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str,
     row = {**participant, "slot_id": seat_id,
            "usage": {key: participant[key] for key in ("review_controller", "pending_invocation_id", "delegated_run_id")
                      if participant.get(key)}}
-    actor = collect_recorded_review_actor(root, task_id=task_id, surface="plan_review", row=row,
-                                          retry_key=str(ask.get("retry_key") or ""), usage_ctx=usage_ctx)
+    try:
+        actor = collect_recorded_review_actor(root, task_id=task_id, surface="plan_review", row=row,
+                                              retry_key=str(ask.get("retry_key") or ""), usage_ctx=usage_ctx,
+                                              unattended=unattended, raise_source_busy=True)
+    except PLAN_CALL_READ_ERRORS as exc:
+        raise_review_read_contention(exc)
+        actor = asdict(unread_outcome_actor(slot, str(participant["operation_id"]), row, exc))
+    if actor.get("operation_state") == "custody_lost" and actor.get("failure_code") == UNREAD_OUTCOME:
+        # A recorded controller may still own the unread seat; it is not proven lost.
+        if (controller := row["usage"].get("review_controller")) and controller_state(controller) in {"alive", "unknown"}:
+            return None
     state = str(actor.get("operation_state") or "")
+    if (state == "custody_lost" and actor.get("failure_code") in {"review_custody_lost", UNREAD_OUTCOME}
+            and _reserved_address_only(ask, participant) and controller_state(ask["dispatch_controller"]) != "dead"):
+        return None  # without its outcome, a reserved address proves neither a send nor a loss while its dispatcher may live
     if state in {"in_flight", "pending_dispatch"} or (actor.get("late_result_pending") and state != "custody_lost"):
         return None  # still running or deferred to its controller
     return _plan_row_from_actor(actor, slot)
@@ -483,6 +511,36 @@ def plan_row_typed_facts(row: Dict[str, Any]) -> Dict[str, Any]:
             "delegated_run_id": delegated_run_id,
         })
     return facts
+
+
+_PARTICIPANT_FACT_KEYS = ("recovery_binding", "operation_id", "operation_state", "late_result_pending",
+                          "awaiting_since", "pending_invocation_id", "delegated_run_id",
+                          # B1 typed failure facts and the substrate's disclosures travel with the seat
+                          "failure_code", "reset_at", "http_status", "transport_status", "reported_cause", "failure_details",
+                          "capability_delta")
+# Receipts the substrate produced for this seat (absent when it produced none): the applied
+# account, the engine's resolved model, the room-read coverage and the host's read attestation.
+_PARTICIPANT_RECEIPT_KEYS = ("applied_profile", "profile_continuity_receipt", "auth_route_receipt",
+                             "room_read_coverage", "host_file_read_attestation")
+
+
+def plan_participant_observation(row: Mapping[str, Any]) -> Dict[str, Any]:
+    """Project the actor's receipts, or a pending read gap with only the facts it observed."""
+    if row.get("operation_state") == "custody_lost" and row.get("failure_code") == UNREAD_OUTCOME:
+        # An unread outcome supplies no new metadata, reply or cost. Keep the facts of the original send.
+        return {**{key: row[key] for key in ("operation_id", "operation_state", "late_result_pending", "error", "failure_code")},
+                "status": "pending", "unresolved": True}
+    return {
+        "model": str(row.get("model") or ""), "cost": row.get("cost"),
+        "error": str(row.get("error") or ""), "failure_code": str(row.get("failure_code") or ""),
+        "reset_at": str(row.get("reset_at") or ""), "review_thread_id": str(row.get("review_thread_id") or ""),
+        "prompt_ref": row.get("prompt_ref") or {}, "response_ref": row.get("response_ref") or {},
+        **{k: v for k, v in plan_row_typed_facts(dict(row)).items() if k in _PARTICIPANT_FACT_KEYS},
+        **{k: row[k] for k in _PARTICIPANT_RECEIPT_KEYS if row.get(k)},
+        **{k: row[k] for k in ("reported_model", "resolved_model", "executions") if k in row},
+        **({"review_controller": dict(row["review_controller"])} if isinstance(row.get("review_controller"), dict) and row["review_controller"] else {}),
+        "earlier_report": row.get("earlier_report") or "", "earlier_report_gap": row.get("earlier_report_gap") or "",
+    }
 
 
 def plan_payload_roots(ctx: ToolContext, locators: List[str]) -> list[pathlib.Path]:

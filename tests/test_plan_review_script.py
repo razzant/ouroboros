@@ -58,20 +58,23 @@ def _fixture(tmp_path, monkeypatch):
 
 
 def test_run_plan_review_script_writes_a_revision_and_asks_the_council(monkeypatch, tmp_path):
+    from ouroboros import plan_record
+
     script, workspace, plan_path, done_when_path, evidence_file = _fixture(tmp_path, monkeypatch)
     captured = {}
 
     async def fake_run_slots(ctx, slots, *, system_prompt, user_content, session_task="", session_root="", output_contract="",
                              slot_messages=None, slot_session_tasks=None, request_policy=None, session_threads=None,
-                             retry_key="", reconciliation_identity=None, release_at_dispatch=False):
+                             retry_key="", reconciliation_identity=None, release_at_dispatch=False, reserved_operations=None):
         captured.update(task_id=ctx.task_id, slots=[s.slot_id for s in slots], system_prompt=system_prompt,
                         user_content=user_content, retry_key=retry_key,
-                        reconciliation_identity=reconciliation_identity, release_at_dispatch=release_at_dispatch)
+                        reconciliation_identity=reconciliation_identity, release_at_dispatch=release_at_dispatch,
+                        reserved_operations=reserved_operations)
         return [{"slot_id": s.slot_id, "model": s.model, "request_model": s.model, "route": "api_chat",
                  "host_file_read_attestation": "host_assembled_packet",
                  "text": json.dumps({"prose": "Sound.", "objections": [], "withdrawn": []}), "error": None,
                  "prompt_ref": {}, "response_ref": {}, "tokens_in": 1, "tokens_out": 1, "cost": 0.0,
-                 "operation_id": "op-1", "operation_state": "settled"} for s in slots]
+                 "operation_id": reserved_operations[s.slot_id], "operation_state": "settled"} for s in slots]
 
     monkeypatch.setattr("ouroboros.tools.plan_ask.run_plan_review_slots", fake_run_slots)
 
@@ -84,6 +87,8 @@ def test_run_plan_review_script_writes_a_revision_and_asks_the_council(monkeypat
     assert captured["retry_key"] == f"plan_ask:plan-review-cli:a1:{record_id}"  # an ask is a send: the runtime has no $0 collection
     assert captured["release_at_dispatch"] is True
     assert captured["reconciliation_identity"]["plan_ask_id"] == "a1"
+    [seat] = plan_record.load_plan_record(tmp_path / "drive", "plan-review-cli")["asks"][0]["participants"]
+    assert seat["operation_id"] == captured["reserved_operations"]["slot_1"]
     assert "Implement the accepted phase." in captured["user_content"] and "tests green" in captured["user_content"]
     assert "inspect the existing SSOT" in captured["user_content"]
     assert "| https://example.com/spec | url_not_fetched |" in captured["user_content"]

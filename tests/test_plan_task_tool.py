@@ -45,7 +45,7 @@ class _Substrate:
         self.answers = answers
         self.calls: list = []
 
-    def __call__(self, request, *, slots, drive_root, llm, usage_ctx=None, bind_pending_invocation=None):
+    def __call__(self, request, *, slots, drive_root, llm, usage_ctx=None, bind_pending_invocation=None, reserved_operations=None):
         self.calls.append({"request": request, "slots": list(slots), "checkpoint": bind_pending_invocation})
         actors = []
         for slot in slots:
@@ -161,7 +161,10 @@ def test_quota_continue_reads_the_current_asks_dispatch_receipt(harness):
     assert allows(read, stamped=False) and allows(written, stamped=False)
     asks = _record(harness)["asks"]  # a call names its ask by number and ledger record id, never a list of operations
     assert (unknown.meta["plan_ask_id"], unknown.meta["plan_ask_record"]) == (asks[0]["ask_id"], asks[0]["record_id"])
-    assert "operation_id" not in asks[0]["participants"][0] and "plan_ask_id" not in read.meta
+    lost = asks[0]["participants"][0]  # only the address its ask named before the send: no start, no receipt
+    assert (lost["status"], lost["unresolved"], lost["operation_state"]) == ("pending", True, "pending_dispatch")
+    assert lost["operation_id"].startswith("review_plan_review_s1_") and not lost.get("recovery_binding")
+    assert "plan_ask_id" not in read.meta
 
     usage = {"reason_code": "resource_refusal_no_resend", "execution_status": "infra_failed", "terminal_origin": "host_notice",
              "_quota_round": {"attempt": 1, "round": 2, "attempt_ids": ["send-2"]},
@@ -322,6 +325,93 @@ def test_budget_refusal_writes_nothing(harness):
     text, result = _write(harness.make_ctx(), ask="council")
     assert "PLAN_ASK_SKIPPED_BUDGET" in text and result.code == "CAPABILITY_UNAVAILABLE"
     assert sub.calls == [] and _record(harness) == plan_record.empty_record()
+
+
+@pytest.mark.parametrize("route,writes,door", [
+    ("api", 1, "barrier"), ("api", 2, "read"), ("session", 2, "read"), ("session", 2, "after-end"),
+], ids=["api-one-busy", "api-two-busy", "session-two-busy", "session-after-end"])
+def test_plan_recovers_the_same_window_refusal_without_holding_its_answered_peer(harness, monkeypatch, route, writes, door):
+    """S1 never enters a worker; S2 really answers. Busy Plan writes can drop S1's link, not its ledger outcome."""
+    import sqlite3
+    from threading import current_thread
+
+    from ouroboros import late_review_marks, review_custody, review_ledger, review_substrate, review_wave, store
+    from ouroboros.task_results import write_task_result
+
+    root, task = harness.drive, "task-1"
+    s1 = ("s1", "cursor=grok", "session") if route == "session" else ("s1", "m/a")
+    harness.state["slots"] = _slots(s1, ("s2", "m/b"))
+    calls, workers, faults = [], [], []
+    release, store_task = review_wave.ReviewWave.release_roster, store.Txn.store_task
+
+    class Transport:
+        def chat(self, *, model, **kwargs):
+            calls.append(model)
+            workers.append(current_thread())
+            return {"content": _reply("A real answer.")}, {"cost": 0.02, "prompt_tokens": 10, "completion_tokens": 3}
+
+    def answered_before_barrier(request, slots, entries, returned, deadlines, clock):
+        assert set(entries) == {"s2"} and entries["s2"].event.wait(20)
+        return release(request, slots, entries, returned, deadlines, clock)
+
+    def busy_refusal(txn, document, **kwargs):
+        asks = (document.get(plan_record.PLAN_RECORD_KEY) or {}).get("asks", [])
+        if asks and document.get("task_id") == task:
+            seat = asks[0]["participants"][0]
+            if seat.get("operation_state") == "not_dispatched" and len(faults) < writes:
+                faults.append(seat["status"])  # include a retry that echoes the refusal as pending
+                error = sqlite3.OperationalError("database is locked")
+                error.sqlite_errorcode = 5  # Python 3.10 on both Mac and Windows
+                raise error
+        return store_task(txn, document, **kwargs)
+
+    monkeypatch.setattr("ouroboros.tools.plan_review_runtime.LLMClient", Transport)
+    monkeypatch.setattr("ouroboros.tools.plan_review_runtime.plan_panel_health_snapshot", lambda *_: {})
+    monkeypatch.setattr(review_custody, "_logical_timeout", lambda slot, *_: 0.0 if slot.slot_id == "s1" else None)
+    monkeypatch.setattr(review_wave.ReviewWave, "release_roster", staticmethod(answered_before_barrier))
+    with monkeypatch.context() as contended:
+        contended.setattr(store.Txn, "store_task", busy_refusal)
+        text, result = _write(harness.make_ctx(), ask="council")
+    for worker in workers:
+        worker.join(20)
+        assert not worker.is_alive()
+    assert result.status == "ok", text
+    [ask] = _record(harness)["asks"]
+    [refused, answered] = ask["participants"]
+    intention = review_ledger.load_record(root, ask["record_id"])
+    [saved, peer] = intention["rows"]
+    assert (answered["status"], answered["reply"]["prose"], answered["cost"], peer["usd"]) == (
+        "answered", "A real answer.", 0.02, 0.02)
+    assert len(faults) == writes and saved["status"] == saved["operation_state"] == "not_dispatched"
+    error = saved["intention"]["error"]
+    assert "before physical review dispatch" in error
+    if door != "barrier":
+        assert refused["status"] == "pending" and not refused.get("response_ref")
+
+        def unexpected_dispatch(*args, **kwargs):
+            pytest.fail("a free read must never buy another ask")
+
+        monkeypatch.setattr(review_substrate, "run_review_request", unexpected_dispatch)
+        if door == "after-end":
+            write_task_result(root, task, "completed", chat_id=1, result="The author ended.")
+            assert late_review_marks._collect_ended_plan_asks(root, None, candidates=[task]) == 1
+            assert late_review_marks._collect_ended_plan_asks(root, None, candidates=[task]) == 0
+        else:
+            if route == "api":  # a reused ask number, even with the same seat and reserved address, is not proof
+                with monkeypatch.context() as stale:
+                    stale.setattr(review_ledger, "load_record", lambda *_: {**intention, "review_wave_id": "other-dispatch"})
+                    _call(harness.make_ctx())
+                    still = _record(harness)["asks"][0]["participants"][0]
+                    assert still["status"] == "pending" and not still.get("not_dispatched_reason")
+            text, result = _call(harness.make_ctx())
+            assert result.status == "ok" and error in text
+        refused = _record(harness)["asks"][0]["participants"][0]
+    assert refused["status"] == refused["operation_state"] == "not_dispatched"
+    assert refused["not_dispatched_reason"] == error and refused["dispatched"] is False
+    assert refused["response_ref"] == next(r["ref"] for r in saved["source_refs"] if r["role"] == "observability_response")
+    assert refused["cost"] == saved["usd"] and calls == ["m/b"]
+    assert (refused.get("operation_id") or "") == (saved.get("operation_id") or "")
+    assert review_ledger.load_record(root, ask["record_id"])["revision"] == intention["revision"]
 
 
 def test_budget_gate_admits_each_api_seat_with_the_envelope_its_executor_sends(harness):

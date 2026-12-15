@@ -71,11 +71,11 @@ class _Barrier:
         self.drive, self.pending, self.settled, self.row_extra = drive, set(pending), dict(settled), dict(row_extra or {})
         self.calls, self.sent = [], {}
 
-    def __call__(self, request, *, slots, drive_root, llm, usage_ctx=None, bind_pending_invocation=None):
+    def __call__(self, request, *, slots, drive_root, llm, usage_ctx=None, bind_pending_invocation=None, reserved_operations=None):
         self.calls.append([s.slot_id for s in slots])
         actors = []
         for slot in slots:
-            operation = f"op-{slot.slot_id}-{len(self.calls)}"
+            operation = (reserved_operations or {}).get(slot.slot_id) or f"op-{slot.slot_id}-{len(self.calls)}"
             _persist_prompt(drive_root, request, slot, operation)
             self.sent[slot.slot_id] = (request, slot, operation)
             if slot.slot_id in self.pending:
@@ -106,8 +106,9 @@ def test_cold_collection_reads_a_delegated_seat_attach_only_and_names_a_dead_api
     barrier = _install(harness, _Barrier(harness.drive, pending={"s1", "s2"}, row_extra={"s1": {"pending_invocation_id": "inv-s1"}}))
     observed = []
 
-    def observe(root, request, slot, row, operation_id, *, controller_known=True, usage_ctx=None, lookup_only=None, prompt_ref=None):
-        assert prompt_ref
+    def observe(root, request, slot, row, operation_id, *, controller_known=True, usage_ctx=None, lookup_only=None,
+                prompt_ref=None, raise_source_busy=False):
+        assert prompt_ref and raise_source_busy  # the Plan collector must propagate source-read contention
         observed.append((operation_id, controller_known))
         return ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status="ok", operation_id=operation_id,
                                  operation_state="late_settled", prompt_ref=prompt_ref,
@@ -193,7 +194,8 @@ def test_a_v2_wave_still_owed_at_upgrade_reaches_the_author_as_history_without_w
     before = json.dumps(read_result(harness.drive, "task-1")["plan_review_state"], sort_keys=True)
     finished = {"text": ""}
 
-    def observe(root, request, slot, row, operation_id, *, controller_known=True, usage_ctx=None, lookup_only=None, prompt_ref=None):
+    def observe(root, request, slot, row, operation_id, *, controller_known=True, usage_ctx=None, lookup_only=None,
+                prompt_ref=None, raise_source_busy=False):
         assert prompt_ref
         if not finished["text"]:
             return _frozen_actor(row, slot), review_operation.DEFERRED  # still running

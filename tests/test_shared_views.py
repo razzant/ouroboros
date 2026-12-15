@@ -295,10 +295,11 @@ def test_a_part_shared_with_a_live_task_stays_loose_and_each_view_still_reads(ro
     assert packs.blob_bytes(root, manifest_live["full_payload_ref"]) == live_whole
 
 
-def test_a_child_root_promotion_leaves_a_readable_whole_in_the_parent(tmp_path):
+@pytest.mark.parametrize("task", ["promoted", "promoted_"])
+def test_a_child_root_promotion_leaves_a_readable_whole_in_the_parent(tmp_path, task):
     from ouroboros import headless
 
-    parent, task = tmp_path / "canonical", "promoted"
+    parent = tmp_path / "canonical"
     child = headless.prepare_task_drive(parent, task, "empty")
     payload = _view(_transcript(2))
     obs.persist_call(child, task_id=task, call_id="llm_1_request", call_type="llm_request", payload=payload)
@@ -306,6 +307,7 @@ def test_a_child_root_promotion_leaves_a_readable_whole_in_the_parent(tmp_path):
     assert state["status"] == "complete" and state["call_inventory_preserved"]
     shutil.rmtree(child)
     manifest, restored, _ = obs.read_call_payload(parent, task_id=task, call_id="llm_1_request")
+    assert manifest["task_id"] == task and manifest["call_id"] == "llm_1_request"
     assert restored == json.loads(_json_bytes(obs.redact_projection(payload).value))
     ref = manifest["full_payload_ref"]
     assert ref["path"].endswith(f"{ref['sha256']}.json.gz") and not pathlib.Path(ref["path"]).exists()
@@ -313,6 +315,33 @@ def test_a_child_root_promotion_leaves_a_readable_whole_in_the_parent(tmp_path):
         "the parent holds the skeleton, not a materialized whole"
     for part in manifest["shared_parts"]:  # every part came along
         assert hashlib.sha256(_row(parent, part, shared=False)).hexdigest() == part["sha256"]
+
+
+def test_two_owners_in_one_calls_directory_promote_distinct_slots(tmp_path):
+    from ouroboros import headless
+    from tests._store_shared import remove_store_tree
+
+    parent = tmp_path / "canonical"
+    child = headless.prepare_task_drive(parent, "report", "empty")
+    expected = {"report": ("llm_a_response", "first answer"), "report_": ("llm_b_response", "second answer")}
+    for task, (call, text) in expected.items():
+        obs.persist_call(child, task_id=task, call_id=call, call_type="llm_response",
+                         payload={"message": {"content": text}})
+    assert (obs.call_manifest_path(child, "report", "llm_a_response").parent ==
+            obs.call_manifest_path(child, "report_", "llm_b_response").parent)
+    for task, (call, text) in expected.items():
+        # The first promotion must neither reject a proved sibling slot nor move it under the wrong owner.
+        _, state = obs.promote_child_task_refs(parent, child, task, {})
+        assert (state["status"], state["call_inventory_preserved"]) == ("complete", True), state
+        assert obs.latest_llm_response_text(child, task) == text
+        assert obs.read_call_payload(parent, task_id=task, call_id=call)[0]["task_id"] == task
+        if task == "report":
+            assert not obs.call_manifest_path(parent, "report_", "llm_b_response").exists()
+    remove_store_tree(child)
+    for task, (call, text) in expected.items():
+        manifest, payload, _ = obs.read_call_payload(parent, task_id=task, call_id=call)
+        assert (manifest["task_id"], manifest["call_id"], payload["message"]["content"]) == (task, call, text)
+        assert obs.latest_llm_response_text(parent, task) == text
 
 
 def test_a_child_whose_later_call_sorts_first_is_promoted_complete_in_one_pass(root, tmp_path):
