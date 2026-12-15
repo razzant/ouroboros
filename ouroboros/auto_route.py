@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from dataclasses import replace
 from typing import Any, Mapping, Tuple
@@ -353,13 +354,22 @@ def keeps_fallback(lead: Mapping, model: str, role: str, use_local: bool) -> boo
 
 # --- the judgment ---------------------------------------------------------------------------------------
 
+def visible_reply(text: str) -> str:
+    """The whole visible reply when it is one line, else "": a reply on two lines (``routine`` over ``complex``) is no
+    answer, never its first line."""
+    lines = [line for line in str(text or "").splitlines() if line.strip()]
+    return lines[0].strip() if len(lines) == 1 else ""
+
+
 def read_verdict(text: str, choice: Mapping) -> Tuple[str, str]:
-    """``(verdict, effort)`` of the visible reply. The verdict must be one offered word, else it raises: a second verdict or
-    a sentence is no answer. The effort is optional: a missing or unknown word, or one below the floor or outside the
-    owner's range, is "", which leaves the effort as it is."""
-    verdict, *rest = [word.strip(" .,:;").lower() for word in text.split()] or [""]
+    """``(verdict, effort)`` of the visible reply. The verdict must be one offered word, else it raises: a second verdict
+    in any wrapping (``routine (complex)``), a second line or a sentence is no answer. Words are split at whitespace and
+    lose only the punctuation around them, so wrapping hides no verdict and ``routine2`` or ``routine/complex`` is none.
+    The effort is optional: a missing or unknown word, or one below the floor or outside the owner's range, is "", which
+    leaves the effort as it is."""
+    verdict, *rest = [re.sub(r"^[\W_]+|[\W_]+$", "", word) for word in visible_reply(text).lower().split()] or [""]
     if (len(rest) > 1 or verdict not in VERDICTS or VERDICTS[verdict] not in tiers(choice)  # "simple" with no such tier
-            or (rest and rest[0] in VERDICTS)):
+            or any(word in VERDICTS for token in rest for word in re.findall(r"[^\W\d_]+", token))):  # in any wrapping
         raise AutoUnavailable("verdict_unusable")
     if verdict == "unclear" or not rest or rest[0] not in offered_efforts(choice):  # doubt lowers no effort either
         return verdict, ""
@@ -397,7 +407,7 @@ def _evaluate(llm: Any, task: Mapping, words: str, choice: Mapping, drive_root: 
             messages=messages, model=choice["evaluator"], tools=None, model_role="light", model_account_override=account,
             processing_preference="standard", reasoning_effort=SERVICE_EFFORT, max_tokens=2048, use_local=False,
             timeout=EVALUATION_SEC, caller_deadline_ts=deadline, wait_for_resources=False)
-    return read_verdict(visible_model_title(message, usage), choice)  # "" for a refused, cut or unfinished reply
+    return read_verdict(visible_model_title(message, usage, visible_reply), choice)  # "": refused, cut or unfinished
 
 
 def _model_efforts(route: str, account: str) -> Tuple[str, ...]:

@@ -248,7 +248,7 @@ def test_a_source_without_a_raw_model_operation_is_never_reached_another_way(tur
 
 
 @pytest.mark.parametrize("reply", ["", "routine or complex", "simple", "I will rename it now.", TimeoutError("late"),
-                                   RuntimeError("quota")])
+                                   RuntimeError("quota"), "routine\ncomplex", "routine\n\nhigh", "complex\nroutine"])
 def test_no_usable_verdict_leaves_the_work_on_main_after_one_attempt(turn, reply):
     done = turn(llm=Evaluator(reply))
     assert len(done.llm.calls) == 1 and done.lead == done.stored["metadata"]["lead"] == HELD and not done.frames
@@ -366,14 +366,17 @@ def test_one_reply_names_the_model_and_the_effort_it_opens_on(turn, listed, repl
     assert opens_on({**done.task, "reasoning_effort": "max"}) == "max"  # an explicit one comes first
 
 
-@pytest.mark.parametrize("reply", ["routine", "routine low", "routine none", "routine ultra", "routine deep", "unclear medium"])
+@pytest.mark.parametrize("reply", ["routine", "routine low", "routine none", "routine ultra", "routine deep", "unclear medium", "routine medium2"])
 def test_a_missing_unknown_low_or_doubtful_effort_keeps_the_verdict_and_the_ordinary_effort(turn, listed, reply):
     done = turn(llm=Evaluator(reply))
     assert done.lead["source"] == "auto" and "effort" not in done.lead and opens_on(done.task) == "xhigh"
 
 
 def test_two_verdicts_or_a_sentence_are_still_no_answer(turn, listed):
-    for number, reply in enumerate(("routine complex", "routine medium please", "medium routine")):
+    for number, reply in enumerate(("routine complex", "routine medium please", "medium routine", "routine (complex)",
+                                    "routine [unclear]", "routine/complex", "`routine`, `complex`", "routine2",
+                                    "routine-ish", "routine123medium", "routine _complex_", "**routine** __complex__",
+                                    "routine [complex](https://example.test)")):
         done = turn(request(id=f"t{number}"), Evaluator(reply))
         assert done.lead == HELD and done.rows[-1]["cause"] == "verdict_unusable"
 
