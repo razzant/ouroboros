@@ -147,7 +147,8 @@ export function createModelList({ el, input, id, store, main, current, recents, 
                 // Main's row: the way to follow Main, for a work or a room.
                 const said = describe(mainRoute, { main: true });
                 picks.set('main', { main: true, route: mainRoute });
-                parts.push(rowMarkup('main', said, { name: tr('model.row.main', 'Main'), selected: following, kind: 'main',
+                // Under Auto, following Main is Auto's row: one row is the current choice, never both.
+                parts.push(rowMarkup('main', said, { name: tr('model.row.main', 'Main'), selected: following && !autoSaid?.enabled, kind: 'main',
                     facts: mainFacts?.() || fmt('Follows Main · {model}', { model: said.short }) }));
             }
             // A composer's one line above its rows: composed (it may name an account), so the overlay leaves it.

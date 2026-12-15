@@ -43,11 +43,12 @@ export const autoKeySource = (field, source) => field === 'evaluator' && Boolean
 export const autoKeyModelProblem = (source, model) => (/^openrouter(?:@|$)/.test(source) && (!model.includes('/') || model.includes('::') || model.startsWith('openrouter/'))
     ? 'choose one exact OpenRouter model, spelled vendor/model. A router would choose and charge for another.' : '');
 
-/** The saved value in its one shape, from an object or its JSON text; nothing saved, or text that cannot be read, is off. */
+/** The saved value in its one shape, from an object or its JSON text; nothing saved, or text that cannot be read, is off.
+ *  On only as the runtime reads it (auto_route.normalize_auto_route): `enabled` exactly true, with every required route. */
 export function autoRouteOf(settings) {
     const saved = modelRoleMap(settings?.[AUTO_ROUTE_KEY]);
-    return { enabled: saved.enabled === true || saved.enabled === 'true',
-        ...Object.fromEntries(AUTO_ROUTE_FIELDS.map((field) => [field, typeof saved[field] === 'string' ? saved[field].trim() : ''])) };
+    const routes = Object.fromEntries(AUTO_ROUTE_FIELDS.map((field) => [field, typeof saved[field] === 'string' ? saved[field].trim() : '']));
+    return { enabled: saved.enabled === true && AUTO_ROUTE_FIELDS.every((field) => routes[field] || AUTO_ROUTE_OPTIONAL.includes(field)), ...routes };
 }
 
 /** Why Auto cannot use the source of one `field`'s route, '' when it can: the server takes this computer's subscription

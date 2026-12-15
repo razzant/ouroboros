@@ -84,9 +84,11 @@ async function open(t, value, path = PAGE, sources = declares('grok', 'codex'), 
 }
 
 test('the saved value reads in its one shape; nothing saved, or text that cannot be read, is off', () => {
-    for (const settings of [null, {}, { [KEY]: '' }, { [KEY]: 'not json' }, { [KEY]: [] }, { [KEY]: { enabled: 'no', evaluator: 5 } }]) {
-        assert.deepEqual(autoRouteOf(settings), OFF, JSON.stringify(settings));
+    for (const settings of [null, {}, { [KEY]: '' }, { [KEY]: 'not json' }, { [KEY]: [] }, { [KEY]: { enabled: 'no', evaluator: 5 } },
+        { [KEY]: { enabled: true } }, { [KEY]: { enabled: 'true' } }]) {
+        assert.deepEqual(autoRouteOf(settings), OFF, JSON.stringify(settings));  // the runtime runs with Auto off
     }
+    assert.equal(autoRouteOf({ [KEY]: { ...SAVED, enabled: 'true' } }).enabled, false, 'only true is on, as the runtime reads it');
     const on = { ...SAVED, enabled: true };
     assert.deepEqual(autoRouteOf({ [KEY]: on }), { ...on, simple: '' }, 'no Simple saved: two tiers');
     assert.deepEqual(autoRouteOf({ [KEY]: JSON.stringify({ ...on, evaluator: ` ${on.evaluator} `, extra: 1 }) }), { ...on, simple: '' });

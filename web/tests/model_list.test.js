@@ -543,6 +543,7 @@ test('Auto stands first where Auto is on: it follows Main like Main\'s row, and 
     const first = m.grid.querySelectorAll('.chat-model-row')[0];
     assert.equal(first.dataset.row, 'auto');
     assert.equal(first.getAttribute('aria-selected'), 'true', 'a scope following Main is on Auto');
+    assert.equal(m.row('main').getAttribute('aria-selected'), 'false', 'one selected row: Auto, not Main as well');
     assert.match(first.textContent, /Auto/);
     assert.match(first.textContent, /Luna decides: Terra \/ Sol \/ Astra/);
     assert.equal(m.grid.querySelectorAll('.chat-model-auto-hint').length, 0);
