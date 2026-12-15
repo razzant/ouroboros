@@ -41,6 +41,56 @@ test('a proposal is its own row in the decisions, apart from copies, and opens i
     assert.match(door, /1 finished copy not verified saved[\s\S]*data-free-manual-open/);
 });
 
+test('Cleanup keeps proposal sizes inside their own screen before and after counting', () => {
+    const offered = proposal('t1');
+    for (const revision of [0, 1]) {
+        for (const mixed of [false, true]) {
+            const ready = free({ count: mixed ? 2 : 1, bytes: (mixed && revision ? 8.4 : 7.4) * GB,
+                bytes_complete: !mixed || revision > 0, retained: 0, payloads: 1 });
+            ready.revision = revision;
+            const ordinary = { id: 'folder', kind: 'work_folder', name: 'Finished work folder', path: '/work/folder',
+                bytes: revision ? 2 * GB : null, bytes_complete: revision > 0 };
+            if (mixed) {
+                Object.assign(ready.pool, { count: 1, bytes: ordinary.bytes, bytes_complete: ordinary.bytes_complete });
+                ready.pool.excluded.push({ reason: 'capture_unproven', count: 1, manual_count: 1 });
+            }
+            const html = trayHtml(ready, ui([], {
+                manualOpen: false,
+                pool: { ...EMPTY_LIST(), complete: true, items: mixed ? [ordinary] : [] },
+                chosen: new Set(mixed ? [ordinary.id] : []),
+                excluded: { ...EMPTY_LIST(), items: [offered] },
+            }));
+            const entry = html.match(/<li class="storage-decision-row">[^]*?<\/li>/g)
+                .find((row) => row.includes('data-free-payload-open'));
+            assert.match(entry, /1 proposal[^]*data-free-payload-open[^>]*>Choose files…</);
+            assert.doesNotMatch(entry, /storage-decision-size/);
+            assert.match(html, /data-free-excluded="payload_offer"[^]*Compare sample catalogs t1/);
+            assert.doesNotMatch(html, /7\.4 GB|8\.4 GB/);
+            assert.equal(html.includes('Sizes are what the files take on disk'), revision > 0);
+            if (mixed) {
+                assert.match(html, /data-free-manual-open/);
+                assert.match(html, /data-free-go[^>]*>Remove 1 selected item</);
+                assert.match(html, revision ? /Finished work folder[^]*?2\.0 GB/ : /data-free-measure[^>]*>Count sizes</);
+            }
+        }
+    }
+});
+
+test('release progress and outcomes do not present logical bytes as a counted size', () => {
+    const ready = free({ count: 1, bytes: 7.4 * GB, bytes_complete: true, retained: 0, payloads: 1 });
+    const run = { groups: [], selected: 1, done: 1, removed: 1, removed_bytes: 7.4 * GB,
+        bytes_complete: true, outcomes_ready: true };
+    const outcome = proposal('t1', { outcome: 'removed', cause: 'release_partial' });
+    const shown = ui([], { outcomes: { ...EMPTY_LIST(), items: [outcome], total: 1 } });
+    const running = trayHtml({ ...ready, state: 'running', run }, shown);
+    assert.match(running, /Removing · 1 of 1[^]*data-free-stop[^>]*>Stop</);
+    const done = trayHtml({ ...ready, state: 'done', run }, shown);
+    assert.match(done, /Some files were left in place\.[^]*data-free-done[^>]*>Done</);
+    assert.doesNotMatch(running + done, /7\.4 GB|counted size/);
+    const ordinary = { ...run, groups: ['work_folders'], removed_bytes: 2 * GB };
+    assert.match(trayHtml({ ...ready, state: 'done', run: ordinary }, ui([])), /Their counted size was 2\.0 GB/);
+});
+
 test('nothing starts chosen; every file, its role and loss and every ref that stays are on the row', () => {
     const html = trayHtml(free({ count: 1, bytes: 7.4 * GB, bytes_complete: true, retained: 0, payloads: 1 }), ui([proposal('t1'), copy('c1')]));
     assert.match(html, /<h3[^>]*>Heavy files of finished work<\/h3>/);

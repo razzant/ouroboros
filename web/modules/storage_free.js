@@ -385,11 +385,11 @@ function pickRow(item, index, chosenIds, now, held = false, notYet = false) {
     </li>`;
 }
 
-/** An item that stays out of the pool: not sized by the server, so a missing size says nothing at all. */
+/** An item that stays out of the pool. Proposal bytes are logical, and the proposal screen has the labeled sizes. */
 function excludedRow(item) {
     return `<li class="storage-free-group" data-free-excluded="${attr(item.reason || 'other')}"${item.availability ? ` data-availability="${attr(item.availability)}"` : ''}>
         <span class="storage-free-label" data-i18n-authored>${text(item.name)}</span>
-        ${isSize(item.bytes) ? sizeCell(item) : ''}
+        ${item.kind !== 'payload' && isSize(item.bytes) ? sizeCell(item) : ''}
         <p class="storage-free-why" data-i18n-fmt="storage.free.item">${text(`${fmt(kindOf(item).label)} · ${reasonWords(item.reason, item.cause, item.cause_path)}${item.availability === 'manual_discard' ? ` · ${fmt('can be reviewed by hand')}` : ''}`)}</p>
         <p class="storage-free-why storage-free-path" data-i18n-authored>${text(item.path)}</p>
     </li>`;
@@ -401,7 +401,7 @@ function outcomeRow(item, notYet = false) {
         : `${item.outcome === 'removed' ? fmt('Released.') : OUTCOMES[item.outcome]()} ${fmt('Some files were left in place.')}`;
     return `<li class="storage-free-group" data-outcome="${attr(item.outcome || '')}">
         <span class="storage-free-label" data-i18n-authored>${text(item.name)}</span>
-        ${sizeCell(item, notYet)}
+        ${item.kind === 'payload' ? '' : sizeCell(item, notYet)}
         <p class="storage-free-why" data-i18n-fmt="storage.free.item">${text(`${fmt(kindOf(item).label)} · ${said}`)}</p>
     </li>`;
 }
@@ -487,20 +487,18 @@ function excludedHtml(free, ui) {
     // reason row gives up only its own `manual_count`.
     const blocked = blockedRows(free.pool);
     const manual = manualOf(free);
-    const decisionRow = (label, entry, action, note, notYet = uncounted(free)) => {
-        const qualified = !isSize(entry?.bytes) || entry.bytes_complete === false;
-        return `<li class="storage-decision-row"><span class="storage-decision-label" data-i18n-fmt="storage.free.decision">${text(label)}<span class="storage-meta">${text(note)}</span></span><span class="storage-decision-size${qualified ? ' is-qualified' : ''}" data-i18n-fmt="storage.size">${text(sizeWords(entry, notYet))}</span>${action}</li>`;
+    const decisionRow = (label, entry, action, note) => {
+        const size = entry && `<span class="storage-decision-size${!isSize(entry.bytes) || entry.bytes_complete === false ? ' is-qualified' : ''}" data-i18n-fmt="storage.size">${text(sizeWords(entry, uncounted(free)))}</span>`;
+        return `<li class="storage-decision-row"><span class="storage-decision-label" data-i18n-fmt="storage.free.decision">${text(label)}<span class="storage-meta">${text(note)}</span></span>${size || ''}${action}</li>`;
     };
     const proposals = manual ? Math.min(manual.payloads > 0 ? manual.payloads : 0, manual.count) : 0;  // their own row
     const byHand = manual ? manual.count - proposals : 0;
-    const copiesEntry = byHand && { bytes: proposals ? null : manual.bytes, bytes_complete: !proposals && manual.bytes_complete };
     const scratch = manual ? Math.min(manual.retained > 0 ? manual.retained : 0, byHand) : 0;
     const said = BY_HAND[holdsOf(byHand - scratch, scratch)];
     const label = byHand ? [byHand > scratch ? copiesLine(byHand - scratch) : '', scratch ? scratchLine(scratch) : ''].filter(Boolean).join(' · ') : '';
-    const copies = (byHand ? decisionRow(label, copiesEntry, button(said.choose, 'data-free-manual-open', 'btn-default', '', inert(heldFlow(ui))), fmt(said.note)) : '')
+    const copies = (byHand ? decisionRow(label, proposals ? {} : manual, button(said.choose, 'data-free-manual-open', 'btn-default', '', inert(heldFlow(ui))), fmt(said.note)) : '')
         + (proposals ? decisionRow(plural(proposals, '{n} proposal to release heavy files of finished work', '{count} proposals to release heavy files of finished work'),
-            { bytes: byHand ? null : manual.bytes, bytes_complete: !byHand && manual.bytes_complete },
-            button('Choose files…', 'data-free-payload-open', 'btn-default', '', inert(heldFlow(ui))), fmt('Only if you choose; exactly the listed files go.'), false) : '');
+            null, button('Choose files…', 'data-free-payload-open', 'btn-default', '', inert(heldFlow(ui))), fmt('Only if you choose; exactly the listed files go.')) : '');
     const groupsEntry = saved.length && { bytes: freeSum(free, new Set(saved.map((g) => g.id))), bytes_complete: sumComplete(free, new Set(saved.map((g) => g.id))) };
     const groups = saved.length ? decisionRow(fmt('Saved work in {groups}', { groups: plural(saved.length, '{n} group', '{count} groups') }), groupsEntry, button('Choose groups…', 'data-free-saved', 'btn-default', '', inert(heldFlow(ui))), fmt('Only if you choose; a whole group is deleted permanently.')) : '';
     const each = reasons.length ? `<h4 class="storage-free-sub">Each item left out</h4>
@@ -850,9 +848,12 @@ const stuckSentence = (run) => (run?.stuck ? plural(run.stuck, '{n} could not be
 const failedSentence = (run) => (run?.failed ? plural(run.failed, '{n} could not be deleted.', '{count} could not be deleted.') : '');
 const notStartedSentence = (run) => (run?.not_started ? plural(run.not_started, '{n} was not started and stays as it was.', '{count} were not started and stay as they were.') : '');
 
-/** The counted size of what was removed, `null` when there is none to say: a size never counted, or the zero of a list
- *  never counted (nothing of it counted yet, not nothing removed; a counted list's zero is said). A partial count is a floor. */
-const removedSize = (free, run) => (isSize(run?.removed_bytes) && !(uncounted(free) && !run.removed_bytes) ? run.removed_bytes : null);
+// Manual runs have no groups. Where proposals were offered, their logical sizes can contribute to the run's total.
+const mayIncludePayloads = (free, run) => Array.isArray(run?.groups) && !run.groups.length && free.pool?.manual?.payloads > 0;
+
+/** A partial count is a floor. The zero of an uncounted list and a total that might mix size bases are omitted. */
+const removedSize = (free, run) => (isSize(run?.removed_bytes) && !(uncounted(free) && !run.removed_bytes) && !mayIncludePayloads(free, run)
+    ? run.removed_bytes : null);
 
 function runningHtml(free) {
     const { run } = free;
@@ -879,7 +880,7 @@ export function resultSentences(free, volume = null, now = new Date()) {
     const removed = itemsWord(run.removed || 0);
     const [pending, untouched] = [deletingSentence(run), notStartedSentence(run)];
     // A by-hand request where heavy files were offered may have released only part of some (said per item): no removal is claimed.
-    const byHand = Array.isArray(run.groups) && !run.groups.length && free.pool?.manual?.payloads > 0;
+    const byHand = mayIncludePayloads(free, run);
     const lead = run.stopped ? [fmt(byHand ? 'Finished with {items}, then stopped.' : 'Removed {items}, then stopped.', { items: removed }), pending, untouched].filter(Boolean).join(' ')
         : fmt(byHand ? 'Finished with {items}.' : 'Removed {items}.', { items: removed });
     const kept = (run.kept || []).filter((row) => row.count > 0).map((row) => (
