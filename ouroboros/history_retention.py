@@ -92,6 +92,28 @@ def _memory_files_digest(payload):
     return hashlib.sha256(machine_json(payload["files"]).encode("utf-8")).hexdigest()
 
 
+def has_readable_memory_export(root, base, rows):
+    """The adopted export already has its own readable canonical address."""
+    from ouroboros.confined_files import confined_directory, lexical_relative, physical_path
+    from ouroboros.workspace_capture_result import restored_store_spellings
+
+    spellings = restored_store_spellings(root)
+    base = physical_path(spellings, base)
+    for row in rows:
+        if (row.get("kind") != "memory_export" or row.get("copy_status") or row.get("released")
+                or row.get("status") not in (None, "ready")):
+            continue
+        if address := lexical_relative(base, row.get("path"), spellings):
+            parts = address.split("/")
+            try:
+                with confined_directory(spellings[0], (*base.relative_to(spellings[0]).parts, *parts[:-1])) as held:
+                    held.open_for_read(parts[-1])[0].close()
+            except FileNotFoundError:
+                continue
+            return True
+    return False
+
+
 def recovery_memory_export(base, child, task, *, source):
     """Publish beside previous exports, outside workspace capture generations.
 

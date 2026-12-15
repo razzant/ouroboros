@@ -9,9 +9,9 @@ import pathlib
 import re
 import subprocess
 import sys
-import tempfile
+import time
 import uuid
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import contextmanager, suppress
 from typing import Any, Dict, List, Optional, Tuple
 
 from supervisor.state import (
@@ -341,35 +341,32 @@ def _clear_update_intent() -> bool:
 def _run_git_process_bounded(
     cmd: List[str], *, timeout: Optional[float], cwd: Optional[pathlib.Path] = None,
     env: Optional[Dict[str, str]] = None, text: bool = True, stop_code: Optional[int] = None,
-    input_data: Optional[Any] = None, require_settled: bool = False, raise_start_failure: bool = False,
+    input_data: Optional[Any] = None, require_settled: bool = False, raise_start_failure: bool = False, stop=None,
 ) -> Tuple[int, Any, Any]:
     """Tracked Git with tree cleanup on timeout; ``None`` keeps the unbounded wait.
-    Stop refuses admission as rc 127 or ends the published child, also without a
-    timeout (except begun Stop in ``exit_finalization``). Bytes with ``text=False``
-    ride a rewound file (``work_domain._stdin_source``); str keeps Popen's text pipe.
-    ``require_settled`` refuses unknown/abnormal ends, a Windows Stop's ``stop_code`` too, with ``tree_ended``.
-    Only ``raise_start_failure`` callers get the original proven nonstart exception instead of rc 127."""
-    from ouroboros.platform_layer import kill_process_tree, subprocess_new_group_kwargs
+    Stop closes admission or stops the child; generation Stop exempts only ``exit_finalization``. Bytes ride a file.
+    ``require_settled`` reports abnormal/unknown ends (including ``stop_code``) with ``tree_ended``.
+    ``raise_start_failure`` preserves the proven nonstart exception; other callers get rc 127."""
+    from ouroboros.platform_layer import subprocess_new_group_kwargs
+    from ouroboros.process_containment import seconds_left
+    from ouroboros.work_domain import _stdin_source
     from ouroboros.tools.shell_process import (
-        CommandAdmissionClosed,
-        contained_popen,
-        retire_tracked,
-        tracked_start,
+        CommandAdmissionClosed, _kill_process_group, communicate_or_stop,
+        contained_popen, retire_tracked, tracked_start,
     )
 
-    limit = None if timeout is None else float(timeout)
-    cleanup_timeout = 10  # the existing post-kill wait, also used after communication failures
+    limit, cleanup_timeout, stop_by = None if timeout is None else float(timeout), 10, None
     empty = "" if text else b""
-    inputs, proc, interrupted = ExitStack(), None, None
+    source = owned = proc = interrupted = None
     try:
         try:
-            source, piped = None, input_data
+            piped = input_data
             if input_data is not None and not text:
-                source = inputs.enter_context(tempfile.TemporaryFile())
-                source.write(input_data)
-                source.seek(0)
+                source, owned = _stdin_source(input_data)
                 piped = None
             with tracked_start() as publish:
+                if stop is not None and stop():
+                    raise CommandAdmissionClosed("Stop closed Git before it started")
                 proc = contained_popen(
                     subprocess.Popen, [selected_git(), *cmd[1:]] if cmd and cmd[0] == "git" else cmd,
                     cwd=str(cwd or current_repo_dir()),
@@ -389,34 +386,33 @@ def _run_git_process_bounded(
                     exc.process_not_started = True
                     raise
             elif require_settled:
-                raise subprocess.SubprocessError(f"Git launch end not proven: {exc}") from exc
+                unsettled = subprocess.SubprocessError(f"Git launch end not proven: {exc}")
+                unsettled.tree_ended = False
+                raise unsettled from exc
             return 127, empty, str(exc) if text else str(exc).encode("utf-8", "replace")
 
         try:
-            stdout, stderr = proc.communicate(input=piped, timeout=limit)
+            stdout, stderr = communicate_or_stop(proc, limit, stop, tracked=True, input_data=piped,
+                                                cleanup_timeout=cleanup_timeout, caller_cleans_read_errors=True)
             code = int(proc.returncode if proc.returncode is not None else 1)
-        except subprocess.TimeoutExpired as exc:
-            kill_process_tree(proc)
-            raw_detail = exc.stderr
-            with suppress(Exception):
-                _, tail_error = proc.communicate(timeout=cleanup_timeout)
-                raw_detail = tail_error or raw_detail
-            detail = raw_detail.decode("utf-8", "replace") if isinstance(raw_detail, bytes) else raw_detail
-            message = f"git process timed out after {limit:g}s; termination requested: {' '.join(cmd)}"
-            if detail and (detail := detail.strip()):
-                message += f" ({detail})"
-            code, stdout = FETCH_TIMEOUT_RC, empty
-            stderr = message if text else message.encode("utf-8", "replace")
         except BaseException as exc:
-            interrupted = exc  # propagate the same interruption, with the tree measurement below
-            try:
-                kill_process_tree(proc)
-                proc.wait(timeout=cleanup_timeout)
-            except BaseException:
-                log.warning("Git exception cleanup is unconfirmed; its child stays tracked", exc_info=True)
-            raise
+            interrupted = exc
+            if not hasattr(exc, "local_exit_observed"):
+                stop_by = time.monotonic() + cleanup_timeout
+                try:  # Broken communication: wait for this root without reading its pipes again.
+                    _kill_process_group(proc, deadline=stop_by)
+                    proc.wait(timeout=seconds_left(stop_by))
+                except BaseException:
+                    log.warning("Git exception cleanup is unconfirmed; its child stays tracked", exc_info=True)
+            if not isinstance(exc, subprocess.TimeoutExpired):
+                raise
+            detail = os.fsdecode(exc.stderr or b"").strip()
+            phase = "termination requested" if getattr(exc, "kill_requested", None) is True else "termination request unconfirmed"
+            message = f"git process timed out after {limit:g}s; {phase}: {' '.join(cmd)}" + (f" ({detail})" if detail else "")
+            code, stdout, stderr = FETCH_TIMEOUT_RC, empty, message if text else message.encode("utf-8", "replace")
         finally:
-            settled = retire_tracked(proc)  # live or unknown trees stay named
+            measured = getattr(interrupted, "local_exit_observed", None)
+            settled = retire_tracked(proc, deadline=stop_by) if measured is None else measured
             if require_settled and interrupted is not None:
                 interrupted.tree_ended = settled
             if proc.returncode is not None:
@@ -434,7 +430,8 @@ def _run_git_process_bounded(
         return code, stdout if stdout is not None else empty, stderr if stderr is not None else empty
     finally:
         with suppress(OSError):
-            inputs.close()  # a failed buffered write may fail again on close
+            if owned is not None:
+                owned.close()
 
 
 def git_capture(
@@ -720,15 +717,16 @@ def _attach_detached_head_locked(branch: str, head: str) -> Tuple[bool, str]:
     """
     import queue
     import threading
-    from ouroboros.platform_layer import kill_process_tree, subprocess_new_group_kwargs
-    from ouroboros.tools.shell_process import _active_subprocesses, _subprocess_lock, tracked_start
+    from ouroboros.platform_layer import subprocess_new_group_kwargs
+    from ouroboros.process_containment import seconds_left
+    from ouroboros.tools.shell_process import _kill_process_group, contained_popen, retire_tracked, tracked_start
     from ouroboros.update_channels import get_rescue_git_timeout_sec
 
     timeout = get_rescue_git_timeout_sec()
-    proc, reader = None, None
+    proc, reader, stop_required = None, None, False
     try:
         with tracked_start() as publish:
-            proc = publish(subprocess.Popen(
+            proc = publish(contained_popen(subprocess.Popen,
                 [selected_git(), "update-ref", "--no-deref", "--stdin"], cwd=str(current_repo_dir()),
                 env=host_git_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, **subprocess_new_group_kwargs()))
@@ -760,33 +758,34 @@ def _attach_detached_head_locked(branch: str, head: str) -> Tuple[bool, str]:
             raise RuntimeError(output.decode("utf-8", "replace").strip() or "commit outcome unconfirmed")
         return True, ""
     except Exception as exc:
-        # An ordinary refusal releases Git's prepared locks through its protocol,
-        # rather than killing it and leaving lockfiles behind.
-        if proc is not None and proc.poll() is None and (reader is None or not reader.is_alive()):
-            try:
+        stop_required = proc is not None and isinstance(exc, (queue.Empty, subprocess.TimeoutExpired))
+        if not stop_required and proc is not None and proc.poll() is None and (reader is None or not reader.is_alive()):
+            try:  # an ordinary refusal lets Git release its prepared locks without stranding lockfiles
                 proc.communicate(input=b"abort\n", timeout=timeout)
             except Exception:
+                stop_required = True
                 log.warning("Could not confirm transaction abort", exc_info=True)
         return False, f"{type(exc).__name__}: {exc}"
     finally:
         if proc is not None:
-            if proc.poll() is None:
-                kill_process_tree(proc)  # an interrupted Git transaction is never retried
-            if reader is not None:
-                reader.join(timeout=10)
-            try:
-                if reader is None or not reader.is_alive():
-                    proc.communicate(timeout=10)
-            except Exception:
-                log.warning("Detached-HEAD transaction cleanup is unconfirmed", exc_info=True)
-            if proc.poll() is not None and (reader is None or not reader.is_alive()):
-                with _subprocess_lock:
-                    _active_subprocesses.discard(proc)
-                for pipe in (proc.stdin, proc.stdout):
-                    if pipe is not None:
-                        pipe.close()
+            stop_by = time.monotonic() + 10  # one cleanup allowance for witness, reader and pipes
+            if stop_required or proc.poll() is None:  # an exited leader can leave a pipe open in its tree
+                _kill_process_group(proc, deadline=stop_by)
+            if reader is not None and reader.is_alive():
+                reader.join(timeout=seconds_left(stop_by))
+            if reader is None or not reader.is_alive():
+                try:
+                    proc.communicate(timeout=seconds_left(stop_by))
+                except Exception:
+                    log.warning("Detached-HEAD pipe drain is unconfirmed; its handle stays tracked", exc_info=True)
+                else:
+                    for pipe in (proc.stdin, proc.stdout):
+                        if pipe is not None:
+                            pipe.close()
+                    if not retire_tracked(proc, deadline=stop_by):
+                        log.warning("Detached-HEAD Git tree cleanup is unconfirmed; its handle stays tracked")
             else:
-                log.warning("Detached-HEAD Git process/pipe cleanup is unconfirmed; its handle stays tracked")
+                log.warning("Detached-HEAD prepare reader is still running; its handle stays tracked")
 
 
 def _repair_detached_head_branch() -> None:

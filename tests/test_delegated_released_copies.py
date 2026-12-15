@@ -394,7 +394,7 @@ def test_a_released_executable_applies_on_a_repository_that_ignores_file_modes(t
     try:
         assert _capture_terminal_patch(ctx, entry)["checkout_released"] is True
         record = find_execution_snapshot(handle.snapshot_id)
-        sw._unpin_snapshot(target, record)
+        assert sw._unpin_snapshot(target, record)
         sw._update_record(handle.path, lambda row: {**{key: value for key, value in row.items() if key not in (
             "baseline_ref", "result_ref", "result_sha", "result_tree")}, "pins_released": "now"}, op="test")
         _git(target, "gc", "-q", "--prune=now")
@@ -414,7 +414,7 @@ def test_once_the_owner_released_the_pins_and_git_collected_b_an_apply_still_pro
 
     target, ctx, handle, _copy, entry, _capture = released
     record = find_execution_snapshot(handle.snapshot_id)
-    sw._unpin_snapshot(target, record)  # what storage_free._release_pins does
+    assert sw._unpin_snapshot(target, record)  # the Git retirement path used by Free
     sw._update_record(handle.path, lambda row: {**{key: value for key, value in row.items() if key not in (
         "baseline_ref", "result_ref", "result_sha", "result_tree")}, "pins_released": "now"}, op="test")
     _git(target, "gc", "-q", "--prune=now")

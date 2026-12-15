@@ -677,7 +677,7 @@ def test_a_layout_whose_inputs_stand_is_not_listed_and_each_input_wakes_it(data,
 
 
 def test_a_published_drive_arrival_is_looked_at_alone_consumed_once_and_best_effort(data, monkeypatch):
-    """The drive creator publishes the new drive (``task_custody.record_drive_arrival`` at the end of
+    """The drive creator publishes the new drive (``drive_pruning.record_drive_arrival`` at the end of
     ``headless.prepare_task_drive``): the next pass looks at that drive alone, with no listing and no
     other verdict compared, leaves the rest standing under the moved inputs, and forgets the publication
     in the transaction that records the pass; a publication landing during a walking pass survives it
@@ -704,7 +704,7 @@ def test_a_published_drive_arrival_is_looked_at_alone_consumed_once_and_best_eff
 
     def arrivals():
         with store.open_store(data, write=False) as txn:
-            return sorted(txn.set_rows(task_custody.DRIVE_ARRIVALS))
+            return sorted(txn.set_rows(drive_pruning.DRIVE_ARRIVALS))
 
     def at_work(task_id):
         drive = headless.prepare_task_drive(data, task_id, "empty")
@@ -750,7 +750,7 @@ def test_a_published_drive_arrival_is_looked_at_alone_consumed_once_and_best_eff
         return opening(root, write=write, **kwargs)
     with monkeypatch.context() as patch:
         patch.setattr(store, "open_store", refusing)
-        assert task_custody.record_drive_arrival(data, layout, "unpublished") is False
+        assert drive_pruning.record_drive_arrival(data, layout, "unpublished") is False
         drive = headless.prepare_task_drive(data, "unpublished", "empty")
     assert drive.is_dir() and arrivals() == []
     write_task_result(data, "unpublished", "running", child_drive_root=str(drive))
@@ -769,7 +769,7 @@ def test_the_arrival_publication_never_waits_for_a_busy_store_and_lands_on_a_fre
     import sqlite3
     import time
 
-    from ouroboros import drive_pruning, headless, server_maintenance as sm, task_custody
+    from ouroboros import drive_pruning, headless, server_maintenance as sm
     from ouroboros.startup_migrations import prepare_startup_state
     from ouroboros.task_results import write_task_result
 
@@ -783,7 +783,7 @@ def test_the_arrival_publication_never_waits_for_a_busy_store_and_lands_on_a_fre
 
     def arrivals():
         with store.open_store(data, write=False) as txn:
-            return sorted(txn.set_rows(task_custody.DRIVE_ARRIVALS))
+            return sorted(txn.set_rows(drive_pruning.DRIVE_ARRIVALS))
 
     sm._run_drive_custody_pass()  # the lap rests on the empty layout
     with contextlib.closing(sqlite3.connect(store.store_path(data), isolation_level=None)) as holder:

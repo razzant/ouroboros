@@ -127,8 +127,8 @@ def publish_capture(drive, task, *, ending="completed"):
     return path.parent, json.loads(path.read_bytes())
 
 
-def retire_published_capture(parent, child, task_id, *, drive_owner=None):
-    """Copy back an already finalized capture, then retire its real child store."""
+def retire_published_capture(parent, child, task_id, *, drive_owner=None, expected_hold=""):
+    """Copy back an already finalized capture, then ask the real retirer."""
     from ouroboros.headless import copy_child_task_result, retry_child_task_refs
     from ouroboros.task_custody import settle_child_drive
     from ouroboros.task_results import load_task_result, write_task_result
@@ -139,5 +139,9 @@ def retire_published_capture(parent, child, task_id, *, drive_owner=None):
     copy_child_task_result(parent, {"id": task_id, "drive_root": str(child), "workspace_root": row["workspace_root"]})
     retry_child_task_refs(parent, child, task_id)
     settled = settle_child_drive(parent, drive_owner or task_id, child, live=lambda _: False)
+    if expected_hold:
+        assert settled["status"] == "retained" and settled["reason"] == expected_hold, settled
+        assert child.exists()
+        return
     assert settled["status"] == "removed", settled
     assert not child.exists()

@@ -1005,6 +1005,7 @@ def test_storage_kind_reads_the_saved_count_from_the_installation_root_and_refus
     through the existing admission; a child selector is refused before any read."""
     from ouroboros import storage
 
+    ctx.is_direct_chat = True
     (ctx.drive_root / "observability").mkdir()
     (ctx.drive_root / "observability" / "a.bin").write_bytes(b"x" * 4096)
     table = [{"id": "model_calls", "group": "records", "roots": [(str(ctx.drive_root), ("observability",))]}]
@@ -1042,6 +1043,21 @@ def test_storage_kind_reads_the_saved_count_from_the_installation_root_and_refus
     assert disk["free_gb"] == round(disk["free_bytes"] / 1e9, 1) and disk["disk_read_at"], "the Storage page's decimal GB, dated"
     monkeypatch.setattr("shutil.disk_usage", lambda _path: (_ for _ in ()).throw(OSError("volume gone")))
     assert call(ctx, op="json", kind="storage")["data"]["disk"] == {}, "an unreadable disk is absent, never zero"
+
+
+@pytest.mark.parametrize("metadata", [{"parent_task_id": "root"}, {"presence": {"binding_id": "place"}}, {"presence": {}}])
+def test_scoped_storage_count_does_not_publish_another_tasks_free_receipt(ctx, metadata):
+    from ouroboros.storage_free_receipts import write_receipt
+
+    write_receipt(ctx.drive_root, {"request_id": "foreign-request", "state": "done", "actor": "mind:another-root",
+                                   "preview": {"plan_id": "foreign-plan", "groups": [{"items": ["private item"]}]}})
+    ctx.task_metadata = metadata
+    tools = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    tools.set_context(ctx)
+    response = json.loads(tools.execute("query_data", {"op": "json", "kind": "storage"}))
+    assert response["status"] == "ok" and "disk" in response["data"]
+    assert response["data"]["storage_free"] == {"status": "access_blocked"}
+    assert "foreign-plan" not in json.dumps(response) and "private item" not in json.dumps(response)
 
 
 def test_knowledge_history_lists_writes_without_bodies_from_the_installation_root(ctx, monkeypatch):

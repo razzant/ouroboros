@@ -207,7 +207,7 @@ def test_a_work_domain_deadline_without_a_confirmed_end_reaches_query_code_with_
         assert observed.stdout == b"PARTIAL SOURCE" and observed.stderr == b"PARTIAL DIAGNOSTIC"
         assert isinstance(raised[0].__cause__, subprocess.TimeoutExpired)
         answer = result.text
-        assert "timed out without the container confirming" in answer, answer
+        assert "container process group" in answer and "unconfirmed" in answer, answer
         assert "exit_code=unknown" in answer and "PARTIAL SOURCE" in answer and "PARTIAL DIAGNOSTIC" in answer, answer
         assert result.status == "error" and result.meta.get("backend_settled") is False, result
         # The registry's invocation drive owns these records, not fake_docker's standalone data root.

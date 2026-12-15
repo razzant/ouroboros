@@ -1278,12 +1278,12 @@ def _task_ownership_reason(task_id: str, *, ignore_review_operation: str = '', o
         ) else ""
 
 
-def task_settlement_liveness(task_id: str) -> Optional[bool]:
+def task_settlement_liveness(task_id: str, *, ownership=None) -> Optional[bool]:
     """The probe a destructive custody settlement asks (``task_custody.settle_child_drive``):
     True while ``task_has_live_ownership`` holds or the id waits in PENDING, None while a
     reap of this task (its slot or a queued/deferred reap job) makes absence inconclusive
     or the queue cannot be read, False only for proven absence. StoreBusy retains the
-    distinct busy cause. Callers without live maps cannot prove absence."""
+    distinct busy cause. Drive-family proofs can supply signed ownership reads, never a cached liveness verdict."""
     q = _queue_module()
     from supervisor import task_reaper, workers
 
@@ -1295,8 +1295,7 @@ def task_settlement_liveness(task_id: str) -> Optional[bool]:
         from ouroboros.store import StoreBusy
 
         locked = q._queue_lock._is_owned()
-        reads = settlement_reads(q.DRIVE_ROOT, task_id, locked=locked)
-        if reads is None:
+        if (reads := ownership or settlement_reads(q.DRIVE_ROOT, task_id, locked=locked)) is None:
             return None
         if not locked:
             _task_ownership_reason(task_id, ownership=reads)  # Prepare before the mutation lock.
@@ -1313,7 +1312,7 @@ def task_settlement_liveness(task_id: str) -> Optional[bool]:
             if any(worker.reaping and worker.busy_task_id == task_id for worker in workers.WORKERS.values()) \
                     or any(isinstance(job, dict) and str(job.get("task_id") or "") == task_id for job in jobs):
                 return None  # a reap of this task is queued or holds its slot: its process may live
-        if not locked:
+        if not locked and ownership is None:
             settlement_reads(q.DRIVE_ROOT, task_id, locked=False, prepared=reads)
         return False
     except StoreBusy:

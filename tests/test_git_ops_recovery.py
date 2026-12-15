@@ -364,6 +364,168 @@ def test_git_capture_unconfirmed_cleanup_keeps_custody_and_original_error(monkey
         child.stderr.close()
 
 
+@pytest.mark.parametrize("outcome", ["empty_tree", "root_only", "root_unconfirmed"])
+def test_git_pipe_error_waits_for_root_then_measures_tree_within_the_same_bound(monkeypatch, tmp_path, outcome):
+    from contextlib import nullcontext
+    from io import BytesIO
+
+    from ouroboros import process_containment
+    from ouroboros.tools import shell_process
+
+    failure = OSError("fixture pipe read failed")
+    now, calls, tracked = 100., [], set()
+
+    class Child:
+        returncode = None
+        stdin, stdout, stderr = BytesIO(), BytesIO(), BytesIO()
+
+        def communicate(self, *, timeout):
+            calls.append(("read", timeout))
+            raise failure
+
+        def wait(self, *, timeout):
+            nonlocal now
+            calls.append(("root", timeout))
+            if outcome == "root_unconfirmed":
+                now += timeout
+                raise subprocess.TimeoutExpired(["fixture"], timeout)
+            now += 2
+            self.returncode = 1
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    child = Child()
+
+    def request(proc, *, deadline):
+        nonlocal now
+        assert proc is child and child in tracked
+        calls.append(("request", deadline))
+        now += 4
+
+    def tree(proc, *, wait):
+        assert proc is child and child.returncode == 1
+        calls.append(("tree", wait))
+        return False if outcome == "empty_tree" else None
+
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(process_containment, "time", clock)
+    monkeypatch.setattr(git_ops, "time", clock)
+    monkeypatch.setattr(shell_process, "tracked_start", lambda: nullcontext(tracked.add))
+    monkeypatch.setattr(shell_process, "contained_popen", lambda *_a, **_kw: child)
+    monkeypatch.setattr(shell_process, "_active_subprocesses", tracked)
+    monkeypatch.setattr(shell_process, "stop_begun", lambda: False)
+    monkeypatch.setattr(shell_process, "_kill_process_group", request)
+    monkeypatch.setattr(shell_process, "_tree_remains", tree)
+
+    with pytest.raises(OSError) as caught:
+        git_ops._run_git_process_bounded(["fixture"], timeout=30, cwd=tmp_path, require_settled=True)
+    assert caught.value is failure and failure.tree_ended is (outcome == "empty_tree")
+    root_ended = outcome != "root_unconfirmed"
+    assert calls == [("read", 30), ("request", 110), ("root", 6)] + ([("tree", 4)] if root_ended else [])
+    assert child.stdout.closed is child.stderr.closed is child.stdin.closed is root_ended
+    assert tracked == (set() if outcome == "empty_tree" else {child})
+
+
+@pytest.mark.parametrize("ending", ["stop", "timeout"])
+@pytest.mark.parametrize("outcome", ["empty_tree", "root_only", "root_unconfirmed", "budget_spent", "panic"])
+def test_git_drain_error_preserves_interruption_and_uses_only_the_remaining_bound(monkeypatch, tmp_path, ending, outcome):
+    from contextlib import nullcontext
+    from io import BytesIO
+
+    from ouroboros import config, process_containment
+    from ouroboros.tools import shell_process
+
+    now, calls, tracked = 100., [], set()
+    stopped = False
+    first_wait = 1 if ending == "stop" else 2
+    expired = subprocess.TimeoutExpired(["fixture"], first_wait, output=b"prefix", stderr=b"first diagnostic")
+
+    class Child:
+        args = expired.cmd
+        returncode = None
+        stdin, stdout, stderr = BytesIO(), BytesIO(), BytesIO()
+
+        def communicate(self, *, timeout):
+            nonlocal now, stopped
+            calls.append(("read", timeout))
+            if len(calls) == 1:
+                now += timeout
+                stopped = ending == "stop"
+                raise expired
+            now += timeout if outcome == "budget_spent" else 2
+            if outcome == "panic":
+                monkeypatch.setattr(shell_process, "_panic_requested", True)
+            raise OSError("fixture drain failed")
+
+        def wait(self, *, timeout):
+            nonlocal now
+            calls.append(("root", timeout))
+            if outcome == "root_unconfirmed":
+                now += timeout
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            now += 2
+            self.returncode = 1
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    child = Child()
+
+    def request(proc, *, deadline):
+        nonlocal now
+        assert proc is child and child in tracked
+        calls.append(("request", deadline))
+        now += 3
+        proc._ouroboros_kill_requested = True
+        return True
+
+    def tree(proc, *, wait):
+        assert proc is child and child.returncode == 1
+        calls.append(("tree", wait))
+        return False if outcome == "empty_tree" else None
+
+    clock = SimpleNamespace(monotonic=lambda: now)
+    for module in (shell_process, process_containment, git_ops):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 1)
+    monkeypatch.setattr(shell_process, "_active_subprocesses", tracked)
+    monkeypatch.setattr(shell_process, "_panic_requested", False)
+    monkeypatch.setattr(shell_process, "tracked_start", lambda: nullcontext(tracked.add))
+    monkeypatch.setattr(shell_process, "contained_popen", lambda *_a, **_kw: child)
+    monkeypatch.setattr(shell_process, "stop_begun", lambda: False)
+    monkeypatch.setattr(shell_process, "_kill_process_group", request)
+    monkeypatch.setattr(shell_process, "_tree_remains", tree)
+
+    stop = (lambda: stopped) if ending == "stop" else None
+    with pytest.raises(subprocess.SubprocessError) as caught:
+        git_ops._run_git_process_bounded(child.args, timeout=2, cwd=tmp_path, stop=stop, require_settled=True)
+    tree_ended = outcome == "empty_tree"
+    assert caught.value.tree_ended is tree_ended
+    if ending == "stop":
+        assert isinstance(caught.value, shell_process.CommandStopped)
+        assert (caught.value.output, caught.value.stderr) == ("prefix", "first diagnostic")
+        assert caught.value.kill_requested is True and caught.value.exit_observed is tree_ended
+    else:
+        assert f"rc {git_ops.FETCH_TIMEOUT_RC}" in str(caught.value)
+        assert "timed out after 2s; termination requested" in str(caught.value)
+        assert "first diagnostic" in str(caught.value)
+        assert (expired.output, expired.stderr) == (b"prefix", b"first diagnostic")
+        assert expired.local_exit_observed is expired.tree_ended is tree_ended
+
+    root_ended = outcome in {"empty_tree", "root_only"}
+    expected = [("read", first_wait), ("request", 110 + first_wait), ("read", 7)]
+    if outcome not in {"budget_spent", "panic"}:
+        expected.append(("root", 5))
+    if root_ended:
+        expected.append(("tree", 3))
+    assert calls == expected  # no second drain, termination request, or renewed wait
+    assert child.stdout.closed is child.stderr.closed is child.stdin.closed is root_ended
+    assert tracked == (set() if tree_ended else {child})
+
+
 @pytest.mark.parametrize("chosen_git", [
     pytest.param("/fixture/System Git/bin/git", id="system"),
     pytest.param(r"Q:\Fixture App\git-standalone\cmd\git.exe", id="bundled"),
@@ -567,7 +729,7 @@ def test_git_bytes_stdin_is_a_rewound_file_until_wait_and_str_keeps_its_pipe(mon
                                    "interrupt"])
 def test_prepared_git_stdin_closes_on_failure_without_retry(monkeypatch, tmp_path, stage):
     import io
-    from ouroboros import platform_layer
+    from ouroboros import platform_layer, work_domain
     from ouroboros.tools import shell_process
     from tests.test_tracked_tree_containment import fake_tree_read
 
@@ -615,7 +777,7 @@ def test_prepared_git_stdin_closes_on_failure_without_retry(monkeypatch, tmp_pat
             return b"", b""  # the tail read after the kill
 
         def wait(self, timeout):
-            assert timeout == 10 and not sources[0].closed
+            assert 0 <= timeout <= 10 and not sources[0].closed  # the witness retry and drain share this allowance
             raise subprocess.TimeoutExpired(["git"], timeout)
 
     child = Child()
@@ -627,7 +789,7 @@ def test_prepared_git_stdin_closes_on_failure_without_retry(monkeypatch, tmp_pat
             raise failure
         return child
 
-    monkeypatch.setattr(git_ops.tempfile, "TemporaryFile", temporary)
+    monkeypatch.setattr(work_domain.tempfile, "TemporaryFile", temporary)
     monkeypatch.setattr(shell_process, "contained_popen", start)
     monkeypatch.setattr(platform_layer, "kill_process_tree", lambda proc: killed.append(proc))
     if stage == "stop":
@@ -649,3 +811,60 @@ def test_prepared_git_stdin_closes_on_failure_without_retry(monkeypatch, tmp_pat
         assert all(source.closed for source in sources)
     finally:
         shell_process._active_subprocesses.discard(child)
+
+
+@pytest.mark.parametrize("tree_ended", [False, True])
+def test_stoppable_review_git_keeps_binary_input_and_measured_tree_end(monkeypatch, tmp_path, tree_ended):
+    """The bounded reader sends no bytes to the pipe on any poll, and does not retry retirement with a fresh bound."""
+    from contextlib import nullcontext
+
+    from ouroboros import config, process_containment
+    from ouroboros.tools import shell_process
+
+    state = SimpleNamespace(now=0., stopped=False)
+    clock = SimpleNamespace(monotonic=lambda: state.now)
+    for module in (shell_process, process_containment):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 1)
+    waits, requests, measurements, sources = [], [], [], []
+
+    class Child:
+        args = ["fixture"]
+        returncode = stdin = stdout = stderr = None
+
+        def communicate(self, *, timeout):  # no input argument: the child already owns its file
+            waits.append(timeout)
+            assert not sources[0].closed
+            state.now += timeout
+            self.returncode = 0  # root exit alone says nothing about the tree
+            if not state.stopped:
+                state.stopped = True
+                raise subprocess.TimeoutExpired(self.args, timeout, output=b"first")
+            return b"first and drained", b""
+
+    child = Child()
+
+    def spawn(_factory, _argv, *, stdin, **_opts):
+        sources.append(stdin)
+        assert stdin.read() == b"\0\xff\r\n"
+        return child
+
+    def retire(proc, *, deadline):
+        assert proc is child and proc.returncode == 0
+        measurements.append(deadline)
+        return tree_ended
+
+    def request(proc, *, deadline):
+        requests.append((proc, deadline))
+        return True
+
+    monkeypatch.setattr(shell_process, "contained_popen", spawn)
+    monkeypatch.setattr(shell_process, "tracked_start", lambda: nullcontext(lambda proc: proc))
+    monkeypatch.setattr(shell_process, "_kill_process_group", request)
+    monkeypatch.setattr(shell_process, "retire_tracked", retire)
+    with pytest.raises(shell_process.CommandStopped) as raised:
+        git_ops._run_git_process_bounded(child.args, timeout=30, cwd=tmp_path, text=False, input_data=b"\0\xff\r\n",
+                                        require_settled=True, stop=lambda: state.stopped)
+    assert waits == [1, 10] and requests == [(child, 11)] and measurements == [11]
+    assert raised.value.tree_ended is raised.value.exit_observed is tree_ended
+    assert raised.value.output == "first and drained" and sources[0].closed

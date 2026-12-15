@@ -1,4 +1,7 @@
 import pathlib
+import subprocess
+
+import pytest
 
 from ouroboros.tools.query_code import _query_code
 from ouroboros.tools.registry import ToolContext, ToolRegistry
@@ -124,6 +127,35 @@ def test_query_code_registered_and_policy_wired(tmp_path):
     assert "query_code" in ACTING_SUBAGENT_TOOL_NAMES
     assert "query_code" in READ_ONLY_PARALLEL_TOOLS
     assert TOOL_RESULT_LIMITS["query_code"] == 80_000
+
+
+@pytest.mark.parametrize(("backend", "cli"), [(True, False), (False, True), (None, None)],
+                         ids=["backend-confirmed", "cli-confirmed", "no-exit-evidence"])
+def test_query_code_preserves_the_two_work_exit_receipts(tmp_path, monkeypatch, backend, cli):
+    from ouroboros import work_domain
+    from ouroboros.loop_tool_execution import _typed_result_metadata
+    from ouroboros.task_finalization import _prior_tool_allows_quota_continue
+
+    observed = subprocess.CompletedProcess(["fixture"], None, b"partial source", b"partial diagnostic")
+    if backend is not None:
+        observed.backend_settled, observed.cli_settled = backend, cli
+
+    def interrupted(*_args, **_options):
+        # The production producer raises at this boundary on an unconfirmed side.
+        if backend is None:
+            raise work_domain.WorkDomainUnsettled("exit unconfirmed", observed)
+        work_domain._confirmed(observed, "fixture")
+
+    monkeypatch.setattr("ouroboros.tools.query_code._query_code_read", interrupted)
+    registry = ToolRegistry(repo_dir=_repo(tmp_path), drive_root=tmp_path / "data")
+    result = registry.execute_result("query_code", {"op": "symbols", "query": "Worker"})
+    assert (result.status, result.code) == ("error", "TOOL_ERROR")
+    assert result.meta["backend_settled"] is (backend is True)
+    assert result.meta["cli_settled"] is (cli is True)
+    assert result.meta["process_not_started"] is False and result.meta["operation_outcome"] == "unknown"
+    assert all(part in result.text for part in ("exit_code=unknown", "partial source", "partial diagnostic"))
+    trace = {"tool": "query_code", **_typed_result_metadata("query_code", result.text, True, result)}
+    assert not _prior_tool_allows_quota_continue(trace)
 
 
 def test_query_code_workspace_and_subagent_schema_roots(tmp_path):

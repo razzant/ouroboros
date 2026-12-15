@@ -277,8 +277,20 @@ def declared_capture_paths(manifest: dict) -> list[str]:
     text_paths = set(manifest.get("tracked_changed") or ()) | set(manifest.get("untracked_included") or ())
     text_paths.difference_update(row["path"] for row in manifest.get("tracked_excluded") or ()
                                  if isinstance(row, dict) and row.get("path"))
+    text_paths.difference_update(row["path"] for row in unapplied_file_rows(manifest))
     return sorted(text_paths | {row["path"] for row in manifest.get("file_output_changes") or ()
                                 if isinstance(row, dict) and row.get("path")})
+
+
+def unapplied_file_rows(manifest):
+    """Capture exclusions with an independent recovery record (including a deleted postimage)."""
+    return (row for key in ("untracked_excluded", "tracked_excluded") for row in manifest.get(key) or ()
+            if isinstance(row, dict) and "unapplied_postimage" in row)
+
+
+def saved_file_paths(manifest):
+    """Both file routes can hold recovery records even when the Git diff failed."""
+    return [row["path"] for row in [*(manifest.get("file_output_changes") or ()), *unapplied_file_rows(manifest)]]
 
 
 def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retained", unstaged=()) -> str:
@@ -290,11 +302,17 @@ def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retaine
     manifest = manifest or {}
     verified = manifest.get("file_results_carried", ()) if carried is None else carried
     held = {str(row["path"] if isinstance(row, dict) else row) for row in verified}
-    reasons, excluded, evidence = {}, [], 0
+    reasons, excluded, unapplied, evidence = {}, [], [], 0
     for key in ("sensitive_blocked", "untracked_excluded", "tracked_excluded"):
         for item in manifest.get(key) or ():
             path, reason = (item.get("path"), item.get("reason")) if isinstance(item, dict) else (item, "")
-            if path and reason == NAMED_EVIDENCE_EXCLUSION:
+            if isinstance(item, dict) and "unapplied_postimage" in item:
+                side = item["unapplied_postimage"]
+                where = ("deleted in the copy" if side is None else "see its record in workspace_patch.json")
+                if isinstance(side, dict) and side.get("name"):
+                    where = f"recovery artifact {side['name']} beside workspace_patch.json"
+                unapplied.append(f"{path!r} ({reason}; {where})")
+            elif path and reason == NAMED_EVIDENCE_EXCLUSION:
                 evidence += 1
             elif path:
                 name = f"{path} ({reason})" if reason else path
@@ -311,6 +329,8 @@ def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retaine
     if excluded:
         lines.append(f"⚠️ {len(excluded)} file(s) EXCLUDED from this patch by capture policy: {listed(excluded)}. "
                      "If one is a deliverable, recover it from the child workspace or reproduce it.")
+    if unapplied:
+        lines.append(f"{len(unapplied)} path(s) left out of apply: {listed(unapplied)}.")
     if held:
         action = {"retained": "retained; this call applied and staged none",
                   "applied": "delivered and staged except where marked",
