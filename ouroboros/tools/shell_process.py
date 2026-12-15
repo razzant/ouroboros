@@ -228,13 +228,10 @@ def tracked_start():
     global _spawning_subprocesses
     finalizing = getattr(_FINALIZING, "active", False)
     with _start_settled:
-        refusal = ("Emergency Stop has retired command admission" if _panic_requested else
-                   "this server generation's stop has begun: command admission is closed"
-                   if stop_begun() and not finalizing else "")
-        if not refusal:
-            _spawning_subprocesses += 1
-    if refusal:
-        raise CommandAdmissionClosed(refusal)
+        if _panic_requested or (not finalizing and stop_begun()):
+            raise CommandAdmissionClosed("Emergency Stop has retired command admission" if _panic_requested else
+                                         "this server generation's stop has begun: command admission is closed")
+        _spawning_subprocesses += 1
     stopping: list = []
 
     def publish(proc):
@@ -255,7 +252,11 @@ def tracked_start():
     finally:
         try:
             for proc in stopping:  # Panic only requests; the ordinary stop's tree kill is synchronous
-                request_process_tree_kill(proc) if _panic_requested else _kill_process_group(proc)
+                if not _panic_requested and _held(proc).get("_ouroboros_stop_exit"):
+                    _held(proc)["_ouroboros_kill_requested"] = True
+                    _end_tree(proc)
+                else:
+                    request_process_tree_kill(proc) if _panic_requested else _kill_process_group(proc)
         except Exception:
             log.warning("A child published into a stop was not stopped by its starter; it stays tracked",
                         exc_info=True)
@@ -660,8 +661,8 @@ def _end_tree(proc) -> None:
     if "_ouroboros_group_held" in _held(proc):
         _kill_process_group(proc)
     elif (job := _held(proc).get("_ouroboros_job")) is not None:
-        if job_has_running_member(job) is not False:
-            terminate_job(job)  # the handle is authority even when the membership read failed
+        if job_has_running_member(job) is not False:  # the handle is authority even when the membership read failed
+            terminate_job(job, *_held(proc).get("_ouroboros_stop_exit", ()))  # a writer's own Stop exit code
     elif proc.poll() is None:
         _kill_process_group(proc)
 

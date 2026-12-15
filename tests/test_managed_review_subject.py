@@ -196,12 +196,14 @@ def test_frozen_system_index_of_a_managed_resolution_is_the_managed_artifact(tmp
     """§6 Subject operation: freezing the system repo's ``index`` goes through
     the gate's own managed path — the frozen subject carries the SAME artifact
     and S tree as ``managed_review_subject(surface="gate")``, records the gate
-    binding tree, and the wave's capture seam keeps reading the system index
-    through the live managed call (byte-identical to today)."""
-    from ouroboros.tools.review import _capture_triad_staged_diff
+    binding tree, and the wave uses this artifact rather than rebuilding a
+    managed subject on the live index."""
+    from ouroboros.tools.review import _capture_triad_staged_diff, _subject_changed_paths
     from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
 
     repo, ctx, _tx = _managed_resolution_repo(tmp_path, monkeypatch)
+    _git(repo, "config", "diff.renames", "true")
+    assert _git(repo, "mv", "keep.txt", "kept.txt").returncode == 0
     frozen = freeze_subject(ctx, ReviewSubjectSpec(
         root_kind="system_repo", root=str(repo), kind="index", surface="commit_gate", layer="body"))
     subject = managed_review_subject(ctx, repo)
@@ -214,11 +216,15 @@ def test_frozen_system_index_of_a_managed_resolution_is_the_managed_artifact(tmp
     assert frozen.name_status == subject.name_status
     assert frozen.tree_sha in ctx._last_review_subject_trees  # the gate's binding assert input
     assert frozen.render_prompt_diff(unified=0) == capture_review_diff(ctx, repo, unified=0)
-    # The triad capture seam: the system index is read through the live managed
-    # call (same artifact, same S tree), not replayed from the frozen copy.
+    # The same frozen artifact is the triad's reviewed subset; preflight sees the full candidate.
     diff_text, seam_subject, block = _capture_triad_staged_diff(ctx, str(repo), frozen=frozen)
     assert block is None and diff_text == frozen.diff_text
     assert seam_subject is not None and seam_subject.staged_tree == frozen.tree_sha
+    paths, preflight = _subject_changed_paths(frozen, repo)
+    assert "official.txt" in paths and ("A", "official.txt") in preflight
+    assert ("D", "keep.txt") in preflight and ("A", "kept.txt") in preflight
+    assert "kept.txt" in paths and "keep.txt" not in paths
+    assert "official.txt" not in seam_subject.touched_paths() and "resolver_note.txt" in seam_subject.touched_paths()
 
 
 def test_gate_subject_binding_mismatch_blocks_commit(tmp_path, monkeypatch):
@@ -841,7 +847,14 @@ def test_m0_missing_gate_fallback_body_is_pinned_index_tree(tmp_path, monkeypatc
         lambda *a, **k: pytest.fail("fallback re-captured --cached instead of the pinned S"),
     )
     rendered = subject.render_prompt_diff()
+    pinned = _git(repo, "rev-parse", "HEAD").stdout.strip()  # the re-parented base: a root commit, no HEAD^
+    expected = rs._tree_delta_diff(repo, pinned, subject.staged_tree, 0)
+    other = tx["pre_update_sha"]  # another real commit of this fixture; its delta to S differs from the pinned one
+    assert other != pinned and rs._tree_delta_diff(repo, other, subject.staged_tree, 0) != expected
+    moved = _git(repo, "update-ref", "HEAD", other)
+    assert moved.returncode == 0, moved.stderr
     compact = subject.render_prompt_diff(unified=0)
+    assert compact.endswith(expected)
 
     for body in (rendered, compact):
         assert "EVIL-PAYLOAD" in body          # what commits IS what is rendered

@@ -38,6 +38,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional
 
 from ouroboros.contracts.schema_versions import read_schema_version, with_schema_version
+from ouroboros.review_dispatch import fit_withheld, panel_submission_facts
 from ouroboros.review_execution_projection import (
     api_reply_model, api_review_dispatch_evidence, distinct_model_facts, ledger_seat_model, normalize_model_name, plan_unparseable_ledger_row,
 )
@@ -1061,7 +1062,7 @@ def build_rows(facts: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Join roster, actors and executions. A legacy raw row without parts is a packet seat asked change."""
     structured = dict(facts.get("structured") or {})
     executions, since = dict(facts.get("slot_executions") or {}), str(structured.get("started_ts") or "")
-    raws = [r for r in (facts.get("triad_raw") or []) if isinstance(r, dict)]
+    raws = [r for r in (facts.get("triad_raw") or []) if isinstance(r, dict) and not fit_withheld(r)]
     plans = list(structured.get("rows") or []) or [
         {"slot_id": r.get("slot_id") or "", "model": r.get("model_id") or "", "route": r.get("route") or "api_chat",
          "parts": list(r.get("parts") or (PART_CHANGE,)), "retrieves": PART_COUPLING in (r.get("parts") or ()),
@@ -1187,47 +1188,48 @@ def round_sha_of(*, rebuttal_sha: str = "", questions: Any = (), goal: str = "",
     return hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _reusable_in(drive_root: Any, key: str, path: pathlib.Path, lookup: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """The newest settled, dispatched record of ``key`` indexed in ONE segment, else ``None``."""
+def _reusable_in(drive_root, key, path, lookup, legacy_key, owner_task, gap):
     rows = [row for row in iter_jsonl_objects(path) if isinstance(row, dict)]
-    lookup["rows_read"] = int(lookup.get("rows_read") or 0) + len(rows)
+    lookup["rows_read"] += len(rows)
     for row in reversed(rows):
-        if str(row.get("reuse_key") or "") != key:
+        candidate = str(row.get("reuse_key") or "")
+        historical = bool(candidate and legacy_key and candidate != key and candidate == legacy_key(row))
+        if candidate != key and not historical:
             continue
-        try:
+        record = None
+        with contextlib.suppress(ValueError):
             record = load_record(drive_root, str(row.get("record_id") or ""))
-        except ValueError:
-            continue
-        if (record is not None and record.get("state") == STATE_SETTLED
-                and str((record.get("fingerprints") or {}).get("reuse_key") or "") == key and reusable_outcome(record)):
-            return record
-    return None
+        fingerprints = (record or {}).get("fingerprints")
+        bound = (isinstance(fingerprints, dict) and record.get("record_id") == row.get("record_id")
+                 and fingerprints.get("reuse_key") == candidate and (not historical or legacy_key(record) == candidate))
+        if bound and record.get("state") == STATE_SETTLED and reusable_outcome(record):
+            return record, gap
+        if historical and (not bound and row.get("state") == STATE_SETTLED or (
+                owner_task and row.get("task_id") == owner_task and (not bound or record.get("state") != STATE_SETTLED))):
+            raise ValueError(f"The indexed prior review {row.get('record_id')} cannot be verified; no new review was sent.")
+        if not bound and candidate == key and owner_task and row.get("task_id") == owner_task and (
+                row.get("state") == STATE_SETTLED and row.get("surface") in {"change", "preflight"} and not row.get("dispatch_refusal")):
+            gap = gap or str(row.get("record_id") or "unknown")
+    return None, gap
 
 
-def find_reusable(drive_root: Any, reuse_key: str, *, lookup: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-    """The newest SETTLED, DISPATCHED record carrying this reuse key, else ``None``.
-    A pending record, a refusal (``NOT_DISPATCHED``) or an unperformed wave is never
-    reused: the author is owed a real wave, not a replayed gap (advisers alone who all answered are: ``reusable_outcome``).
-
-    The read is staged and disclosed. The bounded hot index (``INDEX_MAX_BYTES``) is
-    read first; archived segments are opened only after a hot miss — every new
-    subject is one — newest first, and only until the first match. ``lookup``, when
-    given, receives what the call read: ``rows_read`` and ``archive_segments`` (the
-    segments opened), and an archive read is logged with those counts."""
-    key = str(reuse_key or "").strip()
+def find_reusable(drive_root, reuse_key, *, lookup=None, legacy_key=None, owner_task=""):
+    """First usable settled record: hot, then newest archive first; count reads and recheck legacy keys against full records."""
     facts = lookup if lookup is not None else {}
     facts.update({"rows_read": 0, "archive_segments": 0})
-    if not key:
+    if not (key := str(reuse_key or "").strip()):
         return None
-    record = _reusable_in(drive_root, key, index_path(drive_root), facts)
+    record, gap = _reusable_in(drive_root, key, index_path(drive_root), facts, legacy_key, owner_task, None)
     for segment in reversed(_index_segments(drive_root)) if record is None else ():
         facts["archive_segments"] += 1
-        record = _reusable_in(drive_root, key, segment, facts)
+        record, gap = _reusable_in(drive_root, key, segment, facts, legacy_key, owner_task, gap)
         if record is not None:
             break
     if facts["archive_segments"]:
         log.info("review ledger reuse lookup missed the hot index and opened %d archived segment(s) (%d rows read, %s)",
                  facts["archive_segments"], facts["rows_read"], "found" if record is not None else "no settled record")
+    if record is None and gap is not None:
+        raise ValueError(f"The indexed prior review {gap} cannot be verified; no new review was sent.")
     return record
 
 
@@ -1300,7 +1302,7 @@ def build_wave_record(facts: Dict[str, Any], *, surface: str, record_id: str = "
         enforcement_blocks=bool(facts.get("enforcement_blocks")),
         panel={**panel_facts(rows, composition=str(facts.get("composition") or "full_pool"),
                           reason=str(facts.get("composition_reason") or ""), chosen_by=str(facts.get("chosen_by") or "owner")),
-               **dict(facts.get("panel") or {}),
+               **panel_submission_facts(facts),
                "not_reached": panel_not_reached(rows, lost_is_terminal=bool(facts.get("lost_seat_terminal")))},
         rows=rows, verdict=verdict,
         tests=dict(facts.get("tests") or {"policy": "NOT_RUN", "result": UNKNOWN}),
@@ -1387,17 +1389,17 @@ def settle_pending_payload(prior: Dict[str, Any], fresh: Dict[str, Any]) -> Dict
         merged = {**{k: v for k, v in kept.items() if k not in alone}, **row,
                   **{field: kept[field] for field in ROW_PROVENANCE_FIELDS if field in kept}, **_settled_sources(kept, row)}
         rows.append(merged)
-    settled["rows"], surface, gate_reason = rows, settled.get("surface"), str((fresh.get("verdict") or {}).get("reason") or "")
+    prior_verdict, fresh_verdict = prior.get("verdict") or {}, fresh.get("verdict") or {}
+    settled["rows"], surface, gate_reason = rows, settled.get("surface"), str(fresh_verdict.get("reason") or "")
     counted_open = any(seat_open(r) for r in counted_roster(rows, surface) if not r.get("additional"))
     still_open = counted_open or (surface == "commit_gate" and prior.get("state") != STATE_SETTLED and any(map(seat_open, rows)))
     verdict = reduce_verdict(rows, gate_blocked=gate_reason.startswith("gate_block"), gate_reason=gate_reason.removeprefix("gate_block:"),
                              pending=counted_open, dispatch_refusal=settled.get("dispatch_refusal"))
     for name in (*HEAVY_VERDICT_FIELDS, "degraded_reasons", "wave_failures"):
-        values = [*((prior.get("verdict") or {}).get(name) or []), *((fresh.get("verdict") or {}).get(name) or [])]
-        verdict[name] = _merge_evidence(values)
-    settled.update(verdict=verdict, state=STATE_PENDING if still_open else STATE_SETTLED,
+        if name != "wave_failures" or name in prior_verdict or name in fresh_verdict:
+            verdict[name] = _merge_evidence(prior_verdict.get(name) or [], fresh_verdict.get(name) or [])
+    settled.update(verdict=verdict, cost=record_cost(rows), state=STATE_PENDING if still_open else STATE_SETTLED,
                    panel={**settled.get("panel", {}), "not_reached": panel_not_reached(rows, lost_is_terminal=not still_open)})
-    settled["cost"] = record_cost(rows)
     return settled
 
 

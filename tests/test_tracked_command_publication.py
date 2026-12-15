@@ -143,6 +143,81 @@ def test_the_stop_waits_for_a_start_in_flight_and_its_starter_ends_the_late_chil
     assert child not in shell_process._active_subprocesses and shell_process._spawning_subprocesses == 0
 
 
+@pytest.mark.parametrize("case", ["measured_stop", "unconfirmed_job", "git_refusal", "panic_request"])
+def test_late_git_job_publication_preserves_the_ordinary_stop_exit(monkeypatch, tmp_path, case):
+    """Real publication and Git classification, with only a stand-in Job and no process or signal."""
+    from ouroboros.tools.review_checkout import _OWNED_STOP_EXIT
+
+    job, tracked, requests = object(), set(), []
+
+    class Git:
+        returncode = stdin = stdout = stderr = None
+
+        def __init__(self):
+            self._ouroboros_job = job  # contained_popen publishes the witness on the instance
+
+        def poll(self):
+            return self.returncode
+
+        def communicate(self, **_kwargs):
+            # A normal Git refusal looks like the old late publication's default exit code.
+            if self.returncode is None:
+                self.returncode = 1
+            return b"", b"fixture"
+
+    proc, door = Git(), {"stopping": False}
+
+    def spawn(*_args, **_kwargs):
+        assert shell_process._spawning_subprocesses == 1 and not tracked
+        if case == "panic_request":
+            shell_process._panic_requested = True
+        else:
+            door["stopping"] = case != "git_refusal"
+        return proc
+
+    def terminate(handle, code=1):
+        assert handle is job and proc in tracked and shell_process._spawning_subprocesses == 1
+        requests.append(("job", code))
+        proc.returncode = code
+
+    def generic_end(target):
+        assert target is proc
+        terminate(target._ouroboros_job)  # same default as the generic platform request
+
+    def request_only(target):
+        assert target is proc and target in tracked
+        requests.append(("panic", 1))
+        target.returncode = 1
+
+    monkeypatch.setattr(shell_process, "_panic_requested", False)
+    monkeypatch.setattr(shell_process, "_spawning_subprocesses", 0)
+    monkeypatch.setattr(shell_process, "_active_subprocesses", tracked)
+    monkeypatch.setattr(shell_process, "stop_begun", lambda: door["stopping"])
+    monkeypatch.setattr(shell_process, "maintain_tracked_children", lambda: None)
+    monkeypatch.setattr(shell_process, "contained_popen", spawn)
+    monkeypatch.setattr(shell_process, "terminate_job", terminate)
+    monkeypatch.setattr(shell_process, "kill_process_tree", generic_end)
+    monkeypatch.setattr(shell_process, "request_process_tree_kill", request_only)
+    monkeypatch.setattr(shell_process, "job_has_running_member",
+                        lambda _: None if case == "unconfirmed_job" else proc.returncode is None)
+
+    def run():
+        return git_ops._run_git_process_bounded(
+            ["fixture-git", "worktree", "add"], cwd=tmp_path, timeout=1, text=False,
+            require_settled=True, stop_code=_OWNED_STOP_EXIT)
+
+    if case in {"measured_stop", "unconfirmed_job"}:
+        with pytest.raises(subprocess.SubprocessError, match=f"rc {_OWNED_STOP_EXIT}") as outcome:
+            run()
+        assert outcome.value.tree_ended is (case == "measured_stop")
+        assert requests == [("job", _OWNED_STOP_EXIT)]
+    else:
+        assert run() == (1, b"", b"fixture")
+        assert requests == ([("panic", 1)] if case == "panic_request" else [])
+    assert tracked == ({proc} if case == "unconfirmed_job" else set())
+    assert shell_process._spawning_subprocesses == 0
+
+
 def test_a_start_still_inside_popen_at_the_deadline_keeps_the_outcome_unconfirmed(registry, monkeypatch):
     monkeypatch.setattr(owned_shutdown, "_stop_budget_sec", lambda: 0.4)
     hold = threading.Event()

@@ -7,7 +7,7 @@ never as an empty success; hard-linked outputs and supplied member provenance; s
 work-domain end; a foreground command's whole group; staged inputs held by their task; a native skill-payload run
 drafted in its work copy; an installed script skill run from its verified work copy with dependencies built there;
 a task's own evidence over a work folder: an exact-bytes write, an ignored output, the attribution baseline and the
-result-review material.
+result-review material; a review checkout's registration, read in the work repository's own spellings.
 """
 
 from __future__ import annotations
@@ -889,3 +889,114 @@ def test_a_browser_file_intake_reads_a_work_file_as_read_file_does_never_through
         guard.close()
     kept = b"".join(path.read_bytes() for path in store.rglob("*") if path.is_file())
     assert b"SERVICE SENTINEL" not in kept
+
+
+@pytest.mark.parametrize("mapping", ["identical", "another_address"])
+def test_a_checkout_registration_in_a_work_repository_is_read_confined_by_its_own_spelling(env, monkeypatch, mapping):
+    """A work repository's Git directory and a checkout's registration there are read through the confined descent
+    and compared by the repository's own spellings (``worktree_removal``); the service opens, lists or resolves nothing
+    in the work tree by its pathname. A Finder file or a folder without ``gitdir`` is an entry Git lists nowhere; a link
+    there is unread evidence and refuses. Git's list matches only as spelled. Where the container spells a checkout
+    otherwise, or a wave would put the checkout in the service's data root, preparation refuses before creating the
+    copy. The successful call to the lower-level helper tests identical work paths, not a wave spanning domains."""
+    from types import SimpleNamespace
+
+    from ouroboros import worktree_removal
+    from ouroboros.tools.review_checkout import (
+        CheckoutPreparationUnconfirmed, _discard_checkout, _materialize_checkout, _registration,
+    )
+    from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject, isolated_checkout
+    from ouroboros.worktree_removal import directory_identity, listed_worktree, worktree_registration_identity
+
+    executor = section(env)["executor"]
+    if mapping == "another_address":
+        executor = {**executor, "path_mappings": [{"host_path": str(env.work), "backend_path": str(env.root / "view")}]}
+    docker = _managed(env, monkeypatch, executor=executor)
+    repo = _work_repo(env.work / "app", {"a.txt": "one\n"})
+    checkout, common = env.work / "checkouts" / "repo.noindex", repo / ".git"
+    _git(repo, "worktree", "add", "--detach", str(checkout), "HEAD")
+    service_checkout = env.root / "service" / "state" / "review_checkouts" / "token" / "repo.noindex"
+    assert _registration(str(repo), service_checkout).startswith("unknown (worktree list failed: WorkDomainRefused(")
+    for exists in (False, True):
+        if exists:
+            service_checkout.mkdir(parents=True)
+            (service_checkout / "unrelated").write_bytes(b"service files")
+        with service_effects_on(env.work, env.root / "service", allowed_opens=(str(env.work),)) as seen:
+            with pytest.raises(CheckoutPreparationUnconfirmed, match="registration could not be read: .*same domain"):
+                _materialize_checkout(str(repo), service_checkout.parent, service_checkout, None, task_id="task-one")
+        assert not seen and (env.root / "service").exists() is exists
+    assert (service_checkout / "unrelated").read_bytes() == b"service files"
+    if mapping == "another_address":
+        assert _registration(str(repo), checkout).startswith("unknown (worktree list failed: WorkDomainRefused(")
+        with pytest.raises(ValueError, match="at another address"):
+            worktree_registration_identity(common, checkout)
+        with pytest.raises(CheckoutPreparationUnconfirmed, match="identical paths"):
+            _materialize_checkout(str(repo), checkout.parent, checkout, None, task_id="task-one")
+        return
+    ctx = SimpleNamespace(drive_root=env.root / "data")
+    spec = ReviewSubjectSpec(root_kind="active_workspace", root=str(repo), kind="index",
+                             governance_root=str(env.root / "service"))
+    reserved = ctx.drive_root / "state" / "review_checkouts" / "service-round"
+    (repo / "a.txt").write_bytes(b"two\n")
+    _git(repo, "add", "a.txt")
+    with service_effects_on(env.work, reserved, allowed_opens=(str(env.work),)) as seen:
+        with pytest.raises(CheckoutPreparationUnconfirmed, match="isolated checkout domain unavailable: .*same domain"):
+            with isolated_checkout(ctx, spec, token=lambda _frozen: reserved.name):
+                pytest.fail("a service-root checkout cannot become the work-domain reader")
+        frozen = freeze_subject(ctx, spec)
+    assert not seen and not reserved.exists(), seen
+    assert not any(attached(docker, verb) for verb in ("worktree add", "read-tree", "worktree remove"))
+
+    assert _registration(str(repo), checkout) == "registered"  # Git in the container prints the service's spelling
+    with service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen:
+        identity, linked = directory_identity(common), worktree_registration_identity(common, checkout)
+    assert seen == [], seen
+    assert identity[0] == str(common) and linked[0] == str(common / "worktrees" / "repo.noindex"), (identity, linked)
+    service_admin = env.root / "service" / "fake-admin"
+    service_admin.mkdir()
+    (service_admin / "gitdir").write_text(str(checkout / ".git"), encoding="utf-8")
+    gitfile = (checkout / ".git").read_bytes()
+    (checkout / ".git").write_text(f"gitdir: {service_admin}\n", encoding="utf-8")
+    with monkeypatch.context() as host, service_effects_on(env.work, service_admin, allowed_opens=(str(env.work),)) as seen:
+        lstat = work_domain.lstat
+
+        def no_service_stat(path):
+            assert not pathlib.Path(path).is_relative_to(service_admin)
+            return lstat(path)
+
+        host.setattr(work_domain, "lstat", no_service_stat)
+        with pytest.raises(ValueError, match="outside its registry"):
+            worktree_registration_identity(common, checkout)
+    assert not seen
+    (checkout / ".git").write_bytes(gitfile)
+    os.unlink(checkout / ".git")  # no forward link: the registration is found by its backlink among Git's entries
+    (common / "worktrees" / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
+    (common / "worktrees" / "half-made").mkdir()
+    with service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen:
+        found = worktree_registration_identity(common, checkout)
+    assert seen == [] and found == linked, (seen, found)
+    (common / "worktrees" / "linked").symlink_to(common / "worktrees" / "repo.noindex", target_is_directory=True)
+    with pytest.raises(ValueError, match="is a link this cannot read"):
+        worktree_registration_identity(common, checkout)
+
+    def git(rc, rows=(), err=""):
+        out = "".join(f"worktree {row}\0HEAD {'0' * 40}\0detached\0\0" for row in rows)
+        return lambda _args, _timeout: (rc, out, err)
+    with monkeypatch.context() as host:
+        for name in ("realpath", "samefile"):
+            host.setattr(os.path, name, lambda *_a, **_k: pytest.fail("a work path is never resolved on this host"))
+        host.setattr(worktree_removal, "repo_worktrees_registry", lambda *_a, **_k: pytest.fail("no host fallback"))
+        assert listed_worktree(repo, checkout, git=git(0, [str(checkout)]), literal=True) == (
+            "registered", str(checkout), "")
+        elsewhere = str(env.root / "view" / "checkouts" / "repo.noindex")
+        assert listed_worktree(repo, checkout, git=git(0, [elsewhere]), literal=True)[0] == "not listed"
+        unknown = git(129, err="error: unknown switch `z'\n")
+        assert listed_worktree(repo, checkout, git=unknown, literal=True) == ("unknown", "", "")
+
+    new = env.work / "state" / "review_checkouts" / "token" / "repo.noindex"
+    with service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen:
+        _materialize_checkout(str(repo), new.parent, new, frozen)
+        assert work_domain.read_bytes(new / "a.txt", strict=True) == b"two\n"
+        assert _discard_checkout(str(repo), new.parent, new) == ""
+    assert not seen and not new.parent.exists(), seen
+    assert attached(docker, "worktree add") and attached(docker, "read-tree") and attached(docker, "worktree remove")

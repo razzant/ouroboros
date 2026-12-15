@@ -42,7 +42,7 @@ def _reserved_actor_row(slot, operation_id: str) -> dict:
     }
 
 
-def _reserve_parallel_review_roster(ctx, prepared) -> None:
+def _reserve_parallel_review_roster(ctx, prepared, *, subject=None) -> None:
     """Reserve the wave's seats before the executor starts.
 
     The immutable operation-id map is process-local execution state. The full
@@ -82,6 +82,8 @@ def _reserve_parallel_review_roster(ctx, prepared) -> None:
         reserved = _reserved_actor_row(slot, operation_id)
         reserved["review_plan"] = {key: row_plan[key][index] for key in
             ("parts", "additional", "retrieves", "brief_shas") if index < len(row_plan.get(key) or [])}
+        if checkout := getattr(subject, "checkout", ""):
+            reserved["review_plan"]["reading_checkout"] = checkout  # actual root selected, before any worker starts
         if "brief_shas" in reserved["review_plan"]:
             reserved["review_plan"]["brief_sha"] = reserved["review_plan"].pop("brief_shas")
         rows.append(reserved)
@@ -279,7 +281,9 @@ def run_parallel_review(
     installed body) and its retry identity, and the ledger record names it.
     ``None`` is the gate's path unchanged — the context's live staged index."""
     from ouroboros.tools.review import _dispatch_unified_review, _prepare_unified_review
-    if bool(getattr(ctx, "_review_reconcile_only", False)):
+    from ouroboros.tools.review_subject import StagedReviewBindingMismatch
+    reconcile = bool(getattr(ctx, "_review_reconcile_only", False))
+    if reconcile:
         from ouroboros.review_custody import prepare_frozen_review_reconciliation
 
         prepare_frozen_review_reconciliation(ctx, getattr(ctx, "_pending_review_attempt", None))
@@ -293,11 +297,13 @@ def run_parallel_review(
     # Managed subject↔binding assertion input: every gate subject built during
     # THIS attempt records its S tree here; the commit gate then asserts the
     # set equals the binding fingerprint's tree_sha (typed failure otherwise).
-    ctx._last_review_subject_trees = set()
+    ctx._last_review_subject_trees = {managed.staged_tree} if (managed := getattr(subject, "managed", None)) else set()
     # The per-attempt managed-subject memo resets with the same boundary (C5).
     ctx._managed_review_subject_memo = {}
 
-    if subject is not None:
+    if reconcile:
+        snapshot_digest, retry_key = "", str(ctx._current_review_retry_key)
+    elif subject is not None:
         from ouroboros.tools.review_subject import review_retry_key
 
         snapshot_digest = subject.diff_sha
@@ -349,6 +355,8 @@ def run_parallel_review(
                 ctx, commit_message, review_rebuttal=review_rebuttal, goal=goal, scope=scope, subject=subject)
         if prepared is not None:
             prepared["retry_key"] = retry_key
+    except StagedReviewBindingMismatch:
+        raise  # fresh gate records the free source refusal, not an assembly verdict
     except Exception as e:
         log.warning("Review assembly raised unexpected exception: %s", e)
         early = f"⚠️ REVIEW_BLOCKED: Review assembly crashed — {e}\nFix the issue and retry."
@@ -416,7 +424,7 @@ def run_parallel_review(
                     ctx._last_review_structured = _structured_review_result(
                         prepared, started_ts=_started_ts, retry_key=retry_key, wave_refusal=None, exited=exited,
                         early=early, subject=subject)
-                    _reserve_parallel_review_roster(ctx, prepared)
+                    _reserve_parallel_review_roster(ctx, prepared, subject=subject)
             except Exception as e:
                 log.warning("Commit review custody reservation failed: %s", e)
                 ctx._last_review_block_reason = "infra_failure"
@@ -475,6 +483,8 @@ def _record_coupling_outcome(ctx, prepared, snapshot_key, coupling_history):
         if not asked:
             return None
         outcome = CouplingOutcome()
+    if not snapshot_key:  # a paid collection reports its original evidence, never a new history round
+        return outcome
     existing = getattr(ctx, "_coupling_review_history", None) or {}
     if not isinstance(existing, dict):
         existing = {}

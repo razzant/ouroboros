@@ -1,12 +1,7 @@
 """Review custody: in-flight invocations, a Continue's explicit selection and attempt-history hygiene.
 
-The older interface is post-cutoff upstream growth (the adaptive-timeout/custody train) cut out of
-ouroboros/review_state.py by the v7next D06 lane as a NEW owner leaf (no MIGRATION_v7 row names its symbols); the facade
-review_state.py re-exports only part of it. It covers the checkpoint that records a pending review invocation
-before dispatch, the paid fact merged onto a reserved attempt at its first physical send, what a new call of a round
-owes its completed earlier wave (collect a usable verdict, or retire the process-local replays of a wave without one),
-the roster-row predicates that decide whether an attempt still holds active review custody, the eviction rule that
-keeps settled attempts from starving the bounded history and the heavy-payload stripper applied on eviction.
+The review_state facade re-exports the invocation checkpoint, paid stamp at dispatch and earlier-round settlement.
+This leaf owns roster custody predicates and the eviction and payload-stripping rules for bounded history.
 
 The active continuation custody is owned here and imported from here: who still holds a continued wave's operations,
 the owed duty a Continue's explicit selection records before its choice, the unsent choices closed once their holder
@@ -288,56 +283,62 @@ def mark_review_attempt_paid(
 
 def settle_completed_round(
     usage_ctx: Any, drive_root: pathlib.Path, *, repo_key: str, tool_name: str, task_id: str, review_retry_key: str,
-    exclude_attempt: int = 0,
+    exclude_attempt: int = 0, select_round=None,
 ) -> "CommitAttemptRecord | None":
-    """What a new explicit call of a review round owes the newest earlier attempt of that round (#2410).
+    """A usable counted verdict is collectible even while an adviser runs; usable advice requires a closed wave.
 
-    Only an attempt whose every counted seat settled is decided, by ONE exact read of its own ledger record
-    (``review_record_id``): a usable counted verdict (PASS/FAIL) is returned, for the caller to collect with
-    that attempt's own roster instead of reserving a new wave, even while an additional seat still runs (its
-    physical custody is its own; it never vetoes the counted outcome); a settled wave without one has its
-    process-local replays (``review_custody``'s ``_review_settled_attempts``) retired, so the explicit call is a
-    new physical attempt rather than a replay of old operations under a fresh roster. An open, lost or unknown
-    counted seat, or an unreadable state or record, keeps every replay and returns nothing; ``_NO_RESEND`` and
-    live workers are never touched. A row an earlier collector settled without its lifecycle projection gets its
-    exact repair first (``review_change_custody.repair_settled_attempt``). ``exclude_attempt`` is the caller's
-    own row; an attempt that sent nothing is no wave. Custody's lock is taken after the reads, never inside."""
+    A new attempt needs every seat of the earlier wave closed. Retire just those process-local replays, never the
+    live workers or no-resend marks. A strict admission selector may pass over newer proved non-sends; the exact
+    operations it passed are also eligible for retirement. Empty reservations are not waves; repair stale lifecycle
+    projections before deciding. Unknown evidence fails strict admission, with no custody lock spanning the reads.
+    """
     from ouroboros.review_custody import _ACTIVE, _ACTIVE_LOCK, _NO_RESEND, _row_is_pending
-    from ouroboros.review_ledger import STATE_SETTLED, VERDICT_FAIL, VERDICT_PASS, counted_pending, ledger_root, load_record
+    from ouroboros.review_ledger import STATE_SETTLED, VERDICT_FAIL, VERDICT_PASS, counted_pending, ledger_root, load_record, reusable_outcome
     from ouroboros.review_state_model import attempt_sent_nothing
     from ouroboros.tools.review_change_custody import repair_settled_attempt
 
     try:
-        attempts = [item for item in _rs().load_state(pathlib.Path(drive_root)).filter_attempts(
-                        repo_key=repo_key, tool_name=tool_name, task_id=task_id)
-                    if review_retry_key and item.review_retry_key == review_retry_key
-                    and int(item.attempt or 0) != int(exclude_attempt or 0)
-                    and not attempt_sent_nothing(item)]  # an attempt that sent nothing is no wave of the round
-        attempt = max(attempts, key=lambda item: int(item.attempt or 0), default=None)
+        state = (_rs()._load_state_unlocked(pathlib.Path(drive_root), strict_attempt_authority=True)
+                 if select_round is not None else _rs().load_state(pathlib.Path(drive_root)))
+        attempts = [item for item in state.filter_attempts(repo_key=repo_key, tool_name=tool_name, task_id=task_id)
+                    if review_retry_key and int(item.attempt or 0) != int(exclude_attempt or 0)
+                    and not attempt_sent_nothing(item)]
+        root = ledger_root(usage_ctx)
+        attempt, record, operations = (select_round(attempts, functools.partial(load_record, root)) if select_round else (
+            max((item for item in attempts if item.review_retry_key == review_retry_key),
+                key=lambda item: int(item.attempt or 0), default=None), None, set()))
         if attempt is not None and _attempt_has_active_review_custody(attempt):
-            attempt = repair_settled_attempt(drive_root, ledger_root(usage_ctx), attempt) or attempt
-        rows = _attempt_review_roster_rows(attempt) if attempt is not None else []
-        if attempt is None or not attempt_counted_seats_closed(attempt):
-            return None
-        record = load_record(ledger_root(usage_ctx), attempt.review_record_id) if attempt.review_record_id else None
+            attempt, record = repair_settled_attempt(drive_root, root, attempt) or attempt, None  # receipt may have advanced
+        if record is None and attempt is not None and attempt.review_record_id:
+            record = load_record(root, attempt.review_record_id)
+        reusable = None
+        if attempt is not None:
+            rows, outcome = _attempt_review_roster_rows(attempt), record or {}
+            recorded = outcome.get("rows") or []
+            closed = (outcome.get("state") == STATE_SETTLED and not _attempt_has_active_review_custody(attempt)
+                      and not any(_row_is_pending(row) or _start_token_open(row) or row.get("status") == "pending"
+                                  for row in (*rows, *recorded)))
+            counted = (outcome.get("verdict") or {}).get("aggregate") in (VERDICT_PASS, VERDICT_FAIL)
+            reusable_record = reusable_outcome(outcome)
+            if not attempt.raw_stripped and reusable_record and (
+                    attempt_counted_seats_closed(attempt) and not counted_pending(recorded) if counted else closed):
+                reusable = attempt
+            elif closed and not reusable_record and not counted:
+                operations.update(row["operation_id"] for row in rows if row.get("operation_id"))
+            elif select_round is not None:
+                raise ValueError("the earlier wave's outcome or physical custody could not be verified as closed")
     except Exception:
+        if select_round is not None:
+            raise
         log.warning("the round's earlier review attempt is unreadable; its settled replays stay", exc_info=True)
         return None
-    if not record or counted_pending(record.get("rows") or []):
-        return None
-    if (record.get("verdict") or {}).get("aggregate") in (VERDICT_PASS, VERDICT_FAIL):
-        return attempt
-    if record.get("state") != STATE_SETTLED or any(_row_is_pending(row) or _start_token_open(row) for row in rows):
-        return None  # retiring replays needs the whole wave closed, its additional seats included
-    operations = {str(row.get("operation_id") or "") for row in rows} - {""}
     settled = getattr(usage_ctx, "_review_settled_attempts", None)
     with _ACTIVE_LOCK:
-        if not isinstance(settled, dict) or operations & (
-                {entry.operation_id for entry in _ACTIVE.values()} | set(_NO_RESEND.values())):
-            return None
-        for key in [key for key, actor in settled.items() if str(getattr(actor, "operation_id", "")) in operations]:
-            settled.pop(key, None)
-    return None
+        if operations and isinstance(settled, dict):
+            retired = operations - {entry.operation_id for entry in _ACTIVE.values()} - set(_NO_RESEND.values())
+            for key in [key for key, actor in settled.items() if str(getattr(actor, "operation_id", "")) in retired]:
+                settled.pop(key, None)
+    return reusable
 
 
 def _left_before_launch_still_sends(operation_id: str) -> bool:
@@ -379,24 +380,13 @@ _STRIPPED_MESSAGE_LIMIT = 300
 
 
 def _strip_attempt_heavy_payload(item: CommitAttemptRecord, *, force: bool = False) -> None:
-    """Compact one preserved accounting row that fell outside the newest-50
-    ledger window (F1 follow-up: paid-row immortality must not make the hot
-    load-modify-save state file grow by full reviewer raw output forever).
+    """Keep accounting, identity and bounded history outside the newest-50 window.
 
-    Dropped: the heavy forensic payloads NO gate reads from over-window rows —
-    ``triad_raw_results`` and ``scope_raw_result`` (full reviewer raw_text) —
-    plus the free-text fields bounded to what consumers render. Kept, exactly
-    the facts the Max-Review-Cycles gates consume: ``paid``/``root_task_id``
-    (the ceiling count), status/phase/``block_reason``/``block_class``/
-    ``pre_review_fingerprint``/``review_contract_fingerprint``/
-    ``rebuttal_sha256`` (the attempt's identity), and ``critical_findings`` plus a
-    600-char ``block_details`` excerpt (what the attempt's history renders). A
-    legacy scope verdict classifies THROUGH ``scope_raw_result``, so
-    ``block_class`` is materialized before that evidence is dropped.
-    ``raw_stripped=True`` marks the compaction for audits; full payloads live
-    only in the newest-50 window. ``force=True`` re-compacts a row ALREADY
-    marked stripped — the terminal-merge path uses it when a merge onto a
-    stripped row would otherwise resurrect the heavy payloads it carries in."""
+    Drop full reviewer text and trim free text; classify legacy scope verdicts before
+    dropping their source. A stamped commit's checked whole-roster non-send keeps
+    only its digest, for comparison with its own settled ledger record.
+    ``raw_stripped`` marks the loss of raw rows. A forced late merge re-strips its
+    payload; it can preserve or invalidate old proof, never mint it for a legacy row."""
     if _attempt_has_active_review_custody(item):
         return
     if bool(getattr(item, "raw_stripped", False)) and not force:
@@ -410,8 +400,17 @@ def _strip_attempt_heavy_payload(item: CommitAttemptRecord, *, force: bool = Fal
                 item.block_class = klass
         except Exception:
             pass
+    if item.paid and item.tool_name == "commit_reviewed" and (
+            not item.raw_stripped or item.compacted_non_send_sha256
+            and (item.triad_raw_results or item.scope_raw_result)):
+        from ouroboros.review_dispatch import attempt_non_send_digest
+
+        proof = attempt_non_send_digest(item)
+        if not item.raw_stripped or proof != item.compacted_non_send_sha256:
+            item.compacted_non_send_sha256 = proof if not item.raw_stripped else ""
     item.triad_raw_results = []
     item.scope_raw_result = {}
+    item.review_selection = {}  # Settled history reads its ledger, not the reservation used to recover it.
     item.block_details = _rs()._truncate_review_artifact(
         str(item.block_details or ""), limit=_STRIPPED_DETAILS_LIMIT
     )

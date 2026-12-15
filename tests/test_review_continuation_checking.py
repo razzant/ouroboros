@@ -175,7 +175,7 @@ def test_a_writable_successor_runs_in_the_held_copy_its_predecessor_left(tmp_pat
                 "continues_run": "run-1", "predecessor_invocation_id": keys[0], "origin_invocation_id": keys[0],
                 "request_ref": write_blob(drive, successor, kind="json"), "supersedes": "op-1"}
     transfer_checking_copy(drive, "task-1", "op-1", "review_continue_checking")
-    assert _start_requested(drive, "task-1", "t1", decision) is True
+    assert _start_requested(drive, "task-1", "t1", decision, record={}, closes=None) is True
     recorded = invocation_record(drive, "token-2")
     assert recorded["execution_root"] == str(area) and recorded["request"]["execution"]["workspaceRoot"] == str(area)
     assert recorded["work_order_source_request"]["service_gap"] == gap  # inherited with the copy, never a new failure

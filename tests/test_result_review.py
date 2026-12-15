@@ -985,7 +985,7 @@ def test_a_lost_rejoin_shows_the_recorded_outcomes_and_an_explicit_finish_keeps_
     outcomes it was shown, never the bare record id over them, and the card saying it finished before the verdict."""
     from ouroboros.helper_receipt import service_gaps
     from ouroboros.outcomes import _review_axis
-    from ouroboros.tools import review_change as rc
+    from ouroboros.tools import review_change_custody as custody
     from ouroboros.tools import review_result as rr
     from tests.test_review_change_end_to_end import _pending_then_answering_seat
 
@@ -1009,9 +1009,9 @@ def test_a_lost_rejoin_shows_the_recorded_outcomes_and_an_explicit_finish_keeps_
     original = review_ledger.load_record(root, record_id)
     [open_seat] = [row for row in original["rows"] if review_ledger.seat_open(row)]
     assert (open_seat["seat_id"], open_seat["service_gap"]) == ("t2", "scratch_unavailable")
-    lost, lookup = original["fingerprints"]["retry_key"], rc.pending_round_attempt
+    lost, lookup = original["fingerprints"]["retry_key"], custody.pending_round_attempt
     # Only the collection lookup stops finding this operation; no death or non-dispatch is established.
-    monkeypatch.setattr(rc, "pending_round_attempt",
+    monkeypatch.setattr(custody, "pending_round_attempt",
                         lambda ctx, **kw: None if kw.get("retry_key") == lost else lookup(ctx, **kw))
     answer_text, rationale = "FINAL ANSWER: 2", "Deliver now with the remaining review outcome unknown."
     trace, shown, before = {"tool_calls": []}, [], len(sends)
