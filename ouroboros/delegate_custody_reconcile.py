@@ -225,6 +225,7 @@ def reconcile_orphaned_runs(
     replay_pending: Optional[Callable[[], bool]] = None,
     observe_pending: Optional[Callable[[], bool]] = None,
     attach_remote: bool | Callable[[], bool] = True,
+    pause_claim_guard=None,
 ) -> List[Dict[str, Any]]:
     """Settle or cancel every open run whose owning task is no longer running.
 
@@ -244,13 +245,12 @@ def reconcile_orphaned_runs(
     predicate for re-POSTing an orphaned pending invocation (``_recover_pending_invocation``);
     it is re-asked immediately before each replay, so a stop that lands mid-pass defers
     the rest. ``None`` (the release and Restart surfaces) never replays: the rows stay
-    durable and are reported ``invocation_retained``. ``observe_pending`` separately admits
-    the noncreating read (``delegate_accepted``), re-asked before each row like the replay:
-    an orphan's accepted work is read before any replay is considered, and every other pending
-    start a review panel does not own (owner live, reserved or protected, a paused one too) is
-    read and bound only (``_observe_pending_invocation``). ``None`` reads nothing, so attach-only
-    release and shutdown passes do no new work; an attach-only recovery caller may read without
-    replaying. The admitted sweep derives both from one not-stopping predicate.
+    durable and are reported ``invocation_retained`` unless recovered without replay.
+    ``observe_pending`` admits recovery before any replay, rechecked per row: an orphan's legacy
+    start is looked up, its claim-mode start may be decided, and a live, reserved, paused or protected
+    owner's start is only observed (``_observe_pending_invocation``). ``None`` admits neither lookup
+    nor claim settlement; attach-only recovery can admit them without replay. The periodic sweep derives
+    both predicates from one not-stopping check.
     """
     if running_task_ids is None:
         return []
@@ -276,6 +276,7 @@ def reconcile_orphaned_runs(
         from ouroboros.delegate_recovery import recoverable_handles as saved_handles
 
         protected.update(pair for pair in saved_handles(drive_root) if pair[0] in recoverable_task_ids)
+    from ouroboros.delegate_engine_claims import opted_in
     from ouroboros.execution_domain import is_remote_ref, recorded_ref
     from ouroboros.remote_stops import lookup_due, maintained, owed
 
@@ -297,7 +298,7 @@ def reconcile_orphaned_runs(
     # re-POSTed (``remote_stops.resolve_owed_start``).
     stray = [record for record in unbound if owed(record) or (
         record["task_id"] and not _custody().review_owned_source(record.get("source"))
-        and not maintained(record)  # a Settings probe's start is watched below, never closed: it may still be sending
+        and (not maintained(record) or opted_in(record))  # only claimed probes can prove that their sender returned
         and record["task_id"] not in live_or_reserved
         and (record["task_id"], "", record["invocation_id"]) not in protected and paced(record))]
     # The rest have an owner holding their retry token (live, reserved or protected, a paused
@@ -306,9 +307,20 @@ def reconcile_orphaned_runs(
     strays = {record["invocation_id"] for record in stray}
     watched = ([record for record in held if record["invocation_id"] not in strays and paced(record)]
                if observe_pending is not None else [])
-    return _reconcile_each(drive_root, orphans, gateway_factory or attach_only_gateway, pending=stray,
-                           live_task_ids=live_or_reserved, recoverable_handles=protected, replay_pending=replay_pending,
-                           watched=watched, observe_pending=observe_pending, attach_remote=attach_remote)
+    outcomes = _reconcile_each(drive_root, orphans, gateway_factory or attach_only_gateway, pending=stray,
+                               live_task_ids=live_or_reserved, recoverable_handles=protected, replay_pending=replay_pending,
+                               watched=watched, observe_pending=observe_pending, attach_remote=attach_remote,
+                               pause_claim_guard=pause_claim_guard)
+    # Only the admitted periodic sweep supplies both live predicates and may attach a fresh remote connection.
+    if observe_pending is not None and replay_pending is not None:
+        from ouroboros.remote_retirement import retire_runless
+
+        def admitted():
+            return observe_pending() and replay_pending() and (attach_remote() if callable(attach_remote) else attach_remote)
+
+        if admitted():
+            outcomes.extend(retire_runless(drive_root, admitted))
+    return outcomes
 
 
 def observe_review_pending_starts(drive_root: Any) -> List[Dict[str, Any]]:
@@ -320,17 +332,16 @@ def observe_review_pending_starts(drive_root: Any) -> List[Dict[str, Any]]:
     (``review_session_custody.rejoin_recorded_review``); the Reset's profile-work check runs once this
     generation's own stops are confirmed, so no seat ever recovers and the start would stay pending
     forever — holding the Reset as ``delegated_starts_unknown`` with nobody left to resolve it. This pass
-    is that resolution and only that: the SAME noncreating read the panel itself and the sweep's watched
-    lane use (``_observe_pending_invocation`` → ``delegate_accepted.recover``), grouped per engine,
-    attach-only. Nothing is POSTed, replayed, cancelled or settled here; no run, registration or pending
-    row of any other surface is touched (``_reconcile_engine`` with no runs, no pending and no
-    registrations: the watched observe lane alone). A miss, an unreachable engine, a foreign store, a
-    typed refusal or an unreadable request writes nothing: the start stays pending and the Reset stays
-    interrupted. A positively bound run is stopped by the caller's normal owner Stop (``stop_tree_runs``:
-    the one verdict that speaks for a review panel's run), never here.
+    is attach-only, grouped by engine and scoped to those review rows. A legacy start can only be read;
+    a claim-mode start can also be decided by the engine for its exact claim (#5147). Binding an acceptance
+    leaves Stop to the caller (``stop_tree_runs``); a valid refusal receipt closes the start without creating
+    or replaying it. A miss, unreadable request, unreachable or foreign store, unsettled claim or bare legacy
+    refusal keeps the start pending and the Reset interrupted.
     """
+    from ouroboros.delegate_engine_claims import reset_reserved_start
+
     records = [record for record in pending_invocations(drive_root)
-               if _custody().review_owned_source(record.get("source"))]
+               if _custody().review_owned_source(record.get("source")) and not reset_reserved_start(drive_root, record)]
     if not records:
         return []
     from ouroboros.execution_domain import engine_factory, engine_groups
@@ -340,7 +351,7 @@ def observe_review_pending_starts(drive_root: Any) -> List[Dict[str, Any]]:
         outcomes.extend(_reconcile_engine(
             drive_root, [], engine_factory(ref, attach_only_gateway, attach=False), None, [],
             deliberate_terminal="", live_task_ids=None, recoverable_handles=(),
-            replay_pending=None, watched=bound, observe_pending=lambda: True))
+            replay_pending=None, watched=bound, observe_pending=lambda: True, settle_claims=True))
     return outcomes
 
 
@@ -351,7 +362,7 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
                     replay_pending: Optional[Callable[[], bool]] = None,
                     watched: Optional[List[Dict[str, Any]]] = None,
                     observe_pending: Optional[Callable[[], bool]] = None, owner_stop=None,
-                    attach_remote: bool | Callable[[], bool] = True) -> List[Dict[str, Any]]:
+                    attach_remote: bool | Callable[[], bool] = True, pause_claim_guard=None) -> List[Dict[str, Any]]:
     """One settle-or-cancel pass, one transport per engine. Shared by every reconcile surface.
 
     ``gateway_factory`` has NO default: the caller names whether this pass may ensure
@@ -413,7 +424,8 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
             drive_root, bound_runs, engine_factory(ref, gateway_factory, attach=attach_remote), bound_pending if pending is not None else None,
             bound_registrations, deliberate_terminal=deliberate_terminal, live_task_ids=live_task_ids,
             recoverable_handles=recoverable_handles, replay_pending=replay_pending, watched=bound_watched,
-            observe_pending=observe_pending, owner_stop=owner_stop, attach_remote=attach_remote))
+            observe_pending=observe_pending, owner_stop=owner_stop, attach_remote=attach_remote,
+            pause_claim_guard=pause_claim_guard))
     return outcomes
 
 
@@ -421,9 +433,10 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
                       pending: Optional[List[Dict[str, Any]]], registrations: List[RunCustody], *,
                       deliberate_terminal: str, live_task_ids, recoverable_handles,
                       replay_pending: Optional[Callable[[], bool]], watched=(),
-                      observe_pending: Optional[Callable[[], bool]] = None, owner_stop=None,
-                      attach_remote: bool | Callable[[], bool] = True) -> List[Dict[str, Any]]:
+                      observe_pending: Optional[Callable[[], bool]] = None, owner_stop=None, settle_claims: bool = False,
+                      attach_remote: bool | Callable[[], bool] = True, pause_claim_guard=None) -> List[Dict[str, Any]]:
     """``_reconcile_each``'s pass over one engine: its runs, pending invocations and registrations."""
+    from ouroboros.delegate_engine_claims import close_stopped_empty, opted_in, paused_sweep_check
     from ouroboros.remote_stops import lookup_due, owed, resolve_owed_start, resolve_unsent_start, unsent
 
     def _replay_admitted() -> bool:
@@ -436,8 +449,14 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
     pending = None if pending is None else [record for record in pending if not owed(record)]
     # A start whose POST never left is closed here and now, with no engine asked; a sent-unknown one is looked
     # for when its lookup is due (``remote_stops.lookup_due``), never re-read every tick.
-    closed = [resolve_unsent_start(drive_root, record) for record in owed_starts if unsent(record)]
-    owed_starts = [record for record in owed_starts if not unsent(record) and lookup_due(record)]
+    closed, remote_reads = [], []
+    for record in owed_starts:
+        local = (resolve_unsent_start(drive_root, record) if unsent(record) else close_stopped_empty(drive_root, record))
+        if local is not None:
+            closed.append(local)
+        elif lookup_due(record):
+            remote_reads.append(record)
+    owed_starts = remote_reads
     reading = _read_admitted()
     retained = [] if reading or _replay_admitted() else [
         {"invocation_id": str(record["invocation_id"]), "task_id": str(record["task_id"]),
@@ -446,6 +465,8 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
     watched = list(watched or ()) if reading else []
     if not runs and not registrations and not watched and not owed_starts and (not pending or retained):
         return closed + retained  # no transport is opened for rows this pass may not read or replay
+    pause_checks = {row["invocation_id"]: paused_sweep_check(drive_root, row, pause_claim_guard)
+                    for row in (pending or ()) if opted_in(row)} if reading and pause_claim_guard else {}
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     from ouroboros.execution_domain import is_remote_ref, recorded_ref
@@ -488,13 +509,13 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
                 continue
             outcomes.append(_recover_pending_invocation(
                 drive_root, gateway, record, deliberate_terminal=deliberate_terminal, may_read=may_read,
-                may_replay=may_replay, replay_admitted=_replay_admitted,
+                may_replay=may_replay, replay_admitted=_replay_admitted, pause_check=pause_checks.get(record["invocation_id"]),
             ))
         for record in watched:
             if not _read_admitted():  # a stop mid-pass defers the rest; the owner keeps the row either way
                 break
-            observed = _observe_pending_invocation(drive_root, gateway, record)
-            if observed["action"] == "accepted_start_bound":  # its owner's start in flight or unknown is no news
+            observed = _observe_pending_invocation(drive_root, gateway, record, settle=settle_claims)
+            if observed["action"] in ("accepted_start_bound", "invocation_closed"):  # in flight or unknown is no news
                 outcomes.append(observed)
         # A newly settled run may make its project eligible. Collection of an
         # already-settled run cannot: keep the pre-pass continuation deferral
@@ -525,23 +546,26 @@ def _retain_panel_invocation(drive_root: Any, record: Dict[str, Any]) -> Dict[st
     return result
 
 
-def _observe_pending_invocation(drive_root: Any, gateway: Any, record: Dict[str, Any]) -> Dict[str, Any]:
+def _observe_pending_invocation(drive_root: Any, gateway: Any, record: Dict[str, Any], *, settle: bool = False) -> Dict[str, Any]:
     """Read what the engine accepted for a pending start its owner still holds (live, reserved or
     protected, a paused owner's included), and bind it once (``delegate_accepted.recover``).
 
-    The owner keeps the retry token and every decision: nothing is re-sent, cancelled or settled
-    here, and its Pause stands. A bound run is observed, collected and stopped by the existing
-    owners of open runs (the body's held-row observer, the owner's own wait, a Pause's stop policy).
-    A miss writes nothing, so an owner whose start is still in flight costs one read per pass.
+    A watcher only reads; it can record an engine decision already made, never seal a new one. Only Reset's
+    post-stop lane passes ``settle`` to permit a decision for a saved claim. A miss keeps the owner, retry token
+    and Pause intact. Neither lane re-sends or cancels; the existing owners of an open run still own its fate.
     """
     from ouroboros.delegate_accepted import recover
+    from ouroboros.delegate_engine_claims import opted_in, settle_saved
     from ouroboros.delegate_pending import request_body
 
-    body = request_body(drive_root, record)
-    if not isinstance(body, dict) or not body:
-        return {"invocation_id": str(record["invocation_id"]), "task_id": str(record["task_id"]),
-                "action": "invocation_retained", "reason": "invocation_request_unrecorded"}
-    held, receipt = recover(drive_root, gateway, {**record, "request": body})
+    if opted_in(record):
+        held, receipt = settle_saved(drive_root, gateway, record, decide=settle)
+    else:
+        body = request_body(drive_root, record)
+        if not isinstance(body, dict) or not body:
+            return {"invocation_id": str(record["invocation_id"]), "task_id": str(record["task_id"]),
+                    "action": "invocation_retained", "reason": "invocation_request_unrecorded"}
+        held, receipt = recover(drive_root, gateway, {**record, "request": body})
     if held is not None and receipt["action"] == "accepted_start_bound":
         _custody().emit(drive_root, _custody().RECONCILED, receipt)
     return receipt
@@ -552,7 +576,7 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
                                 record: Dict[str, Any], *,
                                 deliberate_terminal: str = "", may_read: bool = False,
                                 may_replay: bool = True,
-                                replay_admitted: Optional[Callable[[], bool]] = None) -> Dict[str, Any]:
+                                replay_admitted: Optional[Callable[[], bool]] = None, pause_check=None) -> Dict[str, Any]:
     """Recover the run (if any) behind an orphaned pending invocation, idempotently.
 
     With ``may_read``, what the engine already accepted is read first (``delegate_accepted.recover``):
@@ -578,6 +602,20 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
     task_id = str(record["task_id"])
     if _custody().review_owned_source(record.get("source")):
         return _retain_panel_invocation(drive_root, record)
+    from ouroboros.delegate_engine_claims import opted_in, settle_saved
+
+    if opted_in(record):  # settle a saved identity, not its replay body
+        if not may_read:
+            return {"invocation_id": invocation_id, "task_id": task_id, "action": "invocation_retained",
+                    "reason": "replay_not_admitted"}
+        held, read = settle_saved(drive_root, gateway, record, pause_check=pause_check)
+        if held is not None:
+            if read["action"] == "accepted_start_bound":
+                _custody().emit(drive_root, _custody().RECONCILED, read)
+            if pause_check is None:
+                return _custody()._reconcile_one(drive_root, gateway, held, deliberate_terminal=deliberate_terminal)
+            # The Pause/Stop census, not the snapshot that admitted this read, owns any next control.
+        return read
     from ouroboros.delegate_pending import request_body
     from ouroboros.evidence_packs import EvidenceUnavailable
     try:

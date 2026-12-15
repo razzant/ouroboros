@@ -402,7 +402,7 @@ def test_a_periodic_pass_settlement_is_cleared_in_that_same_pass_and_only_once(t
     passes = []
 
     def fake_reconcile(drive_root, *, running_task_ids, gateway_factory,
-                       recoverable_handles, replay_pending, observe_pending, attach_remote):
+                       recoverable_handles, replay_pending, observe_pending, attach_remote, pause_claim_guard):
         if not passes:
             _emit_settled(tmp_path, "run-5", "t-late")
         passes.append(drive_root)

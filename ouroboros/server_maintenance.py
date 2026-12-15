@@ -584,6 +584,7 @@ def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None) 
                                  else ensure_owned_gateway(admission_wait_sec=0)),
         recoverable_handles=recoverable_handles(DATA_DIR) | continuation_handles(DATA_DIR, continued),
         replay_pending=running, observe_pending=running, attach_remote=running,
+        pause_claim_guard=lambda task, tree, fence, member: _pause_claim_guard(task, tree, fence, member, stop_event=stop_event),
     )
     if outcomes:
         log.info("Delegated-run reconciliation handled %d orphan(s): %s", len(outcomes), outcomes)
@@ -595,11 +596,52 @@ def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None) 
         for tid in {str(o.get("task_id") or "") for o in outcomes
                     if o.get("task_id") and (o.get("settled") or str(
                         o.get("action") or "") in (
-                            "absent", "cancelled", "invocation_retired"))}:
+                            "absent", "cancelled", "invocation_retired", "invocation_closed"))}:
             try:
                 refresh_terminal_reconciliation(DATA_DIR, tid)
             except Exception:
                 log.debug("Sweep terminal-result refresh failed for %s", tid, exc_info=True)
+
+
+def _pause_claim_guard(task_id, tree, fence_id, member, *, stop_event):
+    """Prepare the periodic generation's memory-only handoff; saved custody is read off Q."""
+    from ouroboros.budget_pause import dispatch_fenced
+    from ouroboros.delegate_recovery import owner_has_reserved_custody
+    from ouroboros.post_task_checkpoint import POST_TASK_SYNTHESIS_INFLIGHT, POST_TASK_SYNTHESIS_LOCK
+    from ouroboros.server_control import panic_termination_requested
+    from supervisor import queue, task_reaper, workers
+    from supervisor.active_activity import get_direct_activity_registry
+    from supervisor.queue_transitions import _live_retry_target_locked
+
+    if _stop_requested(stop_event) or owner_has_reserved_custody(DATA_DIR, task_id):
+        return None
+    synthesis = (str(pathlib.Path(DATA_DIR).resolve(strict=False)), task_id)
+
+    def handoff():
+        # The caller holds the tree launch lock. Never wait for Q in that order.
+        if not queue._queue_lock.acquire(blocking=False):
+            return False
+        try:
+            latch = queue.BUDGET_ROOT_FENCES.get(tree) or {}
+            if (not queue.INITIALIZED or latch.get("cause") != "owner_pause" or latch.get("fence_id") != fence_id
+                    or task_id in queue.RUNNING or any(row.get("id") == task_id for row in queue.PENDING)
+                    or any(w.busy_task_id == task_id for w in workers.WORKERS.values())
+                    or get_direct_activity_registry().get(task_id) is not None):
+                return False
+            if _live_retry_target_locked(queue, task_id, prepared=member)[0] != task_id:
+                return False  # A stray live alias invalidates even a signed member with no retry links.
+            with queue._reap_queue.mutex:
+                if any(isinstance(job, dict) and str(job.get("task_id") or "") == task_id
+                       for job in (*queue._reap_queue.queue, *task_reaper._deferred_reap_jobs)):
+                    return False
+            with POST_TASK_SYNTHESIS_LOCK:
+                synthesizing = synthesis in POST_TASK_SYNTHESIS_INFLIGHT
+            return not (synthesizing or _stop_requested(stop_event) or panic_termination_requested()
+                        or dispatch_fenced(task_id))
+        finally:
+            queue._queue_lock.release()
+
+    return handoff
 
 
 def _startup_retired_settings_notice(settings: dict) -> None:

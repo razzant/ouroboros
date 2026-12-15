@@ -163,7 +163,7 @@ def _fail(tool: str, code: str, detail: str, **extra: Any) -> ToolResult:
 # inputs (``delegate_readonly_inputs.start_inputs``: their selection, copies or staging). A
 # refused child's notice reads them, the folder's first (``agent_dispatch.executor_blocked_outcome``).
 REFUSAL_FACT_KEYS = ("cause", "holder", "waited_sec", "retryable", "retry_hint", "input_files",
-                     "workspace_unprepared", "inputs_unprepared")
+                     "workspace_unprepared", "inputs_unprepared", "claim_resolution")
 
 
 def _emit(ctx: ToolContext, kind: str, payload: Dict[str, Any]) -> bool:

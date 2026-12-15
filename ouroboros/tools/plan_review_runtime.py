@@ -279,7 +279,7 @@ def _missing_plan_checkpoint(seat: Mapping[str, Any]) -> bool:
 
 
 def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str, Any], participant: Mapping[str, Any],
-                             *, usage_ctx: Any) -> Optional[Dict[str, Any]]:
+                             *, usage_ctx: Any, decide_claim: bool = False) -> Optional[Dict[str, Any]]:
     """Project a pending seat for collection without sending, using its original dispatch facts.
     Both paths name the seat's requested model (``plan_request_model``), never its mutable label."""
     from types import SimpleNamespace
@@ -317,8 +317,20 @@ def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str,
     row = {**participant, "slot_id": seat_id,
            "usage": {key: participant[key] for key in ("review_controller", "pending_invocation_id", "delegated_run_id")
                      if participant.get(key)}}
+    decide_claim = decide_claim and slot.route == ReviewRouteKind.AGENT_SESSION
+    if decide_claim:
+        from ouroboros.delegate_engine_claims import first_handoff, opted_in
+        from ouroboros.delegate_invocation import invocation_record
+        from ouroboros.review_dispatch import recorded_invocation_tokens
+
+        # Only an exact checkpoint can opt this live-author read into claim recovery.
+        # Older seats still defer to a live controller and never gain replay rights.
+        tokens = recorded_invocation_tokens(row)
+        saved = invocation_record(root, next(iter(tokens))) if len(tokens) == 1 else None
+        decide_claim = opted_in(saved) and not first_handoff(saved)
     actor = collect_recorded_review_actor(root, task_id=task_id, surface="plan_review", row=row,
-                                          retry_key=str(ask.get("retry_key") or ""), usage_ctx=usage_ctx)
+                                          retry_key=str(ask.get("retry_key") or ""), usage_ctx=usage_ctx,
+                                          decide_claim=decide_claim)
     state = str(actor.get("operation_state") or "")
     if state in {"in_flight", "pending_dispatch"} or (actor.get("late_result_pending") and state != "custody_lost"):
         return None  # still running or deferred to its controller

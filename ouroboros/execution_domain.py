@@ -321,6 +321,11 @@ def _unavailable(code: str, message: str) -> Exception:
     return ClaudexorUnavailable(code, message)
 
 
+def _paths_admitted(request: Dict[str, Any]) -> None:
+    if refusal := request_paths_refusal(request):
+        raise _unavailable("work_path_unmapped", refusal)
+
+
 @functools.lru_cache(maxsize=1)
 def _work_gateway_class():
     from ouroboros.gateways.claudexor import ClaudexorGateway
@@ -341,9 +346,10 @@ def _work_gateway_class():
             return detail
 
         def start_run(self, request: Dict[str, Any], *, idempotency_key: str = "") -> Dict[str, Any]:
-            refusal = request_paths_refusal(request)
-            if refusal:
-                raise _unavailable("work_path_unmapped", refusal)
+            from ouroboros.delegate_engine_claims import before_create
+
+            _paths_admitted(request)
+            before_create(idempotency_key, functools.partial(_paths_admitted, request))  # again at a claimed create
             return super().start_run(request, idempotency_key=idempotency_key)
 
     return WorkEngineGateway

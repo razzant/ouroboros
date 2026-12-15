@@ -360,6 +360,124 @@ def test_collect_plan_participant_names_the_assignment_apart_from_its_label_and_
     assert "old-label" not in {row["request_model"], row["model"], row["resolved_model"], row["reported_model"]}
 
 
+@pytest.mark.parametrize(("control", "accepted"), [
+    pytest.param("open", False, id="open"),
+    pytest.param("pause", False, id="pause"),
+    pytest.param("stop", False, id="stop"),
+    pytest.param("open", True, id="open-accepted"),
+])
+def test_an_addressed_plan_read_can_resolve_its_returned_original_start(plan_session, monkeypatch, control, accepted):
+    from dataclasses import asdict
+
+    from ouroboros import cancel_intents, claudexor_daemon, delegate_custody as custody, delegate_engine_claims as claims
+    from ouroboros import owner_pause, review_operation, review_substrate, usage_store
+    from ouroboros.delegate_invocation import CLAIM_FAILURE, CLAIM_RETURNED
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.observability import persist_call, read_call_payload
+    from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import plan_ask
+    from tests.test_delegate_engine_claims import ClaimEngine
+
+    h = plan_session
+    task_id, operation, token = "task-1", "first-plan-op", "first-plan-request"
+    sender, collector = {"pid": 10101, "session": "sender"}, {"pid": 10102, "session": "collector"}
+    who = sender
+    monkeypatch.setattr(review_operation, "controller_identity", lambda: who)
+    monkeypatch.setattr(review_operation, "controller_state", lambda _identity: "alive")
+    engine = ClaimEngine(h.drive)
+    engine.create_result, engine.settle_result = ("lost" if accepted else "not_received"), (503, {})
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: engine.gateway())
+    write_task_result(h.drive, task_id, "running", root_task_id=task_id, task_attempt=1)
+    dispatches = []
+
+    def lose_two_replies(request, *, slots, drive_root, llm, usage_ctx, bind_pending_invocation):
+        [slot] = slots
+        dispatches.append(slot.slot_id)
+        request.reconciliation_identity = review_reconciliation_identity(request, slots, root_task_id=task_id)
+        binding = {**review_operation_binding(request, slot, operation), "pending_invocation_id": token}
+        bind_pending_invocation(slot.slot_id, operation, token)
+        persist_call(h.drive, task_id=task_id, call_id=f"{operation}_prompt", call_type="plan_review_prompt",
+                     payload={"request": asdict(request), "slot": asdict(slot)}, manifest={"review_operation_binding": binding})
+        body = {"prompt": "Weigh the original plan.", "access": "readonly", "mode": "ask", "primaryHarness": "some-route"}
+        with engine.gateway() as gateway:
+            assert custody.record_start_requested(h.drive, task_id=task_id, root_task_id=task_id, invocation_id=token,
+                idempotency_key=token, operation_id=operation, slot_id=slot.slot_id, surface=request.surface,
+                request={**body, "_thread_id": "thread-1"}, route="some-route", handshake_store_id=engine.store,
+                source=f"review_substrate:{request.surface}", **claims.opt_in(gateway))
+            send = claims.armed(h.drive, token, task_id,
+                lambda: gateway.start_thread_turn("thread-1", body, idempotency_key=token), first=True, required=True)
+            with pytest.raises(ClaudexorUnavailable) as lost:
+                owner_pause.run_operation(usage_ctx, send)
+            assert lost.value.code == "engine_claim_unsettled"
+        return SimpleNamespace(actors=[])
+
+    monkeypatch.setattr(review_substrate, "run_review_request", lose_two_replies)
+    text, result = _call(h.make_ctx(), ask=["s2"])
+    assert result.status == "ok", text
+    ask, seat = _participant(h)
+    saved = custody.invocation_record(h.drive, token)
+    prompt = read_call_payload(h.drive, task_id=task_id, call_id=f"{operation}_prompt")
+    assert saved["state"] == "pending" and saved[CLAIM_RETURNED] is True
+    assert seat["status"] == "pending" and seat["operation_id"] == operation
+    [(sent_token, sent_store, sent_body)] = engine.creates
+    assert (sent_token, sent_store) == (token, engine.store)
+    assert saved["request"] == {**sent_body, "_thread_id": "thread-1"}
+    first_settle = [(token, None)]  # the original sender looked for its lost create reply and got 503
+    assert engine.settle_requests == first_settle
+    who, engine.settle_result = collector, None  # the sender returned but its process still lives
+    if accepted:
+        [job] = engine.commands.values()
+        job.update(text=CLEAN)
+    record = plan_record.load_plan_record(h.drive, task_id)
+    for reader, wants_decision in [(None, False), (h.make_ctx(task_id="another-task"), True)]:
+        plan_ask.collect_pending(reader, record, state_root=h.drive, task_id=task_id, decide_claim=wants_decision)
+        # Even an attempted foreign decision defers to the live recorded controller, before reaching the engine.
+        assert engine.settle_requests == first_settle and not engine.pending[token]["sealed"]
+        assert custody.invocation_record(h.drive, token) == saved and _participant(h)[1] == seat
+    if control == "pause":
+        owner_pause.install_fence(h.drive, task_id, request_id="pause-plan")
+    elif control == "stop":
+        cancel_intents.request_cancel(h.drive, task_id, reason="test Stop")
+
+    before_usage = usage_store.read_usage_records(h.drive)
+    text, result = _call(h.make_ctx())
+    assert result.status == "ok", text
+    final_ask, final = _participant(h)
+    assert (final_ask["ask_id"], final_ask["record_id"], final["seat_id"], final["operation_id"]) == (
+        ask["ask_id"], ask["record_id"], seat["seat_id"], operation)
+    assert len(plan_record.load_plan_record(h.drive, task_id)["asks"]) == 1 and dispatches == ["s2"]
+    assert len(engine.creates) == 1 and not engine.cancels and not engine.lookups
+    assert engine.settle_requests == first_settle + [(token, None if control == "open" else True)]
+    assert read_call_payload(h.drive, task_id=task_id, call_id=f"{operation}_prompt") == prompt
+    final_start = custody.invocation_record(h.drive, token)
+    assert final_start["request"] == saved["request"]
+    if accepted:
+        assert (final_start["state"], final_start["run_id"], final["status"]) == ("started", job["run"], "answered")
+        assert final["reply"]["prose"] == json.loads(CLEAN)["prose"]
+        ledger = load_record(h.drive, ask["record_id"])
+        [ledger_seat] = ledger["rows"]
+        assert (ledger_seat["status"], ledger_seat["operation_id"]) == ("responded", operation)
+        assert final["prompt_ref"] == prompt[2]  # #5455: the collected reply carries the validated original prompt
+        assert plan_record.read_reply_source(h.drive, task_id, ask["ask_id"], seat["seat_id"], role="response",
+            part="", sha256=final["reply_ref"]["ref"]["sha256"]) == CLEAN.encode()
+        receipts = list(engine.settle_requests)
+        _, reread = _call(h.make_ctx())
+        assert reread.status == "ok" and _participant(h)[1] == final
+        assert load_record(h.drive, ask["record_id"]) == ledger
+        assert engine.settle_requests == receipts and len(engine.commands) == len(engine.creates) == 1
+    elif control == "open":
+        assert final_start["state"] == "failed_definite"
+        assert (final["status"], final["operation_state"], final["failure_code"]) == (
+            "failed", "settled", (saved.get(CLAIM_FAILURE) or {}).get("code", "engine_claim_refused"))
+        assert final["cost"] is None and final["failure_details"]["claim_resolution"]["status"] == "refused"
+        assert engine.pending[token]["sealed"] and not engine.commands
+    else:
+        assert final_start == saved and final["status"] == "pending"
+        assert not engine.pending[token]["sealed"] and not engine.commands
+    assert usage_store.read_usage_records(h.drive) == before_usage  # no new inference purchase on collection
+
+
 @pytest.mark.parametrize("state", ["dead", "alive", "unknown"])
 def test_the_same_no_start_facts_stay_unknown_on_a_legacy_seat_and_settle_free_only_on_a_new_one(tmp_path, monkeypatch, state):
     from ouroboros import review_operation

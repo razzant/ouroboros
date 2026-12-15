@@ -10,6 +10,27 @@ from ouroboros._usage_response import _normalized_input_token_usage
 from ouroboros.event_usage import event_token_counts
 
 
+def _session_cost_facts(summary: dict, attempt_execution: Any) -> dict:
+    from ouroboros.delegate_custody_usage import disclosed_cost
+
+    cash = disclosed_cost(summary, attempt_execution=attempt_execution)
+    spend, final = cash["cost_usd"], cash["cost_final"]
+    return {"cost": spend if final else None, "cost_disclosed_usd": spend, "cost_final": final,
+            "cost_estimated": cash["cost_estimated"], "cost_partial": cash["cost_partial"]}
+
+
+def _combined_cost_facts(parts: list[dict]) -> dict:
+    from ouroboros._usage_response import provider_cost_value
+
+    amounts = [part["cost_disclosed_usd"] for part in parts if part["cost_disclosed_usd"] is not None]
+    spend = provider_cost_value(sum(amounts)) if amounts else None
+    partial = any(part["cost_partial"] or part["cost_disclosed_usd"] is None for part in parts)
+    estimated = any(part["cost_estimated"] for part in parts)
+    final = spend is not None and not partial and not estimated
+    return {"cost": spend if final else None, "cost_disclosed_usd": spend, "cost_final": final,
+            "cost_estimated": estimated, "cost_partial": partial}
+
+
 def session_usage_facts(run_id: str, *, requested_route: str = "",
                         observed_attempt: Any = None, summary: Any = None,
                         attempt_execution: Any = None) -> Dict[str, Any]:
@@ -22,12 +43,8 @@ def session_usage_facts(run_id: str, *, requested_route: str = "",
     sources), null when the harness disclosed none; the light verdict-extraction
     call reports its own usage, never these.
     """
-    from ouroboros.delegate_custody_usage import disclosed_cost
-
     observed = copy.deepcopy(observed_attempt) if isinstance(observed_attempt, dict) else {}
     summary = summary if isinstance(summary, dict) else {}
-    cash = disclosed_cost(summary, attempt_execution=attempt_execution)
-    spend, estimated = cash["cost_usd"], cash["cost_estimated"]
     delegated_route = str(observed.get("harness_id") or "")
     receipt = {"run_id": str(run_id or ""), "requested_route": str(requested_route or ""),
                "delegated_route": delegated_route, "observed_attempt": copy.deepcopy(observed)}
@@ -39,8 +56,7 @@ def session_usage_facts(run_id: str, *, requested_route: str = "",
         "delegated_run_started": bool(run_id), "delegated_run_id": str(run_id or ""),
         "requested_route": receipt["requested_route"], "delegated_route": delegated_route,
         "observed_attempt": observed, "claudexor": receipt,
-        "cost": spend if cash["cost_final"] else None, "cost_disclosed_usd": spend,
-        "cost_estimated": estimated, "cost_final": cash["cost_final"], "cost_partial": cash["cost_partial"],
+        **_session_cost_facts(summary, attempt_execution),
         **({"attempt_execution": copy.deepcopy(attempt_execution)} if isinstance(attempt_execution, list) else {}),
         **({"input_token_usage": split} if split is not None else {}),
         # The engine's own receipt of how a continued run was carried (native, moved or packet), never inferred.
@@ -70,6 +86,8 @@ def session_usage_chain(run_id: str, *, requested_route: str, observed_attempt: 
             usage = session_usage_facts(run_id, requested_route=requested_route, observed_attempt=observed_attempt,
                                         summary=combined_summary)
         usage.update(combined_summary["_cost_facts"])
+    elif previous:  # Failure before a combined summary: the same operation still owns its observed runs.
+        usage.update(_combined_cost_facts([*previous, part]))
     if previous:
         usage["session_usage_events"] = [*previous, part]
     return usage
@@ -82,18 +100,11 @@ def combined_session_usage(custody: Any, stopped: list[Dict[str, Any]],
     Per-run usage retains the original attempts, including any unpriced remainder.
     This subtotal does not establish an upper bound on the whole chain.
     """
-    from ouroboros._usage_response import provider_cost_value
-    from ouroboros.delegate_custody_usage import disclosed_cost
-
     details = [*stopped, detail]
     summaries = [custody.summary_of(item) for item in details]
-    cash = [disclosed_cost(custody.summary_of(item), attempt_execution=item.get("attemptExecution"))
-            for item in details]
-    known = [part["cost_usd"] for part in cash if part["cost_usd"] is not None]
-    spend = provider_cost_value(sum(known)) if known else None
-    partial = any(part["cost_partial"] or part["cost_usd"] is None for part in cash)
-    estimated = any(part["cost_estimated"] for part in cash)
-    final = spend is not None and not partial and not estimated
+    cost_facts = _combined_cost_facts([_session_cost_facts(summary, item.get("attemptExecution"))
+                                      for summary, item in zip(summaries, details)])
+    spend, estimated = cost_facts["cost_disclosed_usd"], cost_facts["cost_estimated"]
     combined = dict(summaries[-1])
     if stopped:
         combined.pop("inputTokenUsage", None)  # per-run facts travel separately, not on a chain total
@@ -101,8 +112,7 @@ def combined_session_usage(custody: Any, stopped: list[Dict[str, Any]],
             values = [item.get(key) for item in summaries]
             combined[key] = sum(values) if all(type(v) in (int, float) for v in values) else None
     combined.update(spendUsd=spend, spendEstimated=estimated)
-    combined["_cost_facts"] = {"cost": spend if final else None, "cost_disclosed_usd": spend,
-                               "cost_partial": partial, "cost_estimated": estimated, "cost_final": final}
+    combined["_cost_facts"] = cost_facts
     return spend, estimated, combined
 
 
@@ -137,9 +147,23 @@ def session_custody_attribution(scope: Any) -> Tuple[str, str, Dict[str, str]]:
 
 
 def session_failure_identity(usage: Dict[str, Any]) -> Dict[str, Any]:
-    """The started-run identity a failed reviewer's custody keeps (route, attempt, receipt)."""
+    """Keep a started reviewer's observed execution and cash facts, even if it gave no verdict."""
     return {key: usage[key] for key in ("provider", "requested_route", "delegated_route", "resolved_model",
-                                        "observed_attempt", "claudexor", "review_source_delivery", "attempt_execution") if key in usage}
+                                        "observed_attempt", "claudexor", "review_source_delivery", "attempt_execution",
+                                        "cost", "cost_disclosed_usd", "cost_final", "cost_partial", "cost_estimated") if key in usage}
+
+
+def claim_exception_usage(exc: BaseException) -> dict:
+    """Project the engine's start fate separately from the original failure and from metered calls."""
+    from ouroboros.delegate_engine_claims import review_cost_gap
+
+    fate = getattr(exc, "engine_claim", "")
+    return {**({"engine_claim": fate} if fate else {}), **review_cost_gap(getattr(exc, "claim_resolution", None))}
+
+
+def claim_failure_details(usage: dict) -> dict:
+    """The existing typed failure carrier retains the public claim receipt across cold wave settlement."""
+    return {key: usage[key] for key in ("engine_claim", "claim_resolution") if usage.get(key)}
 
 
 def pending_custody_facts(state: Any) -> Dict[str, Any]:
@@ -178,6 +202,8 @@ def bound_run_pending(actor: Any, run_id: str, recorded: Any, *, lookup_only: bo
     from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
 
     actor.usage["delegated_run_id"] = str(run_id)
+    if actor.status == "not_dispatched":  # a bound run supersedes the reservation's provisional status
+        actor.status = "error"
     actor.operation_state, actor.late_result_pending = "in_flight", True
     if lookup_only or actor.failure_code == REVIEW_START_LOOKUP_ONLY:
         actor.failure_code = actor.reported_cause = ""

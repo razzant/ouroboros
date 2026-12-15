@@ -1273,8 +1273,8 @@ def test_a_review_start_the_reset_read_bound_gets_the_normal_owner_stop(root, mo
         sweeps.append((live, how["gateway_factory"], how["observe_pending"]()))
         return []
 
-    def observe(drive_root, gateway, record):  # the engine's accepted answer for this one invocation
-        reads.append((record["invocation_id"], record.get("source")))
+    def observe(drive_root, gateway, record, *, settle):  # the engine's accepted answer for this one invocation
+        reads.append((record["invocation_id"], record.get("source"), settle))
         state_now.update(pending=[], open=[run])  # bound once: an open run now
         return {"invocation_id": record["invocation_id"], "task_id": record["task_id"],
                 "action": "accepted_start_bound", "run_id": run.run_id}
@@ -1293,19 +1293,22 @@ def test_a_review_start_the_reset_read_bound_gets_the_normal_owner_stop(root, mo
     assert state_initialization._delegated_run_blockers(root, cleared=False) == []
     # The read reached the review start through the same attach-only seam, the sweep kept out of
     # it, and the bound run left through the normal owner Stop with the Reset's attach-only transport.
-    assert reads == [("invented-review-start", "review_substrate:seat")]
+    assert reads == [("invented-review-start", "review_substrate:seat", True)]
     assert sweeps == [(set(), attach_only, True)]
     assert stops == [("invented-reviewed-root", attach_only)]
 
     # Incomplete evidence preserves the interrupted Reset: a review start the read could not bind
     # stays pending — no answer about it ever reads as absence of work.
-    def miss(drive_root, gateway, record):
+    def miss(drive_root, gateway, record, *, settle):
+        assert settle is True
         return {"invocation_id": record["invocation_id"], "task_id": record["task_id"],
                 "action": "invocation_retained", "reason": "accepted_start_not_found"}
 
     monkeypatch.setattr(runs, "_observe_pending_invocation", miss)
     state_now.update(pending=[start], open=[])
     assert state_initialization._delegated_run_blockers(root, cleared=False) == ["delegated_starts_unknown:1"]
+    assert state_now == {"pending": [start], "open": []}
+    assert stops == [("invented-reviewed-root", attach_only)]
 
 
 def test_a_missing_store_does_not_settle_legacy_delegated_custody(root):

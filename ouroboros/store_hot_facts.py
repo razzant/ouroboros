@@ -40,6 +40,7 @@ WORKSPACE_VERSION = 13
 CUSTODY_START_VERSION = 14
 LEGACY_PLAN_READER_VERSION = 16
 PRODUCER_TASK_VERSION = 17
+CLAIM_COST_VERSION = 18
 VERSIONS = (VERSION, LIST_VERSION, ORIGIN_VERSION, CHAT_VERSION, WORKSPACE_VERSION)
 JOB = "hot_facts"
 TASK_COLUMNS = {
@@ -82,6 +83,17 @@ CUSTODY_WORKSPACE = _WORKSPACE_SQL.format(body="facts")
 PRODUCER_TASK = "(CASE WHEN json_valid(facts) THEN COALESCE(json_extract(facts,'$.task_id'),'') END)"
 PRODUCERS_BY_TASK_INDEX = (f"CREATE INDEX IF NOT EXISTS subagent_producers_by_task ON obligations({PRODUCER_TASK})"
                            " WHERE set_name='subagent_metric_producers'")
+# Closed claim diagnostics are evidence, not another monetary ledger or pending obligation. Index only
+# the exact negative settlements in the current refused-start store; old writers need no new columns.
+_CLAIM_TASK = "json_extract(facts,'$.request.task_id')"
+_CLAIM_TREE = f"COALESCE(NULLIF(json_extract(facts,'$.request.root_task_id'),''),{_CLAIM_TASK})"
+_CLAIM_WAVE = "json_extract(facts,'$.request.review_wave_id')"
+_CLAIM_UNPRICED = ("set_name='custody_refused' AND CASE WHEN json_valid(facts) THEN "
+                   "json_type(facts,'$.failure.definite')='true' AND "
+                   "json_extract(facts,'$.failure.engine_claim_receipt.status') IN ('refused','turn_sealed') ELSE 0 END")
+_CLAIM_COST_INDEXES = tuple(
+    f"CREATE INDEX IF NOT EXISTS claim_cost_by_{axis} ON obligations({expression},{_CLAIM_WAVE},id) WHERE {_CLAIM_UNPRICED}"
+    for axis, expression in (("task", _CLAIM_TASK), ("tree", _CLAIM_TREE)))
 # A rollback's old writer still updates the index: derive from the enduring STARTED fact, not a new
 # writer column. Zero orders missing/corrupt observations separately; only explicit non-use is NULL.
 CUSTODY_START_ORDER = (
@@ -178,7 +190,7 @@ SCHEMA = ";\n".join([
       (("tasks", TASK_COLUMNS), ("custody_runs", CUSTODY_COLUMNS)) for name, kind in columns.items()),
     "ALTER TABLE obligations ADD COLUMN request_root_task_id TEXT",
     *INDEXES, INVALIDATE_CUSTODY, INVALIDATE_REQUEST, INVALIDATE_WORKSPACE, CUSTODY_START_INDEX,
-    CUSTODY_UNORDERED_INDEX, *CUSTODY_UNORDERED_TRIGGERS,
+    CUSTODY_UNORDERED_INDEX, *CUSTODY_UNORDERED_TRIGGERS, *_CLAIM_COST_INDEXES,
 ]) + ";\n"
 
 
@@ -198,6 +210,9 @@ def upgrade(txn, held: int, target: int) -> None:
         txn.conn.execute(LEGACY_PLAN_READERS_INDEX)
     if held < PRODUCER_TASK_VERSION <= target:
         txn.conn.execute(PRODUCERS_BY_TASK_INDEX)  # an expression over the stored facts: no backfill, no writer column
+    if held < CLAIM_COST_VERSION <= target:
+        for sql in _CLAIM_COST_INDEXES:
+            txn.conn.execute(sql)
 
 
 def _upgrade_projections(txn) -> None:
@@ -440,6 +455,26 @@ def tree_requests(txn, tree: str, *also: str, refused: bool = False) -> list:
             (name, keys, name)).fetchall()
         rows.extend((name, row["id"], facts) for row in records if request_root(facts := json.loads(row["facts"])) in trees)
     return rows
+
+
+def closed_claim_cost_rows(txn, task_id: str, root_task_id: str, wave: str) -> list:
+    """Only addressed closures; the in-memory empty store has the full schema but no version row."""
+    if (version := txn.meta("schema_version")) is not None and int(version) < CLAIM_COST_VERSION:
+        # A failed update or a rollback can have claim receipts on an older schema. No scan on display:
+        # older active stores must upgrade before they can prove this coverage, including its absence.
+        from ouroboros.obligations import ObligationsUnavailable
+
+        raise ObligationsUnavailable("closed start cost coverage requires the current index")
+    axis, expression, owner = (("tree", _CLAIM_TREE, root_task_id) if root_task_id else ("task", _CLAIM_TASK, task_id))
+    scope = f"{expression}=?"
+    args = [owner]
+    for value, extra in ((wave, _CLAIM_WAVE), (task_id if root_task_id else "", _CLAIM_TASK)):
+        if value:
+            scope += f" AND {extra}=?"
+            args.append(value)
+    return txn.conn.execute(
+        f"SELECT id,{_CLAIM_TASK},{_CLAIM_TREE},json_extract(facts,'$.request.engine_ref.kind') "
+        f"FROM obligations INDEXED BY claim_cost_by_{axis} WHERE {_CLAIM_UNPRICED} AND {scope}", args).fetchall()
 
 
 def _recovered_start_root(row) -> str:

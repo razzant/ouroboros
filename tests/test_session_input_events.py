@@ -216,13 +216,21 @@ def test_review_chain_observation_is_per_run_not_final_chain_sum(tmp_path, monke
     assert len(rows) == 2  # repeated extraction/collection never re-emits a native run
 
 
-@pytest.mark.parametrize("final_failed", [False, True])
-def test_actual_review_continuations_emit_each_run_once(tmp_path, monkeypatch, fake_route, final_failed):
+@pytest.mark.parametrize(("final_failed", "price", "subtotal", "final", "partial", "estimated"), [
+    (False, "exact", 3.0, True, False, False),
+    (True, "exact", 3.0, True, False, False),
+    (True, "unknown", 1.0, False, True, False),
+    (True, "partial", 3.0, False, True, False),
+    (True, "estimated", 3.0, False, False, True),
+])
+def test_actual_review_continuations_emit_each_run_once(tmp_path, monkeypatch, fake_route, final_failed,
+                                                       price, subtotal, final, partial, estimated):
     """The successor an older host recorded for a stopped seat, rejoined by the seat's slot executor with its
     retained pending token: each run of that chain reaches events once, with its own split."""
     from ouroboros import delegate_custody_usage as dcu
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.review_execution import AgentSessionReviewExecutor, ReviewAssignment
+    from ouroboros.review_records import reported_review_cost
     from ouroboros.usage_accounting import UsageScope, usage_scope
     from tests.test_review_session_continuation import _engine, accept_legacy_successor, record_legacy_successor
     from tests._review_session_route_shared import FakeGateway
@@ -234,6 +242,13 @@ def test_actual_review_continuations_emit_each_run_once(tmp_path, monkeypatch, f
         result = get_run(self, run_id, **kwargs)
         result["summary"].update(inputTokenUsage=splits[run_id], inputTokens=4,
                                   outputTokens=142, cachedInputTokens=20484)
+        if run_id == "run-2":
+            if price == "unknown":
+                result["summary"].pop("spendUsd")
+            elif price == "partial":
+                result["attemptExecution"] = [{"usageCost": {"cashUsd": 2.0, "cashKnowledge": "exact"}}, {}]
+            elif price == "estimated":
+                result["summary"]["spendEstimated"] = True
         return result
     monkeypatch.setattr(FakeGateway, "get_run", detail)
 
@@ -257,12 +272,19 @@ def test_actual_review_continuations_emit_each_run_once(tmp_path, monkeypatch, f
         if final_failed:
             with pytest.raises(ClaudexorUnavailable):
                 executor.execute()
+            facts = executor.failure_custody()
         else:
             result = executor.execute()
+            facts = result.usage
+    assert facts["delegated_run_id"] == "run-2"  # the stopped predecessor is not the current execution
+    assert (facts["cost_disclosed_usd"], facts["cost_final"], facts["cost_partial"], facts["cost_estimated"]) == (
+        subtotal, final, partial, estimated)
+    assert reported_review_cost(facts) == (subtotal if final else None)
     assert [(request, key) for request, key in posts if "continueFrom" in request] == [({"continueFrom": "run-1"}, token)]
     assert FakeGateway.lookup_requests == [({"continueFrom": "run-1"}, token)]
     assert [row["claudexor"]["run_id"] for row in usage] == ["run-1", "run-2"]
     assert [row["input_token_usage"] for row in usage] == list(splits.values())
+    assert [row["cost_disclosed_usd"] for row in usage] == [1.0, None if price == "unknown" else 2.0]
     for row in usage:
         persist_review(tmp_path, row)
     assert len([row for row in events(tmp_path) if row["type"] == "llm_usage"]) == 2

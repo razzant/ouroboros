@@ -191,18 +191,17 @@ def _time_fact(ctx: Any) -> dict[str, Any]:
 
 
 def _settled_spend_fact(ctx: Any, root_task_id: str) -> dict[str, Any]:
-    """The tree's accounted spend: the usage store's root summary read through
-    ``usage_accounting.usage_breakdown`` in every state (a root with no recorded
-    attempt is the reader's own known-zero). The fact writes nothing of its own."""
+    """Project the usage store's root subtotal and whether custody covers its total."""
     try:
+        from ouroboros.delegate_custody_usage import cost_coverage_open
         from ouroboros.usage_accounting import usage_breakdown
 
         root = custody.custody_root(ctx)
-        projection = usage_breakdown(root, root_task_id=root_task_id)
+        projection = usage_breakdown(root, root_task_id=root_task_id, include_custody=True)
         integrity = bool(projection.get("integrity_degraded"))
         unknown = int(projection.get("unknown_unmetered") or 0)
         return {
-            "state": "partial" if integrity or unknown else "known",
+            "state": "partial" if integrity or unknown or cost_coverage_open(projection) else "known",
             "settled_usd": float(projection.get("settled_usd") or 0.0),
             "accounted_usd": float(projection.get("accounted_usd") or 0.0),
             "cost_final": bool(projection.get("cost_final")),
@@ -307,8 +306,8 @@ def _active_descendants_fact(ctx: Any) -> dict[str, Any]:
 def coordination_live_context(ctx: Any) -> dict[str, Any]:
     """One LLM-first planning snapshot for startup and meaningful nanny wakes.
 
-    Polling writes nothing of its own; the settled-spend fact is one read of the
-    usage store's root summary (``usage_accounting.usage_breakdown``).
+    Polling writes nothing of its own; spend joins this root's execution coverage
+    to its recorded amounts (``usage_accounting.usage_breakdown``).
     """
 
     root_task_id = _coordination_root_id(ctx)

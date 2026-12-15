@@ -1029,7 +1029,7 @@ def task_subtree_is_live(task_id: str, *, ignore_intents: bool = False, count_ru
         return False
 
 
-def _live_retry_target_locked(q: Any, task_id: str, *, results) -> Tuple[str, str]:
+def _live_retry_target_locked(q: Any, task_id: str, *, results=None, prepared=None) -> Tuple[str, str]:
     """Resolve an old root id to its one validated live retry leaf.
 
     A live row is not lineage authority by itself: ingress fields can be stale
@@ -1043,7 +1043,7 @@ def _live_retry_target_locked(q: Any, task_id: str, *, results) -> Tuple[str, st
     other task is its own physical id, and its live worker rewriting the row
     between preparation and this lock changes nothing about who owns it (a
     retry admitted meanwhile is still caught below as a live root-shaped row
-    outside the prepared chain).
+    outside the prepared chain). ``prepared`` alone is for a signed row with no retry links.
     """
     requested = str(task_id or "").strip()
     if not requested:
@@ -1064,7 +1064,7 @@ def _live_retry_target_locked(q: Any, task_id: str, *, results) -> Tuple[str, st
 
     from ouroboros.task_results import resolve_task_lineage
 
-    requested_result = results.prepared(requested)
+    requested_result = prepared if prepared is not None else results.prepared(requested)
     requested_shape = (
         requested_result
         if requested_result

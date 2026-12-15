@@ -524,34 +524,46 @@ def refuse_owed_start(root: Any, invocation_id: str) -> None:
 def unsent(record: Mapping[str, Any]) -> bool:
     """Whether a remote start's own facts prove its POST never left: it recorded ``staging`` and not ``posting``
     (``REMOTE_START_PHASE``). Without a phase, or past ``staging``, nothing is proven."""
-    return str(record.get("remote_start_phase") or "") == "staging"
+    from ouroboros.delegate_engine_claims import opted_in
+    from ouroboros.delegate_invocation import CLAIM, MODE, RECEIPT
+
+    return record.get("remote_start_phase") == "staging" and (
+        not opted_in(record) or record.get(MODE) is True and record.get(CLAIM, ...) is None and not record.get(RECEIPT))
 
 
 def resolve_unsent_start(drive_root: Any, record: Mapping[str, Any], *,
                          basis: str = "no record that its POST was about to leave this computer; Emergency Stop came "
-                                      "first", expected_phase: Optional[str] = "staging") -> Dict[str, Any]:
+                                      "first", expected_phase: Optional[str] = "staging", error: Any = None,
+                         stop_proof: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """A remote start whose POST never left this computer (``unsent``: Emergency Stop or a stop of its owner came
     during staging or the steps before the POST): definitely not started, so nothing is owed on any engine. Closed
     without contacting one; a copy staging may have left on the host is named, not assumed absent. A sweep decides on
     an earlier read, so its closure lands only while that start is still in ``expected_phase``
     (``delegate_pending.remote_phase_admits``): a POST that got there first, or a closure not written, keeps it
-    retained and looked for. ``None`` is a no-send its own start call just proved (Settings' connection test)."""
+    retained and looked for. ``None`` without ``stop_proof`` is the legacy test's own no-send. ``error`` is the
+    claimant's own returned staging refusal, after it left all of this invocation's local staging calls.
+    For delayed claimed closure, ``stop_proof`` binds the exact phase (``None`` means before staging)."""
     from ouroboros import delegate_custody as custody
+    from ouroboros.delegate_invocation import CLAIM_RETURNED
     from ouroboros.execution_domain import recorded_ref
     from ouroboros.remote_workspace import run_folder
 
     invocation, task = str(record["invocation_id"]), str(record.get("task_id") or "")
     ref = recorded_ref(record)
+    may_have_staged = not stop_proof or expected_phase is not None
     try:
-        folder = run_folder(str(ref.get("remote_root") or ""), invocation) if not ref.get("workspace") else ""
+        folder = (run_folder(str(ref.get("remote_root") or ""), invocation)
+                  if may_have_staged and not ref.get("workspace") else "")
     except Exception:
         folder = ""
     result = {"invocation_id": invocation, "task_id": task, "action": "invocation_closed_unsent",
               "reason": "remote_start_not_sent"}
     if not custody.emit(drive_root, custody.START_FAILED, {
             "run_id": "", "task_id": task, "project_id": str(record.get("project_id") or ""), "invocation_id": invocation,
-            "definite": True, "reason": "remote_start_not_sent", "basis": basis, **({"remote_folder": folder} if folder else {}),
-            **({"expected_phase": expected_phase} if expected_phase else {})}):
+            "definite": True, "reason": getattr(error, "code", "remote_start_not_sent"), "basis": basis,
+            **({CLAIM_RETURNED: True} if error is not None else {}), **({"remote_folder": folder} if folder else {}),
+            **({**stop_proof, "engine_ref": ref} if stop_proof else {}),
+            **({"expected_phase": expected_phase} if expected_phase or stop_proof else {})}):
         return {**result, "action": "invocation_retained", "reason": "remote_start_close_not_recorded"}
     custody.emit(drive_root, custody.RECONCILED, result)
     return result
@@ -681,8 +693,8 @@ def grant_found(gateway: Any, invocation_id: str, run_id: str) -> str:
 
 def resolve_owed_start(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
                        deliberate_terminal: str = "") -> List[Dict[str, Any]]:
-    """The sweep's duty for a remote start Emergency Stop owes a stop: never a POST, never a closure from absence. A
-    start whose own phase facts prove its POST never left is closed as not sent (``resolve_unsent_start``). Each run
+    """Resolve a remote start owed a Stop: never create, never close from absence. An unsent start is closed by its
+    exact phase; a claimed start can also close by its engine refusal receipt. Each run
     or queued job found on its store gets its own durable owed stop first; the job its refused start named (a named
     one not listed yet binds none), else the first, is bound to the invocation (its
     row then carries the stop, bound where every STARTED writer of an invocation converges:
@@ -691,7 +703,9 @@ def resolve_owed_start(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
     again when due (``lookup_due``)."""
     from ouroboros import delegate_custody as custody
     from ouroboros.delegate_accepted import bind_started
+    from ouroboros.delegate_custody_current import run as current_run
     from ouroboros.delegate_custody_reconcile import _mark_root_cost, _reconcile_one, recovered_custody
+    from ouroboros.delegate_engine_claims import opted_in, settle_saved
     from ouroboros.delegate_pending import request_body
     from ouroboros.execution_domain import recorded_ref
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
@@ -703,10 +717,17 @@ def resolve_owed_start(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
     base = {"invocation_id": invocation, "task_id": task}
     if ref.get("store") and str(getattr(gateway, "store_identity", "") or "") != str(ref["store"]):
         return [{**base, "action": "invocation_retained", "reason": "remote_engine_changed"}]
-    try:
-        runs, facts = find_started_runs(gateway, record)
-    except ClaudexorUnavailable as exc:
-        return [{**base, "action": "invocation_retained", "reason": f"remote_lookup_{exc.code}"}]
+    exact = None
+    if opted_in(record):  # Never use a current task group to substitute for the original claim's generation.
+        exact, settled = settle_saved(drive_root, gateway, record, bind=False)
+        if exact is None:
+            return [settled]
+        runs, facts = [exact.run_id], {"start_claim": "accepted", "handle": exact.facts}
+    else:
+        try:
+            runs, facts = find_started_runs(gateway, record)
+        except ClaudexorUnavailable as exc:
+            return [{**base, "action": "invocation_retained", "reason": f"remote_lookup_{exc.code}"}]
     if not runs:
         return [{**base, "action": "invocation_retained", "reason": "remote_start_not_found", "lookup": facts}]
     named, listed = _named_run(record, ref, facts)  # the job its refused start named is the one bound, never another
@@ -716,30 +737,41 @@ def resolve_owed_start(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
     # it opens (``delegate_custody._apply``) reads and stops there, never on the owned engine, whose absence of the
     # run would prove nothing.
     for run_id in runs:
-        custody.emit(drive_root, custody.CONTAINMENT_FAULT, {
+        if exact and getattr(current_run(drive_root, run_id), "_pending_stop_binding", False):
+            continue  # the exact earlier placeholder already owns its Stop; do not re-owe a confirmed end
+        written = custody.emit(drive_root, custody.CONTAINMENT_FAULT, {
             "run_id": run_id, "invocation_id": invocation, "task_id": task, "reason": PANIC_STOP_UNCONFIRMED,
-            "detail": _detail(ref), "engine_ref": dict(ref)})
+            "detail": _detail(ref), "engine_ref": dict(ref),
+            **({"_pending_stop_binding": True, "daemon_store_id": exact.store_id} if exact else {})})
+        if exact and not written:
+            return [{**base, "action": "invocation_retained", "reason": "remote_stop_not_recorded"}]
     if named and listed not in runs:  # its own job is not listed yet: each found one owes its stop above, none is bound
         return [{**base, "action": "invocation_retained", "reason": "accepted_start_unavailable", "lookup": facts}]
     body = record.get("request") if isinstance(record.get("request"), dict) and record.get("request") else (
         request_body(drive_root, record))
     held = None
     if isinstance(body, dict) and body:
-        entry, shape = recovered_custody(drive_root, gateway, {**record, "request": body}, runs[0],
-                                         str(getattr(gateway, "store_identity", "") or ""))
-        held = bind_started(drive_root, entry, shape={**shape, "recovered_after_emergency_stop": True}, exclusive=True)
+        store = exact.store_id if exact else str(getattr(gateway, "store_identity", "") or "")
+        entry, shape = recovered_custody(drive_root, gateway, {**record, "request": body}, runs[0], store)
+        state = exact.state if exact else ""
+        held = bind_started(drive_root, entry, shape={**shape, "recovered_after_emergency_stop": True,
+                             **({"accepted_start_state": state, "_pending_stop_binding": True} if exact else {})},
+                            exclusive=True, observed_state=state)
     if held is None or held.custody is None or not held.durable:
         # The stop rides each found run's own row above; the sweep stops those rows whoever owns them.
         return [{**base, "action": "invocation_retained", "lookup": facts,
                  "reason": "accepted_start_unbound" if held is not None else "invocation_request_unrecorded"}]
+    if exact and (held.custody.run_id not in (runs[0], exact.facts.get("jobId"), exact.facts.get("runId"))
+                  or held.custody.daemon_store_id != exact.store_id or recorded_ref(held.custody) != ref):
+        return [{**base, "action": "invocation_retained", "reason": "remote_stop_binding_changed"}]
     if not held.adopted:
         _mark_root_cost(drive_root, held.custody)
     grant_found(gateway, invocation, held.custody.run_id)  # its permission is owed: the card names this run
-    bound = held.custody
-    bound.containment_fault = {"reason": PANIC_STOP_UNCONFIRMED}
+    bound = (current_run(drive_root, held.custody.run_id) or held.custody) if exact else held.custody
+    if not exact:
+        bound.containment_fault = {"reason": PANIC_STOP_UNCONFIRMED}
     outcomes = [{**_reconcile_one(drive_root, gateway, bound, deliberate_terminal=deliberate_terminal),
                  "invocation_id": invocation, "lookup": facts}]
-    from ouroboros.delegate_custody_current import run as current_run
 
     for extra in runs[1:]:  # ours too (one group, one invocation): each is stopped on its own row, never adopted
         row = current_run(drive_root, extra)

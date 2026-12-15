@@ -477,17 +477,16 @@ the harness determines native read reach. A plan-thread turn keeps its recorded
 folderless thread root. Continuations use only their own selection; their prompt
 restates the map, even on an otherwise empty turn. A selection, unseen owner words
 or promotion also restates typed access. `START_REQUESTED` and the started result
-carry the same receipt. `retry_of` accepts no new selection: its body, paths and
-receipt stay immutable. A non-creating lookup may recover an already admitted run
-even if the linked inputs were since withdrawn. Before a replay can submit work,
-the starter must still be entitled to the recorded note revisions and exact linked
-sources; otherwise the invocation stays pending and lookup remains available. A fresh
-remote START or Continue that quotes linked rows asks the same once its last file is
-transferred, before its posting marker; if it cannot confirm them, no run request is
-submitted and no linked words are sent (`linked_inputs_withdrawn`; the folder may have
-transferred). Its unsent cleanup retires the copy and closes the permission, and the start counts
-as definitely unrun only where that closure is confirmed; otherwise it stays pending.
-The automatic sweep has no starter selection and only looks up such starts.
+carry the same receipt. `retry_of` keeps body, paths and receipt. Lookup can
+recover admitted work after withdrawal. Replay needs current entitlement to saved
+note revisions and exact sources.
+A fresh remote START or Continue rechecks after its last transfer, before the posting
+mark. If sources cannot be confirmed, no run request or linked words leave
+(`linked_inputs_withdrawn`), though the folder may have transferred. Unsent cleanup
+retires the copy and permission; without confirmed closure the start stays pending.
+The sweep never resends linked words. Each prompt-bearing claim request rechecks
+the sources and recipient; [settlement](architecture/06-3-delegation-and-subagents.md#nanny-transport-and-custody)
+sends identity alone.
 
 `prepared_input_files` crosses admission, snapshot and worker payload; native
 first input names each copy. The parent's store is lineage; under Presence,
@@ -666,21 +665,19 @@ The disclosure reaches three places:
 A root or configured-session nanny may own any number of delegated runs, on the
 same configured row or different rows. Admission has no concurrency cap or
 quota-derived team limit. Each deliberate prompt gets a fresh immutable invocation;
-`retry_of` reuses the unresolved invocation's original body and binding. Existing
-runs and undisposed patches remain custody obligations, not start refusals.
+`retry_of` keeps unresolved identity (§3b). Existing runs and patches owed a
+disposition do not block independent starts.
 
-The initial leaf-first bootstrap alone uses the saved assignment and row. Its
-identity is persisted under the actor decision lock before transport, so restarting
-cannot bootstrap a second leaf. Omitted selectors retain the assigned-row behavior;
-an explicit later selector and prompt describe independent work. Empty-prompt
-replacement requires verified settlement. Agents and Settings placements need no extra question.
-For a fresh job on another computer, `computer` opens a Run once card bound to that job and trusted engine.
-Repeat the same call with `computer_confirmation` from the card. The choice is used at most once; an
-unconfirmed admission is not a new start instruction. A session on a different engine is a separate job.
-Zero-run race checks and unreadable
-custody/billing refusals remain. A continuation inside the same snapshot still
-requires an unambiguous predecessor disposition and a single writer; in-place
-writers have no such floor, and two in one folder mix their edits.
+Initial leaf bootstrap records the saved assignment and row identity under the
+actor lock before transport; restart cannot bootstrap a second leaf. Omitted
+selectors keep the assigned row; a later explicit selector and prompt start
+independent work. Empty-prompt replacement needs verified settlement. Agents and
+Settings placements need no question. For a fresh job on another computer,
+`computer` opens a single-use Run once card bound to job and trusted engine;
+repeat with its `computer_confirmation`. Unconfirmed admission grants no start.
+Another engine means a separate job. Zero-run races and unreadable custody/billing
+still refuse. Continuing in the same snapshot needs clear predecessor disposition
+and one writer. In-place writers can mix edits in one folder.
 
 Supervision schema 2 stores each run's cursor, pending wake and interaction ACKs
 separately; mail and coordination cursors belong to the task. `delegate_wait` takes
@@ -688,21 +685,20 @@ one `run_id` or an exclusive `runs` array and wakes on any selected run. Exact
 receipt incorporation alone ACKs a wake. An unknown-provider nanny hold may name
 several positively live leaves, without resending the lost cognitive request.
 
-Recovery schema 2 holds all run and pending-invocation bindings. Adoption reports
-adopted, deferred or refused per holder, restoring a settled wake alongside live
-and pending work. Saved cognition defers pending replay; other recovery first reads, never
-creating, the saved binding's accepted work (`delegate_accepted.py`; live and paused owners too;
-admitted apart from replay, a process Stop halting both) and binds it once: no STARTED is published
-outside the actor decision lock, and a run only its process holds records money only on that row.
-Automatic replay needs a plain miss and admitting-store receipt; explicit retry keeps its store rule.
-Recovered custody carries the original request time and cap separately from STARTED publication:
-review continuation and copy retention use that window, so late collection grants no fresh time.
-Root-direct recovery uses the same path.
-Orphan protection and registration retention name exact handles, not every run of a
-reserved task. Stop reaches all owned runs and late pending starts; no new POST.
-Windows transfer needs observed parent exit 42 and measured parent/successor identity.
-Schema-1 checkpoints migrate in memory, writing v2 on mutation without rewriting events
-or issuing requests. Corruption stays unknown; live v2 custody prevents downgrade.
+Recovery schema 2 holds run and pending-invocation bindings. Adoption reports
+adopted/deferred/refused per holder; a settled wake can return beside live and
+pending work. Saved cognition defers replay. Recovery reads the saved binding
+first, for live and paused owners too; legacy replay requires its own admission,
+plain miss and admitting-store receipt. Explicit retry keeps its store rule;
+claimed recovery cannot resend (§6.3). Process Stop halts read/replay admission.
+`delegate_accepted.py` binds once and publishes STARTED under the actor lock;
+process-only custody books money on its row alone. Original request time/cap
+govern review continuation and copy retention, not late STARTED publication.
+Root-direct uses the same path. Orphan and registration protection name exact
+handles; Stop covers all owned runs and late starts without a create. Windows
+transfer needs observed parent exit 42 and measured parent/successor identity.
+Schema 1 migrates in memory and writes v2 on mutation, changing no events or
+requests. Corruption stays unknown; live v2 custody prevents downgrade.
 
 Private skill-payload captures may coexist. The target mutation lock spans the
 whole-payload content-hash check, apply and publication; a stale second capture

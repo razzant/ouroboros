@@ -14,9 +14,9 @@ birth, custody session and an open pointer matching panel/slot/attempt, with
 readable, clear Stop/Panic state (``review_operation_controller``). The maintenance pass
 retires a dead controller's open pointer (``retire_dead_review_pointers``).
 
-Collection parses exact completed outcomes or proven delegated runs locally: attach-only,
-never start/re-post/cancel/acknowledge/retire, ensure a daemon or call a model (Light included).
-Missing records prove no absence of sends."""
+Collection parses exact completed outcomes or proven delegated runs locally. Only an admitted
+recovery may ask the engine to decide a saved start claim. Collection never creates, re-posts,
+cancels or ensures a daemon. Missing records prove no absence of sends."""
 
 from __future__ import annotations
 
@@ -833,7 +833,8 @@ def recorded_review_assignment(root: Any, *, task_id: str = "", surface: str = "
 
 def collect_recorded_review_actor(root: Any, *, task_id: str, surface: str, row: dict,
                                   retry_key: str, usage_ctx: Any = None, root_task_id: str = "",
-                                  review_contract: str = "", attempt: Any = None, unattended: bool = False) -> dict:
+                                  review_contract: str = "", attempt: Any = None, unattended: bool = False,
+                                  decide_claim: bool = False) -> dict:
     """Collect a frozen consumer row using its recorded assignment, never current slots (``unattended``: the after-end
     pass's final collection, which leaves Settings' last execution alone). A seat its own ``attempt``
     verifiably reserved and has not reached yet (``_unreached_reservation``) keeps the state its row records: no loss.
@@ -867,7 +868,8 @@ def collect_recorded_review_actor(root: Any, *, task_id: str, surface: str, row:
                 return {**held, **({"cost_usd": row["cost_usd"]} if row.get("cost_usd") is not None else {})}
         fallback = (attempt_owner_controller(attempt) if not (row.get("usage") or {}).get("review_controller")
                     and str(row.get("operation_state") or "") in {"in_flight", "pending_dispatch"} else None)
-        actor, fact = _collect_pending_row(root, request, slot, row, usage_ctx, fallback, prompt_ref=prompt_ref)
+        actor, fact = _collect_pending_row(root, request, slot, row, usage_ctx, fallback,
+                                           decide_claim=decide_claim, prompt_ref=prompt_ref)
         if fact == COLLECTED:
             from ouroboros.review_seat_outcome import publish_seat_execution
 
@@ -1208,15 +1210,9 @@ def stopped_review_start(root: Any, *, task_id: str, root_task_id: str, surface:
 
 def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, operation_id: str,
                               *, controller_known: bool = True, usage_ctx: Any = None, lookup_only: Any = None,
-                              prompt_ref: Optional[dict] = None) -> Tuple[Any, str]:
-    """Attach-only reading of a delegated reviewer whose worker is gone.
-
-    Only a terminal run read, or the daemon's definite refusal, settles the row.
-    A missing start request is not proof of no send (the custody history can be
-    incomplete); with an unknown controller nothing short of a terminal read
-    settles it, because that controller may still be binding its run. A seat it
-    leaves open says the bare ``service_gap`` its own verified start recorded; a fenced replay keeps its lookup-only cause.
-    """
+                              decide_claim: bool = False, prompt_ref: Optional[dict] = None) -> Tuple[Any, str]:
+    """Attach to a verified seat. Only a terminal run or exact closure can settle it; missing history proves nothing.
+    An unknown controller may still bind a run. Keep the start's service gap and any lookup-only fence while open."""
     from ouroboros.review_custody import _frozen_actor
     from ouroboros.review_dispatch import (
         invocation_mismatch, recorded_binding_conflicts, recorded_invocation_tokens, review_operation_binding)
@@ -1235,14 +1231,15 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
         actor.failure_code = "review_custody_legacy_gap"
         actor.usage["custody_state"] = "legacy_gap"
         return actor, UNAVAILABLE if controller_known else DEFERRED
-    if record is not None:
-        expected = {"task_id": request.task_id, "surface": request.surface, "slot_id": slot.slot_id,
-                    "operation_id": operation_id,
-                    "root_task_id": (request.reconciliation_identity or {}).get("root_task_id") or request.task_id}
-        if invocation_mismatch(record, expected, recorded_invocation_tokens(row)):
-            return _row_actor(slot, operation_id, row, state="custody_lost",
-                              reason="The recorded delegated invocation belongs to another operation."), UNAVAILABLE
-    # What this seat's own verified start recorded of its failed preparation; a start the daemon refused says nothing.
+    if record is not None and invocation_mismatch(record, {
+            "task_id": request.task_id, "surface": request.surface, "slot_id": slot.slot_id, "operation_id": operation_id,
+            "root_task_id": (request.reconciliation_identity or {}).get("root_task_id") or request.task_id}, recorded_invocation_tokens(row)):
+        return _row_actor(slot, operation_id, row, state="custody_lost",
+                          reason="The recorded delegated invocation belongs to another operation."), UNAVAILABLE
+    from ouroboros.review_session_custody import pending_claim_observation
+    if observed := pending_claim_observation(root, request, slot, row, operation_id, record,
+                                             decide=decide_claim, usage_ctx=usage_ctx, prompt_ref=prompt_ref):
+        return observed
     gap = recorded_source_delivery(record) if record is not None and record.get("state") != "failed_definite" else {}
     if record is not None and record.get("state") == "started" and record.get("run_id"):
         observed = _attach_only_run(root, request, slot, operation_id, str(record["run_id"]), record, usage_ctx, prompt_ref)
@@ -1468,12 +1465,12 @@ def _observe_retained_observation_usage(root: Any, request: Any, slot: Any, acto
 
 
 def _collect_pending_row(root: Any, request: Any, slot: Any, row: dict, usage_ctx: Any,
-                         controller: Any, *, prompt_ref: Optional[dict] = None) -> Tuple[Any, str]:
+                         controller: Any, *, decide_claim: bool = False, prompt_ref: Optional[dict] = None) -> Tuple[Any, str]:
     from ouroboros.review_custody import (
         _ACTIVE, _ACTIVE_LOCK, _attempt_key, _frozen_actor,
     )
     from ouroboros.review_dispatch import recorded_review_slot
-    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
+    from ouroboros.review_session_custody import review_lookup_only
 
     operation_id = str(row.get("operation_id") or "")
     slot = recorded_review_slot(request, slot, operation_id, row.get("recovery_binding"))
@@ -1496,16 +1493,18 @@ def _collect_pending_row(root: Any, request: Any, slot: Any, row: dict, usage_ct
             if not live.event.is_set() or live.actor is None:
                 return _frozen_actor(row, slot), DEFERRED  # its own worker settles it
             earlier_pending = bool((live.actor.usage or {}).get("earlier_answer_read_pending"))
-            if not earlier_pending:
+            if not earlier_pending and not review_lookup_only(live.actor):
                 return copy.deepcopy(live.actor), COLLECTED
     cached = (getattr(usage_ctx, "_review_settled_attempts", None) or {}).get(key)
-    if cached is not None and str(getattr(cached, "operation_id", "") or "") == operation_id:
+    if (cached is not None and str(getattr(cached, "operation_id", "") or "") == operation_id
+            and not review_lookup_only(cached)):
         return copy.deepcopy(cached), COLLECTED
     try:
         recovered, unread = recover_review_producer(root, request, slot, row, raise_unread=True), None
     except OSError as exc:  # saved bytes that did not read now: a worker that may still own them is waited on below
         recovered, unread = None, exc
-    if recovered is not None and recovered.operation_state != "in_flight":
+    lookup_only = recovered if review_lookup_only(recovered) else None
+    if recovered is not None and recovered.operation_state != "in_flight" and lookup_only is None:
         if recovered.operation_state != "custody_lost":
             _observe_retained_observation_usage(root, request, slot, recovered, usage_ctx)
         return recovered, UNAVAILABLE if recovered.operation_state == "custody_lost" else COLLECTED
@@ -1521,10 +1520,10 @@ def _collect_pending_row(root: Any, request: Any, slot: Any, row: dict, usage_ct
                 else (unread_outcome_actor(slot, operation_id, row, unread), UNAVAILABLE))
     # An owed earlier answer or a fenced replay can be observed while the earlier controller lives.
     earlier_pending |= bool(recovered and (recovered.usage or {}).get("earlier_answer_read_pending"))
-    lookup_only = recovered if getattr(recovered, "failure_code", "") == REVIEW_START_LOOKUP_ONLY else None
-    if earlier_pending or lookup_only or (state != "alive" and str(getattr(slot.route, "value", slot.route) or "") == "agent_session"):
-        return _observe_delegated_review(root, request, slot, row, operation_id, lookup_only=lookup_only, prompt_ref=prompt_ref,
-                                         controller_known=earlier_pending or state != "unknown", usage_ctx=usage_ctx)
+    if earlier_pending or lookup_only or ((decide_claim or state != "alive") and slot.route == "agent_session"):
+        return _observe_delegated_review(root, request, slot, row, operation_id, lookup_only=lookup_only,
+                                         controller_known=earlier_pending or state != "unknown", usage_ctx=usage_ctx,
+                                         prompt_ref=prompt_ref, **({"decide_claim": True} if decide_claim else {}))
     if state in {"alive", "unknown"}:
         return _frozen_actor(row, slot), DEFERRED  # another process owns or may own this worker
     return _row_actor(slot, operation_id, row, state="custody_lost", reason=(

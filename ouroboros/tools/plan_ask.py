@@ -996,18 +996,19 @@ def continue_participants(ctx: Any, record: Mapping[str, Any], selections: Any, 
             "record_id": record_id}
 
 
-def collect_pending(ctx: Any, record: Mapping[str, Any], *, state_root: pathlib.Path, task_id: str) -> Dict[str, Any]:
-    """Settle, at $0, every pending seat whose answer already exists — through the shared
-    recorded-actor collector (``review_operation.collect_recorded_review_actor``, the skill
-    review's precedent): the live join with the worker that still owns the seat, the settled
-    cache, the retained producer outcome, an attach-only read of a delegated run whose worker
-    is gone, and the controller check (a live controller in another process is deferred to).
-    Never a new send. Only a new session seat that could not send without its missing
-    checkpoint and whose dispatcher is proven dead can settle without an operation.
-    Other lost custody stays pending and unresolved (03, D6)."""
+def collect_pending(ctx: Any, record: Mapping[str, Any], *, state_root: pathlib.Path, task_id: str,
+                    decide_claim: bool = False) -> Dict[str, Any]:
+    """Collect pending seats without dispatch, using the shared recorded-actor collector.
+
+    Only the addressed author's tool call may seek an engine decision on an original start;
+    passive gates and late delivery keep observing. Sender proof and controls still apply.
+    A session seat without an invocation checkpoint can settle as unstarted only on proof
+    its dispatcher exited. Other lost custody stays pending and unresolved (03, D6)."""
     current = dict(record)
+    own_read = decide_claim and getattr(ctx, "task_id", None) == task_id
     for ask, participant in list(plan_record.pending_participants(record)):
-        row = collect_plan_participant(state_root, task_id, ask, participant, usage_ctx=ctx)
+        row = collect_plan_participant(state_root, task_id, ask, participant, usage_ctx=ctx,
+                                       decide_claim=own_read and not participant.get("superseded_operation_ids"))
         if row is None:
             continue
         settled = record_reply(ctx, state_root=state_root, task_id=task_id, ask_id=str(ask.get("ask_id") or ""),

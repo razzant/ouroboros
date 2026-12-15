@@ -995,6 +995,13 @@ def recoverable_handles(drive_root: Any) -> set[tuple[str, str, str]]:
     return result
 
 
+def owner_has_reserved_custody(drive_root: Any, task_id: str) -> bool:
+    """An addressed owner in handoff may still act; unlike a sweep inventory, unreadable is not empty."""
+    row = _read(drive_root, task_id, strict=True)
+    reserved = {"reserved", "pre_adopted", "deferred"}
+    return row.get("status") in reserved or any(holder.get("status") in reserved for holder in row.get("holders", ()))
+
+
 def continuation_handles(drive_root: Any, task_ids: set[str]) -> set[tuple[str, str, str]]:
     """Snapshot the custody of admitted saved continuations, without lending a task-wide exemption."""
     from ouroboros.delegate_custody_current import task_snapshot

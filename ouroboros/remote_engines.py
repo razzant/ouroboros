@@ -958,28 +958,47 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
     def start_run(self, request: Dict[str, Any], *, idempotency_key: str = "",
                   recovering: bool = False, before_post=None) -> Dict[str, Any]:
         """Stage, then POST once. Retire this call's copy only on the same no-start proof callers consume."""
+        from functools import partial
+
         from ouroboros import remote_deadline
+        from ouroboros.delegate_engine_claims import before_create
+        from ouroboros.gateways.claudexor_start_claims import routed
+        from ouroboros.owner_pause import OwnerPauseRefused
         from ouroboros.remote_workspace import remove_unstarted_folder
 
-        indexed = remote_deadline.check_start(self, idempotency_key, recovering=recovering)
+        claimed = routed(idempotency_key) is not None
         staged: Dict[str, Any] = {}
-        entering_post = False
+        entering_post = staging = posting = False
         try:
+            indexed = remote_deadline.check_start(self, idempotency_key, recovering=recovering)
             # A continuation and a reviewer seat also need fresh authority for their first send.
             self.admit_new()
             remote_deadline.start_deadline(self, request, idempotency_key)
             self._record_phase(idempotency_key, "staging")
+            staging = True
             staged = self._prepare_start(request, idempotency_key)
             if staged.get("access") == "full":
                 super().ensure_full_access(str((staged.get("scope") or {}).get("root") or ""))
             if before_post is not None:
                 before_post()  # staging can outlive the replay's first authority check
             self._record_phase(idempotency_key, "posting", **({"expected_phase": "staging"} if indexed else {}))
+            posting = True
             staged["deadline"] = remote_deadline.note_posting(self, idempotency_key)
+            before_create(idempotency_key, partial(self._claim_create_admitted, idempotency_key,
+                                                  staged["deadline"]["at"], before_post))
             entering_post = True  # ``_``-prefixed facts belong to the host, never the engine
             handle = super().start_run({key: value for key, value in staged.items() if not str(key).startswith("_")},
                                        idempotency_key=idempotency_key)
-        except ClaudexorUnavailable as exc:
+        except (ClaudexorUnavailable, OwnerPauseRefused) as exc:
+            if claimed:
+                if not getattr(exc, "engine_claim", ""):
+                    closed = (staging and not posting and not recovering and self._close_claimed_staging(
+                        idempotency_key, exc if isinstance(exc, ClaudexorUnavailable)
+                        and not remote_deadline.accepted_job(exc)[0] else None))
+                    exc.engine_claim = "unsent" if closed else "unknown"
+                raise
+            if not isinstance(exc, ClaudexorUnavailable):
+                raise
             if entering_post:
                 remote_deadline.start_refusal(idempotency_key, exc, store=str(self._store_identity or ""),
                                               engine_ref=self.engine_ref, at=staged["deadline"].get("at"))
@@ -1004,6 +1023,52 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
             except remote_deadline.RecordUnwritten:  # the start stands; unbound here, its own deadline stops it
                 log.warning("Remote start %s: its permission could not record its run", idempotency_key, exc_info=True)
         return handle
+
+    def _close_claimed_staging(self, key: str, error: Optional[ClaudexorUnavailable]) -> bool:
+        """The staged source can withdraw before issue. Close only the still-open staging and empty claim together."""
+        from ouroboros import config, delegate_custody, store
+        from ouroboros.delegate_invocation import CLAIM_SENDER
+        from ouroboros.remote_retirement import RUNLESS_DUTIES, RUNLESS_SENDER_RETURNED
+        from ouroboros.remote_stops import resolve_unsent_start
+        from ouroboros.review_operation import controller_identity
+
+        root = getattr(self, "custody_root", None) or config.DATA_DIR
+        try:
+            record = delegate_custody.invocation_record(root, key)
+            if (record and error is not None and error.code != "remote_start_not_replayed" and resolve_unsent_start(
+                    root, {**record, "invocation_id": key}, basis="this sender returned before posting the claimed start",
+                    error=error)["action"] == "invocation_closed_unsent"):
+                return True
+            # An offline Stop may have won while the upload was inside this call. The duty can now retain our return
+            # under that exact closure; the reducer checks its slot, source and sender without reopening the start.
+            with store.open_store(root, write=False) as txn:
+                duty = txn.get_row(RUNLESS_DUTIES, key)
+            if duty and record:
+                delegate_custody.emit(root, delegate_custody.RECONCILED, {"invocation_id": key,
+                    "task_id": record["task_id"], "action": RUNLESS_SENDER_RETURNED,
+                    "closure_event_id": duty["closure_event_id"], CLAIM_SENDER: controller_identity()})
+        except (OSError, TypeError, ValueError, KeyError, RuntimeError):
+            log.warning("Remote staging refusal %s could not close custody", key, exc_info=True)
+        return False
+
+    def _claim_create_admitted(self, key: str, at: str, before_post=None) -> None:
+        """This start's send-time checks again at its claimed create, after the claim's round trip: its recipient, the
+        replay's authority, the task's stop or pause and its permission's own stop (``note_posting`` read them first)."""
+        from ouroboros import remote_deadline
+        from ouroboros.model_wait import current_model_wait
+
+        self.admit_new()
+        if before_post is not None:
+            before_post()
+        owner = current_model_wait()
+        permit = remote_deadline.read(key)
+        if (not permit or not remote_deadline.bound_to(permit, self.engine_ref)
+                or permit.get("state") != "unconfirmed" or permit.get("requested_at") != at
+                or self.deadline_clock is None or (remote_deadline._epoch(at) or 0) <= time.time() + self.deadline_clock.offset
+                or (owner and (owner.control_reason(strict_current=True) or owner.pre_dispatch_pause()))
+                or remote_deadline.stop_wanted(permit)):
+            raise ClaudexorUnavailable("remote_start_stopped", "The session stopped before its claimed start was "
+                                       "created, so it was not created.")
 
     def cancel_run(self, run_id: str, *, reason: str = "", wait: bool = True) -> Dict[str, Any]:
         """A Stop of a remote run: its permission on this engine and store stops growing first (local writes only,

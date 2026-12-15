@@ -313,6 +313,7 @@ def collect_change(ctx, reference, continue_seats=None, *, read=False, skill_lif
             ctx, resolve_root_task_id(ctx), "review_change", checkout=checkout if pathlib.Path(checkout).is_absolute() else "")
             if record.get("surface") in ("change", "preflight") else {})}
     result = (collect_wave(ctx, root, attempt, record, continue_seats, read_only=read, skill_lifecycle=skill_lifecycle,
+                           decide_late_claim=not read and continue_seats is None,
                            reissue="review_change(review_reference=the original reference)") if own
               else attached_collection(ctx, root, attempt, record))
     replay_look_head(ledger_root(ctx), record)  # a settled replay writes no record that would place its head
@@ -398,7 +399,7 @@ def _selected_continuation_operations(continuation):
 
 
 def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, read_only=False, skill_lifecycle=False,
-                 sends=None):
+                 sends=None, decide_late_claim=False):
     """Join one recorded wave's original operations onto its record and attempt row: saved results settle at $0, but a
     start its seats carried may be sent first, or re-submitted under its original key; ``read_only`` projects and
     dispatches nothing. Already-settled records are read after reconciling any deferred attempt row (#2779).
@@ -447,7 +448,7 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
         gap = ""
         if open_additional_seats(record):
             record, gap = _recorded_producers(ledger_root(ctx), record, ctx=ctx,
-                                               attempt=attempt if attach else None)
+                attempt=attempt if attach else None, decide_claim=decide_late_claim)
         result = {**review_result(record, reused=True), **({"continuation": continuation} if continuation else {})}
         if gap and open_additional_seats(record):
             result["collection_gap"] = gap + "; a later read of the same reference retries at $0"
@@ -727,8 +728,8 @@ def attached_collection(ctx, root, attempt, record):
     return result
 
 
-def _recorded_producers(root, record, *, ctx=None, attempt=None):
-    """Read reserved producers; an intact original roster also permits attach-only observation of its matching seat."""
+def _recorded_producers(root, record, *, ctx=None, attempt=None, decide_claim=False):
+    """Read reserved producers. Only an addressed author collection of a settled change may resolve an open claim."""
     from dataclasses import asdict
 
     from ouroboros.review_ledger import seat_open, settle_from_collected
@@ -743,6 +744,14 @@ def _recorded_producers(root, record, *, ctx=None, attempt=None):
         return record, "the record lacks its original root, retry key or review contract"
     roster = {(row.get("slot_id"), row.get("operation_id")): row
               for row in (attempt.triad_raw_results if attempt else ()) if isinstance(row, dict)}
+    decide_claim = (decide_claim and attempt is not None and record.get("surface") == "change"
+                    and attempt.tool_name == "review_change" and record["task_id"] == attempt.task_id == str(ctx.task_id)
+                    and (owner, retry, contract, fingerprints.get("binding")) == (
+                        attempt.root_task_id, attempt.review_retry_key, attempt.review_contract_fingerprint,
+                        attempt.pre_review_fingerprint)
+                    and len(roster) == len(attempt.triad_raw_results)
+                    and all((seat.get("seat_id"), seat["operation_id"]) in roster
+                            for seat in record["rows"] if seat.get("operation_id")))
     actors, gaps = [], []
     for seat in filter(seat_open, record["rows"]):
         slot_id, operation = seat.get("seat_id"), seat.get("operation_id")
@@ -757,7 +766,9 @@ def _recorded_producers(root, record, *, ctx=None, attempt=None):
                 row=row, retry_key=retry, root_task_id=owner, review_contract=contract)
             actor = recover_review_producer(root, request, slot, row, raise_unread=True)
             if addressed and slot.route == "agent_session" and (actor is None or actor.operation_state == "in_flight"):
-                actor = observe_recorded_review_start(root, request, slot, row, usage_ctx=ctx)
+                owned_claim = decide_claim and seat.get("additional") and not seat.get("superseded_operation_ids")
+                actor = observe_recorded_review_start(root, request, slot, row, usage_ctx=ctx,
+                                                      decision_attempt=attempt if owned_claim else None)
         except FileNotFoundError:
             gaps.append(f"{slot_id}: original assignment missing")
             continue
@@ -768,7 +779,8 @@ def _recorded_producers(root, record, *, ctx=None, attempt=None):
             gaps.append(f"{slot_id}: original assignment mismatched ({type(exc).__name__}: {exc})")
             continue
         if actor is None or actor.operation_state in {"pending_dispatch", "in_flight", "custody_lost"}:
-            why = (actor.error or actor.reported_cause) if actor is not None and actor.operation_state == "custody_lost" else ""
+            why = (actor.error or actor.reported_cause) if actor is not None and (
+                actor.operation_state == "custody_lost" or actor.failure_code == "review_subject_unavailable") else ""
             gaps.append(f"{slot_id}: no verified complete producer outcome" + (f" ({why})" if why else ""))
             continue
         actors.append({**asdict(actor), "model_id": actor.model, "cost_usd": reported_review_cost(actor.usage)})

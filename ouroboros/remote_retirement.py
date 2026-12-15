@@ -15,6 +15,7 @@ ended (``retire_settled_copies``). Staging and the way back are ``remote_workspa
 from __future__ import annotations
 
 import logging
+import posixpath
 import shlex
 import shutil
 import time
@@ -29,6 +30,9 @@ log = logging.getLogger(__name__)
 # keyed by its invocation: a sweep never repeats an SSH command that just failed. Process-local; the next asks once.
 _RETIRE_RETRY_SEC, _RETIRE_RETRY_MAX_SEC = 300.0, 6 * 3600.0
 _RETIRE_DUE: Dict[str, Tuple[float, float]] = {}
+RUNLESS_DUTIES = "remote_runless_retirements"
+RUNLESS_RETIRED = "remote_runless_retired"
+RUNLESS_SENDER_RETURNED = "remote_runless_sender_returned"
 
 
 def _pause(invocation_id: str) -> None:
@@ -37,7 +41,7 @@ def _pause(invocation_id: str) -> None:
     _RETIRE_DUE[invocation_id] = (time.monotonic() + step, step)
 
 
-def retire_staged(ref: Mapping[str, Any], key: str) -> bool:
+def retire_staged(ref: Mapping[str, Any], key: str, *, runless: bool = False) -> bool:
     """Remove one invocation's host folder (a staged copy, or a remote workspace run's ``inputs/`` and ``refs/``;
     the declared workspace itself is the host owner's and never touched); False when unconfirmed. Only the folder
     the recorded binding names (re-proven) is touched."""
@@ -48,13 +52,160 @@ def retire_staged(ref: Mapping[str, Any], key: str) -> bool:
         return True  # this connection stages nothing: no folder of ours exists there
     try:
         host = rw._bound_host(ref)
-        folder = rw.run_folder(host["remote_root"], key)
-        run_ssh(host, f"rm -rf {shlex.quote(folder)}", timeout_sec=REMOTE_ENGINE_SSH_COMMAND_SEC,
+        path = rw.run_folder(host["remote_root"], key)
+        folder = shlex.quote(path)
+        # A lost staging transport can leave its host-side unpacker running. It owns .incoming-* until it exits.
+        quiet = _runless_removal_guard(ref, path, folder) if runless else ""
+        if quiet is None:
+            return False
+        run_ssh(host, f"{quiet}rm -rf {folder}", timeout_sec=REMOTE_ENGINE_SSH_COMMAND_SEC,
                 what=f"Removing the staged copy on {host['connection']}")
     except ClaudexorUnavailable:
         log.warning("The staged copy %s on %s was not removed", key, ref.get("connection"), exc_info=True)
         return False
     return True
+
+
+def _runless_removal_guard(ref, path, quoted):
+    workspace = posixpath.normpath(str(ref.get("workspace") or ""))
+    root = posixpath.normpath(path)
+    if workspace == root or workspace.startswith(root + "/"):
+        return None  # a declared workspace is not our staging directory
+    parent = shlex.quote(posixpath.dirname(path))
+    return (f'[ ! -L {parent} ] && [ ! -L {quoted} ] || exit 75; '
+            f'for pending in {quoted}/.incoming-*; do [ ! -e "$pending" ] && [ ! -L "$pending" ] || exit 75; done; ')
+
+
+def runless_duty(request: dict, failure: dict, phase: str) -> dict | None:
+    """An addressed projection of a committed claimed closure, never a scan of refused history."""
+    from ouroboros.delegate_invocation import CLAIM_RETURNED, MODE, RECEIPT
+    from ouroboros.execution_domain import is_remote_ref, recorded_ref
+    from ouroboros.remote_deadline import proven_ref
+
+    ref = recorded_ref(request)
+    receipt = failure.get(RECEIPT) or {}
+    if not (request.get(MODE) is True and is_remote_ref(ref) and proven_ref(ref)
+            and failure.get("definite") is True and not failure.get("run_id") and failure.get("event_id")
+            and (receipt.get("status") in ("refused", "turn_sealed") or not receipt and (
+                 failure.get(CLAIM_RETURNED) is True or failure.get("expected_phase") == "staging"
+                 or failure.get("basis") == "the intact claim slot was never filled"))):
+        return None
+    return {"closure_event_id": failure["event_id"], "staged": phase in ("staging", "posting")}
+
+
+def returned_staging(key, event, duty, request, failure, saved) -> bool:
+    """Only the exact owner of a staging Stop's closed empty slot can mark that staging callback gone."""
+    from ouroboros.delegate_invocation import CLAIM, CLAIM_SENDER, MODE
+
+    return (event.get("closure_event_id") == duty["closure_event_id"] == failure.get("event_id")
+            and failure.get("expected_phase") == "staging" and failure.get("reason") == "remote_start_not_sent"
+            and request.get(MODE) is True and request.get("invocation_id") == key
+            and event.get("task_id") == request.get("task_id") and saved.get("request") == request
+            and saved.get("state") == "failed_definite" and saved.get(CLAIM, ...) is None
+            and not saved.get("legacy_gap")
+            and bool(event.get(CLAIM_SENDER)) and event[CLAIM_SENDER] == (
+                saved.get(CLAIM_SENDER) or request.get(CLAIM_SENDER)))
+
+
+def _runless_current(drive_root, key, duty):
+    """One addressed recheck after taking Keep, including rollback/import disagreement and a late run binding."""
+    from ouroboros import store
+    from ouroboros.delegate_invocation import CLAIM, CLAIM_RETURNED, CLAIM_SENDER, INVOCATIONS, RECEIPT, bound_runs
+    from ouroboros.execution_domain import recorded_ref
+    from ouroboros.gateways.claudexor_start_claims import valid_closure, valid_identity
+    from ouroboros.review_operation import controller_state
+
+    with store.open_store(drive_root, write=False) as txn:
+        if txn.get_row(RUNLESS_DUTIES, key) != duty:
+            return None
+        refused = txn.get_row("custody_refused", key) or {}
+        request, failure = refused.get("request") or {}, refused.get("failure") or {}
+        saved = txn.get_row(INVOCATIONS, key) or {}
+        if not (failure.get("event_id") == duty["closure_event_id"] and saved.get("state") == "failed_definite"
+                and saved.get("request") == request and request.get("invocation_id") == key
+                and failure.get("task_id") == request.get("task_id") and not saved.get("legacy_gap")
+                and txn.get_row("custody_open", f"invocation:{key}") is None and not bound_runs(txn, key)):
+            return None
+    if RECEIPT in failure:
+        claim, receipt = saved.get(CLAIM), failure[RECEIPT]
+        return (request, failure) if (isinstance(claim, dict) and valid_identity(claim)
+                                     and claim["store_id"] == recorded_ref(request).get("store")
+                                     and receipt == saved.get(RECEIPT) and valid_closure(receipt, claim)) else None
+    returned = any(row.get(CLAIM_RETURNED) is True for row in (saved, failure)) or duty.get("sender_returned") is True
+    if (saved.get(CLAIM, ...) is None and not saved.get(RECEIPT) and (
+            returned or controller_state(saved.get(CLAIM_SENDER) or request.get(CLAIM_SENDER)) == "dead")):
+        return request, failure
+    return None
+
+
+def _end_runless(key, ref, why) -> bool:
+    """End only the still-runless permission under its original installation lock and binding."""
+    from ouroboros import remote_deadline as deadline
+    from ouroboros.remote_identity import installation_id
+
+    with deadline._held():
+        status, row = deadline._load(key)
+        if status == "absent":
+            return True
+        if (row is None or row.get("invocation_id") != key or row.get("_intents_unknown")
+                or row.get("run_id") or row.get("accepted_job") or not deadline.bound_to(row, ref)
+                or row.get("installation_id") != installation_id()
+                or any(row["engine_ref"].get(field) != ref.get(field) for field in ("remote_root", "workspace"))):
+            return False
+        if row.get("state") != "terminal":
+            row.update(state="terminal", ended=why)
+            deadline._write(row)
+        else:  # a previous write may have landed before its live marker was removed
+            deadline._marker(None, deadline._path(key).stem).unlink(missing_ok=True)
+        return True
+
+
+def retire_runless(drive_root: Any, admitted) -> list[dict]:
+    """Only admitted maintenance serves this sparse set. No caller/Reset/Panic performs this cleanup."""
+    from ouroboros import delegate_custody as custody, store
+    from ouroboros.delegate_invocation import RECEIPT
+    from ouroboros.execution_domain import recorded_ref
+    from ouroboros.owner_keep import gate
+
+    with store.open_store(drive_root, write=False) as txn:
+        duties = txn.set_rows(RUNLESS_DUTIES)
+    finished = []
+    for key, duty in duties.items():
+        if not admitted():
+            break
+        if _RETIRE_DUE.get(key, (0.0, 0.0))[0] > time.monotonic():
+            continue
+        try:
+            with store.open_store(drive_root, write=False) as txn:
+                request = (txn.get_row("custody_refused", key) or {}).get("request") or {}
+            if not (task := request.get("task_id")):
+                continue
+            with gate(drive_root, task) as kept:
+                if kept or not admitted() or not (current := _runless_current(drive_root, key, duty)):
+                    continue
+                request, failure = current
+                if request.get("task_id") != task:
+                    continue
+                ref = recorded_ref(request)
+                if not _end_runless(key, ref, failure.get("reason") or "refused"):
+                    _pause(key)
+                    continue
+                # A sealed turn is itself retained work and may keep referring to its inputs.
+                if (duty["staged"] and (failure.get(RECEIPT) or {}).get("status") != "turn_sealed"
+                        and (not admitted() or not retire_staged(ref, key, runless=True))):
+                    _pause(key)
+                    continue
+                result = {"invocation_id": key, "task_id": task, "action": RUNLESS_RETIRED,
+                          "closure_event_id": duty["closure_event_id"]}
+                if custody.emit(drive_root, custody.RECONCILED, result):
+                    finished.append(result)
+                    _RETIRE_DUE.pop(key, None)
+                else:
+                    _pause(key)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            _pause(key)
+            log.warning("Runless remote cleanup %s remains owed", key, exc_info=True)
+    return finished
 
 
 def owns_remote_copy(row: Any) -> bool:

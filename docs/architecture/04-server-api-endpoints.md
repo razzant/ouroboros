@@ -107,7 +107,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/engine-connections/{name}/check` | |
 | POST | `/api/engine-connections/{name}/disconnect` | |
 | GET | `/api/engine-connections/{name}/catalog` | |
-| POST | `/api/engine-connections/{name}/test-session` | |
+| POST | `/api/engine-connections/{name}/test-session` | One explicit subscription probe with the ordinary start-claim guard on compatible engines (§6.3) |
 | POST | `/api/engine-connections/{name}/preflight` | Reads destination, user, signed build; no install |
 | POST | `/api/engine-connections/{name}/install` | Owner presses for shown digest; Claudexor installs without sudo or start |
 | POST | `/api/remote-sessions/{invocation}/permission` | |

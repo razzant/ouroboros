@@ -487,13 +487,14 @@ def test_supervisor_sweep_wiring_passes_a_zero_wait_factory(monkeypatch):
 
     def fake_reconcile(
         drive_root, *, running_task_ids, gateway_factory, recoverable_handles, replay_pending, observe_pending,
-        attach_remote,
+        attach_remote, pause_claim_guard,
     ):  # no boot-only variant is left: the one pass reaches every engine, remote ones included
         captured["factory"] = gateway_factory
         captured["attach_remote"] = attach_remote
         captured["recoverable_handles"] = set(recoverable_handles)
         captured["replay_pending"] = replay_pending
         captured["observe_pending"] = observe_pending
+        captured["pause_claim_guard"] = pause_claim_guard
         return []
 
     ensure_calls: list = []
@@ -511,6 +512,7 @@ def test_supervisor_sweep_wiring_passes_a_zero_wait_factory(monkeypatch):
         captured["factory"]()
     assert ensure_calls == [0]  # the sweep's posture: skip until the next tick
     assert captured["replay_pending"]() is True  # an admitted sweep may replay an ended task's pending start
+    assert callable(captured["pause_claim_guard"])
     # #3138: the same one not-stopping predicate admits the noncreating read of accepted starts,
     # and opening a remote engine's connection: a stop in flight attaches to nothing new.
     assert captured["observe_pending"] is captured["replay_pending"] is captured["attach_remote"]

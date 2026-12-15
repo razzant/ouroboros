@@ -1147,13 +1147,12 @@ def accepted_job(exc: Any, store: str = "") -> Tuple[str, str, str]:
     return job, str(context.get("state") or body.get("state") or ""), relation
 
 
-def start_proven_unrun(exc: BaseException, *, recovering: bool = False) -> bool:
-    """Only the fresh gateway's local no-send or canonical non-admission receipt can retire a start.
-
-    An answer naming a job is never that proof. Recovery cannot close an earlier unknown with this call's refusal.
-    """
-    return not recovering and (getattr(exc, "unsent", False) is True
-                               or getattr(exc, "definite_refusal", False) is True) and not accepted_job(exc)[0]
+def start_proven_unrun(exc: BaseException, *, recovering: bool = False, staged: bool = True) -> bool:
+    """Only a fresh staging gateway's local no-send or canonical non-admission receipt, or a start claim's own proof
+    (``delegate_engine_claims``, on any engine, a recovery's too), can retire a start; an answer naming a job never can."""
+    claim = getattr(exc, "engine_claim", "")
+    return (claim == "refused" if claim else staged and not recovering and (
+        getattr(exc, "unsent", False) is True or getattr(exc, "definite_refusal", False) is True)) and not accepted_job(exc)[0]
 
 
 def start_refusal(invocation_id: str, exc: Any, *, root: Any = None, store: str = "", engine_ref: Any = None, at: Any = None) -> bool:

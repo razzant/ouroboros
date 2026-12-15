@@ -46,6 +46,9 @@ START_UNSENT = "delegate_run_start_handoff_refused"
 STARTED = "delegate_run_started"
 START_FAILED = "delegate_run_start_failed"
 START_HANDOFF = "delegate_run_start_handoff_entered"  # a selected review Continue's START may have left (one way)
+ENGINE_CLAIM = "delegate_run_engine_claim"  # the start claim a START saved before its create (delegate_engine_claims)
+ENGINE_CLAIM_OBSERVED = "delegate_run_engine_claim_observed"  # accepted, without a readable original command
+ENGINE_CLAIM_RETURNED = "delegate_run_engine_claim_returned"  # the exact claim writer left its send
 TERMINAL_OBSERVED = "delegate_run_terminal_observed"
 INTERACTIONS_OBSERVED = "delegate_run_interactions_observed"
 LEDGER_RECORDED = "delegate_run_ledger_recorded"
@@ -597,7 +600,8 @@ def _merge_started_into(entry: RunCustody, previous: RunCustody) -> None:
     entry.project_persistent = previous.project_persistent or entry.project_persistent
     for attr in _STARTED_FIRST_WINS_FACTS:
         prior = getattr(previous, attr)
-        if prior:
+        if prior and (attr != "category" or not getattr(previous, "_pending_stop_binding", False)):
+            # Older provisional Stop rows carried the default category without a STARTED fact.
             setattr(entry, attr, prior)
     for attr in _STARTED_OPTION_FIELDS:  # first non-None wins; only a recovered start's "unknown" yields to a later state
         prior = getattr(previous, attr)
@@ -691,6 +695,7 @@ def _apply(state: Dict[str, RunCustody], row: Dict[str, Any]) -> None:
             root_task_id=str(row.get("root_task_id") or ""), parent_task_id=str(row.get("parent_task_id") or ""),
             invocation_id=str(row.get("invocation_id") or ""),
             project_id=str(row.get("project_id") or ""), source=str(row.get("source") or ""),
+            category="" if row.get("_pending_stop_binding") is True else "subagent",
             engine_ref=copy.deepcopy(row["engine_ref"]) if isinstance(row.get("engine_ref"), dict) else {})
     if custody is None:
         return
@@ -803,6 +808,9 @@ def _apply(state: Dict[str, RunCustody], row: Dict[str, Any]) -> None:
     elif kind == CONTAINMENT_FAULT and not (row.get("yields") is True and custody.containment_fault):
         # a yielding row never replaces a standing incident; an owed remote stop outlasts other incidents
         custody.containment_fault = incident_after(custody.containment_fault, row)
+        if row.get("_pending_stop_binding") is True and not custody.started_ts:
+            custody._pending_stop_binding = True  # survives cancellation, never merges into a STARTED row
+            custody.daemon_store_id = str(row.get("daemon_store_id") or "")
     elif kind == CONTAINMENT_RESOLVED:
         if not row.get("expected_reason") or row["expected_reason"] == custody.containment_fault.get("reason"):
             custody.containment_fault = {}
