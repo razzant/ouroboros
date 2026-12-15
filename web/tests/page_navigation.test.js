@@ -86,6 +86,20 @@ test('a jump and its return let the room keep its selection before their blur; a
     nav.destroy(); layers.destroy();
 });
 
+test('a sidebar choice checks the guard but never measures a return place, even on veto', async () => {
+    const layers = createLayerStack({ win: null, doc: null }), calls = [];
+    const nav = createPageNavigation({ layers, doc: { addEventListener() {}, removeEventListener() {} },
+        canLeave(key) { calls.push(key); return key !== 'dashboard'; },
+        capture() { calls.push('capture'); return { key: 'chat' }; } });
+    const commit = () => calls.push('commit');
+    assert.equal(await nav.go('dashboard', commit, { map: true }), false);
+    assert.equal(await nav.go('project:one', commit, { map: true }), true);
+    assert.deepEqual(calls, ['dashboard', 'project:one', 'commit']);
+    await nav.go('skills:browse', commit, { map: 'section' });
+    assert.equal(calls[3], 'capture', 'a section still compares its origin');
+    nav.destroy(); layers.destroy();
+});
+
 test('a jump that continues the one into the room it leaves keeps that one return; any other jump returns to it', async () => {
     const layers = createLayerStack({ win: null, doc: null }), restored = [], released = [];
     const doc = { addEventListener() {}, removeEventListener() {} };

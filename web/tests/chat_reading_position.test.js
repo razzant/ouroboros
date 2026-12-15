@@ -3,6 +3,8 @@ import test from 'node:test';
 import { createReviewHydrator } from '../modules/review_presentation.js';
 import { createChatReadingPosition } from '../modules/chat_reading_position.js';
 import { createTimelineAnchors } from '../modules/chat_render_batch.js';
+import { createChatStatus } from '../modules/chat_status.js';
+import { room } from './work_fixture.js';
 
 // The feed rests once two frames pass without a scroll, the last scroll's own frame not one of them; what the engine
 // animates after a gesture (a key's page, a wheel's or a finger's glide) once twelve do, unless it has met the feed's
@@ -384,7 +386,7 @@ for (const input of ['wheel', 'touch']) {
 
 // A card timeline the reader scrolled inside, in a feed the keyboard resizes (style.css: its max-height follows the viewport).
 // The box sits 680 px down the feed; its passage line 440 px down its own content; anchors capture the passing line.
-function nestedRoom(t) {
+function nestedRoom(t, { updateButton = () => {} } = {}) {
     const previous = globalThis.requestAnimationFrame, frames = [];
     globalThis.requestAnimationFrame = callback => frames.push(callback);
     t.after(() => { globalThis.requestAnimationFrame = previous; });
@@ -404,7 +406,7 @@ function nestedRoom(t) {
     const anchors = { capture: () => (place.passing ? { node: line, offset: line.getBoundingClientRect().top } : null),
         restore(anchor) { if (!anchor) return false; feed.scrollTop += anchor.node.getBoundingClientRect().top - anchor.offset; return true; } };
     const reading = createChatReadingPosition({ feed, visible: () => true, alive: () => true, ready: () => true,
-        anchors, changed() {}, afterWrite() {}, activity() {}, updateButton() {} });
+        anchors, changed() {}, afterWrite() {}, activity() {}, updateButton });
     reading.bindGestures(() => {});
     reading.stick = false; reading.remember(true);
     let at = 1000;
@@ -661,6 +663,82 @@ test('a state poll while the feed\'s limit holds a lifted box back keeps the pla
     assert.deepEqual([feed.scrollTop, passage()], [533, read + 140], 'the write moved the box 30 px down the screen');
     back();
     assert.deepEqual([box.scrollTop, passage()], [411, read + 30], 'the returning passage is those 30 px lower, no more');
+});
+
+test('replaying a finished card never clamps the feed below the timeline passage being read', t => {
+    const { reading, feed, box, swipeBox, passage } = nestedRoom(t);
+    let display;
+    const displayWrites = [];
+    const typing = { style: { get display() { return display; }, set display(next) {
+        display = next;
+        displayWrites.push(next);
+        feed.scrollHeight = next === 'none' ? 964 : 1000;
+        feed.scrollTop = feed.scrollTop;  // layout enforces the feed's limit as the typing row changes
+    } } };
+    feed.ownerDocument.createElement = () => typing;
+    feed.appendChild = () => {};
+    const status = createChatStatus({ ws: {}, hostStart: { ready: () => true, status: () => ({}) },
+        workState: () => ({ room: room('working') }), liveCardRecords: new Map([['finished', { finished: true }]]),
+        pendingSubmissions: new Set(), catchingUp: () => false, isAway: () => false,
+        withStableViewport: (write, options) => reading.mutate(write, options), paintRoomWork() {} });
+    status.mountTyping(feed, 'chat');
+    status.syncChatStatus();
+    feed.scrollTop = 600;
+    swipeBox(-24);
+    assert.deepEqual([feed.scrollTop, box.scrollTop, passage()], [600, 411, 109]);
+    assert.equal(status.typingVisible(), true, 'another turn still needs the typing fallback');
+    displayWrites.length = 0;
+
+    status.withHistoryRoomUpdate(() => reading.mutate(() => {
+        status.hideTypingIndicatorOnly();  // chat.js visits the terminal card before asking for its final status
+        return status.syncChatStatus();
+    }));
+    assert.deepEqual([feed.scrollTop, box.scrollTop, passage(), displayWrites], [600, 411, 109, []]);
+    status.hideTypingIndicatorOnly();
+    assert.equal(status.typingVisible(), false, 'outside history the hide still writes immediately');
+});
+
+test('a shrinking terminal and initially hidden typing share the original anchor and activity sample', t => {
+    let active = false;
+    const samples = [];
+    const { reading, feed, box, swipeBox, passage } = nestedRoom(t, { updateButton() {
+        samples.push([feed.scrollHeight, feed.scrollTop]);
+        active &&= !reading.nearBottom(6);
+    } });
+    let body = 1000, display;
+    const typing = { style: { get display() { return display; }, set display(next) {
+        display = next;
+        feed.scrollHeight = body + (display === 'none' ? 0 : 36);
+        feed.scrollTop = feed.scrollTop;
+    } } };
+    feed.ownerDocument.createElement = () => typing;
+    feed.appendChild = () => {};
+    const card = { root: { isConnected: true }, finished: false };
+    let badgePaints = 0, workPaints = 0;
+    const status = createChatStatus({ statusBadge: { dataset: {}, set textContent(_) { badgePaints++; } },
+        ws: {}, hostStart: { ready: () => true, status: () => ({}) }, workState: () => ({ room: room('working') }),
+        liveCardRecords: new Map([['ending', card]]), pendingSubmissions: new Set(), catchingUp: () => false,
+        isAway: () => false, withStableViewport: (write, options) => reading.mutate(write, options),
+        paintRoomWork: () => workPaints++ });
+    status.mountTyping(feed, 'chat');
+    status.syncChatStatus();
+    swipeBox(-24);
+    assert.deepEqual([display, feed.scrollTop, box.scrollTop, passage()], ['none', 600, 411, 109]);
+    samples.length = badgePaints = workPaints = 0;
+    active = true;
+    status.withHistoryRoomUpdate(() => status.withHistoryRoomUpdate(() => reading.mutate(() => {
+        card.finished = true;
+        feed.scrollHeight = body = 980;  // terminal's closing sentence is shorter
+        feed.scrollTop = feed.scrollTop;  // layout enforces the temporary limit
+        assert.equal(feed.scrollTop, 580);
+        status.hideTypingIndicatorOnly();
+        status.syncChatStatus();
+        return true;
+    })));
+    assert.deepEqual([display, feed.scrollTop, box.scrollTop, passage()], ['', 600, 411, 109]);
+    assert.deepEqual(samples, [[1016, 600]], 'the activity button never samples the clamped interim feed');
+    assert.equal(active, true);
+    assert.deepEqual([badgePaints, workPaints], [1, 1]);
 });
 
 test('a feed scrollbar drag follows where it leaves the feed and pages nothing', t => {

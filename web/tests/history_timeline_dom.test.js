@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { bindLiveCardTimeline, buildTimelineItemHtml, selectionInside } from '../modules/chat_activity.js';
-import { createLiveCardTimelineRenderer, createTimelineAnchors, updateLiveTimelineItem } from '../modules/chat_render_batch.js';
+import { createLiveCardTimelineRenderer, createTimelineAnchors, timelineScroll, updateLiveTimelineItem } from '../modules/chat_render_batch.js';
 import { historyStamps, mergeHistoricalTimelineItem } from '../modules/chat_history_replay.js';
+import { createChatStatus } from '../modules/chat_status.js';
+import { batch, measure } from '../modules/layout_batch.js';
+import { createRemoteSessions } from '../modules/remote_sessions.js';
+import { installDom, restoreDom } from './chat_dom_fixture.js';
 
 // A real tree (including text nodes), with explicit removal effects on focus.
 // The injected renderer builds JSON trees so this fixture needs no HTML parser.
@@ -315,4 +319,54 @@ test('a line disclosure or late full output keeps a pinned timeline where it is;
     f.record.items.push({ lineKey: 'three' });
     f.renderLiveCardTimeline(f.record);
     assert.equal(f.record.timelineEl.scrollTop, 60, 'a new newest line is followed');
+});
+
+test('an expanded history timeline pins after the known remote label wraps the newest heading', async t => {
+    const { prior, mount } = installDom();
+    t.after(() => restoreDom(prior));
+    const root = document.createElement('div'), timelineEl = document.createElement('div');
+    root.dataset.expanded = '1';
+    mount.appendChild(root);
+    root.appendChild(timelineEl);
+    const item = (lineKey, run_id) => ({ lineKey, activity: { run_id, gaps: [], utterances: [] } });
+    const record = { root, timelineEl, items: [item('earlier', 'remote'), item('local', 'local')] };
+    const records = new Map([['work', record]]);
+    let reads = 0, workPaints = 0;
+    const remote = createRemoteSessions({ page: mount, records, win: null,
+        latest: () => ({ computers: { engines: [{ name: 'vps', label: 'build-box' }] } }),
+        api: { engineConnections: async () => {
+            reads++;
+            return { stop_ledger_read: true, this_computer: 'This computer', connections: [], panic: [],
+                sessions: [{ run_id: 'remote', invocation_id: 'inv-1', computer: 'vps' }],
+                places: [{ run_id: 'remote', computer: 'vps' }, { run_id: 'local', computer: 'local' }] };
+        } } });
+    t.after(() => remote.destroy());
+    const status = createChatStatus({ liveCardRecords: records,
+        withStableViewport: write => batch(write, status.updateRoomWork),
+        paintRoomWork: () => { workPaints++; remote.update(); } });
+    const { renderLiveCardTimeline } = createLiveCardTimelineRenderer({ withStableViewport: write => write(),
+        measureTimelinePin: status.measureTimelinePin,
+        // Use the delegated header's DOM contract. A figure keeps this fixture parser's root and children together.
+        buildTimelineItemHtml: row => `<figure class="chat-live-line" data-live-line-key="${row.lineKey}" data-run-id="${row.activity.run_id}">`
+            + '<div class="chat-live-line-head"><span class="chat-live-line-time">12:00</span></div></figure>' });
+    timelineEl.clientHeight = 30;
+    let top = 0;
+    const newestLabel = () => timelineEl.lastElementChild?.querySelector('.remote-run-place');
+    Object.defineProperties(timelineEl, {
+        scrollHeight: { get: () => timelineEl.children.length * 20 + (newestLabel()?.innerHTML.includes('build-box') ? 18 : 0), set() {} },
+        scrollTop: { get: () => top, set: value => { top = Math.max(0, Math.min(value, timelineEl.scrollHeight - 30)); } },
+    });
+    renderLiveCardTimeline(record);
+    remote.update();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(timelineEl.children[0].querySelector('.remote-run-place').innerHTML, /build-box/);
+    assert.match(newestLabel().innerHTML, /This computer/);
+    timelineEl.scrollTop = timelineEl.scrollHeight;
+    workPaints = 0;
+    status.withHistoryRoomUpdate(() => status.withHistoryRoomUpdate(() => batch(() => {
+        record.items.push(item('newest', 'remote'));
+        measure(() => ({ scroll: timelineScroll(record) }), before => renderLiveCardTimeline(record, before));
+    }, status.updateRoomWork)));
+    assert.match(newestLabel().innerHTML, /build-box/);
+    assert.deepEqual([timelineEl.scrollTop, timelineEl.scrollHeight, workPaints, reads], [48, 78, 1, 1]);
 });

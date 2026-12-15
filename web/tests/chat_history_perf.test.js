@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
+import { historyIslandAtEdge } from '../modules/chat_history.js';
+import { holdsHistory, indexHistoryNodes } from '../modules/chat_history_replay.js';
 import { ElementStub, installDom, nextFrame, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
 
 const page = (messages, cursor = 'recent', next = null) => ({
@@ -20,6 +22,7 @@ const message = index => ({
 function fixture(t, response, routes = new Map()) {
     const handlers = new Map();
     const counters = { timelineParses: 0, historyScans: 0 };
+    const calls = [];
     const html = Object.getOwnPropertyDescriptor(ElementStub.prototype, 'innerHTML');
     Object.defineProperty(ElementStub.prototype, 'innerHTML', { ...html, set(value) {
         if (/^\s*<div\s+class="chat-live-line\s/.test(String(value))) counters.timelineParses += 1;
@@ -27,6 +30,7 @@ function fixture(t, response, routes = new Map()) {
     } });
     const { prior, mount, frames } = installDom(async url => {
         const cursor = new URL(String(url), 'http://local').searchParams.get('cursor');
+        if (String(url).startsWith('/api/chat/history')) calls.push(cursor);
         return { ok: true, json: async () => String(url).startsWith('/api/chat/history')
             ? (cursor ? routes.get(cursor) : response) : { active_direct_turns: [] } };
     });
@@ -50,7 +54,7 @@ function fixture(t, response, routes = new Map()) {
         Object.defineProperty(ElementStub.prototype, 'innerHTML', html);
     });
     return {
-        instance, messages, counters, frames,
+        instance, messages, counters, frames, calls,
         emit: row => handlers.get('chat')({ chat_id: 2, ...row }),
         async older() {
             const button = messages.querySelector('.chat-load-older').querySelector('.chat-load-older-btn');
@@ -101,6 +105,85 @@ test('idle scrolling does not rescan retained history or repaint pager controls'
     assert.ok(framed >= 20, 'every scroll asked for its frame');
     assert.equal(f.counters.historyScans, 0);
     assert.equal(controlWrites, 0);
+});
+
+test('a large newer-page island scans the feed once and measures its shared card once', () => {
+    let scans = 0, cardScans = 0, cardMeasures = 0;
+    const card = {
+        querySelectorAll() { cardScans += 1; return rows; },
+        getBoundingClientRect() { cardMeasures += 1; return { bottom: 500 }; },
+    };
+    const rows = Array.from({ length: 2688 }, (_, index) => ({
+        dataset: { historyId: `chat:${index}` }, closest: () => card,
+    }));
+    const feed = {
+        querySelectorAll() { scans += 1; return rows; },
+        getBoundingClientRect() { return { top: 100, bottom: 500 }; },
+    };
+    assert.equal(historyIslandAtEdge(feed, new Set(rows.map(row => row.dataset.historyId))), true);
+    assert.deepEqual({ scans, cardScans, cardMeasures }, { scans: 1, cardScans: 1, cardMeasures: 1 });
+});
+
+test('history lookup preserves alias and duplicate copies while only physical stamps certify a card edge', () => {
+    const row = (historyId, bottom, versionHistory, card = null) => ({
+        dataset: { historyId, versionHistory }, closest: () => card,
+        querySelectorAll: () => [], getBoundingClientRect: () => ({ bottom }),
+    });
+    const card = { querySelectorAll: () => [caption, other], getBoundingClientRect: () => ({ bottom: 180 }) };
+    const caption = row('chat:first', 170, 'chat:first chat:revision chat:revision', card);
+    const other = row('chat:other', 180, '', card);
+    const copy = row('chat:revision', 290, '');
+    const rows = [caption, other, copy];
+    const feed = { querySelectorAll: () => rows, getBoundingClientRect: () => ({ top: 100, bottom: 200 }) };
+    const ids = new Set(['chat:first', 'chat:revision', 'chat:other', 'chat:missing']);
+    const indexed = indexHistoryNodes(feed, ids);
+    for (const id of ids) assert.deepEqual(indexed.get(id) || [], rows.filter(node => holdsHistory(node, id)));
+    assert.equal(historyIslandAtEdge(feed, ids), false, 'the second copy is still beyond the newer edge');
+    copy.getBoundingClientRect = () => ({ bottom: 280 });
+    assert.equal(historyIslandAtEdge(feed, ids), true);
+    rows.pop();
+    assert.equal(historyIslandAtEdge(feed, new Set(['chat:revision', 'chat:other'])), false,
+        'the alias finds the caption but does not replace its physical stamp in a mixed card');
+    assert.equal(historyIslandAtEdge(feed, new Set(['chat:missing'])), false);
+    card.getBoundingClientRect = () => ({ bottom: 99 });
+    assert.equal(historyIslandAtEdge(feed, ids), false, 'the island is entirely above the read edge');
+});
+
+test('a newer wheel gesture pages only once its retained island reaches the edge', async t => {
+    const rect = ElementStub.prototype.getBoundingClientRect;
+    ElementStub.prototype.getBoundingClientRect = function () {
+        if (this.dataset.historyId) return { top: 1000, bottom: 1020, width: 100, height: 20 };
+        return rect.call(this);
+    };
+    t.after(() => { ElementStub.prototype.getBoundingClientRect = rect; });
+    const recent = page([message(900)], 'page:recent', 'before:1');
+    const first = page(Array.from({ length: 80 }, (_, index) => message(index + 101)), 'page:1', 'before:2');
+    const routes = new Map([
+        ['page:recent', recent], ['before:1', first],
+        ['before:2', page([message(2)], 'page:2', 'before:3')], ['before:3', page([message(1)], 'page:3')],
+    ]);
+    const f = fixture(t, recent, routes);
+    await f.instance.refreshHistory({ revision: 1 });
+    for (let index = 0; index < 3; index += 1) await f.older();
+    const wheel = timeStamp => {
+        for (const handler of f.messages.listeners.get('wheel')) {
+            handler({ type: 'wheel', deltaY: 1, target: f.messages, timeStamp });
+        }
+        nextFrame();
+    };
+    f.messages.scrollTop = 300;
+    f.counters.historyScans = 0;
+    wheel(1000);
+    assert.deepEqual(f.calls, [null, 'before:1', 'before:2', 'before:3']);
+    assert.equal(f.counters.historyScans, 1);
+    for (const node of f.messages.querySelectorAll('[data-history-id]')) {
+        if (Number(node.dataset.historyId.split(':').at(-1)) >= 101) {
+            node.getBoundingClientRect = () => ({ top: 2, bottom: 18, width: 100, height: 16 });
+        }
+    }
+    wheel(1400);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.calls, [null, 'before:1', 'before:2', 'before:3', 'page:recent']);
 });
 
 test('evicting an offscreen page removes all its task rows before rendering that card', async t => {
