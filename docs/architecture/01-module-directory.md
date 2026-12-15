@@ -251,7 +251,7 @@ ouroboros/ — agent core and shared runtime (§6)
   knowledge.py, knowledge_edits.py, knowledge_versions.py, knowledge_rows.py, held_notes.py, held_note_relay.py, held_note_sources.py, text_change.py, memory_publication.py, memory_texts.py — Markdown notes, revision-checked writes (history row, then atomic replace); held_notes.py captures claimed/linked global heads once per work; held_note_relay.py tells a running work their later changes, and held_note_sources.py which linked sources' new rows it hears and owes
   project_facts.py — `project_id` and `projects/<id>/knowledge` isolated from `memory/knowledge`
   task_tree_ledger.py — `data/task_trees/<root>/blackboard.jsonl` (`tree_note`/`tree_read`), mirrored at root end
-  projects_registry.py, project_registry_recovery.py, project_admission.py, project_closure.py, project_folder.py — Project lifecycle, exact recovery, admission, reversible closure, folder door (§6 Project registry and lease)
+  projects_registry.py, project_registry_layout.py, project_registry_recovery.py, project_admission.py, project_closure.py, project_folder.py — JSON slots, recovery, admission, closure, folders (§6 Project registry and lease)
   project_handoff.py — Main transfer receipt via terminal outbox (§3)
   project_dialogue.py, chat_annotations.py — chat lens/refusals; append-only routing receipts/picker claims (§3)
   room_membership.py, room_appearances.py, room_messages.py, room_archive.py — cross-room membership, derived facts, read-only history (§3)

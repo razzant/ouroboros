@@ -37,6 +37,8 @@ def test_terminal_retries_unsaved_chat_only_on_explicit_request_with_original_id
                 ready = await shown(" · Main.")
                 send("Needs explicit resend\r")
                 [sent] = await asyncio.to_thread(gateway.wait_for, lambda: gateway.frames)
+                assert sent["type"] == "chat" and sent["content"] == "Needs explicit resend"
+                assert "role" not in sent and "system_type" not in sent
                 gateway.drop()
                 reconnected = await shown("Reconnected to", after=ready)
                 assert gateway.frames == [sent]

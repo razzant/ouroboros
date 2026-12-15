@@ -752,7 +752,6 @@ def test_the_owner_checks_decode_only_rows_their_columns_cannot_answer(tmp_path,
     """Whether a copy's owner ended and whether a recorded process belongs to its lineage are asked for each expired
     copy on every custody pass: a stable final row answers from its columns and an owner's stated root from one
     statement, so only a row that states none is decoded (#3399: 7 decodes, 2.5 MB per copy on a live stand)."""
-    from types import SimpleNamespace
     from ouroboros import launch_custody, store, task_store
 
     write_task_result(tmp_path, "cand", "completed", root_task_id="cand")
@@ -766,8 +765,8 @@ def test_the_owner_checks_decode_only_rows_their_columns_cannot_answer(tmp_path,
                       artifact_status="pending")  # still finalizing its workspace: not a stable final
     records = [{"owner_task": owner, "host_pid": pid, "unconfirmed_since": "2026-11-15T00:00:00Z", "record_id": owner}
                for owner, pid in (("kid", 4242), ("other", 4343), ("unrooted", 4444), ("moved", 4545))]
-    monkeypatch.setattr(launch_custody, "read_custody", lambda *_a, **_k: SimpleNamespace(
-        records=records, rows=[], blind=False, readable=True))
+    custody = launch_custody.LaunchCustody(True, [], {}, set(), "", b"", records)
+    monkeypatch.setattr(launch_custody, "read_custody", lambda *_a, **_k: custody)
     decoded, materialize = [], store.materialize
     monkeypatch.setattr(store, "materialize", lambda tid, *rest: decoded.append(tid) or materialize(tid, *rest))
     asked, capture = [], task_store.capture

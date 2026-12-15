@@ -13,6 +13,99 @@ transport = transport_fixtures.transport
 native_setup = claudexor_fixtures.setup
 
 
+@pytest.mark.parametrize(("model", "main", "status"), [
+    ("deepseek::test-model", True, 400), ("openrouter::deepseek/fixture", True, 422),
+    ("anthropic::test-model", True, 400), ("deepseek::test-model", False, 400),
+])
+def test_exact_api_recipient_keeps_its_input_and_prices_the_smaller_reply(transport, monkeypatch, model, main, status):
+    """Real route resolution and transport ladder, with synthetic replies instead of external HTTP."""
+    import json
+    import httpx
+    import requests
+    from openai import APIStatusError
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.llm_attempt import recipient_scope
+    from tests._usage_store_testing import ledger_rows
+
+    root, client, _ = transport
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-key")
+    target = client._resolve_remote_target(model)
+    route = dict(provider=target["provider"], model=model, base_url=target["base_url"])
+    record_response_ack(root, **route, max_output_tokens=524_288)
+    now = ce.utc_now_iso()
+    captured = WindowRecord("route-a", total=WindowLimit(1_048_576, "total", ce.SOURCE_PROVIDER_METADATA, now), reserve=65_536)
+    context = ua.PhysicalAttemptContext("owner_max", "max", "fresh_route_usage", "route-a", "round-1", None,
+        1_048_576, False, False, window_record=captured, window_observation_fp=recipient_scope(target)) if main else None
+    posts = []
+    rejected = {"error": {"code": "invalid_request_error", "type": "invalid_request_error",
+                         "message": "Invalid max_tokens value, the valid range of max_tokens is [1, 393216]"}}
+
+    def chat_sender(**payload):
+        endpoint = f"{target['base_url']}/chat/completions"
+        posts.append((endpoint, payload))
+        if payload["max_tokens"] > 393_216:
+            raise APIStatusError("refused", response=httpx.Response(status, json=rejected,
+                request=httpx.Request("POST", endpoint)), body=rejected)
+        return SimpleNamespace(model_dump=lambda: {"choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                                "usage": {"prompt_tokens": 10, "completion_tokens": 1, "cost": 0}})
+
+    def native_sender(url, *, json: dict, **_kw):
+        posts.append((url, json))
+        body, code = ((rejected, status) if json["max_tokens"] > 393_216 else
+                      ({"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 10, "output_tokens": 1}}, 200))
+        response = requests.Response()
+        response.status_code, response.url = code, url
+        response._content = encode(body).encode()
+        return response
+
+    encode = json.dumps
+    monkeypatch.setattr(client, "_get_remote_client", lambda actual: SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=chat_sender))) if actual["base_url"] == target["base_url"] else None)
+    monkeypatch.setattr("requests.post", native_sender)
+    monkeypatch.setattr(ua, "estimate_cost_optional", lambda _model, _input, output, **_kw: output / 1_000_000)
+    with ua.bind_physical_attempt_context(context):
+        if main:
+            answer, _ = client.chat([{"role": "user", "content": "whole"}], model, max_tokens=524_288)
+            assert answer["content"] == "ok"
+        else:
+            with pytest.raises(APIStatusError):
+                client.chat([{"role": "user", "content": "whole"}], model, max_tokens=524_288)
+    caps = [524_288, 131_072] if main else [524_288]
+    assert [post[1]["max_tokens"] for post in posts] == caps
+    if main:
+        assert posts[1] == (posts[0][0], {**posts[0][1], "max_tokens": caps[1]})
+    assert [row["reservation_upper_bound_usd"] for row in ledger_rows(root)] == [cap / 1_000_000 for cap in caps]
+
+
+def test_a_changed_compatible_endpoint_cannot_borrow_the_previous_routes_total(transport, monkeypatch):
+    """An open room keeps the first fit while a Settings edit takes effect at the next physical resolution."""
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.llm_attempt import recipient_scope
+
+    root, client, sent = transport
+    model, owner, total = "openai-compatible::same-model", 393_216, 1_048_576
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "fixture-key")
+    endpoints = ["https://old.invalid/v1", "https://new.invalid/v1"]
+    for url in endpoints:
+        record_response_ack(root, provider="openai-compatible", model=model, base_url=url, max_output_tokens=owner)
+    monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", endpoints[0])
+    old = client._resolve_remote_target(model)
+    scope = recipient_scope(old)
+    view = ua.PhysicalAttemptContext("owner_max", "max", "fresh_route_usage", "route-a", "round-1", None,
+        total, False, False, window_observation_fp=scope, window_record=WindowRecord(
+            scope, total=WindowLimit(total, "total", ce.SOURCE_PROVIDER_METADATA, ce.utc_now_iso()), reserve=65_536))
+    with ua.bind_physical_attempt_context(view):
+        client.chat([{"role": "user", "content": "x" * 120_000}], model, max_tokens=owner)
+        monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", endpoints[1])
+        new = client._resolve_remote_target(model)
+        client.chat([{"role": "user", "content": "x" * 120_000}], model, max_tokens=owner)
+    assert scope and new["base_url"] == endpoints[1] and recipient_scope(new) != scope
+    assert ua.last_physical_attempt_capture().physical_context.recipient == recipient_scope(new)
+    assert [request["max_tokens"] for request in sent] == [owner, 131_072]
+    assert sent[0]["messages"] == sent[1]["messages"]
+
+
 def test_native_catalog_maximum_remains_planning_evidence_not_an_engine_option(native_setup, monkeypatch):
     from ouroboros.response_limits import response_allowance
     from ouroboros.llm import LLMClient

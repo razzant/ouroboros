@@ -35,10 +35,10 @@ from .lib.telegram_api import (
 )
 from .lib.telegram_state import (
     _state_file, _load_settings, _is_silent_mode_enabled,
-    _get_silent_msg, _set_silent_msg, _clear_silent_msg, _subagent_cards_enabled,
+    _silent_progress, _set_silent_msg, _clear_silent_msg, _subagent_cards_enabled,
     _mirror_progress_enabled, _render_subagent_card, _data_dir,
     _load_runtime_state, _child_row_held_for_root, _child_final_report,
-    _mirror_options, _owner_message_seen, _owner_ingress_fields, _replaceable_progress,
+    _mirror_options, _owner_message_seen, _owner_ingress_fields, _confirmed_edit,
     _quiet_progress, _reply_target, _reply_ingress_transport, _carried_here, _bridged,
 )
 from .lib import telegram_i18n, telegram_inbound, telegram_mind, telegram_pairing, telegram_places, telegram_quiz
@@ -1082,15 +1082,19 @@ def _make_outbound(api, cue: TypingCue | None = None):
             # note of its episode to replace. Any other host row, a typed problem among them, keeps its sound and run.
             host_row = event.get("role") == "system" and not _quiet_progress(event)
             quiet = _is_silent_mode_enabled(local_settings) and not host_row
-            single = quiet and event.get("is_progress") is True and len(message_chunks(
+            progress = quiet and event.get("is_progress") is True
+            single = progress and len(message_chunks(
                 text, parse_mode, limit=getattr(client, "text_limit", 4096))) == 1
-            tracked_msg_id = _get_silent_msg(api, client.bot_id, chat_id) if single else 0
+            state = _silent_progress(api, client, chat_id, event, single=single) if progress else (0, None, {}, {})
+            if state is None:
+                return  # recovered range older than the active episode: no edit or fallback send
+            tracked_msg_id, episode, shown, positions = state
 
             # An answer never lands under, or revives, the typing it ends (DESIGN §9).
             async with _cue_message(cue, chat_id) as delivered:
                 with contextlib.ExitStack() as fallbacks:
                     # editMessageText returns False on any failure (too old, deleted, parse error): send instead.
-                    if tracked_msg_id and _replaceable_progress(api, client.bot_id, chat_id, tracked_msg_id, event):
+                    if tracked_msg_id:
                         edited = await client.edit_message_text(chat_id, tracked_msg_id, text, parse_mode=parse_mode)
                         if not edited:
                             fallbacks.enter_context(replacing_request())
@@ -1100,14 +1104,17 @@ def _make_outbound(api, cue: TypingCue | None = None):
                                 fallbacks.enter_context(replacing_request())
                         if edited:
                             delivered()
+                            if positions is not shown and _confirmed_edit():
+                                _set_silent_msg(api, client.bot_id, chat_id, tracked_msg_id,
+                                                episode=episode, positions=positions, editing=True)
                             return
                     msg_id = await client.send_message(chat_id, text, parse_mode=parse_mode, **({"disable_notification": True} if quiet else {}))
                     if msg_id:
                         delivered()
 
             if single and msg_id:
-                _set_silent_msg(api, client.bot_id, chat_id, msg_id)  # an edit of a split note would erase its last part
-            elif not host_row:
+                _set_silent_msg(api, client.bot_id, chat_id, msg_id, episode=episode, positions=positions)
+            elif not host_row and not (single and shown):  # an unconfirmed replacement does not reset proven history
                 _clear_silent_msg(api, chat_id)
         except Exception as exc:
             _report_failure(api, "outbound", exc)

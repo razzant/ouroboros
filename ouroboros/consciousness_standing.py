@@ -17,8 +17,8 @@ wake: one index probe per open project, one primary-key read of the roots bound 
 the candidates, all in the same snapshot; nothing is stored. An unreadable binding store or a damaged row, or an
 empty registry not proved empty (lost beside its commit witness, or no row readable), is the section's named gap.
 
-Own clock (``_clock_section``): ``consciousness_clock.own_clock_lines`` over the state the alarm read when it admitted
-the wake, while a named time or my human's reported zone stands; the appointment and the bounds alone make none.
+Own clock (``_clock_section``): ``consciousness_clock.own_clock_lines`` over the admitted wake's clock facts, while
+a named time or my human's reported zone stands; the appointment and bounds alone make none.
 """
 
 from __future__ import annotations

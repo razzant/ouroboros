@@ -199,7 +199,7 @@ def test_a_subagents_final_admission_rereads_the_lineage_it_was_prepared_for(hos
 @pytest.mark.parametrize("initial_room", ["", "target"], ids=["main", "project"])
 def test_a_childs_put_and_a_move_of_its_lineage_take_the_placement_lock_in_turn(host, monkeypatch, first, initial_room):  # noqa: F811
     """A new child's final put takes the placement lock, then its own fresh read of the bindings, then Q
-    (``enqueue_subagent_with_scheduled_result``); a placement takes the same lock, then binds under Q
+    (``enqueue_subagent_with_scheduled_result``); a placement takes the same lock, then binds off Q
     (``move_task_to_project``). A move holding the lock first is in the put's read: the child prepared for the old
     room is refused under Q after its receipt, never admitted. A move begun while the put holds the lock waits for
     its row: the child is admitted in the room it was prepared for, and the move binds after it. Real receipt, queue

@@ -137,11 +137,11 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "write_root": {"type": "string", "description": "external_workspace project directory, with or without Git; never runtime data, including installed skills. Omit for a new cooperative shared Git tree. Ignored for self_worktree (source: workspace_root), read_only and genesis (own empty root)."},
         "directory_strategy": {
             "type": "string", "enum": ["direct", "copy"],
-            "description": "Agent-session ordinary folders: direct (default/omitted) works there; copy uses a separate scope_paths copy and returns changes for application. Choose for the task/owner preference. Acting children only; non-acting children omit this and scope_paths (direct without scope also means omitted). Native/API children use shared files, never copy.",
+            "description": "Acting Agent sessions on ordinary folders: direct (default) edits the source; copy stages scope_paths and returns changes for apply. Omit both for read-only, Ask or Plan (direct without scope equals omission). Native/API children use shared files.",
         },
         "workspace": {
             "type": "string", "enum": ["copy", "in_place"],
-            "description": "Agent-session Git writers (an acting write_surface): copy (default) gives the harness a private copy whose diff the parent applies or rejects; in_place lets it work directly in the child's own write root, for example a self_worktree copy that is already private: its edits land at once, nothing is captured for apply or reject, undo is through git, and two in-place writers in one folder mix their edits.",
+            "description": "Acting Agent sessions on Git: copy (default) returns a private diff; in_place writes in the child's own root with no capture. Undo through Git; writers can mix edits. Omit for Ask or Plan.",
         },
         "scope_paths": {
             "type": "array", "items": {"type": "string"},
@@ -335,6 +335,16 @@ def _relative_paths(paths: Any) -> bool:
         or PureWindowsPath(path).root or ".." in PurePosixPath(path).parts for path in paths)
 
 
+def readonly_placement_refusal(options: Dict[str, Any], selection: str) -> str:
+    """A read-only session cannot honor a writer's placement. Reject it before queuing the child."""
+    from ouroboros.delegate_directory import default_shaped_directory_options
+
+    if options.get("workspace") == "in_place" or not default_shaped_directory_options(
+            options.get("directory_strategy"), options.get("scope_paths")):
+        return one_refusal([f"{selection} is read-only: omit directory_strategy and scope_paths; do not use workspace='in_place'"])
+    return ""
+
+
 def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
                                unsupported: Any = ()) -> tuple[Dict[str, Any], str]:
     """Normalize and validate the public schedule_subagent fields.
@@ -362,9 +372,15 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
         directory_options["directory_strategy"] = params["directory_strategy"]
     if "scope_paths" in params:
         directory_options["scope_paths"] = list(params["scope_paths"])
+    from ouroboros.delegate_directory import DIRECTORY_OPTIONS_NEED_WRITE, default_shaped_directory_options
+
+    has_geometry = not default_shaped_directory_options(
+        directory_options.get("directory_strategy"), directory_options.get("scope_paths"))
+    mode, workspace = params.get("mode"), params.get("workspace")
+    if mode in ("ask", "plan") and (error := readonly_placement_refusal(params, f"mode={mode!r}")):
+        return {}, error
     if directory_options.get("directory_strategy") == "copy" and not directory_options.get("scope_paths"):
         return {}, "⚠️ TOOL_ARG_ERROR (schedule_subagent): copy requires scope_paths; use ['.'] to select the whole folder."
-    from ouroboros.delegate_directory import DIRECTORY_OPTIONS_NEED_WRITE, default_shaped_directory_options
 
     if "attachment_paths" in params or "attachment_import" in params:  # membership is checked while copying
         from ouroboros.delegate_documents import DocumentSelectionError, selection_options
@@ -385,12 +401,11 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
         if directory_options["input_files"] and str(params.get("write_surface") or "").strip().lower() not in {"", "read_only"}:
             return {}, ("⚠️ TOOL_ARG_ERROR (schedule_subagent): input_files_readonly_only: input_files prepares inputs "
                         "for a read-only child; omit it or write_surface.")
-    if params.get("workspace") == "in_place":  # the documented default geometry is no folder request, as at delegate_start
+    if workspace == "in_place":  # the documented default geometry is no folder request, as at delegate_start
         surface = str(params.get("write_surface") or "").strip().lower()
         in_the_way = [] if surface in {"self_worktree", "external_workspace", "genesis"} else [
             f"write_surface={params['write_surface']!r}" if params.get("write_surface") else "no write_surface"]
-        if not default_shaped_directory_options(directory_options.get("directory_strategy"),
-                                                directory_options.get("scope_paths")):
+        if has_geometry:
             in_the_way += ["directory_strategy='copy'"] * (directory_options.get("directory_strategy") == "copy") + [
                 "scope_paths"] * bool(directory_options.get("scope_paths"))
         if in_the_way:
@@ -405,10 +420,7 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
     # costs the parent one argument fix instead. `read_only` is the provider-safe
     # alias for omitting the surface, so both spellings take the read-only path the
     # scheduler's own constraint selector takes.
-    if str(params.get("write_surface") or "").strip().lower() in {"", "read_only"} and (
-        not default_shaped_directory_options(
-            directory_options.get("directory_strategy"), directory_options.get("scope_paths"))
-    ):
+    if has_geometry and str(params.get("write_surface") or "").strip().lower() in {"", "read_only"}:
         return {}, "⚠️ TOOL_ARG_ERROR (schedule_subagent): " + DIRECTORY_OPTIONS_NEED_WRITE
     from ouroboros.contracts.task_contract import normalize_resource_policy
     from ouroboros.presence_authority import presence_ceiling_from_context

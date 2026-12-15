@@ -11,6 +11,51 @@ from hashlib import sha256
 from ouroboros import delegate_custody as custody
 
 ENGINE_VERSION = "3.25.1"  # carries workspaceRoot (3.8.1+) and scope.ephemeral (3.3.7+)
+SAMPLE_MARKER = "sample-folder/marker.txt"
+FUTURE_REPORT = "out/report.md"
+
+
+def _sample_inputs(tmp_path):
+    scratch, metadata = _folderless(tmp_path)
+    (scratch / SAMPLE_MARKER).parent.mkdir()
+    (scratch / SAMPLE_MARKER).write_bytes(b"marker from the original folder\r\n")
+    (scratch / FUTURE_REPORT).parent.mkdir()
+    return scratch, metadata
+
+
+def _task_input(path):
+    return {"root": "task_drive", "path": path}
+
+
+def _configured_start(ctx, **placement):
+    """Start or continue the assigned row through the tool, without an explicit row selector."""
+    from ouroboros import subagent_runtime
+
+    snapshot, _ = subagent_runtime.select_subagent_snapshot(
+        subagent_runtime.runtime_subagent_settings(), subagent_id="checker")
+    order = "Review the selected sample."
+    ctx._configured_actor_bootstrap = {
+        "selected_subagent_id": "checker", "snapshot": snapshot,
+        "canonical_work_order": order, "work_order_fingerprint": sha256(order.encode()).hexdigest(), **placement,
+    }
+    handler = _start_handler()
+    return lambda *, prompt="Check the sample.", **kw: json.loads(handler(ctx, prompt=prompt, **kw))
+
+
+def _start_handler():
+    from ouroboros.tools import delegate
+
+    return next(tool.handler for tool in delegate.get_tools() if tool.name == "delegate_start")
+
+
+def _assert_unstaged_refusal(result, scratch, originals, engine, path, *, detail="names an existing task-drive entry"):
+    from ouroboros.delegate_readonly_inputs import CONTAINER
+
+    assert result["status"] == "refused" and result["reason"] == "directory_execution_unavailable", result
+    assert result["definitely_unrun"] is True and not result.get("run_id"), result
+    assert path in result["detail"] and detail in result["detail"] and "input_files" in result["detail"], result
+    assert _scratch_files(scratch) == originals
+    assert not (scratch / CONTAINER).exists() and not engine.registered and not engine.starts
 
 
 class Engine:
@@ -29,10 +74,11 @@ class Engine:
                                "accessProfilesSupported": ["readonly", "workspace_write", "full"]}],
                 "mutability": {"workspaceKinds": ["git", "directory"]}, "runControlKeys": ["continueFrom"]}
     def quota_snapshots(self): return []
-    def find_project_id(self, root): return ""
+    def find_project_id(self, root): return "prj-1" if root in self.registered else ""
     def project_registration(self, root):
+        created = not self.find_project_id(root)
         self.registered.append(root)
-        return "prj-1", True
+        return "prj-1", created
     def register_project(self, root): return self.project_registration(root)[0]
     def ensure_full_access(self, root): self.grants.append(root)
     def close(self): pass
@@ -66,7 +112,6 @@ def _consumer(tmp_path, monkeypatch, access, *, workspace=None, metadata=None):
     """A non-acting child whose configured session row captured ``access``."""
     from ouroboros import claudexor_daemon
     from ouroboros.contracts.task_constraint import TaskConstraint
-    from ouroboros.tools import delegate
     from ouroboros.tools.registry import ToolContext
 
     data, system = tmp_path / "data", tmp_path / "system"
@@ -88,9 +133,13 @@ def _consumer(tmp_path, monkeypatch, access, *, workspace=None, metadata=None):
     from ouroboros.task_results import load_task_result, write_task_result
     if load_task_result(data, "parent") is None:  # the child's root exists before it delegates
         write_task_result(data, "parent", "running", root_task_id="parent")
-    handler = next(tool.handler for tool in delegate.get_tools() if tool.name == "delegate_start")
+    handler = _start_handler()
     custody._CUSTODY.clear()
-    return ctx, engine, lambda **kw: json.loads(handler(ctx, prompt="Check the component", subagent_id="checker", **kw))
+
+    def start(*, prompt="Check the component", **kw):
+        return json.loads(handler(ctx, prompt=prompt, subagent_id="checker", **kw))
+
+    return ctx, engine, start
 
 
 def _folderless(tmp_path):

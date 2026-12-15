@@ -792,8 +792,9 @@ def test_an_undo_cut_off_by_an_error_takes_only_its_admin_key_edit_once(host, mo
                     {**cut, "outcome": "script_tampered"}):
         assert hosting_setup._record_result(host.root, USER_SID, "op-other", "undo", unknown) == ("", False)
     assert win_hosting.load_state(host.root)["receipt"] == left
-    _start(client, "undo")
-    params = host.launches[-1]["params"]
+    retry = _start(client, "undo")
+    assert _operation(client)["id"] == retry and len(host.launches) == 2
+    params = host.launches[1]["params"]
     assert params["key_sha_admin"] == [] and params["rule_before"] == receipt["rule_before"]
     assert params["service_before"] == receipt["service_before"]
 

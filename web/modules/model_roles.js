@@ -734,7 +734,10 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const hint = foreign ? 'Route changed. The number shown was typed for the previous route; edit it to apply it here. '
                 : moved ? 'Route changed. Check the new maximum before applying. '
                 : write && !exact ? 'Check this route before applying. ' : '';
-            const fact = `${evidence.max_output_tokens && !evidence.stale ? `${words(evidence.max_output_tokens)} · ${source}` : 'Auto: max output tokens unknown'}.${kept}${server} Context window is separate.${provider === 'claudexor' ? ' Planning allowance only; the native engine controls its response.' : ''}`;
+            const advice = provider === 'claudexor' ? 'Planning allowance only; the native engine controls its response.'
+                : 'Stay within the server’s output limit.' + (row.slot.slot === 'main' && provider !== 'local'
+                    ? ' Going above the automatic reply cap requires a known context window with room after input.' : '');
+            const fact = `${evidence.max_output_tokens && !evidence.stale ? `${words(evidence.max_output_tokens)} · ${source}` : 'Auto: max output tokens unknown'}.${kept}${server} ${advice}`;
             responseSaved.set(field, { value: shown, fp, fact });
             note.textContent = hint + fact;
         } catch (error) {

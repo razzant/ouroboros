@@ -443,6 +443,27 @@ def test_a_canonical_terminal_cannot_discharge_an_execution_only_scope(tmp_path,
     assert _settle(root, drive)["reason"] == drive_use.PROCESS_PENDING and drive.is_dir()
 
 
+def test_late_legacy_sibling_result_blocks_a_move_only_for_the_observed_task(tmp_path):
+    from ouroboros import store
+
+    root = tmp_path / "data"
+    drive, sibling, _ = _family(root)
+    results = sibling / "task_results"
+    results.mkdir(exist_ok=True)
+
+    @contextmanager
+    def guard(task):
+        assert not store.store_path(sibling).exists()
+        (results / f"{task}.json").write_text("{}", encoding="utf-8")
+        yield True
+
+    assert _settle(root, drive, guard=lambda: guard("sibling"))["reason"] == drive_use.PROCESS_PENDING
+    assert drive.is_dir()
+    (results / "sibling.json").unlink()
+    assert _settle(root, drive, guard=lambda: guard("unrelated"))["status"] == "removed"
+    assert not drive.exists() and (results / "unrelated.json").is_file()
+
+
 @pytest.mark.parametrize("boundary", ["during-read", "before-lock", "marker-before-lock", "during-move-stamp"])
 @pytest.mark.parametrize("journal", ["WAL", "PERSIST"])
 def test_late_sibling_scope_evidence_invalidates_off_lock_observation(tmp_path, monkeypatch, boundary, journal):

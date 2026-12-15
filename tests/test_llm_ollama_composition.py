@@ -61,6 +61,58 @@ def test_native_tool_call_history_keeps_bytes_and_projects_display(monkeypatch, 
     assert calls == [raw]
 
 
+@pytest.mark.parametrize("load_case", ["planned", "auto", "role_cap"])
+def test_raised_native_reply_keeps_max_work_beside_stamped_image_rows(monkeypatch, load_case):
+    from ouroboros import context_fit, llm_attempt as attempts, llm_ollama, response_limits, send_clock
+    from ouroboros import usage_accounting as ua
+    from tests._context_fit_fixtures import _proven
+
+    target = dict(TARGET)
+    requested_window, loaded, role = {
+        "planned": (1_040_000, 1_000_000, 1_048_576),
+        "auto": (0, 1_040_000, 1_048_576),
+        "role_cap": (1_048_576, 1_048_576, 1_035_000),
+    }[load_case]
+    work, measured = 262_144, []
+    ctx = _proven(role, window_observation_fp=attempts.recipient_scope(target))
+    monkeypatch.setattr(response_limits, "response_limit_for_target", lambda _: response_limits.ResponseLimit(
+        262_144, "asserted", "owner_ack"))
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    messages = [{"role": "user", "content": [{"type": "text", "text": "before"}, image,
+                                             {"type": "text", "text": "after"}]}]
+
+    def count(payload, _fallback):
+        rows = payload["messages"]
+        native = rows[0]["content"] != messages[0]["content"]
+        measured.append((native, len(rows)))
+        if native:
+            assert image in rows[1]["content"]  # the admitted count prices the image, not its base64 bytes
+        return 630_000 if native and len(rows) == 4 else 600_000
+
+    monkeypatch.setattr(context_fit, "bounded_prompt_tokens_for_payload", count)
+
+    def admit(request):
+        return attempts.main_context_fit_refusal(request, start_room=work) is None
+
+    def load_window(_target, requested, **_kwargs):
+        assert requested == requested_window
+        yield from ()
+        return requested_window, loaded
+
+    monkeypatch.setattr(llm_ollama, "_load_window", load_window)
+    admit.start_room = lambda: work
+    clock = send_clock.SendClockPolicy("UTC")
+    with ua.bind_physical_attempt_context(ctx, candidate_predicate=admit), send_clock.main_send_scope(clock):
+        args = messages, None, "high", 262_144, "auto", None, False, None
+        payload, request, _, _ = llm_ollama._drive(
+            llm_ollama._build_copy(target, args, requested_window, False, alternating=False), None)
+    expected = min(role, requested_window or loaded) - work - 630_000
+    assert payload["options"]["num_predict"] == request.max_completion_tokens == expected
+    assert payload["options"].get("num_ctx", 0) == requested_window and payload["messages"][1]["images"] == ["AAAA"]
+    assert request.prompt_tokens_bounded_estimate == 630_000 and measured == [(True, 4)]
+    assert admit(request) and request.candidate_image_digests and request.candidate_clock_free_sha256
+
+
 def test_nano_schemas_are_identical_on_both_wire_builders(tmp_path):
     from ouroboros.llm import LLMClient
     from ouroboros.llm_ollama import _prepare

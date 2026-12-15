@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { UPDATE_TOAST_SEEN_KEY } from '../modules/update_announcement.js';
-import { announceableTarget, announcementUnread, arrivalReading, assistedUpdatePhase, bindUpdateRefreshEvents, checkFailureReason, checkOutcome, dismissUpdateAttempt, initUpdateStatus, RECOVERY_RETRY, shareLocalRestart, unfinishedRecovery, updateAttemptView, updatePillWord, updateReadTicket } from '../modules/update_status.js';
+import { announceableTarget, announcementUnread, arrivalReading, assistedUpdatePhase, bindUpdateRefreshEvents, checkFailureReason, checkOutcome, dismissUpdateAttempt, initUpdateStatus, RECOVERY_RETRY, shareLocalRestart, unfinishedRecovery, UP_TO_DATE_MS, updateAttemptView, updatePillWord, updateReadTicket } from '../modules/update_status.js';
 import { appendHtml, installDomDouble } from './dom_double.js';
 import { fluentIcon } from '../modules/page_icons.js';
 import { renderNavRail, renderNavRows } from '../modules/pages.js';
@@ -286,7 +286,10 @@ test('a restart need belongs to the server that had it', () => {
 // One indicator on the DOM double: its listeners, storage and a window whose events reach their listeners, in the
 // sidebar as the page orders it (mountSidebar: the rail, then Main's head and the Projects, the version row as the
 // column's own foot after them), so the version's own check, its answer and every focus landing are exercised by the
-// same world the capsule is.
+// same world the capsule is. Up to date lives the product's own UP_TO_DATE_MS: a test that reads that answer while it
+// stands, or its end, first puts setTimeout on its own clock (t.mock.timers, once per test), so a loaded machine never
+// ends the answer before the assertion and the test says when it ends. setImmediate stays real (settle(), the record
+// store's double), and the toast tests keep real time.
 // The arrival record's IndexedDB on a double over a Map: the record is kept there as its JSON (a test seeds and reads the
 // shared record as a peer window would), each read a fresh parse. Transactions run whole and one at a time, in order,
 // as the engine serializes readwrite transactions on one store; `held` queues them for the test to `step` (a peer's
@@ -349,6 +352,9 @@ async function withIndicator(run, { stored = new Map() } = {}) {
     Object.defineProperty(globalThis, 'indexedDB', { configurable: true, writable: true, value: idb.factory });
     globalThis.window.dispatchEvent = (event) => globalThis.window.emit(event.type);
     let controller;
+    // The test is handed this, not the raw controller: a test that disposes the row itself calls it, and the finally
+    // then disposes nothing a second time.
+    const dispose = () => { const owned = controller; controller = undefined; owned?.dispose(); };
     try {
         const { row, settings, main } = mountSidebar(env);
         const listeners = new Map();
@@ -356,7 +362,6 @@ async function withIndicator(run, { stored = new Map() } = {}) {
         const opened = [];
         const world = { status: null, reads: 0, checks: [] };
         controller = initUpdateStatus({ ws, showPage: (page) => opened.push(page), openDashboardTab: (tab) => opened.push(tab),
-            upToDateMs: 20,
             readStatus: async () => { world.reads += 1; if (!world.status) throw new Error('offline'); return structuredClone(world.status); },
             // Each press's check, answered when the test says so; the selection the press believed is recorded.
             checkNow: (selection) => new Promise((resolve, reject) => world.checks.push({ selection, resolve, reject })) });
@@ -370,9 +375,10 @@ async function withIndicator(run, { stored = new Map() } = {}) {
         const $ = (id) => env.doc.getElementById(id);
         const parts = () => ({ check: $('nav-version-check'), version: $('nav-version'), pill: pill(),
             note: row.querySelector('.nav-check-note'), said: $('nav-check-said') });
-        await run({ env, row, settings, main, show, pill, close, opened, world, stored, idb, listeners, parts, controller });
+        await run({ env, row, settings, main, show, pill, close, opened, world, stored, idb, listeners, parts,
+            dispose });
     } finally {
-        controller?.dispose();
+        dispose();
         globalThis.window.dispatchEvent = priorDispatch;
         if (priorIdb) Object.defineProperty(globalThis, 'indexedDB', priorIdb); else Reflect.deleteProperty(globalThis, 'indexedDB');
         globalThis.localStorage = priorStorage;
@@ -879,7 +885,8 @@ test('one press is one check: a press while it runs starts nothing, and the vers
     });
 });
 
-test('up to date says so in place and aloud, then the row is at rest again by itself', async () => {
+test('up to date says so in place and aloud, then the row is at rest again by itself', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     await withIndicator(async ({ parts, show, world }) => {
         await show({ managed: true, available: false, checked_at: 't0' });
         parts().check.click();
@@ -891,9 +898,30 @@ test('up to date says so in place and aloud, then the row is at rest again by it
         assert.equal(check.hidden, false);
         assert.equal(check.title, 'Check for updates', 'the tick needs no reason: the check keeps its name');
         assert.equal(pill.hidden, true);
-        await new Promise((resolve) => setTimeout(resolve, 40));
+        // Its whole life is the product's own (4 s): seen and said to its last millisecond, gone at its end.
+        t.mock.timers.tick(UP_TO_DATE_MS - 1);
+        assert.deepEqual([parts().note.hidden, parts().said.textContent], [false, 'Up to date']);
+        t.mock.timers.tick(1);
         assert.equal(parts().note.hidden, true);
         assert.equal(parts().said.textContent, '');
+        assert.equal(parts().check.hidden, false, 'the version is the check again');
+    });
+});
+
+test('a row disposed while Up to date stands keeps its plain version when that answer\'s life ends', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    await withIndicator(async ({ env, row, parts, show, world, dispose }) => {
+        await show({ managed: true, available: false, checked_at: 't0' });
+        parts().check.click();
+        world.checks[0].resolve({ managed: true, available: false, check_ok: true, checked_at: 't1' });
+        await settle();
+        assert.equal(parts().note.hidden, false);
+        dispose();
+        const $ = (id) => env.doc.getElementById(id);
+        const left = () => [$('nav-version')?.parentElement, $('nav-version-check'), $('nav-check-said'), $('update-pill')];
+        assert.deepEqual(left(), [row, null, null, null], 'disposed, only the plain version stays');
+        t.mock.timers.tick(UP_TO_DATE_MS);
+        assert.deepEqual(left(), [row, null, null, null], 'the answer\'s end paints nothing on a disposed row');
     });
 });
 
@@ -1146,7 +1174,8 @@ test('checks coalesce per channel selection: another selection never shares an o
     } finally { globalThis.fetch = prior; }
 });
 
-test('a passive read that began while the check ran never paints over the check\'s answer', async () => {
+test('a passive read that began while the check ran never paints over the check\'s answer', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const env = installDomDouble();
     try {
         const settings = env.el('button', { className: 'nav-row', dataset: { navPage: 'settings' } });
@@ -1327,20 +1356,32 @@ test('a failure of one channel\'s selection does not stand on another\'s row', a
     });
 });
 
-test('a rapid retry replaces the standing answer, and the first result\'s timer never clears the new one', async () => {
+test('a rapid retry replaces the standing answer, and the first result\'s timer never clears the new one', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     await withIndicator(async ({ parts, show, world }) => {
+        const answer = async (status) => {
+            parts().check.click();
+            world.checks.at(-1).resolve({ managed: true, available: false, ...status });
+            await settle();
+        };
         await show({ managed: true, available: false, checked_at: 't0' });
-        parts().check.click();
-        world.checks[0].resolve({ managed: true, available: false, check_ok: true, checked_at: 't1' });
-        await settle();
-        assert.equal(parts().note.textContent, 'Up to date');
-        parts().check.click();
-        world.checks[1].resolve({ managed: true, available: false, check_ok: false, warnings: ['fetch_error:x'], checked_at: 't1' });
-        await settle();
+        await answer({ check_ok: true, checked_at: 't1' });
+        assert.deepEqual([parts().note.hidden, parts().note.textContent], [false, 'Up to date']);
+        await answer({ check_ok: false, warnings: ['fetch_error:x'], checked_at: 't1' });
         assert.deepEqual([parts().note.textContent, parts().note.dataset.tone], ['Check failed', 'error']);
-        await new Promise((resolve) => setTimeout(resolve, 40));
+        t.mock.timers.tick(UP_TO_DATE_MS);
         assert.equal(parts().note.hidden, false, 'the first result\'s timer cleared only its own');
         assert.equal(parts().note.textContent, 'Check failed');
+        // An Up to date that replaces another in its last millisecond lives its own whole life, past the old one's end.
+        await answer({ check_ok: true, checked_at: 't2' });
+        t.mock.timers.tick(UP_TO_DATE_MS - 1);
+        await answer({ check_ok: true, checked_at: 't3' });
+        t.mock.timers.tick(1);
+        assert.deepEqual([parts().note.hidden, parts().said.textContent], [false, 'Up to date'], 'the old answer\'s end is not the new one\'s');
+        t.mock.timers.tick(UP_TO_DATE_MS - 2);
+        assert.equal(parts().note.hidden, false);
+        t.mock.timers.tick(1);
+        assert.deepEqual([parts().note.hidden, parts().said.textContent], [true, ''], 'the new answer ends at its own end');
     });
 });
 
@@ -1518,7 +1559,8 @@ test('a late check answer never revives an offer the row already read consumed a
     });
 });
 
-test('a transient Up to date retires with the selection its press answered for', async () => {
+test('a transient Up to date retires with the selection its press answered for', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     await withIndicator(async ({ parts, show, world }) => {
         await show({ managed: true, available: false, check_ok: null, checked_at: 't1', update_channel: 'stable' });
         parts().check.click();
@@ -1556,7 +1598,8 @@ test('a passive read that names another channel carries nothing of the one befor
     });
 });
 
-test('a resolved POST that names another channel is not the pressing selection\'s answer', async () => {
+test('a resolved POST that names another channel is not the pressing selection\'s answer', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     await withIndicator(async ({ parts, show, world }) => {
         await show({ managed: true, available: false, check_ok: null, checked_at: 't1', update_channel: 'stable' });
         parts().check.click();
@@ -1587,7 +1630,8 @@ test('a resolved POST that names another channel is not the pressing selection\'
     });
 });
 
-test('a saved channel selection invalidates the old selection\'s outcomes and in-flight answers', async () => {
+test('a saved channel selection invalidates the old selection\'s outcomes and in-flight answers', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const channelSaved = () => globalThis.window.emit('ouro:settings-updated',
         { detail: { reason: 'setting saved', source: 'settings-row', row: 'OUROBOROS_UPDATE_CHANNEL',
             page: 'updates', keys: ['OUROBOROS_UPDATE_CHANNEL'] } });
@@ -1708,7 +1752,8 @@ test('an old delayed failed POST never reverts the checkout a later passive read
     });
 });
 
-test('after an accepted channel save the version is plain until the row\'s own read names the selection', async () => {
+test('after an accepted channel save the version is plain until the row\'s own read names the selection', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const env = installDomDouble();
     try {
         const { row, settings } = mountSidebar(env);
@@ -1745,7 +1790,7 @@ test('after an accepted channel save the version is plain until the row\'s own r
         assert.equal(checks[0].selection, 'development', 'the press names the read\'s selection');
         checks[0].resolve({ managed: true, available: false, check_ok: true, checked_at: 't2', update_channel: 'development' });
         await settle();
-        assert.equal(note().textContent, 'Up to date');
+        assert.deepEqual([note().hidden, note().textContent], [false, 'Up to date']);
         // A save whose read fails proves nothing: the version stays plain, and a later read re-arms the row.
         saved({ keys: ['OUROBOROS_UPDATE_CHANNEL'] });
         assert.equal(check().hidden, true);
@@ -1763,14 +1808,15 @@ test('after an accepted channel save the version is plain until the row\'s own r
         assert.equal(checks[1].selection, 'beta');
         checks[1].resolve({ managed: true, available: false, check_ok: true, checked_at: 't3', update_channel: 'beta' });
         await settle();
-        assert.equal(note().textContent, 'Up to date');
+        assert.deepEqual([note().hidden, note().textContent], [false, 'Up to date']);
         controller.dispose();
     } finally {
         env.restore();
     }
 });
 
-test('a press the save overtakes completes with no outcome, and the next press is the new selection\'s own', async () => {
+test('a press the save overtakes completes with no outcome, and the next press is the new selection\'s own', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     await withIndicator(async ({ parts, show, world }) => {
         await show({ managed: true, available: false, checked_at: 't1', update_channel: 'stable' });
         parts().check.click();
@@ -1800,7 +1846,8 @@ test('a press the save overtakes completes with no outcome, and the next press i
     });
 });
 
-test('the old selection\'s unanswered check neither blocks nor clears the new selection\'s press', async () => {
+test('the old selection\'s unanswered check neither blocks nor clears the new selection\'s press', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     // After an accepted save and the read that names the new selection, the version is the check again even though
     // the old press has not replied. That press belongs to the epoch the row left: its busy state is not this
     // selection's, and its late response or rejection writes no outcome and clears nothing of the newer press.
@@ -1922,7 +1969,8 @@ test('a focused check or capsule that goes with nothing left in the row hands fo
     });
 });
 
-test('the live region dedupes by the authored source: a translation in place survives later visits', async () => {
+test('the live region dedupes by the authored source: a translation in place survives later visits', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     await withIndicator(async ({ parts, show, world }) => {
         await show({ managed: true, available: false, checked_at: 't0' });
         parts().check.click();
@@ -2077,7 +2125,7 @@ test('an arrival toast keeps one live update notice per window, replaces only on
     });
 
     // 3. Active install removes the live update toast, and dispose() cleans up on teardown without touching foreign toasts.
-    await withIndicator(async ({ env, show, controller }) => {
+    await withIndicator(async ({ env, show, dispose }) => {
         const toasts = () => [...env.doc.body.querySelectorAll('.toast')];
         const updateToasts = () => updateToastsIn(env.doc);
         const foreign = showToast('Still here', 'info', { ttl: 0, haptic: false });
@@ -2093,7 +2141,7 @@ test('an arrival toast keeps one live update notice per window, replaces only on
         // A newer offer announces, then component teardown (dispose) removes it while keeping foreign toasts.
         await show(verifiedOffer('e'.repeat(40), { checked_at: 't2' }));
         assert.equal(updateToasts().length, 1);
-        controller.dispose();
+        dispose();
         assert.equal(updateToasts().length, 0, 'dispose() removes the live update toast');
         assert.ok(toasts().includes(foreign), 'dispose() never removes foreign toasts');
         foreign.dispose();
@@ -2333,7 +2381,7 @@ test('a hidden page defers its announcement and claims it when it becomes visibl
 
 test('the claim is one transaction that reads the shared record, so the window that claimed first wins', async () => {
     const shaA = 'a'.repeat(40), shaB = 'b'.repeat(40);
-    await withIndicator(async ({ env, show, stored, idb, controller }) => {
+    await withIndicator(async ({ env, show, stored, idb, dispose }) => {
         idb.held = true;  // each transaction waits for the test: the order the engine itself would serialize
         // Two paints of the same build start one claim; a visible peer's transaction committed first wins.
         await show(verifiedOffer(shaA, { checked_at: 't1' }));
@@ -2359,7 +2407,7 @@ test('the claim is one transaction that reads the shared record, so the window t
         assert.deepEqual(seenList(stored), [shaA, shaB]);
         // Disposed while its claim waits: nothing further is claimed, shown or written.
         await show(verifiedOffer('c'.repeat(40), { checked_at: 't3' }));
-        controller.dispose();
+        dispose();
         await idb.step();
         assert.equal(updateToastsIn(env.doc).length, 0, 'a disposed page never claims or keeps its toast');
         assert.ok(!String(stored.get(UPDATE_TOAST_SEEN_KEY) || '').includes('c'.repeat(40)));
@@ -2880,7 +2928,7 @@ test('losing the claim race to a visible peer retires this window\'s older toast
 
 test('a channel association is written only inside the record\'s transaction, on its own read, and never for a target or channel left behind (Astra 2)', async () => {
     const shaA = 'a'.repeat(40), shaB = 'b'.repeat(40), shaC = 'c'.repeat(40);
-    await withIndicator(async ({ env, show, stored, idb, controller }) => {
+    await withIndicator(async ({ env, show, stored, idb, dispose }) => {
         idb.held = true;
         const queued = idb.queue, step = idb.step;
         await show(verifiedOffer(shaA, { checked_at: 't1' }));
@@ -2924,7 +2972,7 @@ test('a channel association is written only inside the record\'s transaction, on
         await show(verifiedOffer(shaC, { update_channel: 'qa', checked_at: 't5' }));
         assert.equal(queued.length, 1);
         const settled = stored.get(UPDATE_TOAST_SEEN_KEY);
-        controller.dispose();
+        dispose();
         await step();
         assert.equal(stored.get(UPDATE_TOAST_SEEN_KEY), settled, 'a disposed window writes nothing');
     });
@@ -3270,7 +3318,7 @@ test('the menu button\'s dot: a failure keeps its red, an old uncertain attempt\
 
 test('an earlier pending claim checks live wantedTarget and disposal before yielding or clearing a newer claim', async () => {
     const shaA = 'a'.repeat(40), shaB = 'b'.repeat(40), shaC = 'c'.repeat(40), shaD = 'd'.repeat(40), shaE = 'e'.repeat(40);
-    await withIndicator(async ({ env, show, stored, idb, controller, settings }) => {
+    await withIndicator(async ({ env, show, stored, idb, dispose, settings }) => {
         idb.held = true;
         // 1. A's transaction waits while wantedTarget advances to B: A's late decision never clears claimingTarget for B.
         await show(verifiedOffer(shaA, { checked_at: 't1' }));
@@ -3301,7 +3349,7 @@ test('an earlier pending claim checks live wantedTarget and disposal before yiel
         await show(verifiedOffer(shaE, { checked_at: 't5' }));
         stored.set(UPDATE_TOAST_SEEN_KEY, seenRecord([shaA, shaB, shaC, shaD, shaE], { development: shaE }));
         settings.focus();
-        controller.dispose();
+        dispose();
         assert.equal(env.doc.getElementById('update-pill'), null);
         await idb.step();
         assert.equal(env.doc.getElementById('update-pill'), null, 'disposed announcement never remounts #update-pill');
@@ -3311,7 +3359,7 @@ test('an earlier pending claim checks live wantedTarget and disposal before yiel
 
 test('an ordinary page notice survives deferred update holds, peer yield, replacement, clearance, and disposal', async () => {
     const shaA = 'a'.repeat(40), shaB = 'b'.repeat(40), shaC = 'c'.repeat(40), shaD = 'd'.repeat(40);
-    await withIndicator(async ({ env, show, stored, controller }) => {
+    await withIndicator(async ({ env, show, stored, dispose }) => {
         const ordinary = showToast('Saved.', 'ok', { ttl: 0, haptic: false });
         const allToasts = () => [...env.doc.querySelectorAll('#toast-stack .toast:not(.is-hiding)')];
         appendHtml(env.doc.body, '<div aria-modal="true" id="hold-sheet"></div>');
@@ -3339,7 +3387,7 @@ test('an ordinary page notice survives deferred update holds, peer yield, replac
 
         await show(verifiedOffer('f'.repeat(40), { checked_at: 't6' }));
         assert.equal(updateToastsIn(env.doc).length, 1);
-        controller.dispose();
+        dispose();
         assert.deepEqual([updateToastsIn(env.doc).length, allToasts()], [0, [ordinary]], 'controller disposal keeps ordinary notice');
         ordinary.dispose();
     });

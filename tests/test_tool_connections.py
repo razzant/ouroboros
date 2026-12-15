@@ -765,16 +765,17 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # For #5364, the same forms also include the chronicle_write and close_project description changes.
 # For #5068, only the cold delegate_start description changes in Main's three Low/Max maps.
 # #5098 changes only the vcs_restore line in Main's three Low/Max maps.
+# #5494 changes only delegate_start in Main's three Low/Max maps: folder scope and integration.
 BASE_MAPS = {
-    "main": ("d0b31506ce94b2fe63de0308dc9a05e15f413fdc46daf67aa9b9fc0eec15d591",
+    "main": ("1693d582005fd99dda2531d941009d77d04d88d4a07134cd107796c78024ef8b",
              "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
     "helper": ("e3cbadb5a720b33688fa1ad1c01f6e73bd382b04170a99545dd34a1053b3438e",
                "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
-    "main without list_available_tools": ("c06dd79d7e8d36f609008d44de520265ba8103030f98ca14e92d45dfc2143f9a",
+    "main without list_available_tools": ("360ad311977eaf48906c3a52b3f20ad0cee2aa96698e9260a6fe7bbc5bd9eaf1",
                                           "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
     "helper without list_available_tools": ("8c376527c3882d423039008a7fe71da3e4253c9b35b90faedb10cce16f9e924c",
                                             "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
-    "main without enable_tools": ("f86e57fe72e3fd5bffe71b9b07c2d9d65405d4cd79df28b5057232da5fdd686d",
+    "main without enable_tools": ("38cd9ce88ee75e7cc7de47c340c6efb2e1f0bcc69e733330975b1f4b65bfbe3f",
                                   "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
     "helper without enable_tools": ("e0c723e7ab8283216ee120f77a6d69f17096f569c5f75747e1bd89b905faed7a",
                                     "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),

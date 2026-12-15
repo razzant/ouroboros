@@ -52,7 +52,7 @@ Undisclosed cash adds zero only to known totals; `TOTAL_BUDGET` cannot fence it,
 
 **Nannies.** `agent_session` leaves are unlimited, bounded and nonrecursive, host-verified, without a team cap; tasks own lineage, authority, deadline, money, review and cancellation. The post-preflight `agent_dispatch.dispatch_executor_note` carries the nanny-only charter; SYSTEM keeps common supervision judgment. Root `requested_depth` narrows by `depth_remaining`. Login: `gateway/claudexor_accounts.py`. Engine-scoped leaves never see owner sessions or courier to them.
 
-**Remote engines.** SSH Claudexor `claudexor@<engine>::` is not a linked Ouroboros (§12). Placement and upload consent: CLIENT_CONTRACT §13. `remote_workspace.py` stages the selected folder or bound copy and declared inputs; digest-bound inputs use one verified spool for metadata and tar. `remote_directory.py` stages a folderless investigation's selected files; changes return via `delegate_directory.capture_directory_result`. `remote_collector.py` reads the patch against the staged baseline; `remote_returns.py` writes `returned.json` before clearing debts, which hold the host folder until verified or released (`remote_retirement`). Transfers do not hold deadline renewal; the last confirmed deadline holds offline. An unreadable end stays unknown and an owed stop needs terminal read-back on its store. Terminal polls defer facts to collection; live containment reads attempt facts.
+**Remote engines.** SSH Claudexor `claudexor@<engine>::` differs from linked Ouroboros (§12); placement and consent: CLIENT_CONTRACT §13. `remote_workspace.py` stages folders, bound copies and inputs; one verified spool supplies digest-bound files for Git and tar. `remote_directory.py` sends scoped inputs as plain files. `delegate_directory.capture_directory_result` captures changes; `remote_collector.py` reads patches against staged files. `remote_returns.py` writes `returned.json` before clearing debts; `remote_retirement` keeps the copy until verified return or release. Renewal is separate; the last confirmed deadline holds offline. Unreadable ends stay unknown; owed stops need terminal read-back on the bound store. Terminal polls defer to collection; live containment reads attempt facts.
 
 **Transport.** `gateways/claudexor.py` owns descriptor, handshake and `CLAUDEXOR_MIN_VERSION`; `trust_env=False` excludes proxies. `ensure_owned_gateway` starts reviewed engine/Node pins, never PATH; `execution_domain` binds run engines. Review seats stay `in_flight` until allowance ends, then `not_dispatched`, never waived. `gateways/claudexor_observation.py` observes runs (docstring). Unconfirmed acceptance has no stop-time guarantee. `OUROBOROS_CLAUDEXOR_BIN` overrides the binary; `OUROBOROS_CLAUDEXOR_ATTACH_HOME` attaches without spawn or operator-home fallback. Stops: §9.
 
@@ -110,14 +110,17 @@ At receipt `owner_relay` mails every live tree member; `delegate_interactions` f
 
 #### Run shape and mutation authority
 
-**Run shape.** `subagents.delegated_run_shape` serves starts, dispatch and review seats; optional `mode=ask|plan|agent` (`delegate_start`, configured-session `schedule_subagent`) lowers ask/plan to readonly; API children keep ordinary execution and refuse explicit mode.
+**Run shape.** `subagents.delegated_run_shape` serves starts, dispatch and review. API children refuse explicit mode. Ask/Plan lower access to readonly; `delegate_directory` owns geometry. Mode defaults and folderless scopes: DELEGATED_ADMISSION §2.
 
 **Standing session trio.** `delegate_start`, `delegate_wait` and `delegate_message` (`tool_policy.SESSION_STANDING_TOOLS`) stand among a Low/Max work's initial tools where the work can start an agent session itself: `tool_policy.agent_sessions_configured` reads the task-start subagent catalog (switched on, holding a switched-on agent-session row; the room's Subagents choice is not read). A catalog that cannot be read is unknown, not none: all three stand and each result names why it cannot run. On installs without agent sessions all three stay on-demand via `call_tool` (covering linked Ouroboroses and prior runs). A work answers once (`TaskSettingsSnapshot.answers`), so its `tools[]` and Block B stay the same from round to round; a catalog saved later reaches the next work.
 
-| task authority | access | mode | isolation | `execution.delegated` |
+| `/v2/runs` request | access | mode | isolation | `execution.delegated` |
 |---|---|---|---|---|
-| acting subagent (valid write surface); ordinary root with a validated external workspace or selected Project room; top-level task selecting an exact skill payload (`root="skill_payload"`); research or reviewer seat without write authority (investigation) | captured `full` or `workspace_write` | `agent` | `live` | `true` |
-| explicit `readonly`, Observe research, a Presence ceiling without delegated write, a fail-closed subagent | `readonly` | `ask` | envelope | omitted; false on writable→readonly continuation |
+| Git agent, skill payload (`root="skill_payload"`) or direct directory | `full` or `workspace_write` | `agent` | `live` | `true` |
+| Directory copy (including evidence-only investigations) | `full` or `workspace_write` | `agent` | `envelope` | `true` |
+| Read-only | `readonly` | `ask` by default or `agent` | envelope | omitted; `false` on writable→readonly continuation |
+
+Plan and review thread turns (`/v2/threads/:id/turns`) use the workspace bound at thread creation, with no `execution.delegated` field (`review_thread_continuity`).
 
 Host-derived **mutation authority** (`tools/delegate_integration._mutation_authority` / `_payload_mutation_authority`) names the destination, never model-supplied:
 

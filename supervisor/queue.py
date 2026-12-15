@@ -388,10 +388,12 @@ def bindings_before_q(root: Any = None, *, fresh: bool = False):
     a read of its own, never an enclosing operation's earlier one (a new child's put under the placement lock)."""
     from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
     from ouroboros import store_bindings
+    from ouroboros.project_placement import placement_read
 
     token = store_bindings._ONE_READ.set(None) if fresh else None
     try:
-        with store_bindings.read_before(DRIVE_ROOT if root is None else root, ACQUISITION_SLICE_SEC):
+        root = DRIVE_ROOT if root is None else root
+        with placement_read(root, fresh=fresh), store_bindings.read_before(root, ACQUISITION_SLICE_SEC):
             yield
     finally:
         if token is not None:
@@ -417,6 +419,32 @@ def host_readmission(task_id: str, kind: str):
         _HOST_READMISSION.reset(token)
 
 
+# The already-read room that linearized this admission; the exact receipt's writer can use
+# its closure without another registry read or a queue/snapshot field.
+_ADMITTED_CLOSURE: contextvars.ContextVar = contextvars.ContextVar("admitted_closure", default=None)
+
+
+@contextlib.contextmanager
+def capture_admitted_closure(task: dict):
+    observed: list = []
+    token = _ADMITTED_CLOSURE.set((str(task.get("id") or ""), observed))
+    try:
+        yield observed
+    finally:
+        _ADMITTED_CLOSURE.reset(token)
+
+
+def _record_admitted_closure(task_id: str, project_id: str, project: Optional[dict], *, fresh: bool) -> None:
+    """Record the admitted view for this task's receipt, without rereading the registry."""
+    captured = _ADMITTED_CLOSURE.get()
+    if captured is None or captured[0] != task_id or project is None or not fresh:
+        return
+    from ouroboros.project_closure import closed_identity
+
+    if (closure := closed_identity(project)) is not None:
+        captured[1].append((project_id, closure))
+
+
 def enqueue_task(
     task: Dict[str, Any], front: bool = False, *, restoring_snapshot: bool = False,
     consciousness_window: Optional[Dict[str, Any]] = None, continuation: bool = False,
@@ -435,7 +463,8 @@ def enqueue_task(
     outside the consciousness concurrency cap; money (the allowance) still applies.
     ``defer_barrier``: the caller holding Q publishes after its hold itself (``enqueue_with_admission_receipt``)."""
     t = dict(task)
-    readmitted = (_HOST_READMISSION.get() or ("",))[0] == str(t.get("id") or "").strip() != ""
+    task_id = str(t.get("id") or "").strip()
+    readmitted = (_HOST_READMISSION.get() or ("",))[0] == task_id != ""
     from ouroboros.consciousness_authority import work_kind
     from ouroboros.server_restart import agent_restart_pending
     from ouroboros.route_choice import capture_lead, start_refusal
@@ -449,7 +478,7 @@ def enqueue_task(
         if continuation:
             t["_consciousness_continuation"] = True
     prepared = _PREPARED_ROOT_BILLING.get()  # a caller holding Q read these off the lock (``prepared_root_billing``)
-    prepared = prepared[1] if prepared is not None and prepared[0] == str(t.get("id") or "").strip() else None
+    prepared = prepared[1] if prepared is not None and prepared[0] == task_id else None
     subagents_settings = lead_settings = None
     if not restoring_snapshot and (_reads_subagents_settings(t) or _reads_main_chat(t)):
         from ouroboros.config import load_settings
@@ -484,7 +513,6 @@ def enqueue_task(
         require_worker_pool = bool(t.pop("_require_worker_pool", False))
         prepared_lineage = t.pop("_prepared_lineage", None)  # refuses a move; keeps its room (``events_schedule_task``)
         admission_token = str(t.pop("_admission_token", "") or "")
-        task_id = str(t.get("id") or "").strip()
         reserved_token = str(ADMISSION_RESERVATIONS.get(task_id) or "")
         if (durable or agent_restart_pending()) and RETURNS_NAMED and not restoring_snapshot:
             if ADMISSION_RESERVATIONS.get(task_id) == admission_token:
@@ -582,7 +610,6 @@ def enqueue_task(
             t["queued_at"] = utc_now_iso()
         if admission_token:
             t["_admission_owner_token"] = admission_token
-        from contextlib import nullcontext
         from supervisor.followup_policy import scheduled_start
         from ouroboros.project_admission import ASSIGNMENT_UNPROVEN, host_unscoped, own_room
         from ouroboros.projects_registry import (
@@ -608,9 +635,9 @@ def enqueue_task(
                         "project_routing_fence_changed", "The Project of this work changed while the subagent was "
                         "prepared; scheduling it again prepares it for the current one.")
             if task_id not in RUNNING:
-                from ouroboros.project_placement import pending_placement, refresh_pending_placement
+                from ouroboros.project_placement import execution_placement, refresh_pending_placement
 
-                binding = pending_placement(DRIVE_ROOT, t, bindings_snapshot=bindings_snapshot)
+                binding = execution_placement(DRIVE_ROOT, t, bindings_snapshot=bindings_snapshot)
                 t.pop("_placement_folder", None)  # a saved lane projection is dropped: the chooser decides it again
                 if binding:
                     if not refresh_pending_placement(DRIVE_ROOT, t, binding=binding):
@@ -659,12 +686,12 @@ def enqueue_task(
             # Preparation/allowance reads precede these short control locks.
             # Restoring custody is not a new admission or permission to launch.
             lookup = "followup_control_wait"
-            with (nullcontext(True) if restoring_snapshot else scheduled_start(DRIVE_ROOT, t)) as allowed:
+            with (contextlib.nullcontext(True) if restoring_snapshot else scheduled_start(DRIVE_ROOT, t)) as allowed:
                 lookup = "project_routing_fence_lookup_failed"
                 if not allowed:
                     t["_admission_blocked"] = "followup_control_wait"
                     return t
-                with (project_admission_guard(DRIVE_ROOT, project_admission) if project_id else nullcontext(None)) as project:
+                with (project_admission_guard(DRIVE_ROOT, project_admission) if project_id else contextlib.nullcontext(None)) as project:
                     if project_id:
                         # Recovery keeps the resource actually admitted, without a
                         # transient derived-selection census or current-folder substitution.
@@ -685,6 +712,7 @@ def enqueue_task(
                             raise ProjectAdmissionError("project_routing_fence_changed", refusal)
                         capture_lead(t, DRIVE_ROOT, project=project, admitted=True, settings=lead_settings)
                     PENDING.append(t)
+                    _record_admitted_closure(task_id, project_id, project, fresh=not (restoring_snapshot or readmitted))
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             from supervisor.schedule_occurrence import contention
 
@@ -761,6 +789,7 @@ def enqueue_with_admission_receipt(task: Dict[str, Any], *, receipt_required: bo
     (``duplicate_task_id``). A consciousness root's allowance is read before Q, as ``enqueue_task`` does.
     """
     from ouroboros.server_restart import agent_restart_pending
+    from ouroboros.task_results import reopen_admitted_project
     from supervisor.task_admission import _host_receipt
 
     restoring = bool(enqueue_kwargs.get("restoring_snapshot"))
@@ -772,7 +801,7 @@ def enqueue_with_admission_receipt(task: Dict[str, Any], *, receipt_required: bo
     # A required receipt's row is held from its append until its outcome is proved: a reader off Q (Evolution's status)
     # never sees it queued while its receipt is still being written (#2799). Q-holding readers see no change.
     held = receipt_required and not restoring
-    with prepared_root_billing(task), _queue_lock:  # the ledger read happens before the lock
+    with capture_admitted_closure(task) as admitted_closure, prepared_root_billing(task), _queue_lock:
         # An optional receipt keeps its former synchronous sequence (an update's resolver, under its own Q):
         # enqueue_task's own barrier, then the receipt; a refused barrier answers its old block, never a hold.
         admitted = enqueue_task({**task, ADMISSION_RECEIPT_HOLD: token} if held else task,
@@ -792,6 +821,8 @@ def enqueue_with_admission_receipt(task: Dict[str, Any], *, receipt_required: bo
         kept = None
         if restoring or not receipt_required or not (durable or agent_restart_pending()):
             receipt = _host_receipt(DRIVE_ROOT, admitted, token, physical_root=not receipt_required)
+            if receipt == "landed":
+                reopen_admitted_project(DRIVE_ROOT, admitted.get("project_id"), str(admitted["id"]), admitted_closure)
             if receipt == "landed" and held:
                 admitted.pop(ADMISSION_RECEIPT_HOLD, None)  # proved accepted: queued from here
             if receipt == "unknown" and held:  # unread: still held, no worker takes it, and no restart names it
@@ -819,6 +850,7 @@ def enqueue_with_admission_receipt(task: Dict[str, Any], *, receipt_required: bo
                 published = published and admission_saved(row, token)  # this row itself in the bundle written last
                 receipt = _host_receipt(DRIVE_ROOT, row, token, write=published and not missed)
                 if published and receipt == "landed":
+                    reopen_admitted_project(DRIVE_ROOT, row.get("project_id"), str(row["id"]), admitted_closure)
                     row.pop(ADMISSION_RECEIPT_HOLD, None)
                     return row
                 if receipt != "absent":  # its card unread, its own seed pending or its id taken: held, unnamed, kept

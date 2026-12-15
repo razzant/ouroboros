@@ -1327,7 +1327,7 @@ def _reply_shows_work(body: dict, *, quoted=None, for_zero=False) -> bool:
         for node, _, raw in reports)
 
 
-def refusal_body_conflicts(body: Any, status: Optional[int] = None, *, for_zero: bool = False) -> bool:
+def refusal_body_conflicts(body: Any, status: Optional[int] = None, *, for_zero: bool = False, validate_rejection=None) -> bool:
     if not isinstance(body, dict):
         return False
     error = body.get("error", body)
@@ -1342,7 +1342,7 @@ def refusal_body_conflicts(body: Any, status: Optional[int] = None, *, for_zero:
     if body_status in (408, 504) or (status is not None and body_status is not None and status != body_status):
         return True
     if not quoted:
-        return False
+        return bool(validate_rejection and not validate_rejection(status or body_status, error))
     # Read each quoted JSON/SSE reply, not just the recognizable objects in a diagnostic excerpt.
     raw = quoted
     try:
@@ -1384,20 +1384,20 @@ def refusal_body_conflicts(body: Any, status: Optional[int] = None, *, for_zero:
             continue
         code = native.get("code")
         inner_status = native.get("status_code", code if type(code) is int else outer_status)
-        if not typed_search_refusal(inner_status, code, native.get("type")):
+        if not (validate_rejection(inner_status, native) if validate_rejection else typed_search_refusal(inner_status, code, native.get("type"))):
             return True
         rejected = True
     return not rejected
 
 
 def refusal_conflicts(source: Any, *, reported_cost: Optional[float] = None, check_stream_framing: bool = True,
-                      retained_payload: Any = _UNREAD_PAYLOAD, for_zero: bool = False) -> bool:
-    """Contrary evidence on the same physical send, including the SDK envelope and explicit causes."""
+                      retained_payload: Any = _UNREAD_PAYLOAD, for_zero: bool = False, validate_rejection=None) -> bool:
+    """Contrary evidence on this send and its explicit causes; a rejection reader checks the received body."""
     if reported_cost is not None and reported_cost > 0:
         return True
     for_zero = for_zero or not check_stream_framing
     if not isinstance(source, BaseException):
-        return refusal_body_conflicts(source, for_zero=for_zero)
+        return refusal_body_conflicts(source, for_zero=for_zero, validate_rejection=validate_rejection)
     import httpx
     from ouroboros.llm_stream import AssembledResponse
     from ouroboros.transport_custody import is_pre_dispatch_transport_failure
@@ -1430,7 +1430,7 @@ def refusal_conflicts(source: Any, *, reported_cost: Optional[float] = None, che
         capture = getattr(current, "physical_attempt_capture", None)
         state = getattr(capture, "state", None)
         capture_status = getattr(capture, "provider_status_code", None)
-        if state == "dispatched" or (state in ("settled", "unresolved") and not typed_search_refusal(
+        if state == "dispatched" or (validate_rejection is None and state in ("settled", "unresolved") and not typed_search_refusal(
                 capture_status, getattr(capture, "provider_code", None), getattr(capture, "provider_error_type", None))):
             return True
         status = status or wire_status or capture_status
@@ -1444,7 +1444,7 @@ def refusal_conflicts(source: Any, *, reported_cost: Optional[float] = None, che
                 or getattr(current, "explicit_timeout", False) or getattr(current, "code", "") == "model_outcome_unknown"
                 or (isinstance(current, (httpx.TransportError, TimeoutError)) and not is_pre_dispatch_transport_failure(current))):
             return True
-        if refusal_body_conflicts(body, status, for_zero=for_zero) or _reply_shows_work({
+        if refusal_body_conflicts(body, status, for_zero=for_zero, validate_rejection=validate_rejection) or _reply_shows_work({
             "openrouter_metadata": getattr(current, "openrouter_metadata", None),
         }, for_zero=for_zero) or any(_reply_shows_work(frame, for_zero=for_zero) for frame in (prior if prior is not None else (
                 {"usage": getattr(current, "stream_usage", None)},))):

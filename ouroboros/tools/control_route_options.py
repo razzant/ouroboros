@@ -68,24 +68,17 @@ def _consciousness_autonomy_is_full(ctx: Any) -> bool:
     return normalize_level(get_consciousness_autonomy()) == LEVEL_FULL
 
 
-def _active_processing_mode(ctx: Any, target: Mapping[str, Any]) -> str:
-    """Resolve active processing tier from target, task metadata, or role Settings (OUROBOROS_MODEL_PROCESSING_PREFERENCES)."""
-    raw = str(target.get("processing_preference") or "").strip()
-    if raw:
-        return raw
-    meta = getattr(ctx, "task_metadata", None)
-    if isinstance(meta, Mapping):
-        for key in ("processing_preference", "processing_mode", "service_tier"):
-            val = str(meta.get(key) or "").strip()
-            if val:
-                return val
-    try:
-        from ouroboros.model_slots import acting_model_role, resolve_processing_preference
+def _active_processing_mode(ctx: Any, target: Mapping[str, Any], model: str, *, role: str = "") -> str:
+    """The work's dispatch tier on this exact OpenRouter connection, not a flat metadata hint."""
+    from ouroboros.model_slots import (acting_model_role, processing_on_target, send_processing_options,
+                                      task_model_binding)
+    from ouroboros.transport_custody import processing_transport_modes
 
-        role = acting_model_role(ctx) or (str(meta.get("model_role") or "") if isinstance(meta, Mapping) else "")
-        return str(resolve_processing_preference(role) or "").strip()
-    except Exception:
-        return ""
+    meta = getattr(ctx, "task_metadata", None)
+    role = acting_model_role(ctx, model_role=role) or task_model_binding({"task_metadata": meta})[0]
+    options = send_processing_options(meta, model, False, role)
+    tier = processing_on_target(target, options["processing_preference"], options.get("processing_connection"))
+    return tier if tier and tier in (processing_transport_modes(target) or ()) else ""
 
 
 def _notify_route_preferences_changed(ctx: Any) -> None:
@@ -136,11 +129,15 @@ def _active_reply_ceiling_check(
     proposed_routing: Mapping[str, Any],
     drive_root: Any,
     is_main_focus: bool,
+    processing_mode: str | None = None,
+    catalog: Any = None,
 ) -> Optional[str]:
     """Mandatory R3 guard: verify proposed routing does not shrink Main's proven output ceiling below baseline."""
     if not is_main_focus:
         return None
     from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS, MAIN_REPLY_RESERVE_TOKENS, main_reply_ceiling
+    from ouroboros.openrouter_serving_fit import ORDINARY_CHAT_PARAMETERS
+    from ouroboros.pricing import _read_endpoint_catalog
     from ouroboros.response_limits import resolve_response_limit
 
     cap = target.get("capability_route") if isinstance(target.get("capability_route"), Mapping) else {}
@@ -148,13 +145,19 @@ def _active_reply_ceiling_check(
         drive_root,
         provider="openrouter",
         model=str(cap.get("model") or route_model),
-        base_url=str(cap.get("base_url") or target.get("base_url") or ""),
+        base_url=str(cap.get("dispatch_base_url") or target.get("base_url") or cap.get("base_url") or ""),
         allow_fetch=False,
     )
-    base_proven = limit.proven_output_tokens(dict(target), dict(baseline_routing))
-    prop_proven = limit.proven_output_tokens(dict(target), dict(proposed_routing))
-    base_ceil = main_reply_ceiling(MAIN_REPLY_RESERVE_TOKENS, base_proven, True)
-    prop_ceil = main_reply_ceiling(MAIN_REPLY_RESERVE_TOKENS, prop_proven, True)
+    current = dict(target) if processing_mode is None else {**target, "processing_preference": processing_mode}
+    if catalog is None:
+        catalog = _read_endpoint_catalog(route_model, allow_live_fetch=False)
+
+    def main_proof(routing):  # No next request's optional fields are known here.
+        owner = limit.main_owner_maximum(current, dict(routing), catalog=catalog, parameters=ORDINARY_CHAT_PARAMETERS)
+        proven = owner or limit.proven_output_tokens(current, dict(routing), catalog=catalog)
+        return proven, main_reply_ceiling(MAIN_REPLY_RESERVE_TOKENS, proven, True, owner=bool(owner))
+
+    (base_proven, base_ceil), (prop_proven, prop_ceil) = main_proof(baseline_routing), main_proof(proposed_routing)
     # Catch BOTH 131k -> 65k ceiling drops AND raw proven drops below MAIN_REPLY_CEILING_TOKENS (e.g. 65k -> 8k).
     if base_proven > 0 and (
         prop_ceil < base_ceil
@@ -162,7 +165,7 @@ def _active_reply_ceiling_check(
     ):
         return (
             f"would_lower_reply_ceiling: proposed route_options would lower Main's proven reply ceiling "
-            f"from {min(base_proven, MAIN_REPLY_CEILING_TOKENS):,} to {prop_proven:,} tokens "
+            f"from {min(base_proven, base_ceil):,} to {prop_proven:,} tokens "
             f"(baseline proven={base_proven:,}, proposed proven={prop_proven:,}). "
             "Cite owner_words or adjust the provider pool."
         )
@@ -193,6 +196,7 @@ def apply_switch_model_route_options(
     owner_words: str = "",
     target_model: str = "",
     target_local: bool = False,
+    target_role: str = "",
     dry_run: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """Validate and apply ``route_options`` for ``switch_model``.
@@ -220,8 +224,8 @@ def apply_switch_model_route_options(
         return None, f"⚠️ {exc.code}: {exc.message}"
 
     clearing = not validated
-    effective_route = str(route or target_model or getattr(ctx, "active_model_override", None)
-                          or getattr(ctx, "active_model", "") or "").strip()
+    pending_model = getattr(ctx, "active_model_override", None)
+    effective_route = str(route or target_model or pending_model or getattr(ctx, "active_model", "") or "").strip()
     if route:
         effective_local = False
     elif target_model:
@@ -288,10 +292,16 @@ def apply_switch_model_route_options(
             "cite owner_words to replace or clear it, or let your human clear it in Costs -> Provider preferences."
         )
     catalog, observed_at = read_openrouter_endpoint_catalog(effective_route, allow_live_fetch=False)
-    # Match dispatch's exact host pins and active processing tier during pre-flight validation.
+    # Use the pending return's role only for its own target; an explicit different standing route is separate.
     ctx_msgs = getattr(ctx, "messages", None)
     host_pins = openrouter_host_pins(effective_route, ctx_msgs if isinstance(ctx_msgs, list) else [])
-    proc_mode = _active_processing_mode(ctx, target)
+    role = ""
+    if not route or canonical == canonical_route_key(target_model or pending_model or ""):
+        if target_model:
+            role = target_role
+        elif pending_model:
+            role = getattr(ctx, "active_role_override", None) or ""
+    proc_mode = _active_processing_mode(ctx, target, effective_route, role=role)
 
     # Compose baseline vs proposed to verify floors, suffixes, quantization, and R3 output ceiling BEFORE mutating.
     try:
@@ -347,6 +357,8 @@ def apply_switch_model_route_options(
             proposed_routing=proposed.provider,
             drive_root=drive_root,
             is_main_focus=is_main,
+            processing_mode=proc_mode,
+            catalog=catalog,
         )
         if r3_err:
             return None, f"⚠️ {r3_err}"
@@ -549,7 +561,7 @@ def validate_subagent_route_options(
     owner_words_opts, _standing = resolve_standing_layers(canonical, drive_root=drive_root)
     catalog, _obs = read_openrouter_endpoint_catalog(target_id, allow_live_fetch=False)
     host_pins = openrouter_host_pins(target_id, [])
-    proc_mode = _active_processing_mode(ctx, target) if processing_mode is None else str(processing_mode).strip()
+    proc_mode = _active_processing_mode(ctx, target, target_id) if processing_mode is None else str(processing_mode).strip()
     try:
         composed = compose_openrouter_routing(
             model=target_id,

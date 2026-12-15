@@ -194,6 +194,34 @@ def forget_load(data, target):
     return held is not None
 
 
+def reply_context_for_current_server(context, target, *, serving_window=None, native=False):
+    """Swap stale serving proof for this send's own buffer, only in the reply calculation.
+
+    A native load marker identifies the captured protocol, not the current one. An answered empty native Auto
+    read also retires that runner; an unavailable read on an unchanged protocol does not.
+    """
+    from ouroboros.context_window import WindowLimit, window_authority
+    from ouroboros.server_window import PHYSICAL_SOURCES, SOURCE_SERVER_METADATA
+
+    record = context.window_record
+    if not record or not record.route_fp or native_target_key(target) != f"ollama:{record.route_fp}":
+        return context
+    switched = native != (record.load is not None)
+    if not switched and not (native and record.load == serving_window == 0):
+        return context
+    retired = PHYSICAL_SOURCES | {"refusal", "accepted"}
+    declared = tuple(limit for limit in record.declared if limit.source not in retired)
+    if record.load:  # An explicit plan's total may be clipped to num_ctx or be only the planned num_ctx.
+        declared = tuple(limit for limit in declared if limit.kind != "total")
+        if record.load_cap:
+            declared += (record.load_cap,)
+    current = (WindowLimit(serving_window, "total", SOURCE_SERVER_METADATA),) if serving_window else ()
+    limits, (floor, _) = window_authority((*declared, *current), record.floor)
+    sizing = replace(record, input=limits.get("input"), total=limits.get("total"), floor=floor, declared=declared)
+    capacity = sizing.admitted_equivalent if sizing.admitted is not None else None
+    return replace(context, window_record=sizing, capacity_total_tokens=capacity)
+
+
 def load_frontier(target):
     """Snapshot before /api/ps. A newer probe can change manual/Auto detail without renumbering the same size."""
     from ouroboros import capability_evidence as ce
