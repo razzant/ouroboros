@@ -355,7 +355,7 @@ export function moduleResizeScript(frameFloor, maxHeight, borderReserve,
                 }
                 if (echo) {
                     confirming = excess;
-                    if (echoed !== null) movingEcho ||= settling();
+                    if (!probing && echoed !== null) movingEcho ||= settling();
                     scheduleReport();
                     return true;
                 }
@@ -369,7 +369,10 @@ export function moduleResizeScript(frameFloor, maxHeight, borderReserve,
                     // A finite transition can end between the two echoes or before confirmation.
                     // Take its one last look now, while there is still a measurement to give it.
                     if (movingEcho && !moving) {
+                        // A remount before the frame answers must continue from this confirmed request.
                         endEpisode();
+                        echoed = excess;
+                        carried = false;
                         probing = true;
                         return false;
                     }
