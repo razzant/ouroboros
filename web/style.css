@@ -6840,7 +6840,7 @@ textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
     font-weight: 600;
 }
 .chat-toolbar-row[data-owner-compact="values"] .chat-capsule-tier {
-    max-width: var(--capsule-value-cap);
+    max-width: var(--capsule-tier-cap, var(--capsule-value-cap));
     overflow: hidden;
     text-overflow: ellipsis;
 }

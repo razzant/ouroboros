@@ -600,6 +600,7 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
         delete row.dataset.ownerTight;
         delete row.dataset.ownerTightWords;
         row.style.setProperty('--capsule-value-cap', '');
+        row.style.setProperty('--capsule-tier-cap', '');
         row.style.setProperty('--capsule-computer-cap', '');
     }
     function fitNames() {
@@ -665,33 +666,38 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
             // destination give up its remaining width last. If even those prefixes compete, take the
             // spare insets before sharing the shortfall; measure the new frame, not the old reserve.
             const prefix = Math.ceil(2 * px(win?.getComputedStyle?.(value(model))?.fontSize));
-            const textWidth = modelWidths.reduce((sum, width) => sum + width, 0);
-            const prefixSum = (floor) => modelWords.reduce((sum, width) => sum + Math.min(width, floor), 0);
-            let modelPrefix = prefix, computerPrefix = prefix;
-            let excess = over();
-            if (textWidth - excess < prefixSum(prefix) + Math.min(computer, prefix)) {
+            const sum = (widths) => widths.reduce((total, width) => total + width, 0);
+            const textWidth = sum(modelWidths);
+            let floors = modelWidths.map((width) => Math.min(width, prefix));
+            let excess = over(), measured = false;
+            if (textWidth - excess < sum(floors)) {
                 row.dataset.ownerTightWords = 'true';
                 excess = over();
-                // Both layouts can be this tight. The shared model/tier cap is whole pixels (waterLevel);
-                // the destination has its own fractional cap. Rounding its minimum up can needlessly
-                // send all three words back to equal shares and starve a wider initial.
                 const ink = prefixInk ??= doc.createElement('canvas').getContext?.('2d');
                 if (ink) {
-                    const first = (word) => {
-                        if (!word?.textContent) return 0;
+                    measured = true;
+                    floors = [...modelWordNodes, computerWord].map((word, i) => {
+                        if (!word?.textContent || !modelWidths[i]) return 0;
                         const style = win.getComputedStyle(word);
                         ink.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
-                        return ink.measureText(`${Array.from(word.textContent)[0]}…`).width;
-                    };
-                    modelPrefix = Math.ceil(Math.max(...modelWordNodes.map(first)));
-                    computerPrefix = first(computerWord);
+                        const width = ink.measureText(`${Array.from(word.textContent)[0]}…`).width;
+                        return Math.min(modelWidths[i], Math.ceil(width * 64) / 64);  // do not round down below the ink
+                    });
                 }
             }
-            const prefixes = prefixSum(modelPrefix);
+            const headFloors = floors.slice(0, -1);
             const wordBudget = textWidth - excess;
-            const sharesPrefix = wordBudget < prefixes + Math.min(computer, computerPrefix);
-            const computerCap = sharesPrefix ? waterLevel(modelWidths, excess) : Math.min(computer, wordBudget - prefixes);
-            cap = sharesPrefix ? computerCap : waterLevel(modelWords, excess - (computer - computerCap));
+            const sharesPrefix = wordBudget < sum(floors);
+            const computerCap = sharesPrefix ? waterLevel(modelWidths, excess) : Math.min(computer, wordBudget - sum(headFloors));
+            const headCut = excess - (computer - computerCap);
+            if (sharesPrefix) cap = computerCap;
+            else if (measured) {
+                // Share only the space above each prefix. A shared cap on the two full widths
+                // would charge both words for the wider initial; rounding away spare ink must not cut a prefix.
+                const extra = waterLevel(modelWords.map((width, i) => width - headFloors[i]), headCut);
+                cap = headFloors[0] + extra;
+                if (headFloors.length > 1) row.style.setProperty('--capsule-tier-cap', `${headFloors[1] + extra}px`);
+            } else cap = waterLevel(modelWords, headCut);
             if (computer > computerCap) row.style.setProperty('--capsule-computer-cap', `${computerCap}px`);
         }
         row.style.setProperty('--capsule-value-cap', `${cap}px`);
