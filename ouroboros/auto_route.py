@@ -17,7 +17,8 @@ no other. A model judges the request (P5); nothing here matches words, counts th
     An Agent Run brings its own system prompt, tools, files and vendor memory, so it is never a substitute: a source
     the engine does not declare as a raw model source refuses here before anything is sent.
   - Accounts: one the owner pinned stays. Work that leaves Main's model keeps Main's pinned account, recorded on its
-    lead; where a chosen route cannot run on it, Auto chooses nothing. The evaluator keeps the one Light, else Main, is
+    lead; where a chosen route cannot run on it, Auto chooses nothing. Unjudged work follows Main on Main's pin, and its
+    fallbacks keep it too (``keeps_fallback``). The evaluator keeps the one Light, else Main, is
     pinned to on its own source. Only where no pin answers does the engine pick.
   - The choice: ``routine`` or ``complex``, and ``simple`` only where the owner saved a model for it, which the
     evaluator is then told of: only a self-evident request without risk. ``unclear`` takes ``complex``, so doubt never
@@ -336,17 +337,32 @@ def kept_effort(ctx: Any, model: str, effort: str, *, asked: bool = False) -> st
     return applied
 
 
+def _pinned_source(lead: Mapping) -> Tuple[str, str]:
+    """``(engine, source)`` whose pinned account work under ``lead`` keeps, ``("", "")`` for none: a judged lead's own
+    ``account``; an unjudged follow of Main carries none, so Main's live pin (``_role_pin``) is read for it."""
+    from ouroboros.provider_models import claudexor_engine, parse_claudexor_model
+
+    if lead.get("account"):
+        return claudexor_engine(lead["model"], use_local=False), parse_claudexor_model(lead["model"])[0]
+    if lead.get("source") == "main":
+        account, engine, source = _role_pin("main")
+        return (engine, source) if account else ("", "")
+    return "", ""
+
+
 def keeps_fallback(lead: Mapping, model: str, role: str, use_local: bool) -> bool:
     """Whether a fallback row may take over work under a lead Auto wrote: never a priced API, and never another account
-    of the pinned source that the owner did not name on that very row."""
+    of the pinned source (the lead's, or Main's while nothing judged the work) that the owner did not name on that very
+    row."""
     from ouroboros.model_slots import route_binding
-    from ouroboros.provider_models import parse_claudexor_model, provider_for_model
+    from ouroboros.provider_models import claudexor_engine, parse_claudexor_model, provider_for_model
 
     kind = provider_for_model(model, use_local=use_local)
-    if kind != "claudexor" or not lead.get("account"):
-        return kind in ("claudexor", "local")
+    if kind != "claudexor":
+        return kind == "local"
     try:
-        same_source = parse_claudexor_model(model)[0] == parse_claudexor_model(lead["model"])[0]
+        pinned = _pinned_source(lead)
+        same_source = bool(pinned[1]) and (claudexor_engine(model, use_local=False), parse_claudexor_model(model)[0]) == pinned
     except ValueError:
         return False
     return not same_source or bool(route_binding(model, use_local, role)[2])

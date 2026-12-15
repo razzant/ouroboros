@@ -680,6 +680,22 @@ def test_a_pinned_account_is_not_left_by_the_fallback_chain(isolated_runtime):  
     assert chain() == [unnamed, named, other]
 
 
+@pytest.mark.parametrize("main", [ASTRA, "claudexor::claude=claude-opus-5-5"])
+def test_unjudged_work_keeps_mains_pinned_account_in_its_fallbacks(turn, main):
+    """Nothing judged the work, so it follows Main with no account on its lead: Main's live pin is the one kept, and
+    a row of Main's source without its own account would hand the account to the engine."""
+    from ouroboros.loop_routes import fallback_candidates
+
+    unnamed, named, other = "claudexor::codex=gpt-6-luna", "claudexor::codex=gpt-6.1-sol", "claudexor::grok=grok-4.7"
+    save_owner({"OUROBOROS_MODEL": main, "OUROBOROS_MODEL_FALLBACKS": ",".join((unnamed, named, other)),
+                ACCOUNTS: json.dumps({"main": "work", "fallback": ["", "spare", ""]})})
+    done = turn(llm=Evaluator(TimeoutError("late")))
+    assert done.lead == HELD
+    ctx = types.SimpleNamespace(task_metadata=done.task["metadata"], primary_route={"model": main, "role": "main", "use_local": False})
+    chain = [row[0] for row in fallback_candidates(ctx, main, False, "", None)]
+    assert chain == ([named, other] if main == ASTRA else [unnamed, named, other])  # another source keeps its own pick
+
+
 def test_the_chosen_model_on_its_own_account_is_never_its_own_fallback(isolated_runtime):  # noqa: F811
     """The lead's account is part of the acting binding: the same model on the same account is no alternative, on
     another named account it is."""
