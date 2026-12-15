@@ -1499,6 +1499,26 @@ def test_a_missing_input_is_missing_and_a_stage_that_cannot_be_made_is_a_refused
     assert staged["type"] == "file" and staged["stage_file"].read_bytes() == payload and staged["size"] == len(payload)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX sparse allocation")
+def test_a_residual_file_is_staged_sparse_with_its_full_identity(tmp_path):
+    from hashlib import sha256
+
+    source = tmp_path / "source.bin"
+    size = (2 << 20) + 17
+    with source.open("xb") as handle:
+        handle.write(b"first block")
+        handle.truncate(size)
+    if source.stat().st_blocks * 512 >= size // 8:
+        pytest.skip("the test filesystem does not expose sparse allocation")
+    stage = tmp_path / "staged.bin"
+    row = wr.inspect_and_stage_workspace_path(tmp_path, source.name, stage)
+    body = source.read_bytes()
+    assert stage.read_bytes() == body
+    assert stage.stat().st_size == row["size"] == size
+    assert row["sha256"] == sha256(body).hexdigest()
+    assert stage.stat().st_blocks * 512 < size // 8
+
+
 def test_enospc_adopt_deferred(tmp_path, monkeypatch):
     import errno
     import sqlite3

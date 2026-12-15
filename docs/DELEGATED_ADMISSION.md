@@ -198,9 +198,11 @@ unreadable or unavailable file (including a slot a Free moved without settling),
 could mistake a file for a socket. The walk's `InputUnavailable` errors suggest a nonempty `input_files` selection;
 raw I/O errors may report only their cause. Failed staging removes the invocation folder when it can still
 verify ownership. Denied or released entries and admitted `task_drive` sockets are left out.
-On POSIX the staging stream skips zero blocks in the new file so a sparse-capable destination can
-leave them unallocated. Size and SHA-256 cover every logical byte. Other platforms write the same
-bytes with the portable stream.
+On POSIX, fresh local staging and capture streams can leave zero blocks unallocated on sparse-capable
+filesystems. This includes named evidence, residual file staging, local preimages of mapped work files,
+and the loose file fallback for a verified capture when the public source container is damaged.
+Size and SHA-256 cover every logical byte, and the evidence scanner reads the original stream.
+Other platforms write the same bytes with the portable stream.
 A folder no private copy serves (a data-drive subfolder, an
 ignored starting folder) refuses typed, naming `access='readonly'`. A read-only child
 (an explicit `readonly` lowering, Observe, or a Presence ceiling without a

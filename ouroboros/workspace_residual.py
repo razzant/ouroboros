@@ -297,6 +297,7 @@ def inspect_and_stage_workspace_path(
 ) -> Dict[str, Any]:
     """Inspect ``rel`` via held parent descriptor and stage regular files once."""
     from ouroboros import confined_files as cf
+    from ouroboros.artifact_storage import sparse_file_sink
 
     parts = _workspace_rel_parts(rel)
     try:
@@ -318,11 +319,11 @@ def inspect_and_stage_workspace_path(
                 except OSError as exc:  # nothing was created, so nothing is removed
                     raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"workspace path {rel} not staged: {exc}") from exc
                 try:
-                    with os.fdopen(fd, "wb") as dst_open:
+                    with os.fdopen(fd, "wb") as dst_open, sparse_file_sink(dst_open) as output:
                         while block := fh.read(1 << 20):
                             hasher.update(block)
                             size += len(block)
-                            dst_open.write(block)
+                            output.write(block)
                 except Exception as exc:
                     with contextlib.suppress(OSError):
                         stage_path.unlink()  # the partial copy this call created

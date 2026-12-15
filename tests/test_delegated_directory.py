@@ -3,6 +3,7 @@ from collections import Counter
 from copy import deepcopy
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 
 import httpx
@@ -1416,6 +1417,43 @@ def test_an_unchanged_source_file_is_read_in_its_folder_and_the_engine_streams_o
     assert read == [source.resolve()] and not Path(kept["path"]).exists()
     assert (kept["sha256"], kept["size"], kept["immutable"]) == (sha256(body).hexdigest(), len(body), True)
     assert _kept(kept["path"]) == body and Path(raw["path"]).read_bytes() == engine.raw and _left(ctx, held) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX sparse allocation")
+def test_a_verified_local_capture_stays_sparse_when_the_container_is_damaged(tmp_path, monkeypatch):
+    from ouroboros import task_source_store as tss
+
+    ctx, target = context(tmp_path, monkeypatch)
+    body = b"file header" + bytes(1 << 20) + b"middle" + bytes((1 << 20) + 17)
+    source = target / "out.bin"
+    with source.open("xb") as handle:
+        handle.write(b"file header")
+        handle.seek(1 << 20, os.SEEK_CUR)
+        handle.write(b"middle")
+        handle.truncate(len(body))
+    db = tss.container_path_for_task(ctx.drive_root, ctx.task_id)
+    tss.put_source(ctx.drive_root, ctx.task_id, "source_handles/context_checkpoints/old.json", b"{}",
+                   category=tss.CHECKPOINT_CATEGORY, source_id="old")
+    probe = db.parent / "sparse-probe"
+    with probe.open("xb") as handle:
+        handle.truncate(len(body))
+    if probe.stat().st_blocks * 512 >= len(body) // 8:
+        pytest.skip("the destination filesystem does not expose sparse allocation")
+    with db.open("r+b") as handle:
+        handle.write(b"not an SQLite db")
+    damaged = db.read_bytes()
+
+    engine, held = DirectoryEngine(target, body=body), entry(ctx, target, "copy")
+    capture = capture_directory_result(ctx.drive_root, held, engine)
+    assert capture["complete"] is True and engine.streamed == ["final/files/manifest.json"], capture
+    _, kept = capture["file_outputs"]
+    saved = Path(kept["path"])
+    assert saved.read_bytes() == body and kept["sha256"] == sha256(body).hexdigest()
+    assert saved.stat().st_size == kept["size"] == len(body)
+    assert saved.stat().st_blocks * 512 < len(body) // 8
+    assert db.read_bytes() == damaged
+    assert capture_directory_result(ctx.drive_root, held, engine) == capture
+    assert _left(ctx, held) == []
 
 
 @pytest.mark.parametrize("case", ["other_size", "stale_same_size", "replaced", "replaced_by_loop", "escaped", "looped"])

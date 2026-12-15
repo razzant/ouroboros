@@ -249,6 +249,7 @@ def file_output_states(rows, target):
 class PreparedFileOutputs:
     """Temporary verified bytes and exact preimages, owned by the caller's Git lock."""
     def __init__(self, rows, target, temporary, baseline_sha, file_baseline=None):
+        from ouroboros.artifact_storage import sparse_file_sink
         from ouroboros.artifacts import copy_artifact_file, stream_artifact_file
         self.rows, self.target = rows, work_domain.settle(target)
         file_baseline = file_baseline or {}
@@ -269,8 +270,8 @@ class PreparedFileOutputs:
             self.before[relative] = observed
             if observed and observed["kind"] == "file":
                 if work_domain.is_work(target_path):  # the preimage's bytes received from the work, then checked
-                    with (self.temporary / f"{index}.before").open("xb") as sink:
-                        if work_domain.measure(target_path, sink) != {key: observed[key] for key in ("size", "sha256")}:
+                    with (self.temporary / f"{index}.before").open("xb") as sink, sparse_file_sink(sink) as output:
+                        if work_domain.measure(target_path, output) != {key: observed[key] for key in ("size", "sha256")}:
                             raise ValueError(f"file-result target changed while its preimage was read: {relative}")
                 else:
                     copy_artifact_file(target_path, self.temporary / f"{index}.before", expected=observed)

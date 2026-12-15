@@ -361,6 +361,34 @@ def test_patches_and_file_results_stream_to_the_work_domain(env, monkeypatch):
     assert (repo / "big.bin").read_bytes() == payload
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX sparse allocation")
+def test_a_mapped_work_preimage_is_staged_sparse_for_rollback(env, monkeypatch):
+    from ouroboros.workspace_file_outputs import prepare_file_outputs
+
+    _managed(env, monkeypatch)
+    source = env.work / "disk.bin"
+    size = (2 << 20) + 17
+    with source.open("xb") as handle:
+        handle.write(b"first block")
+        handle.truncate(size)
+    source.chmod(0o644)
+    body = source.read_bytes()
+    before = {"kind": "file", "size": size, "sha256": hashlib.sha256(body).hexdigest(), "mode": 0o644}
+    with prepare_file_outputs([{"path": source.name, "before": before, "after": None}], env.work) as prepared:
+        probe = prepared.temporary / "sparse-probe"
+        with probe.open("xb") as handle:
+            handle.truncate(size)
+        if probe.stat().st_blocks * 512 >= size // 8:
+            pytest.skip("the test filesystem does not expose sparse allocation")
+        staged = prepared.temporary / "0.before"
+        assert staged.read_bytes() == body
+        assert staged.stat().st_size == size and staged.stat().st_blocks * 512 < size // 8
+        prepared.apply()
+        assert not source.exists()
+        prepared.rollback()
+    assert source.read_bytes() == body
+
+
 def test_an_unconfirmed_work_domain_end_reaches_its_consumer_and_keeps_its_record(env, monkeypatch):
     """When the container does not confirm a process group ended, a write and a Git read report it
     (``WorkDomainUnsettled``, never ``process_not_started``) with what arrived, and the executor records stay."""

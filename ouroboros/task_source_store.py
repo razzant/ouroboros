@@ -578,7 +578,7 @@ def _put_with_chunks(
     drive_root: Any, task_id: str, norm_rel: str, chunks_factory: Any, *,
     digest: str, size: int, category: str, source_id: str,
     container_path: Any = None,
-    preserve_retired: bool = False, conflict_on_diff: bool = False,
+    preserve_retired: bool = False, conflict_on_diff: bool = False, sparse_loose: bool = False,
 ) -> Dict[str, Any]:
     """Write one source under the container lock; an identical active row is reused without reading it back.
 
@@ -601,7 +601,7 @@ def _put_with_chunks(
         if not _structurally_damaged(exc) or container_path is not None or _child_drive_target(db_path) is not None:
             raise
         return _write_loose(db_path, norm_rel, chunks_factory, exc, digest=digest, size=size, category=category,
-                            source_id=source_id, conflict_on_diff=conflict_on_diff)
+                            source_id=source_id, conflict_on_diff=conflict_on_diff, sparse=sparse_loose)
 
 
 def _structurally_damaged(exc: BaseException) -> bool:
@@ -612,12 +612,14 @@ def _structurally_damaged(exc: BaseException) -> bool:
 
 def _write_loose(
     db_path: pathlib.Path, norm_rel: str, chunks_factory: Any, exc: BaseException, *,
-    digest: str, size: int, category: str, source_id: str, conflict_on_diff: bool,
+    digest: str, size: int, category: str, source_id: str, conflict_on_diff: bool, sparse: bool,
 ) -> Dict[str, Any]:
     """The source as a loose file at ``norm_rel`` in the container's task folder, streamed through the atomic writer
     and verified against ``digest`` and ``size`` before it replaces anything; the reader chain (loose, then container,
     then pack) serves it. A present file with those bytes is kept; a differing one is replaced unless
     ``conflict_on_diff``. Reported once per container per process."""
+    from ouroboros.artifact_storage import sparse_file_sink
+
     target = db_path.parent.parent.joinpath(*norm_rel.split("/"))
     result = {"path": norm_rel, "category": str(category), "source_id": str(source_id), "sha256": digest, "size": size,
               "stored_delta": 0, "container": str(db_path), "loose": True}
@@ -629,7 +631,8 @@ def _write_loose(
 
     def write(temporary: pathlib.Path) -> None:
         hasher, seen = hashlib.sha256(), 0
-        with open(temporary, "wb") as out:
+        sink = sparse_file_sink if sparse else contextlib.nullcontext
+        with open(temporary, "wb") as handle, sink(handle) as out:
             for chunk in chunks_factory():
                 hasher.update(chunk)
                 seen += len(chunk)
@@ -676,13 +679,15 @@ def put_source_file(
     """Stream ``file_path`` into ``sources.sqlite`` in bounded memory.
 
     A caller that already hashed the file passes ``digest`` and ``size`` and the file is read once more, to chunk
-    it (the chunking pass still checks those bytes); otherwise it is hashed here first.
+    it (the chunking pass still checks those bytes); otherwise it is hashed here first. Non-checkpoint file sources
+    use a sparse sink if a damaged public container forces a loose write.
     """
     norm_rel, src = _normalize_rel_path(rel_path), pathlib.Path(file_path)
     if digest is None or size is None:
         digest, size = _file_digest(src)
     return _put_with_chunks(drive_root, task_id, norm_rel, lambda: _iter_chunks(src), digest=digest, size=int(size),
-                            category=category, source_id=source_id, container_path=container_path)
+                            category=category, source_id=source_id, container_path=container_path,
+                            sparse_loose=category != CHECKPOINT_CATEGORY)
 
 
 def put_sources(
