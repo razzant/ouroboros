@@ -70,7 +70,9 @@ def _seed(root, monkeypatch):
              "parent_task_id": "failed-root", "delegation_role": "subagent", "title": "Collect figures"}
     write_task_result(root, "child-1", "running", root_task_id="failed-root", parent_task_id="failed-root",
                       delegation_role="subagent")
-    workers.RUNNING["child-1"] = {"task": child, "started_at": time.time() - 30, "attempt": 1}
+    # A resumed helper: 4 minutes since this clock's origin, the earlier runs' time carried into its execution budget.
+    workers.RUNNING["child-1"] = {"task": {**child, "_execution_consumed_sec": 2 * 3600 - 240},
+                                  "started_at": now - 240, "attempt": 1}
     write_task_result(root, "paused-root", "scheduled", root_task_id="paused-root", chat_id=1)
     workers.PENDING.append({"id": "paused-root", "type": "task", "chat_id": 1, "root_task_id": "paused-root",
                             "title": "Budget-paused draft", "_budget_pause": {"reason": "budget"}})
@@ -173,9 +175,39 @@ def test_activity_outcome_rows_and_their_controls_in_a_real_browser(tmp_path, mo
                     # The queue's own wait outranks the census's generic finalization.
                     expect(row("sleep-root").locator(".chat-live-phase-secondary")).to_have_text("Waiting")
                     expect(row("sleep-root")).to_contain_text("Sleeping until it is woken")
-                    clocks = row("sleep-root").locator(".activity-sub")
-                    expect(clocks).to_contain_text("Elapsed 8 h · Execution budget time 20 min")
-                    assert clocks.evaluate("el => el.scrollWidth <= el.clientWidth")
+                    # Both clocks of the real queue read, each way round, beside the row's Stop… at every width.
+                    expect(row("sleep-root").locator(".activity-sub")).to_contain_text(
+                        "· 8 h elapsed · 20 min counted as execution")
+                    expect(row("child-1").locator(".activity-sub")).to_contain_text(
+                        "· 4 min elapsed · 2 h counted as execution, including earlier runs")
+                    # Each shown number and its unit (a no-break space, #5506) sits on one line, really drawn, inside the
+                    # row and clear of its buttons. A line may still break after a unit; only the pair is held together.
+                    geometry = page.evaluate(r"""(ids) => ids.map((id) => {
+                        const row = document.querySelector(`[data-act="task-control"][data-id="${id}"]`).closest('.activity-row');
+                        const sub = row.querySelector('.activity-sub'), [area, shell] = [sub, row].map((el) => el.getBoundingClientRect());
+                        const buttons = [...row.querySelectorAll('.activity-row-actions button')].map((b) => b.getBoundingClientRect());
+                        const meets = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+                        const pairs = [], walker = document.createTreeWalker(sub, NodeFilter.SHOW_TEXT);
+                        for (let node; (node = walker.nextNode());) for (const m of node.data.matchAll(/\d+\u00a0\p{L}+/gu)) {
+                            const range = document.createRange();
+                            range.setStart(node, m.index); range.setEnd(node, m.index + m[0].length);
+                            const rects = [...range.getClientRects()];
+                            pairs.push({text: m[0], oneLine: new Set(rects.map((r) => Math.round(r.top))).size === 1,
+                                drawn: rects.length > 0 && rects.every((r) => r.width > 0 && r.height > 0),
+                                inside: rects.every((r) => r.left >= area.left - 0.5 && r.right <= area.right + 0.5 && r.bottom <= area.bottom + 0.5),
+                                clear: !rects.some((r) => buttons.some((b) => meets(r, b)))});
+                        }
+                        return {pairs, clipped: sub.scrollWidth > sub.clientWidth || area.right > shell.right + 0.5};
+                    })""", ["sleep-root", "child-1"])
+                    good = {"oneLine": True, "drawn": True, "inside": True, "clear": True}
+                    assert geometry == [
+                        {"pairs": [{"text": "8\xa0h", **good}, {"text": "20\xa0min", **good}], "clipped": False},
+                        {"pairs": [{"text": "4\xa0min", **good}, {"text": "2\xa0h", **good}], "clipped": False},
+                    ], (theme, width, geometry)
+                    if os.environ.get("OUROBOROS_UI_EVIDENCE_DIR"):  # opt-in close frames of the two clock rows
+                        for task_id in ("sleep-root", "child-1"):
+                            row(task_id).screenshot(path=str(evidence / f"activity-clock-{task_id}-{engine}-{theme}-{width}.png"),
+                                                    animations="disabled")
                     # Its own row has no result yet: the child keeps its occupancy word.
                     expect(row("child-1").locator("[data-activity-phase]")).to_have_count(0)
                     expect(row("child-1")).to_contain_text("Working")

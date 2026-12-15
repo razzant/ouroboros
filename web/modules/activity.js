@@ -28,25 +28,11 @@ import { turnConsciousness } from './consciousness_switch.js';
 import { waitForConsciousnessPosition } from './consciousness_api.js';
 import { continuedRunName as runName, verifiedRunTitle } from './task_episodes.js';
 import { patchMarkupRows } from './kept_rows.js';
+import { elapsedWords, queueClockWords } from './activity_clock.js';
 
 const esc = escapeHtml;
 const getJson = (url) => fetchJson(url, { cache: 'no-store' });
 const said = (text) => `<span data-i18n-skip>${esc(text)}</span>`;  // words a row already says in the owner's language
-
-/** How long a task has run, in words (DESIGN §6): «45s», «9 min», «1 h 30 min», from a whole day «3 d 18 h»; never
- * «1700s» or «90 h 28 min». A duration the row does not carry is '' — unknown is never «0s». */
-export function elapsedWords(seconds) {
-    const value = Number(seconds);
-    if (seconds === null || seconds === '' || !Number.isFinite(value)) return '';
-    const total = Math.max(0, Math.round(value));
-    if (total < 60) return `${total}s`;
-    const days = Math.floor(total / 86400), dayHours = Math.floor(total % 86400 / 3600);
-    if (days) return dayHours ? fmt('{days} d {hours} h', { days, hours: dayHours }) : fmt('{n} d', { n: days });
-    const minutes = Math.round(total / 60);
-    if (minutes < 60) return fmt('{n} min', { n: minutes });
-    const hours = Math.floor(minutes / 60), rest = minutes % 60;
-    return rest ? fmt('{hours} h {minutes} min', { hours, minutes: rest }) : fmt('{n} h', { n: hours });
-}
 
 // Census phases that only say the task is still active.
 const ACTIVE_PHASES = new Set(['working', 'thinking', 'finalizing']);
@@ -131,7 +117,7 @@ export function liveActivityRowHtml(a, nowMs = Date.now(), slot = null, resume =
     const names = { direct_chat: 'Direct turn', managed_task: 'Managed task' };
     const started = Number(a.started_at) || 0;
     const spent = started > 0 ? elapsedWords(nowMs / 1000 - started) : '';
-    const elapsed = spent ? ` · ${spent}` : '';
+    const elapsed = spent ? said(` · ${spent}`) : '';
     const truth = work && (tailOnly || PARKED_PHASES.has(a.phase)) ? workRowView(work) : null;
     const late = a.late_work && typeof a.late_work === 'object' ? lateWorkSub(a, a.late_work, truth && work) : null;
     const own = !late && slot ? ownOutcomePhase(tailOnly ? { status: work.outcome } : a) : null;
@@ -541,10 +527,11 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             const queueBehind = numbered && q.attempt < censusAttempt;
             const censusBehind = numbered && censusAttempt < q.attempt;
             const hideQueueFacts = queueBehind || (!censusRow && member?.confirmed === true && !numbered);
+            // Only a recorded start dates the execution budget's clock; a legacy row without one may say its elapsed time.
             const started = Number.isFinite(q.started_at) && q.started_at > 0;
-            const elapsed = kind === 'running' && !hideQueueFacts && Number.isFinite(q.runtime_sec)
-                && (started ? q.runtime_sec >= 0 : q.started_at === undefined && q.runtime_sec > 0) ? elapsedWords(q.runtime_sec) : '';
-            const execution = elapsed && started && Number.isFinite(q.execution_sec) && q.execution_sec >= 0 ? elapsedWords(q.execution_sec) : '';
+            const clocks = kind === 'running' && !hideQueueFacts && Number.isFinite(q.runtime_sec)
+                && (started ? q.runtime_sec >= 0 : q.started_at === undefined && q.runtime_sec > 0)
+                ? queueClockWords(q.runtime_sec, started ? q.execution_sec : null) : '';
             const shown = censusBehind ? null : projected;  // the state the row may say; the controls keep `projected`
             const view = workRowView(shown || { activity: 'unknown', confirmed: false });
             const parked = projected?.activity === 'paused';
@@ -589,7 +576,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             // The held cause is what the owner reads before Resume: it wraps, never ellipsized.
             const html = `<div class="ui-row activity-row${shown?.activity === 'waiting' ? ' activity-held' : ''}"${ownId ? ` data-row-key="${id}"` : ''}>
                 <span class="ui-row-title activity-name"${close ? ` id="${esc(nameId)}"` : ''}${named ? ' data-i18n-authored' : ''}>${label}</span>
-                <span class="ui-row-meta activity-sub">${meta}${projectWait}${elapsed ? said(` · ${fmt('Elapsed {time}', { time: elapsed })}`) : ''}${execution && execution !== elapsed ? said(` · ${fmt('Execution budget time {time}', { time: execution })}`) : ''}</span>
+                <span class="ui-row-meta activity-sub">${meta}${projectWait}${clocks ? said(` · ${clocks}`) : ''}</span>
                 <div class="ui-row-actions activity-row-actions">
                     ${close ? closeButtonHtml(ownId, close, nameId) : ''}${control}
                 </div>

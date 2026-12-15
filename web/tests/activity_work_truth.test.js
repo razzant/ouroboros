@@ -188,24 +188,28 @@ function setDictionary(applyPayload, payload) {
     try { globalThis.document = undefined; applyPayload(payload); } finally { globalThis.document = dom; }
 }
 
-test('Activity translates reported queue clocks and suppresses time without a usable origin', async (t) => {
+test('Activity says one translated duration while the clocks agree, both where they differ, none without an origin', async (t) => {
     const { setup } = await import('./dashboard_dom_fixture.js');
     const { applyPayload, currentPayload } = await import('../modules/i18n.js');
     const previous = currentPayload();
     let activity;
     t.after(() => { try { activity?.destroy(); } finally { setDictionary(applyPayload, previous); } });
     setDictionary(applyPayload, { language: 'ru', entries: {
-        'Elapsed {time}': { text: '{time} elapsed translated' },
-        'Execution budget time {time}': { text: '{time} execution translated' },
-        '{n} min': { text: '{n} minutes translated' },
+        '{elapsed} elapsed · {execution} counted as execution': { text: 'прошло {elapsed} · засчитано как выполнение {execution}' },
+        '{elapsed} elapsed · {execution} counted as execution, including earlier runs': { text: 'прошло {elapsed} · засчитано как выполнение {execution}, с прошлыми запусками' },
+        '{n} min': { text: '{n} мин' }, '{n} h': { text: '{n} ч' }, '{n}s': { text: '{n} с' },
     } });
     const { mount, routes, ws } = setup(t);
     const response = (data) => ({ ok: true, status: 200, json: async () => data });
     const rows = (entries) => Object.entries(entries).map(([id, clocks]) => ({ id, ...clocks, task: { id } }));
     const recorded = { started_at: 1700000000, runtime_sec: 120, execution_sec: 0 };
     routes.set('/api/tasks?queue_only=1', response({ queue: {
-        running: rows({ recorded, legacy: { runtime_sec: 120 }, missing: { started_at: 0, runtime_sec: 0, execution_sec: 600 },
-            invalid: { ...recorded, runtime_sec: null }, justStarted: { ...recorded, runtime_sec: 0 } }),
+        running: rows({ recorded, carried: { ...recorded, runtime_sec: 240, execution_sec: 7200 },
+            same: { ...recorded, runtime_sec: 59.5, execution_sec: 59.496 }, negative: { ...recorded, execution_sec: -1 },
+            legacy: { runtime_sec: 120, execution_sec: 7200 }, missing: { started_at: 0, runtime_sec: 0, execution_sec: 600 },
+            invalid: { ...recorded, runtime_sec: null }, justStarted: { ...recorded, runtime_sec: 0 },
+            // A malformed JSON clock that throws when coerced: absent, never a failed refresh.
+            hostile: { ...recorded, execution_sec: { valueOf: null, toString: null } } }),
         pending: rows({ pending: recorded }),
     } }));
     routes.set('/api/state', response({ bg_consciousness_enabled: false }));
@@ -214,10 +218,16 @@ test('Activity translates reported queue clocks and suppresses time without a us
     activity = initActivity({ mount, ws });
     await activity.refresh();
     const metadata = (id) => mount.querySelector(`[data-row-key="${id}"]`).querySelector('.activity-sub').textContent;
-    assert.match(metadata('recorded'), /2 minutes translated elapsed translated · 0s execution translated/);
-    assert.match(metadata('legacy'), /2 minutes translated elapsed translated$/);
-    assert.match(metadata('justStarted'), /0s elapsed translated$/);
-    for (const id of ['missing', 'invalid', 'pending']) assert.doesNotMatch(metadata(id), /translated/);
+    // Both shown clocks keep their own number and unit together (a no-break space, #5506); the template's own
+    // spaces are untouched.
+    assert.match(metadata('recorded'), / · прошло 2\u00a0мин · засчитано как выполнение 0\u00a0с$/);
+    assert.match(metadata('carried'), / · прошло 4\u00a0мин · засчитано как выполнение 2\u00a0ч, с прошлыми запусками$/);
+    // Equal in words, a negative, malformed or legacy origin-less execution: the bare duration, as before (#4368).
+    for (const [id, words] of [['same', '1 мин'], ['negative', '2 мин'], ['hostile', '2 мин'], ['legacy', '2 мин'], ['justStarted', '0 с']]) {
+        assert.match(metadata(id), new RegExp(` · ${words}$`), id);
+        assert.doesNotMatch(metadata(id), /прошло|выполнение/, id);
+    }
+    for (const id of ['missing', 'invalid', 'pending']) assert.doesNotMatch(metadata(id), /\d|прошло|выполнение/, id);
 });
 
 test('Activity uses only its own numbered wake title, without renaming a neighbour or a Continue', async (t) => {

@@ -1,6 +1,7 @@
 """Activity consumes the real gateway census for direct, queued, warm and helper actors."""
 
 import json
+import re
 import subprocess
 import time
 from types import SimpleNamespace
@@ -14,6 +15,9 @@ from tests._budget_pause_exact_helpers import _install_queue
 from tests._work_projection_shared import state_fields
 from tests.test_direct_model_wait_activity import NODE_BIN, WEB_ROOT
 from tests.test_owner_pause import _live_tree
+
+# Any time a queue row says: a bare duration after a separator, or a named clock.
+_CLOCK = re.compile(r"· \d+(?:s| min| h| d)\b|elapsed|execution")
 
 
 def test_activity_renders_the_real_gateway_members_without_inventing_unknowns(tmp_path, monkeypatch):
@@ -77,10 +81,14 @@ try {
     assert rendered.returncode == 0, rendered.stderr
     rows = json.loads(rendered.stdout)
     assert set(rows) == set(members)
-    # The same real queue read times 10 minutes since the origin and 32 against the execution budget.
-    assert "Elapsed 10 min · Execution budget time 32 min" in rows["warm-sleeper"]["text"]
-    for task in ("warm-author", "child-new", "direct-turn"):
-        assert "Elapsed" not in rows[task]["text"] and "Execution budget time" not in rows[task]["text"]
+    # The same real queue read times 10 minutes since the origin and 32, with the 30 carried, against the execution
+    # budget. Each shown duration keeps its number and unit together (a no-break space, #5506).
+    assert "· 10\xa0min elapsed · 32\xa0min counted as execution, including earlier runs" in rows["warm-sleeper"]["text"]
+    # A row without a recorded start says no time, though its carried execution is 10 minutes; a queued one none.
+    for task in ("warm-author", "child-new"):
+        assert not _CLOCK.search(rows[task]["text"]), rows[task]
+    # A live-only turn keeps its bare duration.
+    assert re.search(r"· \d+s", rows["direct-turn"]["text"]) and "elapsed" not in rows["direct-turn"]["text"], rows["direct-turn"]
     for task, word in {"direct-turn": "Thinking", "root-1": "Working", "child-run": "Working",
                        "child-new": "Queued", "warm-author": "Paused",
                        "warm-sleeper": "Waiting · Sleeping until it is woken"}.items():
@@ -148,35 +156,29 @@ def test_a_census_behind_a_retry_lends_the_running_attempt_none_of_its_words(tmp
     """The census still names attempt 1 of a row the published queue already runs as attempt 2 (an attempt number only
     grows): its words describe the earlier attempt, so the row says Activity unconfirmed beside the running attempt's
     own time. A row whose two reads name one attempt keeps both, and every row keeps its control."""
-    import re
-
     body, queue_body, (census, queued) = _reads_around_a_retry(tmp_path, monkeypatch, census_first=True)
     assert (census["retried"], census["steady"], queued["retried"], queued["steady"]) == (1, 1, 2, 1)
     rows = _rendered_queue_rows(body, queue_body)
     retried, steady = rows["retried"]["text"], rows["steady"]["text"]
-    assert "Working" not in retried and re.search(r"Activity unconfirmed · Elapsed \d+s", retried), retried
-    assert "Working" in steady and re.search(r"Working · Elapsed \d+ min", steady), steady
-    assert "Execution budget time" not in steady, steady  # The two clocks agree at display precision.
+    assert "Working" not in retried and re.search(r"Activity unconfirmed · \d+s", retried), retried
+    # The two clocks agree at display precision: one bare duration.
+    assert "Working" in steady and re.search(r"Working · \d+ min", steady) and "elapsed" not in steady, steady
     assert rows["retried"]["control"] == rows["steady"]["control"]
 
 
 def test_a_queue_behind_a_retry_lends_the_census_words_no_time(tmp_path, monkeypatch):
     """The census already names attempt 2 while the published queue still times attempt 1: the census speaks for the
     current attempt and the queue's time is the earlier one's, so the row keeps the words without that time."""
-    import re
-
     body, queue_body, (census, queued) = _reads_around_a_retry(tmp_path, monkeypatch, census_first=False)
     assert (census["retried"], census["steady"], queued["retried"], queued["steady"]) == (2, 1, 1, 1)
     rows = _rendered_queue_rows(body, queue_body)
     retried, steady = rows["retried"]["text"], rows["steady"]["text"]
-    assert "Working" in retried and "Elapsed" not in retried and "Execution budget time" not in retried, retried
-    assert "Working" in steady and re.search(r"Working · Elapsed \d+ min", steady), steady
+    assert "Working" in retried and not _CLOCK.search(retried), retried
+    assert "Working" in steady and re.search(r"Working · \d+ min", steady), steady
     assert rows["retried"]["control"] == rows["steady"]["control"]
 
 
 def test_activity_joins_a_helpers_phase_and_time_only_for_the_same_attempt(tmp_path, monkeypatch):
-    import re
-
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
     root, kid = 'clock-root', 'clock-helper'
     write_task_result(tmp_path, root, 'running', chat_id=7)
@@ -209,13 +211,13 @@ def test_activity_joins_a_helpers_phase_and_time_only_for_the_same_attempt(tmp_p
         return _rendered_queue_rows(census, queue_body)[kid]['text']
 
     old_phase = row(old, new_queue)
-    assert 'Sleeping' not in old_phase and re.search(r'Activity unconfirmed · Elapsed \d+s', old_phase), old_phase
-    old_clock = row(new, old_queue)
-    assert 'Sleeping' in old_clock and 'Elapsed' not in old_clock and 'Execution budget time' not in old_clock, old_clock
+    assert 'Sleeping' not in old_phase and re.search(r'Activity unconfirmed · \d+s', old_phase), old_phase
+    old_clock = row(new, old_queue)  # the earlier attempt's 25 minutes
+    assert 'Sleeping' in old_clock and not _CLOCK.search(old_clock), old_clock
     matched = row(new, new_queue)
-    assert 'Sleeping' in matched and re.search(r'· Elapsed \d+s', matched), matched
+    assert 'Sleeping' in matched and re.search(r'· \d+s', matched), matched
     unknown_clock = row(unstamped, old_queue)
-    assert 'Sleeping' in unknown_clock and 'Elapsed' not in unknown_clock and 'Execution budget time' not in unknown_clock, unknown_clock
+    assert 'Sleeping' in unknown_clock and not _CLOCK.search(unknown_clock), unknown_clock
 
 
 def test_activity_background_lists_the_gateways_kept_services_and_stops_one_by_its_launch(tmp_path):
