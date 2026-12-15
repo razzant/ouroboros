@@ -3,7 +3,8 @@
  *  Simple is no third tier and is not sent). Off until the owner turns it on; a model the owner chooses comes first,
  *  and turning it off returns Main to its own model with the routes kept. The whole page is one setting,
  *  `OUROBOROS_AUTO_ROUTE` (`autoRouteOf`): the switch writes it at once, the routes have their own Save, and each
- *  write sends the whole value on a fresh read under its token, so neither undoes the other. The routes are the shared
+ *  write sends the whole value on a fresh read under its token, so neither undoes the other; a Save marks saved only the
+ *  edits it sent, and one made while it was in flight stays as typed. The routes are the shared
  *  model pickers, one per route, offering this computer's subscription sources alone and, for the Evaluator, the API
  *  keys that can send with their own models (autoKeySource), as the server accepts; the setting holds a route alone, so no
  *  account, window or tier is offered here. A saved route is never replaced by the page. */
@@ -83,31 +84,43 @@ function mountAutoRoute(container, { path, ctx }) {
     const discard = container.querySelector('[data-editor-discard]');
     const say = (words) => setResult(container.querySelector('[data-editor-result]'), words);
     const touched = new Set();  // the pickers holding unsaved edits
-    let asRead = null;  // the value as read when the typing began: a Save writes only the routes changed from it
+    const edits = new Map();  // each picker's count of edits: a Save clears only the ones it sent and nothing typed since
+    // Each route as read before its edit began (an untouched one follows every read): a Save writes only the routes changed from it.
+    let asRead = null;
     let shown = null;  // the settings the pickers were last drawn from, their keys included
     // Each picker is one role that must hold a model (`main`): it follows no other role and has no Local box here.
     const pickers = AUTO_ROUTE_FIELDS.map((field) => [field, createModelRolesEditor({ hostId: `${hostId}-${field}`, showContext: false, accounts: false, autoSources: field,
         supportsScopes: (doc) => doc._meta?.setup_contract?.scopedModelCatalogs === true,
-        onChange: () => { touched.add(field); discard.hidden = false; say({}); } })]);
+        onChange: () => { touched.add(field); edits.set(field, (edits.get(field) || 0) + 1); discard.hidden = false; say({}); } })]);
     const drawn = () => Object.fromEntries(pickers.map(([field, editor]) => [field, editor.collect()[field] || '']));
     const typing = () => touched.size && container.contains(globalThis.document?.activeElement);
-    const read = async () => {
+    // A picker the owner is in is never redrawn under them, edited or not: its value is sent only once edited.
+    const focusedIn = (field) => { const at = globalThis.document?.activeElement;
+        return Boolean(at && globalThis.document?.getElementById?.(`${hostId}-${field}`)?.contains?.(at)); };
+    const read = async ({ discarding = false } = {}) => {
         let settings;
         try { settings = await ctx.readSettings(); } catch { return; }  // the page keeps what it shows
-        if (typing()) return;
+        const busy = typing();  // the pickers holding edits stay exactly as they are while the owner types; the rest follow
+        // Not redrawn now: an edited picker while the owner types, and the one the owner is in. Each keeps the baseline
+        // it shows, so an edit made there is measured from what the owner saw.
+        const held = (field) => !discarding && (focusedIn(field) || (busy && touched.has(field)));  // Discard redraws all
         shown = settings;
-        if (!touched.size) { asRead = autoRouteOf(settings); discard.hidden = true; }
-        // Main's own choices say nothing of these routes. Unsaved routes stay as typed; the sources around them follow the read.
+        const kept = AUTO_ROUTE_FIELDS.filter((field) => (touched.has(field) || held(field)) && asRead && field in asRead);
+        asRead = { ...autoRouteOf(settings), ...Object.fromEntries(kept.map((field) => [field, asRead[field]])) };
+        if (!touched.size) discard.hidden = true;
+        const typed = touched.size ? drawn() : {};
+        // Main's own choices say nothing of these routes. Unsaved routes stay as typed; the others and the sources around them follow the read.
         const document = { ...settings, [MODEL_ACCOUNTS_KEY]: {}, [MODEL_CONTEXT_KEY]: {}, [MODEL_PROCESSING_PREFERENCES_KEY]: {}, USE_LOCAL_MAIN: false,
-            _meta: { ...settings._meta, main_connection_choice: [] }, ...(touched.size ? drawn() : asRead) };
+            _meta: { ...settings._meta, main_connection_choice: [] }, ...asRead, ...Object.fromEntries([...touched].map((field) => [field, typed[field]])) };
         for (const [field, editor] of pickers) {
-            if (touched.has(field) && !document[field]) continue;  // a source chosen, its model not yet: a route cannot say it
+            if (held(field) || (touched.has(field) && !document[field])) continue;  // also a source chosen, its model not yet
             editor.load(document, { providerProfiles: settings._meta?.setup_contract?.providerProfiles || {},
                 modelSlots: [{ slot: 'main', settingKey: field, inputId: `${hostId}-${field}-model`, ...ROLES[field] }] });
         }
     };
     const save = async (button) => {
         const draft = asRead && drawn();
+        const sent = new Map([...touched].map((field) => [field, edits.get(field)]));  // the edits this Save carries
         // An empty Simple is no third tier, not a missing model: it is neither checked nor marked.
         const checked = pickers.filter(([field]) => !optional(field) || draft?.[field]);
         checked.forEach(([, editor]) => editor.noteSaveAttempt());
@@ -116,24 +129,37 @@ function mountAutoRoute(container, { path, ctx }) {
             draft[field] === asRead[field] ? routeRefusal(field, draft[field]) : routeRefusal(field, draft[field], shown, editor)]).find(Boolean);
         if (wrong) { say({ text: wrong, tone: 'danger' }); return; }
         setButtonBusy(button, true);
-        let outcome;
+        let outcome, fresh = null;
+        const base = asRead;
+        // Only an edit is sent: a picker no edit holds is never written, whatever it still shows.
+        const changed = AUTO_ROUTE_FIELDS.filter((field) => touched.has(field) && draft[field] !== base[field]);
         try {
-            const fresh = await ctx.readSettings();
+            fresh = await ctx.readSettings();
             const now = autoRouteOf(fresh);
-            const changed = AUTO_ROUTE_FIELDS.filter((field) => draft[field] !== asRead[field]);
             const next = { ...now, ...Object.fromEntries(changed.map((field) => [field, draft[field]])) };
-            const state = changed.some((field) => now[field] !== asRead[field] && now[field] !== draft[field]) ? 'changed_elsewhere'
+            const state = changed.some((field) => now[field] !== base[field] && now[field] !== draft[field]) ? 'changed_elsewhere'
                 : AUTO_ROUTE_FIELDS.every((field) => next[field] === now[field]) ? 'unchanged' : '';
             outcome = state ? { ...refused(''), state } : await commitSetting(ROUTES_ROW, next, { ifUnchanged: tokenOf(fresh), ask: ctx.ask });
         } catch (error) { outcome = refused(error?.message || String(error)); }
-        if (landed(outcome) || ['changed_elsewhere', 'unchanged'].includes(outcome.state)) { touched.clear(); await read(); }
+        if (landed(outcome) || ['changed_elsewhere', 'unchanged'].includes(outcome.state)) {
+            // A route edited while this Save was in flight stays as typed and unsaved, measured from what was saved.
+            if (landed(outcome)) asRead = { ...asRead, ...Object.fromEntries(changed.map((field) => [field, draft[field]])) };
+            sent.forEach((count, field) => { if (edits.get(field) === count) touched.delete(field); });
+            // One typed after this Save met another device's change, up to the end of the read below, is measured from the
+            // document that conflict was read as (the write's own read after a refusal, else this Save's): any change
+            // elsewhere after it is still one.
+            const seen = landed(outcome) ? null : autoRouteOf(outcome.read || fresh);
+            await read();
+            if (seen) asRead = { ...asRead, ...Object.fromEntries([...touched].map((field) => [field, seen[field]])) };
+        }
         setButtonBusy(button, false);
-        say(saveWords(outcome));
+        const words = saveWords(outcome);
+        say(landed(outcome) && touched.size ? { ...words, text: `${words.text}. A change made while saving is not saved yet.` } : words);
     };
     const onClick = (event) => {
         const hit = (selector) => event.target.closest?.(selector);
         if (hit('[data-editor-save]')) void save(hit('[data-editor-save]'));
-        else if (hit('[data-editor-discard]')) { touched.clear(); say({}); void read(); }
+        else if (hit('[data-editor-discard]')) { touched.clear(); say({}); void read({ discarding: true }); }
     };
     const refresh = (options) => pickers.forEach(([, editor]) => { void editor.refreshCatalogs(options); });
     const accountCatalog = watchAccountModelCatalog(({ firstConfirmation }) => refresh({ subscriptionsOnly: true, joinPending: firstConfirmation }));

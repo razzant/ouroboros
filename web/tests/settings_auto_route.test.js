@@ -174,6 +174,175 @@ test('a route changed elsewhere is kept when untouched here, and never overwritt
     assert.equal(page.models()[2].getAttribute('value'), 'gpt-theirs');
 });
 
+test('a route edited while Save is in flight stays as typed and unsaved, and the next Save sends it', async (t) => {
+    const page = await open(t, SAVED);
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    page.server.answers.push(async () => {
+        await held;
+        page.server.elsewhere(page.server.posts.at(-1).settings[KEY]);
+        return response({ status: 'saved', changes: { [KEY]: { withheld: 'structure', token: `${KEY}@${page.server.version}` } } });
+    });
+    await page.type(2, 'claudexor::codex=gpt-next');
+    await page.press('[data-editor-save]');
+    await page.type(3, 'claudexor::codex=gpt-other');  // while the routine's write is unanswered
+    release();
+    await settle();
+    assert.deepEqual(page.server.value, { ...SAVED, routine: 'claudexor::codex=gpt-next' });
+    assert.equal(page.handle.unsaved(), true, 'the later edit was not sent, so it is not called saved');
+    assert.match(page.said(), /^Saved.*A change made while saving is not saved yet\.$/);
+    await page.press('[data-editor-save]');
+    assert.deepEqual(page.server.value, { ...SAVED, routine: 'claudexor::codex=gpt-next', complex: 'claudexor::codex=gpt-other' });
+    assert.equal(page.handle.unsaved(), false);
+});
+
+test('a picker the owner is in is not redrawn under them when a Save lands', async (t) => {
+    const page = await open(t, SAVED);
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    page.server.answers.push(async () => {
+        await held;
+        page.server.elsewhere(page.server.posts.at(-1).settings[KEY]);
+        return response({ status: 'saved', changes: { [KEY]: { withheld: 'structure', token: `${KEY}@${page.server.version}` } } });
+    });
+    await page.type(2, 'claudexor::codex=gpt-next');
+    await page.press('[data-editor-save]');
+    await page.type(3, 'claudexor::codex=gpt-other');
+    const evaluator = page.models()[0];
+    evaluator.focus();  // an untouched picker, being read or tabbed through
+    release();
+    await settle();
+    assert.equal(page.models()[0], evaluator, 'the same field, still in place');
+    globalThis.document.activeElement = null;
+    await page.press('[data-editor-save]');
+    assert.deepEqual(page.server.value, { ...SAVED, routine: 'claudexor::codex=gpt-next', complex: 'claudexor::codex=gpt-other' });
+});
+
+test('a picker the owner was in keeps the value it showed as its baseline, so a change elsewhere is not overwritten from it', async (t) => {
+    const page = await open(t, SAVED);
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    page.server.answers.push(async () => {
+        await held;
+        page.server.elsewhere({ ...SAVED, routine: 'claudexor::codex=gpt-theirs', complex: 'claudexor::codex=gpt-third' });
+        return response({ saved: false, code: 'settings_changed_elsewhere', error: `${KEY} changed` }, 409);
+    });
+    await page.type(2, 'claudexor::codex=gpt-next');
+    await page.press('[data-editor-save]');
+    page.models()[3].focus();  // Complex, untouched, still shows gpt-astra
+    release();
+    await settle();
+    globalThis.document.activeElement = null;
+    await page.type(3, 'claudexor::codex=gpt-astra');  // edited back to the value it showed
+    const sent = page.server.posts.length;
+    await page.press('[data-editor-save]');
+    assert.equal(page.server.posts.length, sent, 'nothing is written over the other device’s Complex');
+    assert.deepEqual(page.server.value, { ...SAVED, routine: 'claudexor::codex=gpt-theirs', complex: 'claudexor::codex=gpt-third' });
+});
+
+/** Hold the `nth` settings read (0: the next one) after the next write is answered, until the returned release. */
+function holdRead(page, nth) {
+    const route = page.routes.get('/api/settings');
+    let release, posted = false, reads = 0;
+    const held = new Promise((resolve) => { release = resolve; });
+    page.routes.set('/api/settings', async (url, init = {}) => {
+        if (init.method === 'POST') { const answer = await route(url, init); posted = true; return answer; }
+        if ((posted || nth < 0) && reads++ === Math.max(nth, 0)) { page.routes.set('/api/settings', route); await held; }
+        return route(url, init);
+    });
+    return release;
+}
+
+test('an edit made while a conflict is read back is measured from that conflict, and the next Save sends it', async (t) => {
+    const page = await open(t, SAVED);
+    page.server.answers.push(() => {
+        page.server.elsewhere({ ...SAVED, routine: 'claudexor::codex=gpt-theirs' });
+        return response({ saved: false, code: 'settings_changed_elsewhere', error: `${KEY} changed` }, 409);
+    });
+    await page.type(2, 'claudexor::codex=gpt-next');
+    const release = holdRead(page, 1);  // the write's own read after the 409 answers; the page's read after it is held
+    await page.press('[data-editor-save]');
+    await page.type(2, 'claudexor::codex=gpt-other');
+    release();
+    await settle();
+    assert.equal(page.handle.unsaved(), true);
+    await page.press('[data-editor-save]');
+    assert.deepEqual(page.server.value, { ...SAVED, routine: 'claudexor::codex=gpt-other' });
+    assert.equal(page.handle.unsaved(), false);
+});
+
+test('Discard puts the saved route back even in the picker the owner returned to', async (t) => {
+    const page = await open(t, SAVED);
+    await page.type(2, 'claudexor::codex=gpt-next');
+    const release = holdRead(page, -1);  // Discard's own read
+    await page.press('[data-editor-discard]');
+    page.models()[2].focus();
+    release();
+    await settle();
+    globalThis.document.activeElement = null;
+    assert.equal(page.models()[2].getAttribute('value'), 'gpt-sol');
+    assert.equal(page.handle.unsaved(), false);
+});
+
+async function conflictedWhileTyping(t) {  // Routine saved as gpt-next meets gpt-theirs; gpt-other was typed meanwhile
+    const page = await open(t, SAVED);
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    page.server.answers.push(async () => {
+        await held;
+        page.server.elsewhere({ ...SAVED, routine: 'claudexor::codex=gpt-theirs' });
+        return response({ saved: false, code: 'settings_changed_elsewhere', error: `${KEY} changed` }, 409);
+    });
+    await page.type(2, 'claudexor::codex=gpt-next');
+    await page.press('[data-editor-save]');
+    await page.type(2, 'claudexor::codex=gpt-other');  // typed after the first value was sent
+    release();
+    await settle();
+    assert.equal(page.said(), 'Changed on another device. This is the current value.');
+    assert.equal(page.handle.unsaved(), true, 'the later edit is kept, not replaced by the other device’s value');
+    return page;
+}
+
+test('a route edited again while its Save meets another device’s change stays as typed, and the next Save sends it', async (t) => {
+    const page = await conflictedWhileTyping(t);
+    await page.press('[data-editor-save]');
+    assert.deepEqual(page.server.value, { ...SAVED, routine: 'claudexor::codex=gpt-other' }, 'sent, measured from the value then stored');
+    assert.equal(page.handle.unsaved(), false);
+});
+
+test('that later edit still never overwrites a change made elsewhere after the conflict was read', async (t) => {
+    const page = await conflictedWhileTyping(t);
+    page.server.elsewhere({ ...SAVED, routine: 'claudexor::codex=gpt-third' });
+    const sent = page.server.posts.length;
+    await page.press('[data-editor-save]');
+    assert.equal(page.server.posts.length, sent, 'nothing is sent over it');
+    assert.deepEqual(page.server.value, { ...SAVED, routine: 'claudexor::codex=gpt-third' });
+    assert.equal(page.said(), 'Changed on another device. This is the current value.');
+});
+
+test('an edit in another picker, still focused when a Save meets a conflict, is kept and is all the next Save sends', async (t) => {
+    const page = await open(t, SAVED);
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    page.server.answers.push(async () => {
+        await held;
+        page.server.elsewhere({ ...SAVED, routine: 'claudexor::codex=gpt-theirs' });
+        return response({ saved: false, code: 'settings_changed_elsewhere', error: `${KEY} changed` }, 409);
+    });
+    await page.type(2, 'claudexor::codex=gpt-next');
+    await page.press('[data-editor-save]');
+    await page.type(3, 'claudexor::codex=gpt-other');
+    page.models()[3].focus();  // the owner is still typing there when the conflict comes back
+    release();
+    await settle();
+    assert.equal(page.handle.unsaved(), true);
+    globalThis.document.activeElement = null;
+    await page.press('[data-editor-save]');
+    assert.deepEqual(page.server.value, { ...SAVED, routine: 'claudexor::codex=gpt-theirs', complex: 'claudexor::codex=gpt-other' },
+        'the Routine the conflict gave up is not sent again; the other device’s value stays');
+    assert.equal(page.handle.unsaved(), false);
+});
+
 test('the server’s refusals are said: a stale token, and a server that does not write this setting', async (t) => {
     const page = await open(t, SAVED);
     page.server.answers.push(() => { page.server.elsewhere({ ...SAVED }); return response({ saved: false, code: 'settings_changed_elsewhere', error: 'changed' }, 409); });
