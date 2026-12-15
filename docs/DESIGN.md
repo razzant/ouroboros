@@ -378,8 +378,10 @@ wakes that hit Total budget or the 24 h consciousness allowance end cleanly as `
 observation window for the next scheduled wake once budget or allowance returns); if a pre-upgrade or per-task-cap wake
 is held on a budget card, that card names it with its door, no control, since raising the budget alone resumes nothing
 and Resume and Stop now stay on its card and block. Activity names a
-work whole in primary ink above its facts; a duration reads in seconds below a minute, then minutes or hours; a
-missing one is absent, never `0s`. A narrow temporary-space tray puts a qualified size under its group's name. A widget
+work whole in primary ink above its facts; a duration reads in seconds below a minute, then minutes, hours or days;
+missing time is absent, never `0s`. A running queue row shows elapsed time alone unless counted execution reads
+differently. Then it names both, noting earlier runs only when execution reads longer.
+A narrow temporary-space tray puts a qualified size under its group's name. A widget
 card's ⋯ menu and move handle are one quiet pair at its head's end; lifecycle controls wrap below. Costs shows a
 placed widget whole and a chosen room's daily spend (owner 2026-11-22), the pair a door to Widgets, content the
 author's, order the owner's.

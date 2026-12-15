@@ -30,6 +30,7 @@ pytestmark = [pytest.mark.ui_browser]
 WEB = Path(__file__).resolve().parents[1] / "web"
 HTML = """<!doctype html><html lang="en" class="ouro-ui"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="/theme.js"></script>
 <link rel="stylesheet" href="/ui.css"><link rel="stylesheet" href="/style.css">
 <link rel="stylesheet" href="/model_wait.css"></head><body>
 <div class="dashboard-shell"><div class="dashboard-panels">
@@ -70,7 +71,7 @@ def _seed(root, monkeypatch):
              "parent_task_id": "failed-root", "delegation_role": "subagent", "title": "Collect figures"}
     write_task_result(root, "child-1", "running", root_task_id="failed-root", parent_task_id="failed-root",
                       delegation_role="subagent")
-    # A resumed helper: 4 minutes since this clock's origin, the earlier runs' time carried into its execution budget.
+    # A resumed helper: 4 minutes since this clock's origin, the earlier runs' time carried into its execution clock.
     workers.RUNNING["child-1"] = {"task": {**child, "_execution_consumed_sec": 2 * 3600 - 240},
                                   "started_at": now - 240, "attempt": 1}
     write_task_result(root, "paused-root", "scheduled", root_task_id="paused-root", chat_id=1)
@@ -239,6 +240,179 @@ def test_activity_outcome_rows_and_their_controls_in_a_real_browser(tmp_path, mo
                     assert colours["stop"] == "btn btn-sm btn-default", colours
                     assert colours["overflow"] <= 0, colours
                     page.close()
+
+                # A phone under a finger, the helper's Stop… beside its words (390) and under them (360): the same menu
+                # stays just below it while a repaint re-words the row short → long → short (its carried time added,
+                # then dropped), with Hurry up still focused inside it. Tall, so no scroll moves anything; the seed's
+                # carried time is restored for everything after.
+                carried = workers.RUNNING["child-1"]["task"]["_execution_consumed_sec"]
+
+                def child_clock(consumed):
+                    workers.RUNNING["child-1"]["task"]["_execution_consumed_sec"] = consumed
+                    assert queue_store.persist_queue_snapshot("helper clock re-worded")
+
+                fit_js = """() => {
+                    const menus = [...document.querySelectorAll('.task-control-menu')], menu = menus[0];
+                    const trigger = document.querySelector('[data-act="task-control"][data-id="child-1"]');
+                    const sub = trigger.closest('.activity-row').querySelector(':scope > .activity-sub');
+                    const [m, t, w] = [menu, trigger, sub].map((el) => el.getBoundingClientRect());
+                    const focus = document.activeElement;
+                    const items = [...menu.querySelectorAll('.task-control-item')].map((item) => {
+                        const r = item.getBoundingClientRect();
+                        return item.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+                    });
+                    return {same: menus.length === 1 && menu.__menu === true && trigger.__anchor === true
+                                && trigger.getAttribute('aria-expanded') === 'true',
+                            focus: focus.__focus === true && menu.contains(focus) && focus.dataset.taskControl === 'hurry',
+                            // just below Stop…: MENU_GAP 4 with its top rounded to a whole pixel
+                            gap: m.top - t.bottom >= 3 && m.top - t.bottom <= 5, items: items.every(Boolean),
+                            inside: m.left >= 7.5 && m.right <= innerWidth - 7.5 && m.bottom <= innerHeight - 7.5,
+                            place: t.left >= w.right - 0.5 && t.top < w.bottom ? 'beside'
+                                : t.top >= w.bottom - 0.5 ? 'stacked' : 'other',
+                            top: t.top, rawGap: m.top - t.bottom};
+                }"""
+                try:
+                    for width, place in ((390, "beside"), (360, "stacked")):
+                        child_clock(0)  # the short words first: "· 4 min"
+                        page = browser.new_page(viewport={"width": width, "height": 1600}, color_scheme="dark",
+                                                has_touch=True, is_mobile=True)
+                        try:
+                            errors = []
+                            page.on("pageerror", lambda exc: errors.append(str(exc)))
+                            page.route("**/api/**", api)
+                            page.goto(f"{url}?theme=dark")
+                            page.wait_for_function("window.ready === true")
+                            # Where the engine emulates the finger, theme.js says so as the shell does (it sizes the row).
+                            coarse = page.evaluate("() => document.documentElement.dataset.pointer")
+                            menu = page.locator("body > .task-control-menu")
+                            trigger = page.locator('[data-act="task-control"][data-id="child-1"]')
+                            trigger.tap()
+                            expect(menu).to_be_visible()
+                            labels = menu.locator("[data-task-control]").all_text_contents()
+                            menu.locator('[data-task-control="hurry"]').focus()
+                            page.evaluate("() => { document.activeElement.__focus = true;"
+                                          " document.querySelector('body > .task-control-menu').__menu = true; }")
+                            trigger.evaluate("(node) => { node.__anchor = true; }")
+                            first = None
+                            for step, consumed in (("short", None), ("long", carried), ("short again", 0)):
+                                if consumed is not None:
+                                    child_clock(consumed)
+                                    page.evaluate("() => window.activity.refresh()")
+                                fit = page.evaluate(fit_js)
+                                top, raw = fit.pop("top"), fit.pop("rawGap")
+                                first = top if first is None else first
+                                where = (engine, width, coarse, step, raw, fit)
+                                assert fit == {"same": True, "focus": True, "gap": True, "items": True, "inside": True,
+                                               "place": place}, where
+                                assert menu.locator("[data-task-control]").all_text_contents() == labels, where
+                                if step == "long":  # the longer words moved this Stop… down, under the menu's old place
+                                    assert top - first > 1, (where, top - first)
+                                elif step == "short again":  # and back
+                                    assert abs(top - first) < 0.5, (where, top - first)
+                            page.screenshot(path=str(evidence / f"activity-menu-refit-{engine}-{width}.png"))
+                            assert posts == [] and errors == [], (posts, errors)
+                        finally:
+                            page.close()
+
+                    # The same phone row under a mouse held on Hurry up while a repaint moves Stop… (#5506): the menu
+                    # stays where it was pressed until that pointer's release, so nothing is sent before it, another
+                    # pointer's pointerup does not let it go, and the browser's own click lands on the item pressed and
+                    # sends it once; a press dragged out of the menu sends nothing, and the menu then follows Stop….
+                    # A right-button press holds nothing. A failed read's sentence above the rows, and its clearing,
+                    # place it again too.
+                    child_clock(0)
+                    page = browser.new_page(viewport={"width": 390, "height": 1600}, color_scheme="dark")
+                    try:
+                        errors = []
+                        page.on("pageerror", lambda exc: errors.append(str(exc)))
+                        page.route("**/api/**", api)
+                        page.goto(f"{url}?theme=dark")
+                        page.wait_for_function("window.ready === true")
+                        menu = page.locator("body > .task-control-menu")
+                        trigger = page.locator('[data-act="task-control"][data-id="child-1"]')
+                        status = page.locator('[data-activity-section="queue"] .activity-read-status')
+
+                        def rect(locator):
+                            return locator.evaluate("(el) => { const r = el.getBoundingClientRect();"
+                                                    " return {top: r.top, bottom: r.bottom, left: r.left, right: r.right}; }")
+
+                        def beside(step):  # just below Stop…: MENU_GAP 4 with its top rounded to a whole pixel
+                            m, t = rect(menu), rect(trigger)
+                            assert 3 <= m["top"] - t["bottom"] <= 5, (engine, step, m, t)
+
+                        def hurry_point():
+                            item = rect(menu.locator('[data-task-control="hurry"]'))
+                            return (item["left"] + item["right"]) / 2, (item["top"] + item["bottom"]) / 2
+
+                        def repaint(consumed):
+                            was = rect(trigger)
+                            child_clock(consumed)
+                            page.evaluate("() => window.activity.refresh()")
+                            moved = rect(trigger)["top"] - was["top"]
+                            assert abs(moved) > 2, (engine, consumed, moved)  # the repaint did move Stop…
+
+                        def press_while_repaint(consumed):
+                            point = hurry_point()
+                            held = rect(menu)
+                            page.mouse.move(*point)
+                            page.mouse.down()
+                            page.evaluate("() => document.dispatchEvent(new PointerEvent('pointerup',"
+                                          " {pointerId: 9999, isPrimary: true, button: 0, bubbles: true}))")
+                            repaint(consumed)
+                            now = rect(menu)
+                            assert all(abs(now[k] - held[k]) < 0.5 for k in now), (engine, "moved under the press", held, now)
+                            assert posts == [], (engine, "sent before the release", posts)
+                            return point
+
+                        trigger.click()
+                        expect(menu).to_be_visible()
+                        beside("opened")
+                        page.mouse.move(*hurry_point())
+                        page.mouse.down(button="right")
+                        repaint(carried)  # long words: Stop… goes down, and the menu with it at once
+                        beside("right button held")
+                        page.mouse.up(button="right")
+                        expect(menu).to_be_visible()
+                        press_while_repaint(0)  # short words: Stop… comes back up
+                        page.mouse.move(195, 4)
+                        page.mouse.up()
+                        page.wait_for_function("""() => {
+                            const m = document.querySelector('body > .task-control-menu')?.getBoundingClientRect();
+                            const t = document.querySelector('[data-act="task-control"][data-id="child-1"]')
+                                ?.getBoundingClientRect();
+                            return Boolean(m && t) && m.top - t.bottom >= 3 && m.top - t.bottom <= 5;
+                        }""", timeout=5000)
+                        expect(menu).to_be_visible()
+                        beside("released outside")
+                        assert posts == [], posts
+                        point = press_while_repaint(carried)  # long words again: Stop… goes down
+                        # The acknowledged action makes one fresh queue read. Wait for it rather than a guessed delay.
+                        with page.expect_response(lambda response: response.url.endswith("/api/tasks?queue_only=1")):
+                            page.mouse.up()
+                        expect(menu).to_have_count(0)
+                        expect(page.locator('[data-activity-section="queue"]')).not_to_have_attribute("aria-busy", "true")
+                        assert [post["path"] for post in posts] == ["tasks/child-1/hurry"], (engine, point, posts)
+
+                        trigger.click()
+                        expect(menu).to_be_visible()
+                        reads["queue"] = "failed"
+                        page.evaluate("() => window.activity.refresh()")
+                        expect(status).to_contain_text("Could not refresh")
+                        expect(menu).to_be_visible()
+                        beside("failed read said")
+                        reads["queue"] = "ok"
+                        page.evaluate("() => window.activity.refresh()")
+                        expect(status).to_have_text("")
+                        expect(menu).to_be_visible()
+                        beside("recovered")
+                        page.screenshot(path=str(evidence / f"activity-menu-press-{engine}-390.png"))
+                        assert errors == [], errors
+                    finally:
+                        reads["queue"] = "ok"
+                        posts.clear()
+                        page.close()
+                finally:
+                    child_clock(carried)
 
                 page = browser.new_page(viewport={"width": 1200, "height": 620})
                 errors = []

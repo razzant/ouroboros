@@ -723,6 +723,7 @@ def test_s3_activity_tab_dropdown_parity_and_no_chat_hurry(direct_server_with_da
                     assert row_btn.evaluate("(node) => node.__s3Anchor === true"), "the refresh replaced the work's row"
                     assert row_btn.get_attribute("aria-expanded") == "true"
                     assert menu.is_visible() and _menu_labels(menu) == EXPECTED_ACTIONS
+                    _assert_menu_geometry(_menu_metrics(page, menu, row_btn), placement="below")  # still clear of Stop…
                     assert page.evaluate("() => document.activeElement?.__s3Focus === true"), "the refresh moved focus"
                     assert page.evaluate("() => window.__s3Calls.length") == 0
 

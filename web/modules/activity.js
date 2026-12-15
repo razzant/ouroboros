@@ -16,7 +16,7 @@ import {
 import { censusTaskFacts, censusTaskPhase, paintTaskPhase } from './task_phase_chip.js';
 import {
     ACTION_HURRY, ACTION_RESUME, ACTION_STOP_NOW, closeExpiredAction, closeExpiredOffer, deadlineExpiredWord,
-    heldWorkFacts, hurryTaskAction, isRootTaskRow, openTaskControlMenu, requestStop, resumeTaskAction,
+    heldWorkFacts, hurryTaskAction, isRootTaskRow, openTaskControlMenu, refitTaskControlMenu, requestStop, resumeTaskAction,
     taskControlActions, taskControlBusy, taskControlTriggerLabel,
 } from './task_control_menu.js';
 import { markView, statusMarkHtml } from './status_mark.js';
@@ -527,7 +527,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             const queueBehind = numbered && q.attempt < censusAttempt;
             const censusBehind = numbered && censusAttempt < q.attempt;
             const hideQueueFacts = queueBehind || (!censusRow && member?.confirmed === true && !numbered);
-            // Only a recorded start dates the execution budget's clock; a legacy row without one may say its elapsed time.
+            // Only a recorded start dates the execution clock; a legacy row without one may say its elapsed time.
             const started = Number.isFinite(q.started_at) && q.started_at > 0;
             const clocks = kind === 'running' && !hideQueueFacts && Number.isFinite(q.runtime_sec)
                 && (started ? q.runtime_sec >= 0 : q.started_at === undefined && q.runtime_sec > 0)
@@ -684,8 +684,11 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         section.drawn = value;
     }
 
+    // An open menu's Stop… moved by what a draw or a status line above it said (a row re-worded, a failed read's
+    // sentence come or gone) is placed beside it again once both are written, never between them (DESIGN principle 6).
+    const refitMenu = () => refitTaskControlMenu(mount);
     const redraw = (section, index) => {
-        if (!destroyed && section.drawn) draw(index, section.drawn, false);
+        if (!destroyed && section.drawn) { draw(index, section.drawn, false); refitMenu(); }
     };
 
 
@@ -699,6 +702,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             root.setAttribute('aria-busy', 'true');
             if (!drawn) setInlineStatus(status, 'Loading…');
         });
+        refitMenu();
         // One read per endpoint. Each section paints from its own reads as they settle — the queue from its rows
         // and the accepted state, Background from the state and the kept services, Scheduled from its list — so no
         // section waits for a read it does not consume: a slow schedules or kept read never holds the queue's rows
@@ -744,6 +748,8 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                         ? 'Could not refresh. Previously loaded values shown; current state is unknown. Reopen Activity to try again.'
                         : 'Could not load. Current state is unknown. Reopen Activity to try again.', 'error');
                 }
+            } finally {
+                refitMenu();
             }
         };
         await Promise.all(reads.map(async (read, index) => {
