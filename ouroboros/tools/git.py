@@ -46,7 +46,7 @@ from ouroboros.tools.commit_gate import (
     _current_review_tool_name,
     _invalidate_advisory,  # noqa: F401
     _record_commit_attempt,
-    record_bound_commit_success, prepare_author_commit_request, exact_open_peer,
+    record_bound_commit_success, prepare_author_commit_request,
     name_review_record,
     check_review_cycles_ceiling,
     undispatched_retry_refusal,
@@ -109,19 +109,22 @@ def _free_cycle_gate(
                                          binding_fingerprint=fp)
     ctx._current_review_retry_key = retry_key
     from ouroboros.review_state_model import attempt_sent_nothing
-    from ouroboros.tools.review_collection import bind_commit_collection, recorded_round_choice
-    peer = recorded_round_choice(ctx, retry_key) or exact_open_peer(
-        ctx, commit_message, goal=goal, scope=scope, review_rebuttal=review_rebuttal, fingerprint=fp,
-        fresh_retry_key=retry_key if pending is None else "")
+    from ouroboros.tools.review_collection import bind_commit_collection, resolve_completed_commit_round, resolve_open_commit_round
+    fp, retry_key, peer = resolve_open_commit_round(ctx, pre_fingerprint, retry_key, commit_message,
+                                                   goal=goal, scope=scope, rebuttal=review_rebuttal)
     unsent_peer = peer if peer is not None and attempt_sent_nothing(peer) else None
     if unsent_peer is not None:  # an attempt that sent nothing holds no wave to rejoin or collect
         peer = None  # the row itself is never touched here; the age rule closes it
+    if peer is None and getattr(ctx, "_review_legacy_binding_gap", None) and pending is None:
+        return {"status": "blocked", "block_reason": "review_binding", "message": (
+            "REVIEW_BINDING_BLOCKED: an open review of this intent cannot be verified from its saved subject. "
+            "Collect the original review by reference; no new reviewer was dispatched.")}
     if peer is not None:  # this call repeats its exact open attempt (or its round's recorded choice): rejoin it
         ctx._review_resume_pending, ctx._pending_review_attempt, pending = True, peer, peer
         ctx._current_review_attempt_number = int(peer.attempt or 0)
         ctx._current_review_contract_fingerprint = contract_fp = str(peer.review_contract_fingerprint or contract_fp)
         ctx._current_review_retry_key = retry_key = str(peer.review_retry_key)
-    error, retry_key = bind_commit_collection(ctx, fp, retry_key)
+    error, retry_key = bind_commit_collection(ctx, pre_fingerprint, retry_key)
     if error:
         return error
     if bool(getattr(ctx, "_review_resume_pending", False)):
@@ -142,14 +145,10 @@ def _free_cycle_gate(
             "intent. The new candidate was not dispatched; reconcile the original exact attempt first."),
             "block_reason": "overlap_guard"}
     ctx._review_reconcile_only = False
-    from ouroboros.review_state import make_repo_key, settle_completed_round
-    reusable = settle_completed_round(  # collected with its own roster at $0 after this call's checks
-        ctx, pathlib.Path(ctx.drive_root), repo_key=make_repo_key(pathlib.Path(ctx.repo_dir)),
-        tool_name=_current_review_tool_name(ctx), task_id=str(getattr(ctx, "task_id", "") or ""),
-        review_retry_key=retry_key, exclude_attempt=int(getattr(ctx, "_current_review_attempt_number", 0) or 0))
-    if reusable is not None:
-        ctx._pending_review_attempt, ctx._review_reconcile_only = reusable, True
-        return None
+    refusal = resolve_completed_commit_round(ctx, pre_fingerprint, retry_key, commit_message, commit_start,
+                                             goal=goal, scope=scope, rebuttal=review_rebuttal)
+    if refusal or ctx._review_reconcile_only:
+        return refusal
     if getattr(ctx, "_unstaged_edits_held", False):
         return None  # #5180: the cycle refuses or only collects; its ceiling is not read and no exhaustion or free replay is recorded
     if unsent_peer is not None and (refusal := undispatched_retry_refusal(ctx, unsent_peer)):
@@ -1187,8 +1186,7 @@ def _repo_commit_push(ctx: ToolContext, commit_message: str,
                 # No review admission took place. The call's refusal must not replace its previous review.
                 return _publish_git_error(ctx, f"⚠️ GIT_ERROR (lock): {e}")
             if collecting_reference:
-                fingerprint = _fingerprint_staged_diff(pathlib.Path(ctx.repo_dir)).get("fingerprint", "")
-                if error := commit_collection_binding_refusal(ctx, fingerprint):
+                if error := commit_collection_binding_refusal(ctx, _fingerprint_staged_diff(pathlib.Path(ctx.repo_dir))):
                     return _publish_tool_result(ctx, ToolResult(status="blocked", code="LEGACY_BLOCKED", text=error))
             else:
                 # A previous gate can reserve or send while this caller waits for the index.

@@ -279,6 +279,7 @@ def run_in_work(argv: Sequence[Any], *, cwd: Any = None, env: Optional[Dict[str,
                 raise WorkDomainUnsettled("the work domain timed out without the container confirming its process "
                                           "group ended; its effect may have happened, and its executor record is "
                                           "kept for settlement", observed) from exc
+            exc.tree_ended = True
             raise
     finally:
         retire_tracked(proc)
@@ -353,15 +354,17 @@ def _work_location(cmd: Sequence[Any], cwd: Any, env: Optional[Dict[str, str]]) 
     return spellings[0] if cwd is not None else work_spelling(base) or spellings[0]
 
 
-def run(cmd: Sequence[Any], **kwargs: Any) -> subprocess.CompletedProcess:
+def run(cmd: Sequence[Any], *, local_runner=None, **kwargs: Any) -> subprocess.CompletedProcess:
     """``subprocess.run`` for a command that may act on a work folder: unchanged (the very same call, ``input`` bytes
     read from a file as in the work domain, ``_stdin_source``, or from the stdlib's pipe when no temporary file can be
     made) unless its folder is the work domain's (``_work_location``); then it runs there (``run_in_work``) with its
     own options — ``input``/``stdin``, captured or streamed output, ``text``/``encoding``/``errors``, ``timeout`` and
     ``check`` —
     and only Git's and the locale's variables crossing (``_forwarded``). Absolute work paths in its arguments take
-    the container's spelling; any other argument is the command's own to read there."""
+    the container's spelling. ``local_runner`` selects a custodied local executor after the same domain check."""
     where = _work_location(cmd, kwargs.get("cwd"), kwargs.get("env"))
+    if not where and local_runner is not None:
+        return local_runner(cmd, **kwargs)
     if not where:
         if isinstance(kwargs.get("input"), (bytes, bytearray)) and kwargs.get("stdin") is None:
             try:

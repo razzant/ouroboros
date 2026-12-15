@@ -28,7 +28,6 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
-import hashlib
 import json
 import logging
 import pathlib
@@ -55,12 +54,13 @@ from ouroboros.tools.arg_feedback import argument_refusal
 from ouroboros.tools.parallel_review import run_parallel_review
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.tools.review_change_custody import (
-    arm_rejoin, install_paid_stamp, pending_round_attempt, settle_attempt,
+    arm_rejoin, change_round_key, collect_index_round, index_dispatch_key, install_paid_stamp, pending_round_attempt,
+    settle_attempt,
 )
 from ouroboros.tools.review_helpers import checklist_fingerprint
 from ouroboros.tools.git_plumbing import COMMIT_REVIEW_CALL_FIELDS
 from ouroboros.tools.review_subject import (
-    ReviewSubjectSpec, checkout_token, freeze_subject, is_gate_subject, isolated_checkout, reuse_or_none,
+    ReviewSubjectSpec, checkout_token, freeze_subject, is_gate_subject, isolated_checkout, legacy_index_reuse, reuse_or_none,
     review_retry_key, review_reuse_key, review_round_sha,
 )
 from ouroboros.utils import run_cmd, utc_now_iso
@@ -388,6 +388,7 @@ class _Wave:
     root_task_id: str
     record_id: str
     label: str
+    legacy_reuse_key: Any = None  # lookup only, never a key for dispatch
     usage_wave_id: str = ""  # the purchase its sends bill (its record id; a rejoin keeps the recorded one)
     # The open attempt this wave collects. None for a new round.
     rejoin: Any = None
@@ -418,13 +419,11 @@ def _rejoin_wave(ctx: ToolContext, wave: _Wave, attempt: Any) -> _Wave:
         usage_id = usage_id or origin_id
         if not record:
             execution = original_execution
-    return dataclasses.replace(wave, rejoin=attempt, record_id=record_id, usage_wave_id=usage_id,
+    reuse_key = wave.reuse_key
+    if wave.request.surface in {"change", "preflight"}:
+        reuse_key = getattr(attempt, "review_selection", {}).get("reuse_key") or (record.get("fingerprints") or {}).get("reuse_key", "")
+    return dataclasses.replace(wave, rejoin=attempt, record_id=record_id, usage_wave_id=usage_id, reuse_key=reuse_key,
                                execution=execution or {"status": "unobserved"}, frames=review_frames.recorded_frames(collector))
-
-
-def advisers_round_key(retry_key: str, panel: ComposedPanel) -> str:
-    """The custody key of an advisers-only wave: its round under these advisers, apart from the counted round."""
-    return f"{retry_key}:advisers:{hashlib.sha256(json.dumps(sorted(panel.additional)).encode('utf-8')).hexdigest()[:16]}"
 
 
 def _round_sha(request: ReviewChangeRequest, frozen: Any, frames: str = "") -> str:
@@ -450,10 +449,15 @@ def _wave_label(request: ReviewChangeRequest, root: pathlib.Path) -> str:
         return "review_change result: this task's result against what was asked (review only; nothing is delivered)"
     if request.surface == SKILL:
         return f"skill_review: the payload of skill {root.name} (review only; nothing is enabled or granted)"
+    against = bool(request.base and request.subject != "base..head")
+    label = _wave_label_prefix(request, against=against) + (request.base if against else "")
+    return f"{label} of {root.name} (review only; nothing is committed)"
+
+
+def _wave_label_prefix(request, *, against=False):
     span = {"base..head": f"{request.base}..{request.head}", "index": "staged index", "worktree": "worktree"}
-    against = f" against {request.base}" if request.base and request.subject != "base..head" else ""
     surface = "" if request.surface == SURFACE else f" {request.surface}"
-    return f"review_change{surface}: {span[request.subject]}{against} of {root.name} (review only; nothing is committed)"
+    return f"review_change{surface}: {span[request.subject]}" + (" against " if against else "")
 
 
 def _prepare_wave(ctx: ToolContext, request: ReviewChangeRequest, frozen: Any, panel: ComposedPanel, *,
@@ -483,16 +487,16 @@ def _prepare_wave(ctx: ToolContext, request: ReviewChangeRequest, frozen: Any, p
     # retry key (c): a new rebuttal/question/brief/revision pair is a new wave and a
     # new physical operation; a retry of the same round rejoins the old one.
     round_sha = _round_sha(request, frozen, review_frames.frames_digest(frames))
-    reuse_key = review_reuse_key(
-        frozen, layer=layer, assigned=panel.assigned, enforcement=enforcement, contract_fp=contract_fp,
-        round_sha=round_sha)
+    reuse_key_of = functools.partial(review_reuse_key, layer=layer, assigned=panel.assigned, enforcement=enforcement,
+                                   contract_fp=contract_fp, round_sha=round_sha)
     # A subject may name the root task its paid-cycle allowance belongs to ("" = the manual lane,
     # counted per content version): a skill reviewed from the Skills page is nobody's task.
     ceiling_root = getattr(frozen, "ceiling_root", None)
     record_id = new_record_id()
     return _Wave(request=request, frozen=frozen, panel=panel, root=root, fact=fact, layer=layer, rules=rules,
                  enforcement=enforcement, contract_fp=contract_fp, rebuttal_sha=rebuttal_sha,
-                 retry_key=review_retry_key(frozen, round_sha=round_sha), reuse_key=reuse_key,
+                 retry_key=review_retry_key(frozen, round_sha=round_sha), reuse_key=reuse_key_of(frozen),
+                 legacy_reuse_key=legacy_index_reuse(frozen, reuse_key_of),
                  root_task_id=str(ceiling_root if ceiling_root is not None else resolve_root_task_id(ctx) or ""),
                  record_id=record_id, label=_wave_label(request, root), usage_wave_id=record_id, frames=dict(frames or {}))
 
@@ -702,6 +706,7 @@ def wave_facts(ctx: ToolContext, wave: _Wave, *, outcome: Dict[str, Any], forens
         "preflight": {"status": "not_performed", "record_id": ""},
         "preflight_execution": dict(forensic.get("preflight_execution") or {"status": "unobserved"}),
         "reuse_key": wave.reuse_key if refusal is None else "", "retry_key": wave.retry_key,
+        "panel": wave.panel.facts,
         "composition": str(wave.panel.facts.get("composition") or "full_pool"),
         "composition_reason": str(wave.panel.facts.get("reason") or ""),
         "chosen_by": str(wave.panel.facts.get("chosen_by") or "owner"),
@@ -754,16 +759,14 @@ def _finish_record(record: Any, wave: _Wave, outcome: Dict[str, Any], *, reuse_k
     additional = set(wave.panel.additional)
     for seat in record.rows:
         seat["additional"] = str(seat.get("seat_id") or "") in additional
-    panel = dict(record.panel or {})
     if additional and record.rows:
         # The verdict and its quorum are the ASSIGNED seats' alone; the panel block
         # describes everyone who sat (``panel_facts`` counts the added seats apart).
         verdict = _assigned_verdict(record, outcome)
         record.verdict = {**dict(record.verdict or {}), **verdict}  # ``brief.parts``: the questions seats were asked
-        panel = panel_facts(record.rows, composition=str(wave.panel.facts.get("composition") or "full_pool"),
-                            reason=str(wave.panel.facts.get("reason") or ""),
-                            chosen_by=str(wave.panel.facts.get("chosen_by") or "owner"))
-    record.panel = {**panel, **wave.panel.facts, "not_reached": panel_not_reached(record.rows, lost_is_terminal=True)}
+        record.panel.update(panel_facts(record.rows, composition=record.panel["composition"],
+                                        reason=record.panel["reason"], chosen_by=record.panel["chosen_by"]))
+    record.panel["not_reached"] = panel_not_reached(record.rows, lost_is_terminal=True)
     if wave.request.surface == "preflight":
         for key in ("pool", "strictness", "pool_empty", "main_self_review", "reason_missing"):
             record.panel.pop(key, None)
@@ -1200,75 +1203,49 @@ def run_review_change(ctx: ToolContext, *, _new_wave_scope=contextlib.nullcontex
         spec = ReviewSubjectSpec(root_kind=root_kind, root=str(root), kind=request.subject, base=request.base,
                                  head=request.head, governance_root=str(governance), surface=request.surface,
                                  body_fact=str(fact.body), body_how=str(fact.how), layer=layer)
-    # The gate's own subject (the body's staged index against HEAD) is read on its live
-    # root exactly as the gate reads it unless its interactive author may leave the wave
-    # on an addressed message (``_read_subject``); every other subject is materialized in an
-    # isolated checkout, where every delivery reads the frozen tree, at the path of this
-    # TASK's custody of its ROUND (identity c plus the task that keys attempt rows): a
-    # rerun of the round reads the checkout its open operation still may, another
-    # task's wave of the round never removes it, and open custody after the wave keeps
-    # it (review_subject.isolated_checkout).
+    capture_started_at = utc_now_iso() if request.surface == "preflight" else ""
+    frozen_index = freeze_subject(ctx, spec) if not rejoin_key and is_gate_subject(spec) else None
     retention: Dict[str, Any] = {}
     task_id = str(getattr(ctx, "task_id", "") or "")
     unfrozen: List[str] = []
-    # Advisers alone keep their own round (``advisers_round_key``): a counted, omitted or host request never
-    # inherits their roster, and only the same advisers' request joins it. A named panel that cannot be
-    # composed now is composed after the lookup, where a still-open round of it is collected first.
-    early = None
-    if not rejoin_key and (supplied_panel is not None or request.reviewers or request.coupling_only):
+    frames_digest = review_frames.frames_digest(frames)
+    if frozen_index is not None and frozen_index.diff_text.strip():
+        if collected := collect_index_round(ctx, frozen_index, _round_sha(request, frozen_index, frames_digest),
+                                            request=request, label=_wave_label(request, root),
+                                            explicit_base=_wave_label_prefix(request, against=True)):
+            return collected
+    early = refused = None
+    if not rejoin_key and (frozen_index is not None or supplied_panel is not None or request.reviewers or request.coupling_only):
         try:
             early = (single_question_panel(supplied_panel, request.surface) if supplied_panel is not None else
                      compose_panel(request, body=layer == "body", required_root=required_root, chosen_by=chosen_by))
-        except ReviewChangeArgumentError:
-            early = None
-    advisers = early is not None and bool(early.seats) and all(seat.additional for seat in early.seats)
+        except ReviewChangeArgumentError as exc:
+            if frozen_index is not None:  # the exact saved choice was already sought
+                raise
+            refused = exc
+    from ouroboros.review_state import replay_look_head
+    from ouroboros.tools.review_change_custody import open_change_round
+    from ouroboros.tools.review_subject import _frozen, _normalized_spec
 
-    keys: Dict[str, str] = {}
-
-    def round_key_of(identity: Any) -> str:
-        key = review_retry_key(identity, round_sha=_round_sha(request, identity, review_frames.frames_digest(frames)))
-        if advisers and key not in keys:
-            adviser_key = advisers_round_key(key, early)
-            # The identical adviser request collects its own operation before a
-            # same-intent counted round, when both are open.
-            if pending_round_attempt(ctx, root=root, tool_name=wave_tool_name(request), retry_key=adviser_key) is not None:
-                keys[key] = adviser_key
-            elif pending_round_attempt(ctx, root=root, tool_name=wave_tool_name(request), retry_key=key) is not None:
-                keys[key] = key
-            else:
-                keys[key] = adviser_key
-        elif early is None and (request.reviewers or request.coupling_only):
-            # A previously-dispatched adviser may have been disabled after the
-            # call returned. Do not re-compose the mutable catalog before
-            # collecting that recorded operation. The persisted retry key owns
-            # the canonical seat identity; raw selectors may be roster handles.
-            from ouroboros.tools.review_change_custody import pending_round_attempt_prefix
-            adviser_prefix = f"{key}:advisers:"
-            rejoin = pending_round_attempt_prefix(
-                ctx, root=root, tool_name=wave_tool_name(request), retry_key_prefix=adviser_prefix,
-                selectors=[*request.reviewers, *request.coupling_only])
-            if rejoin is not None:
-                keys[key] = str(rejoin.review_retry_key)
-        return keys.get(key, key)
-    reading = (contextlib.nullcontext(result) if request.subject in SINGLE_QUESTION
-               else _read_subject(ctx, spec, request, retention, task_id, unfrozen, round_key_of))
-    capture_started_at = utc_now_iso() if request.surface == "preflight" else ""
+    single = request.subject in SINGLE_QUESTION
+    identity = result if single else frozen_index or _frozen(ctx, _normalized_spec(ctx, spec), "")
+    if not str(getattr(identity, "diff_text", "") or "").strip():
+        raise ReviewChangeArgumentError(f"subject={request.subject} of {root} has no change to review")
+    key = review_retry_key(identity, round_sha=_round_sha(request, identity, frames_digest))
+    tool_name = wave_tool_name(request)
+    purchase_refusal = None
+    if rejoin_key or frozen_index is not None:
+        round_key = rejoin_key or index_dispatch_key(key, request, early)
+    else:
+        round_key, purchase_refusal = change_round_key(
+            ctx, root, key, request=request, panel=early, tool_name=tool_name,
+            system_index=(spec.root_kind, spec.kind) == ("system_repo", "index"), refusal=refused)
+    rejoin = open_change_round(ctx, root, round_key, tool_name) if frozen_index is None and round_key is not None else None
+    if rejoin is None and (rejoin_key or refused is not None):
+        raise refused or ReviewChangeArgumentError("the running review named for collection has no open operation left")
+    reading = (contextlib.nullcontext(identity) if single or purchase_refusal is not None else
+               _read_subject(ctx, spec, retention, unfrozen, identity, round_key, rejoin))
     with reading as frozen:
-        if not str(getattr(frozen, "diff_text", "") or "").strip():
-            raise ReviewChangeArgumentError(f"subject={request.subject} of {root} has no change to review")
-        # Locate an already-paid round before consulting mutable pool settings (a named panel only
-        # decided its advisers' round above). An absent or changed row cannot substitute a new operation for this one; a continuation
-        # recorded on the round outranks its cached roster (projected first, then rejoined).
-        round_key = rejoin_key or round_key_of(frozen)
-        from ouroboros.review_state import make_repo_key, replay_look_head
-        from ouroboros.tools.review_collection import repair_round
-        from ouroboros.tools.review_change_custody import review_state_root
-
-        repair_round(ctx, review_state_root(ctx), repo_key=make_repo_key(root), tool_name=wave_tool_name(request),
-                     retry_key=round_key)
-        rejoin = pending_round_attempt(ctx, root=root, tool_name=wave_tool_name(request), retry_key=round_key)
-        if rejoin_key and rejoin is None:
-            raise ReviewChangeArgumentError("the running review named for collection has no open operation left")
         if rejoin is not None:
             from ouroboros.tools.review_change_custody import recorded_change_panel
             panel = recorded_change_panel(ctx, rejoin)
@@ -1284,17 +1261,21 @@ def run_review_change(ctx: ToolContext, *, _new_wave_scope=contextlib.nullcontex
                                                      rejoin=rejoin, frames=frames),
                                        execution=bind_execution_exhibit(supplied_execution, frozen,
                                                                         public=public_execution))
-            wave = dataclasses.replace(wave, retry_key=round_key, capture_started_at="" if rejoin else capture_started_at)
+            if round_key is not None:
+                wave = dataclasses.replace(wave, retry_key=round_key, capture_started_at="" if rejoin else capture_started_at)
             if rejoin is not None:
                 wave = _rejoin_wave(ctx, wave, rejoin)
             else:
-                prior = reuse_or_none(ledger_root(ctx), wave.reuse_key, questions=request.author_questions)
+                prior = reuse_or_none(ledger_root(ctx), wave.reuse_key, questions=request.author_questions,
+                                      legacy_key=wave.legacy_reuse_key, owner_task=task_id)
                 if prior is not None:
                     from ouroboros.tools.review_collection import reference_lineage
 
                     replay_look_head(ledger_root(ctx), prior["record"])
                     return {**_result_with_stopped_offers(ctx, prior["record"], reused=True), **_words_since_reuse(ctx, prior["record"]),
                             **reference_lineage(ctx, prior["record"]), **_allowance(ctx, wave)}
+                if purchase_refusal is not None:
+                    raise purchase_refusal
                 exhausted = _cycles_exhausted(ctx, wave, cycles_held)
                 if exhausted is not None:
                     return _refuse_exhausted(ctx, wave, exhausted)
@@ -1328,14 +1309,24 @@ def _run_change_wave(ctx, wave, retention, unfrozen):
 
 
 @contextlib.contextmanager
-def _read_subject(ctx: ToolContext, spec: Any, request: ReviewChangeRequest, retention: Dict[str, Any],
-                  task_id: str, unfrozen: List[str], round_key_of: Any) -> Iterator[Any]:
-    """Every subject but the gate's own is read in this round's isolated checkout. A
-    receptive author (``review_pause``) may leave the wave, so its gate subject is read
-    there too; a checkout that cannot be prepared keeps the live synchronous read, disclosed."""
+def _read_subject(ctx, spec, retention, unfrozen, identity, round_key, rejoin):
+    """Read a new subject in isolation, or rejoin without rebuilding its recorded checkout."""
+    from ouroboros import review_pause
+    from ouroboros.tools.review_change_custody import recorded_reading_checkout
+
+    if rejoin is not None:
+        if checkout := recorded_reading_checkout(ctx, rejoin):
+            with isolated_checkout(ctx, spec, retain=lambda: retention, retained_checkout=checkout,
+                                   staged_binding={"tree_sha": identity.tree_sha, "parents": [identity.parent_sha]}):
+                yield dataclasses.replace(identity, checkout=str(checkout))
+        else:
+            yield identity
+        return
+
     def isolated() -> Any:
-        return isolated_checkout(ctx, spec, retain=lambda: retention, token=lambda identity: checkout_token(
-            round_key_of(identity), task_id=task_id))
+        return isolated_checkout(ctx, spec, retain=lambda: retention,
+                                 token=lambda _: checkout_token(round_key, task_id=str(getattr(ctx, "task_id", "") or "")),
+                                 frozen_subject=identity)
     if not is_gate_subject(spec):
         with isolated() as frozen:
             yield frozen
@@ -1351,7 +1342,7 @@ def _read_subject(ctx: ToolContext, spec: Any, request: ReviewChangeRequest, ret
                 yield frozen
                 return
     with review_pause.receptive_author(None):
-        yield freeze_subject(ctx, spec)
+        yield identity
 
 
 def _handle_new_review_change(

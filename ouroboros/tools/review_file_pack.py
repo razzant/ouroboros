@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
-from typing import NamedTuple
+from typing import Iterable, NamedTuple
 
 from ouroboros.tools.review_prompt_text import format_prompt_code_block
 
@@ -220,16 +220,20 @@ def parse_git_name_status(name_status_text: str) -> list[tuple[str, str, str]]:
     return entries
 
 
-def format_name_status_for_preflight(name_status_text: str, *, fallback: str = "") -> str:
-    lines: list[str] = []
-    for status, current_path, source_path in parse_git_name_status(name_status_text):
+def preflight_path_status(entries: Iterable[tuple[str, str, str]]) -> list[tuple[str, str]]:
+    """A rename removes its source and adds its destination; a copy only adds the destination."""
+    paths = []
+    for label, current_path, source_path in entries:
+        status = label[:1].upper()
         if status == "R":
-            lines.extend([f"D  {source_path}", f"A  {current_path}"])
-        elif status == "C":
-            lines.append(f"A  {current_path}")
-        else:
-            lines.append(f"{status}  {current_path}")
-    return "\n".join(lines) if lines else fallback
+            paths.append(("D", source_path))
+        paths.append(("A" if status in {"R", "C"} else status, current_path))
+    return paths
+
+
+def format_name_status_for_preflight(name_status_text: str, *, fallback: str = "") -> str:
+    paths = preflight_path_status(parse_git_name_status(name_status_text))
+    return "\n".join(f"{status}  {path}" for status, path in paths) or fallback
 
 
 def paths_from_name_status(name_status_text: str, *, include_sources_for_renames: bool = True) -> list[str]:
@@ -264,7 +268,7 @@ class ReviewedFile(NamedTuple):
     gap: str = ""
 
 
-def read_reviewed_files(repo_dir: Path, tree: str, paths: list[str]) -> dict[str, ReviewedFile]:
+def read_reviewed_files(repo_dir: Path, tree: str, paths: list[str], *, size_only: bool = False) -> dict[str, ReviewedFile]:
     """``paths`` as the pinned ``tree`` holds them (the staged index when ``tree`` is empty), in memory. A path it does
     not hold is absent from the result; one it holds and Git cannot give is a ``gap``, and so is every name that may
     stand for another file's, deleted or not (``unaddressable``). The working folder is never read: after ``git add`` it
@@ -272,7 +276,8 @@ def read_reviewed_files(repo_dir: Path, tree: str, paths: list[str]) -> dict[str
 
     Any number of files costs three Git reads (the listing, the objects' sizes, their bodies), plus one for each
     damaged body. Names are matched against the whole listing, decoded as the touched paths are
-    (``review_subject.name_status_rows``), so a name is never a pathspec and their number meets no argument limit."""
+    (``review_subject.name_status_rows``), so a name is never a pathspec and their number meets no argument limit.
+    ``size_only`` supplies a touched-path extent without opening any body."""
     from ouroboros import work_domain
     from ouroboros.git_observation import host_git_env
 
@@ -305,7 +310,7 @@ def read_reviewed_files(repo_dir: Path, tree: str, paths: list[str]) -> dict[str
                 if len(fact) == 2 and fact[0] == b"blob":
                     sizes[oid] = int(fact[1])
         shown = {name: oid for name, oid in objects.items()
-                 if sizes.get(oid, _FILE_SIZE_LIMIT + 1) <= _FILE_SIZE_LIMIT and not _withheld_by_name(name)}
+                 if not size_only and sizes.get(oid, _FILE_SIZE_LIMIT + 1) <= _FILE_SIZE_LIMIT and not _withheld_by_name(name)}
         left = list(dict.fromkeys(shown.values()))
         while left:  # Git stops at a damaged body: keep what came before it, skip it, ask for the rest
             out, at, read = git("cat-file", "--batch", oids=left).stdout, 0, 0

@@ -134,19 +134,18 @@ def unread_outcome_actor(slot: Any, operation_id: str, row: Optional[dict], exc:
 
 
 def row_gap_actor(slot: Any, operation_id: str, row: Optional[dict], *, state: str, reason: str) -> Any:
-    """A seat without a producer outcome, from its ledger row: a typed gap (``custody_lost``) or a proven zero-send
-    row (``not_dispatched``). ``review_operation`` re-exports it as ``_row_actor``."""
+    """A seat without a producer outcome: an open or lost read, or a proven zero-send."""
     from ouroboros.review_records import ReviewActorRecord
 
     row = row or {}
-    lost = state == "custody_lost"
+    pending = state in {"in_flight", "custody_lost"}
     usage = copy.deepcopy(dict(row.get("usage") or {}))
-    if lost and row.get("pending_invocation_id"):
+    if pending and row.get("pending_invocation_id"):
         usage.setdefault("pending_invocation_id", row["pending_invocation_id"])
     return ReviewActorRecord(
-        slot_id=slot.slot_id, model=slot.model, status="error" if lost else "not_dispatched", error=reason,
-        failure_code="review_custody_lost" if lost else "", operation_id=operation_id,
-        operation_state=state, late_result_pending=lost, usage=usage,
+        slot_id=slot.slot_id, model=slot.model, status="error" if pending else "not_dispatched", error=reason,
+        failure_code="review_custody_lost" if state == "custody_lost" else "", operation_id=operation_id,
+        operation_state=state, late_result_pending=pending, usage=usage,
         prompt_ref=dict(row.get("prompt_ref") or {}), response_ref=dict(row.get("response_ref") or {}),
         recovery_binding=dict(row.get("recovery_binding") or {}))
 

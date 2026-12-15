@@ -211,6 +211,7 @@ class CommitAttemptRecord:
     # free text) were compacted because the preserved accounting row fell
     # outside the newest-50 ledger window (see _strip_attempt_heavy_payload).
     raw_stripped: bool = False
+    compacted_non_send_sha256: str = ""
     # Optional canonical author-finish stance for an advisory commit. Raw
     # reviewer evidence remains in the same attempt row beside this record.
     author_disposition: Dict[str, Any] = field(default_factory=dict)
@@ -221,12 +222,10 @@ class CommitAttemptRecord:
     staging_handback_consumed: bool = False
     # Exact preparation inputs (known prior record ids and a retained rebuttal).
     review_input: Dict[str, Any] = field(default_factory=dict)
-    # Canonical reviewer selectors used to recover an adviser-only round after
-    # its roster entries disappear.  This is deliberately separate from
-    # ``review_input``: that mapping is the paid dispute-history binding and
-    # selector metadata must never make an otherwise missing binding look
-    # present.
+    # Kept for history, never proof of roles or effort.
     adviser_selectors: List[str] = field(default_factory=list)
+    # Original change/preflight request and reuse key, separate from admitted seats and dispute history.
+    review_selection: Dict[str, Any] = field(default_factory=dict)
     # The FAIL or no verdict the gate let this attempt go on past (``review_overrides``): what a later continuation
     # of it, in any process, went on over when no review record says more. "" when its review met none.
     review_override_reason: str = ""
@@ -325,6 +324,7 @@ def _merge_attempt(existing: CommitAttemptRecord, incoming: CommitAttemptRecord)
             or getattr(existing, "adviser_selectors", None)
             or []
         ),
+        review_selection=existing.review_selection or incoming.review_selection,
         # Once an attempt physically dispatched a paid triad/scope wave the fact is
         # durable: a later terminal update on the same row must never launder it.
         paid=bool(getattr(incoming, "paid", False) or getattr(existing, "paid", False)),
@@ -335,6 +335,8 @@ def _merge_attempt(existing: CommitAttemptRecord, incoming: CommitAttemptRecord)
             or getattr(existing, "review_owner_pid", 0)
             or 0
         ),
+        compacted_non_send_sha256=(existing.compacted_non_send_sha256 if existing.raw_stripped
+                                   else incoming.compacted_non_send_sha256),
         # The compaction mark is sticky too — an unlikely late merge onto an
         # over-window row must not present a stripped row as a full one.
         raw_stripped=bool(

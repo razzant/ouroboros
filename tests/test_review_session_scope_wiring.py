@@ -548,13 +548,54 @@ def _seat_brief(ctx, repo, *, delegated, managed_subject=None):
     from ouroboros.tools.review_admission import retrieving_brief_for_seat
     from ouroboros.tools.review_brief_coupling import BriefIntent
     from ouroboros.tools.review_helpers import load_checklist_section
+    from ouroboros.tools.scope_required_sources import staged_tree_identity
 
     return retrieving_brief_for_seat(
         review_root=repo, governance_root=repo, path_subject=managed_subject, managed_subject=managed_subject,
         diff_text=None, layer="body", checklist_section=load_checklist_section("Change Review Checklist"),
         commit_message="review a subject", intent=BriefIntent(), parts=("change", "coupling"), delegated=delegated,
         model="fixture/model", slot_id="slot_1", drive_root=ctx.drive_root, task_id=BRIEF_TASK_ID,
-        source_root=str(ctx.drive_root))
+        source_root=str(ctx.drive_root), index_tree=staged_tree_identity(repo, managed_subject))
+
+
+@pytest.mark.parametrize("view", ["wave", "preview", "unavailable"])
+def test_required_source_uses_the_original_staged_tree_not_dirty_file_bytes(tmp_path, monkeypatch, view):
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.tools import review_admission, review_subject, scope_required_sources
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.review_helpers import REPO_ROOT
+
+    repo = _staged_subject(tmp_path)
+    drive = tmp_path / "data"
+    drive.mkdir()
+    ctx = ToolContext(repo_dir=repo, drive_root=drive, task_id=BRIEF_TASK_ID)
+    spec = review_subject.ReviewSubjectSpec("system_repo", str(repo), "index", governance_root=str(REPO_ROOT), layer="body")
+    frozen = review_subject.freeze_subject(ctx, spec)
+    path = "prompts/SYSTEM.md"
+    blob_size = len((repo / path).read_bytes())
+    (repo / path).write_text("Unstaged source, never part of the reviewed tree.\n", encoding="utf-8")
+    monkeypatch.setattr(scope_required_sources, "staged_tree_identity", lambda *_: "")  # old second lookup fails
+    if view == "preview":
+        brief = review_admission.build_two_part_brief(frozen, {"slot_id": "seat", "model": "fixture/model",
+            "route": "api_chat", "retrieves": True}, drive_root=ctx.drive_root, task_id=BRIEF_TASK_ID)
+        rows, text = brief["manifest"], brief["system"]
+    else:
+        plan, _, _, error = review_admission.prepare_retrieving_seats(ctx, {
+            "retrieves": [True], "parts": [("change", "coupling")], "slot_ids": ["seat"],
+            "session_profiles": [""], "use_local": [False]}, ["fixture/model"], [ReviewRouteKind.API_CHAT],
+            target_repo=repo, governance_root=REPO_ROOT, subject=None, frozen=frozen if view == "wave" else None,
+            diff_text=frozen.diff_text, layer="body", checklist_section="Review the change.",
+            commit_message="review a subject", goal="", scope="", review_rebuttal="", owner_words="", task_evidence={})
+        assert error is None, error
+        rows, text = plan["session_policies"][0], plan["session_tasks"][0]
+    [required] = [row for row in rows["native_required_sources"] if row["path"] == path]
+    assert required["coverage_basis"] == "source_unavailable" and "source_revision" not in required
+    if view != "unavailable":
+        assert required["candidate_tree"] == frozen.tree_sha and "other bytes" in required["reason"]
+        assert f"- {path} (added, {blob_size} bytes)" in text  # candidate extent, not the live source's size
+    else:
+        assert "tree identity is unavailable" in required["reason"]
+        assert f"- {path} (added, candidate tree unavailable)" in text
 
 
 def test_the_brief_carries_the_index_the_governance_tiers_and_both_manifests(tmp_path):

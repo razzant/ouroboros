@@ -266,7 +266,7 @@ def continue_or_repair(ctx, root, attempt, record, selections):
     return record, attempt, facts
 
 
-def repair_round(ctx, root, *, repo_key, tool_name, retry_key):
+def repair_round(ctx, root, *, repo_key, tool_name, retry_key, recheck_unreadable=False):
     """Before a call of a round reads that round's cached roster (an identical reissue, the result delivery's
     collection, an identical commit): a choice recorded on the round's newest attempt is projected first, so it
     is rejoined and sent under its own token rather than met by a competing wave. ``None`` when none is owed."""
@@ -278,7 +278,12 @@ def repair_round(ctx, root, *, repo_key, tool_name, retry_key):
         repo_key=repo_key, tool_name=tool_name, task_id=str(getattr(ctx, "task_id", "") or ""))
         if retry_key and row.review_retry_key == retry_key and row.review_record_id]
     attempt = max(attempts, key=lambda row: int(row.attempt or 0), default=None)
-    record = load_record(ledger_root(ctx), attempt.review_record_id) if attempt is not None else None
+    try:
+        record = load_record(ledger_root(ctx), attempt.review_record_id) if attempt is not None else None
+    except Exception:
+        if recheck_unreadable:
+            return None  # cold commit admission must verify the addressed record before buying a wave
+        raise
     if not record or not current_decisions(record):
         return None
     return continue_or_repair(ctx, root, attempt, record, None)
@@ -435,13 +440,14 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     ctx._left_review_wait = copy.deepcopy(record.get("waiting") or {})
     from ouroboros.review_waiting import select_helpers
     select_helpers(ctx)  # Synchronous collectors also restore the saved selection.
-    # An explicit read of a settled wave joins an open adviser's live seat only while its roster is intact; a compacted
-    # row keeps no roster to join, so its read closes from the record's own addresses like a bare reference.
-    if record.get("state") == "settled" and not (read_only and open_additional_seats(record) and not attempt.raw_stripped):
+    attach = record.get("surface") in {"change", "preflight"} and not attempt.raw_stripped
+    if record.get("state") == "settled" and (attach or not (
+            read_only and open_additional_seats(record) and not attempt.raw_stripped)):
         ctx._left_review_wait = None
         gap = ""
-        if open_additional_seats(record):  # an open adviser's saved answer closes from the record's own addresses
-            record, gap = _recorded_producers(ledger_root(ctx), record)  # (compacted roster too); starts nothing
+        if open_additional_seats(record):
+            record, gap = _recorded_producers(ledger_root(ctx), record, ctx=ctx,
+                                               attempt=attempt if attach else None)
         result = {**review_result(record, reused=True), **({"continuation": continuation} if continuation else {})}
         if gap and open_additional_seats(record):
             result["collection_gap"] = gap + "; a later read of the same reference retries at $0"
@@ -620,7 +626,7 @@ def prepare_commit_collection(ctx, reference, *, commit_message="", mutations=()
         raise ValueError("this paid attempt already committed; collection cannot commit it again")
     own = attempt.task_id == str(ctx.task_id)
     staged = git_mod._fingerprint_staged_diff(pathlib.Path(ctx.repo_dir))
-    exact = own and staged.get("fingerprint") == attempt.pre_review_fingerprint
+    exact = own and bool(matching_commit_fingerprint(ctx, staged, attempt, record))
     if continue_seats is None and (read := settled_read(ctx, root, attempt, record, exact=exact, staged=staged)):
         return read
     if attempt.raw_stripped:  # a compacted row keeps no roster to rejoin, and custody is never rebuilt from it
@@ -628,6 +634,7 @@ def prepare_commit_collection(ctx, reference, *, commit_message="", mutations=()
     if not exact:  # never this gate's landing: an explicit continue_seats continues the OLD frozen subject's seats
         return read_only_collection(ctx, root, attempt, record, staged, continue_seats)
     ctx._collect_commit_source = attempt
+    ctx._collect_commit_observed_fingerprint = staged["fingerprint"]
     ctx._review_resume_pending = True
     ctx._pending_review_attempt = attempt
     return attempt
@@ -720,31 +727,37 @@ def attached_collection(ctx, root, attempt, record):
     return result
 
 
-def _recorded_producers(root, record):
-    """Read only the producer CAS of the operations this record explicitly reserved, never the engine or an intent."""
+def _recorded_producers(root, record, *, ctx=None, attempt=None):
+    """Read reserved producers; an intact original roster also permits attach-only observation of its matching seat."""
     from dataclasses import asdict
 
     from ouroboros.review_ledger import seat_open, settle_from_collected
     from ouroboros.review_operation import recorded_review_assignment, recover_review_producer
     from ouroboros.review_records import reported_review_cost
+    from ouroboros.review_session_custody import observe_recorded_review_start
 
     fingerprints = record.get("fingerprints") or {}
     owner = record.get("root_task_id") or (record["task_id"] if record["surface"] == "skill" else "")
     retry, contract = fingerprints.get("retry_key"), fingerprints.get("review_contract")
     if not (owner and retry and contract):
         return record, "the record lacks its original root, retry key or review contract"
+    roster = {(row.get("slot_id"), row.get("operation_id")): row
+              for row in (attempt.triad_raw_results if attempt else ()) if isinstance(row, dict)}
     actors, gaps = [], []
     for seat in filter(seat_open, record["rows"]):
         slot_id, operation = seat.get("seat_id"), seat.get("operation_id")
         if not slot_id or not operation:
             gaps.append("a reserved seat has no operation address")
             continue
-        row = {"slot_id": slot_id, "operation_id": operation}
+        addressed = roster.get((slot_id, operation))
+        row = addressed or {"slot_id": slot_id, "operation_id": operation}
         try:
             # These ledger surfaces dispatch all their parts under the panel's physical lane.
             request, slot = recorded_review_assignment(root, task_id=record["task_id"], surface="multi_model_review",
                 row=row, retry_key=retry, root_task_id=owner, review_contract=contract)
             actor = recover_review_producer(root, request, slot, row, raise_unread=True)
+            if addressed and slot.route == "agent_session" and (actor is None or actor.operation_state == "in_flight"):
+                actor = observe_recorded_review_start(root, request, slot, row, usage_ctx=ctx)
         except FileNotFoundError:
             gaps.append(f"{slot_id}: original assignment missing")
             continue
@@ -974,9 +987,10 @@ def collected_open_peer(ctx, commit_message, goal, scope, review_rebuttal, paths
         return None, False
     repo = pathlib.Path(ctx.repo_dir)
     try:
-        fingerprint = git_mod._fingerprint_staged_diff(repo).get("fingerprint", "")
+        staged = git_mod._fingerprint_staged_diff(repo)
+        fingerprint = staged.get("fingerprint", "")
         peer = exact_open_peer(ctx, commit_message, goal=goal, scope=scope, review_rebuttal=review_rebuttal,
-                               fingerprint=fingerprint) if fingerprint else None
+                               fingerprint=fingerprint, staged=staged) if fingerprint else None
         if peer is None:
             return None, False
         targets = ([git_mod.safe_relpath(path) for path in paths if str(path).strip()] if paths is not None
@@ -1023,14 +1037,15 @@ def decided_round_attempts(ctx, repo_key):
                 not _attempt_has_active_review_custody(attempt) or attempt_counted_seats_closed(attempt)):
             try:
                 record = load_record(ledger_root(ctx), attempt.review_record_id)
-            except ValueError:
+            except Exception:
+                # Only a discovery hint. The staged intent's own admission read reports unavailable evidence.
                 continue
             if record and current_decisions(record):
                 found.append(attempt)
     return found
 
 
-def recorded_round_choice(ctx, retry_key):
+def recorded_round_choice(ctx, retry_key, *, recheck_unreadable=False):
     """A plain commit call of a round whose recorded continuation a crash left unprojected: that round's own
     attempt with the choice projected (``repair_round``), for the gate to rejoin as its open attempt, never a
     new paid wave; ``None`` when nothing is owed. The retry key binds the staged bytes and intent, a changed
@@ -1045,7 +1060,8 @@ def recorded_round_choice(ctx, retry_key):
         return None  # a reference binds its own source below; a changed selection is blocked below
     try:
         repaired = repair_round(ctx, ctx.drive_root, repo_key=make_repo_key(pathlib.Path(ctx.repo_dir)),
-                                tool_name=_current_review_tool_name(ctx), retry_key=retry_key)
+                                tool_name=_current_review_tool_name(ctx), retry_key=retry_key,
+                                recheck_unreadable=recheck_unreadable)
     except ContinuationRefused as exc:
         ctx._review_round_refusal = _continuation_block(exc)
         return None
@@ -1055,17 +1071,188 @@ def recorded_round_choice(ctx, retry_key):
     return attempt if _attempt_has_active_review_custody(attempt) else None
 
 
-def commit_collection_binding_refusal(ctx, fingerprint) -> str:
-    """A reference may lend its attempt only to its exact index, checked under the Git lock."""
-    source = ctx._collect_commit_source
-    if fingerprint == source.pre_review_fingerprint:
+def commit_collection_binding_refusal(ctx, staged) -> str:
+    """Recheck the current-format observation that already proved the reference, without rereading its record."""
+    if _reference_binding_matches(ctx, staged):
         return ""
     return ("REVIEW_BINDING_BLOCKED: current staged bytes differ from the paid reference or cannot be verified, so "
             "this paid gate cannot resume. Call again with the same review_reference to read the original wave back "
             "read-only, or use continue_seats for its stopped seats on the frozen subject. Nothing was staged or committed.")
 
 
-def bind_commit_collection(ctx, fingerprint, retry_key):
+def _reference_binding_matches(ctx, staged):
+    return (staged.get("ok") and staged.get("canonical_fingerprint", staged.get("fingerprint"))
+            == ctx._collect_commit_observed_fingerprint)
+
+
+def matching_commit_fingerprint(ctx, staged, attempt, record=None):
+    """Resolve a paid row's original fingerprint; '' is different, None is unproved.
+
+    Older patches carried Git's then-current abbreviation and prefix spelling. An addressed record provides its
+    original patch digest, not replacement candidate facts. Substituting that digest into the observed binding
+    must reproduce the saved hash, including all merge parents, VERSION and both tag fields. No Git re-rendering
+    or re-keying of the paid request is involved. This permits collection, not reconstruction of missing diff bytes.
+    """
+    from ouroboros.review_ledger import ledger_root, load_record
+    from ouroboros.review_state import make_repo_key
+    from ouroboros.tools.git_review_cycle import commit_binding_digest
+
+    expected = getattr(attempt, "pre_review_fingerprint", "")
+    current = staged.get("binding") or {}
+    if not expected or not staged.get("ok"):
+        return None
+    if staged.get("fingerprint") == expected:
+        return expected
+    if record is None and attempt.review_record_id:
+        try:
+            record = load_record(ledger_root(ctx), attempt.review_record_id)
+        except (OSError, ValueError):
+            return None
+    if not record or record.get("surface") != "commit_gate" or record.get("task_id") != attempt.task_id:
+        return None
+    prints, held = record.get("fingerprints"), record.get("subject")
+    if not isinstance(prints, dict) or prints.get("binding") != expected or not isinstance(held, dict):
+        return None
+    root, base, tree = (held.get(key) for key in ("root", "base", "tree_sha"))
+    if ((held.get("root_kind"), held.get("kind")) != ("system_repo", "index")
+            or not all(isinstance(v, str) and v for v in (root, base, tree))
+            or make_repo_key(pathlib.Path(root)) != attempt.repo_key):
+        return None
+    if (base, tree) != ((current.get("parents") or [""])[0], current.get("tree_sha")):
+        return ""
+    old_diff = held.get("diff_sha")
+    if not isinstance(old_diff, str) or len(old_diff) != 64 or set(old_diff) - set("0123456789abcdef"):
+        return None
+    return expected if commit_binding_digest({**current, "diff_sha256": old_diff}) == expected else ""
+
+
+def _bind_retry(staged, attempt):
+    prior = attempt.pre_review_fingerprint
+    if prior != staged.get("fingerprint"):
+        staged.update(canonical_fingerprint=staged["fingerprint"], fingerprint=prior)
+    return prior, attempt.review_retry_key
+
+
+def resolve_open_commit_round(ctx, staged, retry_key, commit_message, *, goal, scope, rebuttal):
+    """Project the already-selected/open round before preflight; a missing legacy identity buys no second wave."""
+    from ouroboros.review_state_model import attempt_sent_nothing
+    from ouroboros.tools.commit_gate import exact_open_peer
+    from ouroboros.tools.parallel_review import commit_round_keys
+
+    fingerprint = staged.get("fingerprint", "")
+    if source := getattr(ctx, "_collect_commit_source", None):
+        # This reference was resolved against its original record before taking the Git lock.
+        # bind_commit_collection refuses a moved observation before arming anything.
+        return (*_bind_retry(staged, source), None) if _reference_binding_matches(ctx, staged) else (fingerprint, retry_key, None)
+    candidate = getattr(ctx, "_pending_review_attempt", None)
+    peer = exact_open_peer(ctx, commit_message, goal=goal, scope=scope, review_rebuttal=rebuttal,
+                           fingerprint=fingerprint, staged=staged, fresh_retry_key=retry_key if candidate is None else "")
+    held = candidate or (peer if peer is not None and not attempt_sent_nothing(peer) else None)
+    prior = (held.pre_review_fingerprint if held is peer else matching_commit_fingerprint(ctx, staged, held)) if held else ""
+    if prior and prior != fingerprint:
+        chosen = held is peer or held.review_retry_key in commit_round_keys(
+            ctx, commit_message, goal=goal, scope=scope, review_rebuttal=rebuttal, binding_fingerprint=prior)
+        if chosen:
+            fingerprint, retry_key = _bind_retry(staged, held)
+    repaired = recorded_round_choice(ctx, retry_key, recheck_unreadable=held is None)
+    return fingerprint, retry_key, repaired or peer
+
+
+def _settled_non_send(attempt, record):
+    """A stamped wave needs its bound settled record and the independently kept whole-roster proof."""
+    from ouroboros.review_dispatch import compacted_non_send_digest, non_send_operations, recorded_withheld_operations
+    from ouroboros.review_state_custody import _attempt_has_active_review_custody, _attempt_review_roster_rows
+
+    if _attempt_has_active_review_custody(attempt):
+        return {}
+    kept = {} if attempt.raw_stripped else non_send_operations(_attempt_review_roster_rows(attempt)) or {}
+    if record is None:
+        return kept if not attempt.paid and not attempt.review_record_id else {}
+    withheld = recorded_withheld_operations(record)
+    admitted = non_send_operations(record.get("rows") or [], reserved=True if attempt.paid else None)
+    if (withheld is None or admitted is None or (attempt.paid and not admitted)
+            or record.get("state") != "settled"):
+        return {}
+    recorded = {**admitted, **withheld}
+    if attempt.raw_stripped:
+        proof = attempt.compacted_non_send_sha256
+        return recorded if proof and proof == compacted_non_send_digest(attempt, recorded) else {}
+    return kept if kept == recorded else {}
+
+
+def resolve_completed_commit_round(ctx, staged, retry_key, commit_message, commit_start, *, goal, scope, rebuttal):
+    """Collect a usable prior verdict at $0 after this call's checks, even across the Git patch-format change."""
+    from ouroboros.review_ledger import (
+        VERDICT_FAIL, VERDICT_NOT_DISPATCHED, VERDICT_NOT_PERFORMED, VERDICT_PASS, VERDICT_QUORUM_FAILED, reusable_outcome)
+    from ouroboros.review_state import make_repo_key, settle_completed_round
+    from ouroboros.tools.commit_gate import _current_review_tool_name
+    from ouroboros.tools.git_review_cycle import _record_binding_refusal
+    from ouroboros.tools.parallel_review import _commit_review_retry_key
+
+    repo_key, contract = make_repo_key(pathlib.Path(ctx.repo_dir)), ctx._current_review_contract_fingerprint
+    candidate = None
+
+    def select_round(attempts, read_record):
+        nonlocal candidate
+        unsent = set()
+        for attempt in sorted(attempts, key=lambda row: int(row.attempt or 0), reverse=True):
+            # Today's full key, with only the material digest substituted; never a former contract or a different panel role.
+            exact, prior = attempt.review_retry_key == retry_key, attempt.pre_review_fingerprint
+            if not exact and (not prior or not attempt.paid or attempt.repo_key != repo_key or not contract
+                    or attempt.review_contract_fingerprint != contract
+                    or attempt.review_retry_key != _commit_review_retry_key(ctx, commit_message, goal=goal, scope=scope,
+                        review_rebuttal=rebuttal, binding_fingerprint=prior)):
+                continue
+            candidate = attempt
+            record = read_record(attempt.review_record_id) if attempt.review_record_id else None
+            if not record and (attempt.paid or attempt.review_record_id):
+                raise ValueError("the addressed outcome is missing")
+            if record and (record.get("record_id"), record.get("surface"), record.get("task_id"),
+                           (record.get("fingerprints") or {}).get("binding")) != (
+                    attempt.review_record_id, "commit_gate", attempt.task_id, prior):
+                raise ValueError("the outcome's binding could not be verified")
+            if not exact:
+                proof = matching_commit_fingerprint(ctx, staged, attempt, record)
+                if proof == "":
+                    candidate = None  # positively different staged subject, not unavailable proof
+                    continue
+                if proof is None:
+                    raise ValueError("the outcome's historical Git binding could not be verified")
+            verdict = ((record or {}).get("verdict") or {}).get("aggregate")
+            if record is None or verdict == VERDICT_NOT_DISPATCHED:
+                if not (operations := _settled_non_send(attempt, record)):
+                    raise ValueError("the compacted attempt has no matching whole-roster non-send proof"
+                                     if attempt.raw_stripped else "not every seat has a verified, settled non-send")
+                unsent.update(op for op in operations.values() if op)
+                candidate = None  # a proved non-send cannot hide an earlier usable round
+                continue
+            if (verdict not in (VERDICT_PASS, VERDICT_FAIL, VERDICT_NOT_PERFORMED, VERDICT_QUORUM_FAILED)
+                    or (attempt.raw_stripped and reusable_outcome(record))):
+                raise ValueError("the outcome's verdict or roster could not be verified")
+            return attempt, record, unsent
+        return None, None, unsent
+
+    try:
+        reusable = settle_completed_round(ctx, pathlib.Path(ctx.drive_root), repo_key=repo_key,
+            tool_name=_current_review_tool_name(ctx), task_id=str(getattr(ctx, "task_id", "") or ""),
+            review_retry_key=retry_key, exclude_attempt=int(getattr(ctx, "_current_review_attempt_number", 0) or 0),
+            select_round=select_round)
+    except Exception as exc:
+        source = (f"review {candidate.review_record_id or f'#{candidate.attempt}'}" if candidate is not None
+                  else "the commit review attempt state")
+        next_step = ("Inspect the original attempt in review_status or by review_reference. "
+                     if candidate is not None and candidate.raw_stripped else
+                     "Retry when the evidence is readable, or read the outcome by its original review_reference. ")
+        gap = (f"⚠️ REVIEW_BINDING_BLOCKED: {source} could not be verified ({type(exc).__name__}: {exc}). "
+               f"{next_step}No new panel was sent and nothing was committed.")
+        return _record_binding_refusal(ctx, commit_message, commit_start, gap, staged, goal=goal, scope=scope)
+    if reusable is not None:
+        _, ctx._current_review_retry_key = _bind_retry(staged, reusable)
+        ctx._pending_review_attempt, ctx._review_reconcile_only = reusable, True
+    return None
+
+
+def bind_commit_collection(ctx, staged, retry_key):
     unnamed = _selection_changed(ctx, retry_key)
     if unnamed:
         return {"status": "blocked", "block_reason": "review_binding", "message": (
@@ -1079,7 +1266,7 @@ def bind_commit_collection(ctx, fingerprint, retry_key):
     source = getattr(ctx, "_collect_commit_source", None)
     if source is None:
         return None, retry_key
-    if refusal := commit_collection_binding_refusal(ctx, fingerprint):
+    if refusal := commit_collection_binding_refusal(ctx, staged):
         return {"status": "blocked", "message": refusal, "block_reason": "review_binding"}, retry_key
     from ouroboros.review_ledger import ledger_root, load_record
 
