@@ -618,7 +618,7 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
         return LlmErrorClassification("provider_outcome_unknown", False, _exception_status_code(exc))
     if isinstance(exc, ProcessingNotStarted):
         return LlmErrorClassification("provider_error", False, _exception_status_code(exc))
-    from ouroboros.route_health import API_KEY_AUTH, API_KEY_WAIT_REASONS, api_key_refusal_reason, provider_content_refusal
+    from ouroboros.route_health import API_KEY_AUTH, API_KEY_WAIT_REASONS, ApiKeyBodyRefusal, api_key_refusal_reason, provider_content_refusal
     status_code = _exception_status_code(exc)
     refusal_status = None if getattr(exc, "stream_rejected", False) else status_code
     stream = isinstance(exc, ProviderStreamError)
@@ -635,7 +635,7 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
                 provider=getattr(_capture_on_chain(exc), "provider", ""), qwencloud=getattr(exc, "qwencloud_attempt", False))
     if reason in API_KEY_WAIT_REASONS:
         auth = reason == API_KEY_AUTH
-        vendor, code = "", ""
+        vendor, code = exc.profile_refusal if isinstance(exc, ApiKeyBodyRefusal) else ("", "")
         if not auth and getattr(exc, "qwencloud_attempt", False):
             vendor, code = qwencloud_refusal(refusal_status, typed_values(exc, provider_answer(exc)))
         return LlmErrorClassification("auth_error" if auth else "quota_exhausted", False, refusal_status, code if vendor == "billing" else "")
