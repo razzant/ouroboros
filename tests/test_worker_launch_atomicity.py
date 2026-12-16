@@ -349,12 +349,18 @@ def test_budget_exhaustion_after_a_definite_refusal_pauses_before_dispatch(world
     assert load_task_result(root, task["id"])["status"] == "scheduled"
 
 
-def test_restore_drops_contention_for_reconcile_and_holds_positive_possible(world, monkeypatch):
+@pytest.mark.parametrize("returning", [False, True])
+def test_restore_drops_contention_for_reconcile_and_holds_positive_possible(world, monkeypatch, returning):
+    from ouroboros import delegate_recovery
     from supervisor import schedule_occurrence as occurrences
 
     _, root, pending = world
     registered, task = admitted(world)
-    with held_store(root):
+    assert task["admitted_dispatch"] == "none"
+    with monkeypatch.context() as boot, held_store(root), store.acquisition_budget(0.2):
+        if returning:
+            boot.setattr(delegate_recovery, "restart_receipt", lambda _root, *, look=None: {
+                "returns": {"queue_ids": [task["id"]]}, "restriction": {}, "unproved": None})
         assert occurrences.restore_verdict(copy.deepcopy(task)) == "busy"
         assert restore([task]) == [], "contention at boot is not a manual hold"
     pending.clear()
@@ -369,7 +375,7 @@ def test_restore_drops_contention_for_reconcile_and_holds_positive_possible(worl
 @pytest.mark.parametrize("prior", ["fresh", "held_unknown", "project_held"])
 def test_legacy_no_first_dispatch_rows_recover_under_their_stop_rule(world, monkeypatch, prior):
     """A row an old launcher left at ``possible`` whose own receipt proves no first handoff."""
-    from supervisor import restart_retention
+    from ouroboros import delegate_recovery
     from supervisor.events_budget import HOLD_SAVED_WORK, hold_budget_row
     from supervisor.task_admission import revalidate_project_holds
 
@@ -385,7 +391,8 @@ def test_legacy_no_first_dispatch_rows_recover_under_their_stop_rule(world, monk
     [stopped] = restore([legacy])
     assert stopped["admitted_dispatch"] == "none"
     assert hold_reason(stopped) == HOLD_SAVED_WORK, "an application stop holds it like any never-started row"
-    monkeypatch.setattr(restart_retention, "fresh_return_transaction", lambda _root: {"queue_ids": [task["id"]]})
+    monkeypatch.setattr(delegate_recovery, "restart_receipt",  # this boot's one look returns it
+                        lambda _root, *, look=None: {"returns": {"queue_ids": [task["id"]]}, "restriction": {}, "unproved": None})
     [returned] = restore([legacy])
     assert returned["admitted_dispatch"] == "none" and hold_reason(returned) is None
     if prior == "project_held":
@@ -436,7 +443,7 @@ def test_legacy_discriminator_keeps_every_other_possible_unknown(world, monkeypa
 def test_a_receipt_busy_at_boot_is_rechecked_without_another_boot(world, monkeypatch, stop, truth):
     """The snapshot says possible and the receipt is busy: this stop's own rule applies under the
     Project custody that re-reads the receipt each tick. Proven unsent recovers; possible stays held."""
-    from supervisor import restart_retention, schedule_occurrence as occurrences
+    from supervisor import schedule_occurrence as occurrences
     from supervisor.events_budget import HOLD_OWNER_RESTART, HOLD_SAVED_WORK
     from supervisor.task_admission import revalidate_project_holds
     from ouroboros import delegate_recovery
@@ -448,8 +455,9 @@ def test_a_receipt_busy_at_boot_is_rechecked_without_another_boot(world, monkeyp
     if truth == "possible":
         assert occurrences.record_dispatch_possible(task)
     legacy = {**copy.deepcopy(task), "admitted_dispatch": "possible"}
-    if stop == "returning":
-        monkeypatch.setattr(restart_retention, "fresh_return_transaction", lambda _root: {"queue_ids": [task["id"]]})
+    if stop == "returning":  # this boot's one look returns it
+        monkeypatch.setattr(delegate_recovery, "restart_receipt",
+                            lambda _root, *, look=None: {"returns": {"queue_ids": [task["id"]]}, "restriction": {}, "unproved": None})
     if stop == "owner_restart":
         transaction = delegate_recovery.prepare_owner_restart(root)
         monkeypatch.setattr(delegate_recovery, "_PROCESS_GENERATION", transaction["generation"] + "-successor")

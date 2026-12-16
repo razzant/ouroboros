@@ -692,7 +692,7 @@ def test_a_conversation_count_keeps_its_category_but_only_telling_loss_names_hol
 
 def test_view_facts_do_not_publish_working_parts_and_keep_the_note_bytes(tmp_path):
     from types import SimpleNamespace
-    from ouroboros import observability, working_checkpoint
+    from ouroboros import observability, working_checkpoint_encoding
 
     snap = syn.snapshot(story=syn.pages(3, 40))
     level = mv.FloorLevel((("F5l", ("page-000",)),))
@@ -709,11 +709,11 @@ def test_view_facts_do_not_publish_working_parts_and_keep_the_note_bytes(tmp_pat
     ctx = SimpleNamespace(drive_root=tmp_path, task_id="receipt", task_attempt=1)
     state = {"messages": [{"role": "user", "content": "Frozen working message"}], "trace": {}}
     encode = observability._json_bytes
-    assert working_checkpoint._encode_working(ctx, state, encode)[2] == 1
+    assert working_checkpoint_encoding.encode_working(ctx, tmp_path, state, encode)[2] == 1
     for candidate in (mv.FULL_VIEW, level, mf.fit_memory_view(snap, frame(0))):
         facts = mf.view_facts(snap, candidate, window_tokens=200000, mode="low", allowances={})
         state["trace"]["memory_view"] = facts
-        _data, _whole, written = working_checkpoint._encode_working(ctx, state, encode)
+        _data, _whole, written = working_checkpoint_encoding.encode_working(ctx, tmp_path, state, encode)
         assert written == 0, "view facts (including forms, holding and counts) must stay inline"
 
 

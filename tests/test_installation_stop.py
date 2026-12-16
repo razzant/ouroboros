@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import delegate_recovery as dr
+from ouroboros.delegate_restart_records import active_path
 from ouroboros.installation_stop import installation_panic, panic_input, PANIC_RECEIPT
 from ouroboros.work_stop import current_stop
 from tests._budget_pause_exact_helpers import _install_queue
@@ -164,20 +165,21 @@ def test_emptying_never_writes_through_a_link(tmp_path):
                                  "corrupt_snapshot", "unreadable_snapshot"])
 def test_only_the_input_a_restore_held_work_by_is_received(tmp_path, monkeypatch, met):
     """Receipt pairs with the one boot look that held work by the input; any other waits for the next start. A
-    snapshot the restore could not read holds no work by it (#5015 R4): its input stays for a later start."""
-    import pathlib
-
-    from ouroboros import server_control
+    snapshot the restore could not read holds no work by it (#5015 R4): its input stays for a later start. A damaged
+    one stays as it is under that input, its bytes kept for the person, until it is moved aside (#5136)."""
+    from ouroboros import queue_observation, server_control
     from ouroboros.consciousness import panic_blocks_wake
     from ouroboros.installation_stop import write_panic_input
     from supervisor import evolution_lifecycle, queue_snapshot, worker_chat_lane
     from supervisor.evolution_lifecycle import evolution_stop_reason
     from tests.test_model_sleep import _cold_park
+    from tests.test_saved_queue_custody import _unreadable
     from tests.test_state_authority import _prior
 
     q, state, workers = _install_queue(tmp_path, monkeypatch)
     state.save_state(_prior())
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 5.0)
+    monkeypatch.setattr(queue_observation, "_DAMAGE_RECHECK_SEC", 0)
     _cold_park(tmp_path, monkeypatch, workers, wake_after_sec=3600)
     assert q.persist_queue_snapshot(reason="before_panic")
     saved = q.QUEUE_SNAPSHOT_PATH.read_bytes()
@@ -193,16 +195,10 @@ def test_only_the_input_a_restore_held_work_by_is_received(tmp_path, monkeypatch
         if met == "failed_restore":
             m.setattr(queue_snapshot, "_retain_snapshot_pending", lambda *a, **kw: 1 / 0)
         if met == "corrupt_snapshot":
-            q.QUEUE_SNAPSHOT_PATH.write_bytes(b"{")  # no reader parses it: its rows are gone for every start
+            saved = b"{"  # no reader parses it: its rows are gone for every start
+            q.QUEUE_SNAPSHOT_PATH.write_bytes(saved)
         if met == "unreadable_snapshot":  # a transient read error at the restore alone
-            real_read = pathlib.Path.read_text
-
-            def unreadable(path, *args, **kwargs):
-                if path == q.QUEUE_SNAPSHOT_PATH:
-                    raise PermissionError("a transient read error")
-                return real_read(path, *args, **kwargs)
-
-            m.setattr(pathlib.Path, "read_text", unreadable)
+            _unreadable(m, q.QUEUE_SNAPSHOT_PATH)
         assert q.restore_pending_from_snapshot() == 0 or met not in {"corrupt_snapshot", "unreadable_snapshot"}
     if late:  # written once the restore looked: by another process, or by this one's own Panic
         write_panic_input(tmp_path)
@@ -213,15 +209,19 @@ def test_only_the_input_a_restore_held_work_by_is_received(tmp_path, monkeypatch
     after = state.load_state()
     assert PANIC_RECEIPT not in after and flag.read_bytes() == b"panic" and installation_panic(tmp_path)
     # Any unreceived input still turns the controls Off; an own Panic's stop saves them. A restore that kept the
-    # saved queue (it failed, or could not read it) makes the holds barrier stop before that write, so the stored
-    # control stays on. It is no gate then: every boot gate reads the unreceived input as Panic (#5015, Opus).
-    assert after["bg_consciousness_enabled"] is (met in {"own_panic", "failed_restore", "unreadable_snapshot"})
+    # saved queue (it failed, could not read it, or found it damaged) makes the holds barrier stop before that write,
+    # so the stored control stays on. It is no gate then: every boot gate reads the unreceived input as Panic (#5015, Opus).
+    assert after["bg_consciousness_enabled"] is (met in {"own_panic", "failed_restore", "unreadable_snapshot",
+                                                         "corrupt_snapshot"})
     monkeypatch.setitem(evolution_lifecycle._STOP_LATCH, "stopped", False)
     assert panic_blocks_wake(tmp_path) and evolution_stop_reason({}) == "panic_flag"
-    if met == "unreadable_snapshot":  # the saved queue a later publication can read and that names work is kept
-        assert q.QUEUE_SNAPSHOT_PATH.read_bytes() == saved
+    if met in {"corrupt_snapshot", "failed_restore", "unreadable_snapshot"}:  # kept by every publication
+        assert q.persist_queue_snapshot(reason="next_start") is None and q.QUEUE_SNAPSHOT_PATH.read_bytes() == saved
     assert q.persist_queue_snapshot(reason="next_start") is not False
     workers.PENDING.clear()
+    if met == "corrupt_snapshot":  # still damaged, still under the input: the person moves it aside
+        assert q.restore_pending_from_snapshot() == 0 and not list(q.QUEUE_SNAPSHOT_PATH.parent.glob("*.corrupt-*"))
+        q.QUEUE_SNAPSHOT_PATH.rename(q.QUEUE_SNAPSHOT_PATH.with_name("queue_snapshot.moved.json"))
     assert q.restore_pending_from_snapshot() == (0 if met == "corrupt_snapshot" else 1)
     if met != "corrupt_snapshot":
         assert current_stop(workers.PENDING[0])["release"] == "owner"
@@ -588,6 +588,8 @@ def test_the_name_holds_panic_before_its_flush(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("ack", [False, True])
 def test_boot_consumes_only_a_prior_generations_door_independent_of_ack(tmp_path, monkeypatch, ack):
+    """Spent is only the door this start's restore held, once its holds are durable; the same door merely read
+    by a start whose restore never held it lifts nothing (#5136)."""
     from supervisor import worker_chat_lane
 
     q, _state, _workers = _install_queue(tmp_path, monkeypatch)
@@ -596,13 +598,195 @@ def test_boot_consumes_only_a_prior_generations_door_independent_of_ack(tmp_path
     row.update(generation="previous", status="normal_exit_acknowledged" if ack else "prepared")
     dr._write_restart_transaction(tmp_path, row)
     assert dr.pending_owner_restart(tmp_path)["transaction_id"] == row["transaction_id"]
+    worker_chat_lane.auto_resume_after_restart()
+    assert not dr.active_restart_transaction(tmp_path)["door_applied_at"], "read, never held by a restore"
+    assert q.restore_pending_from_snapshot() == 0
+    assert dr.owner_restart_held(tmp_path)["transaction_id"] == row["transaction_id"]
     monkeypatch.setattr(q, "persist_queue_snapshot", lambda **kw: False)
     worker_chat_lane.auto_resume_after_restart()
     assert not dr.active_restart_transaction(tmp_path)["door_applied_at"]
     monkeypatch.setattr(q, "persist_queue_snapshot", lambda **kw: True)
     worker_chat_lane.auto_resume_after_restart()
     assert dr.active_restart_transaction(tmp_path)["door_applied_at"]
-    assert not dr.pending_owner_restart(tmp_path)
+    assert not dr.pending_owner_restart(tmp_path) and not dr.owner_restart_held(tmp_path)
+
+
+def _saved_sleep(tmp_path, monkeypatch):
+    """A previous generation saved one cold sleep, a technical pause an owner Restart holds at its restore."""
+    from tests.test_model_sleep import _cold_park
+    from tests.test_state_authority import _prior
+
+    q, state, workers = _install_queue(tmp_path, monkeypatch)
+    state.save_state(_prior())
+    monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 5.0)
+    _cold_park(tmp_path, monkeypatch, workers, wake_after_sec=3600)
+    assert q.persist_queue_snapshot(reason="before_restart")
+    with monkeypatch.context() as previous:
+        previous.setattr(dr, "_PROCESS_GENERATION", "previous-process")
+        door = dr.prepare_owner_restart(tmp_path)
+    workers.PENDING.clear()
+    return q, workers, door
+
+
+def test_an_owner_restart_record_the_restore_cannot_read_waits_and_only_its_held_door_is_spent(tmp_path, monkeypatch):
+    """#5136 R3-11: an owner Restart record the restore cannot read is unknown, never none. The restore waits until it
+    reads it and holds the restored sleep by that door, and the start spends exactly it. A door first read after that
+    restore was applied to no work: it stays, and nothing resumes over it."""
+    from supervisor import worker_chat_lane
+    from tests.test_saved_queue_custody import _unreadable
+
+    q, workers, door = _saved_sleep(tmp_path, monkeypatch)
+    looks = []
+    with monkeypatch.context() as fault:
+        _unreadable(fault, dr._restart_transaction_path(tmp_path, door["transaction_id"]))
+
+        def waiting(code, _detail):
+            looks.append(code)
+            fault.undo()  # readable from the next look
+            return True
+
+        assert q.restore_pending_from_snapshot(waiting=waiting) == 1
+    assert looks == ["restart_record", "read"]
+    stop = current_stop(workers.PENDING[0])
+    assert (stop.get("release"), stop.get("door")) == ("resume", "owner_restart")
+    assert dr.owner_restart_held(tmp_path)["transaction_id"] == door["transaction_id"]
+    (tmp_path / "state/pending_restart_verify.json").write_text("{}", encoding="utf-8")
+    admitted, recovered = _boot_stubs(monkeypatch, workers)
+    worker_chat_lane.auto_resume_after_restart()
+    assert dr._read_restart_transaction(tmp_path, door["transaction_id"])["door_applied_at"]
+    with monkeypatch.context() as later:
+        later.setattr(dr, "_PROCESS_GENERATION", "another-process")
+        unapplied = dr.prepare_owner_restart(tmp_path)
+    worker_chat_lane.auto_resume_after_restart()
+    assert not dr._read_restart_transaction(tmp_path, unapplied["transaction_id"])["door_applied_at"]
+    assert (admitted, recovered) == ([], [])
+
+
+@pytest.mark.parametrize("malformed", ["pointer", "record", "status-list", "return-object"])
+def test_a_malformed_restart_record_refuses_no_start_and_holds_the_restored_sleep_once(tmp_path, monkeypatch, malformed):
+    """#5136 R3-01/R3-16: bytes no reader can parse prove no return and refuse no start. They may hide an owner
+    Restart, so the restore holds the sleep it restores by a fresh legacy door naming no work; that start spends it,
+    and the next start's restore meets no restriction."""
+    from ouroboros import owner_wait, server_boot, server_entrypoint
+    from ouroboros.control_actor import owner_door
+    from ouroboros.task_results import STATUS_RUNNING, write_task_result
+    from supervisor import worker_chat_lane
+    from supervisor.events_budget import HOLD_SAVED_WORK, budget_hold_fact
+    from tests._budget_pause_exact_helpers import _loop_ctx
+
+    monkeypatch.setenv("OUROBOROS_RESTART_RECEIVER_GENERATION", "")
+    monkeypatch.delenv(dr.PLANNED_RESTART_TRANSACTION_ENV, raising=False)
+    q, workers, door = _saved_sleep(tmp_path, monkeypatch)
+    assert dr.acknowledge_observed_restart_exit(tmp_path, supervisor_pid=os.getpid(), exit_code=42)
+    prior = {**dr.active_restart_transaction(tmp_path), "transaction_id": "older-wait", "task_ids": ["question"]}
+    dr._write_restart_transaction(tmp_path, prior)
+    write_task_result(tmp_path, "question", STATUS_RUNNING, chat_id=1)
+    ctx, loop = _loop_ctx(tmp_path, "question")
+    wait = owner_wait.checkpoint_owner_wait(ctx, loop.messages, {}, {}, 1, [], set())
+    owner_wait.set_owner_wait(tmp_path, "question", {**wait, "state": "waiting"})
+    saved = json.loads(q.QUEUE_SNAPSHOT_PATH.read_bytes())
+    saved["pending"].append({"id": "question", "attempt": 1, "task": {
+        "id": "question", "type": "task", "chat_id": 1, "_attempt": 1,
+        "_owner_wait_resume": {**wait, "restart_transaction_id": "older-wait"}}})
+    saved["pending_count"] = len(saved["pending"])
+    q.QUEUE_SNAPSHOT_PATH.write_text(json.dumps(saved), encoding="utf-8")
+    if malformed == "pointer":
+        active_path(tmp_path).write_bytes(b"")
+    elif malformed == "record":
+        dr._restart_transaction_path(tmp_path, door["transaction_id"]).write_bytes(b"{")
+    else:
+        active = dr.active_restart_transaction(tmp_path)
+        active.update({"status": [active["status"]]} if malformed == "status-list" else
+                      {"return_ids": {"sleeper": True}})
+        dr._write_restart_transaction(tmp_path, active)
+    server_entrypoint.release_admission_for_tests()
+    try:
+        assert server_entrypoint.admit_data_root(tmp_path, wait_sec=0)
+        assert server_boot.restart_proof_refusal(tmp_path) == ""
+    finally:
+        server_entrypoint.release_admission_for_tests()
+    assert dr.restart_queue_source(tmp_path) == {}
+    assert q.restore_pending_from_snapshot() == 2
+    by_id = {task["id"]: task for task in workers.PENDING}
+    stop = current_stop(by_id["sleeper"])
+    assert (stop.get("release"), stop.get("door")) == ("resume", "owner_restart")
+    question = by_id["question"]
+    assert budget_hold_fact(question)["reason"] == HOLD_SAVED_WORK and not question.get("_owner_wait_resume")
+    assert question["_working_recovery"]["wait_id"] == wait["wait_id"]
+    held = dr.owner_restart_held(tmp_path)
+    assert held["generation"] == "legacy" and held["transaction_id"] != door["transaction_id"]
+    assert not held["task_ids"] and not held.get("return_ids") and not held.get("carried_from")
+    admitted, recovered = _boot_stubs(monkeypatch, workers)
+    worker_chat_lane.auto_resume_after_restart()
+    assert (admitted, recovered) == ([], []) and not dr.pending_owner_restart(tmp_path)
+    assert dr.boot_door(tmp_path) == "", "spent once, it does not recur"
+    with owner_door("fixture"):
+        assert q.resume_budget_paused_task("question")["ok"], "Resume checks the saved wait, not the damaged grant"
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_restore_after_a_received_owner_restart_keeps_the_older_body_its_restriction(tmp_path, monkeypatch, refused):
+    """At the checkout boundary (or an interruption there), an older body reads the owner restriction but no grant.
+    A reset proven not to touch the tree gives the original process its still-unspent receipt back."""
+    from ouroboros import server_boot, server_entrypoint, store_switch
+    from ouroboros.gateway import control
+    from supervisor import git_ops
+    from supervisor.git_ops_reset import IndexLockRefusal
+
+    def parent_reader(root):  # 12ba7c64's pending_owner_restart, run by the older body's own generation
+        row = dr.active_restart_transaction(root)
+        return row if (row.get("door") == "owner_restart" and not row.get("door_applied_at")
+                       and row.get("status") in {"prepared", "normal_exit_acknowledged"}
+                       and (row.get("generation"), row.get("supervisor_pid")) != ("older-body", os.getpid())) else {}
+
+    monkeypatch.setenv("OUROBOROS_RESTART_RECEIVER_GENERATION", "")
+    monkeypatch.delenv(dr.PLANNED_RESTART_TRANSACTION_ENV, raising=False)
+    with monkeypatch.context() as previous:
+        previous.setattr(dr, "_PROCESS_GENERATION", "previous-process")
+        door = dr.prepare_owner_restart(tmp_path)
+    assert dr.acknowledge_observed_restart_exit(tmp_path, supervisor_pid=os.getpid(), exit_code=42)
+    server_entrypoint.release_admission_for_tests()
+    try:
+        assert server_entrypoint.admit_data_root(tmp_path, wait_sec=0)
+        assert server_boot.restart_proof_refusal(tmp_path) == ""
+    finally:
+        server_entrypoint.release_admission_for_tests()
+    assert dr.active_restart_transaction(tmp_path)["status"] == "return_bound" and not parent_reader(tmp_path)
+    before = active_path(tmp_path).read_bytes()
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(git_ops, "git_capture", lambda cmd: (0, "a" * 40, ""))
+    monkeypatch.setattr(control, "_body_refusal", lambda: {})
+    monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)
+    monkeypatch.setattr(control, "boot_checkout_refusal", lambda _repo: "")  # synthetic switch, not a checkout test
+    monkeypatch.setattr(control, "_acquire_repo_mutation_lock", lambda: (None, None))
+    monkeypatch.setattr(control, "_quiesce_repo_writers", lambda reason: [])
+    monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
+    monkeypatch.setattr(store_switch, "reset_profile_refusal", lambda *args: "")
+    restarted = []
+
+    def switch(*args, **kwargs):
+        restated = parent_reader(tmp_path)  # can be read before the checkout leaves the newer tree
+        assert restated["generation"] == "legacy" and restated["transaction_id"] != door["transaction_id"]
+        assert not restated["task_ids"] and not restated.get("return_ids") and not restated.get("carried_from")
+        assert not dr.acknowledge_observed_restart_exit(tmp_path, supervisor_pid=os.getpid(), exit_code=42)
+        with pytest.raises(OSError, match="Restore has not settled"):
+            dr.restart_receipt(tmp_path)  # a concurrent queue restore waits; it doesn't apply this provisional hold
+        if refused:
+            fault = IndexLockRefusal(128, ["git", "reset"], stderr="index.lock")
+            fault.before_tree_effects = True
+            raise fault
+        return True, "checkout completed", False
+
+    monkeypatch.setattr(store_switch, "switch_or_reset", switch)
+    status, payload = control.rollback_through_door("previous", door="ui_rollback",
+                                                    request_restart=lambda: restarted.append(True) or True)
+    if refused:
+        assert (status, payload["reason"], restarted) == (409, "restore_not_applied", [])
+        assert active_path(tmp_path).read_bytes() == before
+        assert dr.restart_receipt(tmp_path)["returns"]["transaction_id"] == door["transaction_id"]
+    else:
+        assert status == 200 and payload["restarting"] and restarted == [True] and parent_reader(tmp_path)
+    assert dr._read_restart_transaction(tmp_path, door["transaction_id"])["status"] == "return_bound"
 
 
 def test_worker_reads_only_its_generation_and_cannot_ensure_a_daemon(tmp_path, monkeypatch):
@@ -775,11 +959,12 @@ def test_an_old_restart_input_that_one_look_cannot_read_still_holds_the_restored
 @pytest.mark.parametrize("kind", ["byte", "flag"])
 def test_a_start_resumes_nothing_over_an_old_restart_input_it_could_not_read(tmp_path, monkeypatch, kind):
     """#5015 X3: the same one failed look, in the start's resume step (its restore met no such input). It resumes
-    nothing, and the input stays for the next start's look, which translates it."""
+    nothing, and the input stays for the next start's look, which translates it. That door no restore held stays
+    unapplied, nothing resuming over it, until a start's restore holds it and its resume step spends it (#5136)."""
     from supervisor import worker_chat_lane
     from tests.test_state_authority import _prior
 
-    _q, state, workers = _install_queue(tmp_path, monkeypatch)
+    q, state, workers = _install_queue(tmp_path, monkeypatch)
     state.save_state(_prior())
     (tmp_path / "state/pending_restart_verify.json").write_text("{}", encoding="utf-8")
     admitted, recovered = _boot_stubs(monkeypatch, workers)
@@ -789,26 +974,60 @@ def test_a_start_resumes_nothing_over_an_old_restart_input_it_could_not_read(tmp
         assert (admitted, recovered) == ([], []), start
         if start == 0:
             assert path.read_bytes() == b"owner_restart_no_resume" and not dr.active_restart_transaction(tmp_path)
-    assert dr.active_restart_transaction(tmp_path)["door_applied_at"]
+    assert not dr.active_restart_transaction(tmp_path)["door_applied_at"], "translated, applied by no restore"
+    assert q.restore_pending_from_snapshot() == 0
+    worker_chat_lane.auto_resume_after_restart()
+    assert (admitted, recovered) == ([], []) and dr.active_restart_transaction(tmp_path)["door_applied_at"]
 
 
-def test_failed_skeleton_publication_restores_the_previous_pointer(tmp_path, monkeypatch):
-    before = dr.prepare_owner_restart(tmp_path)
-    pointer = dr._active_restart_transaction_path(tmp_path)
-    raw = pointer.read_bytes()
-    write = dr.atomic_write_json
+@pytest.mark.parametrize("landed", [False, True], ids=["before-replace", "after-replace"])
+def test_failed_skeleton_publication_restores_the_previous_pointer(tmp_path, monkeypatch, landed):
+    from ouroboros import delegate_restart_records
+    from ouroboros.delegate_state_sweep import sweep_settled_delegate_state
 
-    def fail(path, value):
-        if path == pointer:
+    dr.prepare_owner_restart(tmp_path, carried={"task_ids": ["saved"], "return_ids": ["saved"]})
+    assert dr.acknowledge_observed_restart_exit(tmp_path, supervisor_pid=os.getpid(), exit_code=42)
+    before = dr.active_restart_transaction(tmp_path)
+    assert dr.restart_queue_source(tmp_path) == before  # a real selectable source to preserve
+    pointer = active_path(tmp_path)
+    previous_tx = dr._restart_transaction_path(tmp_path, before["transaction_id"])
+    raw, previous_raw = pointer.read_bytes(), previous_tx.read_bytes()
+    write = delegate_restart_records.atomic_write_json
+    failed_ids = []
+
+    def fail(path, value, **kwargs):
+        if path == pointer and value["transaction_id"] != before["transaction_id"]:
+            failed_ids.append(value["transaction_id"])
+            if landed:
+                write(path, value, **kwargs)  # the new pointer really took the name before the error
+                assert pointer.read_bytes() != raw
             raise OSError("injected publication failure")
-        return write(path, value)
+        return write(path, value, **kwargs)
 
-    monkeypatch.setattr(dr, "atomic_write_json", fail)
-    with pytest.raises(OSError):
+    monkeypatch.setattr(delegate_restart_records, "atomic_write_json", fail)
+    with pytest.raises(OSError, match="injected publication failure"):
         dr.prepare_owner_restart(tmp_path)
     assert pointer.read_bytes() == raw
-    assert dr.active_restart_transaction(tmp_path)["transaction_id"] == before["transaction_id"]
-    assert len(list(pointer.parent.glob("*.json"))) == 2
+    assert previous_tx.read_bytes() == previous_raw
+    assert dr.active_restart_transaction(tmp_path) == before
+    assert dr.restart_queue_source(tmp_path) == before
+    failed_id, = failed_ids
+    orphan = dr._restart_transaction_path(tmp_path, failed_id)
+    assert set(pointer.parent.glob("*.json")) == {pointer, previous_tx, orphan}
+    row = json.loads(orphan.read_bytes())
+    assert (row["transaction_id"], row["status"], row["task_ids"]) == (failed_id, "prepared", [])
+    assert not any(row.get(key) for key in ("exit_code", "return_ids", "carried_from", "carried_owner_restart"))
+    assert not dr.restart_handoff_source(tmp_path, row)
+
+    # The normal sweep may remove just the unreferenced record once it ages out, not during failure recovery.
+    stamp = orphan.stat().st_mtime
+    fresh = sweep_settled_delegate_state(tmp_path, retention_days=1, now=stamp)
+    assert not fresh["removed"] and not fresh["errors"] and not fresh["skipped"] and orphan.exists()
+    aged = sweep_settled_delegate_state(tmp_path, retention_days=1, now=stamp + 2 * 86400)
+    assert aged["removed"] == [f"{orphan.parent.name}/{orphan.name}"] and not aged["errors"] and not aged["skipped"]
+    assert set(pointer.parent.glob("*.json")) == {pointer, previous_tx}
+    assert pointer.read_bytes() == raw and previous_tx.read_bytes() == previous_raw
+    assert dr.restart_queue_source(tmp_path) == before
 
 
 @pytest.mark.parametrize("status", ["prepared", "normal_exit_acknowledged"])

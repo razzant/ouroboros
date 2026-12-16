@@ -186,6 +186,9 @@ def test_writer_module_query_names_its_entities():
     assert "state/state.json" in entities
     store = persistence_entities_written_by(REPO, "ouroboros/usage_store.py")
     assert any("usage.sqlite" in r.entity for r in store)
+    recovery = persistence_entities_written_by(REPO, "ouroboros/delegate_recovery.py")
+    assert any("`state/delegate_recovery_transactions/`" in row.entity for row in recovery)
+    assert persistence_entities_written_by(REPO, "ouroboros.delegate_recovery") == recovery
     # A dotted spelling of the same writer answers identically.
     assert persistence_entities_written_by(REPO, "supervisor.state") == \
         persistence_entities_written_by(REPO, "supervisor/state.py")
