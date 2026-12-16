@@ -777,7 +777,9 @@ def _open_role(page, role):
     """A role's page as the owner opens it: from Models, so it lies over that page and its Back leads there (beside
     the list a first-level page has no Back: the list is its way back, docs/DESIGN.md "Settings")."""
     open_settings(page, "models")
-    _settled(page, "models").locator(f'[data-entry-id="{role}"]').click()  # the role's row is its door
+    head = _settled(page, "models").locator(f'[data-entry-id="{role}"]')
+    # A fallback head has separate Move and Remove controls beside its door.
+    (head.locator("[data-entry-open]") if role.startswith("fallback/") else head).click()
     settings_page(page, f"models/role/{role}").wait_for(state="visible")
     back = header_back(page)
     assert back.is_visible() and back.get_attribute("aria-label") == "Back to Models"
@@ -860,14 +862,15 @@ def test_a_fallbacks_save_and_move_stand_on_the_list_as_pressed_whatever_a_read_
     fallback_keys = [fallbacks, "USE_LOCAL_FALLBACK", "OUROBOROS_MODEL_ACCOUNTS", windows, "OUROBOROS_MODEL_PROCESSING_PREFERENCES"]
     page, server = _page(subscription_ui)
     editor = _open_role(page, "fallback/1")
-    expect(editor.locator("[data-model-role-model]")).to_have_value("claude-opus-test")
+    model, save = editor.locator("[data-model-role-model]"), editor.locator("[data-editor-save]")
+    expect(model).to_have_value("claude-opus-test")
     parts = """() => { const at = document.querySelector('#page-settings [data-settings-page="models/role/fallback/1"]');
         const parts = ['[data-model-role]', '[data-model-role-source]', '[data-model-role-model]'].map((s) => at.querySelector(s));
         return [...parts, parts[1].firstElementChild]; }"""
     page.evaluate(f"() => {{ window.roleParts = ({parts})(); }}")
     shown = "path => window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', {detail: {path, place: 'settings'}}))"
     page.evaluate(shown, "models/role/fallback/1")  # read again, unchanged
-    editor.locator("[data-editor-save]").click()  # untouched: nothing to save, and the page reads once more
+    save.click()  # untouched: nothing to save, and the page reads once more
     expect(editor.locator("[data-editor-result]")).to_contain_text("Nothing to save")
     assert page.evaluate(f"() => ({parts})().every((node, at) => node === window.roleParts[at])"), "the reads kept every node"
     assert not server.posts
@@ -883,7 +886,7 @@ def test_a_fallbacks_save_and_move_stand_on_the_list_as_pressed_whatever_a_read_
 
     reads = lambda url: urlparse(url).path == "/api/settings" and not urlparse(url).query  # noqa: E731
     page.route(reads, hold)
-    editor.locator("[data-editor-save]").click()
+    save.click()
     page.wait_for_function("window.modelReadsHeld >= 1")
     save_read = held[0]
     # Another device moves kimi to the top; the page, shown again, reads that while the Save's read waits.
@@ -894,7 +897,8 @@ def test_a_fallbacks_save_and_move_stand_on_the_list_as_pressed_whatever_a_read_
     released = held[1:]
     for route in released:
         server.answer(route)
-    expect(editor.locator("[data-model-role-model]")).not_to_have_value("claude-opus-test")
+    expect(model).to_have_value("moonshotai/kimi-k3-pro")
+    expect(save).to_have_attribute("aria-busy", "true")  # this is the shown read, not the held Save completing
     page.unroute(reads, hold)
     for route in held[1 + len(released):]:
         server.answer(route)
@@ -914,6 +918,7 @@ def test_a_fallbacks_save_and_move_stand_on_the_list_as_pressed_whatever_a_read_
         windows: {"fallback": [128000, 0, 0]},
     }, as_read)
     assert server.values[fallbacks] == "anthropic::claude-opus-test, moonshotai/kimi-k3-pro, openai::gpt-sol"
+    assert server.values[windows] == {"fallback": [128000, 0, 0]}
     page.close()
 
 

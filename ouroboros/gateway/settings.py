@@ -1387,8 +1387,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         mode_key = "OUROBOROS_RUNTIME_MODE"
         pending_runtime_mode = _norm_runtime_mode(document.get(mode_key, old_settings.get(mode_key)))
         current_runtime_mode = get_runtime_mode()
-        old_effective_settings = dict(old_settings)
-        old_effective_settings["OUROBOROS_RUNTIME_MODE"] = current_runtime_mode
+        old_effective_settings = {**old_settings, mode_key: current_runtime_mode}
         incoming_lists = read_list_edits(body, old_settings)
         if body.get("GITHUB_REPO") is not None and not isinstance(body["GITHUB_REPO"], str):
             return unsaved_error("GITHUB_REPO must be a repository name or empty.", 400)
@@ -1477,8 +1476,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         # before the save and starts just after may miss the notice; a generation handshake would cost more than this warning.
         started_before_save = _has_started_agent_tasks()
         landing = {key: value for key, value in without_unset({**document, **written}, unset).items() if key not in dropped}
-        network_error = _network_settings_error(request, current, old_settings, document=document, proposed=landing)
-        if network_error is not None:
+        if (network_error := _network_settings_error(request, current, old_settings, document=document, proposed=landing)) is not None:
             return network_error
         if code_local:
             written.update(local_code_fields())
@@ -1513,12 +1511,10 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
 
         # Tolerate stubbed side effects returning None (test harnesses).
         warnings = list(side_effect_warnings or [])
-        if provider_defaults_changed:
-            change_kind = classify_runtime_provider_change(old_effective_settings, current)
-            if change_kind == "direct_normalize":
-                warnings.append(
-                    "Normalized direct-provider routing because OpenRouter is not configured for the active provider."
-                )
+        if provider_defaults_changed and classify_runtime_provider_change(old_effective_settings, current) == "direct_normalize":
+            warnings.append(
+                "Normalized direct-provider routing because OpenRouter is not configured for the active provider."
+            )
         try:
             from supervisor.message_bus import get_bridge
             get_bridge().configure_from_settings(current)

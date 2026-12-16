@@ -1157,8 +1157,8 @@ test('a kept fallback preserves its unfinished field while source choices follow
         assert.match(editor.entry().errors[0], /context window must be a positive whole number/);
         assert.ok(choices().includes('api:openai'), 'the newly added account still reaches the kept form');
         assert.equal(editor.collect().OUROBOROS_MODEL, 'owner/new-main');
-        // Discarding the draft still takes the stored field anew, including a new numeric value.
-        editor.load({ ...settings, OUROBOROS_MODEL_CONTEXT_WINDOWS: { fallback: [0, 0, 32768] } }, contract);
+        // Discard uses reset, unlike a clean read on the same route. It drops the native invalid edit.
+        editor.load({ ...settings, OUROBOROS_MODEL_CONTEXT_WINDOWS: { fallback: [0, 0, 32768] } }, contract, { reset: true });
         assert.notEqual(host.querySelector('[data-model-role-context]'), field);
         assert.equal(editor.entry().context, 32768);
         assert.deepEqual(editor.entry().errors, []);

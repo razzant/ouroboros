@@ -370,6 +370,8 @@ def test_existing_builtin_key_keeps_typing_and_rebases_only_on_its_receipt(subsc
     ui, page = subscription_ui, subscription_ui["page"]
     page.set_viewport_size({"width": 1000, "height": 681})
     requests, replies, held = [], [], []
+    read_revisions = []
+    masked = "fixture-..."  # all four keys deliberately have the same visible prefix
     read_unavailable = False
 
     def stored_key():
@@ -382,10 +384,14 @@ def test_existing_builtin_key_keeps_typing_and_rebases_only_on_its_receipt(subsc
         def settings(route):
             if route.request.method == "GET":
                 if read_unavailable:
+                    read_revisions.append(None)
                     route.fulfill(status=503, json={"error": "The saved settings could not be read."})
                     return
                 response = worker.submit(http.get, "/api/settings").result(timeout=8)
                 assert response.status_code == 200 and not any(value in response.text for value in (initial, first, later, other))
+                current = response.json()
+                assert current[key] == masked
+                read_revisions.append(next(row["edit_revision"] for row in current["_meta"]["connections"] if row["id"] == "anthropic"))
             else:
                 assert route.request.method == "POST"
                 body = route.request.post_data_json
@@ -404,34 +410,44 @@ def test_existing_builtin_key_keeps_typing_and_rebases_only_on_its_receipt(subsc
         editor = open_settings(page, "accounts/key/anthropic")
         field = editor.locator('[data-connection-field="api_key"]')
         save, line = editor.locator("[data-editor-save]"), editor.locator("[data-editor-result]")
-        expect(field).not_to_have_value("")  # an already configured key, filled from the real masked GET
+        expect(field).to_have_value(masked)  # an already configured key, filled from the real masked GET
+        shown_revision = read_revisions[-1]  # all reads before the first write name the initial binding
         field.fill(first)
         save.click()
         page.wait_for_function("window.builtinKeyReplyHeld === true")
         receipt = replies[0].json()
-        assert replies[0].status_code == 200 and receipt["saved"] and stored_key() == first
+        assert replies[0].status_code == 200 and receipt["status"] == "saved" and stored_key() == first
         revision = receipt["connection_edit"]
-        assert requests[0][key] == first and requests[0]["if_unchanged"]["connection_edit"] != revision
+        assert requests == [{key: first, "if_unchanged": {"connection_edit": shown_revision}}]
+        assert shown_revision and revision and shown_revision != revision
         field.fill(later)
         field.evaluate("e => { window.builtinKeyField = e; e.setSelectionRange(2, 6, 'backward'); }")
+        read_unavailable = readback == "unavailable"
+        expected_read = None if read_unavailable else revision
         if readback == "newer":
             moved = worker.submit(http.post, "/api/settings", json={key: other, "if_unchanged": {"connection_edit": revision}},
                                   headers=APP).result(timeout=8)
-            assert moved.status_code == 200 and moved.json()["connection_edit"] != revision and stored_key() == other
-        read_unavailable = readback == "unavailable"
+            assert moved.status_code == 200 and moved.json()["status"] == "saved" and stored_key() == other
+            expected_read = moved.json()["connection_edit"]
+            assert expected_read and expected_read != revision
+        read_revisions.clear()
         answer(held.pop(), replies[0])
         expect(line).to_contain_text("Changes made since are not saved yet" if readback == "matches"
                                      else "Discard changes to read it")
         assert field.evaluate("e => [e === window.builtinKeyField, e === document.activeElement, e.value,"
                               " e.selectionStart, e.selectionEnd, e.selectionDirection]") == [True, True, later, 2, 6, "backward"]
         assert len(requests) == 1 and stored_key() == (other if readback == "newer" else first)
+        assert expected_read in read_revisions
         if readback == "matches":
             save.click()
             expect(line).to_contain_text("Saved")
             expect(editor.locator("[data-editor-discard]")).to_be_hidden()
-            assert len(requests) == 2 and set(requests[1]) == {key, "if_unchanged"}
-            assert requests[1][key] == later and requests[1]["if_unchanged"]["connection_edit"] == revision
-            assert replies[1].status_code == 200 and replies[1].json()["saved"] and stored_key() == later
+            assert requests == [
+                {key: first, "if_unchanged": {"connection_edit": shown_revision}},
+                {key: later, "if_unchanged": {"connection_edit": revision}},
+            ]
+            assert replies[1].status_code == 200 and replies[1].json()["status"] == "saved" and stored_key() == later
+            assert replies[1].json()["connection_edit"] != revision
         else:
             expect(save).to_be_disabled()
             expect(editor.locator("[data-editor-discard]")).to_be_visible()

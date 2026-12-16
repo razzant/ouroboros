@@ -458,19 +458,24 @@ def test_ui_smoke_agents_page_drawn_anew_keeps_the_caret_on_the_action_it_held(d
             page.on("request", lambda request: posts.append(request.url)
                     if request.method == "POST" and request.url in writes else None)
 
+            held = None
+
+            def hold_read(route):
+                if held is None or route.request.method != "GET":
+                    route.fallback()
+                    return
+                held.append(route)
+                page.evaluate("window.agentReadHeld = true")
+
+            def read_roster(document):
+                stored = document[key]
+                return json.loads(stored) if isinstance(stored, str) else stored
+
             def drawn_anew(agent_id, action, edited_use):
-                held = []
-
-                def hold_read(route):
-                    if route.request.method != "GET":
-                        route.fallback()
-                        return
-                    held.append(route)
-                    page.evaluate("window.agentReadHeld = true")
-
+                nonlocal held
                 # Arm before opening: the editor's mount and the shell's shown share one in-flight read.
                 page.evaluate("window.agentReadHeld = false")
-                page.route(settings_url, hold_read)
+                held = []
                 editor = open_entry(page, agent_id)
                 page.wait_for_function("window.agentReadHeld === true", timeout=15_000)
                 description = editor.locator('[data-subagent-field="recommended_use"]')
@@ -484,8 +489,7 @@ def test_ui_smoke_agents_page_drawn_anew_keeps_the_caret_on_the_action_it_held(d
                 before = page.request.get(settings_url, timeout=15_000)
                 assert before.ok, before.status
                 document = before.json()
-                stored = document[key]
-                items = json.loads(stored) if isinstance(stored, str) else stored
+                items = read_roster(document)
                 entry = next(item for item in items["items"] if item["subagent_id"] == agent_id)
                 expect(description).to_have_value(entry["recommended_use"])
                 entry["recommended_use"] = edited_use
@@ -494,15 +498,25 @@ def test_ui_smoke_agents_page_drawn_anew_keeps_the_caret_on_the_action_it_held(d
                 }, timeout=15_000)
                 assert updated.ok and updated.json().get("ok") is True, updated.text()
 
-                page.unroute(settings_url, hold_read)
-                for route in held:
-                    route.continue_()
+                # Removing the last interceptor already releases its in-flight routes. Keep it
+                # installed and let new requests pass while continuing the ones this test held.
+                pending, held = held, None
+                with page.expect_response(lambda response: any(response.request is route.request for route in pending),
+                                          timeout=15_000) as read:
+                    for route in pending:
+                        route.continue_()
+                assert read.value.ok, read.value.status
+                fresh = read.value.json()
+                assert fresh["_meta"]["tokens"][key] != document["_meta"]["tokens"][key]
+                entry = next(item for item in read_roster(fresh)["items"] if item["subagent_id"] == agent_id)
+                assert entry["recommended_use"] == edited_use
                 expect(description).to_have_value(edited_use, timeout=15_000)
                 assert page.evaluate("!window.agentControl.isConnected"), "The edited roster must redraw the control"
                 expect(control).to_be_focused()
                 return control
 
             level = _open_agents(page, url)
+            page.route(settings_url, hold_read)
             remove = drawn_anew("api_scout", "[data-editor-remove]", "Scouting notes edited elsewhere.")
             page.keyboard.press("Enter")
             dialog = page.locator(".confirm-dialog")
