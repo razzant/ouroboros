@@ -17,6 +17,9 @@ import zipfile
 
 from ouroboros import work_domain
 from ouroboros.force_remove import force_rmtree
+from ouroboros.git_observation import (
+    _regular_stamp, host_git_env, native_preimage_dirs, raw_blob_digest, raw_blob_side,
+)
 
 
 log = logging.getLogger(__name__)
@@ -45,7 +48,7 @@ def _side(path):
     work = work_domain.is_work(path)  # a work path's identity through the confined intake, never a service open
     try:
         mode = (work_domain.lstat(path) if work else path.lstat()).st_mode
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return None
     if stat.S_ISLNK(mode):
         link = work_domain.readlink(path) if work else os.readlink(path)
@@ -54,8 +57,11 @@ def _side(path):
                 "sha256": sha256(data).hexdigest(), "mode": stat.S_IMODE(mode)}
     if not stat.S_ISREG(mode):
         raise ValueError(f"file-result path is not a file or symlink: {path}")
-    return {"kind": "file", **(work_domain.measure(path) if work else stream_artifact_file(path)),
-            "mode": stat.S_IMODE(mode)}
+    if work:
+        measured = work_domain.measure(path)
+    else:
+        measured = stream_artifact_file(path)
+    return {"kind": "file", **measured, "mode": stat.S_IMODE(mode)}
 
 
 UNAPPLIED_FILE_ARTIFACT = "workspace_unapplied_file"
@@ -151,16 +157,138 @@ def _git_side(root, base_ref, relative):
                             cwd=root, capture_output=True, check=True).stdout
     if not entry:
         return None
-    fields = entry.split(b"\t", 1)[0].split()
-    mode, kind, oid = fields
+    mode, kind, oid = entry.split(b"\t", 1)[0].split()
     if kind != b"blob":
         raise ValueError(f"unsupported Git file-result baseline: {relative}")
+    return _git_blob_side(root, f"{mode.decode('ascii')} {oid.decode('ascii')}")
+
+
+def staged_removal_sources(root, git, head, stage):
+    """Observe only staged removals still on disk and entering the native copy, before Git normalizes them."""
+    from ouroboros.tools.patch_staging import beyond_symlink
+    from ouroboros.workspace_patch_rules import _sensitive_untracked_reason
+
+    removed = git("diff-index", "--cached", "--no-renames", "--diff-filter=D", "--name-only", "-z", head, "--")
+    names = set(removed.decode("utf-8", "surrogateescape").split("\0")) & set(stage)
+    result = {}
+    for name in sorted(names):
+        path = root / name
+        if "\\" in name or _sensitive_untracked_reason(name) or beyond_symlink(root, name):
+            continue
+        try:
+            stamp = _regular_stamp(work_domain.lstat, path, symlinks=True)
+            side = _side(path) if stamp else None
+        except (OSError, ValueError):
+            side, stamp = None, ()  # only a return that needs this observation is blocked
+        result[name] = (side, stamp)
+    return result
+
+
+def finish_staged_removal_sources(target, checkout, observations, receipts):
+    """A returned file compares to the real checkout here, and to the real source there."""
+    for name, (source, stamp) in observations.items():
+        try:
+            same = bool(stamp) and stamp == _regular_stamp(work_domain.lstat, target / name, symlinks=True)
+            checked_out = _side(_path(checkout, name)) if same else None
+        except (OSError, ValueError):
+            checked_out = None
+        receipts[name] = (source, checked_out) if source and checked_out else None
+
+
+def observe_native_preimages(root, git, head, stage, unchanged):
+    """Measure raw source bytes before staging, even for a small input that may become a large result."""
+    from ouroboros.workspace_patch_rules import _sensitive_untracked_reason
+
+    removed = staged_removal_sources(root, git, head, stage) if head else {}
+    paths = [name for name in stage if name not in removed and name not in unchanged and "\\" not in name
+             and not _sensitive_untracked_reason(name)]
+    observed = {}
+    try:
+        object_format = ("sha256" if len(head) == 64 else "sha1") if head else (
+            git("rev-parse", "--show-object-format").strip().decode("ascii") if paths else "")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return removed, unchanged, observed
+    if object_format not in {"sha1", "sha256"}:
+        return removed, unchanged, observed
+    for directory, lstat, names in native_preimage_dirs(root, paths):
+        for name, leaf in names:
+            try:
+                stamp = _regular_stamp(lstat, leaf, symlinks=True)
+                if not stamp:
+                    continue
+                if stat.S_ISLNK(stamp[2]):
+                    side = _side(root / name)
+                    if not side or side["kind"] != "symlink":
+                        continue
+                    digest = raw_blob_digest(object_format, side["size"])
+                    digest.update(os.fsencode(side["link_target"]))
+                    raw_oid = digest.hexdigest().encode("ascii")
+                else:
+                    raw_oid, side = raw_blob_side(directory, leaf, stamp, object_format)
+                observed[name] = stamp, raw_oid, side
+            except (OSError, ValueError):
+                continue  # A locked or changing leaf does not disturb its siblings' observations.
+    return removed, unchanged, observed
+
+
+def finish_native_preimages(target, checkout, inventory, observations):
+    """Sparse, dispatch-bound evidence: omitted = measured Git equality, null = no proof."""
+    removed, unchanged, observed = observations
+    receipts, raw, entries = {}, {}, {}
+    finish_staged_removal_sources(target, checkout, removed, receipts)
+    for row in inventory.split(b"\0"):
+        meta, sep, path_bytes = row.partition(b"\t")
+        if not sep:
+            continue
+        mode, kind, oid = meta.split()
+        name = path_bytes.decode("utf-8", "surrogateescape")
+        if kind == b"blob" and name not in removed and name not in unchanged:
+            raw[name] = None
+            if name in observed:
+                entries[name] = mode, oid
+    for _, lstat, names in native_preimage_dirs(target, entries):
+        for name, leaf in names:
+            stamp, raw_oid, side = observed[name]
+            mode, oid = entries[name]
+            try:
+                if stamp != _regular_stamp(lstat, leaf, symlinks=True):
+                    continue
+                if side["kind"] == "symlink":
+                    if not _matches(_side(target / name), side):
+                        continue
+                    git_mode = b"120000"
+                else:
+                    git_mode = b"100755" if stamp[2] & 0o111 else b"100644"
+                if (git_mode, raw_oid) == (mode, oid):
+                    del raw[name]
+                else:
+                    raw[name] = side
+            except (OSError, ValueError):
+                pass  # Only a file-reference return needing this path cannot apply.
+    return {"received_git_preimages": receipts, "git_file_preimages": raw}
+
+
+def file_return_sources(binding, paths):
+    """Source sides for exact file rows; only staged removals also need a checkout side."""
+    sources = binding.get("git_file_preimages")
+    result = {name: (sources[name],) for name in paths if sources.get(name)} if isinstance(sources, dict) else {}
+    result.update(binding.get("received_git_preimages") or {})
+    return result
+
+
+def _git_blob_side(root, entry):
+    """Compare an exact file-result preimage with a raw Git entry, without invoking a clean filter."""
+    if entry is None:
+        return None
+    mode, oid = entry.split()
+    if mode not in {"100644", "100755", "120000"}:
+        raise ValueError(f"unsupported Git file-result entry mode: {mode}")
     from ouroboros.artifacts import stream_artifact_file
     with tempfile.TemporaryFile() as blob:
-        work_domain.run(["git", "cat-file", "blob", oid.decode()], cwd=root,
+        work_domain.run(["git", "cat-file", "blob", oid], cwd=root,
                         stdout=blob, stderr=subprocess.PIPE, check=True)
         result = {**stream_artifact_file(blob), "mode": stat.S_IMODE(int(mode, 8))}
-        if mode == b"120000":
+        if mode == "120000":
             blob.seek(0)
             result.update(kind="symlink", link_target=os.fsdecode(blob.read()))
         else:
@@ -228,7 +356,54 @@ def _archive_files(records, cap_dir, locations=None):
     return files
 
 
-def changed_file_inputs(root, file_baseline, *, base_ref=None, received=()):
+def received_diff_index(stack, root, base_ref, *, restore, omit, unchanged):
+    """One private index. Restore tracked membership only for Git returns; omit file results on both sides."""
+    from ouroboros.tools.patch_staging import private_index_environment, git_records, stage_index_info
+
+    env = stack.enter_context(private_index_environment(root, private_objects=bool(omit),
+                                                        prefix="ouroboros-raw-capture-"))
+
+    def git(*args, stdin=None):
+        return work_domain.run(["git", "-c", "core.splitIndex=false", *args], cwd=str(root), env=env,
+                               capture_output=True, check=True, input=stdin, timeout=30).stdout
+
+    def paths(names):
+        return b"".join(p.encode("utf-8", "surrogateescape") + b"\0" for p in sorted(names))
+
+    remove = ("update-index", "-z", "--force-remove", "--stdin")
+    if omit:
+        git("read-tree", base_ref)
+        git(*remove, stdin=paths(omit))
+        base_ref_for_diff = git("write-tree").decode("ascii").strip()
+    else:
+        base_ref_for_diff = base_ref
+    index = Path(env["GIT_INDEX_FILE"])
+    raw = work_domain.run(["git", "rev-parse", "--git-path", "index"], cwd=str(root),
+                          env=host_git_env(), capture_output=True, check=True, timeout=30).stdout
+    live = root / os.fsdecode(raw.rstrip(b"\r\n"))
+    if work_domain.is_file(live):
+        work_domain.copy_file(live, index)
+    else:
+        git("read-tree", "--empty")
+    if omit:
+        git(*remove, stdin=paths(omit))
+    if restore:
+        missing = set(restore) - {raw.decode("utf-8", "surrogateescape")
+                                  for raw in git_records(git, ["ls-files", "-z"], restore)}
+        entries = {}
+        for row in git_records(git, ["ls-tree", "-r", "-z", base_ref], missing):
+            meta, _, raw_path = row.partition(b"\t")
+            if (path := raw_path.decode("utf-8", "surrogateescape")) in missing:
+                mode, _, oid = meta.decode("ascii").split()
+                entries[path] = f"{mode} {oid}"
+        stage_index_info(git, entries)
+    if unchanged:
+        git("update-index", "-z", "--assume-unchanged", "--stdin", stdin=paths(unchanged))
+    return base_ref_for_diff, env
+
+
+def changed_file_inputs(root, file_baseline, *, base_ref=None, received=(), received_preimages=None,
+                        source_preimages=None, base_paths=None):
     """Compare selected inputs with their copied-file or original Git preimages."""
     if not isinstance(file_baseline, dict):
         raise ValueError("snapshot file baseline is not a path map")
@@ -237,32 +412,103 @@ def changed_file_inputs(root, file_baseline, *, base_ref=None, received=()):
     changed = []
     for relative in [*file_baseline, *sorted(set(received) - file_baseline.keys())]:
         copied = relative in file_baseline
-        before = file_baseline[relative] if copied else _git_side(root, base_ref, relative)
+        if copied:
+            source = before = file_baseline[relative]
+        elif relative in (source_preimages or {}):
+            if not (pair := source_preimages[relative]):
+                raise ValueError(f"original staged-removal preimage unavailable: {relative}")
+            source, before = pair
+        else:
+            source = before = _git_side(root, base_ref, relative) if base_paths is None or relative in base_paths else None
         _validate_side(before)
         after = _backslash_postimage(root, relative) if "\\" in relative else _side(_path(root, relative))
         if not _matches(after, before, exact_mode=copied):
             changed.append(relative)
+            if not copied and received_preimages is not None:
+                received_preimages[relative] = source
     return changed
 
 
-def capture_file_output_changes(root, base_ref, paths, records, cap_dir, *, file_baseline=None):
+def capture_file_output_changes(root, base_ref, paths, records, cap_dir, *, file_baseline=None,
+                                received_preimages=None, source_preimages=None, git_references=None):
     """Bind archived postimages and exact Git or copied-file preimages."""
     file_baseline = file_baseline or {}
     files = _archive_files(records, cap_dir)
     changes = []
+    git_references = git_references or {}
     for relative in sorted(set(paths)):
         after = _side(_path(root, relative))
         if after and after["kind"] == "file":
             captured = files.get(relative)
             if not captured or any(after[key] != captured[key] for key in ("size", "sha256")):
                 raise OSError(f"file-result changed after capture: {relative}")
-        before = (file_baseline[relative] if relative in file_baseline
-                  else _git_side(root, base_ref, relative))
+        if relative in file_baseline:
+            before = file_baseline[relative]
+        elif relative in git_references:
+            before = git_references[relative]
+        elif received_preimages is not None and relative in received_preimages:
+            before = received_preimages[relative]
+        else:
+            before = _git_side(root, base_ref, relative)
         _validate_side(before)
-        changes.append({"path": relative, "before": before, "after": after})
+        from_source = (relative in git_references or
+                       relative in (source_preimages or {}) and relative in (received_preimages or {}))
+        changes.append({"path": relative, "before": before, "after": after,
+                        **({"git_source_preimage": True} if from_source else {})})
     if set(files) != {row["path"] for row in changes if row["after"] and row["after"]["kind"] == "file"}:
         raise OSError("file-result types changed after capture")
     return changes
+
+
+def _capture_file_results(root, base_ref, artifact_dir, file_baseline, output_paths, large_tracked, captured_inputs,
+                         excluded, tracked_excluded, errors, *, tracked, received_preimages, source_preimages,
+                         base_paths, dispatch_preimages):
+    """File-route paths partition here, before ZIP and change rows can name an apply target."""
+    from ouroboros.artifacts import copy_directory_to_task_artifacts
+
+    outputs, retained, changes = [], [], []
+    if errors:
+        return outputs, retained, changes
+    portable, promoted = [], set()
+    exclusions = {row["path"]: row for row in [*excluded, *tracked_excluded]}
+    tracked_rows = {row["path"] for row in tracked_excluded}
+    members, tracked = set(output_paths), set(tracked)
+    try:
+        for rel in sorted(members.union(large_tracked, captured_inputs)):
+            if "\\" not in rel:
+                portable.append(rel)
+                continue
+            row = retain_unapplied_file(root, rel, artifact_dir,
+                                        present=rel in members or work_domain.kind(root / rel) != "missing")
+            if rel in exclusions:
+                record = exclusions[rel]
+                record.update(row)
+                # A staged removal in the diff can also be listed as an untracked file on disk.
+                if rel in tracked and rel not in tracked_rows:
+                    tracked_excluded.append(record)
+                    promoted.add(rel)
+            else:
+                (tracked_excluded if rel in tracked else excluded).append(row)
+            retained.extend({**item, "path": str(artifact_dir / item["name"]), "immutable": True}
+                            for item in unapplied_file_artifacts({"untracked_excluded": [row]}))
+        if selected := [root / rel for rel in portable if rel in members]:
+            outputs = copy_directory_to_task_artifacts(None, root, kind="workspace_file_outputs",
+                                                      artifact_dir=artifact_dir, member_paths=selected)
+        if portable:
+            raw = dispatch_preimages
+            if not isinstance(raw, dict):  # Native bindings without the raw map do not prove Git equality.
+                raw = dict.fromkeys(p for p in large_tracked if p in base_paths) if source_preimages is not None else {}
+            staged = source_preimages or {}
+            git_references = {p: (staged[p] or (None,))[0] if p in staged else raw[p]
+                              for p in large_tracked if p in staged or p in raw}
+            changes = capture_file_output_changes(root, base_ref, portable, outputs, artifact_dir,
+                                                  file_baseline=file_baseline, received_preimages=received_preimages,
+                                                  source_preimages=source_preimages, git_references=git_references)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        errors.append({"type": "file_capture_failed", "message": f"{type(exc).__name__}: {exc}"})
+    if promoted:
+        excluded[:] = [row for row in excluded if row["path"] not in promoted]
+    return outputs, retained, changes
 
 
 def file_output_changes(manifest, cap_dir, *, locations=None):
@@ -345,7 +591,7 @@ def file_output_states(rows, target):
 
 class PreparedFileOutputs:
     """Temporary verified bytes and exact preimages, owned by the caller's Git lock."""
-    def __init__(self, rows, target, temporary, baseline_sha, file_baseline=None):
+    def __init__(self, rows, target, temporary, baseline_sha, file_baseline=None, source_preimages=None):
         from ouroboros.artifact_storage import sparse_file_sink
         from ouroboros.artifacts import copy_artifact_file, stream_artifact_file
         self.rows, self.target = rows, work_domain.settle(target)
@@ -356,15 +602,26 @@ class PreparedFileOutputs:
         self.recovery, self.recovery_manifest = "", None
         for index, row in enumerate(rows):
             relative = row["path"]
+            from_git_source = row.get("git_source_preimage") is True
+            if from_git_source and row["before"] is None:
+                raise ValueError(f"file-result source was not verified at dispatch: {relative}")
             target_path = _path(self.target, relative)
             observed = _side(target_path)
-            if not _matches(observed, row["before"], exact_mode=relative in file_baseline):
+            exact = relative in file_baseline or from_git_source
+            if not _matches(observed, row["before"], exact_mode=exact):
                 raise ValueError(f"file-result target changed from baseline: {relative}")
             if relative in file_baseline:
-                _validate_side(file_baseline[relative])
-                if not _matches(file_baseline[relative], row["before"], exact_mode=True):
-                    raise ValueError(f"file-result baseline mismatch: {relative}")
-            elif baseline_sha and not _matches(_git_side(self.target, baseline_sha, relative), row["before"]):
+                basis = file_baseline[relative]
+            elif exact:
+                if not (pair := (source_preimages or {}).get(relative)):
+                    raise ValueError(f"original Git file preimage unavailable: {relative}")
+                basis = pair[0]
+            elif row.get("git_checkout_preimage") is True:
+                raise ValueError(f"original file-result preimage unavailable; recapture the retained workspace: {relative}")
+            else:
+                basis = _git_side(self.target, baseline_sha, relative) if baseline_sha else row["before"]
+            _validate_side(basis)
+            if not _matches(basis, row["before"], exact_mode=exact):
                 raise ValueError(f"file-result baseline mismatch: {relative}")
             self.before[relative] = observed
             if observed and observed["kind"] == "file":
@@ -394,6 +651,10 @@ class PreparedFileOutputs:
 
     def verify_applied(self):
         return verify_file_outputs(self.rows, self.target)
+
+    def verify_restored(self):
+        return all(_matches(_side(_path(self.target, path)), before, exact_mode=True)
+                   for path, before in self.before.items())
 
     def _write(self, index, side, suffix):
         from ouroboros.artifacts import copy_artifact_file, stream_artifact_file
@@ -433,6 +694,8 @@ class PreparedFileOutputs:
         for index, row in enumerate(self.rows):
             if not _matches(_side(_path(self.target, row["path"])), self.before[row["path"]], exact_mode=True):
                 raise ValueError(f"file-result target changed during apply: {row['path']}")
+            if self.before[row["path"]] is None and row["after"] is None:
+                continue  # an absent side has no write to compensate or claim
             self.applied.append(index)
             try:
                 self._write(index, row["after"], "after")
@@ -470,12 +733,12 @@ class PreparedFileOutputs:
 
 
 @contextmanager
-def prepare_file_outputs(rows, target, *, baseline_sha="", file_baseline=None):
+def prepare_file_outputs(rows, target, *, baseline_sha="", file_baseline=None, source_preimages=None):
     """Prepare all bytes before apply. The caller owns Git staging and rollback; a failed restore keeps its local copies."""
     prepared = None
     temporary = tempfile.mkdtemp(prefix="ouroboros-file-results-")
     try:
-        prepared = PreparedFileOutputs(rows, target, temporary, baseline_sha, file_baseline)
+        prepared = PreparedFileOutputs(rows, target, temporary, baseline_sha, file_baseline, source_preimages)
         yield prepared
     finally:
         try:

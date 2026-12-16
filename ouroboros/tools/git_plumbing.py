@@ -197,23 +197,6 @@ def _kept_conflicts(top, held, own, names, gone) -> set:
             or any(k.startswith(p + "/") for k in kept)} | (set(gone) & kept)
 
 
-def _index_neighbours(top, names) -> set:
-    """The index entries (literal, from TOP) above or below NAMES, their own entries apart: the ones an entry written
-    at a name would displace, since Git replaces a file by a directory's files at its name and the reverse. Ancestors
-    by exact name, entries below a name by ``ls-files``; raises when the index cannot be read."""
-    from ouroboros.git_observation import host_git_env
-
-    names = sorted(names)
-    found = set(patch_staging.index_entries(top, sorted(
-        {str(q) for p in names for q in pathlib.PurePosixPath(p).parents if str(q) != "."})))
-    for at in range(0, len(names), 200):  # argv batches, as ``patch_staging.index_entries`` reads
-        found |= {row.decode("utf-8", "surrogateescape") for row in work_domain.run(
-            ["git", "-c", "core.precomposeunicode=false", "--no-optional-locks", "--literal-pathspecs", "ls-files",
-             "-z", "--", *names[at:at + 200]], cwd=str(top), capture_output=True, env=host_git_env(),
-            check=True).stdout.split(b"\0") if row}
-    return found - set(names)
-
-
 def _unstaged_drift(top, staged: Dict[str, str], names) -> set:
     """Of NAMES (index paths staged against HEAD, literal from TOP), those whose staged entry is not what the working
     tree holds, so the review and the commit of the index would take other bytes than the files (#5180): a working
@@ -803,7 +786,7 @@ def _unstage_candidate(ctx: ToolContext, *, collected_wave: bool = False) -> str
         ours = {p: target for p in still if (target := entries[p][0 if collected else 1]) != entries[p][2]}
         skipped, restoring = {}, [p for p, e in ours.items() if e]
         try:  # never restore over an entry staged since above or below that name; the rest is undone
-            foreign = _index_neighbours(top, restoring) - set(ours) if restoring else set()
+            foreign = patch_staging.index_neighbours(top, restoring) - set(ours) if restoring else set()
         except Exception as exc:
             raise RuntimeError(f"Reading Git before undoing this call's staging failed ({exc}); what the index holds "
                                f"of {', '.join(sorted(entries))} is unconfirmed.") from exc

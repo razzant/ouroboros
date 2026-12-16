@@ -741,9 +741,9 @@ def test_a_file_whose_bytes_equal_its_clean_form_goes_under_the_same_attributes(
     assert any(tss.get_source_bytes(copies[0], "finished", s["path"]) == lf for s in sources if "/blobs/" in s["path"])
 
 
-@pytest.mark.parametrize(("written", "removed"), [(b"hi\r\n", 1), (b"hi\r\nthere\r\n", 1)])
-def test_a_tracked_file_standing_as_its_baseline_goes_though_its_clean_form_differs(copies, written, removed):
-    """Auto-capture preserves raw bytes before release even when CRLF/LF clean-filter differs."""
+@pytest.mark.parametrize("written", [b"hi\r\n", b"hi\r\nthere\r\n"], ids=["phantom", "real-edit"])
+def test_a_tracked_file_standing_as_its_baseline_goes_though_its_clean_form_differs(copies, written):
+    """The LF regression with a stat-dirty CRLF neighbor: no phantom in the task patch, same retirement path."""
     repo = copies[1]
     (repo / "a.txt").write_bytes(b"hi\r\n")
     _git(repo, "commit", "-q", "--allow-empty", "-am", "crlf")
@@ -757,9 +757,11 @@ def test_a_tracked_file_standing_as_its_baseline_goes_though_its_clean_form_diff
     seen = (path / "a.txt").stat()
     os.utime(path / "a.txt", ns=(seen.st_atime_ns, seen.st_mtime_ns + 10**10))  # the stat cache misses: Git reads it
     (path / "lf.txt").write_bytes(b"one\ntwo\n")
+    assert _git(path, "--no-optional-locks", "diff", "--name-only", handle.base_sha) == "a.txt\n"
     manifest = _capture(copies, handle)
-    if manifest["status"] != "ready_with_changes" or "a.txt" not in manifest["diffstat"]:
-        pytest.fail("the case was not laid: the capture holds no rewrite of the untouched file")  # not the known miss
-    assert _prune(copies)["removed"] == removed and path.exists() == (not removed)
-    if not removed:
-        assert (path / "a.txt").read_bytes() == written
+    assert manifest["status"] == "ready_with_changes" and manifest["untracked_included"] == ["lf.txt"]
+    patch = (task_artifacts_dir(copies[0], "finished") / "workspace.patch").read_bytes()
+    assert b"diff --git a/lf.txt b/lf.txt" in patch
+    assert manifest["tracked_changed"] == (["a.txt"] if written != b"hi\r\n" else [])
+    assert (b"diff --git a/a.txt b/a.txt" in patch) == (written != b"hi\r\n")
+    assert _prune(copies)["removed"] == 1 and not path.exists()

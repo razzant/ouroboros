@@ -768,16 +768,17 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # #5494 changes only delegate_start in Main's three Low/Max maps: folder scope and integration.
 # #5500 changes only Main’s Low/Max integrate_subagent_patch advice for inspecting conflicts.
 # Persistent changes only delegate_start in Main's three Low/Max maps.
+# For #4501, Main Low/Max names kept index choices in both integration tool descriptions.
 BASE_MAPS = {
-    "main": ("24de50c0fd74202c6a888feb95e9312e82454c8262a52400704fdd7d4fff7174",
+    "main": ("bbd764756f124ed78ba017743e34d1eae722f337dc59bcd3d4bf27f6f9953dd6",
              "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
     "helper": ("e3cbadb5a720b33688fa1ad1c01f6e73bd382b04170a99545dd34a1053b3438e",
                "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
-    "main without list_available_tools": ("78c1219d0ae0c494d996d5c9b5002c3bf8c737fd440ad48d1dbac035354dc0dc",
+    "main without list_available_tools": ("185f18edd93281ce98fcb1d1eaf7ae2ead8d951c7f6875c264f03c634aa3bb04",
                                           "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
     "helper without list_available_tools": ("8c376527c3882d423039008a7fe71da3e4253c9b35b90faedb10cce16f9e924c",
                                             "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
-    "main without enable_tools": ("cd80a10abe05c28b84375b91eeb1b855d1a85540a98ee055881daf76469aef40",
+    "main without enable_tools": ("637ec36c352c59f415b94f2c1e2f59f34a714e32b03e9721343e7a6be372a004",
                                   "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
     "helper without enable_tools": ("e0c723e7ab8283216ee120f77a6d69f17096f569c5f75747e1bd89b905faed7a",
                                     "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),

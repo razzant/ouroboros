@@ -867,7 +867,8 @@ def test_a_failed_legacy_staging_undoes_text_patch_file_results_and_index(tmp_pa
     git(target, "update-index", "--assume-unchanged", "--", "flag.txt")
     (child / "code.txt").write_bytes(b"new\n")
     (child / "flag.txt").write_bytes(b"flag2\n")
-    (child / "fresh.txt").write_bytes(b"f\n")
+    # Git already staged the text patch. This exact-file result still needs a real add.
+    (child / "fresh.bin").write_bytes(b"fresh\x00file result")
     (child / "pinned.bin").write_bytes(b"pinned\x00by the child")
     (child / "dist").mkdir()
     (child / "dist" / "notes.txt").write_bytes(b"n\n")
@@ -878,28 +879,32 @@ def test_a_failed_legacy_staging_undoes_text_patch_file_results_and_index(tmp_pa
     _, manifest = capture.write_workspace_patch_artifacts(
         child, artifacts, task={"metadata": {"workspace_preflight": {"git": {"head": base}}}})
     assert manifest["status"] == "ready_with_changes" and manifest["patch_size"] > 0, manifest
-    assert {row["path"] for row in file_output_changes(manifest, artifacts)} == {"pinned.bin", "dist/new.bin"}
+    assert {row["path"] for row in file_output_changes(manifest, artifacts)} == {"pinned.bin", "dist/new.bin", "fresh.bin"}
     write_task_result(data, "child", "completed", parent_task_id="parent",
                       task_constraint={"mode": "acting_subagent", "surface": "self_worktree"})
 
     def state():
         files = {name: (target / name).read_bytes() if (target / name).exists() else None
-                 for name in ("code.txt", "flag.txt", "other.txt", "pinned.bin", "fresh.txt",
+                 for name in ("code.txt", "flag.txt", "other.txt", "pinned.bin", "fresh.bin",
                               "dist/notes.txt", "dist/new.bin")}
         return (git(target, "ls-files", "--stage", "-v", "-z"), git(target, "diff", "--cached", "--binary"),
                 git(target, "diff-files", "--name-only", "-z"), files)
 
-    before, real, calls = state(), staging._git_paths, []
+    before, real, calls, refused_calls = state(), staging._git_paths, [], []
 
     def locked(root, args, paths, prefix=b""):
         calls.append(args)
-        step = (args[1:2] == ["add"] and not {"-u", "-N", "--refresh"} & set(args) if failing == "new_file_add"
-                else "--assume-unchanged" in args and sum("--assume-unchanged" in seen for seen in calls) == 1)
+        step = (args[1:2] == ["add"] and paths == ["fresh.bin"] if failing == "new_file_add"
+                else "--assume-unchanged" in args and paths == ["flag.txt"]
+                and sum("--assume-unchanged" in seen for seen in calls) == 1)
         if step:
             lock = Path(root) / ".git" / "index.lock"
             lock.write_bytes(b"")
             try:
-                return real(root, args, paths, prefix)
+                refused = real(root, args, paths, prefix)
+                assert refused.returncode and b"index.lock" in refused.stderr
+                refused_calls.append(list(paths))
+                return refused
             finally:
                 lock.unlink()
         return real(root, args, paths, prefix)
@@ -909,13 +914,14 @@ def test_a_failed_legacy_staging_undoes_text_patch_file_results_and_index(tmp_pa
     out = _integrate_subagent_patch(ctx, task_id="child")
     assert "INTEGRATE_CONFLICT" in out and "index.lock" in out and "nothing is half-applied" in out, out
     assert "separate file result(s) rolled back" in out and "EXCLUDED" not in out
+    assert refused_calls == [["fresh.bin" if failing == "new_file_add" else "flag.txt"]]
     assert state() == before
     verdict = json.loads((task_artifact_dir_path(data, "parent") / "subagent_patch_verdict_child.json").read_text())
     assert (verdict["outcome"], verdict["applied"]) == ("conflict", False)
     monkeypatch.setattr(staging, "_git_paths", real)  # the lock is gone: the same captured result now lands
     out = _integrate_subagent_patch(ctx, task_id="child")
     assert "✅ Integrated" in out and "6 file(s), 4 staged)" in out, out
-    assert git(target, "show", ":code.txt") == b"new\n" and git(target, "show", ":fresh.txt") == b"f\n"
+    assert git(target, "show", ":code.txt") == b"new\n" and git(target, "show", ":fresh.bin") == b"fresh\x00file result"
     assert git(target, "show", ":flag.txt") == b"flag2\n" and git(target, "ls-files", "-v", "--", "flag.txt")[:1] == b"h"
     assert git(target, "show", ":pinned.bin") == b"pinned\x00by the child"
     assert git(target, "ls-files", "--", "dist") == b"" and (target / "dist" / "new.bin").exists()
