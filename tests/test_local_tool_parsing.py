@@ -3253,8 +3253,12 @@ LINEAR_TIME = {
         "<tool_call>\n<function=a>\n" * 30_000 + '<tool_call>{"name": "nope", "arguments": {}}</tool_call>', 0),
     "the-fence-opened-again-and-never-closed": ("```py\n" * 60_000 + "</think>\n" + QCALL, 1),
     "the-fence-left-open-before-one-file-of-many-fenced-values": (
-        "```py\nx\n</think>\n<tool_call>\n<function=write_file>\n" + "<parameter=c>\n```\nx\n```\n</parameter>\n" * 15_000
+        "```py\nx\n</think>\n<tool_call>\n<function=write_file>\n"
+        + "".join(f"<parameter=c{i:05d}>\n```\nx\n```\n</parameter>\n" for i in range(15_000))
         + "</function>\n</tool_call>", 1),
+    "the-fence-left-open-before-one-file-of-many-fenced-values-with-repeated-names": (
+        "```py\nx\n</think>\n<tool_call>\n<function=write_file>\n" + "<parameter=c>\n```\nx\n```\n</parameter>\n" * 15_000
+        + "</function>\n</tool_call>", 0),
     "the-fence-left-open-before-many-files-with-fences": (
         "```py\n" + "word " * 50_000 + "\n</think>\n" + (_WRITE_FENCES + "\n") * 8_000, 8_000),
 }
@@ -3280,6 +3284,10 @@ def test_a_qwen_reply_is_read_in_linear_time(case, opened):
     elapsed = time.process_time() - began
     assert len(parsed.get("tool_calls") or []) == calls and (calls or parsed is msg)
     assert elapsed < 2.0
+    if case == "the-fence-left-open-before-one-file-of-many-fenced-values":
+        function = parsed["tool_calls"][0]["function"]
+        assert function["name"] == "write_file"
+        assert json.loads(function["arguments"]) == {f"c{i:05d}": "```\nx\n```" for i in range(15_000)}
 
 
 def test_an_example_call_in_a_fence_the_thought_never_closed_is_read_as_llama_cpp_reads_it(tmp_path, monkeypatch):
