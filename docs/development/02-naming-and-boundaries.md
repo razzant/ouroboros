@@ -106,7 +106,7 @@ Where to look under `ouroboros/`:
 - Requests: [image contracts](../IMAGE_GENERATION.md#direct-api-contracts) (`tools/imagegen.py`, `gateways/image_api.py`), DeepSeek Search query limits (`gateways/search_api.py`), schema ceilings (`provider_models.py`). A shared Go session ID mixes conversations (`opencode_go.py`); QwenCloud's region, token, effort and quota rules (`qwencloud.py`); Kimi Code's client identity, quota words and tool-schema projection (`kimi_code.py`).
 - Cost and turn state: cache boundaries (`llm_attempt.py`), shared Codex prefixes with per-conversation turn state (`llm_claudexor.py`), live tariffs for cost and budget accounting (`pricing.py`, `llm_pricing.py`).
 - Effort and history: tier maps (`provider_models.py`), forced calls that fail with thinking (`llm_openai_compatible.py`), prefix changes that retire signed reasoning (`transcript_prefix.py`), sealed cross-provider replay (`reasoning_artifacts.py`).
-- Routing and choices: filtering can narrow failover (`llm_routing.py`); stale Ultra support can hide or send a tier (`transport_custody.py`). ID aliases and migration of retired defaults must preserve saved choices (`provider_models.py`, `server_runtime.py`).
+- Routing and choices: filters can limit failover (`llm_route_options.py`); stale Ultra support can hide or send a tier (`transport_custody.py`). ID aliases and migration of retired defaults must preserve saved choices (`provider_models.py`, `server_runtime.py`).
 
 ### Provider Independence
 
