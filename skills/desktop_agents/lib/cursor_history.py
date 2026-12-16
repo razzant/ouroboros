@@ -167,10 +167,8 @@ def page(conn, last_n: int, before: Optional[int] = None) -> dict:
     ``c.READ_TEXT_CHARS`` (the last one is always shown, each whole). A message is ``{"role", "text"}``: the
     assistant's text, the person's input (a user message with ``<user_query>``, ``steer`` when Cursor steered it into
     a running turn; any other user message is the program's own, ``system``), and an ``AskQuestion`` card
-    (``_cards``); a message that is only tool work or reasoning is passed over by its head, never loaded whole. On
-    the page from the end, the latest assistant words say how many inputs their execution takes when that is more
-    than one or one was steered in (``answers_inputs``, ``_inputs``). A message that cannot be read is
-    ``{"gap": why}`` in its place. A ``before`` past the list's end raises ValueError."""
+    (``_cards``); a message that is only tool work or reasoning is passed over by its head, never loaded whole. A
+    message that cannot be read is ``{"gap": why}`` in its place. A ``before`` past the list's end raises ValueError."""
     heads = _manifest(conn).get("listHeads")
     count = heads.get("prompt") if isinstance(heads, dict) else None
     if type(count) is not int or count < 0:
@@ -178,7 +176,7 @@ def page(conn, last_n: int, before: Optional[int] = None) -> dict:
     if before is not None and before > count:
         raise ValueError("this position lies past the chat's last message, so it is not one a read of this chat "
                          "returned; read again without before")
-    shown, used, n, earlier, latest = [], 0, count if before is None else before, None, None
+    shown, used, n, earlier = [], 0, count if before is None else before, None
     while n > 0:
         n -= 1
         found = _message(conn, n, count)
@@ -192,28 +190,8 @@ def page(conn, last_n: int, before: Optional[int] = None) -> dict:
         if words and (words >= last_n or used + size > c.READ_TEXT_CHARS):
             earlier = n + 1
             break
-        if latest is None and before is None and found[0]["role"] == "assistant":
-            latest = (found[0], n)
         shown[:0], used = found, used + size
-    inputs = _inputs(conn, latest[1]) if latest else (0, False)
-    if inputs[0] > 1 or inputs[1]:
-        latest[0]["answers_inputs"] = inputs[0]
     return {**({"earlier": earlier} if earlier else {}), "turns": shown}
-
-
-def _inputs(conn, n: int) -> tuple[int, bool]:
-    """How many of the person's inputs the execution of assistant message ``n`` takes, and whether one was steered
-    into it: back from it over the inputs carried in together and those steered in (``turnSteer``), to the assistant
-    message before its first ordinary input."""
-    taken, steered, ordinary = 0, False, False
-    while (n := n - 1) >= 0 and (head := _head(conn, n)):
-        if head[1] == "assistant" and ordinary:
-            break
-        record = _parts(conn, head[0])[1] if head[1] == "user" else None
-        if record and "<user_query>" in c.text_of(record.get("content")):
-            steer = _steered(record)
-            taken, steered, ordinary = taken + 1, steered or steer, not steer
-    return taken, steered
 
 
 def _steered(record: dict) -> bool:
@@ -274,8 +252,9 @@ def _cards(conn, n: int, count: int, parts: list) -> list:
             asked = _parts(conn, head[0])[0] if near >= 0 and head else []
             call = c.first((p for p in asked if p.get("toolCallId") == call_id and p.get("type") == "tool-call"), {})
             result = part.get("result")
-            cards.append(_card(call.get("args"), result if isinstance(result, str)
-                               else json.dumps(result, ensure_ascii=False)))
+            if call or result is not None:  # neither question nor answer: nothing to show
+                cards.append(_card(call.get("args"), result if isinstance(result, str) or result is None
+                                   else json.dumps(result, ensure_ascii=False)))
     return cards
 
 

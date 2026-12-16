@@ -200,12 +200,17 @@ def _mtime(path: Optional[pathlib.Path]) -> str:
         return ""
 
 
-def _turns(rows: list[dict]) -> list[dict]:
+def _turns(rows: list[dict], latest: bool = True) -> list[dict]:
     """The chat's words: user and assistant rows, input given while a turn ran (a ``queued_command`` prompt; a
     ``task-notification`` is the chat's own work reporting back), each input by its recorded author (``_author``),
     and each ``AskUserQuestion`` card: answered, where its answer is, with its questions and the answers recorded
-    (``toolUseResult``); else, where it was asked, its questions alone."""
+    (``toolUseResult``); else, where it was asked, its questions alone, when ``rows`` end at the transcript's end
+    (``latest``) or hold its other result (dismissed). On an earlier page a call without its result there has it
+    on a later page."""
+    rows = [row for row in rows if not row.get("isSidechain")]  # a subagent's records are not this chat's
     answered = {part.get("tool_use_id") for row in rows if _answers(row) for part in _parts(row)}
+    results = {part.get("tool_use_id") for row in rows if row.get("type") == "user" for part in _parts(row)
+               if part.get("type") == "tool_result"}
     turns = []
     for row in rows:
         where = {"at": row.get("timestamp", ""), c.OFFSET: row.get(c.OFFSET)}
@@ -214,7 +219,7 @@ def _turns(rows: list[dict]) -> list[dict]:
                 "commandMode") == "prompt" and c.text_of(queued.get("prompt")).strip():
             turns.append({**_author(queued.get("origin"), "unattributed"),
                           "text": c.redact(c.text_of(queued["prompt"]), None), **where})
-        if row.get("isSidechain") or row.get("type") not in ("user", "assistant"):
+        if row.get("type") not in ("user", "assistant"):
             continue
         message = row.get("message") if isinstance(row.get("message"), dict) else {}
         text = c.text_of(message.get("content"))
@@ -227,7 +232,8 @@ def _turns(rows: list[dict]) -> list[dict]:
             turns.append({**c.card({**q, "answer": answers.get(q.get("question"))} for q in result["questions"]
                                    if isinstance(q, dict)), **where})
         for part in _parts(row) if row["type"] == "assistant" else ():
-            if part.get("type") == "tool_use" and part.get("name") == _ASK and part.get("id") not in answered:
+            if part.get("type") == "tool_use" and part.get("name") == _ASK and part.get("id") not in answered and (
+                    latest or part.get("id") in results):
                 asked = (part.get("input") or {}).get("questions") if isinstance(part.get("input"), dict) else None
                 turns.append({**c.card(q for q in (asked if isinstance(asked, list) else []) if isinstance(q, dict)),
                               **where})
@@ -278,7 +284,7 @@ def read(session_id: str, last_n: int, run=None, before: Optional[int] = None, p
     # The file was checked as this session's by its last rows; a row further back that names another session (a
     # copied history) is not this session's turn.
     return {"state": state, **c.transcript(path, lambda rows: _turns(
-        [r for r in rows if str(r.get("sessionId") or session_id) == session_id]), last_n, before)}
+        [r for r in rows if str(r.get("sessionId") or session_id) == session_id], before is None), last_n, before)}
 
 
 def _profiles(profile: str = "") -> list[pathlib.Path]:

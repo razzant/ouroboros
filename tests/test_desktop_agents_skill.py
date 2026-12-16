@@ -5746,21 +5746,30 @@ def test_a_cursor_read_pages_its_whole_message_list_back_to_the_first(skill, hom
     assert "Answer" not in shown[1]["text"] and "- C: Mix" in shown[1]["text"]
     assert shown[-1]["text"] == ("Question: asked before this answer, not found beside it\n"
                                  "Answer: Question q: Selected option(s) B")
-    # The latest words say when their execution takes more than one input: carried in together, or steered in.
+    # Every input shows in order; one Cursor steered into a running turn says so.
     steered = {**_said("user", "<user_query>b</user_query>"), "providerOptions": {"cursor": {"turnSteer": True}}}
-    for messages, taken in (([_said("assistant", "old"), _said("user", "<user_query>a</user_query>"),
-                              _said("assistant", "working"), steered, _said("assistant", "done")], 2),
-                            ([_said("assistant", "old"), _said("user", "<user_query>a</user_query>"),
-                              _said("user", "<user_query>b</user_query>"), _said("assistant", "done")], 2),
-                            ([_said("user", "<user_query>a</user_query>"), _said("assistant", "old"),
-                              _said("user", "<user_query>b</user_query>"), _said("assistant", "done")], None)):
-        _cursor_messages(home, "sess-h", messages)
-        [latest] = cu.read("sess-h", 1)["turns"]
-        assert (latest["text"], latest.get("answers_inputs")) == ("done", taken)
-        assert "answers_inputs" not in cu.read("sess-h", 1, before=len(messages) - 1)["turns"][-1]  # a later page
-    assert cu.read("sess-h", 6)["turns"][-2:][0] == {"role": "user", "text": "<user_query>b</user_query>"}
-    _cursor_messages(home, "sess-h", messages[:3] + [steered])
-    assert cu.read("sess-h", 1)["turns"] == [{"role": "user", "text": "<user_query>b</user_query>", "steer": True}]
+    _cursor_messages(home, "sess-h", [_said("user", "<user_query>a</user_query>"), _said("assistant", "working"),
+                                      steered, _said("assistant", "done")])
+    assert cu.read("sess-h", 6)["turns"] == [
+        {"role": "user", "text": "<user_query>a</user_query>"}, {"role": "assistant", "text": "working"},
+        {"role": "user", "text": "<user_query>b</user_query>", "steer": True}, {"role": "assistant", "text": "done"}]
+    _cursor_messages(home, "sess-h", [_said("assistant", "Asking.", _ASKED), _answer(result=None)])
+    assert "Answer" not in cu.read("sess-h", 6)["turns"][-1]["text"]  # no answer recorded: none said
+    _cursor_messages(home, "sess-h", [_said("assistant", "x"), _answer("call-7", None)])
+    assert cu.read("sess-h", 6)["turns"] == [{"role": "assistant", "text": "x"}]
+
+    class Unlookable:
+        def __truediv__(self, name):
+            return self
+
+        def exists(self):
+            raise PermissionError("denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cu, "_store", lambda sid: None)
+        patch.setattr(cu, "_session_dir", lambda sid: Unlookable())
+        patch.setattr(cu, "_meta", lambda sid: {})
+        assert cu.read("sess-h", 6)["turns"] == [{"gap": "the chat's store cannot be looked at: PermissionError"}]
     _cursor_messages(home, "sess-h", [])
     assert cu.read("sess-h", 6)["turns"] == []
     _cursor_messages(home, "sess-h", [_said("assistant", "a")], listed=False)
@@ -5782,7 +5791,7 @@ def test_a_cursor_read_pages_its_whole_message_list_back_to_the_first(skill, hom
     assert (listed["state"], listed["send_capable"]) == ("closed", False)
 
 
-def test_claude_and_codex_reads_show_question_cards_and_words_typed_while_a_turn_ran(skill):
+def test_claude_and_codex_reads_show_question_cards_and_words_typed_while_a_turn_ran(skill, tmp_path):
     """A Claude Code card is one turn where it was answered (``toolUseResult``: each question, its options and the
     answer recorded, a chosen one or the person's own words); a card not answered on the page shows its questions
     alone. Input given while a turn ran is shown, but not the chat's own task notifications, and every input
@@ -5809,6 +5818,7 @@ def test_claude_and_codex_reads_show_question_cards_and_words_typed_while_a_turn
             queued("task-notification", "<task-notification>done"),
             queued("prompt", "a peer's letter", isMeta=True, origin={"kind": "peer", "name": "review chat"}),
             queued("prompt", [{"type": "text", "text": "no author recorded"}]),
+            {**queued("prompt", "a subagent's input", origin={"kind": "human"}), "isSidechain": True},
             _claude_row("user", "a letter as a row", origin={"kind": "peer"}),
             _claude_row("user", "<system-reminder>a note</system-reminder>", isMeta=True),
             _claude_row("assistant", "", timestamp="t6",
@@ -5821,6 +5831,22 @@ def test_claude_and_codex_reads_show_question_cards_and_words_typed_while_a_turn
     assert turns[1]["text"] == ("Question [Audio]: Which audio?\n- Keep (as is)\n- Drop (silence)\nAnswer: Drop\n"
                                 "Question [Order]: Which order?\n- First (now)\nAnswer: my own words")
     assert turns[2]["text"] == "also check the logs" and "Answer" not in turns[-1]["text"]
+    # Paged back one turn at a time, a card answered on a later page is shown once, there, never again as open.
+    c, log = skill.common, tmp_path / "claude.jsonl"
+    _rollout(log, rows[0], rows[1])
+
+    def back(before=None):
+        return c.transcript(log, lambda window: cc._turns(window, before is None), 1, before)
+
+    later = back()
+    earlier = back(later["earlier"])
+    assert [t["role"] for t in later["turns"] + earlier["turns"]] == ["card", "assistant"] and "earlier" not in earlier
+    open_log = tmp_path / "open.jsonl"
+    _rollout(open_log, rows[0])  # asked and not answered yet: seen from the end
+    assert [t["role"] for t in c.transcript(open_log, cc._turns, 6)["turns"]] == ["assistant", "card"]
+    dismissed = _claude_row("user", "", toolUseResult="User rejected tool use", message={"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "tu-1", "content": "rejected", "is_error": True}]})
+    assert [t["role"] for t in cc._turns([rows[0], dismissed], False)] == ["assistant", "card"]  # its end is here
     call = {"type": "response_item", "timestamp": "t7", "payload": {
         "type": "function_call", "name": "request_user_input_async", "call_id": "c-1",
         "arguments": json.dumps({"questions": [{"title": "Ship now?", "options": ["Yes", "Later"]}]})}}

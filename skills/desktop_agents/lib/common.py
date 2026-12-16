@@ -533,7 +533,7 @@ def card(questions: Iterable[dict], answer: Any = None, title: str = "") -> dict
                          + (f" ({o['description']})" if o.get("description") else ""))
         if q.get("answer") not in (None, ""):
             lines.append(f"Answer: {q['answer']}")
-    if not questions:
+    if not questions and answer not in (None, ""):
         lines.append("Question: asked before this answer, not found beside it")
     if answer not in (None, ""):
         lines.append(f"Answer: {answer}")

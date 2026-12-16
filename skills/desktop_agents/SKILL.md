@@ -53,10 +53,9 @@ an unconfirmed send may still have arrived, and a partial setup may already have
   is open or was dismissed). A Codex card shows its call id; the person's reply naming it is their next input.
   Claude Code input, also given while a turn ran, carries its recorded author: the person is `user`, another
   session's letter `peer` (with `from`), input with no author `unattributed`, and the program's own inserted
-  rows (`isMeta`, no author) `system`. Cursor's own messages in the user
-  role are `system`; an input it steered into a running turn has `steer`, and on the first page the latest
-  words have `answers_inputs` when their execution takes more than one input. Cursor's records carry no
-  separate time (`at`): its input shows the program's own `<timestamp>` in its text.
+  rows (`isMeta`, no author) `system`. Cursor's own messages in the user role are `system`, and an input it
+  steered into a running turn has `steer`. Cursor's records carry no separate time (`at`): its input shows the
+  program's own `<timestamp>` in its text.
 - **Only the running turn.** No road here can ensure that a letter reaches a turn already running. Mark a
   correction only that turn can use with `current_turn_only`: the send is refused at once as
   `current_turn_unavailable`, the chat is not looked up, and nothing is queued, recorded or sent later in its

@@ -440,8 +440,12 @@ def read(session_id: str, last_n: int, before: Optional[int] = None) -> dict:
     row, reason = session_row(session_id)
     folder, conn = _session_dir(session_id), _store(session_id)
     if conn is None:
-        present = bool(folder) and (folder / "session.sqlite").exists()
-        shown = {"turns": [{"gap": "the chat's store cannot be opened" if present else "the chat has no store yet"}]}
+        try:
+            gap = "the chat's store cannot be opened" if folder and (folder / "session.sqlite").exists() else (
+                "the chat has no store yet")
+        except OSError as exc:
+            gap = f"the chat's store cannot be looked at: {type(exc).__name__}"
+        shown = {"turns": [{"gap": gap}]}
     else:
         try:
             conn.execute("BEGIN")  # one snapshot for the whole page
