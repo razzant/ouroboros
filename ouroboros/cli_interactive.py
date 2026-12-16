@@ -125,6 +125,7 @@ class Session:
         self.sync_task: asyncio.Task | None = None
         self.state_task: asyncio.Task | None = None
         self.modal: asyncio.Task | None = None
+        self.older_read: asyncio.Task | None = None
         self.writes: set[asyncio.Task] = set()
         self.send_lock = asyncio.Lock()
         self.panic_task: asyncio.Task | None = None
@@ -309,6 +310,9 @@ class Session:
     def escape(self) -> None:
         if self.panic_task:
             self.term.say("/exit leaves this session.")
+        elif self.older_read is not None and self.older_read is self.modal:
+            self.older_read.cancel()
+            self.term.say("Stopped reading earlier messages. Run /history to continue.")
         elif self.view and self.view.reply is not None:
             self.view.reply = None
             self.term.say("Reply cancelled.")
@@ -600,7 +604,8 @@ class Session:
         return page, True, reset, read_order
 
     def apply_history(self, view: RoomView, page: dict, newest: bool, *, earlier: bool = False,
-                      reset: bool = False, reconnected: bool = False, latest: bool = False, read_order: int | None = None) -> None:
+                      reset: bool = False, reconnected: bool = False, latest: bool = False,
+                      read_order: int | None = None, continuing: bool = False) -> bool:
         if not isinstance(page.get("messages"), list):
             raise wire.WireError("The server did not return a history page.")
         rows = wire.rows(page["messages"])
@@ -610,7 +615,8 @@ class Session:
         if earlier or replacement or (newest and view.older is None):
             view.older = str(page.get("next_cursor") or "") if page.get("has_more") else ""
         if earlier:
-            self.term.say("\nEarlier messages")
+            if not continuing:
+                self.term.say("\nEarlier messages")
         else:
             if latest:
                 self.term.say("\nLatest saved messages")
@@ -621,7 +627,7 @@ class Session:
         limits = window.get("truncated_by")
         routine_limit = isinstance(limits, list) and bool(limits) and all(tag in ("page", "quota") for tag in limits)
         if not routine_limit and (limits or window.get("complete") is False):
-            if earlier or not view.history_gap:
+            if (earlier and not continuing) or not view.history_gap:
                 self.term.say("History incomplete on this page. Some saved rows may be missing.", "system")
             view.history_gap = True
         elif replacement and (routine_limit or window.get("complete") is True):
@@ -630,10 +636,12 @@ class Session:
         # page-local; record all its keys for subsequent live frames as usual.
         page_seen: set[tuple] | None = set() if earlier or latest else None
         read_order = read_order if read_order is not None else self.next_observation()
+        shown = False
         for row in rows:
-            self.show(view, row, earlier=earlier, page_seen=page_seen, read_order=read_order)
+            shown = self.show(view, row, earlier=earlier, page_seen=page_seen, read_order=read_order) or shown
         for row in wire.rows(page.get("repairs")):
             self.show(view, row, earlier=earlier, read_order=read_order)
+        return shown
 
     def receive(self, frame: dict) -> None:
         kind = frame.get("type")
@@ -690,7 +698,7 @@ class Session:
                 self.refresh_state()
 
     def show(self, view: RoomView, row: dict, *, earlier: bool = False, page_seen: set[tuple] | None = None,
-             read_order: int | None = None, arrival_order: int | None = None) -> None:
+             read_order: int | None = None, arrival_order: int | None = None) -> bool:
         cmid = row.get("client_message_id")
         item = view.sends.get(cmid) if isinstance(cmid, str) else None
         if (arrival_order is not None and item and row.get("role") == "system" and row.get("system_type") == "initialization_notice"
@@ -703,34 +711,37 @@ class Session:
         keys = wire.row_keys(row, view.chat)
         seen = wire.row_seen(view.seen, keys, remember=True)
         reread = page_seen is not None and not wire.row_seen(page_seen, keys, remember=True)
-        self._show_row(view, row, mine=mine, seen=seen, earlier=earlier, reread=reread,
-                       read_order=read_order, arrival_order=arrival_order)
-        for line in view.routing_receipts.observe(row, under_row=reread or (not seen and not mine), reread=reread):
+        shown = self._show_row(view, row, mine=mine, seen=seen, earlier=earlier, reread=reread,
+                               read_order=read_order, arrival_order=arrival_order)
+        receipts = view.routing_receipts.observe(row, under_row=reread or (not seen and not mine), reread=reread)
+        for line in receipts:
             self.term.say(line, "system")
+        return shown or bool(receipts)
 
     def _show_row(self, view: RoomView, row: dict, *, mine: bool, seen: bool, earlier: bool, reread: bool,
-                  read_order: int | None, arrival_order: int | None) -> None:
+                  read_order: int | None, arrival_order: int | None) -> bool:
         kind = row.get("system_type")
         if (kind == "task_summary" or (row.get("summary_kind") and row.get("historical_terminal"))
                 or row.get("lifecycle_virtual") or row.get("schedule_report_only")):
-            return  # card metadata; terminal incidents and Project completion messages have their own types
+            return False  # card metadata; terminal incidents and Project completion messages have their own types
         quiz = wire.question(row)
         if kind in {"task_evidence", "task_model_wait"}:
             if quiz and not earlier:
                 cli_questions.observe(self, view, quiz, show=False, arrival_order=arrival_order)
-            return
+            return False
         if quiz:
             evidence = kind in {"quiz_answer", "quiz_closed"}
             # A stored open publication may lack a readable current block. Only a full projection
             # (including saved evidence of a settlement) can clear an omitted delivery field.
             full = (evidence or quiz.get("state_verified") is True or quiz.get("state") in cli_questions._SETTLED
                     or (kind == "project_question_pointer" and row.get("source_status") != "unavailable"))
-            cli_questions.observe(self, view, quiz, show=not evidence and (reread or not seen), earlier=earlier,
+            show = not evidence and (reread or not seen)
+            cli_questions.observe(self, view, quiz, show=show, earlier=earlier,
                                   reread=reread, read_order=read_order if full else None, arrival_order=arrival_order)
-            return
+            return show and cli_questions.question_key(quiz) is not None
         if (not reread and (seen or mine)) or row.get("reasoning") or row.get("suppress_bubble"):
-            return
-        self.term.show_message(row, self.gateway.base_url)
+            return False
+        return self.term.show_message(row, self.gateway.base_url)
 
     def receipt(self, view: RoomView, cmid: str, row: dict, *, earlier: bool) -> None:
         cli_receipts.receipt(view, view.sends[cmid], row, earlier=earlier)
@@ -866,19 +877,47 @@ class Session:
         if not view.older:
             self.term.say("No earlier page is available here." if view.history_gap else "No earlier page remains.")
             return
+        cursor, profile, tried = view.older, self.profile, set()
+
+        def current():
+            return (self.online and self.view is view and self.ws is ws and self.profile == profile
+                    and not self.panic_task and not self.term.ending and view.older == cursor)
+
+        # Only the older transcript walk borrows Escape. Latest and catch-up use sync_task.
+        self.older_read = asyncio.current_task()
         try:
-            cursor = view.older
-            read_order = self.next_observation()
-            page = await self.gateway.call("GET", wire.history_path(view.chat, cursor=cursor, older=True, reason="navigate"))
-            if self.view is not view or self.ws is not ws or view.older != cursor:
-                return
-            if self.profile != str(page.get("profile_scope") or ""):
-                raise wire.WrongProfile("The data profile has changed. Reopen the terminal.")
-            self.apply_history(view, page, newest=False, earlier=True, read_order=read_order)
+            while current():
+                tried.add(cursor)
+                read_order = self.next_observation()
+                path = wire.history_path(view.chat, cursor=cursor, older=True, reason="navigate")
+                page = await self.gateway.call("GET", path)
+                if not current():
+                    return
+                if profile != str(page.get("profile_scope") or ""):
+                    raise wire.WrongProfile("The data profile has changed. Reopen the terminal.")
+                next_cursor = str(page.get("next_cursor") or "") if page.get("has_more") else ""
+                continues = page.get("continues_page") is True
+                if next_cursor in tried or ((continues or page.get("has_more")) and not next_cursor):
+                    raise wire.WireError("The server returned a history cursor that does not advance.")
+                if self.apply_history(view, page, newest=False, earlier=True, read_order=read_order,
+                                      continuing=len(tried) > 1):
+                    return
+                if not next_cursor or not continues:
+                    tail = "Run /history for the next batch." if next_cursor else (
+                        "No earlier page is available here." if view.history_gap else "No earlier page remains.")
+                    self.term.say(f"No transcript messages in this batch. {tail}")
+                    return
+                cursor = next_cursor
+                if len(tried) == 1:
+                    self.term.say("Reading earlier messages… Esc stops this read.")
         except wire.WireError as exc:
+            if not current():
+                return
             self.term.say(f"Earlier history could not be read: {one(exc)}", "system")
-            if exc.status == 409 and self.ws is ws and self.view is view and view.older == cursor:
+            if exc.status == 409:
                 self.sync(quiet=self.ready, announce=False, latest=True)
+        finally:
+            self.older_read = None
 
     async def again(self, _arg: str) -> None:
         await cli_receipts.again(self)

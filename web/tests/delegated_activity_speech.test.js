@@ -13,6 +13,8 @@ import {
 import { buildTimelineItemHtml } from '../modules/chat_activity.js';
 import { mergeHistoricalTimelineItem } from '../modules/chat_history_replay.js';
 import { updateLiveTimelineItem } from '../modules/chat_render_batch.js';
+import { createChatHistoryPager } from '../modules/chat_history.js';
+import { createHistoryReveal } from '../modules/chat_history_reveal.js';
 
 globalThis.document ??= {
     createElement: () => {
@@ -267,6 +269,72 @@ test('terminal backfill joins both sides of already carried speech in journal or
         'without the middle there is no permission to assert either joined sentence');
     const finished = live([...records, activity(4, 5, [complete(5, 5, 'The merge can wait.', K1, { updated: true })])]).card;
     assert.deepEqual(visible(finished), [[['The merge can wait. [updated]'], 0]], 'the complete part still supersedes all fragments');
+});
+
+test('Back reads the exact parts of a split utterance, including the source that proves the join', async () => {
+    // Poll order: 3 → 1,2 → technical 4 → 5. Part 2 has no words, but without it seq 4 is unproved.
+    const middle = activity(2, 3, [draft(3, 3, ' not')]);
+    const first = activity(0, 2, [draft(1, 2, 'I would', K1, { cuts: [[2, 2]] })]);
+    const proof = activity(3, 4, [], { technical: tool(4) });
+    const last = activity(4, 5, [draft(5, 5, ' merge.')]);
+    first.source.ref = last.source.ref = activity(0, 5, []).source.ref;
+    const observations = [middle, first, proof, last];
+    const rows = observations.map((value, i) => ({ ...history(i), ...frame(value) }));
+    const speech = 'I would not merge.';
+    assert.equal(visible(replay(observations, [3, 0, 1])).flat(2).includes(speech), false,
+        'a test with only the pages that contain letters would not recover the utterance');
+    const physical = [[], [rows[3]], [rows[2]], rows.slice(0, 2)].map((messages, i) => ({
+        messages, page_cursor: `page-${i}`, next_cursor: i < 3 ? `older-${i + 1}` : null,
+        has_more: i < 3, ...(i === 1 && { continues_page: true }),
+    }));
+    const record = { groupId: 'child', items: [] }, mounted = new Map(), asks = [];
+    let fail = false;
+    const pager = createChatHistoryPager({
+        fetchPage(cursor, { around }) {
+            asks.push(cursor);
+            if (around) return { messages: [], page_cursor: 'other', has_more: false };
+            if (fail && cursor === 'page-2') throw Object.assign(new Error('temporary'), { status: 503 });
+            return physical[Number(cursor.at(-1))];
+        },
+        applyPage(messages, descriptor, ids) {
+            mounted.set(descriptor.id, ids);
+            messages.forEach(row => mergeHistoricalTimelineItem(record, summarizeChatLiveEvent(row), row, row.ts));
+            reconcileDelegatedItems(record);
+        },
+        releasePages(descriptors) {
+            for (const page of descriptors) mounted.delete(page.id);
+            const kept = new Set([...mounted.values()].flatMap(ids => [...ids]));
+            record.items = record.items.filter(item => kept.has(item.historyId));
+            reconcileDelegatedItems(record);
+        },
+        isPageProtected: (_, ids) => ids.has(rows[1].history_id),
+        yieldBetweenPages: async () => {},
+    });
+    pager.acceptRecent(physical[0]);
+    for (let i = 0; i < 3; i += 1) await pager.older();
+    const line = record.items.find(item => item.delegatedView.parts.some(part => part.text === speech));
+    assert.ok(line);
+    const reveal = createHistoryReveal({ pager, reading: { claim: () => () => true }, feed: {},
+        records: new Map([['child', record]]), present: () => true });
+    const place = reveal.departure({ lineKey: line.lineKey, lineHistoryId: line.historyId, cardChain: [{ taskId: 'child' }] });
+    assert.equal(place.held(), true);
+    assert.equal(place.exact(), true);
+    assert.deepEqual(place.cursor.parts.map(part => part.cursor), ['page-1', 'page-2', 'page-3']);
+    await pager.around('task:other', () => true);
+    assert.ok(record.items.some(item => item.historyId === line.historyId), 'the same line identity survived without its other sources');
+    assert.equal(place.held(), false);
+    assert.equal(place.exact(), false);
+    fail = true;
+    assert.equal(await reveal.revisit(place.cursor, () => true), false);
+    assert.equal(place.exact(), false, 'Back cannot report an exact return before the middle has landed');
+    fail = false;
+    assert.equal(await reveal.revisit(place.cursor, () => true), true);
+    assert.deepEqual(asks.slice(-4), ['page-1', 'page-2', 'page-2', 'page-3'], 'the retry preserves the applied prefix');
+    const restored = record.items.find(item => item.historyId === line.historyId);
+    assert.deepEqual(delegatedLineView(restored).parts.map(part => part.text), [speech]);
+    assert.equal(delegatedActivityBodyHtml(delegatedLineView(restored), { expanded: true })
+        .match(/class="chat-delegated-source"/g).length, 2, 'both originals are still individually downloadable');
+    assert.equal(place.exact(), true);
 });
 
 test('pieces are never joined across events no record read, nor by a window row that has no seq', () => {

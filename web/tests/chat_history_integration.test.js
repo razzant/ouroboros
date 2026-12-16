@@ -19,7 +19,7 @@ const page = (messages, cursor = 'page:recent', next = null) => ({
 
 // `seed` runs on the fresh document before the room exists (this origin's saved preview); a response may be a promise
 // the test settles, or `{ httpStatus, body }` for a refused read.
-function fixture(t, initial = page([]), fetchPage = null, { seed = null, canShowSavedProfile = () => true } = {}) {
+function fixture(t, initial = page([]), fetchPage = null, { seed = null, canShowSavedProfile = () => true, chatId = 2 } = {}) {
     let response = initial, revision = 0;
     const calls = [], urls = [], handlers = new Map();
     const { prior, mount } = installDom(async (url, init) => {
@@ -43,7 +43,7 @@ function fixture(t, initial = page([]), fetchPage = null, { seed = null, canShow
         state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 },
         updateUnreadBadge() {}, stateSnapshots: { begin: () => ({ generation: 1, requestedAt: Date.now() }), gate() { return Promise.resolve(this.begin()); },
             isCurrent: () => true, apply() {} },
-        chatId: 2, idPrefix: 'chat', mountEl: mount, asPanel: true,
+        chatId, idPrefix: 'chat', mountEl: mount, asPanel: true,
     });
     t.after(() => { instance.destroy(); restoreDom(prior); globalThis.WebSocket = priorSocket; });
     const messages = globalThis.document.byId.get('chat-messages');
@@ -189,6 +189,72 @@ test('a sparse room walks to its floor in one gesture without minting a Load-new
     assert.equal(controls.querySelector('.chat-load-older-btn').hidden, true);
     assert.equal(f.messages.querySelector('.chat-load-newer'), null, 'walked-over empty pages are not a gap');
     assert.equal(f.bubbles().filter(node => node.dataset.historyId === 'chat:900').length, 1);
+});
+
+test('older replay passes model-wait revisions, stale letters, and duplicate bubbles until a new message mounts', async t => {
+    // This DOM fixture does not parse insertAdjacentHTML; the renderer needs only the letter's status node here.
+    const prior = ElementStub.prototype.insertAdjacentHTML;
+    ElementStub.prototype.insertAdjacentHTML = function () {
+        const state = new ElementStub('div', this.ownerDocument); state.className = 'peer-letter-state'; this.appendChild(state);
+    };
+    const css = globalThis.CSS;
+    globalThis.CSS = { escape: value => value };
+    t.after(() => { globalThis.CSS = css; if (prior) ElementStub.prototype.insertAdjacentHTML = prior; else delete ElementStub.prototype.insertAdjacentHTML; });
+    const letter = (id, ts, state) => row(`progress:${id}`, 'Letter state', {
+        ts, is_progress: true, task_id: 'letter-owner', peer_letter_card: { letter_id: 'letter-A', text: 'Count the files', state },
+    });
+    const current = row('chat:90', 'Already here');
+    const f = fixture(t, page([current, letter(90, '2026-09-12T12:02:00Z', 'accepted_running')], 'page:recent', 'before:1'), cursor => {
+        const i = Number(cursor.at(-1));
+        const carriers = [row('chat:80', 'Previously uncovered', { ts: '2026-09-12T12:01:00Z' }),
+            row('progress:70', '', { role: 'system', is_progress: false, task_id: 'wait-owner', system_type: 'task_model_wait',
+                model_waits: { W: { wait_id: 'W', revision: 1, task_attempt: 1, state: 'resolved', reason: 'quota' } } }),
+            letter(65, '2026-09-12T11:59:00Z', 'created'), current,
+            row('chat:60', 'Next saved message', { ts: '2026-09-12T11:58:00Z' })];
+        return { ...page(carriers[i - 1] ? [carriers[i - 1]] : [], `page:${i}`, i < 6 ? `before:${i + 1}` : null),
+            ...(i < 3 && { continues_page: true }), coverage: { spans: { chat: { from: 59 } } } };
+    });
+    await f.refresh();
+    await f.clickOlder();
+    assert.deepEqual(f.calls, [null, 'before:1']);
+    await f.clickOlder();
+    assert.deepEqual(f.calls, [null, 'before:1', 'before:2', 'before:3', 'before:4', 'before:5']);
+    assert.ok(f.bubbles().some(node => node.dataset.historyId === 'chat:60'));
+    assert.equal(f.bubbles().filter(node => node.dataset.historyId === 'chat:90').length, 1);
+});
+
+test('a narration-only older read lands new notes under an already mounted closed card', async t => {
+    const taskId = 'saved-notes';
+    const note = (id, text, extra = {}) => row(`progress:${id}`, text, {
+        task_id: taskId, is_progress: true,
+        ts: `2026-09-12T11:${String(id).padStart(2, '0')}:00Z`, ...extra,
+    });
+    const newest = note(50, 'Existing work title', { narration: true });
+    const narration = { spans: { chat: null } };
+    const f = fixture(t, { ...page([newest], 'present', 'before:1'), coverage: narration }, cursor => {
+        const index = Number(cursor.at(-1));
+        const rows = [
+            [newest, note(40, '', { narration: false, system_type: 'task_model_wait',
+                model_waits: { W: { wait_id: 'W', revision: 1, task_attempt: 1, state: 'resolved', reason: 'quota' } } }),
+            note(39, 'Host progress note', { narration: false })],
+            [note(30, 'Legacy work note')],
+            [note(20, 'Typed work note', { narration: true })],
+            [note(10, 'Oldest work note', { narration: true })],
+        ][index - 1];
+        return { ...page(rows, `page:${index}`, index < 4 ? `before:${index + 1}` : null), coverage: narration,
+            ...([2, 3].includes(index) && { continues_page: true }) };
+    });
+    await f.refresh();
+    const card = walkCard(f.messages, taskId);
+    assert.ok(card && card.dataset.expanded !== '1');
+    await f.clickOlder();
+    assert.deepEqual(f.calls, [null, 'before:1', 'before:2'], 'repeat and host notes pass, legacy narration ends the gesture');
+    assert.equal(walkCard(f.messages, taskId), card);
+    assert.equal(card.querySelector('[data-live-title]').textContent, 'Existing work title');
+    assert.ok(card.querySelector('[data-history-id="progress:30"]'), 'the newly loaded Note belongs to the same card');
+    await f.clickOlder();
+    assert.deepEqual(f.calls, [null, 'before:1', 'before:2', 'before:3'], 'typed narration also ends the gesture');
+    assert.ok(card.querySelector('[data-history-id="progress:20"]'));
 });
 
 test('a walked-out sparse room asks for nothing more, however often the reader scrolls', async (t) => {
@@ -3507,6 +3573,32 @@ function workPages(recent, rows) {
     return pages;
 }
 
+test('a focused parent heading holds the earlier helper row that places it, even after its own page leaves', async (t) => {
+    offScreenCards(t);
+    const pages = workPages([], [[['A', 12]], []]);
+    const helper = row('progress:300', 'Earlier helper work', { task_id: 'helper', parent_task_id: 'A', root_task_id: 'A',
+        delegation_role: 'subagent', task_terminal_status: 'completed', outcome_final: true,
+        is_progress: true, narration: true, ts: '2026-09-12T10:00:00Z', history_position: { source: 'progress', offset: 300 } });
+    pages[1].messages.push(row('chat:500', 'Conversation on the parent page'));
+    pages[2].messages.push(row('chat:300', 'Earlier conversation'), helper);
+    const f = fixture(t, pages[0], cursor => pages[Number(cursor.split(':')[1])]);
+    await f.refresh();
+    await f.clickOlder(); await f.clickOlder();
+    const parent = walkCard(f.messages, 'A'), child = walkCard(f.messages, 'helper');
+    assert.ok(parent.contains(child), 'the replay owner nested the helper rather than drawing a second card');
+    assert.deepEqual([parent.dataset.historySource, parent.dataset.historyOffset], ['progress', '300']);
+    for (let n = 0; n < 2; n += 1) await f.clickOlder();
+    assert.ok(!f.bubbles().some(node => node.dataset.historyId === 'chat:500'), 'the parent’s page already left');
+    parent.querySelector('[data-live-summary-button]').focus();
+    await f.clickOlder();
+    assert.ok(walkCard(f.messages, 'A') === parent, 'the reader still has the same parent');
+    assert.ok(walkCard(f.messages, 'helper') === child, 'its borrowed placement is still held');
+    f.messages.focus();
+    await f.clickOlder();
+    assert.equal(parent.isConnected, false, 'after focus leaves, the last child and its parent retire normally');
+    assert.equal(child.isConnected, false);
+});
+
 test('the middle episode\'s page leaving takes only its Details; the loaded one stays folded, returned ones fold back', async (t) => {
     offScreenCards(t);
     const pages = workPages([['C', 12]], [[['B', 11, 'C']], [['A', 10, 'B']]]);
@@ -3530,6 +3622,44 @@ test('the middle episode\'s page leaving takes only its Details; the loaded one 
     await drain();
     for (let n = 0; n < 2; n += 1) await f.clickOlder();
     assert.deepEqual(shownCards(f), [['C', ['A', 'B']]], 'the returned pages fold back into the work\'s card');
+});
+
+test('a focused Main successor retires when the earlier episode that held its place leaves after blur', async (t) => {
+    offScreenCards(t);
+    const pages = workPages([], [[], []]);
+    const trace = (id, offset, hour, more = {}) => row(`progress:${offset}`, `Episode ${id} trace`, {
+        chat_id: 1, task_id: id, is_progress: true, narration: true, task_terminal_status: 'completed', outcome_final: true,
+        ts: `2026-09-12T${hour}:00:00Z`, history_position: { source: 'progress', offset }, ...more,
+    });
+    pages[1].messages.push(row('chat:500', 'Conversation on the successor page'), trace('B', 500, 12));
+    pages[2].messages.push(row('chat:300', 'Conversation on the predecessor page'), trace('A', 300, 10, {
+        suggested_name: 'Audit', continuation_offer: { eligible: false, state: 'admitted', refusal: 'already_continued', successor_task_id: 'B' },
+    }));
+    const f = fixture(t, pages[0], cursor => pages[Number(cursor.split(':')[1])], { chatId: 1 });
+    await f.refresh();
+    await f.clickOlder(); await f.clickOlder();
+    assert.deepEqual(shownCards(f), [['B', ['A']]]);
+    const earlier = walkCard(f.messages, 'A'), successor = walkCard(f.messages, 'B');
+    const heading = successor.querySelector('[data-live-summary-button]');
+    assert.deepEqual([successor.dataset.historySource, successor.dataset.historyOffset], ['progress', '300']);
+    heading.focus();
+    await f.clickOlder(); await f.clickOlder();
+    assert.ok(!f.bubbles().some(node => node.dataset.historyId === 'chat:500'), 'the successor page left');
+    assert.equal(successor.querySelector('[data-history-id="progress:500"]'), null, 'its own trace was released');
+    assert.equal(walkCard(f.messages, 'B'), successor, 'focus on its heading keeps the same card');
+    assert.equal(document.activeElement, heading);
+    assert.equal(walkCard(f.messages, 'A'), earlier);
+    f.messages.focus();
+    await f.clickOlder();
+    assert.ok(!f.bubbles().some(node => node.dataset.historyId === 'chat:300'), 'the predecessor page left');
+    assert.equal(earlier.isConnected, false, 'its shell left with the predecessor');
+    assert.equal(successor.isConnected, false, 'the now-unheld successor leaves too');
+    assert.deepEqual(liveCards(f), []);
+    pressLatest();
+    await drain();
+    await f.clickOlder(); await f.clickOlder();
+    assert.deepEqual(shownCards(f), [['B', ['A']]], 'rereading the sources reconstructs the folded work');
+    assert.notEqual(walkCard(f.messages, 'B'), successor, 'recovery does not reuse the retired shell');
 });
 
 test('episodes whose rows leave in one release go together: the earlier one is never shown alone on the way', async (t) => {
@@ -3579,7 +3709,8 @@ test('a folded episode held by its child leaves with that child\'s page, never a
     for (let n = 0; n < 2; n += 1) await f.clickOlder();
     assert.deepEqual(shownCards(f), [['B', ['A']]]);
     assert.ok(walkCard(f.messages, 'A').querySelector('[data-task-id="kid-a"]') || walkCard(f.messages, 'kid-a'), 'its child is drawn');
-    for (let n = 0; n < 4; n += 1) await f.clickOlder();
+    assert.deepEqual(f.calls, [null, 'before:1', 'before:2', 'before:3'], 'the closed episode does not stop the next gesture');
+    for (let n = 0; n < 3; n += 1) await f.clickOlder();
     assert.deepEqual(liveCards(f).map((node) => node.dataset.taskId), ['B'], 'the earlier episode left with its last child');
     assert.deepEqual(shownCards(f), [['B', []]]);
 });

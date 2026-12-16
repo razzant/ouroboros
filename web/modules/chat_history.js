@@ -1,19 +1,23 @@
 import { isReplayEvidenceRow } from './chat_activity.js';
 import { historyRowIds, indexHistoryNodes } from './chat_history_replay.js';
 
-/** Mixed cards have no trustworthy physical boundary. Their navigation stays
- * on the common keyboard-accessible button, never a timestamp separator. */
-export function historyIslandAtEdge(feed, ids) {
+/** A mixed card may mark the edge only while its stamped rows belong to the continuous window there. */
+export function historyIslandAtEdge(feed, ids, contiguous = ids) {
     if (!ids?.size) return false;
     const roots = new Set();
     for (const nodes of indexHistoryNodes(feed, ids).values()) {
         for (const node of nodes) roots.add(node.closest('.chat-live-card') || node);
     }
+    // A collapsed card may not have mounted any of its lines. Its placement still names a saved row.
+    for (const card of feed.children || []) {
+        const { historySource, historyOffset } = card.dataset || {};
+        if (card.classList?.contains('chat-live-card') && historySource && ids.has(`${historySource}:${historyOffset}`)) roots.add(card);
+    }
     if (!roots.size) return false;
     // A version can locate a bubble, but the card's physical row stamps still decide whether it is mixed.
     for (const root of roots) {
         for (const node of root.querySelectorAll('[data-history-id]')) {
-            if (!ids.has(node.dataset.historyId)) return false;
+            if (!contiguous.has(node.dataset.historyId)) return false;
         }
     }
     const rect = feed.getBoundingClientRect();
@@ -99,6 +103,8 @@ const navigates = direction => direction === 'around' || direction === 'revisit'
 // or there selects by them. A navigation's reason is `navigate` unless its caller names another; empty names go.
 const MODES = { older: 'older', newer: 'page', revisit: 'page', around: 'around', latest: 'newest', recent: 'newest' };
 const why = tags => Object.fromEntries(Object.entries(tags).filter(([, value]) => value));
+const groupStart = page => page.groupStart ?? page.index;
+const turn = () => new Promise(resolve => setTimeout(resolve, 0));
 // The newest read that answers for arrivals: a typed 409 (with the server's cause; an older one says only its code),
 // a 200 this window cannot admit (or a profile it does not serve), or a failure (its status, else the network).
 function fallbackLeg(error) {
@@ -111,6 +117,8 @@ function fallbackLeg(error) {
 
 /** Chat's bounded archive-page owner. DOM, reading protection and live rows stay
  * with the chat instance; only fetchPage is asynchronous. Cursors are opaque.
+ * `applyPage` reports new conversation/work content and, for an anchor, new content above it.
+ * Physical rows still own coverage and retention, even if the draw did not place anything new.
  * It also owns the open window's `after_cursor` (CLIENT_CONTRACT §5 "Reading
  * history"): `read()` takes only the rows stored since the newest read and hands
  * them to `applyArrivals`, the keyed row path the newest page takes; it leaves the
@@ -119,7 +127,8 @@ function fallbackLeg(error) {
 export function createChatHistoryPager({
     fetchPage,
     applyPage,
-    releasePage,
+    releasePage = () => {},
+    releasePages = pages => pages.forEach(releasePage),
     applyArrivals = () => {},
     readNewest = async () => false,
     canArrive = () => false,  // a hydrated, healthy window that needs no rebuild
@@ -134,17 +143,17 @@ export function createChatHistoryPager({
     onState = () => {},
     isAlive = () => true,
     maxPages = 3,
+    yieldBetweenPages = turn,
 }) {
     const limit = Number.isInteger(maxPages) && maxPages > 0 ? maxPages : 3;
     const cache = new Map();
     let pages = [];
-    const pageRows = new Map();  // page id -> the history rows it holds (a return reads its page again)
     let chain = 0;
     let jumped = false;  // the chain began at a navigation (a page around a task, a page left), not the present
     let focus = 0;
     let pending = null;
     let failure = null;
-    let anchoring = false;  // an `edge('older')` still re-anchoring: a view refusal it met reads as loading
+    let walk = null;  // one cancellable gesture across physical reads (no partial mutation)
     let moves = 0;  // the reader's ↓ and navigations to one place: a re-anchoring they find under way ends (`reanchor`)
     let destroyed = false, visit = 0;
     // Where the next read of new arrivals starts, the newest read's row count and the
@@ -212,7 +221,7 @@ export function createChatHistoryPager({
         const kept = quiet ? null : failure;
         return {
             initialized, destroyed,
-            loading: pending?.direction || (quiet && anchoring ? 'older' : ''),
+            loading: pending?.direction || walk?.direction || '',
             error: kept?.error || null,
             retryDirection: kept?.direction || '',
             retryReturn: Boolean(kept?.returning),  // the failed read was ↓'s own, its Retry a fresh ↓
@@ -243,41 +252,43 @@ export function createChatHistoryPager({
         publish();
     }
 
-    function release(entry) {
-        cache.delete(entry.page.id);
-        releasePage(entry.page);
+    function release(entries) {
+        const retired = entries.map(entry => entry.page);
+        for (const page of retired) cache.delete(page.id);
+        if (retired.length) releasePages(retired);
+        return retired.map(page => page.id);
     }
 
-    function prune() {
-        const released = [];
+    function prune({ keepReturn = walk?.direction === 'revisit' } = {}) {
+        const groups = new Map(), retired = [];
+        const focusGroup = groupStart(pages[focus] || {});
         for (const entry of cache.values()) {
-            if (entry.page.chain !== chain && !isPageProtected(entry.page)) {
-                released.push(entry.page.id);
-                release(entry);
-            }
+            const { page } = entry, start = groupStart(page);
+            // An empty physical part retains its coverage/cursor but doesn't occupy a mounted slot.
+            if (!page.rows && (page.chain !== chain || page.index !== focus)) { retired.push(entry); continue; }
+            const key = `${page.chain}:${start}`;
+            if (!groups.has(key)) groups.set(key, []);
+            groups.get(key).push(entry);
         }
-        // An empty page mounts nothing: its descriptor alone holds the window (see
-        // `held`), so its cache entry is released at once and never spends or pays
-        // the budget. Only pages that contributed rows count toward the limit.
-        for (const entry of [...cache.values()]) {
-            if (entry.page.rows === 0 && entry.page.index !== focus) {
-                released.push(entry.page.id);
-                release(entry);
-            }
+        const protection = {};  // a consumer may sample the viewport once, before any group leaves
+        const protectedGroup = group => group.some(({ page, rows }) => isPageProtected(page, rows, protection));
+        const candidates = [];
+        let size = 0;
+        for (const group of groups.values()) {
+            const page = group[0].page;
+            if (page.chain !== chain) { if (!protectedGroup(group)) retired.push(...group); else size += 1; continue; }
+            if (!group.some(({ page }) => page.rows)) continue;
+            size += 1;
+            if (!keepReturn && groupStart(page) !== focusGroup) candidates.push(group);
         }
-        const mounted = [...cache.values()].filter(entry => entry.page.rows !== 0);
-        let size = mounted.length;
-        const candidates = mounted
-            .filter(entry => entry.page.chain === chain && entry.page.index !== focus)
-            .sort((a, b) => Math.abs(b.page.index - focus) - Math.abs(a.page.index - focus));
-        for (const entry of candidates) {
+        candidates.sort((a, b) => Math.abs(groupStart(b[0].page) - focusGroup) - Math.abs(groupStart(a[0].page) - focusGroup));
+        for (const group of candidates) {
             if (size <= limit) break;
-            if (isPageProtected(entry.page)) continue;
-            released.push(entry.page.id);
-            release(entry);
+            if (protectedGroup(group)) continue;
+            retired.push(...group);
             size -= 1;
         }
-        return released;
+        return release(retired);
     }
 
     function sourceReadError(data) {
@@ -290,36 +301,40 @@ export function createChatHistoryPager({
         return null;
     }
 
-    function land(data, { index, direction, newChain, stillWanted }, extra = {}) {
+    function land(data, { index, direction, newChain, stillWanted, cursor, visited, keepReturn }, extra = {}) {
         const error = sourceReadError(data);
         if (error) throw error;
         // A read around one place that found nowhere to land answers with its anchor and no page.
         if (data?.anchor && data.anchor.state !== 'found') return { status: 'anchor', anchor: data.anchor };
         // A navigation the reader has moved on from never replaces the chain they are reading.
         if (stillWanted && !stillWanted()) return { status: 'superseded' };
-        if (!Array.isArray(data?.messages) || typeof data.has_more !== 'boolean'
-            || data.page_cursor == null || (data.has_more && data.next_cursor == null)) {
+        if (!Array.isArray(data?.messages) || typeof data.has_more !== 'boolean' || data.page_cursor == null
+            || (keepReturn && data.page_cursor !== cursor)
+            || (data.has_more && (data.next_cursor == null || data.next_cursor === cursor || visited?.has(data.next_cursor)))
+            || (data.continues_page === true && !data.has_more)) {
             throw new TypeError('History page is missing its messages or continuation boundary');
         }
         const nextChain = newChain ? chain + 1 : chain;
         const messageCount = rowCount(data.messages);
+        const chat = data.coverage?.spans?.chat;
+        const ids = new Set(data.messages.flatMap(historyRowIds));
         // Re-reading a page refreshes its row count, never its frozen boundaries.
         const prior = newChain ? null : pages[index];
-        const baseId = `history-page-${nextChain}-${index}`;
-        let id = baseId, suffix = 0;
-        while (!prior && (pages.some(page => page.id === id) || cache.has(id))) {
-            id = `${baseId}-${++suffix}`;
-        }
+        const id = `history-page-${nextChain}-${index}`;
+        const previous = newChain ? null : pages[index - 1];
         const page = Object.freeze(prior
             ? { ...prior, rows: messageCount, loaded: true, coverage: data.coverage ?? null }
             : { id, chain: nextChain, index,
+                ...(previous?.continuesPage && { groupStart: groupStart(previous) }),
+                ...(data.continues_page === true && { continuesPage: true }),
                 requestCursor: data.page_cursor, nextCursor: data.next_cursor ?? null,
                 hasMore: data.has_more, rows: messageCount, loaded: true, coverage: data.coverage ?? null });
         lastDrawError = null;
+        let landing;
         try {
-            applyPage(data.messages, { ...page, direction, window: data.window ?? null,
+            landing = applyPage(data.messages, { ...page, direction, window: data.window ?? null,
                 recentVersion: data.recentVersion, requestedAt: data.requestedAt, readOrder: data.readOrder, page_cursor: data.page_cursor,
-                reason_code: data.reason_code, project_registry: data.project_registry, anchor: data.anchor ?? null, ...extra });
+                reason_code: data.reason_code, project_registry: data.project_registry, anchor: data.anchor ?? null, ...extra }, ids);
         } catch (error) {
             lastDrawError = error;
             throw error;
@@ -327,21 +342,21 @@ export function createChatHistoryPager({
         if (!alive()) return { status: 'disposed' };
         // Only a read of the present restarts the arrivals; a page around one place is not the present.
         if (newChain) {
-            chain = nextChain; pages = [page]; pageRows.clear(); failure = null; jumped = navigates(direction);
+            chain = nextChain; pages = [page]; failure = null; jumped = navigates(direction);
             chainOrder = Number(data.readOrder) || 0;
             if (direction === 'latest') newest(data);
         }
         else pages[index] = page;
-        pageRows.set(page.id, new Set(data.messages.flatMap(historyRowIds)));
-        cache.set(page.id, { page, rows: pageRows.get(page.id) });
+        cache.set(page.id, { page, rows: ids });
         // An empty page is never a reading position: it would make the window
         // rewind one request per click for content nobody can see.
         if (newChain || messageCount > 0) focus = index;
-        const releasedPageIds = prune();
-        // A page around one row also says how many of its messages stand above that row (`reanchor`).
-        const at = data.anchor ? data.messages.findIndex(row => historyRowIds(row).includes(data.anchor.history_id)) : -1;
+        const releasedPageIds = prune({ keepReturn });
         return { status: 'applied', page, releasedPageIds, messageCount, anchor: data.anchor ?? null,
-            ...(data.anchor && { above: at > 0 ? rowCount(data.messages.slice(0, at)) : 0 }) };
+            spoke: landing?.conversation || chat === null && landing?.work,
+            work: landing?.work, above: landing?.above,
+            owesProgress: chat?.from === 0 && page.continuesPage === true,
+        };
     }
 
     // The window's older read the room's changed view refused (409 history_view_changed): its cursor named a view
@@ -363,7 +378,7 @@ export function createChatHistoryPager({
         for (const address of edgeRows().filter(address => String(address).startsWith('row:'))) {
             if (!wanted() || !alive()) return { status: 'superseded' };
             result = await request('around', 0, null, true, { query: { around: address }, stillWanted: wanted,
-                tags: { ...tags, decision: 'view_changed' } });
+                tags: { ...tags, decision: 'view_changed' }, edgeRead: true });
             if (result.status === 'error' && failure === refusal) failure = { ...refusal, error: result.error, refused, told: true, changed: true };
             if (result.status !== 'anchor') return result;  // landed, failed, or dropped: no other row reads otherwise
         }
@@ -374,9 +389,17 @@ export function createChatHistoryPager({
     // The reader returns to the present (↓): a page still loading for older history, or a navigation to one place,
     // yields before it is drawn, so it can neither move the window's focus nor release the present under that reader.
     // A read of the present stays; the arrivals and the room's newest read are not the pager's to stop.
-    function toPresent() {
+    function supersedeWalk() {
         moves += 1;
-        if (!pending || pending.direction === 'latest' || pending.direction === 'recent') return;
+        const active = walk;
+        walk = null;
+        if (active && pending?.walk === active) { pending.abort.abort(); pending = null; }
+        return active !== null;
+    }
+
+    function toPresent() {
+        const changed = supersedeWalk();
+        if (!pending || pending.direction === 'latest' || pending.direction === 'recent') { if (changed) publish(); return; }
         pending.abort.abort();
         pending = null;
         publish();
@@ -385,16 +408,17 @@ export function createChatHistoryPager({
     // `stillWanted` marks a read made for one intent (a navigation, ↓): it is dropped before it lands once the reader
     // moved on, and a newer navigation supersedes it while it loads. A navigation waits out a window read rather
     // than replacing it, and its failure is its own, never the window's Retry; ↓'s `latest` is the window's read.
-    function request(direction, index, cursor, newChain = false, { query = null, stillWanted = null, prepared = null, tags = null } = {}) {
+    function request(direction, index, cursor, newChain = false, options = {}) {
+        const { query, stillWanted, prepared, tags, edgeRead, visited, keepReturn } = options;
         if (!alive()) return Promise.resolve({ status: 'disposed' });
         const navigation = navigates(direction);
-        const again = () => (stillWanted()
-            ? request(direction, index, cursor, newChain, { query, stillWanted, prepared, tags }) : { status: 'superseded' });
+        const again = () => (stillWanted?.() !== false
+            ? request(direction, index, cursor, newChain, options) : { status: 'superseded' });
         const newest = navigation && newestInFlight();
         if (newest) return newest.then(again);
         if (pending && navigation && pending.stillWanted) { pending.abort.abort(); pending = null; }
         if (pending && navigation) return pending.promise.then(again);
-        if (stillWanted && direction === 'latest') toPresent();
+        if (stillWanted && direction === 'latest' && !edgeRead) toPresent();
         // A read of the present already out serves this one too: it lands while its latest asker wants it (a ↓ by
         // its claim, not an earlier one's), and always once one without a claim joins.
         if (pending && direction === 'latest' && (stillWanted || pending.direction === 'latest')) {
@@ -403,7 +427,8 @@ export function createChatHistoryPager({
         }
         if (pending) return pending.direction === direction
             ? pending.promise : Promise.resolve({ status: 'busy' });
-        const operation = { direction, index, cursor, newChain, stillWanted, abort: new AbortController(), landed: landedArrivals,
+        const operation = { direction, index, cursor, newChain, stillWanted, visited, keepReturn, walk: edgeRead || keepReturn ? walk : null,
+            abort: new AbortController(), landed: landedArrivals,
             tags: { reason: 'navigate', mode: MODES[direction], ...tags } };
         if (!navigation) failure = null;
         pending = operation;
@@ -426,16 +451,17 @@ export function createChatHistoryPager({
                 // The window's read keeps its failure for Retry while it is wanted; one the reader left is no failure.
                 // A claim still on it at failure is ↓'s own (a read ↓ only joined is its asker's).
                 if (!navigation && operation.stillWanted?.() !== false) {
-                    failure = { direction, index, cursor, newChain, error, returning: Boolean(operation.stillWanted), tags: operation.tags };
+                    failure = { direction, index, cursor, newChain, error, edgeRead,
+                        returning: direction === 'latest' && Boolean(stillWanted) && !edgeRead, tags: operation.tags };
                 }
                 return { status: 'error', error, cursor };
             })
             .finally(() => {
                 if (pending !== operation) return;
                 pending = null;
-                publish();
+                if (!operation.walk) publish();
             });
-        publish();
+        if (!operation.walk) publish();
         return operation.promise;
     }
 
@@ -536,6 +562,133 @@ export function createChatHistoryPager({
             || (result.status !== 'disposed' && alive() && readNewest({ fromReconnect, ...why({ reason, detail, ...result.leg }) }))));
     }
 
+    function step(direction, tags, options = {}) {
+        if (!pages.length) return Promise.resolve({ status: 'unavailable' });
+        const { first, last } = bounds(), older = direction === 'older';
+        const index = older ? last + 1 : first - 1;
+        const page = pages[index], previous = pages[index - 1];
+        if (!page && !(older && previous?.hasMore)) return Promise.resolve({ status: 'unavailable' });
+        const cursor = page?.requestCursor ?? previous.nextCursor;
+        options.visited?.add(cursor);
+        return request(direction, index, cursor, false, { ...options, tags: { ...(page && { mode: 'page' }), ...tags } });
+    }
+
+    function walkPages(direction, current, run) {
+        if (walk?.direction === direction) return walk.promise;
+        const active = { direction };
+        walk = active;
+        const wanted = () => walk === active && alive() && current();
+        active.promise = Promise.resolve().then(() => run(wanted)).finally(() => {
+            if (walk === active) { walk = null; publish(); }
+        });
+        publish();
+        return active.promise;
+    }
+
+    async function walkOlder(wanted, tags) {
+        if (wanted() && rebaseOlderEdge(getState())) {
+            const rebased = await request('latest', 0, null, true,
+                { tags: { ...tags, decision: 'horizon_gap' }, stillWanted: wanted, edgeRead: true });
+            if (rebased.status !== 'applied') return rebased;
+        }
+        let anchorTried = false, opened = -1, work = false, bottomGroup = -1;
+        const visited = new Set();
+        while (wanted()) {
+            if (!anchorTried && refusedView()) {
+                anchorTried = true;
+                const anchored = await reanchor(wanted, tags);
+                if (anchored.status !== 'applied' || anchored.above || !getState().canOlder) return anchored;
+                visited.clear();
+                await yieldBetweenPages();
+                continue;
+            }
+            const result = await step('older', tags, { stillWanted: wanted, edgeRead: true, visited });
+            if (!wanted()) return { status: 'superseded' };
+            if (result.status !== 'applied') {
+                if (refusedView() && !anchorTried) continue;
+                if (refusedView()) failure.told = true;
+                return result;
+            }
+            const { page, spoke, owesProgress } = result;
+            if (page.index === groupStart(page)) { opened = page.index; work = false; }
+            if (groupStart(page) === opened) work ||= result.work;
+            if (owesProgress) bottomGroup = groupStart(page);
+            // A tail of a page we already opened isn't a new landing. A whole newly opened group with work but
+            // no conversation may land at its own bound; wholly empty groups are passed over. At the bottom finish
+            // the narration the server still owes on this page, even if its last conversation row already landed.
+            const { last } = bounds();
+            if (!pages[last].hasMore && last === pages.length - 1) return result;
+            if (!(page.continuesPage && groupStart(page) === bottomGroup)
+                && (spoke || !page.continuesPage && work && groupStart(page) === opened)) return result;
+            await yieldBetweenPages();
+        }
+        return { status: 'superseded' };
+    }
+
+    async function walkNewer(wanted, tags) {
+        const first = pages[bounds().first - 1];
+        if (!first) return { status: 'unavailable' };
+        const start = groupStart(first);
+        while (wanted()) {
+            const result = await step('newer', tags, { stillWanted: wanted, edgeRead: true });
+            if (result.status !== 'applied' || bounds().first <= start) return result;
+            await yieldBetweenPages();
+        }
+        return { status: 'superseded' };
+    }
+
+    function pageOf(id) {
+        return pages.find(page => cache.get(page.id)?.rows.has(id));
+    }
+
+    function bookmark(ids, retiredSource = null) {
+        if (!ids.length) return null;
+        const sources = ids.map(pageOf);
+        if (sources.some(page => !page)) {
+            // A retained Review attempt can outlive its supplying page, but names only that exact source.
+            return ids.length === 1 && retiredSource?.id === ids[0] && retiredSource.cursor
+                ? { parts: [{ cursor: retiredSource.cursor, ids }] } : null;
+        }
+        const indexes = sources.map(page => groupStart(page));
+        const start = Math.min(...indexes), end = Math.max(...indexes);
+        const needed = new Map();
+        sources.forEach((page, i) => {
+            if (!needed.has(page.index)) needed.set(page.index, []);
+            needed.get(page.index).push(ids[i]);
+        });
+        // Keep the observed continuous range, including parts with no speech. Some such parts are the only
+        // evidence that consecutive fragments of an utterance can be joined (delegated_activity.js).
+        const parts = [];
+        for (let i = start; i < pages.length && groupStart(pages[i]) <= end; i += 1) {
+            parts.push({ cursor: pages[i].requestCursor, ids: needed.get(i) || [] });
+        }
+        return { parts };
+    }
+
+    const holdsPart = (page, part) => page?.requestCursor === part.cursor && held(page)
+        && part.ids.every(id => cache.get(page.id)?.rows.has(id));
+
+    function heldReturn({ parts }) {
+        const start = pages.findIndex(page => page.requestCursor === parts[0]?.cursor);
+        return start >= 0 && parts.every((part, index) => holdsPart(pages[start + index], part));
+    }
+
+    async function revisitRange(saved, wanted) {
+        const { parts } = saved;
+        // A Retry can join the prefix this Back already drew, but a different navigation cannot supply it.
+        let index = 0;
+        if (pages.slice(0, parts.length).every((page, i) => page.requestCursor === parts[i].cursor)) {
+            while (index < parts.length && holdsPart(pages[index], parts[index])) index += 1;
+        }
+        for (; wanted() && index < parts.length; index += 1) {
+            const result = await request('revisit', index, parts[index].cursor, index === 0, { stillWanted: wanted, keepReturn: true });
+            if (result.status !== 'applied') return result;
+            if (!holdsPart(result.page, parts[index])) return { status: 'incomplete' };
+            if (index + 1 < parts.length) await yieldBetweenPages();
+        }
+        return { status: !wanted() ? 'superseded' : heldReturn(saved) ? 'applied' : 'incomplete' };
+    }
+
     const pager = {
         getState,
         read,
@@ -556,7 +709,7 @@ export function createChatHistoryPager({
                 publish();
                 return { status: 'error', error: sourceError, cursor: null };
             }
-            if (pending || (pages.length && !rechain)) {
+            if (pending || walk || (pages.length && !rechain)) {
                 draw?.();
                 newest(data);
                 if (!sourceError && (failure?.direction === 'recent' || failure?.direction === 'latest')) { failure = null; publish(); }
@@ -584,23 +737,12 @@ export function createChatHistoryPager({
             }
         },
         older(tags = null) {
-            if (!pages.length) return Promise.resolve({ status: 'unavailable' });
             // A cursor the changed view refused is never read again: a re-anchor (`edge`) or the present goes on from there.
             const refused = failure?.direction === 'older' && (failure.refused || failure.error);
             if (refused?.body?.reason_code === 'history_view_changed') return Promise.resolve({ status: 'error', error: refused, cursor: null });
-            const index = bounds().last + 1;
-            const cursor = pages[index]?.requestCursor ?? pages[index - 1].nextCursor;
-            if (index === pages.length && !pages[index - 1].hasMore) {
-                return Promise.resolve({ status: 'unavailable' });
-            }
-            return request('older', index, cursor, false, { tags: { ...(pages[index] && { mode: 'page' }), ...tags } });
+            return step('older', tags);
         },
-        newer(tags = null) {
-            const index = bounds().first - 1;
-            return index < 0 || !pages.length
-                ? Promise.resolve({ status: 'unavailable' })
-                : request('newer', index, pages[index].requestCursor, false, { tags });
-        },
+        newer: tags => pager.edge('newer', { tags }),
         // Explicit return to latest starts a new snapshot only after success.
         // Old protected pages remain mounted until the reader unpins them. ↓ passes its claim (`stillWanted`):
         // pages still loading yield to it (`toPresent`), a read of the present already out is shared, and once the
@@ -608,44 +750,39 @@ export function createChatHistoryPager({
         latest: (stillWanted = null, tags = null) => request('latest', 0, null, true, { stillWanted, tags }),
         // Load more reads older, ↓ the present (owner 2026-09-14, 10-05), past empty pages that cross the server's read ceiling.
         // Growth re-anchors unless the reader is walking the older chain. `current` guards each request.
-        async edge(direction, { current = () => true, tags = null } = {}) {
-            if (direction === 'older' && current() && rebaseOlderEdge(getState())) {
-                const rebased = await pager.latest(null, { ...tags, decision: 'horizon_gap' });
-                if (destroyed || rebased.status !== 'applied') return rebased;
-            }
-            // A refused view re-anchors once per call (`reanchor`); a refusal after that is told, once, as its Retry.
-            let result, anchoredFrom = null;
-            anchoring = direction === 'older';
-            try {
-                do {
-                    const anchor = anchoring && refusedView();
-                    if (anchor) anchoredFrom = failure;
-                    result = !current() ? {} : anchor ? await reanchor(current, tags) : await pager[direction](tags);
-                    if (anchor) { anchoring = false; publish(); }
-                } while (!destroyed && current() && ((anchoring && refusedView())
-                    || (result.status === 'applied' && !(result.above ?? result.messageCount)
-                        && getState()[direction === 'older' ? 'canOlder' : 'canNewer'])));
-            } finally {
-                if (anchoring) { anchoring = false; publish(); }
-            }
-            if (!destroyed && anchoredFrom && refusedView() && failure !== anchoredFrom) { failure.told = true; publish(); }
-            return result;
+        edge(direction, { current = () => true, tags = null } = {}) {
+            if (walk && walk.direction !== direction) return Promise.resolve({ status: 'busy' });
+            return walkPages(direction, current, wanted => direction === 'older' ? walkOlder(wanted, tags) : walkNewer(wanted, tags));
         },
         toPresent,
         // One explicit navigation to one place, as a new chain: the page around `address`
         // (`task:<id>`, DESIGN "Room work status"), or a page the reader left read again by its
         // `page_cursor` (`revisit`). Dropped before it applies once `stillWanted()` says no.
         // app may have read the destination before switching rooms, so a failed read leaves the old view intact.
-        around: (address, stillWanted, prepared = null) => (moves += 1, request('around', 0, null, true,
+        around: (address, stillWanted, prepared = null) => (supersedeWalk(), request('around', 0, null, true,
             { query: { around: address }, stillWanted, prepared })),
-        revisit: (cursor, stillWanted) => (moves += 1, request('revisit', 0, cursor, true, { stillWanted })),
+        revisit(cursor, stillWanted) {
+            supersedeWalk();
+            return typeof cursor === 'string' ? request('revisit', 0, cursor, true, { stillWanted })
+                : walkPages('revisit', stillWanted, wanted => revisitRange(cursor, wanted));
+        },
         // The `page_cursor` of this chain's page that holds a row, if one does: where a return reads it again.
-        pageOf: id => pages.find(page => pageRows.get(page.id)?.has(id))?.requestCursor ?? null,
-        whenIdle: () => pending?.promise || Promise.resolve(),
+        pageOf: id => pageOf(id)?.requestCursor ?? null,
+        bookmark, heldReturn,
+        newerEdgeIds() {
+            const { first, last } = bounds(), visible = pages.slice(first, last + 1).filter(page => cache.has(page.id));
+            const firstGroup = visible.filter(page => groupStart(page) === groupStart(visible[0] || {}));
+            const idsOf = list => new Set(list.flatMap(page => [...cache.get(page.id).rows]));
+            const ids = idsOf(firstGroup);
+            let all;
+            return [ids, { has: id => ids.has(id) || (all ??= idsOf(visible)).has(id) }];
+        },
+        whenIdle: () => walk?.promise || pending?.promise || Promise.resolve(),
         retry() {
             if (!failure) return Promise.resolve({ status: 'unavailable' });
             if (refusedView()) return pager.edge('older', { tags: { ...failure.tags, reason: 'retry' } });
-            const { direction, index, cursor, newChain, tags } = failure;
+            const { direction, index, cursor, newChain, tags, edgeRead } = failure;
+            if (edgeRead && !newChain) return pager.edge(direction, { tags: { ...tags, reason: 'retry' } });
             return request(direction, index, cursor, newChain, { tags: { ...tags, reason: 'retry' } });
         },
         trim() {
@@ -663,6 +800,7 @@ export function createChatHistoryPager({
         // A retained room stops reads without releasing its pages or the reader's chain.
         suspend() {
             visit += 1;
+            supersedeWalk();
             pending?.abort.abort();
             arrival?.abort.abort();
             pending = null;
@@ -673,6 +811,7 @@ export function createChatHistoryPager({
             if (destroyed) return;
             destroyed = true;
             visit += 1;
+            supersedeWalk();
             pending?.abort.abort();
             arrival?.abort.abort();
             pending = null;
@@ -680,7 +819,7 @@ export function createChatHistoryPager({
             queued = null;
             failure = null;
             after = null;
-            for (const entry of cache.values()) release(entry);
+            release([...cache.values()]);
             pages = [];
         },
     };

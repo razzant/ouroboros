@@ -31,6 +31,7 @@ import zlib
 from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
 from ouroboros import room_messages, shared_values, store, store_empty, store_timing
+from ouroboros.dialogue_read_budget import ReadBudget, within_bytes
 from ouroboros.host_notice import project_notice_words
 from ouroboros.store import StoreBusy, StoreError, StoreLost, StoreMigrating, TIER_ENFORCED, TIER_NAME
 from ouroboros.store_capture import capture
@@ -1149,32 +1150,24 @@ def _bound(before: Optional[int]) -> int:
 
 def probe_rows(root: Any, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int] = None,
                lower: int = 0, limit: int = 200, newest_first: bool = True,
-               max_bytes: Optional[int] = None, existing_only: bool = False) -> List[Row]:
-    """The union of the ``(column, value)`` keys' rows in ``[lower, before)``, newest first, at
-    most ``limit`` rows: the candidate rows of a room or a task tree. One statement per column reads
-    at most ``limit`` coordinates through its index; only the union's winning rows fetch bodies in
-    that snapshot (with ``max_bytes``, only those up to the one whose stored lengths reach it,
-    ``within_bytes``); JSON decoding follows release. ``("chat_id", None)`` probes NULL chats."""
+               max_bytes: int | ReadBudget | None = None, existing_only: bool = False,
+               seqs: Iterable[int] = ()) -> List[Row]:
+    """Up to ``limit`` rows in ``[lower, before)`` matching a key or an exact ``seq`` in ``seqs``.
+
+    ``("chat_id", None)`` probes NULL chats; ``existing_only`` requires a store on disk.
+    A ``ReadBudget`` charges current bodies in the same snapshot; a plain integer still
+    bounds allocated spans. Both include the crossing row. Decoding follows release.
+    """
     with transaction(root, write=False, existing_only=existing_only) as conn:
         probed = _probe(conn, stream, keys, before=before, lower=lower, limit=limit, newest_first=newest_first,
-                        max_bytes=max_bytes)
+                        max_bytes=max_bytes, seqs=seqs)
     return _probed(*probed)
 
 
-def within_bytes(conn: sqlite3.Connection, stream: str, seqs: List[int], max_bytes: int) -> List[int]:
-    """The first of ``seqs``, in their order, until their stored lengths reach ``max_bytes``, the row crossing it
-    included: a read of the rows' lengths, never of their bodies."""
-    lengths: Dict[int, int] = {}
-    for start in range(0, len(seqs), 900):  # within SQLite's parameter floor
-        batch = seqs[start:start + 900]
-        lengths.update(conn.execute(f"SELECT seq, length FROM dialogue WHERE stream=? AND seq IN "
-                                    f"({','.join('?' * len(batch))})", (stream, *batch)).fetchall())
-    total = 0
-    for index, seq in enumerate(seqs, 1):
-        total += lengths.get(seq, 0)
-        if total >= max_bytes:
-            return seqs[:index]
-    return seqs
+def has_probe_rows(root, stream, keys, *, lower, before, seqs=()) -> bool:
+    """Whether the same bounded union has an older candidate, without reading its body."""
+    with transaction(root, write=False) as conn:
+        return bool(_probe_seqs(conn, stream, keys, lower=lower, before=before, limit=1, seqs=seqs))
 
 
 def _probed(chosen: List[int], pages: List[str]) -> List[Row]:
@@ -1184,16 +1177,19 @@ def _probed(chosen: List[int], pages: List[str]) -> List[Row]:
 
 
 def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
-           lower: int, limit: int, newest_first: bool, max_bytes: Optional[int] = None) -> Tuple[List[int], List[str]]:
+           lower: int, limit: int, newest_first: bool, max_bytes: int | ReadBudget | None = None,
+           seqs: Iterable[int] = ()) -> Tuple[List[int], List[str]]:
     """Capture the winning stored records; the transaction owner decodes after release.
 
     One statement per column selects, through that column's index, the first ``limit`` coordinates
     matching any of its values (one JSON list), so Python receives at most columns x ``limit``
     integers however many keys a room has: a row among the union's first ``limit`` is among its own
     column's first ``limit``, so the first ``limit`` of these is the union's."""
-    found = _probe_seqs(conn, stream, keys, before=before, lower=lower, limit=limit, newest_first=newest_first)
+    found = _probe_seqs(conn, stream, keys, before=before, lower=lower, limit=limit, newest_first=newest_first, seqs=seqs)
     chosen = heapq.nlargest(limit, found) if newest_first else heapq.nsmallest(limit, found)
-    if max_bytes is not None:
+    if isinstance(max_bytes, ReadBudget):
+        chosen = max_bytes.take(conn, stream, chosen)
+    elif max_bytes is not None:
         chosen = within_bytes(conn, stream, chosen, max_bytes)
     # Python 3.10 has no getlimit; 999 is the default variable limit at our SQLite 3.24 floor.
     variables = conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) if hasattr(conn, "getlimit") else 999
@@ -1202,7 +1198,7 @@ def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]
 
 def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
                 lower: int = 0, limit: Optional[int] = None, newest_first: bool = False,
-                only: Optional[Iterable[int]] = None) -> set:
+                only: Optional[Iterable[int]] = None, seqs: Iterable[int] = ()) -> set:
     """Indexed candidate coordinates, batched per column, optionally within ``only`` (a page of another index). No limit
     means the complete candidate union (message dating orders it by event time); else at most ``limit`` per column."""
     values: Dict[str, list] = {}
@@ -1243,6 +1239,10 @@ def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str,
             found.update(json.loads(conn.execute(
                 select + "IN (SELECT +value FROM json_each(?))" + tail,  # unary + keeps the column's affinity
                 (stream, json.dumps([value for value in listed if value is not None]), *bounds)).fetchone()[0]))
+    if seqs and (limit is None or limit > 0):
+        found.update(json.loads(conn.execute(
+            "SELECT json_group_array(seq) FROM (SELECT seq FROM dialogue WHERE stream=? AND seq IN "
+            "(SELECT value FROM json_each(?))" + tail, (stream, json.dumps(list(seqs)), *bounds)).fetchone()[0]))
     return found
 
 
