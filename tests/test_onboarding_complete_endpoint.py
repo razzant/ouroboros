@@ -711,8 +711,8 @@ def test_a_read_failing_after_the_guard_never_shows_the_saved_reviewers_as_defau
     _install_apart(onboarding)
     good, real_tokens = onboarding.settings_path.read_bytes(), owner_settings.setting_tokens
 
-    def tokens_then_unreadable(document, keys, *, raw=None):
-        answer = real_tokens(document, keys, raw=raw)
+    def tokens_then_unreadable(document, keys, *, raw=None, effective=None):
+        answer = real_tokens(document, keys, raw=raw, effective=effective)
         onboarding.settings_path.write_bytes(good[:-1])
         return answer
 
@@ -2508,7 +2508,10 @@ def test_start_stores_its_form_but_not_operator_rows_and_unshown_values(onboardi
     assert saved["OUROBOROS_MODEL_LIGHT"] == "" and daily not in saved
     assert saved[mcp] == [local_mcp] and saved[list_layer_key(mcp)] == layer
     assert saved.get(api, []) == ([local_api] if choice == "add_and_label" else [])
-    assert saved[EXPLICIT_BLANKS_KEY] == [objective] and config.load_settings()[objective] == ""
+    # Start also writes its own empty local chat format and skills path. Keep the unrelated saved blank.
+    blanks = sorted([objective, "LOCAL_MODEL_CHAT_FORMAT", "OUROBOROS_SKILLS_REPO_PATH"])
+    assert saved[EXPLICIT_BLANKS_KEY] == blanks
+    assert all(saved[key] == "" for key in blanks) and config.load_settings()[objective] == ""
     projected = onboarding.calls["env"][-1]
     assert projected[api] == _setup_read()[0][api] and projected[mcp] == [local_mcp, launch_mcp]
     monkeypatch.setenv(daily, "31")
