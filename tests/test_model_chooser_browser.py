@@ -143,11 +143,13 @@ def test_partial_numeric_context_blocks_save_and_preserves_auto(role_ui):
     field.fill('16384')
     assert field.get_attribute('aria-invalid') == 'false'
     assert press_editor_save(page).startswith('Saved')
+    assert row.locator('[data-editor-result]').get_attribute('data-tone') == 'ok'
     assert roles.settings_saves(role_ui) == [{key: {'main': 16384}}]
     assert field.is_visible()
     field.fill('')
     assert not field.evaluate('e => e.validity.badInput')
     assert press_editor_save(page).startswith('Saved')
+    assert row.locator('[data-editor-result]').get_attribute('data-tone') == 'ok'
     assert roles.settings_saves(role_ui) == [{key: {'main': 16384}}, {key: {'main': 0}}]
     assert [body.get('role_options') for path, body in role_ui['posts']
             if path == '/api/owner/safety-model'] == ['main', 'main']
