@@ -890,7 +890,8 @@ def test_retained_tier_fact_does_not_restore_a_mirrored_websearch_tier(
     assert config.retained_tier_fact(document) == {
         "tier": "fast", "launch": {"websearch": expected_tier} if expected_tier else {},
     }
-    assert si.runtime_environ().get(model_key) == launch_model
+    # The child receives the effective blank. The worker launch inputs above keep absence distinct.
+    assert si.runtime_environ()[model_key] == (launch_model or "")
 
     # A newly spawned worker inherits the old mirror, not the spawner's private shadow.
     si.set_process_shadows({})
@@ -993,7 +994,13 @@ def test_unsetting_the_role_map_retires_a_retained_tier_unless_safety_would_move
     })
     assert refused.status_code == 400 and "Safety Supervisor" in refused.json()["error"], refused.text
     assert config.SETTINGS_PATH.read_bytes() == before
-    reply, _ = _settings_post(monkeypatch, {ROLES: fresh, "if_unchanged": {ROLES: change["token"]}})
+    # A new launch map changes the effective value even with no intervening edit on disk.
+    stale_reply, _ = _settings_post(monkeypatch, {ROLES: fresh, "if_unchanged": {ROLES: change["token"]}})
+    assert stale_reply.status_code == 409 and stale_reply.json()["code"] == "settings_changed_elsewhere"
+    assert config.SETTINGS_PATH.read_bytes() == before
+    current = setting_tokens(_on_disk(), [ROLES])[ROLES]
+    assert current != change["token"]
+    reply, _ = _settings_post(monkeypatch, {ROLES: fresh, "if_unchanged": {ROLES: current}})
     assert reply.status_code == 200 and json.loads(_on_disk()[ROLES]) == fresh, reply.text
     assert _tiers(config.load_settings(), ("main", "safety")) == ("economy", "economy")
 

@@ -587,21 +587,22 @@ def test_a_failed_candidate_is_settled_unless_the_incumbent_cannot_serve(host_wo
             call.wedged = (call.session, None) if wedged else None  # its language wait expired unanswered
             call.provider_closed = lost
             call.delivered_catalog = tuple(host_world.host.schemas)
+            attempt = call.open_attempt = object()
             async def no_route():
                 raise OSError(65, 'No route to host')
             call.renewing, call.preparing = True, asyncio.create_task(no_route())
             await asyncio.gather(call.preparing, return_exceptions=True)
             await call.check_preparation()
             assert call.preparing is None and call.renewing is (wedged or lost), (wedged, lost)
+            assert call.open_attempt is (attempt if wedged or lost else None)
             assert (call.failed_preparation_revision is not None) is not (wedged or lost), 'only a settled one latches'
     asyncio.run(exercise())
 
 
-def test_a_renewal_asked_while_a_refused_fit_is_settled_is_not_left_without_a_candidate(host_world):
-    """Round 4 (the mail across a native resume, red under load): check_preparation awaits the catalogue rollback while
-    the refused task is still held; a renewal asked in that window (typed mail arriving) used to mark the call renewing
-    with no candidate behind it, and the quiet commitment then retired the live incumbent for a sequential fit. The
-    refusal latches against the structure its fit actually saw, not the one at the request."""
+@pytest.mark.parametrize('native_resume', [False, True], ids=['fresh-fit', 'native-resume'])
+def test_a_renewal_asked_while_a_refused_fit_is_settled_is_not_left_without_a_candidate(host_world, native_resume):
+    """During catalog rollback, mail cannot start a fresh fit without a candidate behind it. A native resume can start
+    without one and must not inherit the refused fit's wait. The refusal latches against the measured structure."""
     from ouroboros.contracts.realtime import RealtimeSetupError
     from skills.live_conversation.driver import _Call
     host = host_world.host
@@ -620,15 +621,22 @@ def test_a_renewal_asked_while_a_refused_fit_is_settled_is_not_left_without_a_ca
             error.proposed_schemas = list(host.schemas)
             raise error
         call.renewing, call.preparing_snapshot = True, ('the structure at the request',)
+        call.open_attempt = object()
         call.preparing = asyncio.create_task(refused())
         await asyncio.gather(call.preparing, return_exceptions=True)
         settling = asyncio.create_task(call.check_preparation())
         await entered.wait()
         host._context_changed()  # the typed row that arrives meanwhile
-        assert call.request_renewal() is False and not call.renewing, 'no renewal without a candidate behind it'
-        release.set()
+        try:
+            if native_resume:
+                call.request_renewal(resuming=True)  # no ahead candidate is required for a native resume
+            else:
+                assert call.request_renewal() is False, 'no fresh renewal without a candidate behind it'
+        finally:
+            release.set()
         await settling
-        assert call.preparing is None and not call.renewing
+        assert call.preparing is None and call.renewing is native_resume and call.resume is native_resume
+        assert call.open_attempt is None, 'the refused fit retired before the rollback yielded'
         assert call.failed_preparation_snapshot == measured
     asyncio.run(exercise())
 

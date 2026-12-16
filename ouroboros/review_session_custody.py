@@ -811,12 +811,14 @@ def review_start_submission(invocation, end, root, launch_source, submit, *, req
     from ouroboros.review_price import note_send
 
     def check_before_stamp():
-        require_fresh_credit_review_controls(invocation, launch_source, request, before_stamp=True)
+        require_fresh_credit_review_controls(invocation, launch_source, request, before_stamp=True,
+                                             may_wait=not callable(invocation.dispatch_stamp))
 
     def send(first_handoff=None):
         require_replay_author(replay_source)
         if fresh_credit:
-            require_fresh_credit_review_controls(invocation, launch_source, request)
+            # CheckedSubmission releases this worker only after the launch and actor locks exit.
+            require_fresh_credit_review_controls(invocation, launch_source, request, may_wait=True)
         if first_handoff is not None or getattr(invocation, "reconcile_only", False):
             note_send(getattr(invocation, "continuation_sends", None), invocation.operation_id, first_handoff is True)
         return submit()
@@ -851,19 +853,28 @@ def review_start_submission(invocation, end, root, launch_source, submit, *, req
     return CheckedSubmission(send_claimed, admit)
 
 
-def require_fresh_credit_review_controls(invocation, launch_source, request, *, before_stamp=False):
-    """Recheck controls after the slow money/stamp work, without waiting under the stamp lock."""
+def require_fresh_credit_review_controls(invocation, launch_source, request, *, before_stamp=False, may_wait=False):
+    """Strictly re-read local controls; only callers outside all admission locks may wait for the store."""
     from ouroboros.config import get_finalization_grace_sec
-    from ouroboros.deadline_utils import owner_deadline_exhausted
+    from ouroboros.deadline_utils import dispatch_window_remaining_sec, owner_deadline_exhausted
     from ouroboros.owner_pause import _validate_launch
     from ouroboros.review_custody import review_stop_cause
     from ouroboros.review_execution import ReviewRouteUnavailable, _deadline_exhausted_error
     from ouroboros.review_operation import current_review_operation, operation_stop_state
-    from ouroboros.review_session_preparation import fresh_review_seconds
+    from ouroboros.review_session_preparation import first_start_remaining, fresh_review_seconds
     from ouroboros.store import acquisition_budget
     from ouroboros.tool_access_paths import canonical_data_root
 
-    with acquisition_budget(0):
+    read_wait = 0.0
+    if may_wait:
+        from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+
+        owner_left = dispatch_window_remaining_sec(deadline_at=invocation.owner_deadline_at,
+                                                   reserve_sec=get_finalization_grace_sec())
+        read_wait = max(0.0, min(left for left in (ACQUISITION_SLICE_SEC, owner_left, first_start_remaining())
+                                 if left is not None))
+
+    def check_stop():
         cause = review_stop_cause(launch_source)  # includes the validated retry-root alias
         if not cause:
             operation = current_review_operation()
@@ -872,13 +883,27 @@ def require_fresh_credit_review_controls(invocation, launch_source, request, *, 
             cause = {"cancelled": "stopped", "unknown": "stop_unreadable"}.get(stopped, stopped)
         if cause:
             raise ReviewRouteUnavailable(f"The owning task does not admit this review start ({cause}).", code=cause)
+
+    with acquisition_budget(float(read_wait)):
+        check_stop()
         if before_stamp:
             # This probe does not arm the episode. The launcher still serializes the actual handoff with Pause.
             _validate_launch(launch_source)
     refuse_budget_pausing_send(invocation, launch_source.task_id)
-    if owner_deadline_exhausted(deadline_at=invocation.owner_deadline_at, reserve_sec=get_finalization_grace_sec()):
-        raise _deadline_exhausted_error()
-    fresh_review_seconds(frozen=request.get("maxSeconds"))
+
+    def check_window():
+        if owner_deadline_exhausted(deadline_at=invocation.owner_deadline_at, reserve_sec=get_finalization_grace_sec()):
+            raise _deadline_exhausted_error()
+        fresh_review_seconds(frozen=request.get("maxSeconds"))
+
+    check_window()
+    if may_wait and not before_stamp:
+        # The earlier money result may predate the read's wait. A zero lock wait does not bound the money query itself.
+        with acquisition_budget(0):
+            require_review_credit(request)
+            check_stop()
+        refuse_budget_pausing_send(invocation, launch_source.task_id)
+        check_window()
 
 
 def continuation_send_admitted(invocation: Any, end: Optional[float], root: Any = None) -> None:

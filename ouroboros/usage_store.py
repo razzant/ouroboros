@@ -51,6 +51,7 @@ from ouroboros.store import (
 )
 from ouroboros.store_capture import Captured, capture
 from ouroboros.store_connections import remaining_wait
+from ouroboros.store_access import published_usage_reads
 from ouroboros.usage_ledger import (
     HTTP_REFUSED, LEDGER_REL, LOCK_REL, QUARANTINE_REL, USAGE_LOCK_TIMEOUT_SEC, UsageAccountingError, UsageExportInProgress,
     UsageLedgerCorrupt, UsageLockUnavailable,
@@ -447,14 +448,13 @@ class Txn(PeriodReads):
 
         ``priced`` asks every attempt of the seat for what its bill says: released unsent; settled with a
         final, non-partial sum (accounting can also book estimates, but these are not measurements);
-        or a subscription call settled without a sum and without observed credit selection. An open attempt
-        (including an abandoned settlement) or one missing a required bill leaves the seat unmeasured.
+        or a subscription call settled without a sum, credit selection or explicit paid service basis.
+        Open attempts, abandoned settlements and missing required bills leave the seat unmeasured.
         Each attempt must yield 0 or 1: MIN would skip a NULL from a legacy row with no kind.
-        ``pricing_known`` is a reservation fact, not a bill. ``usd`` is the known subtotal (zero for a
-        non-abandoned settlement without a sum), not a measured price unless ``priced`` is true.
-        The category/time index addresses only this category. Price coverage reads the partial mark and credit evidence
-        by addressed sub-selects; naming ``extra`` in the grouped statement carries every row's whole ``extra``
-        through its sorter (an order of magnitude slower on a ledger of months, inside the store's read hold)."""
+        ``usd`` is the known subtotal (zero for a non-abandoned settlement without a sum), not a
+        measured price unless ``priced`` is true. ``pricing_known`` describes reservation, not the bill.
+        The category/time index bounds the category. Addressed sub-selects read coverage evidence:
+        grouping whole ``extra`` through the sorter was an order of magnitude slower inside the read hold."""
         return [dict(record) for record in self.conn.execute(
             "SELECT review_wave_id AS wave_id, review_slot_id AS row_id, GROUP_CONCAT(DISTINCT CASE WHEN state IN ('dispatched', 'settled', 'unresolved') THEN model END) AS models, "
             "COALESCE(SUM(CAST(cost_usd AS REAL)), MAX(CASE WHEN state='settled' "
@@ -464,7 +464,8 @@ class Txn(PeriodReads):
             "SELECT 1 FROM attempts own WHERE own.attempt_id=attempts.attempt_id AND ("
             "json_array_length(own.extra, '$.credit_admissions')>0 OR EXISTS ("
             "SELECT 1 FROM json_each(own.extra, '$.attempt_execution') e "
-            "WHERE CASE WHEN e.type='object' THEN json_array_length(e.value, '$.creditAdmissions')>0 ELSE 0 END))) "
+            "WHERE CASE WHEN e.type='object' THEN json_array_length(e.value, '$.creditAdmissions')>0 OR "
+            "json_extract(e.value, '$.processingCostBasis.kind') IN ('cash', 'paid_credits') ELSE 0 END))) "
             "ELSE COALESCE(cost_final, 0)=1 AND COALESCE((SELECT json_extract(own.extra, '$.cost_partial') FROM attempts own "
             "WHERE own.attempt_id=attempts.attempt_id), 0)=0 END) AS priced, "
             "MAX(ts_last_epoch) AS last_epoch FROM attempts INDEXED BY attempts_category_time "
@@ -902,6 +903,8 @@ def hold(root: pathlib.Path | str, *, timeout_sec: float = USAGE_LOCK_TIMEOUT_SE
     """BEGIN IMMEDIATE for writes, separate reader drain at COMMIT; receipts follow transaction and lock release.
     Contention is UsageLockUnavailable; ``remaining_sec`` narrows acquisition to the caller's deadline.
     An export mark refuses writes and offline inspections; only export/abandonment pass ``exporting=True``."""
+    if not write and published_usage_reads():
+        migrate, inspect_only = False, True
     if inspect_only and (write or migrate or exporting):
         raise ValueError("usage inspection cannot write, migrate or export")
     root = pathlib.Path(root)

@@ -53,6 +53,8 @@ _TASK_GROUP_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "https://ouroboros.local/
 # One best-effort stop sent while Panic runs: the transport bound of one request through a forward Panic's census is
 # ending anyway. Nothing waits for it.
 _PANIC_STOP_SEC = 3.0
+_BOOT_MODEL_CANCEL_LOCK = threading.Lock()
+_BOOT_MODEL_CANCELS: set = set()  # one best-effort batch per identified boot Panic, not a receipt
 _RUN_SCAN_PAGES = 5  # newest-first pages of 200 run summaries read to find a staged start by its folder
 # A sent-unknown start is looked for on the first pass of each process (the next start's), then again at most this
 # often, through the sweep's own attach, whether the last pass reached its engine or not: unchanged history is not
@@ -75,10 +77,22 @@ def task_group_id(invocation_id: str) -> str:
 
 
 def remote_configured(root: Any = None) -> bool:
-    """Whether this installation has remote engine work at ``root`` (``delegate_recovery.remote_engines_named``)."""
-    from ouroboros.delegate_recovery import remote_engines_named
+    """Whether this installation has remote engine work to attend to: a connection the raw setting names, else (a
+    removed last connection leaves its recorded work behind) current custody at ``root`` still holding a remote run,
+    start or model operation (``remote_holdings``; unreadable custody counts as holding one, unless the installation
+    never reached a remote engine: then nothing is read). A Panic boot of an installation with neither opens nothing
+    remote and reads no further than that."""
+    from ouroboros.settings_integrity import runtime_setting
 
-    return remote_engines_named(root)
+    raw = runtime_setting("OUROBOROS_ENGINE_CONNECTIONS", None)
+    if bool(raw) and str(raw).strip() not in ("[]", "null"):
+        return True
+    if root is None:
+        return False
+    try:
+        return remote_holdings(root)
+    except Exception:  # unknown is not "none": a stop Emergency Stop may owe is never skipped on a guess
+        return True
 
 
 def remote_holdings(root: Any) -> bool:
@@ -352,13 +366,61 @@ def _open_remote_operations(root: Any) -> List[Tuple[str, str, dict]]:
     return out
 
 
-def cancel_open_model_operations(root: Any) -> Dict[str, str]:
+def cancel_open_model_operations(root: Any, *, panic_identity: Optional[dict] = None,
+                                 active: Any = lambda: True) -> Dict[str, str]:
     """The boot after a Panic (a launcher's Panic sent none): one best-effort cancel per open remote model operation
     on its recorded engine, attaching when needed; the attempt row stays the durable fact its recovery settles."""
-    if not remote_configured(root):
+    if not active() or not remote_configured(root):
         return {}
-    return {identity: _best_effort_stop(kind, identity, ref, attach=True, timeout_sec=30.0)
-            for kind, identity, ref in _open_remote_operations(root)}
+    operations = _open_remote_operations(root)
+    if panic_identity:
+        key = (pathlib.Path(root).resolve(), tuple(sorted(panic_identity.items())))
+        with _BOOT_MODEL_CANCEL_LOCK:
+            if not active() or key in _BOOT_MODEL_CANCELS:
+                return {}
+            _BOOT_MODEL_CANCELS.add(key)  # only the operations observed above; retrying the receipt sends nothing
+    outcomes = {identity: _best_effort_stop(kind, identity, ref, attach=True, timeout_sec=30.0)
+                for kind, identity, ref in operations}
+    for identity, outcome in outcomes.items():
+        log.info("Boot Panic remote model operation %s: %s (no terminal proof)", identity, outcome)
+    return outcomes
+
+
+def deliver_owed_stops(root: Any, delivered: set, *, active: Any = lambda: True) -> int:
+    """While a boot's saved queue holds the sweep that discharges them (#5136): one best-effort stop, attaching when
+    needed, per open remote run and sent start that already owes Emergency Stop's stop, unless its engine accepted an
+    earlier one (``delivered``; an empty task group proves no absence, so it is asked again). Nothing is recorded,
+    settled, retired or posted: each stays owed until its own engine reads it back stopped. Each side is read apart:
+    one that cannot be read keeps the other's stops, then raises. A start group can keep gaining members: it and
+    unaccepted stops stay due until the ordinary sweep can take over."""
+    from ouroboros.execution_domain import recorded_ref, registration_engine
+
+    root, left, unread, targets = pathlib.Path(root), 0, None, []
+    if not root.joinpath(*TUNNEL_HOME).is_dir():  # never reached a remote engine: nothing owes a remote stop
+        return 0
+    try:
+        targets += [("run", row.run_id, dict(row.engine_ref)) for row in _open_remote_runs(root) if owed(row)]
+    except Exception as exc:
+        unread = exc
+    try:  # a start whose POST never left asks no engine
+        targets += [("start", str(record["invocation_id"]), dict(recorded_ref(record)))
+                    for record in _open_remote_starts(root) if owed(record) and not unsent(record)]
+    except Exception as exc:
+        unread = unread or exc
+    for kind, identity, ref in targets:
+        if not active():
+            break  # the ordinary sweep is taking over; only an already dispatched stop may finish
+        key = (kind, identity, registration_engine({"engine_ref": ref}))
+        if key not in delivered:
+            word = _best_effort_stop(kind, identity, ref, attach=True, timeout_sec=30.0)
+            log.info("An owed remote %s stop %s, held boot: %s (no terminal proof)", kind, identity, word)
+            if word == "accepted" and kind == "run":
+                delivered.add(key)
+            else:
+                left += 1
+    if unread is not None:
+        raise unread
+    return left
 
 
 def _close_publication(root: pathlib.Path, name: str, generation: dict) -> Dict[str, Any]:
@@ -780,7 +842,8 @@ def resolve_owed_start(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
 
 
 __all__ = ["PANIC_STOP_UNCONFIRMED", "SWEEP_OWNED_SOURCE", "TASK_GROUPS_ROUTE", "TUNNEL_HOME",
-           "cancel_open_model_operations", "close_forwards", "discharged", "find_started_runs", "grant_found",
+           "cancel_open_model_operations", "close_forwards", "deliver_owed_stops", "discharged", "find_started_runs",
+           "grant_found",
            "incident_after", "kept_answer", "locate_started", "lookup_due", "maintained", "owed", "owed_start",
            "owed_stop_counts", "panic_stop_work", "record_owed_stops", "refuse_owed_start", "remote_configured",
            "resolve_owed_start", "resolve_unsent_start", "task_group_id", "unsent"]

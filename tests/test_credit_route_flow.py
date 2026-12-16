@@ -87,6 +87,7 @@ class CreditWire:
         self.enabled = True
         self.credits_usable = True
         self.subscription_available = False
+        self.create_keys = []
         self.posts = []
         self.admissions = {}
         self.detail_reads = []
@@ -145,12 +146,13 @@ class CreditWire:
                 "models": [{"id": model, "contextWindow": CATALOG_WINDOW, "maxOutputTokens": CATALOG_OUTPUT}]}
 
     def create(self, body, headers):
+        key = headers["Idempotency-Key"]
+        self.create_keys.append(key)  # count attempts the synthetic guard below rejects, too
         assert len(self.posts) < self.max_posts, "Unexpected repeat or fallback generation"
         assert body["request"] == REF
         payload = self.gateway.uploads[-1][0]
         model = payload["model"]
         assert "creditApproval" not in payload, "Approval belongs to create, not the uploaded model payload"
-        key = headers["Idempotency-Key"]
         assert not any(prior_key == key for _, _, prior_key in self.posts)
         self.posts.append((model, deepcopy(body), key))
         primary = model == ROUTE["model"]
@@ -426,7 +428,7 @@ def test_model_loop_does_not_repeat_or_fallback_after_lost_credit_create(main_ca
 
     [(model, body, key)] = wire.posts
     assert model == ROUTE["model"] and body["creditApproval"] == _approval(wire)
-    assert list(gateway.accepted_operations) == [key]
+    assert wire.create_keys == list(gateway.accepted_operations) == [key]
     assert not wire.detail_reads and not gateway.acks and not gateway.cancels
     assert [row["state"] for row in attempt_rows_in_start_order(ctx.drive_root)] == ["unresolved"]
 
@@ -547,7 +549,10 @@ def test_failed_raw_reviewer_keeps_the_verified_credit_selection_during_money_re
     from ouroboros.store import StoreBusy
 
     root, gateway, client = setup
-    wire = _wire(monkeypatch, root, gateway, max_posts=1)
+    # scope_review allows one resend after this generic terminal failure. A completed
+    # result without a message is rejected by the adapter, with no resend or HTTP error.
+    expected_creates = 2 if outcome == "failed" else 1
+    wire = _wire(monkeypatch, root, gateway, max_posts=expected_creates)
     wire.enabled, wire.subscription_available = credits, not credits
     write_task_result(root, "task-one", "running", root_task_id="task-one")
     complete, observe = wire.complete, review_execution.observe_failed_review_send
@@ -559,12 +564,12 @@ def test_failed_raw_reviewer_keeps_the_verified_credit_selection_during_money_re
         gateway.results[-1].update(outcome=outcome, message=None, problem=problem)
         return complete(*args, **kwargs)
 
-    def fail_display_read(*args, **kwargs):
-        assert kwargs.get("allow_stale") is True
-        contended.append(True)
-        raise StoreBusy("the short review billing read was contended", reason="contention")
-
     def observe_with_busy_ledger(observer, error):
+        def fail_display_read(_root, *, allow_stale=False):
+            assert allow_stale is True
+            contended.append(error.physical_attempt_capture.attempt_id)
+            raise StoreBusy("the short review billing read was contended", reason="contention")
+
         # Only the review's observation read fails. Reservation, settlement and the
         # control receipts precede it and remain real.
         with monkeypatch.context() as busy:
@@ -574,17 +579,36 @@ def test_failed_raw_reviewer_keeps_the_verified_credit_selection_during_money_re
     monkeypatch.setattr(wire, "complete", failed_create)
     monkeypatch.setattr(review_execution, "observe_failed_review_send", observe_with_busy_ledger)
     slot = ReviewSlot("critic", MODEL, session_profile=ROUTE["credentialProfileId"])
-    context = SimpleNamespace(_review_paid_stamp=ReviewPaidStamp(lambda: None, fail_closed=True))
-    wave = run_review_request(ReviewRequest(surface="scope_review", task_id="task-one", goal="Review the evidence"),
-                              slots=[slot], drive_root=root, llm=client, usage_ctx=context)
+    context = SimpleNamespace(task_id="task-one", event_queue=None, pending_events=[],
+                              _review_paid_stamp=ReviewPaidStamp(lambda: None, fail_closed=True))
+    # In-process review custody keys do not include the per-case data root.
+    request = ReviewRequest(surface="scope_review", task_id="task-one", goal="Review the evidence",
+                            retry_key=f"raw-credit-display:{root}")
+    wave = run_review_request(request, slots=[slot], drive_root=root, llm=client, usage_ctx=context)
     (actor,) = wave.actors
-    (_, body, key), = wire.posts
-    assert ("creditApproval" in body) is credits
-    if credits:
-        assert body["creditApproval"] == _approval(wire)
-    assert bool(wire.admissions) is credits and wire.detail_reads == [] and contended == [True]
-    assert actor["status"] == "error" and actor["usage"]["ledger_attempt_ids"] == [key]
+    failure = "synthetic_provider_failure" if outcome == "failed" else "response_rejected"
+    assert (actor["status"], actor["operation_state"], actor["failure_code"]) == (
+        "error", "settled", failure), actor["error"]
+    keys = [key for _, _, key in wire.posts]
+    assert len(keys) == expected_creates
+    assert wire.create_keys == list(gateway.accepted_operations) == keys
+    for model, body, _ in wire.posts:
+        assert model == ROUTE["model"] and ("creditApproval" in body) is credits
+        if credits:
+            assert body["creditApproval"] == _approval(wire)
+    assert len(wire.admissions) == (expected_creates if credits else 0)
+    assert wire.detail_reads == [] and contended == keys
+    events = [event for event in context.pending_events if event["type"] == "llm_usage"]
+    assert [(event["ledger_attempt_ids"], event["usage"]["ledger_attempt_ids"]) for event in events] == [
+        ([key], [key]) for key in keys]
+    for event in events:
+        assert (event["task_id"], event["slot_id"], event["source"]) == (
+            "task-one", "critic", "review_substrate:scope_review")
+        assert event["usage"]["cost"] is None and event["usage"]["cost_known"] is False
+    assert actor["usage"]["physical_dispatch_observed"] is True and actor["usage"]["ledger_attempt_ids"] == keys
     assert actor["usage"]["cost"] is None and actor["usage"]["cost_final"] is False
     assert actor["usage"].get("credit_selection_observed", False) is credits
+    assert [(row["attempt_id"], row["state"], row["cost_usd"]) for row in attempt_rows_in_start_order(root)] == [
+        (key, "settled", None) for key in keys]
     (recorded,) = review_ledger.build_rows({"triad_raw": [actor], "structured": {"rows": wave.slot_roster}})
     assert (recorded["cost_kind"], recorded["cost_usd"]) == ("unknown" if credits else "subscription", None)

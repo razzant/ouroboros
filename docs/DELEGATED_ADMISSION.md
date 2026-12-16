@@ -179,9 +179,9 @@ compression is supported, a store file and an immutable or append-only source al
 unreadable or unavailable file (including a slot a Free moved without settling), a nonregular entry such as an
 `artifact_store` socket, a Free crossing the walk, or an unreadable schedule receipt refuses the start
 (`readonly_inputs_unavailable`). A `task_drive` entry must resolve to the path the walk found: a rewritten name
-could mistake a file for a socket. The walk's `InputUnavailable` errors suggest a nonempty `input_files` selection;
-raw I/O errors may report only their cause. Failed staging removes the invocation folder when it can still
-verify ownership. Denied or released entries and admitted `task_drive` sockets are left out.
+could mistake a file for a socket. The walk's `InputUnavailable` errors and space refusals (3b) suggest a nonempty
+`input_files` selection; other I/O errors may report only their cause. Failed staging removes the invocation
+folder when it can still verify ownership. Denied or released entries and admitted `task_drive` sockets are left out.
 On POSIX, streaming into fresh staging and capture files skips zero ranges in one pass; the filesystem
 can still allocate around writes (observed for short holes on APFS). This includes local or remote
 folder captures, named evidence, residual staging, mapped work-file preimages and the loose fallback for a verified
@@ -482,11 +482,16 @@ for example during the `network: none` check. `FileNotFoundError` from `require_
 ordinary file-error path. Neither leaves a process to settle. A scheduled `input_files`
 selection refuses either failure while copying as `input_files_unavailable`;
 an unmarked runtime error still reaches the caller unchanged.
-Separate selections retain separate sets, even for the same bytes. Without clones or sparse
-allocation, allow space for both retention and restaging. A managed work-domain start also
-spools a full-byte tar and unpacks a separate work copy (`work_domain.import_tree`); the spool
-closes on exit, and the work copy follows the session scratch custodian (PERSISTENCE).
-Staging's sparse layout is not a guarantee for that transport or for a remote engine's copy (§2).
+Separate selections retain separate sets, even for the same bytes; restaging copies them again. The host-only
+`OUROBOROS_HELPER_INPUT_RESERVE_BYTES` sets a free-space floor for these copies, including scheduled selections
+and automatic lineage. Unset or 0 skips measurements; a malformed value refuses actual copying, not in-place
+verification or an empty lineage. `artifact_storage.FreeSpaceFloor` samples before each file, between batches
+of written data (not holes or a clone's shared blocks), and after close and verification before publishing.
+Samples reserve nothing against other writers. An unreadable sample, a step below the floor or the destination's
+`ENOSPC`/`EDQUOT` refuses with the folder and any measured shortfall. Nothing is delivered; a new attempt copies again.
+Range construction, spools and a managed start's full-byte tar and separate work copy (`work_domain.import_tree`)
+are outside it: the tar's spool closes on exit, and the work copy follows the session scratch custodian
+(PERSISTENCE). Staging's sparse layout is not a guarantee for that transport or for a remote engine's copy (§2).
 A bound folder keeps its scope/cwd and gets verified absolute paths (`outside_scope_path`);
 the harness determines native read reach. A plan-thread turn keeps its recorded
 `repoRoot`, stages no lineage, names new copies outside it and refuses a missing

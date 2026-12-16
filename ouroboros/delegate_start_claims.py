@@ -218,6 +218,8 @@ def claimed_start_request(
     predecessor can interleave with its hand-over (``delegate_continuation``).
     A start bound to a managed work engine whose request names a path that
     engine does not see is refused before its row (``execution_domain``).
+    An initial assignment claim fences the automatic bootstrap or a model-issued first
+    scheduled Persistent start; a stale competing claim never writes START_REQUESTED.
     With the start's ``gateway`` the row is claimed while the registration it
     adopted is held (``delegate_registration_policy.registration_held``), inside
     that disposition lock and outside the actor's decision lock; ``first_start`` names the caller's own new start

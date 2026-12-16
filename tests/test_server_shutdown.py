@@ -211,11 +211,13 @@ def test_managed_update_restart_arms_prepared_transaction_for_direct_reexec(
         "transaction_id": "tx-owner-wait",
         "status": "prepared",
         "supervisor_pid": os.getpid(),
+        "prepared_at": "2026-12-12T15:00:00Z",
+        "expected_exit_code": 42,
     }
     tx_dir = tmp_path / "state" / "delegate_recovery_transactions"
     tx_dir.mkdir(parents=True)
     (tx_dir / "active.json").write_text(
-        '{"transaction_id":"tx-owner-wait"}', encoding="utf-8",
+        json.dumps({key: prepared[key] for key in ("transaction_id", "supervisor_pid", "prepared_at")}), encoding="utf-8",
     )
     (tx_dir / "tx-owner-wait.json").write_text(
         json.dumps(prepared), encoding="utf-8",
@@ -316,14 +318,15 @@ def test_restart_deferred_while_assisted_merge_is_being_resolved(monkeypatch, tm
 
 def test_supervisor_startup_restores_queue_before_worker_reset():
     """A fresh process must not overwrite the durable queue with its empty memory."""
+    import ast
     import inspect
     import server
 
-    source = inspect.getsource(server._run_supervisor)
-    restore = source.index("restore_pending_from_snapshot(terminalized=")
-    reset = source.index('"startup:old_workers_stop"')
-    spawn = source.index('"startup:worker_spawn"')
-    assert restore < reset < spawn
+    tree = ast.parse(inspect.getsource(server._run_supervisor))
+    expected = ["restore_pending_from_snapshot", "kill_workers", "spawn_workers"]
+    calls = sorted((node.lineno, node.col_offset, node.func.id) for node in ast.walk(tree)
+                   if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in expected)
+    assert [name for _line, _column, name in calls] == expected
 
 
 def test_update_finalizer_waits_for_real_supervisor_outcome(monkeypatch):
@@ -333,16 +336,52 @@ def test_update_finalizer_waits_for_real_supervisor_outcome(monkeypatch):
     import server
 
     calls = []
-    outcome = SimpleNamespace(wait=lambda: calls.append("wait"))
+    outcome = SimpleNamespace(wait=lambda timeout=None: calls.append("wait") or True)
     monkeypatch.setattr(server, "_supervisor_init_done", outcome)
     monkeypatch.setattr(server, "_supervisor_ready", threading.Event())  # never set here
     monkeypatch.setattr(server, "_supervisor_error", None)
+    monkeypatch.setattr(server, "panic_termination_requested", lambda: False)
+    monkeypatch.setattr(server._restart_lifecycle, "_OWNER_STOP_BEGAN", threading.Event())
+    for name in ("_supervisor_stop", "_restart_requested", "_exit_signalled"):
+        monkeypatch.setattr(server, name, threading.Event())
 
     assert server._wait_for_supervisor_update_finalize() is True
     assert calls == ["wait"]
     monkeypatch.setattr(server, "_supervisor_error", "Supervisor init failed: boom")
-    assert server._wait_for_supervisor_update_finalize() is False
+    assert server._wait_for_supervisor_update_finalize() is False, "an init error without a stop still decides"
+    server._restart_requested.set()
+    assert server._wait_for_supervisor_update_finalize() is None, "a generation stopping by now decides nothing"
     assert calls == ["wait", "wait"]
+
+
+def test_a_generation_stopping_by_its_init_outcome_finalizes_nothing(monkeypatch):
+    """No finalization, rollback, recovery point or success for a generation stopping by its init outcome (#5136)."""
+    import server
+    from ouroboros.gateway import update_progress
+    from supervisor import git_ops_updates
+
+    seen = []
+    monkeypatch.setattr(server, "_wait_for_supervisor_update_finalize", lambda: None)
+    monkeypatch.setattr(git_ops_updates, "colab_checkout_kind", lambda *_: "")
+    monkeypatch.setattr(update_progress, "observe_boot", lambda *_a, **_kw: seen.append("observed") or {})
+    monkeypatch.setattr(server.server_boot, "run_boot_update_check", lambda *_a: seen.append("checked"))
+    server._boot_managed_update_tasks()
+    assert seen == []
+
+
+def test_update_finalizer_does_not_wait_for_an_init_outcome_a_stopped_restore_never_sets(monkeypatch):
+    import server
+
+    stop = threading.Event()
+    def wait(timeout):
+        assert not stop.is_set(), "the next wait would hang a stopped initializer"
+        stop.set()
+        return False
+
+    monkeypatch.setattr(server, "_supervisor_init_done", SimpleNamespace(wait=wait))
+    monkeypatch.setattr(server, "_supervisor_error", None)
+    monkeypatch.setattr(server, "_boot_stopping", stop.is_set)
+    assert server._wait_for_supervisor_update_finalize() is None and stop.is_set()
 
 
 @pytest.mark.parametrize("pending_colab", [False, True])
@@ -419,6 +458,28 @@ def test_boot_without_git_proof_releases_updates_but_not_the_recovery_point(tmp_
         assert passive["check_ok"] is False and not passive["current_sha"] and not passive.get("checked_at")
 
 
+@pytest.mark.parametrize("after_probe_refusal", ["", "old checkout unverified"])
+def test_a_retired_boot_checkout_observation_cannot_change_the_new_start(tmp_path, monkeypatch, after_probe_refusal):
+    from ouroboros import server_boot, update_letter
+    from supervisor import git_ops, git_ops_updates
+
+    old_stop, seen = threading.Event(), []
+    monkeypatch.setattr(git_ops, "current_repo_dir", lambda: tmp_path)
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda **_kw: pytest.fail("retired boot checked the feed"))
+    monkeypatch.setattr(git_ops_updates, "record_boot_checkout_refusal", lambda *_: pytest.fail("retired boot wrote a refusal"))
+    monkeypatch.setattr(update_letter, "refresh_after_check", lambda *_: pytest.fail("retired boot published a letter"))
+
+    def late_proof(repo):
+        assert repo == tmp_path
+        old_stop.set()  # This is the first lifespan's own stop, not the reusable supervisor stop.
+        return after_probe_refusal
+
+    monkeypatch.setattr(git_ops_updates, "boot_checkout_refusal", late_proof)
+    server_boot.run_boot_update_check(False, seen.append, stopping=old_stop.is_set,
+                                     on_verified=lambda: pytest.fail("retired boot moved the recovery point"))
+    assert old_stop.is_set() and not seen
+
+
 def test_successful_boot_rollback_requests_restart_and_preserves_queue(monkeypatch):
     import server
     import supervisor.git_ops as git_ops
@@ -449,11 +510,11 @@ def test_successful_boot_rollback_requests_restart_and_preserves_queue(monkeypat
 
 def test_failed_boot_rollback_does_not_restart(monkeypatch):
     import server
-    import supervisor.git_ops as git_ops
-    import supervisor.update_merge as update_merge
+    from supervisor import git_ops, git_ops_updates, update_merge
 
     calls = []
     monkeypatch.setattr(server, "_wait_for_supervisor_update_finalize", lambda: False)
+    monkeypatch.setattr(git_ops_updates, "boot_checkout_refusal", lambda _repo: "")
     monkeypatch.setattr(
         update_merge, "finalize_managed_update_on_boot",
         lambda supervisor_ready, **_kwargs: {"finalized": False, "rolled_back": False},
@@ -670,6 +731,9 @@ def test_main_fault_exit_restarts_through_the_installs_own_restarter(monkeypatch
             pass
 
         def run(self, *, sockets):
+            assert PLANNED_RESTART_TRANSACTION_ENV not in os.environ, "boot must retire the stale inherited offer"
+            # Separate boot's consumption from the Fault door's handling of a later offer.
+            monkeypatch.setenv(PLANNED_RESTART_TRANSACTION_ENV, "late-tx")
             bound.append(sockets[0].getsockname()[1])
             server_process.latch_fault_stop("bus_lost")  # the loop's door, latched during the run
             return None
@@ -699,6 +763,7 @@ def test_main_fault_exit_restarts_through_the_installs_own_restarter(monkeypatch
     successor = {"fails": False}
 
     def restart(host, port, **kw):
+        assert PLANNED_RESTART_TRANSACTION_ENV not in os.environ, "no planned offer to the fault successor"
         calls.append(("restart", host, port, kw))
         if successor["fails"]:
             raise OSError("exec refused")
@@ -714,7 +779,7 @@ def test_main_fault_exit_restarts_through_the_installs_own_restarter(monkeypatch
     assert not server._restart_requested.is_set() and server_process.server_stop_source() == "bus_lost"
     if launcher_managed:
         assert code == 1 and calls == [("backstop", "bus_lost")]
-        assert os.environ[PLANNED_RESTART_TRANSACTION_ENV] == "stale-tx"  # not this branch's business
+        assert os.environ[PLANNED_RESTART_TRANSACTION_ENV] == "late-tx"  # not this branch's business
         return
     assert code == 0  # the exec never returns; a Windows successor's parent exit 0 is its handoff
     assert calls == [("backstop", "bus_lost"), ("cleanup",),
@@ -856,7 +921,7 @@ def test_the_lifespan_teardown_hands_a_faults_cause_to_kill_workers(tmp_path, mo
     srv.app.app.state.drive_root = drive_root
     srv.app.app.state.repo_dir = tmp_path / "repo"
     _patch_lifespan_for_drive_root_test(monkeypatch, srv, {}, request)
-    monkeypatch.setattr(srv, "_boot_managed_update_tasks", lambda: None)
+    monkeypatch.setattr(srv, "_boot_managed_update_tasks", lambda *_: None)
     monkeypatch.setattr("ouroboros.config.get_skills_repo_path", lambda: "")
     calls, ended = [], []
     monkeypatch.setattr(workers, "RUNNING", {})
@@ -1508,9 +1573,11 @@ class _Recorder:
         return self.restored_pending
 
 
-def _supervisor_harness(monkeypatch, tmp_path, steps):
-    """Drive the REAL server._run_supervisor with every init/tick collaborator
-    stubbed (no processes, ports, Manager or live data root). The scripted
+def _supervisor_harness(monkeypatch, tmp_path, steps, *, restore_saved_queue=False):
+    """Drive the REAL server._run_supervisor with synthetic init/tick collaborators
+    (no processes, ports, Manager or live data root). ``restore_saved_queue``
+    leaves queue restore, admission, sorting and publication real; the caller
+    must bind the queue to its temp root and the workers' fresh maps. The scripted
     ``steps`` fire from the first call of each tick: ``ok`` = healthy tick,
     ``raise`` = a crash, ``stop``/``restart`` = set the flag (the loop exits at
     its next ``while`` check), ``raise_after_stop``/``raise_after_restart`` =
@@ -1527,7 +1594,7 @@ def _supervisor_harness(monkeypatch, tmp_path, steps):
     import supervisor.queue as queue_pkg
     import supervisor.state as state_mod
     import supervisor.workers as workers_mod
-    from ouroboros import server_control
+    from ouroboros import server_control, server_restart
 
     rec = _Recorder()
     rec.steps = list(steps)
@@ -1582,6 +1649,7 @@ def _supervisor_harness(monkeypatch, tmp_path, steps):
     monkeypatch.setattr(server, "_supervisor_stop", rec.stop)
     monkeypatch.setattr(server, "_restart_requested", rec.restart)
     monkeypatch.setattr(server, "_supervisor_ready", rec.ready)
+    monkeypatch.setattr(server_restart, "_OWNER_STOP_BEGAN", threading.Event())
     # The fault door latches through server_process (the same globals request_shutdown latches):
     # the harness owns those too, records the backstop instead of arming a 15 s os._exit timer,
     # and reads the bus as live unless a test says otherwise.
@@ -1635,12 +1703,14 @@ def _supervisor_harness(monkeypatch, tmp_path, steps):
     # The tick's first rotator call (events.jsonl; the dialogue chains no longer rotate) is the tick head.
     monkeypatch.setattr(state_mod, "rotate_jsonl_log_if_needed",
                         lambda root, name, *_a, **_k: _tick_head(root) if name == "events.jsonl" else None)
-    for name in ("enqueue_task", "enforce_due_task_timeouts", "enqueue_evolution_task_if_needed",
-                 "cancel_task_by_id", "queue_deep_self_review_task",
-                 "sort_pending", "check_scheduled_tasks"):
+    for name in ("enforce_due_task_timeouts", "enqueue_evolution_task_if_needed",
+                 "cancel_task_by_id", "queue_deep_self_review_task", "check_scheduled_tasks"):
         monkeypatch.setattr(queue_pkg, name, noop)
-    monkeypatch.setattr(queue_pkg, "persist_queue_snapshot", lambda **_k: True)
-    monkeypatch.setattr(queue_pkg, "restore_pending_from_snapshot", rec.restore)
+    if not restore_saved_queue:
+        monkeypatch.setattr(queue_pkg, "enqueue_task", noop)
+        monkeypatch.setattr(queue_pkg, "sort_pending", noop)
+        monkeypatch.setattr(queue_pkg, "persist_queue_snapshot", lambda **_k: True)
+        monkeypatch.setattr(queue_pkg, "restore_pending_from_snapshot", rec.restore)
     for name in ("init", "spawn_workers", "kill_workers", "assign_tasks", "auto_resume_after_restart"):
         monkeypatch.setattr(workers_mod, name, noop)
     monkeypatch.setattr(workers_mod, "ensure_workers_healthy", lambda: rec.health.append(rec.ticks))

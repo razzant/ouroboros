@@ -752,16 +752,24 @@ def test_fresh_credit_review_still_meets_late_controls(engine, monkeypatch, inte
         assert post[2]["maxSeconds"] == 59 and stamp.fired and waves() == 1
 
 
-@pytest.mark.parametrize("after_stamp", [False, True], ids=["before-stamp", "before-create"])
-@pytest.mark.parametrize("interruption", ["settled-cancel", "restart"])
-def test_detached_fresh_credit_seat_checks_settled_stop_and_restart(engine, monkeypatch, after_stamp, interruption):
+@pytest.mark.parametrize(("site", "interruption"), [
+    pytest.param("first-money", "settled-cancel", id="settled-cancel-before-stamp"),
+    pytest.param("after-stamp", "settled-cancel", id="settled-cancel-before-create"),
+    pytest.param("first-money", "restart", id="restart-before-stamp"),
+    pytest.param("after-stamp", "restart", id="restart-before-create"),
+    pytest.param("last-money", "active-stop", id="active-stop-last-money"),
+    pytest.param("last-money", "settled-cancel", id="settled-cancel-last-money"),
+    pytest.param("last-money", "restart", id="restart-last-money"),
+    pytest.param("last-money", "clear", id="clear-last-money"),
+])
+def test_detached_fresh_credit_seat_checks_settled_stop_and_restart(engine, monkeypatch, site, interruption):
     import multiprocessing
     from threading import Event
 
     from ouroboros import claudexor_credit_dispatch, review_operation, server_restart
     from ouroboros.cancel_intents import cancel_pending
 
-    tokens = []
+    tokens, money_reads = [], []
     invocation = _review_invocation(threaded=False)
     parent = SimpleNamespace(task_id=invocation.task_id, task={"root_task_id": "t-root"}, tool_context=None,
                              canonical_root=engine.root, author_detached=True)
@@ -774,32 +782,52 @@ def test_detached_fresh_credit_seat_checks_settled_stop_and_restart(engine, monk
     monkeypatch.setattr(review_operation, "_CONTROL_RECHECK_SEC", float("inf"))
 
     def stop():
-        if interruption == "settled-cancel":
+        if interruption == "active-stop":
+            request_cancel(engine.root, invocation.task_id)
+        elif interruption == "settled-cancel":
             write_task_result(engine.root, invocation.task_id, "cancelled")
         else:
             restart.set()
-        assert not cancel_pending(engine.root, invocation.task_id, strict=True)
+        assert cancel_pending(engine.root, invocation.task_id, strict=True) is (interruption == "active-stop")
         assert operation.control() is None  # The observer's earlier clear read has not expired.
 
-    stamp, waves = _review_wave(engine, after_stamp=stop if after_stamp else None)
+    stamp, waves = _review_wave(engine, after_stamp=stop if site == "after-stamp" else None)
     invocation = replace(invocation, retry_state={}, dispatch_stamp=stamp, pending_invocation_checkpoint=tokens.append)
     original = claudexor_credit_dispatch.require_paid_dispatch
 
     def check_money(request, **kwargs):
         original(request, **kwargs)
-        if not after_stamp:
+        money_reads.append(request["creditApproval"])
+        if site == "first-money":
             stop()
+        elif len(money_reads) == 2:
+            # This is the worker's last budget decision, after local admission and before the creating POST.
+            with launch_lock(engine.root, "t-root", wait=False):
+                assert stamp.fired and not engine.posts
+            if interruption != "clear":
+                stop()
 
     monkeypatch.setattr(claudexor_credit_dispatch, "require_paid_dispatch", check_money)
     with (_scope(engine, invocation.task_id), review_operation.bind_review_operation(operation), review_episode("t-root")):
         assert operation.author_detached and operation.control() is None
-        with pytest.raises(ReviewRouteUnavailable) as error:
-            _review(engine, invocation)
-    assert error.value.code == ("stopped" if interruption == "settled-cancel" else "owner_restart")
+        if interruption == "clear":
+            result = _review(engine, invocation)
+        else:
+            with pytest.raises(ReviewRouteUnavailable) as error:
+                _review(engine, invocation)
     [token] = tokens
-    assert custody.invocation_record(engine.root, token)["state"] == "failed_definite"
-    assert not engine.posts and not engine.lookups and not invocation.retry_state
-    assert stamp.fired is after_stamp and waves() == int(after_stamp)
+    assert money_reads == [_approval()] * (2 if site == "last-money" else 1)
+    assert not engine.lookups and not invocation.retry_state
+    assert stamp.fired is (site != "first-money") and waves() == int(site != "first-money")
+    if interruption == "clear":
+        [post] = engine.posts
+        _assert_send(engine, post, path=RUNS, token=token, approval=_approval())
+        assert result["custody_durable"] and result["answer_read_invocation_id"] == token
+    else:
+        assert error.value.code == ("owner_restart" if interruption == "restart" else "stopped")
+        assert custody.invocation_record(engine.root, token)["state"] == "failed_definite"
+        assert not engine.posts and not engine.runs
+        assert _worker_exception_operation_state(error.value, invocation.retry_state) == "not_dispatched"
 
 
 def test_refusal_of_a_fresh_credit_seat_does_not_erase_a_sibling_send(engine, monkeypatch):

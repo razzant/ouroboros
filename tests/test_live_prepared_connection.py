@@ -153,3 +153,175 @@ def test_changed_canonical_prefix_rejects_prepared_projection_without_overwritin
         assert host.messages[0]['content'] == expected
         assert host_world.sessions[-1].closed
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('journal', ['PERSIST', 'WAL'])
+@pytest.mark.parametrize('outcome', ['early', 'late_with_incumbent', 'late_with_busy_incumbent', 'late_without_incumbent'])
+def test_the_unsent_replacement_checks_the_direct_window_and_rechecks_a_serving_incumbent(
+    host_world, monkeypatch, outcome, journal,
+):
+    """A real rolled-back contention and successful read, with only this lease's decision clock controlled."""
+    import time
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from ouroboros import config, live_connections, live_usage, store, usage_store
+    from ouroboros.usage_ledger import UsageLockUnavailable
+    from tests._store_journal_shared import exclusive_hold, use_journal
+
+    host = host_world.host
+    root, now, reads = host.ctx.drive_root, [0.0], []
+    path = root / usage_store.STORE_REL
+    use_journal(monkeypatch, journal)
+    usage_store.migrate_from_journal(root, initialize_journal=True)
+    assert store.wal_file(path) is (journal == 'WAL')
+    target = False
+    incumbent_gap = None
+    read = live_usage.check_live_budget
+    monkeypatch.setattr(config, 'get_task_idle_timeout_sec', lambda: 1)
+    monkeypatch.setattr(live_connections, 'time', SimpleNamespace(monotonic=lambda: now[0], time=time.time))
+
+    def budget(**kwargs):
+        nonlocal incumbent_gap
+        if not target:
+            return read(**kwargs)
+        recheck_busy = outcome == 'late_with_busy_incumbent' and reads == ['busy', 'fresh']
+        if not reads or recheck_busy:
+            # A WAL write transaction alone would not block a reader. Hold the file itself.
+            with closing(exclusive_hold(path)) as writer:
+                try:
+                    read(**kwargs)
+                except UsageLockUnavailable as exc:
+                    assert exc.reason == 'contention' and exc.rollback_confirmed is True
+                    reads.append('busy')
+                    if recheck_busy:
+                        incumbent_gap = exc
+                    raise
+                else:
+                    pytest.fail('the exclusive holder did not block the real usage read')
+                finally:
+                    writer.rollback()
+        answer = read(**kwargs)
+        if reads == ['busy']:
+            now[0] = .5 if outcome == 'early' else 2.0  # the successful read itself can return late
+        reads.append('fresh')
+        return answer
+
+    monkeypatch.setattr(live_usage, 'check_live_budget', budget)
+
+    def opened_sessions():
+        # The fit also constructs wire-only sessions; only open() gives a fixture transport custody.
+        return [session for session in host_world.sessions if session.opened]
+
+    async def run():
+        nonlocal target
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def serve(_):
+            entered.set()
+            await release.wait()
+
+        async def use(_):
+            assert host.connection_number == 2
+
+        first = asyncio.create_task(host.session(serve, LiveOptions()))
+        try:
+            await asyncio.wait_for(_await_consumer_entry(entered, first), 15)
+            [incumbent] = opened_sessions()
+            if outcome == 'late_without_incumbent':
+                release.set()
+                await first
+            target = True
+            if outcome == 'early':
+                lease = await host.prepare_session(LiveOptions())
+                assert lease is not None and opened_sessions() == [incumbent, lease.session]
+                assert reads == ['busy', 'fresh', 'fresh']
+            else:
+                with pytest.raises(live_connections.OpeningBudgetExpired) as raised:
+                    if outcome == 'late_without_incumbent':
+                        await host.session(use, LiveOptions())
+                    else:
+                        await host.prepare_session(LiveOptions())
+                assert raised.value.incumbent_checked is (outcome == 'late_with_incumbent')
+                if outcome == 'late_with_busy_incumbent':
+                    assert reads == ['busy', 'fresh', 'busy']
+                    assert incumbent_gap is not None and raised.value.__cause__ is incumbent_gap
+                else:
+                    assert reads == (['busy', 'fresh', 'fresh'] if outcome == 'late_with_incumbent' else ['busy', 'fresh'])
+                assert opened_sessions() == [incumbent]
+                assert incumbent.closed is (outcome == 'late_without_incumbent')
+        finally:
+            release.set()
+            try:
+                await first
+            finally:
+                await host.finish()
+        opened = opened_sessions()
+        assert len(opened) == (2 if outcome == 'early' else 1)
+        assert all(session.closed for session in opened)
+        assert all(task.done() for task in host._connection_tasks)
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('phase', ['unopened', 'adoption'])
+@pytest.mark.parametrize('rollback', [True, False])
+def test_current_store_billing_lookup_is_money_and_needs_rollback_proof(host_world, monkeypatch, phase, rollback):
+    from ouroboros import usage_admission
+    from ouroboros.store import StoreBusy
+
+    host = host_world.host
+    lookup = usage_admission.task_billing_fields
+    refusal = StoreBusy('synthetic contention while reading group binding', reason='contention')
+    refusal.rollback_confirmed = rollback
+    gaps, admitted = [], []
+
+    def read_group(*args, **kwargs):
+        if not gaps and bool(host_world.sessions and host_world.sessions[-1].opened) == (phase == 'adoption'):
+            gaps.append(phase)
+            raise refusal
+        return lookup(*args, **kwargs)
+
+    async def consume(session):
+        admitted.append(session.opened)
+
+    monkeypatch.setattr(usage_admission, 'task_billing_fields', read_group)
+    with ua.usage_scope(ua.UsageScope(drive_root=host.ctx.drive_root, task_id=host.ctx.task_id)):
+        if rollback:
+            asyncio.run(host.session(consume, LiveOptions()))
+            assert admitted == [True]
+        else:
+            with pytest.raises(StoreBusy) as raised:
+                asyncio.run(host.session(consume, LiveOptions()))
+            assert raised.value is refusal and not admitted
+    assert gaps == [phase]
+
+
+def test_adoption_waits_for_a_strict_control_read_without_receiving_early(host_world, monkeypatch):
+    """A transient controls-store conflict at adoption is not a paid-opening timeout or a transport error."""
+    from ouroboros.store import StoreBusy
+
+    host = host_world.host
+    owner = host.ctx.model_wait_context
+    control = owner.control_reason
+    reads, admitted = [], []
+
+    def strict_control(*, strict_current):
+        assert strict_current
+        after_open = host_world.sessions and host_world.sessions[-1].opened
+        if after_open and not reads:
+            reads.append('busy')
+            raise StoreBusy('synthetic busy task controls', reason='contention')
+        reason = control(strict_current=strict_current)
+        if after_open:
+            reads.append('fresh')
+        return reason
+
+    async def consume(session):
+        assert reads == ['busy', 'fresh'], 'a failed read does not authorize consume'
+        admitted.append(session.opened)
+
+    monkeypatch.setattr(owner, 'control_reason', strict_control)
+    asyncio.run(host.session(consume, LiveOptions()))
+    assert admitted == [True]

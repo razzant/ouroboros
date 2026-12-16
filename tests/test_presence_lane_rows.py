@@ -260,6 +260,105 @@ def test_boot_restore_fences_an_unrecovered_owner_row_never_a_presence_turn(root
     assert (task["id"] in active_intents(root, strict=True)) is fenced
 
 
+@pytest.mark.parametrize("failures", [1, 2], ids=["transient", "repeat"])
+def test_selected_moved_turn_does_not_enter_shutdown_fence_on_binding_gap(root, monkeypatch, failures):
+    import copy
+
+    from ouroboros import projects_registry
+    from ouroboros.cancel_intents import active_intents
+    from ouroboros.queue_observation import load_queue_document
+    from ouroboros.store import StoreBusy
+    from supervisor import queue
+    from supervisor.events_budget import budget_hold_fact
+    from supervisor.queue_snapshot import _fence_snapshot_running_rows
+    from supervisor.restart_retention import recover_saved_running
+
+    binding, faults, waits = projects_registry.project_binding_for_task, [], []
+
+    def scenario(_author, task):
+        tid = task["id"]
+        _admit_lane_row(task)
+        _checkpoint(root, tid)
+        _move(root, tid, PROJECT)
+        rows = [copy.deepcopy(next(row for row in load_queue_document(root)["running"] if row["id"] == tid))]
+        transaction = {"return_ids": [tid], "task_ids": [tid]}
+
+        def read(drive, task_id, **kwargs):
+            if task_id == tid and len(faults) < failures:
+                assert kwargs["strict"] and not queue._queue_lock._is_owned()
+                faults.append(task_id)
+                raise StoreBusy("fixture: moved task binding unavailable")
+            return binding(drive, task_id, **kwargs)
+
+        def waiting(code, _detail):
+            assert not queue._queue_lock._is_owned()
+            waits.append(code)
+            return True
+
+        def restore_and_fence():
+            restored = recover_saved_running(copy.deepcopy(rows), root, cause="owner_restart",
+                                            transaction=transaction, waiting=waiting)
+            assert not _fence_snapshot_running_rows(rows, restored_ids={row["id"] for row in restored})
+            [restored] = restored
+            assert (restored["id"], restored["_attempt"], budget_hold_fact(restored)) == (tid, 2, None)
+            assert restored["_working_recovery"]["source_ref"]
+
+        with monkeypatch.context() as gap:
+            gap.setattr(projects_registry, "project_binding_for_task", read)
+            if failures == 2:
+                with pytest.raises(StoreBusy, match="moved task binding unavailable"):
+                    restore_and_fence()
+            else:
+                restore_and_fence()
+        assert faults == [tid] * failures and waits == ["unreadable"]
+        assert tid not in active_intents(root, strict=True)
+        if failures == 2:
+            restore_and_fence()  # the same selected saved attempt returns after the source answers
+
+    _live_turn(root, scenario)
+
+
+@pytest.mark.parametrize("answer", ["busy", "absent", "call", "cancelled"])
+def test_shutdown_keeps_a_named_moved_turn_when_placement_cannot_answer(root, monkeypatch, answer):
+    from ouroboros import projects_registry
+    from ouroboros.cancel_intents import request_cancel
+    from ouroboros.store import StoreBusy
+    from supervisor import queue, workers
+    from supervisor.restart_retention import RETAINED_FOR_BOOT, prepare_restart_returns, retain_saved_running
+
+    def scenario(_author, task):
+        tid = task["id"]
+        _admit_lane_row(task)
+        _checkpoint(root, tid)
+        _move(root, tid, PROJECT)
+        assert prepare_restart_returns(root, workers.RUNNING, [], transaction_id="tx-binding-gap") == {tid}
+        running = workers.RUNNING
+        row = running[tid]["task"]
+        if answer == "call":
+            row["metadata"] = {**row["metadata"], "execution_transport": {"call_id": "c"}}
+        if answer == "cancelled":
+            request_cancel(root, tid, reason="owner stop", source="owner", requested_by="owner")
+        original, reads = projects_registry.project_binding_for_task, []
+
+        def binding(drive, task_id, **kwargs):
+            if task_id != tid:
+                return original(drive, task_id, **kwargs)
+            assert kwargs["strict"] and queue._queue_lock._is_owned()
+            reads.append(task_id)
+            if answer == "absent":
+                return None
+            raise StoreBusy("placement temporarily unavailable", reason="contention")
+
+        with monkeypatch.context() as outage, queue._queue_lock:
+            outage.setattr(projects_registry, "project_binding_for_task", binding)
+            kept = retain_saved_running(running, (), root)
+            assert kept == ([tid] if answer == "busy" else [])
+            assert bool(running[tid].get(RETAINED_FOR_BOOT)) == (answer == "busy")
+            assert reads == ([] if answer == "call" else [tid]), "boot, not Q, owns the repeat"
+
+    _live_turn(root, scenario)
+
+
 def test_a_moved_turns_saved_work_takes_every_stop_door_as_its_projects_work(root, monkeypatch):
     """#2566 S2 beside the two tests above (their negative controls): once the owner moved the turn to a Project as
     text, its saved stack is that Project's work, so the same doors return, retain, hold, address and wait for it

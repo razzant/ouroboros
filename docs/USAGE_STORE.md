@@ -239,9 +239,9 @@ unsent, never ran, so its model
 cannot be charged the seat's money; an abandoned or unknown outcome does not prove
 no send. A wave is measured by
 its bills, not by what the catalog knew before the send: every attempt was
-released unsent, settled with a final sum that is not partial, or is a
-subscription call settled without a sum and without an observed credit selection. An open
-attempt or a credit-funded one without a final bill leaves the seat out. The median of a row's
+released unsent, settled with a final non-partial sum, or settled on a subscription
+without a sum, credit selection or explicit paid service basis. An open attempt
+or one missing a required bill leaves the seat out. The median of a row's
 recent measured waves on its current model is shown with its count and range, no
 history reads `cost unknown`. The grouped selection (at most 5,000 newest seats of
 the category) is reduced to one answer per `(row, model)`, without wave IDs. Active
@@ -250,10 +250,10 @@ installation can reuse for half an hour from computation. The ledger owns the mo
 Review cards show the current operation's cost on its seat. Wave totals include exact charges from that
 seat's distinct superseded operations in `prior_operations`, without counting those as new seats. A seat
 with both known and unpriced operations contributes its known charges to the subtotal; its full cost is
-unknown. Ordinary included usage adds no cash or unknown charge. With null run spend, an unknown
-`cashKnowledge` can carry a zero placeholder even when `spendEstimated` is true. That is not a zero
-bill: on a booked terminal subscription session the credit selection distinguishes a missing credit
-price from included use. An observed but unbooked attach-only
+unknown. Ordinary included usage adds no cash or unknown charge. With null run spend, unknown
+`cashKnowledge` can carry a zero placeholder even when `spendEstimated` is true. On a booked terminal
+session, credit selection or `processingCostBasis.kind` of `cash` or `paid_credits` keeps a missing
+price unknown. Neither the basis nor `unknownUsd` establishes a debit. An unbooked attach-only
 receipt keeps the disclosed cash for retry but reports no price or finality. Costs retains any known
 subtotal separately from its unpriced remainder.
 `GET /api/review-pool` never writes the hint. A reader with an unpublished sample
@@ -352,11 +352,11 @@ Caller-owned raw connections must also close before rename on every platform.
 At normal interpreter exit the pool closes before Python clears the inode registry
 and its locks; thread exit closes that thread's connections earlier.
 
-- `enforced`: SQLite's own file locks. Pre-send reservation and the local
-  dispatch claim probe `usage_store.hold` without waiting; `_usage_wait.retry_presend`
-  paces proven contention after rollback and release. A direct turn rechecks its bound after sleep;
-  expiry in the final local submission wait proves no handoff and permits release of the claim.
-  Maintenance keeps its own wait and ordinary COMMIT can drain readers; the claim commits without waiting.
+- `enforced`: SQLite locks. Reservations and local claims probe `hold` immediately;
+  `_usage_wait.retry_presend` paces rolled-back contention off locks. Direct turns recheck their bound.
+  Final submission expiry proves no handoff and permits release. Unsent Live replacements (§13) read
+  published money under that same bound; open sockets do not. Delivery claims commit without waiting;
+  ordinary COMMIT can drain readers and maintenance retains its own wait.
 - `name` (the probe's name tier: Drive, FUSE, NFS without kernel locks):
   SQLite opens with `unix-none`/`win32-none` (no locking of its own) and EVERY
   access, reads included, runs inside the existing name-protocol money lock

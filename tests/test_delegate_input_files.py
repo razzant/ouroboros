@@ -734,8 +734,11 @@ def test_schedule_refuses_unpreparable_and_writing_selections_without_queueing(t
     assert not list((ctx.drive_root / "state" / "headless_tasks").glob("*")), "no child state was left behind"
 
 
-@pytest.mark.parametrize("stage", ["copy", "retained-root"])
+@pytest.mark.parametrize("stage", ["copy", "retained-root", "floor", "malformed-floor"])
 def test_schedule_reports_failed_storage_without_blaming_the_arguments(tmp_path, monkeypatch, stage):
+    """Retaining a scheduled child's selection fails as its inputs' storage, never as the caller's arguments: a full
+    disk, the operator's free-space floor (``OUROBOROS_HELPER_INPUT_RESERVE_BYTES``) the copy would cross, or that
+    floor malformed. Nothing is queued and no copy is left."""
     from ouroboros import artifacts, delegate_readonly_inputs
     from ouroboros.tools import control
     from ouroboros.tools.tool_result import (
@@ -747,9 +750,17 @@ def test_schedule_reports_failed_storage_without_blaming_the_arguments(tmp_path,
     def full_disk(*_args, **_kwargs):
         raise OSError("No space left on device")
 
-    target, name = ((artifacts, "copy_artifact_file") if stage == "copy" else
-                    (delegate_readonly_inputs, "_retained_root"))
-    monkeypatch.setattr(target, name, full_disk)
+    real_usage = shutil.disk_usage
+    if stage == "floor":  # the child's retained folder has 1 MiB free under a 1 GiB floor
+        monkeypatch.setenv("OUROBOROS_HELPER_INPUT_RESERVE_BYTES", str(1 << 30))
+        monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=1 << 20) if (
+            pathlib.Path(path).parent.name == delegate_readonly_inputs.CONTAINER) else real_usage(path))
+    elif stage == "malformed-floor":
+        monkeypatch.setenv("OUROBOROS_HELPER_INPUT_RESERVE_BYTES", "12MB")
+    else:
+        target, name = ((artifacts, "copy_artifact_file") if stage == "copy" else
+                        (delegate_readonly_inputs, "_retained_root"))
+        monkeypatch.setattr(target, name, full_disk)
     sentinel = object()
     token = _install_tool_result_sidecar(ctx, sentinel)
     try:
@@ -758,9 +769,14 @@ def test_schedule_reports_failed_storage_without_blaming_the_arguments(tmp_path,
         result = _published_tool_result(ctx, sentinel)
     finally:
         _restore_tool_result_sidecar(token)
-    assert "No space left on device" in text and result.text == text
+    cause = {"floor": "bytes short of its 1073741824-byte floor (OUROBOROS_HELPER_INPUT_RESERVE_BYTES)",
+             "malformed-floor": "OUROBOROS_HELPER_INPUT_RESERVE_BYTES"}
+    assert cause.get(stage, "No space left on device") in text and result.text == text, text
+    if stage == "malformed-floor":
+        assert "12MB" not in text
     assert result.code == "TOOL_REPORTED_FAILURE" and result.meta["reason"] == "input_files_unavailable"
     assert not [row for row in ctx.pending_events if row["type"] == "schedule_subagent"]
+    assert not [path for path in tmp_path.rglob("*") if delegate_readonly_inputs.CONTAINER in path.parts and path.is_file()]
 
 
 def test_bootstrap_hands_the_schedule_receipt_to_the_first_start_only(plan_setup, monkeypatch):
@@ -829,17 +845,21 @@ def test_the_receiving_childs_policy_limits_what_the_caller_may_select(tmp_path,
 @pytest.mark.parametrize("call,bootstrap_state,carried", [
     ({"attachment_paths": ["attachments/brief.md"]}, {}, True),  # its own documents keep the parent's input copies
     ({"input_files": [{"path": "own.md"}]}, {}, False),  # its own selection replaces them
-    ({}, {"physical_started": True}, False),  # only the work order's first physical start carries them
+    ({"input_files": []}, {"physical_started": True}, False),  # explicitly select none even after independent work
+    ({}, {"physical_started": True}, True),  # independent work did not start the work order
+    ({}, {"physical_started": True, "assignment_started": True}, False),
     ({}, {"initial_invocation_id": "inv-1"}, False),
+    ({"continue_from": " run-independent "}, {"physical_started": True}, False),  # its own selection, never the assignment's
+    ({"subagent_id": "independent"}, {}, False),
 ])
-def test_a_model_issued_first_start_carries_the_schedule_receipt_unless_it_selects(monkeypatch, call, bootstrap_state,
-                                                                                   carried):
+def test_a_model_issued_first_start_carries_the_schedule_receipt_unless_it_selects(tmp_path, monkeypatch, call,
+                                                                                 bootstrap_state, carried):
     from ouroboros import subagent_runtime
     from ouroboros.delegate_shared import delegate_result
 
     rows = [{"root": "task_drive", "path": "brief.md", "source": "/x/brief.md", "status": "prepared",
              "local": "/x/copy/brief.md", "sha256": "0" * 64, "size": 1}]
-    ctx = SimpleNamespace(task_id="child", _configured_actor_bootstrap={
+    ctx = SimpleNamespace(task_id="child", drive_root=tmp_path, budget_drive_root=tmp_path, _configured_actor_bootstrap={
         "canonical_work_order": "WORK ORDER", "work_order_fingerprint": "f", "snapshot": {},
         "prepared_input_files": rows, **bootstrap_state})
     seen = []

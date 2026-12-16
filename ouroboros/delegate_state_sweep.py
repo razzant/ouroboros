@@ -57,6 +57,7 @@ def sweep_settled_delegate_state(
 ) -> Dict[str, Any]:
     """Remove terminal+aged delegate state files; report what moved and why not."""
     from ouroboros.delegate_custody import custody_log_unreadable
+    from ouroboros.delegate_restart_records import carried_id, pending_transactions
     from ouroboros.retention import age_cutoff, get_gc_retention_days, keep_until
     from ouroboros.utils import read_json_dict
 
@@ -106,10 +107,59 @@ def sweep_settled_delegate_state(
         if transaction_id:
             surviving_transactions.add(transaction_id)
 
+    transactions = _entries(root / "state" / "delegate_recovery_transactions")
+    for path in transactions:
+        if path.name != "active.json":
+            continue
+        active = read_json_dict(path) or {}
+        row = {}
+        if isinstance(active_id := active.get("transaction_id"), str) and active_id:
+            surviving_transactions.add(active_id)
+            row = read_json_dict(path.with_name(f"{active_id}.json")) or {}
+            if isinstance(displaced := row.get("restore_previous"), str) and displaced:
+                surviving_transactions.add(displaced)  # the pointer a proven pre-effect refusal restores
+                previous = read_json_dict(path.with_name(f"{displaced}.json")) or {}
+                references_unknowable |= not previous
+            else:
+                previous = {}
+            receipts = [row, previous]
+            for receipt in (row, previous):
+                if receipt.get("status") == "prepared" and (incoming_id := carried_id(receipt, "received_from")):
+                    surviving_transactions.add(incoming_id)
+                    received = read_json_dict(path.with_name(f"{incoming_id}.json")) or {}
+                    references_unknowable |= not received
+                    receipts.append(received)  # its basis while it prepares: what that carried still renews (#5136)
+            for receipt in receipts:
+                selections = [receipt]
+                if isinstance(owner_id := receipt.get("carried_owner_restart"), str) and owner_id:
+                    surviving_transactions.add(owner_id)
+                # A spent selection already contains its effective names. Its ancestors are no longer read.
+                followed = set()
+                while (not receipt.get("returns_restored_at") and (source_id := carried_id(receipt))
+                       and source_id not in followed):
+                    followed.add(source_id)
+                    surviving_transactions.add(source_id)
+                    carried = read_json_dict(path.with_name(f"{source_id}.json")) or {}
+                    references_unknowable |= not carried
+                    selections.append(carried)
+                    if carried.get("returns_restored_at"):
+                        break
+                    if not ("queue_return_seen" in receipt or "queue_return_seen" in carried):
+                        if prior_id := carried_id(carried):
+                            surviving_transactions.add(prior_id)  # forwarded() may read it for exclusion only
+                        break
+                    receipt = carried  # overlapping cuts can still read a chain of unspent selections
+                try:
+                    for selection in selections:
+                        surviving_transactions.update(pending_transactions(selection))
+                except ValueError:
+                    references_unknowable = True
+        if not active or (active_id and not row):
+            references_unknowable = True
     if references_unknowable:
         report["skipped"] = "transactions_kept_unreadable_recovery_row"
     else:
-        for path in _entries(root / "state" / "delegate_recovery_transactions"):
+        for path in transactions:
             if path.name == "active.json" or path.stem in surviving_transactions:
                 continue
             if _aged(path):

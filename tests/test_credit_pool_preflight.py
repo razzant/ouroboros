@@ -15,9 +15,9 @@ from ouroboros.claudexor_observations import quota_availability
 from ouroboros.delegate_shared import delegate_payload
 from ouroboros.gateways.claudexor import ClaudexorSubscriptionWindowExhausted
 from ouroboros.review_execution import _require_route_headroom
+from ouroboros.subagent_route_health import check_start_route
 from ouroboros.subagents import DelegationRoute, delegated_run_shape, route_health
 from ouroboros.subscription_census import body_text, build_census
-from ouroboros.tools.delegate import _start_route_refusal
 from ouroboros.usage_accounting import UsageScope, usage_scope
 
 SPENT, SOON, LATE = "2099-08-03T12:00:00Z", "2099-08-03T10:00:00Z", "2099-08-03T16:00:00Z"
@@ -282,7 +282,6 @@ def test_available_quota_and_a_pinned_cooldown_never_ask_for_a_grant(approval_sc
 def test_start_consumers_block_only_without_the_grant(approval_scope, monkeypatch):
     """The readers that gate a send: delegate start and a review seat's headroom."""
     monkeypatch.setattr("ouroboros.subscription_census.note_limit_failure", lambda code: None)
-    monkeypatch.setattr("ouroboros.tools.delegate.note_limit_failure", lambda code: None)
     monkeypatch.setattr("ouroboros.delegate_evidence.record_start_blocked", lambda ctx, task_id, reason: None)
     monkeypatch.setattr("ouroboros.engine_facts.engine_pool_line", lambda: "fixture pool")
     gateway = _Gateway(_row("account-a", "exhausted", SPENT), _row("account-b", "cooldown", SOON))
@@ -291,14 +290,49 @@ def test_start_consumers_block_only_without_the_grant(approval_scope, monkeypatc
     ctx = SimpleNamespace(task_id="fixture-work")
 
     _require_route_headroom(gateway, route, shape)
-    assert _start_route_refusal(ctx, gateway, route, shape, "", {}) is None
+    refusal, catalog = check_start_route(ctx, gateway, route, shape, "", {}, actor={}, request=None)
+    assert refusal is None and catalog == gateway.agent_capabilities()
     assert gateway.credit_reads == 2
 
     gateway.accounts.clear()
     with pytest.raises(ClaudexorSubscriptionWindowExhausted) as error:
         _require_route_headroom(gateway, route, shape)
     assert (error.value.code, error.value.reset_at) == ("subscription_window_exhausted", SOON)
-    refusal = delegate_payload(_start_route_refusal(ctx, gateway, route, shape, "", {}))
+    result, catalog = check_start_route(ctx, gateway, route, shape, "", {}, actor={}, request=None)
+    assert catalog is None
+    refusal = delegate_payload(result)
     assert (refusal["reason"], refusal["reset_at"]) == ("subscription_window_exhausted", SOON)
     assert refusal["definitely_unrun"] is True
     assert gateway.credit_reads == 4
+
+
+def test_persistent_preflight_shares_admitted_catalog_without_credit_reads_on_retry(approval_scope, monkeypatch):
+    gateway = _Gateway(_row("account-a", "exhausted", SPENT), _row("account-b", "cooldown", SOON))
+    ctx = SimpleNamespace(task_id="fixture-work")
+    route, shape = DelegationRoute(HARNESS, MODEL), delegated_run_shape(False)
+    catalog = gateway.agent_capabilities()
+    catalog["runControlKeys"] = ["reasoningMode", "strictModel"]
+    catalog["harnesses"][0]["reasoningModes"] = ["persistent"]
+    catalog_reads = []
+
+    def read_catalog():
+        catalog_reads.append(catalog)
+        return catalog
+
+    monkeypatch.setattr(gateway, "agent_capabilities", read_catalog)
+    monkeypatch.setattr("ouroboros.claudexor_credit_dispatch.paid_dispatch_allowed", lambda value: value is ctx)
+    monkeypatch.setattr("ouroboros.subscription_census.note_limit_failure", lambda code: None)
+    monkeypatch.setattr("ouroboros.delegate_evidence.record_start_blocked", lambda ctx, task_id, reason: None)
+    monkeypatch.setattr("ouroboros.engine_facts.engine_pool_line", lambda: "fixture pool")
+    refusal, admitted = check_start_route(ctx, gateway, route, shape, "", {},
+                                          actor={"effort_fact": {"source": "persistent"}}, request=None)
+    assert refusal is None and admitted is catalog
+    assert len(catalog_reads) == gateway.credit_reads == 1
+
+    body = {"reasoningMode": "persistent", "strictModel": True}
+    refusal, admitted = check_start_route(ctx, gateway, route, shape, "pending", {}, actor={}, request=body)
+    facts = delegate_payload(refusal)
+    assert admitted is None and facts["pending_invocation_id"] == "pending"
+    assert (facts["reason"], facts["reset_at"]) == ("subscription_window_exhausted", SOON)
+    assert not facts.get("definitely_unrun") and body == {"reasoningMode": "persistent", "strictModel": True}
+    assert len(catalog_reads) == 2 and gateway.credit_reads == 1

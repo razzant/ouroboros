@@ -1,9 +1,10 @@
 """Read the original paid seat through Plan and Change collection, not a second executor call."""
 
 from concurrent.futures import wait
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import asdict, replace
-from threading import Event
+from threading import Event, get_ident
 
 import pytest
 
@@ -201,6 +202,85 @@ def test_plan_task_collects_a_paid_thread_turn_whose_202_was_lost(plan_session, 
     assert _assert_collection(h.drive, accepted, token, case, attempts, "s2") == recorded
 
 
+@pytest.mark.parametrize(("phase", "outcome"), [
+    ("before-stamp", "clear"), ("before-create", "clear"), ("before-create", "busy"),
+    ("before-create", "stopped"), ("before-create", "money"),
+])
+def test_fresh_plan_credit_reads_through_short_store_contention(
+    plan_session, lost_ack, start_workers, monkeypatch, phase, outcome,
+):
+    """Exercise a PERSIST writer and the strict reader's wait budget, without measuring a wait."""
+    from ouroboros import review_session_custody, store
+    from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+    from ouroboros.task_results import write_task_result
+    from tests.test_producer_wake_contention import busy_store
+
+    h = plan_session
+    calls, lookups, _ = lost_ack(threaded=True)
+    path = store.store_path(h.drive)
+    journal = store._journal_mode
+    monkeypatch.setattr(store, "_journal_mode", lambda p, tier: "PERSIST" if p.parent == path.parent
+                        and (p == path or p.name.startswith(path.name + ".import-")) else journal(p, tier))
+    check, connect = review_session_custody.require_fresh_credit_review_controls, store.connection
+    returned, tokens, budgets = Event(), [], []
+    allowed, writer, reader = True, None, None
+
+    def connection(candidate, *args, **kwargs):
+        nonlocal allowed, writer
+        if writer is not None and get_ident() == reader and candidate == path and not budgets:
+            budgets.append(store.bounded_wait(kwargs["wait_sec"]))
+            if budgets[0] > 0 and outcome != "busy":
+                # Release before the real connect, so clear cases prove a bounded allowance, not elapsed lock wait.
+                writer.close()
+                writer = None
+                if outcome == "stopped":
+                    write_task_result(h.drive, "task-1", "cancelled")
+                elif outcome == "money":
+                    allowed = False
+        return connect(candidate, *args, **kwargs)  # never substitute a successful read
+
+    def contend(invocation, source, request, *, before_stamp=False, **kw):
+        nonlocal reader, writer
+        if before_stamp != (phase == "before-stamp"):
+            return check(invocation, source, request, before_stamp=before_stamp, **kw)
+        assert returned.wait(10), "the Plan caller did not release its dispatch barrier"
+        _, seat = _participant(h)
+        token = seat["pending_invocation_id"]
+        saved = delegate_custody.invocation_record(h.drive, token)
+        assert not callable(invocation.dispatch_stamp) and saved["state"] == "pending" and not calls
+        assert saved["request"]["creditApproval"] == GRANT
+        tokens.append(token)
+        with ExitStack() as stack:
+            stack.enter_context(busy_store(h.drive, exclusive=True))
+            reader, writer = get_ident(), stack
+            try:
+                return check(invocation, source, request, before_stamp=before_stamp, **kw)
+            finally:
+                writer = None
+
+    monkeypatch.setattr(store, "connection", connection)
+    monkeypatch.setattr(review_session_custody, "require_fresh_credit_review_controls", contend)
+    monkeypatch.setattr(claudexor_credit_dispatch, "paid_dispatch_allowed", lambda *_a, **_kw: allowed)
+    try:
+        plan_write(h.make_ctx(), ask=["s2"])
+    finally:
+        returned.set()
+    [worker] = start_workers[0].values()
+    worker.result(timeout=10)
+    [token], [budget] = tokens, budgets
+    assert 0 < budget <= ACQUISITION_SLICE_SEC and not lookups
+    saved = delegate_custody.invocation_record(h.drive, token)
+    if outcome == "clear":
+        [(key, (thread, wire))] = calls
+        assert (key, thread, wire["creditApproval"]) == (token, "thread-1", GRANT)
+        assert saved["state"] == "pending" and saved["request"]["_thread_id"] == thread
+    else:
+        assert not calls and saved["state"] == "failed_definite"
+        if outcome != "stopped":  # cancelling the Plan owner can prevent projection of this already-closed start
+            expected = "stop_unreadable" if outcome == "busy" else "credit_dispatch_not_admitted"
+            assert _participant(h)[1]["failure_code"] == expected
+
+
 @pytest.mark.parametrize(("case", "author_leaves"), [("exact", False), ("partial", False), ("unpriced", False),
                                                     ("exact", True)], ids=["exact", "partial", "unpriced", "mail"])
 def test_change_reference_collects_a_paid_start_and_its_money_without_repurchase(
@@ -284,7 +364,7 @@ def test_change_reference_collects_a_paid_start_and_its_money_without_repurchase
         assert notice_done.wait(60), "the mail-left review notice did not finish"
     op = _seat(a, record_id)["operation_id"]
     [(token, (sent,))] = calls
-    assert payment == [(False, False, op, token), (True, True, op, token)]
+    assert payment == [(False, False, op, token), (False, True, op, token), (True, True, op, token)]
     assert sent["creditApproval"] == GRANT and delegate_custody.invocation_record(a.data, token)["state"] == "pending"
     rid = accepted["runId"]
     _finish_locally(monkeypatch)

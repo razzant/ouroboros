@@ -140,6 +140,7 @@ def test_a_plan_ask_has_its_own_price_and_never_moves_a_reviews(root):  # noqa: 
 
 
 def test_credit_spend_without_a_final_bill_never_enters_the_measured_median(root):  # noqa: F811
+    from ouroboros.delegate_custody_usage import session_attempt_id
     from ouroboros.usage_accounting import record_subscription_session
 
     selection = {"client": "review", "harnessId": "codex", "profileId": "profile", "payerId": "payer"}
@@ -147,7 +148,11 @@ def test_credit_spend_without_a_final_bill_never_enters_the_measured_median(root
     unknown = {"creditAdmissions": [selection], "usageCost": {"cashKnowledge": "unknown"}}
     exact = {"creditAdmissions": [selection], "usageCost": {"cashKnowledge": "exact", "cashUsd": 0.14}}
     sessions = {"unpriced-session": [unknown], "partial-session": [exact, unknown],
-                "paid-session": [exact], "included": [{"usageCost": {"cashKnowledge": "unknown"}}]}
+                "paid-session": [exact]}
+    for kind in ("included", "cash", "paid_credits"):
+        sessions[kind] = [{"processingCostBasis": {"kind": kind},
+                           "usageCost": {"cashKnowledge": "unknown", "cashUsd": 0,
+                                         "unknownUsd": 0 if kind == "paid_credits" else 0.89}}]
     raw = {"unpriced-raw": None, "paid-exact": 0.37, "paid-zero": 0.0}
     rows = []
     for i, wave in enumerate([*raw, *sessions]):
@@ -161,17 +166,19 @@ def test_credit_spend_without_a_final_bill_never_enters_the_measured_median(root
     for wave, execution in sessions.items():
         record_subscription_session(wave, drive_root=root, route="codex", model=light, task_id="r", root_task_id="r",
                                     category=REVIEW_USAGE_CATEGORY, review_wave_id=wave, review_slot_id="critic",
-                                    attempt_execution=execution)
+                                    spend_estimated=True, attempt_execution=execution)
     with usage_store.read(root) as txn:
         seats = {row["wave_id"]: row for row in txn.review_seat_costs("category=?", (REVIEW_USAGE_CATEGORY,), limit=20)}
+        for kind in ("included", "cash", "paid_credits"):
+            assert txn.attempt(session_attempt_id(kind))["cost_usd"] is None
     assert {wave: row["priced"] for wave, row in seats.items()} == {
         "included": 1, "paid-exact": 1, "paid-zero": 1, "paid-session": 1,
-        "unpriced-raw": 0, "unpriced-session": 0, "partial-session": 0,
+        "unpriced-raw": 0, "unpriced-session": 0, "partial-session": 0, "cash": 0, "paid_credits": 0,
     }
     # A known subtotal does not make an incomplete wave a measured sample.
     assert {wave: row["usd"] for wave, row in seats.items()} == pytest.approx({
         "included": 0.42, "paid-exact": 0.79, "paid-zero": 0.42, "paid-session": 0.56,
-        "unpriced-raw": 0.42, "unpriced-session": 0.42, "partial-session": 0.56,
+        "unpriced-raw": 0.42, "unpriced-session": 0.42, "partial-session": 0.56, "cash": 0.42, "paid_credits": 0.42,
     })
     price = review_price(root, "critic", MODEL)
     assert price is not None and price.reviews == 4

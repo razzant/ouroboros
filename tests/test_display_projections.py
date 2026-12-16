@@ -179,6 +179,7 @@ def test_the_loop_serves_owner_input_and_stop_while_the_after_update_state_repla
         counts = update_generation_facts.sample()["duty_overruns"]
         hold()
         published.append(counts)
+        return True
 
     def mark(_ctx, turn):  # the watchdog found one more duty past its cadence this turn
         duty = {"name": f"duty-{turn}", "ident": None, "since": time.time() - 61, "alerted": False}
@@ -864,7 +865,7 @@ def test_each_lifespan_of_an_imported_host_takes_its_last_pass_and_hands_its_soc
     monkeypatch.setattr(srv.app.app.state, "drive_root", drive_root)
     monkeypatch.setattr(srv.app.app.state, "repo_dir", tmp_path / "repo")
     _patch_lifespan_for_drive_root_test(monkeypatch, srv, {}, request)
-    monkeypatch.setattr(srv, "_boot_managed_update_tasks", lambda: None)
+    monkeypatch.setattr(srv, "_boot_managed_update_tasks", lambda *_: None)
     monkeypatch.setattr("ouroboros.config.get_skills_repo_path", lambda: "")
     monkeypatch.setattr("supervisor.workers.kill_workers", lambda **_kw: None)
     grace_end = time.monotonic() + 60
@@ -1185,7 +1186,7 @@ def test_the_exit_takes_one_last_pass_with_the_queued_rows_and_the_bound_mark_an
     rows, writes = [], []
     monkeypatch.setattr("supervisor.state.append_jsonl", lambda _path, row: rows.append(row) or True)
     monkeypatch.setattr(update_generation_facts, "_duties", {})
-    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: None)
+    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: True)
     running = {"name": "cold-custody", "ident": None, "since": time.time() - 700, "alerted": False}
 
     def write(_usage):  # the last pass's budget write; meanwhile the watchdog alerts the overrunning cold-custody pass
@@ -1375,7 +1376,7 @@ def test_the_last_pass_writes_the_closing_row_an_overrunning_display_pass_queued
     rows = []
     monkeypatch.setattr("supervisor.state.append_jsonl", lambda _path, row: rows.append(row) or True)
     monkeypatch.setattr(update_generation_facts, "_duties", {})
-    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: None)
+    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: True)
     held, release, hold, _holding = _held_seam()
     ctx = SimpleNamespace(DRIVE_ROOT=None, RUNNING={}, budget_projection_dirty=True,
                           update_budget_from_usage=lambda usage: hold() or True)
@@ -1417,7 +1418,7 @@ def test_a_duty_that_ends_after_the_last_pass_writes_its_own_closing_row_and_lea
     journal.parent.mkdir()
     monkeypatch.setattr(display_projections, "DATA_DIR", tmp_path)
     monkeypatch.setattr(update_generation_facts, "_duties", {})
-    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: None)
+    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: True)
     grace_end = time.monotonic() + 10.0
     monkeypatch.setattr(owned_shutdown, "stop_deadline", lambda: grace_end)
     held, release, hold, _holding = _held_seam()
@@ -1477,7 +1478,7 @@ def test_a_duty_that_ends_during_the_last_pass_waits_for_the_row_that_pass_is_wr
 
     monkeypatch.setattr("supervisor.state.append_jsonl", append)
     monkeypatch.setattr(update_generation_facts, "_duties", {})
-    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: None)
+    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: True)
     duty = {"name": "cold-custody", "ident": None, "since": time.time() - 700, "alerted": False}
     display_projections.journal_duty_stall(duty, 600.0, [], {})
     drained = []
@@ -1520,7 +1521,7 @@ def test_an_alerted_display_pass_ending_after_the_close_writes_its_rows_with_its
 
     monkeypatch.setattr("supervisor.state.append_jsonl", append)
     monkeypatch.setattr(update_generation_facts, "_duties", {})
-    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: None)
+    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: True)
     grace_end = time.monotonic() + 0.6
     monkeypatch.setattr(owned_shutdown, "stop_deadline", lambda: grace_end)
     held, release, hold, _holding = _held_seam()

@@ -46,6 +46,7 @@ import { createRestartController } from './claudexor_restart.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { planLabel } from './harness_presentation.js';
 import { createLoginCardController, normalizeProfileName } from './harness_login_cards.js';
+import { fmt } from './i18n.js';
 import { refreshMaintenanceCatalogs } from './settings_catalog.js';
 import { createHarnessMaintenanceController, currentMissing, maintenanceOperationPending } from './harness_maintenance.js';
 import { formatRelativeAge } from './ui_helpers.js';
@@ -254,10 +255,11 @@ export async function promptProfileName({ dialogImpl = openConfirmDialog, family
     // slug-legal survives of ("Работа") re-asks with the engine's contract
     // spelled out instead of offering an illegal all-separator id.
     let initialValue = '';
-    let body = `Name for the additional ${family || 'agent'} account (e.g. work, backup).`
+    let bodyParams = { family: family || fmt('agent') };
+    let body = 'Name for the additional {family} account (e.g. work, backup).'
         + ' Lowercase letters, digits, "-" and "_" — anything else becomes "-".';
     for (;;) {
-        const answer = await dialogImpl({ title: 'Add account', body, input: true, initialValue });
+        const answer = await dialogImpl({ title: 'Add account', body, bodyParams, input: true, initialValue });
         if (!answer?.confirmed) return '';
         const raw = String(answer.value || '').trim();
         const normalized = normalizeProfileName(raw);
@@ -268,14 +270,16 @@ export async function promptProfileName({ dialogImpl = openConfirmDialog, family
             // all): re-ask with the contract spelled out instead of
             // abandoning the add or submitting a name the engine refuses.
             initialValue = '';
-            body = `"${raw}" cannot become an account name. `
+            bodyParams = { raw };
+            body = '"{raw}" cannot become an account name. '
                 + 'Enter a name that starts with a lowercase letter or digit — '
                 + 'letters, digits, "-" and "_", at most 64 characters.';
             continue;
         }
         if (normalized === raw) return normalized;
         initialValue = normalized;
-        body = `"${raw}" will be saved as "${normalized}" — edit the name or continue.`;
+        bodyParams = { raw, normalized };
+        body = '"{raw}" will be saved as "{normalized}" — edit the name or continue.';
     }
 }
 
@@ -769,11 +773,6 @@ function joinSubjects(names) {
 
 const TONE_RANK = { ok: 0, muted: 0, warn: 1, error: 2 };
 
-// A note whose only content is "we did not check" yields to a service line that
-// EXPLAINS why nothing was read. A warn/error note reports a real read failure
-// and keeps its place, because the service line cannot know which read died.
-const GENERIC_FACET_NOTE_YIELDS = new Set(['muted']);
-
 function faultOutranksReassurance(service, note) {
     // A MUTED note is a reassurance: "nothing below is missing or wrong". It
     // may not be the last word while the service line has a FAULT to report.
@@ -792,10 +791,7 @@ function faultOutranksReassurance(service, note) {
     // The generic note explains nothing the service line does not; it is the
     // FALLBACK for when the service line has nothing concrete to say.
     if (!note) return service;
-    const serviceSpeaksFirst = Boolean(service) && (
-        service.tone === 'error' || service.tone === 'warn' || service.explainsUnread === true
-    );
-    if (GENERIC_FACET_NOTE_YIELDS.has(note.tone) && serviceSpeaksFirst) {
+    if (note.tone === 'muted' && (service?.tone === 'error' || service?.tone === 'warn' || service?.explainsUnread === true)) {
         return { tone: service.tone, text: service.text, ...(service.version ? { version: service.version } : {}) };
     }
     // A failed facet owns its diagnosis, not the separate lower-pin warning.
@@ -1389,10 +1385,10 @@ function ensureLoginCard() {
             return (paintedHost = host);
         },
         store: state.store,
-        // The Settings face is the FULL card: paste-code entry, engine detail,
-        // the collapsed Advanced terminal fallback, Close.
+        // The Settings face is the FULL card: paste-code entry, engine detail, the collapsed Advanced terminal fallback, Close.
         mode: 'full',
         preservePlace: preservePage,
+        reveal: () => state.resources?.command(),
         // The sign-in installs a program read as absent first, and each answer reads that program again;
         // the open sign-in stays as it is. A program the engine cannot install withholds the sign-in
         // outright — the rows' own decision, asked at every start and submit, a name face included.
@@ -1401,8 +1397,8 @@ function ensureLoginCard() {
             const missing = programMissing(harness);
             const name = providerName(harness);
             // An unresolved install is followed through ITS receipt, not a new sign-in that installs again: the sentence names that state, never an installer this page cannot currently see.
-            if (missing?.pending) return `An installation for ${name} is unresolved. Check its result in the program row above.`;
-            return missing && !missing.installable ? `${name} is not installed where Claudexor runs and cannot be installed here.` : '';
+            if (missing?.pending) return fmt('An installation for {family} is unresolved. Check its result in the program row above.', { family: name });
+            return missing && !missing.installable ? fmt('{family} is not installed where Claudexor runs and cannot be installed here.', { family: name }) : '';
         },
         onAnswer: (harness) => {
             const view = state.maintenance?.view(harness);  // not read installed now: the sign-in may have installed it
@@ -1420,15 +1416,9 @@ function ensureLoginCard() {
  */
 export async function startLogin(harness, profile, { add = false } = {}) {
     if (!harness || !state.initialized) return;
-    // The command shows its card, or the open sign-in that would not yield, where the owner can act on it — or the
-    // card's refusal (§7), decided by the card at every start. The create's answer and every poll after it are
-    // ordinary repaints (DESIGN §10).
-    const show = state.resources?.command();
+    // One press-time reveal for the opening card or the first later answer if the opening could not be shown.
     const card = ensureLoginCard();
-    await (add ? card.addAccount : card.start)(harness, profile, '', paint => {
-        paint();
-        show?.(loginHost(card.active?.harness));
-    });
+    await (add ? card.addAccount : card.start)(harness, profile, '', state.resources?.command());
 }
 
 /** A list head's press (settings_accounts.js) on this family's page: `install` is the program row's Install (it stays an
@@ -1501,6 +1491,9 @@ async function _init(store, restartDeps, page) {
     state.maintenance = createHarnessMaintenanceController({
         host: () => document.getElementById('harness-accounts-groups'),
         onInventory: renderRows,
+        // A local request or receipt can change retry eligibility without a new inventory. Paint only the card:
+        // renderRows calls maintenance.render(), which itself notifies onChange.
+        onChange: () => { if (state.loginCard?.active) state.loginCard.render(); },
         preservePlace: preservePage,
         onInspectionProblem: () => preservePage(paintServiceBanner),
         onSettled: refreshMaintenanceCatalogs,

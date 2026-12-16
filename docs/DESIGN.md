@@ -816,15 +816,14 @@ inside it. `tests/test_appearance_static.py` holds both facts.
 A status has **an explicit foreground/background pair**, never a foreground
 derived from whatever generic opacity sits on the element.
 
-Until a complete server-ready observation confirms the supervisor can assign work,
-the connected Chat header says `Starting…`; a live socket proves only transport.
-`Chat ready` means messages are durably accepted while pooled work is not admitted.
-`Start failed` names an init failure that prevents readiness.
-The first running named step follows (`· loading extensions`,
-`· starting executors`, else, once the chat is ready, `· finishing startup`); a failure's cause replaces it.
-No hover is needed: the room's list shows whether a new message is saved, all running
-steps and failure causes. Settings shows the word with its step or failure cause,
-beside Restart on failure.
+A live socket proves only transport. Chat shows `Starting…` until chat can durably save
+messages, then `Chat ready` until the server confirms task readiness. It shows the first named
+running step (`· waiting for the saved queue` outranks `· loading extensions` or
+`· starting executors`), or `· finishing startup` once chat is ready. `Start failed` shows the cause
+instead. The room list shows all running steps, causes and whether messages are saved, without
+hover. Settings gives the status and step or cause, with Restart on failure. Name required
+backup restores. If a damaged queue is set aside, Main history names the copy and the risk to
+saved work.
 
 A ready generation losing its task core ends and restarts (ARCHITECTURE §9, Fault
 door): one `supervisor_failure` Main row, then the startup notice. `Online` means
@@ -2996,10 +2995,10 @@ cannot be observed, an account not proven, the cases of the owner-action System
 message under Quiz card), never while it goes on by itself. Completed steps remain intact; a held worker slot and its
 effect on the queue are stated only when the host reports that fact.
 
-Subscription quota offers automatic continuation (initially on) and names its reset
-or says it is unknown; sign-in opens the existing Accounts flow. A rejected API key
-or billing refusal names its connection and opens Accounts without a login or reset
-promise. Each supports Retry and the shared model/account editor; Stop uses the
+Quota waits offer auto-continue (on by default) and show the reset or say it is unknown.
+Sign-in opens Accounts locally or the named remote engine's page. API key and billing
+refusals name the connection and open Accounts without login or a reset promise.
+Each supports Retry and the shared model/account editor; Stop uses the
 work's existing controls. A replacement affects the named role until its task or review operation
 ends; an unchecked "Also save this role in Settings" checkbox separately
 requests persistence. Fallback Local stays shared by its Settings group:
@@ -3013,7 +3012,7 @@ this role in Settings".
 
 A pool confirmed to contain both accounts requiring sign-in and accounts waiting
 for quota says "Waiting for access" and names both causes. It keeps automatic
-continuation and opens Accounts without selecting a profile or initiating login.
+continuation and opens the sign-in page with no profile chosen or login started.
 A dated pool refusal without a confirmed cause says "Waiting for an account",
 retains the engine's reset forecast and keeps automatic continuation without
 claiming quota exhaustion or guaranteed availability. It never offers sign-in.

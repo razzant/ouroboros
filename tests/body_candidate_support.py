@@ -207,7 +207,7 @@ def host_restart_ack(ctx, data, status="accepted"):
         receipt.update(status=status, **({"refusal": "fixture_refusal"} if status in {"refused", "released"} else {}))
         state = pathlib.Path(data) / "state"
         state.mkdir(parents=True, exist_ok=True)
-        write_queue_document(state / "queue_snapshot.json", {"restart_intent": receipt})
+        write_queue_document(state / "queue_snapshot.json", {"pending": [], "running": [], "restart_intent": receipt})
 
     ctx.event_queue = SimpleNamespace(put_nowait=put_nowait)
     return received

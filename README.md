@@ -253,7 +253,9 @@ Chromium and WebKit binaries are bundled, but their distro-level shared librarie
 
 ### Connected coding subscriptions
 
-Use your existing **Codex, Claude Code, or Cursor subscriptions** for delegated coding and review. Ouroboros drives them through [Claudexor](https://github.com/razzant/claudexor), its bundled multi-harness engine. Connect accounts in **Settings → Accounts and keys** and choose their roles in **Agents**; no separate Claudexor install is needed. Release artifacts carry the exact reviewed engine and Node archives. Source checkouts obtain those same pinned archives on first use.
+Use your **Codex, Claude Code, or Cursor subscription** for delegated coding and review through the bundled [Claudexor](https://github.com/razzant/claudexor) engine. Connect accounts in **Settings → Accounts and keys** and choose their roles in **Agents**. Release artifacts include the pinned, reviewed engine and Node archives; source checkouts fetch them on first use.
+
+With a compatible Claudexor engine and Codex subscription, ask in chat: “Run this task with my Codex GPT-6.3 Astra agent in Persistent mode.” The row in **Agents** must name that model and have effort set to **Auto**. Persistent can take longer and consume more subscription quota. The choice applies to the delegated task, not to Main or your defaults. If the requested mode is unavailable, Ouroboros explains why without starting in a different mode. Claudexor 6.7.0, bundled with Ouroboros 7.14.0, does not expose this option.
 
 ### Headless CLI with uv
 

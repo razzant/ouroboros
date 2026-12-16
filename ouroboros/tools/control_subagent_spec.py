@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+from ouroboros.persistent_reasoning import persistent_parameter, scheduled_intent
 
 VALID_SUBTASK_MEMORY_MODES = frozenset({"forked", "empty"})
 # The fields a parent may widen a child's memory view by: the ones its description offers, no other ViewSpec field.
@@ -66,7 +67,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             )},
         "objective": {"type": "string", "description": "Focused OUTCOME and scope, not a step-by-step script. A harness-dispatched child forwards work to its delegated run; a scripted objective can read as orders to execute natively."},
         "expected_output": {"type": "string", "description": "Child's concrete handoff."},
-        "role": {"type": "string", "description": "Optional freeform lineage/UI role, e.g. architecture-reviewer; omission assigns no role."},
+        "role": {"type": "string", "description": "Freeform lineage/UI role, e.g. architecture-reviewer; omit for none."},
         "context": {"type": "string", "description": "Optional reference context, not instructions: give the purpose, prior decisions and material paths. For a harness-dispatched child this goes in the work order. See input_sources for what the host adds; it does not attach the whole conversation. Put recipes and details here, not in objective."},
         "input_sources": {
             "type": "string", "enum": ["shared", "declared"],
@@ -83,9 +84,8 @@ def schedule_subagent_properties() -> Dict[str, Any]:
                     'objective/context/constraints without automatically loaded note heads or other shared memory '
                     '(identity, life account, room page), dialogue, inherited parent context or attachments. Give the '
                     "question and common raw material without my answer or peers' conclusions. Either choice can select "
-                    'knowledge_notes: whole notes for the first session start, addresses only for API children. Other '
-                    'knowledge stays one read away. A declared parent passes declared by omission and refuses shared. '
-                    'Selection lasts this task. The assignment defines retention/collaboration; results/messages may '
+                    'knowledge_notes. Other knowledge stays one read away. A declared parent passes declared by omission '
+                    'and refuses shared. Selection lasts this task. The assignment defines retention/collaboration; results/messages may '
                     'broaden input. It prescribes no exchange sequence or transport, provides no access isolation and '
                     'implies nothing about provider context or priors.'
                 )
@@ -114,11 +114,10 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "enum": sorted(VALID_SUBTASK_MEMORY_MODES),
             "description": (
                 (
-                    'Execution-drive seed. forked (default) copies stable identity/WORLD/registry/knowledge, except '
-                    'knowledge for Project children. empty seeds that drive with nothing, not a blank context: ordinary '
-                    'context retains canonical governance (BIBLE/SYSTEM/reference books) and shared data-root memory. '
-                    'shared is disabled for live local subagents. input_sources=declared selects automatic inputs '
-                    'independently.'
+                    'Execution-drive seed. forked (default) copies stable identity/WORLD/registry/knowledge; Project '
+                    'children skip copying knowledge. empty seeds that drive with nothing, not a blank context: canonical '
+                    'governance (BIBLE/SYSTEM/reference books) and shared data-root memory remain. shared is disabled for live local '
+                    'subagents. input_sources=declared is independent.'
                 )),
         },
         "workspace_root": {"type": "string", "description": "Parent-readable existing start folder (default parent's), including Git subdirectories for native readers. self_worktree copies a Git worktree root. external_workspace accepts either root or both equal. For genesis, omit workspace_root. No access grant."},
@@ -171,23 +170,23 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "max_children": {"type": "integer", "default": 0, "description": "Optional cap on how many direct children this child may have admitted in its whole lifetime, finished ones included; a start past it is refused (0 = inherit your cap; never above it)."},
         "requested_depth": {
             "type": "integer", "default": 0,
-            "description": "Intended absolute nesting depth from root=0 (children=1, grandchildren=2, great-grandchildren=3). Recorded as your request and reported as requested/permitted/achieved on the root result; never changes configured caps. 0/omitted means no request.",
+            "description": "Intended absolute nesting depth from root=0 (child=1, grandchild=2, great-grandchild=3). Recorded as your request; never changes configured caps. Root reports requested/permitted/achieved. 0/omitted: no request.",
         },
         "required_capabilities": {
             "type": "array",
             "items": {"type": "string", "enum": list(SUBAGENT_CAPABILITIES)},
-            "description": "Required capabilities (e.g. shell/vcs/write/service), reconciled with the selected profile before spawning. Use this enum, not prose.",
+            "description": "Required capabilities (e.g. shell/write); select by enum, not prose. Checked against the selected profile before spawning.",
         },
         "effort": {
             "type": "string", "enum": ["auto", *EFFORT_SCALE], "default": "auto",
             # `auto` is the provider-safe spelling of omission (a strict schema may fill it).
             "description": (
-                "This child's reasoning effort: auto/omitted = the level I work at, clamped into its "
-                "helper bounds. A level in the model name always holds; otherwise in Cyber Pro my request is applied "
-                "as asked; otherwise a row my human pinned keeps its level; otherwise a request beyond the bounds "
-                "runs at the nearest bound. The result says so. For a session row this is the delegated run's level."
+                "Model-named effort wins. Otherwise Cyber Pro applies an explicit request as asked; other modes honor the "
+                "owner pin or clamp to helper bounds. auto/omitted keeps the pin or inherits my working level within bounds. "
+                "The receipt says so; for sessions this is the delegated run's effort."
             ),
         },
+        "persistent": persistent_parameter(),
         "deadline_at": {
             "type": "string",
             "description": "ISO-8601 UTC instant after which this child's work is no longer useful. NARROWING ONLY: the earlier of this and the parent's deadline wins; omission inherits the parent's.",
@@ -196,10 +195,9 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "Concrete, checkable 'done' claims for this child as plain strings. Become contract "
-                "acceptance_claims, ids claim_1..N in list order; verify_and_record links receipts by "
-                "criterion_id for per-claim support at absorption. Parent claims are NEVER inherited. "
-                "Omit unless you can state real checks; omitted/empty/blank means no claims."
+                "Concrete, checkable done claims (plain strings), stored as contract acceptance_claims with IDs claim_1..N in list order. "
+                "verify_and_record links receipts by criterion_id for per-claim support at absorption. "
+                "Parent claims are NEVER inherited. Omitted/empty/blank means no claims."
             ),
         },
         "route_options": {
@@ -367,6 +365,9 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
         item.strip() for item in (params.get("acceptance_claims") or []) if isinstance(item, str) and item.strip()
     ]
     requested_effort = requested_child_effort(params.get("effort"), "schedule_subagent")[0]
+    persistent, refusal = scheduled_intent(ctx, params.get("persistent"), requested_effort, params.get("mode"))
+    if refusal:
+        return {}, refusal
     directory_options = {}  # the folder fields' own values passed the shape pass
     if "directory_strategy" in params:
         directory_options["directory_strategy"] = params["directory_strategy"]
@@ -475,7 +476,7 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
         **({"named_note_selection": selections["named_note_selection"]} if "named_note_selection" in selections else {}),
         **({"route_options": selections["route_options"]} if "route_options" in selections else {}),
         **input_source_fields,
-        **directory_options,
+        **directory_options, **persistent,
     }, ""
 
 

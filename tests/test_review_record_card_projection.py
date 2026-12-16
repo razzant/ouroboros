@@ -235,7 +235,7 @@ def test_pool_facts_reach_the_card_in_words_while_an_older_record_projects_as_be
 
 @pytest.mark.parametrize("surface", ["change", "plan"])
 @pytest.mark.parametrize("price", ["exact", "partial", "unpriced", "included", "unbooked", "unfinished", "invalid",
-                                  "estimated", "unknown-positive", "invalid-zero", "no-placeholder"])
+                                  "estimated", "unknown-positive", "invalid-zero", "no-placeholder", "cash", "paid_credits"])
 def test_mixed_review_card_separates_observed_session_cash_from_its_route(surface, price):
     from ouroboros.plan_intention_ledger import _ledger_seat
     from ouroboros.review_execution import ReviewRouteKind
@@ -259,6 +259,9 @@ def test_mixed_review_card_separates_observed_session_cash_from_its_route(surfac
         bill = {"cashKnowledge": "estimated" if price == "estimated" else "exact",
                 "cashUsd": -0.37 if price == "invalid" else 0.37}
     attempt = {"attemptId": "a01", "usageCost": bill}
+    if price in {"included", "cash", "paid_credits"}:
+        attempt["processingCostBasis"] = {"kind": price}
+        bill["unknownUsd"] = 0 if price == "paid_credits" else 0.89
     if price in {"exact", "partial", "unpriced", "estimated"}:
         attempt["creditAdmissions"] = [admission]
     session_usage = session_usage_chain("run-observed", requested_route="codex=selected",
@@ -269,7 +272,7 @@ def test_mixed_review_card_separates_observed_session_cash_from_its_route(surfac
         previous=[], ledger_recorded=price != "unbooked")
     kind, cash = {"exact": ("measured", .37), "included": ("subscription", None),
                   "no-placeholder": ("subscription", None)}.get(price, ("unknown", None))
-    if price in {"included", "unpriced"}:
+    if price in {"included", "unpriced", "cash", "paid_credits"}:
         assert session_usage["cost_disclosed_usd"] is None and not session_usage["cost_final"]
     seats = [(session, session_usage), (api, {"cost": 0.42, "cost_final": True, "provider": "openrouter"})]
     panel_facts = {"pool": ["seat", "api"], "seats": 2, "strictness": "advisory"}

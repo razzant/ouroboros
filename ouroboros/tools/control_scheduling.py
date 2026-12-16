@@ -34,6 +34,7 @@ from ouroboros.contracts.task_contract import (
     effective_acceptance_claims,
     normalize_allowed_resources,
 )
+from ouroboros.delegate_shared import refusal_host_code
 from ouroboros.headless import prepare_task_drive, task_state_dir
 from ouroboros.owner_words import governing_words_for_schedule
 from ouroboros.subagent_history import snapshot_handle
@@ -301,7 +302,7 @@ def _finalize_schedule_emission(ctx: ToolContext, emission: Dict[str, Any]) -> s
         f"Subagent request queued {task_ids[0]}: {objective} "
         f"(subagent_id={selected_name}, route={route_kind}, {commitment})"
         f"{worker_note}{pool_note}{legacy_note}\n{render(build(facts))}"
-        f"{_effort_request_note(configured, str(emission.get('requested_effort') or ''), getattr(ctx, 'task_metadata', None))}"
+        f"{_effort_request_note(configured, str(emission.get('requested_effort') or ''), getattr(ctx, 'task_metadata', None), emission.get('persistent'))}"
         f"{ro_note}"
         f"{emission.get('held_note') or ''}"
         + "".join(f"\n{note}" for note in emission.get("knowledge_notes_feedback") or ())
@@ -385,10 +386,16 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
     return facts
 
 
-def _effort_request_note(configured: Dict[str, Any], requested: str, task_metadata: Any = None) -> str:
+def _effort_request_note(configured: Dict[str, Any], requested: str, task_metadata: Any = None,
+                         persistent: Any = None) -> str:
     """What the parent can be told about its effort request BEFORE dispatch decides: the
     request itself and, when the selected row is pinned or model-named, that outside Cyber
-    Pro the row's level stands (the dispatched level reaches the parent in the outcome)."""
+    Pro the row's level stands (the dispatched level reaches the parent in the outcome).
+    For Persistent, state which runs carry the choice in place of an effort level."""
+    if persistent is not None:
+        return ("\neffort: Persistent, as my human's words chose: this work order's first assignment run and its "
+                "continuations run in that mode, or not at all where the engine cannot serve it; later fresh starts "
+                "run at ordinary effort and say so")
     if not requested:
         return ""
     from ouroboros.route_spec import RouteSpec, model_named_effort
@@ -903,18 +910,23 @@ def _route_refusal(fields: Dict[str, Any], route: Dict[str, Any], access: str | 
 
 
 def _apply_route_checks(ctx: ToolContext, fields: Dict[str, Any], configured_subagent: Dict[str, Any]):
-    """Check route compatibility and optional ``route_options``; returns ``(route, configured, refusal, reason)``."""
+    """Check the selected row and caller options; return any refusal with its domain reason and host class."""
+    from ouroboros.persistent_reasoning import scheduled_row_refusal
+
     route = configured_subagent.get("route") if isinstance(configured_subagent.get("route"), dict) else {}
+    route_refusal, route_reason = scheduled_row_refusal(fields, configured_subagent)
+    if route_refusal:
+        return route, configured_subagent, route_refusal, route_reason, refusal_host_code(route_reason)
     route_refusal, route_reason = _route_refusal(fields, route, configured_subagent.get("access"))
     if route_refusal:
-        return route, configured_subagent, route_refusal, route_reason
+        return route, configured_subagent, route_refusal, route_reason, "TOOL_ARG_ERROR"
     if "route_options" in fields:
         from ouroboros.tools.control_route_options import attach_subagent_route_options
 
         configured_subagent, ro_err = attach_subagent_route_options(ctx, fields, route, configured_subagent)
         if ro_err:
-            return route, configured_subagent, ro_err, "invalid_route_options"
-    return route, configured_subagent, "", ""
+            return route, configured_subagent, ro_err, "invalid_route_options", "TOOL_ARG_ERROR"
+    return route, configured_subagent, "", "", ""
 
 
 def _story_floor_intent(ctx: ToolContext, fields: Dict[str, Any], *, session: bool) -> Dict[str, Any]:
@@ -1006,9 +1018,9 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
             configured_subagent = {**configured_subagent, "work_effort": level}
     except SubagentSelectionError as exc:
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", f"⚠️ {exc.code}: {exc.detail}", reason=exc.code)
-    route, configured_subagent, route_refusal, route_reason = _apply_route_checks(ctx, fields, configured_subagent)
+    route, configured_subagent, route_refusal, route_reason, route_code = _apply_route_checks(ctx, fields, configured_subagent)
     if route_refusal:
-        return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", route_refusal, reason=route_reason)
+        return _publish_scheduling_refusal(ctx, "error", route_code, route_refusal, reason=route_reason)
     requested_model_lane = "auto"  # bounded historical projection only
     requested_executor = "harness" if route.get("kind") == "agent_session" else "native"
     current_depth, depth_error = _context_task_depth(ctx)
@@ -1146,7 +1158,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         "parent_cognitive_route": parent_cognitive_route,
         **{key: fields[key] for key in ("directory_strategy", "scope_paths", "delegated_mode", "workspace",
                                         "attachment_paths", "attachment_import", "document_import_intent",
-                                        "prepared_input_files", "memory_view", "knowledge_notes") if key in fields},
+                                        "prepared_input_files", "memory_view", "knowledge_notes", "persistent") if key in fields},
         **_story_floor_intent(ctx, fields, session=requested_executor == "harness"),
         **({ORIGINAL_INPUTS_FACT: True} if fields.get("prepared_input_files") else {}),
         "resource_intent": resource_intent,

@@ -1198,6 +1198,104 @@ def test_login_create_passes_only_marked_daemon_create_verdicts_through(monkeypa
     assert b"http_400" in answer.body
 
 
+def test_untyped_create_conflict_names_the_one_current_login_of_that_harness(monkeypatch):
+    """#5499: an untyped setup-create 409 reads the harness's active logins once
+    from the same daemon and adds ``context.active_login`` only for exactly one
+    job inside the wire contract. Status, code and sentence stay as received;
+    the sentence is never parsed (its own id below is not the job reported)."""
+    import asyncio
+
+    from starlette.requests import Request
+
+    from ouroboros.gateway.claudexor_accounts import api_claudexor_login
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    said = ('another codex login job is active (setup-other-1, default store); '
+            'finish or cancel it before starting another')
+    live = {"jobId": "setup-mfk2a-1a2b3c4d", "harness": "codex", "action": "login",
+            "transport": "daemon", "profileId": None, "state": "waiting_for_input",
+            "phase": "awaiting_user"}
+    state = {"exc": None, "profile_exc": None, "jobs": [live], "reads": []}
+
+    class _Gateway:
+        def agent_capabilities(self):
+            return {"harnesses": [{"id": "codex", "setupLogin": {"mode": "in_app"}}]}
+
+        def create_credential_profile(self, harness, profile_id):
+            if state["profile_exc"]:
+                raise state["profile_exc"]
+            return {}
+
+        def credential_profiles(self):
+            return {"profiles": []}
+
+        def setup_job_create(self, request_body):
+            raise state["exc"]
+
+        def active_login_jobs(self, harness, *, limit):
+            state["reads"].append((harness, limit))
+            if isinstance(state["jobs"], Exception):
+                raise state["jobs"]
+            return {"jobs": state["jobs"]}
+
+    class _GatewayCtx:
+        def __enter__(self):
+            return _Gateway()
+
+        def __exit__(self, *exc_info):
+            return False
+
+    monkeypatch.setattr("ouroboros.claudexor_daemon.ensure_owned_gateway", lambda: _GatewayCtx())
+    monkeypatch.setattr("ouroboros.gateway.claudexor_accounts._account_changed", lambda *_a, **_k: None)
+
+    def call(code="internal_error", status=409):
+        state["exc"] = ClaudexorUnavailable(code, said, status_code=status)
+        state["reads"].clear()
+        payload = json.dumps({"harness": "codex", "profile_id": "codex-default"}).encode()
+
+        async def receive():
+            return {"type": "http.request", "body": payload, "more_body": False}
+
+        async def run():
+            return await api_claudexor_login(Request({
+                "type": "http", "method": "POST", "path": "/api/claudexor/login",
+                "headers": [(b"content-type", b"application/json")], "query_string": b""}, receive))
+
+        answer = asyncio.run(run())
+        return answer.status_code, json.loads(answer.body), list(state["reads"])
+
+    for code in ("internal_error", "http_409"):
+        assert call(code) == (409, {"error": said, "code": code, "context": {"active_login": {
+            "job_id": "setup-mfk2a-1a2b3c4d", "profile_id": None,
+            "transport": "daemon", "state": "waiting_for_input"}}}, [("codex", 2)])
+    # A bound profile is the registry's own id, verbatim: a hand-written row need not be a new-account slug.
+    state["jobs"] = [dict(live, profileId="Work.1", transport="client_pty", state="queued")]
+    assert call()[1]["context"]["active_login"] == {
+        "job_id": "setup-mfk2a-1a2b3c4d", "profile_id": "Work.1", "transport": "client_pty", "state": "queued"}
+    state["jobs"] = [{key: value for key, value in live.items() if key != "transport"}]
+    assert call()[1]["context"]["active_login"]["transport"] == "daemon", "omitted is the engine default"
+
+    # Nothing is offered unless exactly one job reads back inside the wire contract;
+    # an unanswered optional read leaves the refusal exactly as received.
+    plain = (409, {"error": said, "code": "internal_error"})
+    for jobs in ([], [live, dict(live, jobId="setup-second")], None, ["setup-x"],
+                 ClaudexorUnavailable("http_404", "no such route", status_code=404),
+                 ClaudexorUnavailable("daemon_unreachable", "connect refused"),
+                 [dict(live, harness="claude")], [dict(live, action="install")],
+                 [dict(live, state="succeeded")], [dict(live, transport="terminal")],
+                 [dict(live, jobId="../setup")], [dict(live, jobId="")], [dict(live, jobId=7)],
+                 [dict(live, profileId="")], [dict(live, profileId=5)], [dict(live, profileId="a\nb")]):
+        state["jobs"] = jobs
+        assert call()[:2] == plain, jobs
+
+    # A typed conflict, a 400 and a profile-registration conflict never read the list.
+    state["jobs"] = [live]
+    assert call("terminal_transport_unavailable")[2] == []
+    assert call("http_400", status=400)[2] == []
+    state["profile_exc"] = ClaudexorUnavailable("internal_error", "conflict", status_code=409)
+    assert call() == (409, {"error": "conflict", "code": "internal_error"}, [])
+
+
 def test_profile_create_problem_surfaces_typed_and_starts_no_setup(monkeypatch):
     """A non-duplicate profile-registration verdict keeps status, code and
     action at the browser boundary; it never falls through to setup create."""
@@ -2172,12 +2270,16 @@ def test_gateway_setup_job_operations_use_the_exact_daemon_routes():
     assert gateway.setup_job_call("j1", "cancel")["id"] == "j1"
     assert gateway.setup_job_call("j1", "input", value=" code ")["id"] == "j1"
     assert gateway.setup_job_call("j1", "reconcile")["id"] == "j1"
+    assert gateway.active_login_jobs("codex")["id"] == "j1"
     assert calls == [
         ("GET", "/v2/setup/jobs/j1/snapshot", None),
         ("POST", "/v2/setup/jobs/j1/cancel", None),
         ("POST", "/v2/setup/jobs/j1/input", {"value": " code "}),
         ("POST", "/v2/setup/jobs/j1/reconcile", None),
+        ("GET", "/v2/setup/jobs?harness=codex&action=login&active=true&limit=2", None),
     ]
+    with pytest.raises(ValueError):
+        gateway.setup_job_call("j1", "delete")
 
 
 @pytest.mark.parametrize(("status", "op"), [(404, "snapshot"), (404, "reconcile"), (410, "cancel")])

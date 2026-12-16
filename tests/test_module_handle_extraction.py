@@ -99,10 +99,10 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     # tree did not bear it out, so the three invariants below were not running on
     # them. Sets are the tool-derived exact read sets on these bytes.
     "supervisor/queue_snapshot.py": ("supervisor/queue.py", "_queue", frozenset({
-        "BUDGET_ROOT_FENCES", "DRIVE_ROOT", "PENDING", "PRIOR_DIRECT_ROOTS",
+        "BUDGET_ROOT_FENCES", "DRIVE_ROOT", "INITIALIZED", "PENDING", "PRIOR_DIRECT_ROOTS",
         "QUEUE_PUBLICATION", "QUEUE_SEQ_COUNTER_REF", "QUEUE_SNAPSHOT_PATH", "RUNNING", "_queue_lock",
         "append_jsonl", "enqueue_task", "parse_iso_to_ts",
-        "persist_queue_snapshot", "restore_invalid_depth_admission", "sort_pending",
+        "restore_invalid_depth_admission", "sort_pending",
     })),
     # L5 (server-saturation sprint): publication left the restore leaf for its own owner; the
     # capture reads the live maps and the publication record through the same handle.
@@ -275,12 +275,9 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     # control_subagent_spec/control_task_results leaves carry no handle reads
     # and stay off this table (D08 control-leaf precedent).
     "ouroboros/delegate_custody_reconcile.py": ("ouroboros/delegate_custody.py", "_custody", frozenset({
-        "CANCEL_CONFIRMED", "RECONCILED", "RunCustody", "START_FAILED", "_reconcile_one", "admitted_store_id",
-        "cancel_and_verify", "close_absent_run", "daemon_says_absent", "emit",
-        "is_terminal", "names_another_run", "output_disposition", "pending_invocations",
-        "record_containment_fault", "record_settled_unread",
-        "retire_settled_registrations", "review_owned_source",
-        "settle_run", "summary_of",
+        "CANCEL_REJECTED_RUN_STILL_LIVE", "RECONCILED", "RunCustody", "START_FAILED", "_reconcile_one",
+        "admitted_store_id", "emit", "output_disposition", "pending_invocations", "record_settled_unread",
+        "retire_settled_registrations", "review_owned_source", "settle_run",
     })),
     "ouroboros/tools/delegate_payload_patch.py": ("ouroboros/tools/delegate_integration.py", "_di", frozenset({
         "_rebind_payload_reference", "_resolved", "payload_content_hash",

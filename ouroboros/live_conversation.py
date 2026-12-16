@@ -15,8 +15,9 @@ import queue
 import threading
 import time
 import weakref
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import replace
+from functools import partial
 
 from ouroboros import live_context_view
 from ouroboros.contracts.live_conversation import LiveConfig, LiveOptions
@@ -145,6 +146,8 @@ class LiveConversationTurn(RealtimeTurn):
                         actor._accepting_owner_messages = False
 
         async def owned():
+            from ouroboros.live_connections import OpeningEnded
+
             work = _LoopWork()
             work.task = asyncio.current_task()
             with extension_work_scope(self.feature, work):
@@ -167,7 +170,10 @@ class LiveConversationTurn(RealtimeTurn):
                         current_config = self.config  # failed reads preserve the admitted snapshot
                     if isinstance(current_config, LiveConfig) and not current_config.enabled:
                         raise RealtimeSetupError("calls_disabled", "Calls (beta) are off.")
-                    await host.check()
+                    try:
+                        await host.check_opening()
+                    except OpeningEnded:
+                        return
                     runner = asyncio.create_task(self.feature["handler"](host))
                     children.append(runner)
                     controls = asyncio.create_task(host.watch_controls())
@@ -255,7 +261,7 @@ class LiveConversationTurn(RealtimeTurn):
             finally:
                 with self._lock:
                     self._closed = True
-                opened = host is not None and host._session_opened
+                opened = host is not None and (host._session_opened or 'session_open_at' in host.timing)
                 try:  # an End before any session opened has no transcript: every sheet reads it as unstarted
                     close_hub(self.spec.call_id, reason, detail=CALL_ENDED_UNSTARTED if reason == "finished" and not opened
                               else detail, **({"action": "settings"} if notice else {}))
@@ -420,7 +426,7 @@ class ConversationHost:
         self._connection_sequence = 0
         self._connection_tasks = []
         self._connection_view = None
-        self._prepared_successor = None
+        self._prepared_successor = self._serving_lease = None
         # History (rows, schemas) is locked briefly; effects queue on their own lane, taken first.
         self._tools_lock, self._effect_lock = asyncio.Lock(), asyncio.Lock()
         self._rows_lock, self._checkpoint_lock = asyncio.Lock(), threading.Lock()  # the latter shared by views
@@ -559,53 +565,105 @@ class ConversationHost:
             usage={"connected_seconds": counts["connected_seconds"]}, raw_usage=raw_usage,
             watermark=self._meter_watermark)
 
+    def require_opening(self):
+        from ouroboros.live_connections import OpeningEnded
+
+        try:
+            self._require_live_authority()
+        except OSError as exc:
+            raise RealtimeSetupError('accounting_unavailable', 'Could not record call spending.') from exc
+        if self.hub.opening_ended:
+            raise OpeningEnded()
+
+    def _require_live_authority(self):
+        if self._end_reason is not None:
+            raise RealtimeControl(*self._end_reason)
+        if self._connection_ledger.failure is not None:
+            raise self._connection_ledger.failure  # failed connected-time accounting ends the call
+
+    async def check_opening(self, wait=None):
+        from ouroboros.live_connections import OPENING_CHECK
+
+        token = OPENING_CHECK.set((self, wait))
+        try:
+            await self.check()  # the admitted port's check keeps its no-argument protocol
+        finally:
+            OPENING_CHECK.reset(token)
+
     async def check(self):
+        from ouroboros.live_connections import OPENING_CHECK
+
+        opening = OPENING_CHECK.get()
+        await self._check_authority(opening=opening if opening is not None and opening[0] is self else None)
+
+    async def _check_authority(self, *, opening=None, incumbent_expiry=None):
         from ouroboros.live_usage import check_live_budget
         from ouroboros.store import StoreBusy, acquisition_budget
+        from ouroboros.store_access import inspect_published_usage, published_transactions
         from ouroboros.usage_accounting import BudgetExceeded, UsageLockUnavailable
 
         waiter = self.ctx.model_wait_context
         if waiter is None:
             raise RealtimeSetupError("host_control", "call has no ordinary model-wait owner")
+        wait = opening[1] if opening is not None else None
+        local = self.require_opening if opening is not None or incumbent_expiry is not None else self._require_live_authority
 
         def probe():
-            gap = None
+            local()
+            control_gap = money_gap = None
             try:
                 reason = waiter.control_reason(strict_current=True)
                 if reason:
                     raise RealtimeControl(reason, "ordinary task control ended the call")
             except StoreBusy as exc:
-                if exc.reason != "contention":
+                if exc.reason != "contention" or getattr(exc, "rollback_confirmed", None) is False:
                     raise
-                gap = exc
+                control_gap = exc
+            except OSError as exc:
+                if opening is None and incumbent_expiry is None:
+                    raise
+                raise RealtimeSetupError('host_control', 'Could not read call controls.') from exc
             # Check money even when the control read has a transient gap. Neither
             # unreadable authority admits an effect; the asynchronous owner waits.
-            with acquisition_budget(0):
-                check_live_budget(engine=self.turn.route.accounting_provider, model=self.turn.model,
-                                  task_id=self.ctx.task_id, drive_root=self.ctx.drive_root)
-            if gap is not None:
-                raise gap
+            try:
+                inspect = incumbent_expiry is not None or wait is not None and wait.successor
+                with acquisition_budget(0), (inspect_published_usage() if inspect else nullcontext()), (
+                        published_transactions() if inspect else nullcontext()):
+                    check_live_budget(engine=self.turn.route.accounting_provider, model=self.turn.model,
+                                      task_id=self.ctx.task_id, drive_root=self.ctx.drive_root)
+            except (StoreBusy, UsageLockUnavailable) as exc:
+                # A binding lookup in current.sqlite belongs to money here, not to the strict controls above.
+                # The store names contention; an errno alone cannot distinguish a Windows name release from denial.
+                if exc.reason != "contention" or getattr(exc, "rollback_confirmed", None) is not True:
+                    raise
+                if wait is not None:
+                    wait.contended(waiter)  # resolves the setting off the media loop, once per unsent replacement
+                money_gap = exc
+            except OSError as exc:
+                if opening is None and incumbent_expiry is None:
+                    raise
+                raise RealtimeSetupError('accounting_unavailable', 'Could not read call spending.') from exc
+            return control_gap, money_gap
 
         while True:
-            if self._end_reason is not None:
-                raise RealtimeControl(*self._end_reason)
-            if self._connection_ledger.failure is not None:  # connected time that could not be recorded ends the call
-                raise self._connection_ledger.failure
+            local()
             reading = asyncio.create_task(asyncio.to_thread(probe))
             try:
-                await asyncio.shield(reading)
-                return
+                control_gap, money_gap = await asyncio.shield(reading)
             except asyncio.CancelledError:
                 with suppress(Exception):  # cancellation still owns this completed read, never a new effect
                     await joined(reading)
                 raise
-            except (StoreBusy, UsageLockUnavailable) as exc:
-                if exc.reason != "contention" or (isinstance(exc, UsageLockUnavailable)
-                                                  and not getattr(exc, "rollback_confirmed", False)):
-                    raise
-                await asyncio.sleep(.05)
             except BudgetExceeded as exc:
                 raise RealtimeControl("budget_exhausted", "The shared spending limit has been reached.") from exc
+            local()
+            if wait is not None:
+                wait.check_time()  # even a clean result cannot admit a successor after its window
+            if money_gap is not None and incumbent_expiry is not None:
+                raise incumbent_expiry from money_gap  # do not buy or reuse an allowance for the incumbent
+            if control_gap is None and money_gap is None:
+                return
+            await asyncio.sleep(.05)
 
     async def watch_controls(self):
         while True:
@@ -635,23 +693,39 @@ class ConversationHost:
         from ouroboros.live_context_view import fallback_call_tool_results
         return await asyncio.to_thread(fallback_call_tool_results, self, rows, schemas)
 
+    def opening_attempt(self):
+        from ouroboros.live_connections import OpeningBudgetWait
+
+        return partial(OpeningBudgetWait(successor=self._session_opened).run, self)
+
     async def prepare_session(self, options: LiveOptions):
         """Open a silent successor from a private ordinary fit; adoption stays explicit."""
-        from ouroboros.live_connections import PreparedConnection
+        from ouroboros.live_connections import OpeningBudgetExpired, OpeningEnded, PreparedConnection
         lease = PreparedConnection(self, options, ahead=True)
         try:
             if await asyncio.shield(lease.ready) is None:
                 return None  # an older provider cannot silently catch up history
             self._prepared_successor = lease
             return lease
+        except OpeningBudgetExpired as exc:
+            await lease.retire()
+            incumbent = self._serving_lease
+            if incumbent is not None:
+                try:
+                    await self._check_authority(incumbent_expiry=exc)
+                except OpeningEnded:
+                    return None
+                exc.incumbent_checked = self._serving_lease is incumbent
+            raise
         except BaseException:
-            await lease.close()
+            await lease.retire()
             raise
 
     async def session(self, consume, options: LiveOptions):
-        from ouroboros.live_connections import PreparedConnection
+        from ouroboros.live_connections import OpeningBudgetWait, PreparedConnection
+        wait = OpeningBudgetWait.for_open(self)
         while True:
-            lease = PreparedConnection(self, options)
+            lease = PreparedConnection(self, options, budget_wait=wait)
             try:
                 result = await lease.run(consume)
                 if result or self._prepared_successor is None:
@@ -660,12 +734,11 @@ class ConversationHost:
             except RealtimeSetupError as exc:
                 await lease.close()
                 view = getattr(lease, "view", None)
-                # A spent native handle cannot be opened twice: the caller continues fresh.
                 if exc.code != "prepared_stale" or options.resume_handle or view is not None and self._connection_view is view:
                     raise
                 # History changed while this connection opened (a finished tool batch): fit it again.
             except BaseException:
-                await lease.close()
+                await lease.retire()
                 raise
 
     def _response_args(self, response_id):

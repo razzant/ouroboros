@@ -194,7 +194,8 @@ def test_continued_review_card_shows_partial_wave_total(direct_server_with_data,
                 total = detail.locator('dt:text-is("Wave total") + dd')
                 api.expect(total).to_have_text("$0.42 in known charges · 1 seat cost unknown")
                 api.expect(detail.locator('dt:text-is("Reviewer astra") + dd')).to_contain_text("counted · $0.42 ·")
-                total.scroll_into_view_if_needed()
+                detail.scroll_into_view_if_needed()
+                _show_review_cost_for_frame(total)
                 api.expect(total).to_be_in_viewport(ratio=1)
                 for element in (page.locator("#chat-messages"), detail, total):
                     _assert_contained(page, element, viewport["width"])

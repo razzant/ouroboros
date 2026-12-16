@@ -14,6 +14,7 @@ terminal ``delegate_wait`` payload). No call rebuilds the full receipt later, so
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any, Dict, List, Mapping, NamedTuple, Optional
 
 REQUESTED, PREPARED, OBSERVED = "requested", "prepared", "observed"
@@ -178,13 +179,28 @@ def service_gap_fact(recorded: Any) -> Dict[str, str]:
     return {"service_gap": gap} if gap else {}
 
 
+def _ordinary_replacement(row: Mapping[str, Any]) -> Dict[str, Any]:
+    return {"persistent_replacement": True} if row.get("persistent_replacement") is True else {}
+
+
+def recorded_start_metadata(row: Any) -> Dict[str, Any]:
+    """Compact facts for local handles and saved receipts, without the request body or a claim of execution."""
+    if not isinstance(row, Mapping):
+        return {}
+    mode = row.get("persistent")
+    reasoning = ({"persistent": deepcopy(dict(mode))} if isinstance(mode, Mapping) and mode.get("submitted") == "persistent"
+                 else _ordinary_replacement(row))
+    return {**service_gap_fact(row), **reasoning}
+
+
 def recorded_beside(row: Any) -> Dict[str, Any]:
     """What a start records beside its request for every receipt of it, read from ROW, its own facts or its start record:
-    ``named_notes`` (the knowledge notes it sent or could not read) and ``service_gap`` (the bare code of its failed
-    preparation, never the detail, which may name paths). A row that holds neither, an older one included, adds nothing."""
+    named notes sent or unread, the bare code of a failed preparation (no paths), and the ordinary replacement
+    of a scheduled Persistent start. Older rows that hold none add nothing."""
     row = row if isinstance(row, Mapping) else {}
     named = row.get("named_notes")
-    return {**({"named_notes": named} if isinstance(named, Mapping) and named else {}), **service_gap_fact(row)}
+    return {**({"named_notes": named} if isinstance(named, Mapping) and named else {}),
+            **service_gap_fact(row), **_ordinary_replacement(row)}
 
 
 def _notes_text(named: Mapping[str, Any]) -> tuple:
@@ -283,7 +299,8 @@ def start_facts(request: Mapping[str, Any], lineage: Any = None,
                                             PREPARED, "sent")}
     if lineage:
         facts["lineage"] = lineage
-    for fact, key in (("knowledge_notes", "named_notes"), ("service_gap", "service_gap")):
+    for fact, key in (("knowledge_notes", "named_notes"), ("service_gap", "service_gap"),
+                      ("persistent_replacement", "persistent_replacement")):
         if (beside or {}).get(key):
             facts[fact] = beside[key]
     return facts
@@ -327,8 +344,8 @@ def task_result_line(data: Mapping[str, Any]) -> str:
 def run_result_line(ctx: Any, entry: Any, access_evidence: Optional[Mapping[str, Any]], *,
                     looked_up: bool = True) -> str:
     """The repeat on a finished run's terminal ``delegate_wait`` payload, from that run's custody rows: the applied
-    access against what THIS run's own recorded request asked, copies outside its folder, what its start recorded
-    beside its request as missing (``recorded_beside``), and my human's later words whose last outcome is not
+    access against what THIS run's own recorded request asked, copies outside its folder, preparation gaps and
+    ordinary replacement (``recorded_beside``), and my human's later words whose last outcome is not
     ``delivered`` (``accepted`` is taken by the engine, not read): a row's last frame, the one that completes it with
     the source its words reply to included, so a source that followed only ``accepted``, or not at all
     (``_frame_outcome``), is not read as delivered.
@@ -356,6 +373,10 @@ def run_result_line(ctx: Any, entry: Any, access_evidence: Optional[Mapping[str,
         differences.append(_outside(outside, past=True))
     beside = recorded_beside(getattr(entry, "request_event", None))
     differences += service_gaps(beside.get("service_gap")) + note_gaps(beside.get("named_notes"))
+    if beside.get("persistent_replacement"):
+        from ouroboros.persistent_reasoning import replacement_note
+
+        differences.append(f"{replacement_note({'applied': getattr(entry, 'effort', '')})} [{PREPARED}]")
     try:
         from ouroboros.delegate_message_store import placed_words
 

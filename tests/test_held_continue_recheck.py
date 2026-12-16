@@ -172,7 +172,7 @@ def test_concurrent_passes_and_a_terminal_reconciliation_select_the_row_once(tmp
 def test_no_writer_hold_schedules_nothing_and_a_newer_hold_is_never_released(tmp_path, monkeypatch):
     from supervisor import continuation_admission as admission
     from supervisor.events_budget import HOLD_OWNER_RESTART, budget_hold_fact
-    from supervisor.restart_retention import hold_for_owner_restart
+    from supervisor.restart_retention import hold_after_stop
 
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
     workers.PENDING.append({"id": "plain", "root_task_id": "plain"})
@@ -188,7 +188,7 @@ def test_no_writer_hold_schedules_nothing_and_a_newer_hold_is_never_released(tmp
     census = [{"kind": "custody_unreadable", "task_id": PRED}]
     _queue, workers, held = _admit_held_behind(tmp_path, monkeypatch, census)
     assert admission.held_continuation_predecessors(workers.PENDING) == [PRED]
-    hold_for_owner_restart(held, tmp_path)
+    hold_after_stop(held, tmp_path, HOLD_OWNER_RESTART)
     assert budget_hold_fact(held)["reason"] == HOLD_OWNER_RESTART
     census.clear()
     assert admission.held_continuation_predecessors(workers.PENDING) == []

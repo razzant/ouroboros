@@ -35,14 +35,17 @@ def test_open_pins_the_reprepared_account_despite_another_settings_edit(host_wor
     check, persist = host.check, observability.persist_physical_candidate
     checks = preparations = 0
     scopes, opened = {}, []
+    rebound_check = False
 
     async def edit_before_open():
-        nonlocal checks
+        nonlocal checks, rebound_check
         checks += 1
         await check()
         if checks == 2:
             settings['OPENAI_API_KEY'] = 'synthetic-second'
             scopes['second'] = host.turn.observation_fingerprint()
+        if preparations == 2 and not opened:
+            rebound_check = True
 
     def edit_while_reprepared(*args, **kwargs):
         nonlocal preparations
@@ -57,6 +60,7 @@ def test_open_pins_the_reprepared_account_despite_another_settings_edit(host_wor
 
     @asynccontextmanager
     async def socket(url, **kwargs):
+        assert opened or rebound_check, 'admission must be read again after the rebound fit and before dispatch'
         expected = 'synthetic-second' if not opened else 'synthetic-third'
         assert kwargs['additional_headers']['Authorization'] == 'Bearer ' + expected
         opened.append(expected)

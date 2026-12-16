@@ -319,6 +319,7 @@ def _request_facts(drive_root: Any, row: Dict[str, Any]) -> Dict[str, Any]:
         **{key: copy.deepcopy(row[key]) for key in ("execution_mode", "effective_access", "thread_id", "authority_ceiling", "promotion",
                                                   "input_files", "named_notes",  # the selected inputs' source map, notes sent
                                                   "service_gap",  # the code of its failed preparation
+                                                  "persistent", "persistent_replacement",  # the original reasoning choice
                                                   "review_prepaid_owner",  # first review START before its paid stamp
                                                   "start_owner_evidence",  # my human's rows its host blocks printed
                                                   "review_subject_restore") if key in row},  # a released review checkout

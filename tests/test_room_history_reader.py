@@ -204,6 +204,7 @@ def test_smart_update_retires_reader_before_checkout_without_fencing_history(
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", root)
     monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)
     monkeypatch.setattr(control, "_quiesce_repo_writers", lambda reason: [])
+    monkeypatch.setattr("supervisor.queue_snapshot.saved_queue_ready", lambda: True)  # no loop in this fixture
     plan = {"available": True, "kind": "conflicting", "base_sha": "before", "target_sha": "after"}
     monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **kwargs: plan)
     monkeypatch.setattr(update_merge, "acquire_update_lock", object)

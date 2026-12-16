@@ -1036,7 +1036,7 @@ def test_local_readiness_across_launcher_and_server_projection(monkeypatch, tmp_
     monkeypatch.setattr(server, "has_startup_ready_provider", capture_readiness)
     monkeypatch.setattr(server, "BOOT", types.SimpleNamespace(reset=lambda: None))
     monkeypatch.setattr(server, "admit_data_root", lambda *_: None)
-    monkeypatch.setattr(server.process_scope, "initialize_installation_scope", lambda *_: None)
+    monkeypatch.setattr(server.server_boot, "prepare_process_scope", lambda *_: None)
     monkeypatch.setattr(server.store_switch, "start", lambda *_a, **_k: None)
     monkeypatch.setattr(server, "bind_body_lifespan", lambda *_a, **_k: None)
     monkeypatch.setattr(server.served_ui, "apply", lambda *_: None)

@@ -306,7 +306,8 @@ def test_continued_review_retains_exact_cash_and_unknown_total(monkeypatch):
     assert seen[1]["cost"] == 0 and seen[1]["cost_final"] is True
 
 
-@pytest.mark.parametrize("prior", ["included", "legacy-included", "unbooked", "unbooked-cash", "unpriced-credit", "unobserved"])
+@pytest.mark.parametrize("prior", ["included", "legacy-included", "unbooked", "unbooked-cash", "unpriced-credit",
+                                   "unobserved", "cash", "paid_credits"])
 def test_continued_review_counts_booked_included_runs_without_hiding_paid_successor(prior):
     from ouroboros.review_records import reported_review_cost
     from ouroboros.review_session_usage import incomplete_review_cash, session_usage_chain
@@ -314,6 +315,9 @@ def test_continued_review_counts_booked_included_runs_without_hiding_paid_succes
     route = {"requested_route": "codex", "observed_attempt": {"harness_id": "codex", "model": "observed"}}
     selection = {"client": "review", "harnessId": "codex", "profileId": "profile", "payerId": "payer"}
     attempt = {"attemptId": "a01", "usageCost": {"cashKnowledge": "unknown", "cashUsd": 0}}
+    if prior in {"included", "cash", "paid_credits"}:
+        attempt["processingCostBasis"] = {"kind": prior}
+        attempt["usageCost"]["unknownUsd"] = 0 if prior == "paid_credits" else 0.89
     if prior == "unpriced-credit":
         attempt["creditAdmissions"] = [selection]
     if prior == "unbooked-cash":
@@ -327,6 +331,7 @@ def test_continued_review_counts_booked_included_runs_without_hiding_paid_succes
                                 attempt_execution=[paid], previous=[first])
     covered = prior in {"included", "legacy-included"}
     assert first["cost"] is None and first["cost_final"] is False
+    assert first["cost_partial"] is not covered
     assert incomplete_review_cash(first) is not covered
     assert chain["cost_disclosed_usd"] == pytest.approx(0.62 if prior == "unbooked-cash" else 0.37)
     assert chain["cost_partial"] is not covered and chain["cost_final"] is covered

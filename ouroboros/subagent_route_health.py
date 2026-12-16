@@ -6,7 +6,7 @@ model family selector is the exception that fails closed: unread is refused.
 """
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Mapping, Optional
 
 if TYPE_CHECKING:
     from ouroboros.subagents import DelegatedRunShape
@@ -27,7 +27,8 @@ def plan_capability(gateway: Any, catalog: dict, entry: dict, *, promotion: bool
 
 def route_health(
     gateway: Any, route_id: str, shape: DelegatedRunShape, *, route_model: str = "",
-    pinned_profile: str = "", for_dispatch: bool = False, ctx: Any = None,
+    pinned_profile: str = "", catalog: Optional[Mapping[str, Any]] = None,
+    for_dispatch: bool = False, ctx: Any = None,
 ) -> tuple[str, str]:
     """Check the requested access/marker shape, not aggregate doctor health.
 
@@ -39,11 +40,13 @@ def route_health(
     stay fail-open. A positive observation never guarantees a later start.
     A ``family/<key>`` model needs the serving engine's declaration
     (``family_admission``) before its quota is read with that model.
+    ``catalog`` is the same gateway's preceding read for this admission, never a retained snapshot.
     """
     from ouroboros.config import CLAUDEXOR_DELEGATED_MARKER_MIN_VERSION
     from ouroboros.gateways.claudexor import engine_at_least
 
-    catalog = gateway.agent_capabilities()
+    if catalog is None:
+        catalog = gateway.agent_capabilities()
     entry = next((row for row in catalog.get("harnesses") or []
                   if isinstance(row, dict) and str(row.get("id") or "") == route_id), None)
     if entry is None:
@@ -120,6 +123,43 @@ def family_refusal_detail(reason: str) -> str:
 def route_refusal_detail(reason: str) -> str:
     """The words of a blocked delegated start: a family refusal names its own cause and next step."""
     return family_refusal_detail(reason) or _ROUTE_BLOCKED
+
+
+def check_start_route(ctx: Any, gateway: Any, route: Any, authority: Any, retry_token: str, beside: Any,
+                      *, actor: Mapping[str, Any], request: Any) -> tuple[Any, Optional[Mapping[str, Any]]]:
+    """Return the refusal or the serving catalog admitted for this single ``delegate_start``.
+
+    A retry keeps its invocation, authority and recorded preparation (``beside``); only a physical replay checks
+    the current route. No catalog is retained between starts.
+    """
+    from ouroboros.delegate_evidence import record_start_blocked
+    from ouroboros.delegate_shared import _fail
+    from ouroboros.delegate_start_claims import PENDING_START_RETRY
+    from ouroboros.helper_receipt import service_gap_fact
+    from ouroboros.persistent_reasoning import start_gate
+    from ouroboros.subagents import resolve_subagent_executor, route_health  # the surface every start and test binds
+    from ouroboros.subscription_census import note_limit_failure
+
+    refusal, catalog = start_gate(ctx, gateway, actor, route, authority, request=request, retry_of=retry_token, beside=beside)
+    if refusal is not None:
+        return refusal, None
+    if catalog is None:
+        catalog = gateway.agent_capabilities()
+    unavailable, reset_at = route_health(gateway, route.route_id, authority, route_model=route.model,
+                                         pinned_profile=route.profile_id, catalog=catalog,
+                                         for_dispatch=not retry_token, ctx=ctx)
+    resolution = resolve_subagent_executor("harness", route=route, unavailable_reason=unavailable, reset_at=reset_at)
+    if not resolution.blocked:
+        return None, catalog
+    record_start_blocked(ctx, str(getattr(ctx, "task_id", "") or ""), resolution.reason)
+    note_limit_failure(resolution.reason)
+    detail = route_refusal_detail(resolution.reason)
+    if retry_token and family_refusal_detail(resolution.reason):  # this call sent nothing; the first may have
+        detail += " The original start stays pending and its outcome unknown; retry_of can look it up again."
+    return _fail("delegate_start", resolution.reason, detail,
+                 executor="blocked", reset_at=resolution.reset_at, route=route.route_id,
+                 **({"pending_invocation_id": retry_token, "retry_hint": PENDING_START_RETRY, **service_gap_fact(beside)}
+                    if retry_token else {"definitely_unrun": True})), None
 
 
 def _exhausted_window(gateway: Any, route_id: str, route_model: str = "",

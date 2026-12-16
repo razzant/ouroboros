@@ -22,7 +22,9 @@ on the publication, outside Q. The tick's own writes leave the supervisor thread
 backlog; the tick reports each completed write failure once, and after ``LOOP_CRASH_LIMIT`` consecutive
 failures answers False until a write lands. While the boot still owes its late decision on saved pause
 envelopes (their index was unreadable), the tick answers None and a barrier False: no publication replaces
-the saved queue before that decision. A process with no live tick publisher (startup, shutdown, tests)
+the saved queue before that decision. A saved queue no restore of this process has decided (unreadable, newer,
+damaged under an Emergency Stop or not yet copied aside, or failing to apply: #5136) is kept the same way, tick
+and barrier answering None. A process with no live tick publisher (startup, shutdown, tests)
 publishes synchronously from every mark. A process-ending door (``pre_restart_exit``; the shutdown kill as
 ``server_shutdown``) publishes embedded rows without the shared table, so an older body restores after a
 rollback; an export in another form never counts as that door's publication.
@@ -40,12 +42,15 @@ import uuid
 from typing import Any, Dict, Optional, Tuple
 
 from ouroboros.contracts.schema_versions import SCHEMA_VERSION_KEY
+from ouroboros.delegate_restart_records import receiver_revoked
 from ouroboros.project_admission import carried_basis
-from ouroboros.queue_observation import POOL_COUNT_KEYS as _POOL_COUNT_KEYS, QUEUE_ALIVE_FRESH_SEC, SHARED_KEY
-from ouroboros.shared_values import TOKEN_PATTERN, token
+from ouroboros.queue_observation import POOL_COUNT_KEYS as _POOL_COUNT_KEYS, QUEUE_ALIVE_FRESH_SEC, SHARED_KEY, shared_value_slots
+from ouroboros.shared_values import TOKEN_PATTERN, token, token_digest
 from ouroboros.subagents import subagent_intent_fields
 from ouroboros.utils import machine_json, read_json_dict, utc_now_iso, write_text_atomic
-from supervisor.queue_snapshot import QUEUE_SNAPSHOT_SCHEMA_VERSION, _PENDING_FIELDS, _keeps_saved_queue, retry_pausing_envelopes
+from supervisor.queue_snapshot import (QUEUE_SNAPSHOT_SCHEMA_VERSION, RESTORE_PUBLICATION, _PENDING_FIELDS,
+                                       _keeps_saved_queue, retry_pausing_envelopes)
+from supervisor.restart_returns import spend_queue_return
 from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
 from supervisor.work_stop_migration import FORMAT_KEY, FORMAT_VERSION
 
@@ -255,8 +260,9 @@ def tick_publisher_started() -> None:
     _PUBLISHER = threading.current_thread()
 
 
-def tick_publisher_alive() -> bool:
-    return _PUBLISHER is not None and _PUBLISHER.is_alive()
+def tick_publisher_alive(publisher: threading.Thread | None = None) -> bool:
+    current = _PUBLISHER
+    return current is not None and (publisher is None or current is publisher) and current.is_alive()
 
 
 def queue_revision() -> int:
@@ -420,6 +426,8 @@ def _publish_now(reason: str) -> Optional[bool]:
         if capture is None:
             return None
         result = _publish(capture)
+        if not result and capture["receiver_revoked"] != receiver_revoked():
+            continue  # Restore changed its grant while this document was materialized; capture the holds
         if result or not capture["forced"] or _STATE["published_seq"] <= capture["seq"]:
             return result
 
@@ -530,11 +538,11 @@ def _census(pool: Optional[Dict[str, Any]] = None) -> str:
 
 
 def _custody_key() -> tuple:
-    """Under Q: what the kept decision depends on (the revision, and whether a restore owns the saved queue)."""
-    from supervisor.queue_snapshot import _RESTORED, _RESTORING
+    """Under Q: what the kept decision depends on (the revision, and whether a restore owns or left the saved queue)."""
+    from supervisor.queue_snapshot import _RESTORE_FAILED, _RESTORED, _RESTORING
 
     key = str(_queue().QUEUE_SNAPSHOT_PATH.absolute())
-    return (_STATE["revision"], key in _RESTORED, _RESTORING.get(key))
+    return (_STATE["revision"], key in _RESTORED, _RESTORING.get(key), _RESTORE_FAILED.get(key))
 
 
 def _kept_by_memo() -> bool:
@@ -612,6 +620,8 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
         "forced": reason in _FORCED_REASONS,
         "pending": pending_rows, "running": running_rows, "park_confirmations": park_confirmations,
         "admission_holds": admission_holds, "park_activity": list(_STATE["park_activity"].values()),
+        "restore_publication": _queue().PRIOR_DIRECT_ROOTS.get(RESTORE_PUBLICATION),
+        "receiver_revoked": receiver_revoked(),
         "acceptance_fences": acceptance_fences, "budget_root_fences": budget_root_fences,
         "pool": pool,
         "restart_intent": agent_restart_snapshot(), "restart_reply": dict(_AGENT_RESTART_REPLY),
@@ -722,21 +732,15 @@ def _share_replicated(payload: Dict[str, Any]) -> str:
     counts: Dict[str, int] = {}  # text -> its places
     places = []  # (container, key, value, text) of every large value, in document order
 
-    def count(container: Dict[str, Any], key: str, value: Any) -> None:
+    for container, key, value in shared_value_slots(payload):
+        if token_digest(value):  # also when the digest matches something this write would share
+            payload[FORMAT_KEY] = 1
+            return machine_json(payload)  # nothing rewritten yet; embedded rows have no reference grammar
         if (text := _large_text(value)) is not None:
             text = kept.setdefault(text, text)
             counts[text] = counts.get(text, 0) + 1
             places.append((container, key, value, text))
 
-    for lane in ("pending", "running"):
-        for row in payload[lane]:
-            task = row["task"]
-            for key, value in task.items():
-                if key == "metadata" and isinstance(value, dict):
-                    for name, item in value.items():
-                        count(value, name, item)
-                else:
-                    count(task, key, value)
     prefix, holes = uuid.uuid4().hex, {}  # placeholder address (this publication's own) -> the text it stands for
 
     def hole(text: str) -> Dict[str, str]:
@@ -836,6 +840,8 @@ def _publish(capture: Dict[str, Any], *, writer: Optional[_TickWriter] = None) -
     """
     documents, encoded = _documents(capture)
     with _PUBLISH_LOCK:
+        if capture["receiver_revoked"] != receiver_revoked():
+            return False  # a captured return cannot be published after revocation
         if _queue().PRIOR_DIRECT_ROOTS.get("retry_pausing_envelopes"):
             return False
         if writer is not None and writer is not _WRITER:
@@ -874,11 +880,14 @@ def _publish(capture: Dict[str, Any], *, writer: Optional[_TickWriter] = None) -
                         write(_DISPATCH_NAME, early, machine_json(early))
                 if _SNAPSHOT_NAME in stale:
                     write(_SNAPSHOT_NAME, documents[_SNAPSHOT_NAME], encoded[_SNAPSHOT_NAME])
+            if capture["receiver_revoked"] != receiver_revoked():
+                raise OSError("Restore revoked the captured returns before queue certification")
             pool = _certified_pool(capture["pool"])
             if changed or _alive_due(capture["heartbeats"], pool):
                 _certify(state, snapshot_generation, capture["heartbeats"], pool)
             if _DISPATCH_NAME in stale and early is not dispatch:
                 write(_DISPATCH_NAME, dispatch, encoded[_DISPATCH_NAME])
+            _complete_restore_publication(_queue(), capture.get("restore_publication"))
             if changed:
                 _queue().QUEUE_PUBLICATION = (_queue().QUEUE_SNAPSHOT_PATH, encoded, snapshot_generation)
             _STATE["park_confirmations"] = capture["revision"], capture["park_confirmations"]
@@ -902,6 +911,20 @@ def _publish(capture: Dict[str, Any], *, writer: Optional[_TickWriter] = None) -
             _STATE["failed_streak"] += 1  # ...and at the loop's limit, on every tick until a write lands
             log.warning("Failed to persist queue snapshot (reason=%s)", capture["reason"], exc_info=True)
             return False
+
+
+def _complete_restore_publication(q, handover) -> None:
+    """Only under the publisher lock after the completed write, never while reading the pause envelopes."""
+    if handover is None or handover is not q.PRIOR_DIRECT_ROOTS.get(RESTORE_PUBLICATION):
+        return
+    from supervisor.direct_roots import release_direct_roots
+
+    transaction, fragment = handover
+    if not spend_queue_return(q.DRIVE_ROOT, transaction, waiting=None):
+        raise OSError("The restored queue was saved; its restart return still awaits acknowledgement")
+    if fragment is not None:
+        release_direct_roots(q.DRIVE_ROOT, fragment)
+    q.PRIOR_DIRECT_ROOTS.pop(RESTORE_PUBLICATION)
 
 
 def _refresh_alive(pool: Dict[str, Any], measured_after: int) -> Optional[bool]:

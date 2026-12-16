@@ -45,6 +45,78 @@ def test_boot_restore_uses_legacy_time_only_without_generation(
     assert [row["id"] for row in queue.PENDING] == (["ordinary"] if restored else [])
 
 
+@pytest.mark.parametrize("damage", ["id", "chat_id", "shared_chat_id"])
+@pytest.mark.parametrize("lane", ["pending", "running"])
+def test_unaddressable_saved_row_cannot_hide_its_pause(tmp_path, monkeypatch, damage, lane):
+    from hashlib import sha256
+
+    from ouroboros import budget_pause, queue_observation, store_hot_facts
+    from supervisor import queue_snapshot
+    from tests._budget_pause_exact_helpers import _install_queue, _parked
+
+    q, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_kw: 5.0)
+    monkeypatch.setattr(queue_snapshot, "_RESTORED", set())
+    monkeypatch.setattr(queue_snapshot, "_RESTORING", {})
+    monkeypatch.setattr(queue_snapshot, "_RESTORE_FAILED", {})
+    monkeypatch.setattr(queue_observation, "_DAMAGE_RECHECK_SEC", 0)
+    tid = "saved-root"
+    task, pause = _parked(tmp_path, monkeypatch, task_id=tid, extra={"_is_direct_chat": True})
+    assert q.persist_queue_snapshot(reason="seed") is True
+    path = q.QUEUE_SNAPSHOT_PATH
+    document = json.loads(path.read_bytes())
+    if lane == "running":
+        document["running"].append(document["pending"].pop())
+    nested = document[lane][0]["task"]
+    assert nested["id"] == tid and nested["chat_id"] == 0
+    if damage == "shared_chat_id":
+        digest = sha256(b"null").hexdigest()
+        document.setdefault("$shared", {})[digest] = None
+        nested["chat_id"] = {"$shared": digest}
+    else:
+        del nested[damage]
+    raw = json.dumps(document).encode()
+    path.write_bytes(raw)
+
+    workers.PENDING.clear()
+    q.init(tmp_path)
+    budget_pause.set_budget_pause(tmp_path, tid, {**pause, "state": "pausing", "park_task": dict(task)})
+    assert store_hot_facts.pausing_envelopes(tmp_path)[tid]["chat_id"] == 0
+    found = queue_observation.read_saved_queue(
+        tmp_path, schema_version=queue_snapshot.QUEUE_SNAPSHOT_SCHEMA_VERSION, with_liveness=False)
+    assert found.status == "ok"  # a retention observation is not an admission decision
+
+    warnings = []
+
+    def waiting(code, detail):
+        assert code == "set_aside", (code, detail)
+        (copy,) = path.parent.glob("queue_snapshot.corrupt-*.json")
+        assert path.read_bytes() == copy.read_bytes() == raw
+        field = "id" if damage == "id" else "chat_id"
+        assert copy.name in detail and f"{lane} row 1 has no task.{field}" in detail
+        warnings.append(code)
+        return True
+
+    assert q.restore_pending_from_snapshot(waiting=waiting) == 1
+    assert warnings == ["set_aside"]
+    assert [(row["id"], row["chat_id"]) for row in workers.PENDING] == [(tid, 0)]
+    assert path.read_bytes() != raw
+    assert q.resume_budget_paused_task(tid)["ok"] is True
+
+
+def test_legacy_running_id_without_envelope_still_names_interruption_custody(roots):
+    root, _repo = roots
+    _interrupted_running_row(root, "legacy-id")
+    path = queue.QUEUE_SNAPSHOT_PATH
+    document = json.loads(path.read_bytes())
+    del document["running"][0]["task"]
+    atomic_write_json(path, document)
+    fenced = []
+    assert queue.restore_pending_from_snapshot(terminalized=fenced) == 0
+    assert fenced == ["legacy-id"]
+    assert not list(path.parent.glob("queue_snapshot.corrupt-*.json"))
+
+
 def test_periodic_reconcile_and_status_keep_legacy_liveness_unknown(roots):
     root, repo = roots
     _started_split_root(root, canonical_status="running")

@@ -262,6 +262,9 @@ def _settled_included_session(usage: dict, summary: dict, attempts: Any) -> bool
     for attempt in attempts:
         if not isinstance(attempt, dict) or attempt.get("creditAdmissions") not in (None, []):
             return False
+        basis = attempt.get("processingCostBasis")
+        if isinstance(basis, dict) and basis.get("kind") in ("cash", "paid_credits"):
+            return False  # a paid service basis keeps the missing amount unknown; it is not a bill
         cash = attempt.get("usageCost")
         if cash is None:
             continue

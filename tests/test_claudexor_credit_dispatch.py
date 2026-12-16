@@ -378,16 +378,27 @@ def test_background_review_applies_its_payers_special_budget_at_wire_handoff(set
         assert row["state"] == "released" and row["category"].endswith("_review") and not row.get("credit_admissions")
 
 
-@pytest.mark.parametrize("case", ["room", "reached", "late-charge", "lost-reply"])
-def test_isolated_review_keeps_its_payers_explicit_planning_stop(live_wait, grants, wire, monkeypatch, case):
+# The $1 explicit planning point is crossed strictly, unlike a producer allowance.
+@pytest.mark.parametrize("charge_when,spent,admits_credits", [
+    pytest.param("before-review", 0.75, True, id="early-below"),
+    pytest.param("before-review", 1.0, True, id="early-equal"),
+    pytest.param("before-review", 1.25, False, id="early-over"),
+    pytest.param("after-freeze", 0.75, True, id="late-below"),
+    pytest.param("after-freeze", 1.0, True, id="late-equal"),
+    pytest.param("after-freeze", 1.25, False, id="late-over"),
+    pytest.param("lost-reply", 0.0, True, id="lost-reply"),
+])
+def test_isolated_review_keeps_its_payers_explicit_planning_stop(
+    live_wait, grants, wire, monkeypatch, charge_when, spent, admits_credits,
+):
     from ouroboros import model_wait
     from ouroboros.loop import _resolve_task_cost_ceiling
     from ouroboros.task_pacing import COST_PLANNING_MARGIN_USD
 
     root, gateway, client, author, _, _ = live_wait
     paid_gate = dispatch.paid_dispatch_allowed
-    control = wire(root, gateway, paid=case in {"room", "lost-reply"})
-    control.lose = case == "lost-reply"
+    control = wire(root, gateway, paid=admits_credits)
+    control.lose = charge_when == "lost-reply"
     if control.lose:
         control.status, control.code = 404, "model_operation_not_found"
     monkeypatch.setattr(dispatch, "paid_dispatch_allowed", paid_gate)
@@ -399,19 +410,21 @@ def test_isolated_review_keeps_its_payers_explicit_planning_stop(live_wait, gran
     write_task_result(root, payer.task_id, "running", root_task_id=payer.root_task_id, task_contract=contract)
     hold = transport._ModelInvocation.hold_row_engine
     frozen = []
+    charge = dict(task_id=payer.task_id, root_task_id=payer.root_task_id, reservation_usd=spent,
+                  cost=spent, cost_final=True)
 
     def while_preparing(invocation):
         hold(invocation)
         waiter = model_wait.current_model_wait()
         assert waiter is not author and waiter.tool_context is None
-        if case == "late-charge" and not frozen:
+        if charge_when == "after-freeze" and not frozen:
             assert _manifest(root, invocation.invocation_id)["creditApproval"] == APPROVAL
             frozen.append(invocation.invocation_id)
-            _settle(root, task_id=payer.task_id, root_task_id=payer.root_task_id, cost=1.0, cost_final=True)
+            _settle(root, **charge)
 
     monkeypatch.setattr(transport._ModelInvocation, "hold_row_engine", while_preparing)
-    if case == "reached":
-        _settle(root, task_id=payer.task_id, root_task_id=payer.root_task_id, cost=1.0, cost_final=True)
+    if charge_when == "before-review":
+        _settle(root, **charge)
     with ua.usage_scope(payer):
         assert _resolve_task_cost_ceiling(ctx, 100).ceiling_usd == 1.0
         result = run_review_request(ReviewRequest(surface="scope_review", task_id=payer.task_id, goal="Check fixture"),
@@ -420,15 +433,25 @@ def test_isolated_review_keeps_its_payers_explicit_planning_stop(live_wait, gran
     [actor] = result.actors
     assert grants[1] and control.paths == ([CREATE, LOOKUP] if control.lose else [CREATE])
     body, key = control.identity
-    assert json.loads(body).get("creditApproval") == (APPROVAL if case in {"room", "lost-reply"} else None)
+    submitted, kept = json.loads(body), _manifest(root, key)
+    if admits_credits:
+        assert submitted["creditApproval"] == kept["creditApproval"] == APPROVAL
+    else:
+        assert "creditApproval" not in submitted and "creditApproval" not in kept
+    assert gateway.creates == [key]
     rows = {row["attempt_id"]: row for row in attempt_rows_in_start_order(root)}
     if control.lose:
         assert not actor.get("raw_text") and rows[key]["state"] == "unresolved" and rows[key].get("cost_usd") is None
     else:
-        assert actor["raw_text"] == "Retained answer"
-    if case == "late-charge":
+        assert actor["raw_text"] == "Retained answer" and rows[key]["state"] == "settled"
+    if charge_when == "after-freeze" and not admits_credits:
         [retired] = frozen
         assert retired != key and rows[retired]["state"] == "released" and retired not in gateway.accepted_operations
+        assert not _manifest(root, retired).get("operation_id") and not rows[retired].get("credit_admissions")
+        assert [attempt for _, attempt in gateway.uploads] == [retired, key]
+    else:
+        assert frozen == ([key] if charge_when == "after-freeze" else [])
+        assert [attempt for _, attempt in gateway.uploads] == [key]
 
 
 @pytest.mark.parametrize("payer_type", ["reached", "disabled", "unavailable", "explicit-member"])

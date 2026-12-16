@@ -21,11 +21,11 @@ from tests.test_review_operation_collection import forbid_effects  # noqa: F401
 
 @pytest.mark.parametrize("preference", ["standard", "fast", "economy"])
 def test_captured_processing_preference_uses_exact_route_capability(preference):
-    gateway = SimpleNamespace(agent_capabilities=lambda: {"harnesses": [
+    catalog = {"harnesses": [
         {"id": "other", "processingPreferences": []},
-        {"id": "chosen", "processingPreferences": ["standard", "fast", "economy"]}]})
+        {"id": "chosen", "processingPreferences": ["standard", "fast", "economy"]}]}
     body = {"instructions": "captured instructions", "model": "exact-model", "effort": "xhigh"}
-    result, facts = _processing_start_request(body, {"processing_preference": preference}, gateway,
+    result, facts = _processing_start_request(body, {"processing_preference": preference}, catalog,
                                        SimpleNamespace(route_id="chosen"))
     assert result == {"instructions": "captured instructions", "model": "exact-model", "effort": "xhigh",
                       "processingPreference": preference}
@@ -33,9 +33,9 @@ def test_captured_processing_preference_uses_exact_route_capability(preference):
 
 
 def test_old_engine_does_not_receive_unsupported_wire_field():
-    gateway = SimpleNamespace(agent_capabilities=lambda: {"harnesses": [{"id": "chosen"}]})
+    catalog = {"harnesses": [{"id": "chosen"}]}
     body = {"instructions": "captured", "model": "exact-model", "effort": "xhigh"}
-    result, facts = _processing_start_request(body, {"processing_preference": "economy"}, gateway,
+    result, facts = _processing_start_request(body, {"processing_preference": "economy"}, catalog,
                                        SimpleNamespace(route_id="chosen"))
     assert "processingPreference" not in result
     assert result["instructions"] == "captured"
