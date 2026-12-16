@@ -1229,9 +1229,10 @@ def test_the_works_a_task_started_ride_a_due_notice_and_never_return_an_answer_a
     _owner_rows(monkeypatch, [])
     origin = {"origin_message_ref": "msg-1"}
 
-    def row(task_id, author, title, origin_task_id="", **task):
+    def row(task_id, author, title, origin_task_id="", schedule_id="", **task):
         meta = {**origin, **({"objective_author": {"kind": "task", "task_id": author}} if author else {}),
-                **({"origin_task_id": origin_task_id} if origin_task_id else {})}
+                **({"origin_task_id": origin_task_id} if origin_task_id else {}),
+                **({"schedule_id": schedule_id} if schedule_id else {})}
         return {"id": task_id, "task": {"id": task_id, "title": title, "metadata": meta, **task}}
 
     (tmp_path / "state").mkdir()
@@ -1241,13 +1242,14 @@ def test_the_works_a_task_started_ride_a_due_notice_and_never_return_an_answer_a
         "pending": [row("r-queued", "t", "Next scene", chat_id=1),
                     row("f-mine", "x", "Check deploy", origin_task_id="t"),  # A's follow-up whose text B edited
                     row("f-theirs", "t", "Their check", origin_task_id="x"),  # B's follow-up whose text A edited
+                    row("s-owner", "t", "Daily page", schedule_id="sched-1"),  # the owner's schedule, text edited here
                     *(row(f"r-{i:02d}", "t", f"Batch {i}") for i in range(11))],
     }), encoding="utf-8")
 
     notice = _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0]
-    started = next(line for line in notice.split("\n") if line.startswith("Independent works this task started"))
+    started = next(line for line in notice.split("\n") if line.startswith("Works this task started"))
     assert started.index('r-own "Sound pass" (running)') < started.index('r-queued "Next scene" (scheduled)')
-    assert 'f-mine "Check deploy" (scheduled)' in started and "f-theirs" not in started
+    assert 'f-mine "Check deploy" (scheduled)' in started and "f-theirs" not in started and "s-owner" not in started
     assert all(f"r-{i:02d}" in started for i in range(11)) and "more" not in started and "p1" not in started
     assert "r-peer" not in notice and "c-child" not in notice and '"this task"' not in notice
     assert notice.index(started) > notice.index("Ways forward"), "after the facts, before the closing line"
@@ -1264,11 +1266,11 @@ def test_the_works_a_task_started_ride_a_due_notice_and_never_return_an_answer_a
     assert "r-own" in red_notice and "r-queued" in red_notice and "r-peer" not in red_notice
 
 
-def test_the_notice_shows_this_works_own_words_and_names_the_rest_by_its_exact_start(tmp_path, monkeypatch):
-    """The ask shows the rows of this work's tree, which lead the merged list in place, rendered as they lead the one
-    document ``memory_read(owner_words=true)`` pages (a later carrier's enrichment included), and names the rows after
-    them (room, marked and context rows) by count, size and the start of their first character. With no rows of its
-    own the work shows only that line; store gaps are shown as they are; own words longer than a page are paged."""
+def test_the_notice_shows_this_works_own_words_and_names_the_whole_document(tmp_path, monkeypatch):
+    """The ask shows the rows of this work's tree and no other row: the room, marked and context rows are named by the
+    reader of the whole document with its count and size, also when the tree has no rows, when the merge into that
+    document drops or moves a row, and up to the last character of a page. Store gaps are shown as they are; own
+    words longer than a page are paged as that document is."""
     import re
 
     import ouroboros.owner_words as owner_words
@@ -1282,39 +1284,36 @@ def test_the_notice_shows_this_works_own_words_and_names_the_rest_by_its_exact_s
 
     def ask(tree, merged=None, gaps=()):
         _owner_rows(monkeypatch, tree, merged, gaps)
-        words = owner_words.work_words_text(tools._ctx)
-        notice = _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0]
-        found = re.search(r"memory_read\(owner_words=true, start=(\d+)\)", notice)
-        return words, notice, int(found.group(1)) if found else None
+        return owner_words.work_words_text(tools._ctx), _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0]
 
-    opening = _word_row("pick up every stopped Cursor task", "origin_message", minute=10)
-    inherited = _word_row("keep the budget under 800", "owner_mailbox", "went to t-parent", minute=5)
-    late = _word_row("I am going to sleep, finish it", minute=59)
-    room_copy = {**opening, "carrier": "room", "attachments": [{"name": "log.txt", "mime": "text/plain", "size": 10}]}
+    tree = [_word_row("keep the budget under 800", "owner_mailbox", "went to t-parent", minute=5),
+            _word_row("pick up every stopped Cursor task", "origin_message", minute=10),
+            _word_row("I am going to sleep, finish it", minute=59)]
     marked = [_word_row(f"an October standing note {i}", "marked_message", "marked", minute=20 + i) for i in range(5)]
-    tree = [inherited, opening, late]
-    merged = owner_words._deduped(tree + [room_copy] + marked)  # the room's copy lends its files to the opening in place
-    assert merged[1]["attachments"] and len(merged) == 8
-
-    words, notice, start = ask(tree, merged)
-    assert words[:start] in notice and "log.txt" in words[:start] and "finish it" in words[:start]
-    assert words[start:].startswith("\n\n[") and "standing note" not in notice, "the next row starts right after N"
-    assert "holds 5 more row(s)" in notice and f"{len(words) - start:,} chars" in notice
-    assert notice.index("finish it") < notice.index("Beyond this work's own rows") < notice.index("No confirmed check run")
-
-    words, notice, start = ask([], marked)
-    assert start == 0 and "standing note" not in notice and "holds 5 more row(s)" in notice, "only this work's words"
+    words, notice = ask(tree, tree + marked)
+    assert all(row["text"] in notice for row in tree) and "standing note" not in notice
+    assert f"memory_read(owner_words=true), 8 row(s), {len(words):,} chars" in notice
+    assert notice.index("finish it") < notice.index("All rows in force") < notice.index("No confirmed check run")
+    words, notice = ask(tree, [tree[0], marked[0], *tree[1:]])  # a merge that moves a row ahead of the tree's own
+    assert all(row["text"] in notice for row in tree) and "standing note" not in notice
+    _words, notice = ask([], marked)
+    assert "standing note" not in notice and "memory_read(owner_words=true), 5 row(s)" in notice, "only this work's words"
 
     gap = "Room rows could not be read now (OSError)."
-    words, notice, start = ask(tree, tree, [gap])
-    assert start is None and words in notice and gap in notice and "Beyond this work's own rows" not in notice
-    words, notice, start = ask(tree, merged, [gap])
-    assert words.endswith(gap) and gap in notice and "standing note" not in notice
+    for merged in (tree, tree + marked):
+        _words, notice = ask(tree, merged, [gap])
+        assert gap in notice and "finish it" in notice and "standing note" not in notice
+    words, notice = ask(tree)
+    assert words in notice and "All rows in force" not in notice
 
-    long_tree = [_word_row(" ".join(f"tok{i:04d}" for i in range(DEFAULT_TOOL_RESULT_LIMIT // 8)), minute=30)]
-    words, notice, start = ask(long_tree, long_tree + marked, [gap])
-    assert "Beyond this work's own rows" not in notice and "My human's words for this work\nchars 0–" in notice
-    assert words[start - 40:start] in notice and words[start:start + 40] not in notice and gap in notice
+    def long(size):
+        return [_word_row("w" * size, minute=30)]
+    frame = len(owner_words.render_owner_words(long(1), audience="reviewer", root_task_id="t")) - 1
+    _words, notice = ask(long(DEFAULT_TOOL_RESULT_LIMIT - frame), long(DEFAULT_TOOL_RESULT_LIMIT - frame) + marked)
+    assert "standing note" not in notice and "memory_read(owner_words=true), 6 row(s)" in notice, "a full page is whole"
+    words, notice = ask(long(DEFAULT_TOOL_RESULT_LIMIT * 2), long(DEFAULT_TOOL_RESULT_LIMIT * 2) + marked, [gap])
+    start = int(re.search(r"memory_read\(owner_words=true, start=(\d+)\)", notice).group(1))
+    assert "chars 0–" in notice and words[:start] in notice and gap in notice and "standing note" not in notice
 
 
 @pytest.mark.parametrize("level", ["observe", "full"])

@@ -650,9 +650,6 @@ def _handle_schedule_followup(ctx: ToolContext, **params) -> str:
     if not isinstance(notify, bool):
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
             "ERROR: FOLLOWUP_NOTIFY_INVALID: notify must be true (a note) or false (a wake-up task). Nothing was scheduled.")))
-    if (folderless := str(params.get("workspace") or "").strip().lower()) not in ("", "none"):
-        return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
-            f"ERROR: FOLLOWUP_WORKSPACE_INVALID: workspace={folderless!r}; it is 'none' or empty. Nothing was scheduled.")))
     if notify:
         from ouroboros.tools.control_runtime import owner_contact_refusal
 
@@ -742,6 +739,9 @@ def _handle_schedule_followup(ctx: ToolContext, **params) -> str:
     if notify and str(params.get("relation") or "") == "related":
         timezone_note += " " + ignored_argument_note(
             "relation", "related", "a note carries no money or deadline, so it is recorded as independent") + "."
+    workspace = str(params.get("workspace") or "").strip()
+    if notify and workspace:
+        timezone_note += " " + ignored_argument_note("workspace", workspace, "a note starts no task") + "."
     try:
         relation = resolve_relation(drive_root, origin, "independent" if notify else params.get("relation"),
                                     declared_by=task_id)
@@ -763,7 +763,7 @@ def _handle_schedule_followup(ctx: ToolContext, **params) -> str:
             return _register_followup(ctx, task_id, drive_root, objective, context,
                                       trigger, cron, timezone, timezone_note, origin, relation,
                                       reasoning_effort=effort, name=str(params.get("name") or "").strip(),
-                                      owner_basis=owner_basis, mine=mine is True, folderless=folderless == "none")
+                                      owner_basis=owner_basis, mine=mine is True, workspace=workspace)
     except ScheduleStoreUnreadable as exc:
         # A missed table lock (ScheduleLockTimeout) or an unparseable table: the
         # follow-up was NOT registered, and the refusal says so in the text ABI
@@ -802,6 +802,15 @@ def _pending_for_task(task_id: str, drive_root: Any) -> list:
     from supervisor.queue import load_schedule_store
 
     return _pending_followups(load_schedule_store(drive_root)["tasks"], task_id)
+
+
+def _audit_note(stored: dict) -> str:
+    """What the write seam's audit achieved: a durable record whose outcome fact was lost is not a clean success, and
+    saying "registered" alone would hide the one thing that makes the change accountable."""
+    audit = str(stored.get("audit") or "")
+    return "" if audit == "recorded" else (
+        f" AUDIT_INCOMPLETE: the record is durable, but its audit outcome fact could not be written "
+        f"(audit={audit or 'unknown'}), so this registration is not fully accounted for in logs/events.jsonl.")
 
 
 def _register_note(ctx: ToolContext, task_id: str, drive_root: Any, objective: str,
@@ -854,16 +863,13 @@ def _register_note(ctx: ToolContext, task_id: str, drive_root: Any, objective: s
             f"ERROR: FOLLOWUP_PERSIST_FAILED: {type(exc).__name__}: {exc}; inspect schedule {record['id']} before retrying")))
     timing = (f"once at/after {trigger['run_at']}" if trigger["type"] == "once"
               else f"recurring cron {cron} ({timezone or 'system local time'})")
-    audit = str(stored.get("audit") or "")
-    audit_note = "" if audit == "recorded" else (
-        f" AUDIT_INCOMPLETE: the row is durable, but its audit outcome fact could not be written (audit={audit or 'unknown'}).")
     return (
         f"FOLLOWUP_SCHEDULED: note {stored.get('id')} registered {timing}. "
         f"Next due: {_next_due(stored, trigger)}. Nothing wakes then: the host shows "
         "your objective verbatim in the owner's chat as a System row signed with when you wrote it and when "
         "it was due (after downtime, at the next start with both times). Pending follow-ups for this task: "
         f"{len(pending) + 1}; the owner can disable or delete it from the Schedules "
-        f"surface.{audit_note}{notes}{_own_time_note(drive_root, stored)}"
+        f"surface.{_audit_note(stored)}{notes}{_own_time_note(drive_root, stored)}"
     )
 
 
@@ -871,7 +877,7 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
                        objective: str, context: str, trigger: Dict[str, Any], cron: str,
                        timezone: str, timezone_note: str, origin: dict, relation: dict,
                        *, reasoning_effort: str = "", name: str = "", owner_basis: dict | None = None,
-                       mine: bool = False, folderless: bool = False) -> str:
+                       mine: bool = False, workspace: str = "") -> str:
     """The pending read, the record build and the write — all under the schedule lock."""
     from supervisor.queue import upsert_scheduled_task
 
@@ -929,7 +935,10 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
     contract = getattr(ctx, "task_contract", None)
     carrier = presence_root_carrier(metadata_src, task_contract=contract)
     # The resource choice rides BY VALUE (#1315); start_task's opt-out names the Project the author is in now (moved too).
-    placed = str(placed_project_id(ctx) or "") if folderless and not carrier else ""
+    placed = str(placed_project_id(ctx) or "") if workspace.lower() == "none" and not carrier else ""
+    if workspace:
+        timezone_note += " " + ("Folder: none, so it never waits for a writer of this room's folder" if placed else
+                                ignored_argument_note("workspace", workspace, "it takes 'none', for a Project's own work")) + "."
     if intent := {"kind": "explicit_none", "project_id": placed} if placed else followup_resource_intent(
             ctx, metadata_src, project_id):
         record["task"]["metadata"]["resource_intent"] = intent
@@ -979,14 +988,6 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
         zone = timezone or "system local time"
         timing = f"recurring cron {cron} ({zone})"
         lifecycle = "remains active after each run"
-    # The write seam returns what its audit achieved. A durable record whose
-    # outcome fact was lost is not a clean success, and saying "registered" alone
-    # would hide the one thing that makes the change accountable.
-    audit = str(stored.get("audit") or "")
-    audit_note = "" if audit == "recorded" else (
-        f" AUDIT_INCOMPLETE: the record is durable, but its audit outcome fact could not "
-        f"be written (audit={audit or 'unknown'}), so this registration is not fully "
-        "accounted for in logs/events.jsonl.")
     return (
         f"FOLLOWUP_SCHEDULED: follow-up {stored.get('id')} registered as {timing}. "
         f"Next due: {_next_due(stored, trigger)}. Future enqueue "
@@ -995,6 +996,5 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
         f"record is durable in state/scheduled_tasks.json and {lifecycle}; the owner can "
         f"disable or delete it from the Schedules surface. Relationship: {relation['kind']}; "
         f"hold: {stored.get('followup_hold') or 'none'}; wait: {stored.get('followup_wait') or 'none'}."
-        + (" Folder: none (workspace='none'), so it never waits for a writer of this room's folder." if placed else "")
-        + f"{audit_note}{timezone_note}{_own_time_note(drive_root, stored)}"
+        f"{_audit_note(stored)}{timezone_note}{_own_time_note(drive_root, stored)}"
     )

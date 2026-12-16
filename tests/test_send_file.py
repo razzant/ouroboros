@@ -209,12 +209,12 @@ class TestSendFile:
         receipt, link = _send_file(ctx, file_path=str(doc)).split("\n")
         [event] = sent or ctx.pending_events
         assert receipt.startswith("OK: file 'Отчёт (1) [v2].html' ") and event["file_ref"]
-        assert link == f"Link to it for any message: [Download]({event['download_url']})"
+        assert link == f"Link to it, for a message read in the app: [Download]({event['download_url']})"
         assert re.fullmatch(r"/api/tasks/t-send-file/artifacts/[^/()\[\]\s]+", event["download_url"])
         plain = tmp_path / "Отчёт за неделю (1).html"
         plain.write_text("<p>y</p>", encoding="utf-8")
         assert _send_file(ctx, file_path=str(plain)).endswith(
-            f"Link to it for any message: [Отчёт за неделю (1).html]({(sent or ctx.pending_events)[-1]['download_url']})")
+            f"Link to it, for a message read in the app: [Отчёт за неделю (1).html]({(sent or ctx.pending_events)[-1]['download_url']})")
         inline = _make_ctx()
         assert "\n" not in _send_file(inline, file_path=str(doc)) and inline.pending_events[0]["file_ref"] is None
 

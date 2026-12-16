@@ -486,7 +486,7 @@ def _stored_file_link(evt: Dict[str, Any]) -> str:
         return ""
     name = str(evt.get("filename") or "")
     plain = name == path_for_prose(name) and not any(mark in name for mark in "[]\\`*<>$")
-    return f"Link to it for any message: [{name if name and plain else 'Download'}]({url})"
+    return f"Link to it, for a message read in the app: [{name if name and plain else 'Download'}]({url})"
 
 
 def shown_material(name: Any, data: Any = None, *, b64: str = "") -> Dict[str, Any]:

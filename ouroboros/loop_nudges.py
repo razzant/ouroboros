@@ -404,11 +404,12 @@ def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_
     ask_digest)``: never a gate, typed facts only, never parsed prose (P5). ``facts`` (owner 12.11: keep the pushback
     at the exit and make acceptance and quality more precise): a result nothing examined since it last changed
     (``outcomes.result_unexamined``; not where Required's floor reviews it at delivery), direct children still
-    running, this task's own delegated runs with no recorded end. ``red`` (owner 15.11: on a failure, a chance to correct it): the last recorded check did not pass
-    and no check has passed since (``_outcome_receipts.red_check_fact``), for every actor and review mode; a masking
-    pipe and an agent-defined criterion were said when the check ran and stay on the record. A part already told
-    (``told``, ``red_told``) is left out. The ask as given leads; the independent works this task started that still
-    run or wait (``delivery_facts.started_roots_lines``) ride a notice that is due anyway and make no part of it due."""
+    running, this task's own delegated runs with no recorded end. ``red`` (owner 15.11: on a failure, a chance to
+    correct it): the last recorded check did not pass and no check has passed since
+    (``_outcome_receipts.red_check_fact``), for every actor and review mode; a masking pipe and an agent-defined
+    criterion were said when the check ran and stay on the record. A part already told (``told``, ``red_told``) is
+    left out. The ask as given leads; works this task started that the queue still lists
+    (``delivery_facts.started_roots_lines``) ride a notice that is due anyway and make no part of it due."""
     from ouroboros.config import get_task_review_mode
     from ouroboros.tools.review_result import required_root_wave
 

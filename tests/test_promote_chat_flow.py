@@ -2564,8 +2564,8 @@ def test_the_steer_tool_renders_the_typed_reason_and_still_defaults_without_one(
 
 def test_a_tell_refused_because_its_target_ended_names_what_is_recorded_about_it(tmp_path, monkeypatch):
     """Both directions: a refusal of a target whose record shows it ended (``target_finished``, or the usual
-    ``target_unknown`` once it left the queue) carries the same record facts as forward_to_worker's; a refusal for
-    another reason, for a target whose record has not ended, or for one with no record, carries none."""
+    ``target_unknown`` once it left the queue) carries the same record facts as forward_to_worker's; a refusal for a
+    target whose record has not ended, or for one with no record, carries none."""
     from ouroboros.task_results import write_task_result
     from ouroboros.tools import control_routing, control_relay
 
@@ -2575,11 +2575,10 @@ def test_a_tell_refused_because_its_target_ended_names_what_is_recorded_about_it
                                 task_metadata={}, drive_root=tmp_path)
     write_task_result(tmp_path, "t1", "completed", chat_id=1, title="Coordinator")
     write_task_result(tmp_path, "t2", "running", chat_id=1, title="Still going")
-    answers = ["target_finished", "subagent_target", "target_unknown", "target_unknown", "target_unknown"]
+    answers = ["target_finished", "target_unknown", "target_unknown", "target_unknown"]
     assert control_relay._tell_task(ctx, "t1", "go") == (
         'TELL_REJECTED: t1: target_finished. Nothing was delivered. Recorded about it: "Coordinator" in Main; '
         "no continuation is recorded (no Continue or retry).")
-    assert control_relay._tell_task(ctx, "t1", "go") == "TELL_REJECTED: t1: subagent_target. Nothing was delivered."
     assert control_relay._tell_task(ctx, "t2", "go") == "TELL_REJECTED: t2: target_unknown. Nothing was delivered."
     assert control_relay._tell_task(ctx, "t1", "go").startswith(
         'TELL_REJECTED: t1: target_unknown. Nothing was delivered. Recorded about it: "Coordinator" in Main;')

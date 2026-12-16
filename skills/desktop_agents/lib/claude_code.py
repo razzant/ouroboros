@@ -204,9 +204,8 @@ def _turns(rows: list[dict], latest: bool = True) -> list[dict]:
     """The chat's words: user and assistant rows, input given while a turn ran (a ``queued_command`` prompt; a
     ``task-notification`` is the chat's own work reporting back), each input by its recorded author (``_author``),
     and each ``AskUserQuestion`` card: answered, where its answer is, with its questions and the answers recorded
-    (``toolUseResult``); else, where it was asked, its questions alone, when ``rows`` end at the transcript's end
-    (``latest``) or hold its other result (dismissed). On an earlier page a call without its result there has it
-    on a later page."""
+    (``toolUseResult``); else, where it was asked, its questions alone. When ``rows`` hold no result for it and do not
+    end at the transcript's end (``latest``), its answer may stand on a later page, and the card says so."""
     rows = [row for row in rows if not row.get("isSidechain")]  # a subagent's records are not this chat's
     answered = {part.get("tool_use_id") for row in rows if _answers(row) for part in _parts(row)}
     results = {part.get("tool_use_id") for row in rows if row.get("type") == "user" for part in _parts(row)
@@ -224,7 +223,8 @@ def _turns(rows: list[dict], latest: bool = True) -> list[dict]:
         message = row.get("message") if isinstance(row.get("message"), dict) else {}
         text = c.text_of(message.get("content"))
         if text.strip():
-            who = (_author(row.get("origin"), "system" if row.get("isMeta") else "user") if row["type"] == "user"
+            who = (_author(row.get("origin"), "system" if row.get("isMeta") or row.get("isCompactSummary") else "user")
+                   if row["type"] == "user"
                    else {"role": "assistant"})
             turns.append({**who, "text": c.redact(text, None), **where})
         if result := _answers(row):
@@ -232,15 +232,16 @@ def _turns(rows: list[dict], latest: bool = True) -> list[dict]:
             turns.append({**c.card({**q, "answer": answers.get(q.get("question"))} for q in result["questions"]
                                    if isinstance(q, dict)), **where})
         for part in _parts(row) if row["type"] == "assistant" else ():
-            if part.get("type") == "tool_use" and part.get("name") == _ASK and part.get("id") not in answered and (
-                    latest or part.get("id") in results):
+            if part.get("type") == "tool_use" and part.get("name") == _ASK and part.get("id") not in answered:
                 asked = (part.get("input") or {}).get("questions") if isinstance(part.get("input"), dict) else None
-                turns.append({**c.card(q for q in (asked if isinstance(asked, list) else []) if isinstance(q, dict)),
-                              **where})
+                later = "" if latest or part.get("id") in results else _ANSWERED_LATER
+                turns.append({**c.card((q for q in (asked if isinstance(asked, list) else []) if isinstance(q, dict)),
+                                       title=later), **where})
     return turns
 
 
 _ASK = "AskUserQuestion"
+_ANSWERED_LATER = "Asked here; an answer, if given, is on a later page."
 
 
 def _author(origin: Any, unknown: str) -> dict:

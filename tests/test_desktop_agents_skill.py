@@ -5821,17 +5821,19 @@ def test_claude_and_codex_reads_show_question_cards_and_words_typed_while_a_turn
             {**queued("prompt", "a subagent's input", origin={"kind": "human"}), "isSidechain": True},
             _claude_row("user", "a letter as a row", origin={"kind": "peer"}),
             _claude_row("user", "<system-reminder>a note</system-reminder>", isMeta=True),
+            _claude_row("user", "This session is being continued", isCompactSummary=True),
             _claude_row("assistant", "", timestamp="t6",
                         message={"role": "assistant", "content": [{**ask, "id": "tu-2"}]})]
     turns = cc._turns(rows)
     assert [(t["role"], t["at"]) for t in turns] == [
         ("assistant", "t1"), ("card", "t2"), ("user", "prompt"), ("peer", "prompt"), ("unattributed", "prompt"),
-        ("peer", ""), ("system", ""), ("card", "t6")]
+        ("peer", ""), ("system", ""), ("system", ""), ("card", "t6")]
     assert turns[3]["from"] == "review chat" and turns[4]["text"] == "no author recorded" and "from" not in turns[5]
     assert turns[1]["text"] == ("Question [Audio]: Which audio?\n- Keep (as is)\n- Drop (silence)\nAnswer: Drop\n"
                                 "Question [Order]: Which order?\n- First (now)\nAnswer: my own words")
     assert turns[2]["text"] == "also check the logs" and "Answer" not in turns[-1]["text"]
-    # Paged back one turn at a time, a card answered on a later page is shown once, there, never again as open.
+    # Paged back one turn at a time: the answered card stands where it was answered; where it was asked, the page
+    # cannot see an answer and says so, so nothing is lost and no answered card reads as open.
     c, log = skill.common, tmp_path / "claude.jsonl"
     _rollout(log, rows[0], rows[1])
 
@@ -5840,13 +5842,17 @@ def test_claude_and_codex_reads_show_question_cards_and_words_typed_while_a_turn
 
     later = back()
     earlier = back(later["earlier"])
-    assert [t["role"] for t in later["turns"] + earlier["turns"]] == ["card", "assistant"] and "earlier" not in earlier
+    assert [t["role"] for t in later["turns"]] == ["card"] and "Answer: Drop" in later["turns"][0]["text"]
+    assert [t["role"] for t in earlier["turns"]] == ["assistant", "card"] and "earlier" not in earlier
+    assert earlier["turns"][1]["text"].startswith("Asked here; an answer, if given, is on a later page.\nQuestion [Audio]")
     open_log = tmp_path / "open.jsonl"
     _rollout(open_log, rows[0])  # asked and not answered yet: seen from the end
-    assert [t["role"] for t in c.transcript(open_log, cc._turns, 6)["turns"]] == ["assistant", "card"]
+    shown = c.transcript(open_log, cc._turns, 6)["turns"]
+    assert [t["role"] for t in shown] == ["assistant", "card"] and shown[1]["text"].startswith("Question [Audio]")
     dismissed = _claude_row("user", "", toolUseResult="User rejected tool use", message={"role": "user", "content": [
         {"type": "tool_result", "tool_use_id": "tu-1", "content": "rejected", "is_error": True}]})
-    assert [t["role"] for t in cc._turns([rows[0], dismissed], False)] == ["assistant", "card"]  # its end is here
+    shown = cc._turns([rows[0], dismissed], False)  # its end is here: no answer, and none to look for
+    assert [t["role"] for t in shown] == ["assistant", "card"] and shown[1]["text"].startswith("Question [Audio]")
     call = {"type": "response_item", "timestamp": "t7", "payload": {
         "type": "function_call", "name": "request_user_input_async", "call_id": "c-1",
         "arguments": json.dumps({"questions": [{"title": "Ship now?", "options": ["Yes", "Later"]}]})}}

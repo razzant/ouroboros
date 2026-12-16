@@ -17,10 +17,6 @@ from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 log = logging.getLogger(__name__)
 
 
-# ``tell_task`` refusals (``supervisor/steering.py``) that mean its target no longer runs.
-ENDED_TARGET_REASONS = frozenset({"target_finished", "target_closed", "target_unknown", "acceptance_fence_sealed"})
-
-
 def _status_root(ctx: ToolContext) -> pathlib.Path:
     metadata = getattr(ctx, "task_metadata", {}) if isinstance(getattr(ctx, "task_metadata", {}), dict) else {}
     return pathlib.Path(str(metadata.get("budget_drive_root") or getattr(ctx, "budget_drive_root", "") or ctx.drive_root))

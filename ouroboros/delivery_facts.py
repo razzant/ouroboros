@@ -403,34 +403,28 @@ def _bounded_ask_block(label: str, text: str, page: int, task_id: str, *, source
 
 
 def _work_words_lines(ctx: Any, page: int) -> list[str]:
-    """My human's words for this work as the one document ``memory_read(owner_words=true)`` pages
-    (``owner_words.work_words_text``), cut at this work's own rows: the rows of its tree (its opening, later words, its
-    cards' answers, what it inherited) lead the merged list in place, so their rendering is that document's exact
-    start; the rows after them (its room's rows, rows marks in force point to, rows held as context) are named by
-    count, size and the start of their first character. Store gaps stay visible; own words longer than a page are
-    paged as the document is."""
+    """My human's words for this work as its tree holds them (its opening, later words, its cards' answers, what it
+    inherited). The rows in force for it that are not its ask (its room's, those marks point at, those held as
+    context) are named by the reader of the whole document, its count and size. Store gaps stay visible; own words
+    longer than a page are paged as that document is, which they lead."""
     from ouroboros.owner_words import _ctx_metadata, _tree_words, render_owner_words, work_words
     from ouroboros.tool_capabilities import result_window
 
-    rows, absent, gaps = work_words(ctx)
-    own_count = len(_tree_words(ctx, read=True)[0]) if rows else 0
     root = str(_ctx_metadata(ctx).get("root_task_id") or getattr(ctx, "task_id", "") or "")
-    # Same arguments as work_words_text, so page 1 and memory_read(owner_words=true, start=N) index one exact string.
+    rows, absent, gaps = work_words(ctx)
+    # Same arguments as work_words_text, so a page here and memory_read(owner_words=true, start=N) index one exact string.
     words = render_owner_words(rows, absent, audience="reviewer", root_task_id=root, gaps=gaps)
-    own = render_owner_words(rows[:own_count], audience="reviewer", root_task_id=root)
-    resume = lambda n: f"memory_read(owner_words=true, start={n})"
-    rest = len(rows) - own_count
-    shown = [own] if own else []
-    if rest > 0:
-        shown.append(f"Beyond this work's own rows the same document holds {rest} more row(s) of my human's words, in "
-                     "force for this work but not as its ask (its room's rows, rows that marks in force point to, rows "
-                     f"held as context): {len(words) - len(own):,} chars from {resume(len(own))}.")
-        shown += gaps
-    elif words:
-        shown = [words]
-    if not words or len("\n".join(shown)) <= page:
-        return ["\n".join(shown)] if shown else []
-    return [result_window("My human's words for this work", words, 0, page, resume), *gaps]
+    if not rows:
+        return [words] if words else []
+    own = render_owner_words(_tree_words(ctx, read=True)[0], audience="reviewer", root_task_id=root)
+    if len(own) > page:
+        return [result_window("My human's words for this work", words, 0, page,
+                              lambda n: f"memory_read(owner_words=true, start={n})"), *gaps]
+    if own == words:
+        return [own]
+    return [*([own] if own else []),
+            "All rows in force for this work, with those that are not its ask (its room's, those marks point at, those "
+            f"held as context): memory_read(owner_words=true), {len(rows)} row(s), {len(words):,} chars.", *gaps]
 
 
 def ask_as_given_with_digest(ctx: Any, *, prev_ask_sha256: str = "") -> tuple[list[str], str]:
@@ -497,9 +491,9 @@ def ask_as_given_with_digest(ctx: Any, *, prev_ask_sha256: str = "") -> tuple[li
 
 def started_roots_lines(ctx: Any, task_id: str) -> List[str]:
     """The independent works the published queue lists as started by this task, as one line: a scheduled work by its
-    recorded origin (``origin_task_id``; a later edit of its text changes only its text's author), any other by its
-    drafted objective's author (``objective_author``). Children are named by their own line; an unreadable queue:
-    none."""
+    recorded origin (``origin_task_id``, none for a schedule no task made; a later edit changes only its text's
+    author), any other by its drafted objective's author (``objective_author``). Children are named by their own line;
+    an unreadable queue: none."""
     from ouroboros.queue_observation import load_queue_document
     from ouroboros.task_reads import queue_task_rows
     from ouroboros.tool_access import canonical_data_root
@@ -509,7 +503,8 @@ def started_roots_lines(ctx: Any, task_id: str) -> List[str]:
         for root_id, (status, task) in queue_task_rows(load_queue_document(canonical_data_root(ctx))):
             meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
             author = meta.get("objective_author") if isinstance(meta.get("objective_author"), dict) else {}
-            starter = meta.get("origin_task_id") or (author.get("task_id") if author.get("kind") == "task" else "")
+            starter = meta.get("origin_task_id") or (
+                author.get("task_id") if author.get("kind") == "task" and not meta.get("schedule_id") else "")
             if (root_id and root_id != task_id and root_id not in listed and not task.get("parent_task_id")
                     and str(starter or "") == task_id):
                 title = str(task.get("title") or task.get("suggested_name") or "").strip() or "(untitled)"
@@ -517,5 +512,5 @@ def started_roots_lines(ctx: Any, task_id: str) -> List[str]:
     except Exception:
         log.debug("pre-delivery notice: the queue is unreadable for started works", exc_info=True)
         return []
-    return [f"Independent works this task started that the queue still lists: {'; '.join(listed.values())}; what they "
-            "send to this task after it ends does not reach it."] if listed else []
+    return [f"Works this task started that the queue still lists: {'; '.join(listed.values())}; what they send to this "
+            "task after it ends does not reach it."] if listed else []

@@ -465,7 +465,7 @@ class TestShowRecord:
         assert ctx._owner_message_sent and not ctx.pending_events
         assert event["filename"] == name and event["caption"] == caption
         assert resolve_task_file_reference(ctx.drive_root, ctx.task_id, event["file_ref"]).read_bytes() == data
-        assert link == f"Link to it for any message: [{name if name == label else 'Download'}]({event['download_url']})"
+        assert link == f"Link to it, for a message read in the app: [{name if name == label else 'Download'}]({event['download_url']})"
 
     def test_material_fact_distinguishes_byte_and_literal_labels_without_filesystem_assumptions(self, tmp_path, monkeypatch):
         from ouroboros.tools.owner_delivery import show_record, shown_material
