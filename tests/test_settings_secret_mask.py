@@ -50,6 +50,10 @@ def settings_client(tmp_path, monkeypatch):
     def fake_load_settings():
         return copy.deepcopy(on_disk)
 
+    def fake_read_view(**_):
+        # The effective list is empty before the first import. The saved document stays sparse.
+        return {"MCP_SERVERS": [], **fake_load_settings()}, fake_load_settings()
+
     def fake_save_settings(settings, *_a, **_k):
         saved.clear()
         saved.update(settings)
@@ -66,7 +70,7 @@ def settings_client(tmp_path, monkeypatch):
     monkeypatch.setattr(gateway, "_apply_settings_to_env", lambda *a, **k: None)
     monkeypatch.setattr(gateway, "apply_runtime_provider_defaults", provider_defaults)
     monkeypatch.setattr(gateway, "_owner_read_settings_raw", fake_load_settings)
-    monkeypatch.setattr(gateway, "settings_read_view", lambda **_: (fake_load_settings(), fake_load_settings()))
+    monkeypatch.setattr(gateway, "settings_read_view", fake_read_view)
     monkeypatch.setattr(gateway, "_owner_write_settings", fake_save_settings)
 
     # server's compatibility wrapper copies these four globals into the gateway

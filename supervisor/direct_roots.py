@@ -102,14 +102,13 @@ def owner_process_ended(drive_root: Any, result: Dict[str, Any]) -> bool:
 
 def stopped_direct_wait_hold(result: dict) -> dict:
     """A stopped warm direct wait can become scheduled before its queue write. Keep its exact existing stop."""
-    from supervisor.events_budget import HOLD_OWNER_RESTART, HOLD_PANIC
-    from supervisor.restart_retention import HOLD_SAVED_SLEEP_RECOVERY
+    from ouroboros.work_stop import retains_direct_wait
 
     wait, hold, pause = (result[key] if isinstance(result.get(key), dict) else {}
                          for key in ("owner_wait", "resource_limit", "budget_pause"))
     if (result.get("status") == "scheduled" and execution_kind(result) == "direct"
             and hold.get("status") == "budget_hold" and hold.get("root_task_id") == result.get("task_id")
-            and hold.get("reason") in {HOLD_SAVED_SLEEP_RECOVERY, HOLD_OWNER_RESTART, HOLD_PANIC}
+            and retains_direct_wait(hold.get("reason"))
             and wait.get("reason") in {"sleep", "owner_pause"} and wait.get("source_ref") and wait.get("wait_id")
             and wait.get("task_attempt") == (result.get("task_attempt") or 1)
             and (wait.get("state") == "waiting" or (wait.get("state") == "retained"

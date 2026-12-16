@@ -135,8 +135,7 @@ def _operator_catalog(target="openai::operator-model"):
 
 
 def test_a_main_card_saves_the_account_it_chose_even_the_one_in_force(live_wait, monkeypatch):
-    """Choosing the environment's own account for Main is a choice: the map lands with Light's entry kept, and a later
-    environment change no longer moves Main's account (Astra r2)."""
+    """A Main choice pins even the current account. Light keeps following the launch environment."""
     from ouroboros.gateway.owner_authorship import in_force
     from tests.test_model_wait import MODEL
 
@@ -144,10 +143,17 @@ def test_a_main_card_saves_the_account_it_chose_even_the_one_in_force(live_wait,
     response, saved = _persist(live_wait, monkeypatch, "main", {"TOTAL_BUDGET": 10},
                                model=MODEL, credential_profile_id="account-a")
     assert response.status_code == 202 and json.loads(response.body)["saved"] is True
-    assert json.loads(saved[MODEL_ACCOUNTS_KEY]) == {"main": "account-a", "light": "account-b"}
+    assert json.loads(saved[MODEL_ACCOUNTS_KEY]) == {"main": "account-a"}
+
+    def accounts():
+        value = in_force(saved)[MODEL_ACCOUNTS_KEY]
+        return json.loads(value) if isinstance(value, str) else value
+
+    assert accounts() == {"main": "account-a", "light": "account-b"}
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b", "light": "account-c"}))
+    assert accounts() == {"main": "account-a", "light": "account-c"}
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
-    accounts = in_force(saved)[MODEL_ACCOUNTS_KEY]
-    assert (json.loads(accounts) if isinstance(accounts, str) else accounts)["main"] == "account-a"
+    assert accounts() == {"main": "account-a"}
 
 
 
