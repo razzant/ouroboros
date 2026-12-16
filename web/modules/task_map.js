@@ -28,7 +28,7 @@ import { front, frontChanged, forkPath, mapTree, teamOwner } from './task_map_la
 import { factsOf, memberLine, metaHtml, stateOf, teamCounts, tokenHtml } from './task_map_facts.js';
 import { createRoster } from './task_map_roster.js';
 import { ensureLiveActionsEl } from './chat_activity.js';
-import { afterHold, holdPress, repaintMappedLine } from './task_phase_chip.js';
+import { afterHold, holdPress, isSubagentCard, repaintMappedLine } from './task_phase_chip.js';
 import { paintConvertDoor } from './work_portal.js';
 import { paintStatusMark, statusMarkHtml } from './status_mark.js';
 import { hydrateOpenSettledChild } from './settled_card.js';
@@ -105,7 +105,7 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         const walk = (box, parentId, depth) => {
             if (!box || depth > 64) return;
             for (const card of box.children) {
-                if (!card.classList?.contains('chat-live-card') || !card.classList.contains('subagent')) continue;
+                if (!isSubagentCard(card)) continue;
                 const id = card.dataset.taskId, record = records.get(id);
                 if (!id || seen.has(id) || !record) continue;
                 seen.add(id);
@@ -262,7 +262,7 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         // The map owns its members' visibility from their arrival, before its first paint: a card it has not placed is
         // not shown, so nothing hidden is read for it (settled_card.js reads only what the reader sees).
         if (box.dataset.map !== '1') box.dataset.map = '1';
-        if (box.querySelector(':scope > .chat-live-card.subagent')) schedule(I, 'live');
+        if (Array.from(box.children).some(isSubagentCard)) schedule(I, 'live');
         return I;
     }
 

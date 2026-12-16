@@ -3,7 +3,7 @@
  * No fetch, pager, message cache or timer lives here.
  */
 import { DRAG } from './drawer_drag.js';  // a touch's axis is decided by the drawer's own rule
-import { batch } from './layout_batch.js';  // reads the write defers run after it, before the place is restored
+import { batch, trackScrollRebase } from './layout_batch.js';  // deferred reads run before the place is restored
 import { isCoarsePointer, isStackLayout } from './layout.js';
 
 // A width that moves again within MOVE_FRAMES frames keeps moving (a drag, a live window resize). What then holds
@@ -972,7 +972,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             const limited = !follow && !keep?.isConnected && !dragging && !excludeAnchorNode && heldByLimit(viewportAnchor);
             const keepDrawn = !follow && keep?.isConnected && !dragging && !pulled() && Number.isFinite(keepViewportTop);
             const anchor = follow ? null : keep?.isConnected ? { node: keep, offset: flowTop(keep) }
-                : limited ? viewportAnchor : anchors.capture(excludeAnchorNode);
+                : limited ? viewportAnchor : anchors.capture(excludeAnchorNode, { duringWrite: true });
             // Capture before the write. Only a newly drawn reply chooses this alternative;
             // the window, unlike the feed, does not grow when its content or scrollbar does.
             const currentWindow = remoteContent && limited && anchorWindow && mountedOrdinaryRow(anchor) && desktopWindow();
@@ -992,12 +992,16 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             if (passage?.next) passage.gap = flowTop(passage.next) - passage.flow;
             const height = feed.scrollHeight, top = reached();
             const box = !follow && viewportAnchor?.nested ? viewportAnchor.node : null, stood = box ? flowTop(box) : 0;
+            const finishRebase = !limited && anchor?.scrollBox ? trackScrollRebase(anchor.scrollBox) : null;
             mutationDepth++;
             let result;
             // The write's deferred reads (layout_batch.js) run once its rows have settled, before the place is restored.
             try { result = batch(write, afterWrite); afterWrite(); return result; }
             finally {
                 mutationDepth--;
+                // Exclude only the scroll the box spent keeping its line. Following newer lines and other inner
+                // movement still pass through restore as scroll. An older bookmark stays at its recorded position.
+                if (finishRebase) anchor.boxScrollTop += finishRebase();
                 const keepShown = shown && reply?.parentElement === feed;
                 reply = null;
                 if (visible()) {

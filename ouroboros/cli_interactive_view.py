@@ -630,7 +630,8 @@ class Terminal:
         if self.question is not None and not (self.ending or app.is_done):
             self.question.drawn = self.question.presentation
 
-    def show_message(self, row: dict, origin: str) -> None:
+    def show_message(self, row: dict, origin: str) -> bool:
+        """Draw a saved or live message; the older-page walk needs to know whether it printed a line."""
         role, msg_type = row.get("role"), row.get("msg_type")
         tone, label = {"user": ("owner", "You"), "system": ("system", "System")}.get(role, ("mind", "Ouroboros"))
         text = wire.words(row) if not row.get("text_placeholder") else ""
@@ -638,7 +639,8 @@ class Terminal:
                 and (row.get("system_type") == "host_progress" or row.get("task_incident") or row.get("notice"))):
             if text.strip():
                 self.say(f"\nSystem: {text}", "system")  # wrap; the last clause can explain what the owner pays
-            return
+                return True
+            return False
         label = one(row.get("sender_label") or label)
         if card_voice := _card_voice(row):
             tone, label = ("system", f"{label} · {card_voice}") if role == "system" else ("strong", card_voice)
@@ -646,7 +648,8 @@ class Terminal:
             if text.strip() and (row.get("narration") is not False or row.get("notice")):
                 heading = f"{label}: " if card_voice else ""
                 self.say("  · " + clip(heading + text, self.width() - 5), tone if role == "system" or card_voice else "")
-            return
+                return True
+            return False
 
         limitation = ""
         if role == "system" and row.get("system_type") == "project_completion_summary":
@@ -674,6 +677,7 @@ class Terminal:
         self.show_presence_source(row)
         if isinstance(limitation, str) and limitation.strip():
             self.say(f"System: {limitation}", "system")
+        return True
 
     def show_presence_source(self, row: dict) -> None:
         if source := _presence_source_line(row):

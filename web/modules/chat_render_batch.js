@@ -2,13 +2,16 @@
 // These helpers own no history source, navigation or task authority.
 import { adoptsCardRowAddress, timelineReadFields } from './chat_history_replay.js';
 import { foldWaitRow } from './task_checkpoints.js';
-import { measure } from './layout_batch.js';
-import { appendDelegatedItem, reconcileDelegatedItems } from './delegated_activity.js';
+import { keepPlace, measure, scrollPlace, timelineContentPoint } from './layout_batch.js';
+import { appendDelegatedItem, heldDelegatedRuns, reconcileDelegatedItems } from './delegated_activity.js';
 import { isStoreMigrating } from './api_client.js';
 import { tr, tx } from './i18n.js';
-import { replaceScrollFade, restoreFocusWithoutReveal } from './scroll_fade.js';
+import { replaceScrollFade } from './scroll_fade.js';
+import { bindInteractionRelease, heldWithin, keepSelection, restoreSelection } from './selection_lifecycle.js';
 import { timelineSlot } from './chat_timeline_order.js';
 import { insertWithReviewReadingPlace } from './review_dom_patch.js';
+import { anchorTaskId, contentTaskOf, historyNodeInRoom, timelineItemForAnchor } from './chat_history_reveal.js';
+export { keepSelection, restoreSelection };
 
 // A feed holding only chrome has no conversation: the history control, the typing
 // indicator, Main's empty-state greeting and an ephemeral notice (Restart
@@ -94,7 +97,7 @@ export function createHistoryControls(messagesDiv, {
             const gapText = incomplete ? tr('history.gap', GAP_NOTE) : '';
             // The state at the edge: an upgrading store or the archive's refusal (the gap beside them), else the gap or
             // the beginning; an empty feed still loading says only its loading state.
-            const edgeState = emptyLoading ? '' : gapText || (!error && !hydrating && coverage.complete ? 'Beginning of saved history' : '');
+            const edgeState = emptyLoading ? '' : gapText || (!error && !hydrating && !snapshot.canOlder && coverage.complete ? 'Beginning of saved history' : '');
             const stateText = migrating ? 'Saved history is being upgraded…' : archiveNote || edgeState;
             const failed = Boolean(error) && !migrating && !archiveNote;
             if (failed || !loading) settle(episodes.failed, failed && !changedView);  // an upgrade or the archive's refusal ends it too
@@ -221,61 +224,6 @@ export function createHistoryResyncScheduler({
  * Equal timestamps use saved position, then arrival order; timestamp-free nodes append.
  * (Moved from chat.js — that module sits at its byte ceiling.)
  */
-// A focused text control keeps its own caret; Chromium mirrors it into the
-// document Selection, so clearing and rebuilding document ranges around a
-// timeline move collapses that caret (a typed wait-picker draft lost its
-// selection on every reconnect). While such a control is focused, the document
-// ranges are that mirror: leave them alone and restore the control's caret.
-function textControlCaret(active) {
-    const tag = String(active?.tagName || active?.nodeName || '').toUpperCase();
-    if (tag !== 'INPUT' && tag !== 'TEXTAREA') return null;
-    try {
-        const { selectionStart, selectionEnd, selectionDirection } = active;
-        if (selectionStart == null || selectionEnd == null) return null;
-        return { selectionStart, selectionEnd, selectionDirection: selectionDirection || 'none' };
-    } catch {
-        return null; // input types without a caret (number, email, ...) throw on read
-    }
-}
-
-function restoreTextControlCaret(active, caret) {
-    if (!caret || typeof active?.setSelectionRange !== 'function') return;
-    try {
-        active.setSelectionRange(caret.selectionStart, caret.selectionEnd, caret.selectionDirection);
-    } catch {
-        // The control changed type or lost its value between capture and restore.
-    }
-}
-
-/** The focus, caret and selection a move of mounted nodes would lose, kept to give back after it. Reading the
- * selection lays the page out in Chromium: a write that moves nothing keeps nothing. */
-export function keepSelection(doc) {
-    const active = doc?.activeElement;
-    const caret = textControlCaret(active);
-    const selection = caret ? null : doc?.getSelection?.();
-    const ranges = Array.from({ length: selection?.rangeCount || 0 }, (_, index) => {
-        const range = selection.getRangeAt(index);
-        return [range.startContainer, range.startOffset, range.endContainer, range.endOffset];
-    });
-    const endpoints = ranges.length === 1 && selection.anchorNode && selection.focusNode
-        ? [selection.anchorNode, selection.anchorOffset, selection.focusNode, selection.focusOffset] : null;
-    return { active, caret, selection, ranges, endpoints };
-}
-
-const intactRange = ([start, , end]) => start.isConnected && end.isConnected;
-export function restoreSelection(doc, scope, { active, caret, selection, ranges, endpoints }, partial = false) {
-    if (active && scope.contains?.(active) && doc.activeElement !== active) restoreFocusWithoutReveal(active);
-    if (caret) restoreTextControlCaret(active, caret);
-    const connected = partial ? ranges.filter(intactRange) : ranges.every(intactRange) ? ranges : [];
-    if (!connected.length) return;
-    if (endpoints && typeof selection.setBaseAndExtent === 'function') return selection.setBaseAndExtent(...endpoints);
-    selection.removeAllRanges();
-    for (const [start, from, end, to] of connected) {
-        const range = doc.createRange();
-        range.setStart(start, from); range.setEnd(end, to); selection.addRange(range);
-    }
-}
-
 export function insertTimelineNode(messages, node, typing = null, kept = null, predecessor = null) {
     const before = timelineSlot(messages, node, typing, predecessor);
     if (before === undefined) return { before: node.nextElementSibling };
@@ -288,6 +236,16 @@ export function insertTimelineNode(messages, node, typing = null, kept = null, p
     insertWithReviewReadingPlace(messages, node, target);
     if (saved) restoreSelection(doc, node, saved);
     return { before };
+}
+
+// The actions of this card live in its own foot, or directly by its timeline on a shell without a foot.
+export function ownFootEnd(record) {
+    const { footEl: foot, footEndEl: end, root } = record || {};
+    return foot && end && foot.parentElement === root && end.parentElement === foot ? end : null;
+}
+export function ownLiveActionsEl(record) {
+    const holder = ownFootEnd(record) || record?.root;
+    return [...(holder?.children || [])].find(node => node.classList?.contains('chat-live-actions')) || null;
 }
 
 // Small, bounded projection used to decide whether an existing live-card
@@ -305,7 +263,7 @@ export function captureLiveCardProjection(record) {
         record.summaryButtonEl?.querySelector?.('[data-live-when]')?.textContent,
         record.phaseEl?.dataset?.chipTone, record.toggleEl?.textContent,
         record.disclosureEl?.getAttribute?.('aria-expanded'),
-        root.querySelector?.('.chat-live-actions')?.innerHTML || '',
+        ownLiveActionsEl(record)?.innerHTML || '',
     ];
 }
 
@@ -329,34 +287,21 @@ export function syncLiveCardToggle(record) {
     }
 }
 
-// Incremental timeline DOM writes share the Chat viewport boundary but own no
-// scroll state. Keeping them here also keeps the byte-capped instance factory
-// focused on event projection rather than HTML replacement mechanics.
-function timelineItemForAnchor(record, anchor) {
-    if (!anchor?.lineKey) return null;
-    const owner = anchor.cardChain?.[0]?.taskId;
-    if (owner && record.groupId && owner !== record.groupId) return null;
-    // Mounted keys preserve focus/selection in one session; the row or evolving
-    // lifecycle identity survives a fresh card built from saved history.
-    if (anchor.lineHistoryId) return record.items.find(item => item.historyId === anchor.lineHistoryId) || null;
-    if (anchor.lineLifecycleKey) return record.items.find(item => item.dedupeKey === anchor.lineLifecycleKey) || null;
-    return record.items.find(item => item.lineKey === anchor.lineKey) || null;
-}
-
-/** A card timeline's scroll before a write: whether it rests at its end, where it is, its newest line. A timeline shows
- * only while its card is expanded or its episode open (style.css `.chat-live-timeline`); hidden, it shows no scroll, focus
- * or selection to keep (null: a selection left inside it is not restored), and reading its box would lay out a row
- * that sleeps (chat_row_sleep.js) on its own. */
+/** A card timeline's scroll before a write (layout_batch.js `scrollPlace`): whether it rests at its end, where it is, its
+ * newest line and the line it shows. A timeline shows only while its card is expanded or its episode open (style.css
+ * `.chat-live-timeline`); hidden, it shows no scroll, focus or selection to keep (null: a selection left inside it is not
+ * restored), and reading its box would lay out a row that sleeps (chat_row_sleep.js) on its own. */
 export function timelineScroll(record) {
     const el = record.timelineEl;
     if (record.root?.dataset?.expanded !== '1' && !el.parentElement?.open) return null;
-    return { pinned: el.scrollHeight - el.scrollTop - el.clientHeight <= 24, top: el.scrollTop, newest: el.lastElementChild };
+    return scrollPlace(el);
 }
 
-export function createLiveCardTimelineRenderer({ withStableViewport, buildTimelineItemHtml, isReplayActive = () => false, measureTimelinePin = measure }) {
+export function createLiveCardTimelineRenderer({ withStableViewport, buildTimelineItemHtml, isReplayActive = () => false,
+    measureTimelinePin = measure, retainedRanges = () => null }) {
     // Remember generated markup, not the enhanced DOM: a timestamp update must
     // not undo markdown controls or replace a body the reader has selected.
-    const rendered = new WeakMap();
+    const rendered = new WeakMap(), generated = new WeakMap();
     const markup = (node) => node.outerHTML ?? node.nodeValue;
     const remember = (node) => {
         rendered.set(node, markup(node));
@@ -401,57 +346,77 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
         record._timelineDirty = true;
         return true;
     };
-    const nodeFor = (item, record) => {
-        const doc = record.timelineEl?.ownerDocument || globalThis.document;
-        const wrapper = doc.createElement('div');
-        wrapper.innerHTML = buildTimelineItemHtml(item, record).trim();
-        return wrapper.firstElementChild;
+    const nodeFor = (item, record, current) => {
+        const source = buildTimelineItemHtml(item, record).trim();
+        if (current && generated.get(current) === source) return current;
+        const wrapper = (record.timelineEl?.ownerDocument || globalThis.document).createElement('div');
+        wrapper.innerHTML = source;
+        const next = wrapper.firstElementChild;
+        if (next) generated.set(next, source);
+        return next;
+    };
+    const patchLine = (current, next) => {
+        const changed = patchNode(current, next);
+        generated.set(current, generated.get(next));
+        return changed;
     };
     // Where a timeline is scrolled before a write changes it, and the selection it keeps. A caller that changes many
     // cards measures theirs at once (`render(record, { scroll, kept })`: a page and its release); a timeline whose
     // scroll an earlier write of this batch still owes keeps the state that write read.
-    const owed = new WeakMap();
+    const owed = new WeakMap(), heldLines = new Map();
     const render = (record, before = null) => {
         if (defer(record)) return false;
         record._timelineDirty = false;
-        reconcileDelegatedItems(record); // replay, page release and reorders re-project per seq
         return withStableViewport(() => {
             const el = record.timelineEl;
             const at = owed.get(el) || before || { scroll: timelineScroll(record) };
             const { scroll } = at;
             const byKey = new Map(Array.from(el.children).map((node) => [node.dataset.liveLineKey, node]));
             const saved = scroll ? at.kept || keepSelection(el.ownerDocument) : null;
-            let changed = false;
-            let moved = false;
-            record.items.forEach((item, index) => {
-                const next = nodeFor(item, record);
-                if (!next) return;
-                const current = byKey.get(String(item.lineKey || ''));
+            const holds = saved && heldWithin(el, saved, retainedRanges());
+            heldLines.delete(record);
+            reconcileDelegatedItems(record, holds ? {
+                holds: (item) => holds(byKey.get(item.lineKey)),
+                defer: (item) => {
+                    if (!heldLines.has(record)) heldLines.set(record, new Set());
+                    heldLines.get(record).add(byKey.get(item.lineKey));
+                },
+            } : null);
+            const held = heldDelegatedRuns(record);
+            let changed = false, moved = false, index = 0;
+            for (const item of record.items) {
+                const key = String(item.lineKey || ''), current = byKey.get(key);
+                if (!current && held?.has(item.activity?.run_id)) continue;
+                const next = nodeFor(item, record, current);
+                if (!next) continue;
                 const node = current || remember(next);
-                const before = innerBox(current);
-                if (current) byKey.delete(String(item.lineKey || ''));
-                if (!current || patchNode(current, next)) { updateInnerFade(before, node); changed = true; }
+                if (current) byKey.delete(key);
+                const before = current === next ? null : innerBox(current);
+                if (!current || (current !== next && patchLine(current, next))) { updateInnerFade(before, node); changed = true; }
                 if (el.children[index] !== node) {
                     moved = moved || node.parentNode === el;
                     el.insertBefore(node, el.children[index] || null);
                     changed = true;
                 }
-            });
+                index += 1;
+            }
             for (const node of byKey.values()) {
-                replaceScrollFade(innerBox(node));
+                releaseTimelineLine(node);
                 node.remove();
                 changed = true;
             }
             if (moved && saved) restoreSelection(el.ownerDocument, el, saved, true);
-            // Only a new newest line keeps a pinned timeline at its end; a disclosure
-            // or late full output keeps the line being read where it is. The scroll is
-            // written once the batch's writes are done, with every other card's (layout_batch.js).
-            if (changed && scroll) {
+            // Only a new newest line keeps a pinned timeline at its end; a disclosure or late full output keeps the line
+            // being read where it is, as do older lines arriving or others released before it. The scroll is written once
+            // the batch's writes are done, with every other card's (layout_batch.js).
+            // Retirement can have removed stamped nodes before this reconciliation.
+            if (scroll && (changed || before?.retiring)) {
                 owed.set(el, at);
                 measureTimelinePin(() => {
+                    if (owed.get(el) !== at) return null; // another draw in this batch paid the same scroll once
                     owed.delete(el);
-                    return scroll.pinned && el.lastElementChild !== scroll.newest ? el.scrollHeight : scroll.top;
-                }, (top) => { el.scrollTop = top; });
+                    return keepPlace(el, scroll);
+                }, apply => apply?.());
             }
             return changed && Boolean(el.isConnected);
         });
@@ -459,37 +424,46 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
     const append = (item, record) => {
         if (defer(record)) return false;
         if (record._timelineDirty) return render(record);
-        const pinned = record.timelineEl.scrollHeight
-            - record.timelineEl.scrollTop - record.timelineEl.clientHeight <= 24;
+        const { timelineEl, root } = record;
+        const pinned = root.dataset.expanded === '1' && timelineEl.scrollHeight - timelineEl.scrollTop - timelineEl.clientHeight <= 24;
         const node = nodeFor(item, record);
         if (!node) return false;
-        record.timelineEl.appendChild(remember(node));
+        timelineEl.appendChild(remember(node));
         updateInnerFade(null, node);
-        if (record.root.dataset.expanded === '1' && pinned) {
-            record.timelineEl.scrollTop = record.timelineEl.scrollHeight;
-        }
-        return Boolean(record.timelineEl.isConnected);
+        if (pinned) timelineEl.scrollTop = timelineEl.scrollHeight;
+        return Boolean(timelineEl.isConnected);
     };
     const replace = (item, record, current) => {
         if (defer(record)) return false;
         if (record._timelineDirty || !current) return render(record);
-        const node = nodeFor(item, record);
+        const node = nodeFor(item, record, current);
+        if (!node || node === current) return false;
         const before = innerBox(current);
-        if (!node || !patchNode(current, node)) return false;
+        if (!patchLine(current, node)) return false;
         updateInnerFade(before, current);
         return Boolean(record.timelineEl.isConnected);
     };
     // A room away draws nothing (room_retire.js): a timeline that a late read changed meanwhile is owed, and drawn once
     // on the room's return from what that read kept.
     const owedAway = new Set();
+    const retryHeldTimelines = () => {
+        for (const [record, lines] of [...heldLines]) {
+            const { timelineEl: el } = record;
+            if (!el.isConnected) continue;
+            const holds = heldWithin(el, keepSelection(el.ownerDocument), retainedRanges());
+            if (!holds || [...lines].some(node => !holds(node))) render(record);
+        }
+    };
     return {
         renderLiveCardTimeline: render,
         oweTimeline: (record) => { owedAway.add(record); },
         releaseTimeline(record) {
             owedAway.delete(record);
-            for (const line of record.timelineEl.children) replaceScrollFade(innerBox(line));
+            heldLines.delete(record);
+            for (const line of record.timelineEl.children) releaseTimelineLine(line);
         },
-        drawOwedTimelines: () => { const owed = [...owedAway]; owedAway.clear(); owed.forEach((record) => render(record)); },
+        drawOwedTimelines: () => { const owed = [...owedAway]; owedAway.clear(); owed.forEach((record) => render(record)); retryHeldTimelines(); },
+        bindHeldTimelines: (feed, visible) => bindInteractionRelease(feed, () => { if (heldLines.size && visible()) retryHeldTimelines(); }),
         appendTimelineItem: append,
         patchLastTimelineItem: (item, record) => replace(
             item, record, record.timelineEl.lastElementChild,
@@ -526,6 +500,8 @@ function innerBox(node) {
     return node?.matches?.('.chat-live-line') ? node.querySelector?.(':scope > .chat-live-line-body-full') || null : null;
 }
 
+export const releaseTimelineLine = line => replaceScrollFade(innerBox(line));
+
 function updateInnerFade(previous, line) {
     const next = innerBox(line);
     replaceScrollFade(previous, next, next?.matches?.('.chat-live-line-body-full')
@@ -538,9 +514,12 @@ function updateInnerFade(previous, line) {
 export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () => null, flowTop = null }) {
     // Every offset of the bookmark, a line's inside its timeline too, is where rows lie (`flowTop`), not as drawn: the phone
     // drawer scales the room card, a press a row, and a place saved under one scale comes back under another.
-    const flowAt = (node) => flowTop?.(node) ?? (node.getBoundingClientRect().top - messagesDiv.getBoundingClientRect().top)
-        / (messagesDiv.getBoundingClientRect().height / messagesDiv.offsetHeight || 1);
-    function captureVisibleTimelineAnchor(excludeNode = null, { inPlace = true } = {}) {
+    const flowAt = (node, noteContent = false) => {
+        const point = noteContent ? timelineContentPoint(node) : node;
+        return flowTop?.(point) ?? (point.getBoundingClientRect().top - messagesDiv.getBoundingClientRect().top)
+            / (messagesDiv.getBoundingClientRect().height / messagesDiv.offsetHeight || 1);
+    };
+    function captureVisibleTimelineAnchor(excludeNode = null, { inPlace = true, duringWrite = false } = {}) {
         // Anchor a timestamped message, not Load older or a typing bubble.
         const nodes = Array.from(messagesDiv.children).filter(
             (node) => node !== excludeNode && !excludeNode?.contains?.(node)
@@ -685,9 +664,13 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
         const ts = topNode.dataset?.ts || '';
         const anchorRole = CARD_HEADER.find((candidate) => node.matches?.(candidate)) || '';
         const lineKey = node.matches?.('.chat-live-line') ? (node.dataset?.liveLineKey || '') : '';
-        const lineItem = lineKey ? (liveCardRecords.get(cardChain[0]?.taskId)?.items || [])
+        const contentTaskId = contentTaskOf(node) || cardChain[0]?.taskId;
+        const lineItem = lineKey ? liveCardRecords.get(contentTaskId)?.items
             .find(item => item.lineKey === lineKey) : null;
         const lifecycleKey = String(lineItem?.dedupeKey || '');
+        const timeline = !inPlace && node.closest?.('[data-live-timeline]'), inner = !inPlace && innerBox(node);
+        // A fresh layout write may scroll Notes to keep its words, not its border. A saved bookmark still measures the row.
+        const noteContent = duringWrite && inPlace && lineKey && scrollBox?.matches?.('[data-live-timeline]');
         return {
             node,
             // The line's physical source selects its page; its immutable row or
@@ -700,6 +683,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             reviewValue: node.dataset?.reviewAttemptDetail || node.dataset?.reviewAttempt
                 || node.dataset?.reviewGroup || node.dataset?.reviewSection || '',
             cardChain,
+            ...(contentTaskId && contentTaskId !== cardChain[0]?.taskId ? { contentTaskId } : {}),
             lineKey,
             lineHistoryId: lineItem?.historyId || '',
             lineLifecycleKey: (lineItem?.sourceHistoryId
@@ -712,11 +696,14 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             fallbacks,
             scrollBox,
             boxScrollTop: scrollBox ? scrollBox.scrollTop : 0,
+            ...(noteContent ? { noteContent: true } : {}),
+            ...(timeline && messagesDiv.contains(timeline) ? { timelineOffset: flowAt(node) - flowAt(timeline) } : {}),
+            ...(inner ? { innerTop: inner.scrollTop } : {}),
             shift() { const out = { delta: 0 }; restoreVisibleTimelineAnchor(this, { out }); return out.delta; },
             clientMessageId: topNode.dataset?.clientMessageId || '',
             ts,
             ordinal: ts ? nodes.filter((item) => item.dataset?.ts === ts).indexOf(topNode) : -1,
-            offset: flowAt(node),
+            offset: flowAt(node, noteContent),
             topOffset: flowAt(topNode),
         };
     }
@@ -731,7 +718,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             const rect = node.getBoundingClientRect();
             return node.getClientRects().length > 0 && rect.width > 0 && rect.height > 0;
         };
-        const restoreNode = (node, offset) => {
+        const restoreNode = (node, offset, noteContent = false) => {
             if (!isRendered(node)) return false;
             const nodeRect = node.getBoundingClientRect();
             // A card or bubble its offset would put wholly above the band stands at the band, also when it is only the
@@ -742,7 +729,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
                 && anchor.scrollBox.contains?.(node)) {
                 targetOffset -= anchor.scrollBox.scrollTop - (anchor.boxScrollTop || 0);
             }
-            const delta = flowAt(node) - targetOffset;
+            const delta = flowAt(node, noteContent) - targetOffset;
             // A node still in place leaves the feed alone: even a write of the
             // same scrollTop stops a scroll the engine animates (WebKit's End).
             // Subpixel transform noise rounds down in WebKit's scrollTop setter; writing it every frame drifts.
@@ -769,13 +756,13 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             return false;
         };
 
-        if (restoreNode(anchor.node, anchor.offset)) return true;
         // The saved node found: its owner timeline puts it back at its offset there (that scroll moves the node, by
         // whole pixels as an engine keeps a scroll: WebKit floors a part, and a measure a hair short would move the
         // line a pixel), then its own box scrolls. A box that is missing, or an own box that cannot reach its scroll,
         // is not exact. A timeline at its scroll limit has done what it can: its node still takes the exact feed
         // offset, and a reflowed earlier row only moves the box around it.
-        const restoreSaved = (node) => {
+        const restoreSaved = (node, noteContent = false) => {
+            if (exact && (anchor.lineKey || anchor.reviewKey) && !historyNodeInRoom(node)) return false;
             const timeline = node.closest?.('[data-live-timeline]'), inner = innerBox(node);
             let settled = true;
             if (Number.isFinite(anchor.timelineOffset)) {
@@ -789,8 +776,10 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
                 if (inner) inner.scrollTop = anchor.innerTop;
                 settled = settled && Boolean(inner) && Math.abs(inner.scrollTop - anchor.innerTop) <= 1;
             }
-            return restoreNode(node, anchor.offset) && (settled || !exact);
+            return restoreNode(node, anchor.offset, noteContent) && (settled || !exact);
         };
+        if (exact ? isRendered(anchor.node) && restoreSaved(anchor.node)
+            : restoreNode(anchor.node, anchor.offset, anchor.noteContent)) return true;
 
         const historyId = anchor.historyId || anchor.id;
         if (historyId && !anchor.lineKey && !anchor.reviewKey && !anchor.anchorRole) {
@@ -809,19 +798,19 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             const shown = cardOnly && root?.hidden && root.dataset?.episodeOf ? liveCardRecords.get(root.dataset.episodeOf)?.root : root;
             return isRendered(shown) ? shown : null;
         };
-        const ownerCard = resolveCard(cardChain[0]);
-        if (ownerCard && anchor.reviewKey) {
-            const node = Array.from(ownerCard.querySelectorAll('[data-review-section], [data-review-group], [data-review-attempt], [data-review-attempt-detail]'))
+        const ownerCard = resolveCard(cardChain[0]), owner = liveCardRecords.get(anchorTaskId(anchor));
+        const reviews = owner?.reviewsHostEl || ownerCard, timeline = owner?.timelineEl || ownerCard;
+        if (reviews && anchor.reviewKey && !cardOnly) {
+            const node = Array.from(reviews.querySelectorAll('[data-review-section], [data-review-group], [data-review-attempt], [data-review-attempt-detail]'))
                 .find(item => item.dataset?.[anchor.reviewKey] === anchor.reviewValue);
             if (isRendered(node)) return restoreSaved(node);
         }
-        if (ownerCard && anchor.lineKey) {
-            const item = timelineItemForAnchor(liveCardRecords.get(cardChain[0]?.taskId) || { items: [] }, anchor);
+        if (timeline && anchor.lineKey && !cardOnly) {
+            const item = timelineItemForAnchor(owner, anchor);
             const lineKey = item?.lineKey || (anchor.lineHistoryId || anchor.lineLifecycleKey ? '' : anchor.lineKey);
-            const line = Array.from(ownerCard.querySelectorAll('.chat-live-line'))
-                .find((candidate) => candidate.dataset?.liveLineKey === lineKey
-                    && candidate.closest('.chat-live-card') === ownerCard);
-            if (isRendered(line)) return restoreSaved(line);
+            const line = Array.from(timeline.querySelectorAll('.chat-live-line')).find(candidate => candidate.dataset?.liveLineKey === lineKey
+                && (owner?.timelineEl || candidate.closest('.chat-live-card') === ownerCard));
+            if (isRendered(line)) return restoreSaved(line, anchor.noteContent);
         }
         if (ownerCard && anchor.anchorRole) {
             const roleNode = Array.from(ownerCard.querySelectorAll(anchor.anchorRole))
@@ -829,7 +818,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             if (isRendered(roleNode)) return restoreSaved(roleNode);
         }
         if (exact && (anchor.lineKey || anchor.reviewKey || anchor.anchorRole)) return false;
-        if (exact && cardChain.length && restoreNode(ownerCard, anchor.offset)) return true;
+        if (exact && cardChain.length && ownerCard && restoreSaved(ownerCard)) return true;
         if (exact && !anchor.clientMessageId) return false;
         for (const entry of cardChain) {
             if (inPlace && entry.offset < bandOffset && restoreFallback()) return true;
@@ -859,24 +848,19 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
     function serializeTimelineAnchor(anchor = captureVisibleTimelineAnchor(null, { inPlace: false })) {
         if (!anchor) return null;
         const {
-            node, topNode: _topNode, cardChain, fallbacks,
-            scrollBox: _scrollBox, boxScrollTop: _boxScrollTop, shift: _shift, ...fields
+            node: _node, topNode: _topNode, cardChain, fallbacks,
+            scrollBox: _scrollBox, boxScrollTop: _boxScrollTop, noteContent: _noteContent, shift: _shift, ...fields
         } = anchor;
         const savedFallbacks = (fallbacks || []).filter((f) => f.historyId || f.clientMessageId)
             .map(({ historyId, clientMessageId, offset }) => ({ historyId, clientMessageId, offset }));
-        // A bounded box scrolls on its own: the node keeps its offset inside its
-        // owner timeline, and its own full output or Review detail its scroll.
-        const timeline = node?.closest?.('[data-live-timeline]'), inner = node && innerBox(node);
         return { ...fields, cardChain: (cardChain || []).map(({ taskId, offset }) => ({ taskId, offset })),
-            ...(savedFallbacks.length ? { fallbacks: savedFallbacks } : {}),
-            ...(timeline && messagesDiv.contains(timeline) ? { timelineOffset: flowAt(node) - flowAt(timeline) } : {}),
-            ...(inner ? { innerTop: inner.scrollTop } : {}) };
+            ...(savedFallbacks.length ? { fallbacks: savedFallbacks } : {}) };
     }
 
     /** Positioning waits for the data owners of the saved place: the Review
      * detail it names and the full output an expanded line is still fetching. */
     function anchorOwnersReady(anchor, reviewReady) {
-        const taskId = anchor?.cardChain?.[0]?.taskId;
+        const taskId = anchorTaskId(anchor);
         if (anchor?.reviewKey && !reviewReady(taskId)) return false;
         const record = anchor?.lineExpanded && liveCardRecords.get(taskId);
         return !(record && timelineItemForAnchor(record, anchor)?._fetchingFull);
