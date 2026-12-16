@@ -269,17 +269,18 @@ test('Consciousness: its cards are drawn once beside the summary; a refresh leav
     assert.equal(result(card, 'OUROBOROS_CONSCIOUSNESS_MAX_TASKS'), 'Saved · applies from the next wake · was 5 · Undo');
     // A range upside down is refused in its row; nothing is sent.
     const [shortest, longest] = range.querySelectorAll('[data-setting-control]');
-    shortest.value = '120';
-    longest.value = '5';
-    await card.fire('change', { target: longest });
-    await settle();
+    const type = async (field, value) => {
+        field.value = value;
+        await card.fire('input', { target: field });
+        await card.fire('change', { target: field });
+        await settle();
+    };
+    await type(longest, '3');
     assert.equal(result(card, 'OUROBOROS_BG_WAKEUP'), 'Not saved. The shortest wait is above the longest.');
     assert.equal(server.posts.length, 1);
     // A saved range says itself anew in minutes or hours.
-    shortest.value = '10';
-    longest.value = '10';
-    await card.fire('change', { target: longest });
-    await settle();
+    await type(longest, '10');
+    await type(shortest, '10');
     assert.equal(range.querySelector('[data-row-caption]').textContent, 'It wakes every 10 minutes.');
     // The allowance door opens its row in Costs; the model door its role in Models, which leads back here; the places
     // door opens Circles.
@@ -317,7 +318,13 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
         rows.paint();
         const node = rowNode(host, range.id);
         const fields = node.querySelectorAll('[data-setting-control]');
-        const type = async (a, b) => { fields[0].value = a; fields[1].value = b; await host.fire('change', { target: fields[1] }); await settle(); };
+        const type = async (a, b) => {
+            for (const [i, value] of [a, b].entries()) if (fields[i].value !== value) {
+                fields[i].value = value;
+                await host.fire('input', { target: fields[i] });
+            }
+            await host.fire('change', { target: fields[1] }); await settle();
+        };
         return { host, rows, fields, type, seen: () => [...fields.map((input) => input.value), node.querySelector('[data-setting-unit]').textContent],
             names: () => fields.map((input) => input.getAttribute('aria-label')), line: () => result(host, range.id) };
     };
@@ -334,14 +341,14 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
     // once saved, and "was" says the old pair as it read.
     let view = await mount([300, 7200]);
     await view.type('1.5', '120');
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 90, [MAX]: 7200 });
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 90, if_unchanged: { [MIN]: `${MIN}@0`, [MAX]: `${MAX}@0` } });
     assert.deepEqual([view.seen(), view.names()], [['90', '7200', 's'], inSeconds]);
     assert.equal(view.line(), 'Saved · applies from the next wake · was 5 to 120 min · Undo');
     // Undo puts back the exact seconds, on the tokens the save installed, and they read in minutes again.
     const installed = { [MIN]: server.tokens[MIN], [MAX]: server.tokens[MAX] };
     await view.host.fire('click', { target: rowNode(view.host, range.id).querySelector('[data-setting-undo]') });
     await settle();
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 300, [MAX]: 7200, if_unchanged: installed });
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 300, if_unchanged: installed });
     assert.deepEqual([server.stored[MIN], server.stored[MAX]], [300, 7200]);
     assert.deepEqual(view.seen(), ['5', '120', 'min']);
     assert.equal(view.line(), 'Saved · applies from the next wake · was 90 to 7200 s · Undo');
@@ -357,7 +364,8 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
     assert.equal(server.posts.length, sent);
     // A decimal comma, as a phone's decimal key types it in many languages, reads as the point in minutes.
     await view.type('1,5', '120');
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 90, [MAX]: 7200 }, 'one and a half minutes, typed with a comma');
+    const patch = () => Object.fromEntries(Object.entries(server.posts.at(-1)).filter(([key]) => key !== 'if_unchanged'));
+    assert.deepEqual(patch(), { [MIN]: 90 }, 'one and a half minutes, typed with a comma');
     // In seconds the seconds go out as typed, and the bound is said in seconds.
     view = await mount([301, 3600]);
     for (const typed of [['59', '3600'], ['90,5', '3600']]) {
@@ -365,22 +373,22 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
         assert.equal(view.line(), 'Not saved. Enter a number, 60 or more.', `${typed.join(' to ')}: seconds read as before`);
     }
     await view.type('301', '7200');
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 301, [MAX]: 7200 });
+    assert.deepEqual(patch(), { [MAX]: 7200 });
     assert.equal(view.line(), 'Saved · applies from the next wake · was 301 to 3600 s · Undo');
     // A decimal minute goes out as the whole second it names: 1.01 min is 60.6 s, so 61 s.
     view = await mount([300, 3600]);
     await view.type('1.01', '60');
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 61, [MAX]: 3600 }, 'rounded to a whole second');
+    assert.deepEqual(patch(), { [MIN]: 61 }, 'rounded to a whole second');
     // Undo from a pair that was not whole minutes puts its exact seconds back, on the tokens the save installed, and the
     // pair reads in seconds again.
     view = await mount([300, 3601]);
     await view.type('300', '3600');
-    assert.deepEqual([server.posts.at(-1), view.seen(), view.names()], [{ [MIN]: 300, [MAX]: 3600 }, ['5', '60', 'min'], inMinutes]);
+    assert.deepEqual([patch(), view.seen(), view.names()], [{ [MAX]: 3600 }, ['5', '60', 'min'], inMinutes]);
     assert.equal(view.line(), 'Saved · applies from the next wake · was 300 to 3601 s · Undo');
     const fromSave = { [MIN]: server.tokens[MIN], [MAX]: server.tokens[MAX] };
     await view.host.fire('click', { target: rowNode(view.host, range.id).querySelector('[data-setting-undo]') });
     await settle();
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 300, [MAX]: 3601, if_unchanged: fromSave }, 'the exact old seconds, on the installed tokens');
+    assert.deepEqual(server.posts.at(-1), { [MAX]: 3601, if_unchanged: fromSave }, 'the exact old seconds, on the installed tokens');
     assert.deepEqual([view.seen(), view.names()], [['300', '3601', 's'], inSeconds]);
     assert.equal(view.line(), 'Saved · applies from the next wake · was 5 to 60 min · Undo');
     // The unit never changes under a field in use: from 90 to 300 s the shortest becomes 120 s (whole minutes now)
@@ -391,13 +399,13 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
     view.fields[1].focus();
     await view.host.fire('change', { target: view.fields[0] });
     await settle();
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 120, [MAX]: 300 });
+    assert.deepEqual(patch(), { [MIN]: 120 });
     view.rows.paint();
     assert.deepEqual(view.seen(), ['120', '300', 's'], 'the unit holds while a field of the range is in use');
     view.fields[1].value = '600';
     await view.host.fire('change', { target: view.fields[1] });
     await settle();
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 120, [MAX]: 600 }, 'its 600 is seconds, as it read');
+    assert.deepEqual(patch(), { [MAX]: 600 }, 'its 600 is seconds, as it read');
     // Moving between its two fields keeps the unit (while focus moves, the engine has no focused element)...
     globalThis.document.activeElement = null;
     await view.host.fire('focusout', { target: view.fields[1], relatedTarget: view.fields[0] });
@@ -456,7 +464,7 @@ test('the wake range writes its fields\' names and its unit word only when its u
     fields[0].value = '1.5';
     await host.fire('change', { target: fields[0] });
     await settle();
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 90, [MAX]: 7200 });
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 90, if_unchanged: { [MIN]: `${MIN}@0`, [MAX]: `${MAX}@0` } });
     assert.deepEqual(writes.splice(0).sort(), ['Longest wait, in seconds', 'Shortest wait, in seconds', 's'], 'a unit change writes once');
     overlay();
     writes.splice(0);
@@ -481,9 +489,16 @@ test('Undo on the wake range and the evolution choice sends the old values back 
     const press = async (id) => { await host.fire('click', { target: undo(id) }); await settle(); };
     // The range: both old numbers go back in one body, each key under the token its own save installed.
     const [shortest, longest] = rowNode(host, range.id).querySelectorAll('[data-setting-control]');
-    const type = async (a, b) => { shortest.value = a; longest.value = b; await host.fire('change', { target: longest }); await settle(); };
+    const type = async (a, b) => {
+        shortest.value = a;
+        await host.fire('input', { target: shortest });
+        longest.value = b;
+        await host.fire('input', { target: longest });
+        await host.fire('change', { target: longest }); await settle();
+    };
     await type('10', '60');
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 600, [MAX]: 3600 }, 'typed in minutes, sent in seconds');
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 600, [MAX]: 3600, if_unchanged: { [MIN]: `${MIN}@0`, [MAX]: `${MAX}@0` } },
+        'both edited bounds in seconds, each protected');
     assert.equal(result(host, range.id), 'Saved · applies from the next wake · was 5 to 120 min · Undo');
     const installed = { [MIN]: server.tokens[MIN], [MAX]: server.tokens[MAX] };
     await press(range.id);
@@ -515,6 +530,67 @@ test('Undo on the wake range and the evolution choice sends the old values back 
     await press(when.id);
     assert.deepEqual(server.stored, stored, 'a stale token on one key of the pair writes neither');
     assert.equal(result(host, when.id), 'Changed on another device. This is the current value.');
+    rows.dispose();
+});
+
+test('wake bounds keep refused and queued edits, but validate a clean bound against its new read', async (t) => {
+    const [MIN, MAX] = ['OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX'];
+    const range = rowById('OUROBOROS_BG_WAKEUP');
+    const server = settingsServer(t, { [MIN]: 300, [MAX]: 600 });
+    const host = new NodeStub();
+    server.mount.appendChild(host);
+    host.innerHTML = settingsRow(range);
+    const rows = bindSettingRows(host);
+    await readSettings();
+    const [shortest, longest] = host.querySelectorAll('[data-setting-control]');
+    const type = async (field, value) => {
+        field.value = value;
+        await host.fire('input', { target: field });
+        await host.fire('change', { target: field });
+        await settle();
+    };
+    await type(shortest, '15');
+    assert.deepEqual([shortest.value, longest.value, server.posts], ['15', '10', []]);
+    assert.match(result(host, range.id), /shortest wait is above/);
+    await type(longest, '20');
+    assert.deepEqual(server.posts, [{ [MIN]: 900, [MAX]: 1200, if_unchanged: { [MIN]: `${MIN}@0`, [MAX]: `${MAX}@0` } }]);
+    const tokens = { ...server.tokens };
+    await host.fire('click', { target: host.querySelector('[data-setting-undo]') });
+    await settle();
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 300, [MAX]: 600, if_unchanged: tokens });
+    assert.deepEqual([shortest.value, longest.value], ['5', '10']);
+
+    longest.focus();  // a field may still display its previous text while it has focus
+    server.stored[MAX] = 1200;
+    server.tokens[MAX] = 'another-device';
+    await readSettings();
+    assert.equal(longest.value, '10');
+    const before = server.tokens[MIN];
+    await type(shortest, '15');
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 900, if_unchanged: { [MIN]: before, [MAX]: 'another-device' } });
+    assert.equal(server.stored[MAX], 1200);
+    globalThis.document.activeElement = null;
+    await host.fire('focusout', { target: longest });
+    assert.equal(longest.value, '20');
+
+    const gate = deferred(), route = server.routes.get('/api/settings');
+    t.after(() => gate.resolve());
+    server.routes.set('/api/settings', async (url, init = {}) => {
+        if (init.method === 'POST') await gate.promise;
+        return route(url, init);
+    });
+    const count = server.posts.length;
+    await type(shortest, '10');
+    assert.equal(shortest.disabled || longest.disabled, false, 'the pair can still be edited');
+    await type(longest, '25');
+    await type(shortest, '15');  // as it was before the pending write, not as it will be afterwards
+    await type(longest, '30');
+    assert.deepEqual([shortest.value, longest.value], ['15', '30']);
+    gate.resolve();
+    await settle();
+    assert.deepEqual(server.posts.slice(count).map(({ if_unchanged, ...body }) => body), [{ [MIN]: 600 }, { [MIN]: 900, [MAX]: 1800 }]);
+    assert.equal(server.posts.at(-1).if_unchanged[MIN], `${MIN}@6`, 'the follow-up uses the landed first write’s token');
+    assert.deepEqual([server.stored[MIN], server.stored[MAX], shortest.value, longest.value], [900, 1800, '15', '30']);
     rows.dispose();
 });
 

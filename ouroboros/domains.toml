@@ -928,6 +928,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/asgi_beat.py" = "D11"
 "ouroboros/server_web.py" = "D11"
 "ouroboros/settings_integrity.py" = "D12"
+"ouroboros/settings_launch_inputs.py" = "D12"
 "ouroboros/review_run_isolation.py" = "D12"
 "ouroboros/settings_setup_contract.py" = "D12"
 "ouroboros/shell_parse.py" = "D13"

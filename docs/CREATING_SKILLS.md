@@ -740,13 +740,13 @@ Both lists use the same fields. Unknown keys or an ID repeated anywhere reject t
 - `task_session` and `browser_policy` control call lifetime (DEVELOPMENT §12).
   `browser_policy` requires `task_session: true`.
 
-When the skill is accepted for its current bytes, enabled, has its blocking grants and its packages are
-ready, its card offers **Connect tools**. The owner confirms the listed servers and
-any others that turning MCP on would start. Connect sets `MCP_ENABLED` and writes
-one row per declaration (`id`, `name`, `enabled`, `transport: stdio`, `skill`, both flags).
-It preserves other settings, skips identical writes and refuses ID conflicts.
-For `skill_owner_action(action="connect_mcp")`, use `preview: true` first, then the
-owner's answer as `owner_source` with the preview's `settings_digest`.
+Once the current bytes are accepted, the skill is on, blocking grants are in place and packages are ready,
+**Connect tools** asks the owner to confirm the declared servers and any other enabled servers that MCP
+would start. Connect sets `MCP_ENABLED` and keeps one row per declaration (`id`, `name`, `enabled`,
+`transport: stdio`, `skill`, both flags). Other settings stay as they were; inherited servers stay at launch,
+including their credentials. Connect skips identical writes and refuses ID conflicts.
+For `skill_owner_action(action="connect_mcp")`, use `preview: true` first, then the owner's answer as
+`owner_source` with the preview's `settings_digest` (CLIENT_CONTRACT §11).
 
 The row stores no command. Listing, Test and calls derive binary, entry, cwd and flags from the installed
 skill. Moving it or the runtime needs no reconnect. The skill supplies granted settings
@@ -3139,8 +3139,9 @@ password values are not retained across renders. Table presentations are the
 closed number/status/link set and an unsafe URL renders as text. Charts keep
 unknown/non-finite values as `null`, use `spanGaps=false`, and expose an ARIA
 label plus an expandable same-data semantic table (also the Chart.js fallback).
-Kanban drag/drop and the native `Move to` control call the same `on_move` route
-with `{card_id, column_id}` and share busy/error state. A `status` component can
+Kanban drag/drop (a column takes only its own board's card, never a file or
+text) and the native `Move to` control call the same `on_move` route with
+`{card_id, column_id}` and share busy/error state. A `status` component can
 also observe `refreshing`: a background poll refetch that already has
 data keeps the content and shows a thin indicator instead of a loading swap —
 your declared `loading` label is reused unless you declare a `refreshing` one.

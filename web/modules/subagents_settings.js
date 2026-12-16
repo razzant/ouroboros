@@ -23,7 +23,7 @@ import {
     splitSessionTarget, tierPriced, withoutPrice } from './route_editor_primitives.js';
 import { catalogPrograms } from './model_program.js';
 import { modelChooserHtml, bindModelChoosers } from './model_chooser.js';
-import { createAgentModelCatalog } from './agent_model_catalog.js';
+import { createAgentModelCatalog, legacySessionAnswered } from './agent_model_catalog.js';
 import { modelCatalog, watchModelCatalog } from './model_catalog_store.js';
 import { mergeModelCatalog, catalogReadNote, mergeHarnessModelCatalog, watchAccountModelCatalog } from './settings_catalog.js';
 import { bindSourcePickers } from './source_picker.js';
@@ -719,6 +719,7 @@ export function createAvailableSubagentsEditor({
     const hasScopes = () => supportsScopes?.() ?? Boolean(state.supportsScopes);
     const scoped = createAgentModelCatalog({ state, saved: Boolean(page), readApiCatalog, apiCatalogAllowed, supportsScopes: hasScopes,
         readLegacySessions: () => store.refresh({ includeModels: true }),
+        legacyAnswered: ({ route }) => legacySessionAnswered(harnessMap(state.snapshot)[routeModelFields(route).harness], route, Boolean(store.includesModels && state.catalogKnown)),
         rows: () => page?.entry ? [current()].filter(Boolean) : state.setting.items,
         changed: () => { state.signature = ''; paint({ discoveryOnly: true }); }, adoptSources });
     // The saved Settings list on a core without scoped catalogues reads the window's one catalogue read as it is now.
@@ -1506,8 +1507,7 @@ export async function readReviewPool() {
 // The last-reviewer question of every roster write, in the owner's words (the server's sentence names a request flag).
 CONFIRMS.emptyReviewPool = (row, refused, current, ask) => ask({ title: 'Save without reviewers?', confirmLabel: 'Save without reviewers',
     danger: true, body: 'No agent marked Reviewer would be on, so the main model reviews alone: one model, no second opinion.' });
-// Helpers may change files: stored as 'true', 'false' or nothing (Auto follows Access: config.py
-// get_allow_mutative_subagents). An older spelling of yes or no reads as the same choice.
+// Auto ('auto' or the resolved legacy blank) follows Access; older yes/no spellings still read as On/Off.
 CODECS.helperMutation = { read(settings, row) {
     const text = String(settings?.[row.keys[0]] ?? '').trim().toLowerCase();
     return !settings ? undefined : /^(1|true|yes|on)$/.test(text) ? 'true' : /^(0|false|no|off)$/.test(text) ? 'false' : '';

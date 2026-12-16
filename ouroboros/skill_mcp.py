@@ -271,7 +271,7 @@ def _row(skill_name: str, decl: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def plan_connect(skill: Any, document: Dict[str, Any]) -> Dict[str, Any]:
-    """What Connect would write over the authored settings ``document`` (a pure function of both)."""
+    """What Connect would change in the effective MCP configuration (a pure function of both)."""
     from ouroboros.mcp_client import raw_server_id
 
     current = document.get("MCP_SERVERS") if isinstance(document.get("MCP_SERVERS"), list) else []
@@ -296,8 +296,9 @@ def plan_connect(skill: Any, document: Dict[str, Any]) -> Dict[str, Any]:
             change = ("unchanged" if row == was else
                       "enable" if not _on(was.get("enabled")) and {**row, "enabled": was.get("enabled")} == was else "repair")
             rows[claimants[0]] = row
+        effective = wanted if change == "add" else rows[claimants[0]] if change != "conflict" else None
         servers.append({"id": decl["id"], "title": decl["title"], "change": change, "conflict": conflict,
-                        "row": wanted if change == "add" else rows[claimants[0]] if change != "conflict" else None,
+                        "row": {key: effective[key] for key in wanted if key in effective} if effective is not None else None,
                         "task_session": decl["task_session"], "browser_policy": decl["browser_policy"]})
     mcp_on = _on(document.get("MCP_ENABLED"))
     others = [] if mcp_on else [
@@ -324,18 +325,42 @@ def _selected(drive_root: pathlib.Path, skill_name: str, expected_content_hash: 
     return skill, {}
 
 
+def _connect_digest(digest: str, document: dict, effective: dict, revision: str = "", *, snapshot: tuple | None = None) -> str:
+    from ouroboros.config import _coerce_setting_value
+    from ouroboros.gateway.secret_rows import LaunchRowsChanged
+    from ouroboros.settings_launch_inputs import launch_binding_key, launch_binding_tag
+
+    facts = [revision, _on(effective.get("MCP_ENABLED"))]
+    rows = effective.get("MCP_SERVERS", [])
+    if rows == _coerce_setting_value("MCP_SERVERS", document.get("MCP_SERVERS")):
+        # No launch rows: a saved file's revision identifies the preview, without hashing its
+        # secrets into a client-visible token. The writer still compares exact bytes under lock.
+        return hashlib.sha256(json.dumps([*facts, snapshot]).encode()).hexdigest()
+    if not (witness := launch_binding_key()):
+        raise LaunchRowsChanged("Restart Ouroboros to verify the launch servers before connecting this skill. Nothing was saved.")
+    return launch_binding_tag(witness, "mcp-connect", [*facts, digest, rows])
+
+
 def preview_connect(drive_root: pathlib.Path, skill_name: str) -> Dict[str, Any]:
     """Passive preview: the exact rows, what will run, which other servers start; writes nothing."""
     from ouroboros.gateway import owner_settings as owner
+    from ouroboros.gateway.secret_rows import LaunchRowsChanged
+    from ouroboros.provider_connections import settings_snapshot
 
     skill, refusal = _selected(drive_root, skill_name)
     if refusal:
         return refusal
-    digest = owner.settings_document_digest()  # before the read: a later change makes the confirm refuse
+    snapshot, digest = settings_snapshot(), owner.settings_document_digest()
     try:
-        plan = plan_connect(skill, owner._owner_settings_document(strict=True))
+        effective, document = owner.settings_read_view(strict=True)
+        if snapshot != settings_snapshot() or digest != owner.settings_document_digest():
+            return _refusal("settings_precondition_failed", _STALE_DOCUMENT)
+        plan = plan_connect(skill, effective)
+        confirmation = _connect_digest(digest, document, effective, skill.content_hash, snapshot=snapshot)
     except owner.SettingsPreconditionFailed as exc:  # a present settings file that does not read as a document
         return _refusal("settings_unreadable", str(exc))
+    except LaunchRowsChanged as exc:
+        return _refusal("settings_precondition_failed", str(exc))
     blockers = _not_ready(drive_root, skill)
     home, domain_refusal = _work_copy(skill)
     for item, decl in zip(plan["servers"], skill.manifest.mcp_servers):
@@ -354,7 +379,7 @@ def preview_connect(drive_root: pathlib.Path, skill_name: str) -> Dict[str, Any]
     note = (f"Saved in Settings, not supplied by this skill: {', '.join(pending)}. "
             "The server’s own settings can supply these values separately.") if pending else ""
     return {"ok": True, "skill": skill.name, "content_hash": skill.content_hash, "ready": not blockers,
-            "blockers": blockers, "settings_digest": digest, **({"grant_note": note} if note else {}),
+            "blockers": blockers, "settings_digest": confirmation, **({"grant_note": note} if note else {}),
             "next_action": "" if not blockers or domain_refusal else "Finish this skill's setup on its Skills "
                            "card (review, turn on, access, packages) before connecting its tools.", **plan}
 
@@ -364,6 +389,8 @@ def connect(drive_root: pathlib.Path, skill_name: str, *, expected_content_hash:
     """Apply the previewed Connect: one owner settings write of ``CONNECT_KEYS``, or a typed refusal."""
     from ouroboros.deployment_policy import DeploymentPolicyRefusal
     from ouroboros.gateway import owner_settings as owner
+    from ouroboros.gateway.secret_rows import LaunchRowsChanged, authored_list, require_effective_mcp_enables
+    from ouroboros.provider_connections import settings_snapshot
 
     if not settings_digest:
         return _refusal("settings_digest_required", "Confirm with the settings_digest of the Connect tools preview.", 400)
@@ -376,7 +403,11 @@ def connect(drive_root: pathlib.Path, skill_name: str, *, expected_content_hash:
         return _refusal("skill_not_ready", "This skill can't run its tools yet: " + "; ".join(blockers) + ".")
     try:
         with owner.settings_document_mutation():
-            plan = plan_connect(skill, owner._owner_settings_document(strict=True))
+            snapshot, digest = settings_snapshot(), owner.settings_document_digest()
+            effective, document = owner.settings_read_view(strict=True)
+            if _connect_digest(digest, document, effective, skill.content_hash, snapshot=snapshot) != settings_digest:
+                return _refusal("settings_precondition_failed", _STALE_DOCUMENT)
+            plan = plan_connect(skill, effective)
             facts = {key: plan[key] for key in ("servers", "other_servers")}
             if plan["conflict"]:
                 return _refusal("mcp_server_conflict", next(s["conflict"] for s in plan["servers"] if s["conflict"])
@@ -386,13 +417,24 @@ def connect(drive_root: pathlib.Path, skill_name: str, *, expected_content_hash:
                                 "on; confirm that too.", **facts)
             if not plan["changed"]:
                 return {"ok": True, "saved": False, "changed": False, "skill": skill.name, "mcp_enabled": True, **facts}
-            changes = {"MCP_SERVERS": plan["_rows"], "MCP_ENABLED": True}
+            choices = authored_list("MCP_SERVERS", document, effective["MCP_SERVERS"], plan["_rows"])
+            # Do not author or drop a disk-inheritance marker outside the list operation.
+            written = owner.DecidedSettings({"MCP_ENABLED": True, **{key: value for key, value in choices.items() if value is not None}},
+                                            {key for key, value in choices.items() if value is None})
 
-            def still_planned(document: Dict[str, Any]) -> str:
-                return "" if plan_connect(skill, document)["_rows"] == plan["_rows"] else _STALE_DOCUMENT
+            def still_planned() -> str:
+                under_lock = owner.settings_in_place_of(document)
+                if _connect_digest(digest, document, under_lock, skill.content_hash, snapshot=settings_snapshot()) != settings_digest:
+                    return _STALE_DOCUMENT
+                owner.check_explicit_settings_choices({"MCP_ENABLED": True, "MCP_SERVERS": plan["_rows"]})
+                landed = {key: value for key, value in {**document, **written}.items() if key not in written.dropped}
+                require_effective_mcp_enables(plan["_rows"], owner.settings_in_place_of(landed)["MCP_SERVERS"])
+                return ""
 
-            receipt = owner._owner_update_settings(owner.fields_on_saved_document(changes, still_planned),
-                                                   settings_digest, authored_keys=CONNECT_KEYS)
+            # Both the file and the projected launch state must still agree under the settings lock.
+            receipt = owner._owner_write_settings(written, expected_digest=digest, precondition=still_planned)
+    except LaunchRowsChanged as exc:
+        return _refusal("launch_rows_changed", str(exc))
     except DeploymentPolicyRefusal as exc:  # the writer's typed refusal of a managed choice: nothing was written
         return _refusal(owner.MANAGED_BY_DEPLOYMENT, str(exc), 403)
     except owner.SettingsPreconditionFailed as exc:

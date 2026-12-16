@@ -78,6 +78,8 @@ export const KEPT_REASONS = {
     restart: 'stopped by a restart',
     capture_unproven: 'unique work not verified saved',
     unproven_excluded_inputs: 'a repository or files outside its patch could not be saved first',
+    checkout_ownership_unproven: 'without proof the folder belongs to this review copy',
+    checkout_git_locked: 'locked by Git',
     retained_evidence: 'marked as evidence, or could not be read through',
     undeclared_environment: 'no recorded owner',
     owner_keep: 'you asked to keep it',
@@ -589,7 +591,7 @@ function groupWhy(group, days, free) {
         said.loss ? fmt(said.loss) : '',
         group.id === 'service_folders' && overlapOf(free) ? overlapWords(overlapOf(free)) : '',
         group.inside_wait ? fmt('{n} of {total} folders finished less than {days} days ago.', { n: number(group.inside_wait), total: number(group.count), days }) : '',
-        group.in_use ? plural(group.in_use, '{n} stays; each item names its reason below.', '{count} stay; each item names its reason below.') : '',
+        group.in_use ? plural(group.in_use, '{n} stays. Choose Back to see Kept.', '{count} stay. Choose Back to see Kept.') : '',
         group.unreadable ? plural(group.unreadable, '{n} stays: its task record could not be read.', '{count} stay: their task record could not be read.') : '',
     ].filter(Boolean).join(' ');
 }

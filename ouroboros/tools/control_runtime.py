@@ -13,7 +13,6 @@ from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, comple
 
 import inspect
 import logging
-import os
 
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.utils import run_cmd, utc_now_iso
@@ -300,16 +299,13 @@ def _set_tool_timeout(ctx: ToolContext, seconds: int) -> str:
     # Only this field is written: the runtime mode and every other saved value stay as they are on
     # disk (an owner's pending next-boot mode included), so the agent cannot change its Access or
     # lower a ratcheted mode here, and the process environment takes the field alone.
-    from ouroboros.gateway.owner_settings import (
-        _owner_update_settings,
-        fields_on_saved_document,
-        settings_document_mutation,
-    )
+    from ouroboros.config import apply_settings_to_env
+    from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document, settings_document_mutation
 
-    key = "OUROBOROS_TOOL_TIMEOUT_SEC"
+    fields = {"OUROBOROS_TOOL_TIMEOUT_SEC": timeout_sec}
     with settings_document_mutation():
-        _owner_update_settings(fields_on_saved_document({key: timeout_sec}))
-        os.environ[key] = str(timeout_sec)  # under the same lock as the commit
+        _owner_update_settings(fields_on_saved_document(fields))
+        apply_settings_to_env(fields, keys=fields)
     return f"OK: OUROBOROS_TOOL_TIMEOUT_SEC set to {timeout_sec}s and applied immediately."
 
 

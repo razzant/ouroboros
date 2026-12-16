@@ -46,7 +46,8 @@ def choose(client, placement, *answers):
     inputs = iter(answers)
     lines = []
 
-    async def ask(_):
+    async def ask(_, *, context=()):
+        lines.extend(text for text, _ in context)
         return next(inputs)
 
     result = asyncio.run(rooms.choose(client, placement, ask, lines.append))

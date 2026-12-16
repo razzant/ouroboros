@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from contextlib import nullcontext
 from typing import Any, Dict, Mapping
 
@@ -78,6 +77,8 @@ async def api_owner_effort_range(request: Request) -> JSONResponse:
 
 
 def _api_owner_effort_range_sync(request: Request, body: Any) -> JSONResponse:
+    from ouroboros.config import apply_settings_to_env
+
     refusal = effort_range_refusal(body)
     if refusal:
         return unsaved_error(refusal, 400, code="effort_range_invalid")
@@ -104,8 +105,7 @@ def _api_owner_effort_range_sync(request: Request, body: Any) -> JSONResponse:
             previous = main_cognition()["effort_range"]
             digest = settings_document_digest()
             _owner_update_settings(_set_range, digest, authored_keys=EFFORT_RANGE_KEYS)
-            for key, value in values.items():
-                os.environ[key] = value
+            apply_settings_to_env(values, keys=values)
             cognition = main_cognition()
     _owner_audit(request, "effort_range", {"project_id": project_id, "effort_range": current, "previous_effort_range": previous})
     return JSONResponse({"ok": True, "project_id": project_id, "effort_range": current, "cognition": cognition})
@@ -119,7 +119,7 @@ async def api_owner_subagents_mode(request: Request) -> JSONResponse:
 
 
 def _api_owner_subagents_mode_sync(request: Request, body: Any) -> JSONResponse:
-    from ouroboros.config import VALID_SUBAGENTS_MODES
+    from ouroboros.config import VALID_SUBAGENTS_MODES, apply_settings_to_env
 
     mode = str(body.get("mode") or "").strip().lower() if isinstance(body, dict) else ""
     if mode not in VALID_SUBAGENTS_MODES:
@@ -137,9 +137,9 @@ def _api_owner_subagents_mode_sync(request: Request, body: Any) -> JSONResponse:
             previous = old["subagents_mode"]
         else:
             previous = main_cognition()["subagents_mode"]
-            _owner_update_settings(lambda current: {**current, "OUROBOROS_SUBAGENTS_MODE": mode},
-                                   settings_document_digest(), authored_keys=("OUROBOROS_SUBAGENTS_MODE",))
-            os.environ["OUROBOROS_SUBAGENTS_MODE"] = mode
+            values = {"OUROBOROS_SUBAGENTS_MODE": mode}
+            _owner_update_settings(lambda current: {**current, **values}, settings_document_digest(), authored_keys=tuple(values))
+            apply_settings_to_env(values, keys=values)
             cognition = main_cognition()
     _owner_audit(request, "subagents_mode", {"project_id": project_id, "subagents_mode": mode, "previous_subagents_mode": previous})
     return JSONResponse({"ok": True, "project_id": project_id, "subagents_mode": mode, "cognition": cognition})
@@ -570,7 +570,8 @@ def _write_main_route(request: Request | None, choice: dict, *, origin: dict | N
         return updated
 
     record_settings_change(request, _owner_update_settings(
-        transform, settings_document_digest(), authored_keys=("OUROBOROS_MODEL", "USE_LOCAL_MAIN")), origin=origin)
+        transform, settings_document_digest(), authored_keys=("OUROBOROS_MODEL", "USE_LOCAL_MAIN"),
+        role_options="main"), origin=origin)
     return result
 
 

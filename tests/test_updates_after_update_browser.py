@@ -38,6 +38,8 @@ LABELS = ["Source", "Observed", "RSS peak", "CPU time, process lifetime", "CPU s
 
 
 def sample(generation, source, observed_at, **values):
+    """A recorded sample; its first dispatch by default as a sample from before the server recorded receipts wrote
+    it (the handler's seconds between two monotonic stamps of one process)."""
     return {"generation": generation, "source_sha": source, "observed_at": observed_at, "pid": 41812,
             "scope": "server_process", "rss_bytes": 1153433600, "rss_measure": "peak", "cpu_seconds": 842.611204,
             "cpu_percent": 21.402913, "cpu_interval_seconds": 1800.508117, "duty_overruns": None,
@@ -51,8 +53,9 @@ AFTER = sample("d54e68d9ea1c43f9a617c9b226f3ffde", TARGET, "2026-10-21T09:12:05.
                rss_bytes=1331691520, cpu_seconds=1137.432162, cpu_percent=58.38595954311026,
                cpu_interval_seconds=1428.2196088329947, duty_overruns={"reconcile_owner_bindings": 1},
                direct_message_first_dispatch={"task_id": "4e15961e", "attempt_id": "turn_602bcfa57861",
-                                              "accepted_at": 148783.524252125, "dispatched_at": 148798.762589166,
-                                              "seconds": 15.238337040995248})
+                                              "dispatch": "observed_send",
+                                              "dispatched_at": "2026-10-21T09:10:12.762589+00:00",
+                                              "seconds": 2.041, "owner_wait_sec": 15.238})
 
 
 def record(operation=OPERATION, before=BEFORE, after=AFTER, outcome="applied"):
@@ -369,7 +372,8 @@ def test_samples_are_rows_of_their_last_attempt_and_survive_refreshes(updates_ui
     assert after["CPU time, process lifetime"]["value"] == "19 min"
     assert after["CPU share, sample interval"]["value"] == "58.4 % over 24 min"
     assert after["Duty overruns"]["value"] == "reconcile owner bindings ×1"
-    assert after["Direct message to first model call"]["value"] == "15 s from acceptance · task 4e15961e"
+    assert after["Direct message to first model call"]["value"] == "15 s from acceptance · handler 2.0 s · task 4e15961e"
+    assert before["Direct message to first model call"]["value"] == "handler 2.5 s · task c41f9e02"  # an older sample
     assert "Duty overruns" not in before  # null is never shown as 0
     assert opened["rawShown"] and opened["rawLabel"] == "Raw record" and opened["rawText"] is None
     capture(page, prefix + "-open", "#updates-attempt-details > summary")
@@ -403,11 +407,20 @@ def test_samples_are_rows_of_their_last_attempt_and_survive_refreshes(updates_ui
     kept = facts(page)
     assert kept["open"] and kept["rawOpen"] and kept["rawText"] == shown["rawText"]
     assert [pair["value"] for pair in kept["pairs"]] == [pair["value"] for pair in shown["pairs"]]
-    current["status"]["after_update"]["after"]["direct_message_first_dispatch"]["seconds"] = 3.75
+    current["status"]["after_update"]["after"]["direct_message_first_dispatch"]["owner_wait_sec"] = 3.75
     refresh(page, transport, reads)
     moved = facts(page)
-    assert moved["open"] and moved["rawOpen"] and '"seconds": 3.75' in moved["rawText"]
-    assert moved["pairs"][-1]["value"] == "3.8 s from acceptance · task 4e15961e"
+    assert moved["open"] and moved["rawOpen"] and '"owner_wait_sec": 3.75' in moved["rawText"]
+    assert moved["pairs"][-1]["value"] == "3.8 s from acceptance · handler 2.0 s · task 4e15961e"
+
+    current["status"]["after_update"]["after"]["direct_message_first_dispatch"] = {
+        "task_id": "quick", "attempt_id": "turn_quick", "dispatch": "response_only", "seconds": None,
+        "owner_wait_sec": None, "observed_at": "2026-10-21T09:11:00+00:00",
+    }
+    refresh(page, transport, reads)
+    untimed = facts(page)
+    assert untimed["open"] and untimed["rawOpen"] and '"seconds": null' in untimed["rawText"]
+    assert untimed["pairs"][-1]["value"] == "Response confirmed, send time unknown · task quick"
 
     toggle(page, "#updates-attempt-raw > summary", "Space")
     toggle(page, "#updates-attempt-details > summary", "Enter")

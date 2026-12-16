@@ -29,7 +29,6 @@ the frame and on reconnect, because the settings save path broadcasts nothing.
 from __future__ import annotations
 
 import logging
-import os
 import pathlib
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -231,12 +230,12 @@ def choose_language(drive_root: pathlib.Path, body: Any, *,
         return current
 
     with settings_document_mutation():
+        from ouroboros.config import apply_settings_to_env
+
         # This endpoint IS the author of the key, so an explicit English ("en") persists
         # as chosen rather than reading back as the not-chosen default.
         _owner_update_settings(_set, authored_keys=(SETTING_KEY,))
-        # Same-lock projection into this process's environment, like the other owner
-        # decisions: readers in this process see the tag before the next settings load.
-        os.environ[SETTING_KEY] = tag
+        apply_settings_to_env({SETTING_KEY: tag}, keys=(SETTING_KEY,))
     memory_error = ""
     if not is_english(tag):
         try:

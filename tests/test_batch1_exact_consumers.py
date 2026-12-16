@@ -98,7 +98,7 @@ def _is_command_child(popen):
     return isinstance(popen.args, (list, tuple)) and _COMMAND_CHILD in popen.args
 
 
-def _pooled_test_entry(*args):
+def _pooled_test_entry(*args, **kwargs):
     """Real worker_main and registry, with only model/extension setup replaced.
 
     The exact command's real communicate() first reports on this worker's own out_q
@@ -151,7 +151,7 @@ def _pooled_test_entry(*args):
     extension_loader.reload_all = lambda *_a, **_k: None
     import ouroboros.safety
     ouroboros.safety.check_safety = lambda *_a, **_k: (True, '')
-    worker_main(*args)
+    worker_main(*args, **kwargs)
 
 
 def _observe_command_child(proc, outgoing, workspace, seen, need, timeout=20.0):

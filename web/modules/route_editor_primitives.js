@@ -219,8 +219,12 @@ export function apiConnections(settings = {}, providerProfiles = {}) {
         return listed.filter((entry) => entry && entry.id).map((entry) => {
             const id = String(entry.id);
             const name = String(entry.name || '');
-            return { id, kind: String(entry.kind || connectionParts(id).kind), name,
-                builtin: entry.builtin === true || !name, enabled: entry.enabled !== false,
+            const kind = String(entry.kind || connectionParts(id).kind);
+            const stored = rows.find((row) => row?.kind === kind && row.name === (name || 'default'));
+            // On a confirmed switch the Settings cache can have the new array before read-back refreshes its metadata.
+            const enabled = typeof stored?.enabled === 'boolean' ? stored.enabled
+                : !name && Array.isArray(settings.OUROBOROS_CONNECTIONS) && !stored ? true : entry.enabled !== false;
+            return { id, kind, name, builtin: entry.builtin === true || !name, enabled,
                 configured: entry.configured === true, source: String(entry.source || ''),
                 ...(rows.some((row) => isKimiCodeRow(row) && row.name === name && connectionParts(id).kind === row.kind)
                     ? { profile: KIMI_CODE.profile } : {}),

@@ -10,15 +10,19 @@ import asyncio
 import os
 import re
 import sys
+from dataclasses import dataclass
 from textwrap import fill
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from ouroboros import cli_interactive_wire as wire
 
 if TYPE_CHECKING:
     from prompt_toolkit.document import Document
+    from prompt_toolkit.output import Output
 
 RestoreDraft = Callable[[str, tuple | None], bool]
+PromptContext = tuple[tuple[str, str], ...]  # Plain text and its existing transcript tone.
+PromptUpdate = Callable[[], tuple[str, PromptContext, tuple] | None]
 
 _UNSAFE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]")
 # The terminal sets its own background. Use its readable foreground for System text on either theme.
@@ -210,38 +214,118 @@ def _card_voice(row: dict) -> str:
     return "Work"
 
 
+def question_lines(quiz: dict, origin: str, *, hint: bool = True, current: dict | None = None,
+                   show_form: bool = True) -> Iterator[tuple[str, str]]:
+    """Keep the selected form separate from a newer observation of its lifecycle."""
+    if project := quiz.get("project_name"):
+        yield f"From Project {one(project)}", "strong"
+    if source := _presence_source_line(quiz):
+        yield source, "strong"
+    if quiz.get("choice_identity"):
+        yield f"Question reference: {one(quiz['choice_identity'])}", ""
+    if quiz.get("secret_request"):
+        return
+    yield str(quiz.get("question") or "Question"), ""
+    if show_form:
+        if quiz.get("stake"):
+            yield f"At stake: {quiz['stake']}", ""
+        for ix, option in enumerate(wire.option_rows(quiz), 1):
+            detail = f" — {one(option['detail'])}" if option.get("detail") else ""
+            recommended = " (recommended)" if option.get("recommended") else ""
+            yield f"  {ix}. {one(option.get('label'))}{detail}{recommended}", ""
+        for item in wire.rows(quiz.get("materials")):
+            yield "  " + file_line(item, "Question material", origin), ""
+        if quiz.get("host_facts"):
+            yield f"Host facts: {quiz['host_facts']}", ""
+    outcome = quiz if current is None else current
+    state = outcome.get("state", "open")
+    if state in wire.ANSWERABLE:
+        if show_form and state == "expired_terminal":
+            yield "The asking task finished. You can still answer the original question.", ""
+        if show_form and quiz.get("assumption"):
+            yield f"Without an answer: {one(quiz['assumption'])}", ""
+        if show_form and hint:
+            yield "/answer: pick an option or type a reply.", ""
+    else:
+        label = {"answered": "Answer recorded", "closed": "Question closed",
+                 "superseded": "Question was replaced"}.get(state, "Question status unavailable")
+        yield answer_record(outcome, label, confirmed=current is not None), ""
+
+
+def _presence_source_line(row: dict) -> str:
+    if source := presence_source(row):
+        url = source.get("url")
+        link = f" · {one(url)}" if isinstance(url, str) and url.startswith(("https://", "http://")) else ""
+        return f"Private Presence source: {one(source.get('label') or 'Place')}{link}"
+    return ""
+
+
+@dataclass
+class _Question:
+    result: asyncio.Future[str | None]
+    draft: Document
+    prompt: str
+    context: PromptContext
+    update: PromptUpdate | None
+    target: tuple | None  # None for a menu; () for a question that no longer shows a fresh answer form.
+    drawn: tuple[str, PromptContext, tuple | None] | None = None
+
+    @property
+    def presentation(self) -> tuple[str, PromptContext, tuple | None]:
+        return self.prompt, self.context, self.target
+
+
 class Terminal:
+    _plain_output: Output | None = None
+
     def __init__(self, status: Callable[[int], str], submit: Callable[[str, tuple | None, RestoreDraft], None],
-                 escape: Callable[[], None], done: Callable[[str], bool], answer_target: Callable[[], tuple]):
+                 escape: Callable[[], None], done: Callable[[str, Callable[[], None] | None], bool],
+                 answer_target: Callable[[], tuple]):
         from prompt_toolkit import PromptSession
+        from prompt_toolkit.application import get_app_session
         from prompt_toolkit.history import DummyHistory
+        from prompt_toolkit.output import DummyOutput
+        from prompt_toolkit.utils import is_dumb_terminal
 
         self.status, self.submit, self.escape, self.done = status, submit, escape, done
         self.answer_target = answer_target
-        self.drawn_target: tuple = ()
+        self._shown_target: tuple = ()
+        self._queued_target: tuple | None = None
         self.draft_target: tuple | None = None  # None: no draft; (): began with no exact question
         self.draft_revision = 0
         self.ending = False
         self.mark = prompt_mark(sys.stdout.encoding)
-        self.color = "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
-        self.question: tuple[asyncio.Future[str | None], Document, str] | None = None
+        output = get_app_session().output
+        self._plain_output = output if is_dumb_terminal() else None
+        self._plain_prompt: tuple[str, str, bool] | None = None
+        self.color = self._plain_output is None and "NO_COLOR" not in os.environ
+        self.question: _Question | None = None
         self.drafts: dict[int, tuple[Document, tuple | None]] = {}
         self.room: int | None = None
         self.lines: list[str] = []
+        if self._plain_output is not None:
+            self.lines.append("Simple terminal: use individual keys and Enter (CR or Ctrl+M) to submit.\r\n"
+                              "Corrections print on a new line; each pasted CR can submit.\r\n"
+                              "For a line-only shell, use ouroboros chat send or ouroboros run.\r\n")
+        # An implicit output lets prompt_toolkit run a different Application on a dumb
+        # terminal. Keep the original bindings and hooks; only its screen writes go to the sink.
         self.session = PromptSession(history=DummyHistory(), key_bindings=self._bindings(), multiline=True,
                                      prompt_continuation=lambda width, *_: " " * width, erase_when_done=True,
                                      message=self._prompt, bottom_toolbar=self._toolbar,
-                                     complete_while_typing=False, enable_open_in_editor=False)
+                                     complete_while_typing=False, enable_open_in_editor=False,
+                                     output=DummyOutput() if self._plain_output is not None else output)
         # The VT parser and then the key-binding matcher both wait on a bare Esc. Allow
         # split sequences and Alt+Enter without stacking the toolkit's two default delays.
         self.session.app.ttimeoutlen = 0.10
         self.session.app.timeoutlen = 0.05
         self.session.app.before_render += self._paint_lines
-        self.session.app.after_render += self._capture_target
+        self.session.app.after_render += self._note_question_paint
         self.session.default_buffer.on_text_changed += self._track_draft
 
-    def _capture_target(self, _app: Any) -> None:
-        self.drawn_target = self.answer_target()
+    @property
+    def drawn_target(self) -> tuple:
+        # The live census can disqualify a displayed form but cannot display a replacement.
+        return self._shown_target if self._shown_target and self._shown_target == self.answer_target() else ()
 
     def _track_draft(self, buffer: Any) -> None:
         if self.question is None:
@@ -259,37 +343,61 @@ class Terminal:
         encoding = sys.stdout.encoding or "utf-8"
         return text.encode(encoding, "backslashreplace").decode(encoding)
 
+    def _prompt_text(self) -> str:
+        return f"{fill(self.question.prompt, self.width() - 1)}\nChoice {self.mark}" if self.question else self.mark
+
     def _prompt(self) -> Any:
         from prompt_toolkit.formatted_text import ANSI
 
-        label = f"{fill(self.question[2], self.width() - 1)}\nChoice {self.mark}" if self.question else self.mark
-        return ANSI(self._paint(self._encodable(label), "accent"))
+        return ANSI(self._paint(self._encodable(self._prompt_text()), "accent"))
 
     def _toolbar(self) -> str:
         return self._encodable(self.status(self.width() - 1))
 
     def _bindings(self) -> Any:
-        from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.enums import DEFAULT_BUFFER
+        from prompt_toolkit.filters import Condition, has_focus
+        from prompt_toolkit.key_binding import ConditionalKeyBindings, KeyBindings
 
         keys = KeyBindings()
+        plain = Condition(lambda: self._plain_output is not None)
+
+        @keys.add("c-r", filter=plain)
+        @keys.add("c-s", filter=plain)
+        def skip_hidden_search(_event: Any) -> None:
+            # The plain renderer cannot show prompt_toolkit's separate search field.
+            pass
 
         @keys.add("enter")
         def submit(event: Any) -> None:
             buffer = event.current_buffer
-            text = buffer.text
-            if self.done(text):
+            original = buffer.document
+            text = original.text
+
+            def echo() -> None:
+                # A session command doesn't answer the choice. Don't redraw its form on the Panic path.
+                self._queue_plain_prompt(original, submitted=True, show_context=False)
+
+            plain_echo = echo if self._plain_output is not None else None
+            # Special commands schedule Panic first, then commit the pending echo before any feedback.
+            handled = self.done(text, plain_echo)
+            if handled:
                 if self.question is None:
                     self.draft_target = None
                 buffer.reset()
                 return
-            if not self.question and buffer.document.is_cursor_at_the_end and text.endswith("\\"):
+            if self.question is None and original.is_cursor_at_the_end and text.endswith("\\"):
                 buffer.delete_before_cursor(1)
                 buffer.insert_text("\n")
                 return
+            if (question := self._current_question()) is not None and question.drawn != question.presentation:
+                self.refresh()  # Keep the input; only a later press at the shown choice can submit it.
+                return
+            if plain_echo is not None:
+                self._queue_plain_prompt(original, submitted=True)  # Enter can share a batch with the last keys.
             if self.question is not None:
                 self._end_question(text)
                 return
-            original = buffer.document
             target, self.draft_target = self.draft_target, None
             buffer.reset()
             self.submit(text, target, self.restore_slot(original))
@@ -307,6 +415,8 @@ class Terminal:
 
         @keys.add("c-c")
         def clear(event: Any) -> None:
+            if self._plain_output is not None:
+                self._close_plain_prompt()
             if not self._end_question(None):
                 self.draft_target = None
                 self.draft_revision += 1  # Also invalidates a pending restoration when the editor was already empty.
@@ -315,7 +425,7 @@ class Terminal:
         @keys.add("c-d")
         def eof(event: Any) -> None:
             if not event.current_buffer.text:
-                self.done("/exit")
+                self.done("/exit", None)
             else:
                 event.current_buffer.delete()
 
@@ -324,7 +434,9 @@ class Terminal:
             if not self._end_question(None):
                 self.escape()
 
-        return keys
+        # On a rich terminal the toolkit handles its own (visible) search field.
+        # Only the editor rendered by the client can send or choose an action.
+        return ConditionalKeyBindings(keys, has_focus(DEFAULT_BUFFER))
 
     async def run(self) -> None:
         try:
@@ -333,6 +445,8 @@ class Terminal:
             pass
         finally:
             self.ending = True
+            if self._plain_output is not None:
+                self._close_plain_prompt()
             self._flush_lines()
 
     def finish(self) -> None:
@@ -341,24 +455,25 @@ class Terminal:
         if self.session.app.is_running:
             self.session.app.exit(result="")
 
-    async def ask(self, question: str) -> str | None:
+    async def ask(self, question: str, *, context: PromptContext = (), update: PromptUpdate | None = None,
+                  target: tuple | None = None) -> str | None:
         if self.ending:
             return None
         buffer = self.session.default_buffer
         which = asyncio.get_running_loop().create_future()
-        self.question = (which, buffer.document, one(question))
+        self.question = _Question(which, buffer.document, one(question), context, update, target)
         buffer.reset()
         self.refresh()
         try:
             return await which
         finally:
-            if self.question is not None and self.question[0] is which:
+            if self.question is not None and self.question.result is which:
                 self._end_question(None)
 
     def _end_question(self, result: str | None) -> bool:
         if self.question is None:
             return False
-        which, draft, _ = self.question
+        which, draft = self.question.result, self.question.draft
         # Bytes already queued after Esc/Enter must reach the restored editor.
         self.session.default_buffer.reset(document=draft)
         self.session.default_buffer.selection_state = draft.selection
@@ -409,10 +524,13 @@ class Terminal:
             self.draft_target = target
         # No previous room: carry the unaddressed draft into the selected room; never submit it.
         self.room = chat
+        self._shown_target, self._queued_target = (), None
         self.refresh()
 
     def say(self, text: str, tone: str = "") -> None:
-        self.lines.append(self._paint(self._encodable(safe(text)), tone) + "\r\n")
+        if self._plain_output is not None:
+            self._close_plain_prompt()
+        self.lines.append(self._line(text, tone))
         if self.session.app.is_running:
             self.refresh()
         else:
@@ -421,21 +539,96 @@ class Terminal:
     def show_help(self) -> None:
         self.say(HELP)
 
+    def _line(self, text: str, tone: str) -> str:
+        return self._paint(self._encodable(safe(text)), tone) + "\r\n"
+
+    def _current_question(self) -> _Question | None:
+        question = self.question
+        if question and question.update and (updated := question.update()) is not None:
+            prompt, context, target = updated
+            question.prompt, question.context, question.target = one(prompt), context, target
+        return question
+
+    def _queue_question_context(self, leading: str = "") -> bool:
+        question = self._current_question()
+        # Ordinary output still arrives immediately. Repeat only the open choice's own form
+        # at the end of that batch, before the same editor, rather than on every keystroke.
+        if not question or not question.context or (question.drawn == question.presentation and not self.lines):
+            return False
+        self._close_plain_prompt()
+        if leading:
+            self.lines.append(leading)
+        self.lines.extend(self._line(text, tone) for text, tone in question.context)
+        if question.target is not None:
+            self._queued_target = question.target
+        return True
+
+    def _close_plain_prompt(self) -> None:
+        if self._plain_prompt is not None:
+            self.lines.append("\r\n")
+            self._plain_prompt = None
+
+    def _queue_plain_prompt(self, document: Document, *, submitted: bool = False, show_context: bool = True) -> None:
+        toolbar = "" if submitted else f"{safe(self._toolbar())}\n"
+        context_queued = show_context and self._queue_question_context(toolbar)
+        prompt = self._prompt_text() if show_context else self.mark
+        previous = self._plain_prompt
+        heading = previous[0] if submitted and previous is not None else toolbar + prompt
+        at_end = submitted or document.is_cursor_at_the_end
+        draft = safe(document.text)
+        if not at_end:
+            draft += f" [cursor after {document.cursor_position} characters]"
+        current = (heading, draft, at_end)
+        if current != previous:
+            if (previous is not None and heading == previous[0] and at_end and previous[2]
+                    and draft.startswith(previous[1])):
+                text = draft[len(previous[1]):]
+            else:
+                self._close_plain_prompt()
+                # A correction needs a fresh line, not another copy of an unchanged toolbar.
+                same_heading = previous is not None and heading == previous[0]
+                prefix = prompt if context_queued or same_heading else heading
+                text = prefix + draft
+            self.lines.append(self._encodable(text))
+            self._plain_prompt = current
+        if submitted:
+            self._close_plain_prompt()
+
     def _flush_lines(self) -> None:
         if self.lines:
-            output = self.session.output
-            output.enable_autowrap()
-            output.write_raw("".join(self.lines))
+            output = self._plain_output
+            text = "".join(self.lines)
+            if output is None:
+                output = self.session.output
+                output.enable_autowrap()
+            else:
+                text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+            output.write_raw(text)
             output.flush()
             self.lines.clear()
+            if self._queued_target is not None:
+                self._shown_target, self._queued_target = self._queued_target, None
 
     def _paint_lines(self, app: Any) -> None:
-        if self.lines:
+        if self._plain_output is None and not (self.ending or app.is_done):
+            self._queue_question_context()
+        if self._plain_output is not None:
+            if self.ending or app.is_done:
+                self._close_plain_prompt()
+            else:
+                self._queue_plain_prompt(self.session.default_buffer.document)
+            self._flush_lines()
+        elif self.lines:
             # This is our output, on the app's event loop. Replace the editor's old paint before
             # writing the transcript, but keep raw input attached so Enter never becomes Ctrl+J.
             app.renderer.erase()
             self._flush_lines()
             app.renderer.request_absolute_cursor_position()
+
+    def _note_question_paint(self, app: Any) -> None:
+        # The transcript/plain prompt has flushed in before_render, and the rich prompt in render.
+        if self.question is not None and not (self.ending or app.is_done):
+            self.question.drawn = self.question.presentation
 
     def show_message(self, row: dict, origin: str) -> None:
         role, msg_type = row.get("role"), row.get("msg_type")
@@ -483,42 +676,22 @@ class Terminal:
             self.say(f"System: {limitation}", "system")
 
     def show_presence_source(self, row: dict) -> None:
-        if source := presence_source(row):
-            url = source.get("url")
-            link = f" · {one(url)}" if isinstance(url, str) and url.startswith(("https://", "http://")) else ""
-            self.say(f"Private Presence source: {one(source.get('label') or 'Place')}{link}", "strong")
+        if source := _presence_source_line(row):
+            self.say(source, "strong")
 
     def show_question(self, quiz: dict, origin: str, *, hint: bool = True) -> None:
-        if project := quiz.get("project_name"):
-            self.say(f"From Project {one(project)}", "strong")
-        self.show_presence_source(quiz)
-        if quiz.get("choice_identity"):
-            self.say(f"Question reference: {one(quiz['choice_identity'])}")
+        for text, tone in question_lines(quiz, origin, hint=hint):
+            self.say(text, tone)
         if quiz.get("secret_request"):
             self.show_secret_request(quiz)
+
+    def note_question_display(self, target: tuple, *, replace_shown: bool) -> None:
+        if not replace_shown and (self._shown_target or self._queued_target):
             return
-        self.say(str(quiz.get("question") or "Question"))
-        if quiz.get("stake"):
-            self.say(f"At stake: {quiz['stake']}")
-        for ix, option in enumerate(wire.option_rows(quiz), 1):
-            detail = f" — {one(option['detail'])}" if option.get("detail") else ""
-            self.say(f"  {ix}. {one(option.get('label'))}{detail}" + (" (recommended)" if option.get("recommended") else ""))
-        for item in wire.rows(quiz.get("materials")):
-            self.say("  " + file_line(item, "Question material", origin))
-        if quiz.get("host_facts"):
-            self.say(f"Host facts: {quiz['host_facts']}")
-        state = quiz.get("state", "open")
-        if state in wire.ANSWERABLE:
-            if state == "expired_terminal":
-                self.say("The asking task finished. You can still answer the original question.")
-            if quiz.get("assumption"):
-                self.say(f"Without an answer: {one(quiz['assumption'])}")
-            if hint:
-                self.say("/answer: pick an option or type a reply.")
+        if self.session.app.is_running:
+            self._queued_target = target  # Becomes eligible only after the transcript writes.
         else:
-            label = {"answered": "Answer recorded", "closed": "Question closed",
-                     "superseded": "Question was replaced"}.get(state, "Question status unavailable")
-            self.say(answer_record(quiz, label))
+            self._shown_target = target  # say() wrote it synchronously before this call.
 
     def show_secret_request(self, quiz: dict) -> None:
         skill = one(wire.mapping(quiz.get("secret_request")).get("plugin_name") or "An integration")
@@ -540,7 +713,8 @@ class Terminal:
             self.say(f"Secret request for {skill}: {one(state)}.")
 
     def width(self) -> int:
-        return max(2, self.session.output.get_size().columns)
+        output = self._plain_output if self._plain_output is not None else self.session.output
+        return max(2, output.get_size().columns)
 
     def refresh(self) -> None:
         if self.session.app.is_running:

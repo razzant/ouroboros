@@ -1031,7 +1031,7 @@ def test_a_checkout_registration_in_a_work_repository_is_read_confined_by_its_ow
 
     from ouroboros import worktree_removal
     from ouroboros.tools.review_checkout import (
-        CheckoutPreparationUnconfirmed, _discard_checkout, _materialize_checkout, _registration,
+        CheckoutPreparationUnconfirmed, _checkout_offer_hold, _discard_checkout, _materialize_checkout, _registration,
     )
     from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject, isolated_checkout
     from ouroboros.worktree_removal import directory_identity, listed_worktree, worktree_registration_identity
@@ -1056,6 +1056,7 @@ def test_a_checkout_registration_in_a_work_repository_is_read_confined_by_its_ow
     assert (service_checkout / "unrelated").read_bytes() == b"service files"
     if mapping == "another_address":
         assert _registration(str(repo), checkout).startswith("unknown (worktree list failed: WorkDomainRefused(")
+        assert _checkout_offer_hold(checkout, {}, "") == "checkout_ownership_unproven"
         with pytest.raises(ValueError, match="at another address"):
             worktree_registration_identity(common, checkout)
         with pytest.raises(CheckoutPreparationUnconfirmed, match="identical paths"):
@@ -1078,8 +1079,19 @@ def test_a_checkout_registration_in_a_work_repository_is_read_confined_by_its_ow
     assert _registration(str(repo), checkout) == "registered"  # Git in the container prints the service's spelling
     with service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen:
         identity, linked = directory_identity(common), worktree_registration_identity(common, checkout)
+        with monkeypatch.context() as reads:
+            reads.setattr(worktree_removal, "_registry_entries", lambda *_: pytest.fail("preview may not list Git"))
+            reads.setattr(work_domain, "run_in_work", lambda *_a, **_k: pytest.fail("preview may not run commands"))
+            assert _checkout_offer_hold(checkout, {}, "") == ""
     assert seen == [], seen
     assert identity[0] == str(common) and linked[0] == str(common / "worktrees" / "repo.noindex"), (identity, linked)
+    _git(repo, "worktree", "lock", "--reason", "retained outside Free", str(checkout))
+    with service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen, monkeypatch.context() as reads:
+        reads.setattr(worktree_removal, "_registry_entries", lambda *_: pytest.fail("preview may not list Git"))
+        reads.setattr(work_domain, "run_in_work", lambda *_a, **_k: pytest.fail("preview may not run commands"))
+        assert _checkout_offer_hold(checkout, {}, "") == "checkout_git_locked"
+    assert seen == [], seen
+    _git(repo, "worktree", "unlock", str(checkout))
     service_admin = env.root / "service" / "fake-admin"
     service_admin.mkdir()
     (service_admin / "gitdir").write_text(str(checkout / ".git"), encoding="utf-8")
@@ -1093,6 +1105,7 @@ def test_a_checkout_registration_in_a_work_repository_is_read_confined_by_its_ow
             return lstat(path)
 
         host.setattr(work_domain, "lstat", no_service_stat)
+        assert _checkout_offer_hold(checkout, {}, "") == "checkout_ownership_unproven"
         with pytest.raises(ValueError, match="outside its registry"):
             worktree_registration_identity(common, checkout)
     assert not seen
@@ -1102,6 +1115,7 @@ def test_a_checkout_registration_in_a_work_repository_is_read_confined_by_its_ow
     (common / "worktrees" / "half-made").mkdir()
     with service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen:
         found = worktree_registration_identity(common, checkout)
+        assert worktree_registration_identity(common, checkout, linked_only=True) == []
     assert seen == [] and found == linked, (seen, found)
     (common / "worktrees" / "linked").symlink_to(common / "worktrees" / "repo.noindex", target_is_directory=True)
     with pytest.raises(ValueError, match="is a link this cannot read"):

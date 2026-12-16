@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, settingsRow, writeEntry } from '../modules/settings_controls.js';
+import { bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, settingsRow, settingsSnapshot, writeEntry } from '../modules/settings_controls.js';
 import { setRowMeta } from '../modules/ui_primitives.js';
 import { isLivePage } from '../modules/live_pages.js';
 import { isDoorId } from '../modules/settings_pages.js';
@@ -53,7 +53,7 @@ function fakeServer(routes, values = {}) {
         if (stale.length) return response({ error: `${stale[0]} changed since it was read.`, saved: false, code: 'settings_changed_elsewhere' }, 409);
         const changes = {};
         for (const [key, value] of Object.entries(body)) {
-            if (['if_unchanged', 'allow_empty_review_pool', 'unset'].includes(key) || same(server.values[key], value)) continue;
+            if (['if_unchanged', 'allow_empty_review_pool', 'unset', 'undo'].includes(key) || same(server.values[key], value)) continue;
             server.version += 1;
             changes[key] = { old: server.values[key], new: value, token: `${key}@${server.version}` };
             server.values[key] = value;
@@ -121,6 +121,32 @@ test('a typed value commits on change, never on input, once; it says what it was
     assert.equal(view.line(TOTAL), 'Saved · was 250 · Undo');
 });
 
+test('Undo presents the proof its receipt returned for a stored value no new save may write, and only then', async (t) => {
+    const { server, view } = await start(t, [TOTAL, ALLOWANCE], { values: { TOTAL_BUDGET: 0, [ALLOWANCE.id]: 0 } });
+    assert.equal(view.meta(TOTAL), 'No limit set');
+    assert.equal(view.container.querySelector('[data-setting-no-limit]'), null);
+    server.answers.push(async (body) => {
+        const receipt = await server.save(body).json();
+        receipt.changes.TOTAL_BUDGET.undo = 'proof-1';  // the server's proof of this change's inverse (#5233)
+        return response(receipt);
+    });
+    await view.type(TOTAL, '250');
+    assert.deepEqual(server.posts[0], { TOTAL_BUDGET: 250 });
+    assert.equal(view.meta(TOTAL), TOTAL.meta);
+    assert.equal(view.line(TOTAL), 'Saved · was no limit · Undo');
+    await view.press(view.undo());
+    assert.deepEqual(server.posts[1], { TOTAL_BUDGET: 0, if_unchanged: { TOTAL_BUDGET: 'TOTAL_BUDGET@1' },
+        undo: { TOTAL_BUDGET: 'proof-1' } });
+    assert.equal(view.meta(TOTAL), 'No limit set');
+    assert.equal(view.line(TOTAL), 'Saved · was 250 · Undo');
+    await view.press(view.undo());
+    assert.deepEqual(server.posts[2], { TOTAL_BUDGET: 250, if_unchanged: { TOTAL_BUDGET: 'TOTAL_BUDGET@2' } });
+    assert.equal(view.line(TOTAL), 'Saved · was no limit · Undo');
+    assert.equal(view.meta(ALLOWANCE), ALLOWANCE.meta, 'a daily allowance of zero allows no spend');
+    await view.type(ALLOWANCE, '4');
+    assert.match(view.line(ALLOWANCE), /was 0/);
+});
+
 test('a row put away while a read repaints and shown again (a level kept for a return) still says its result', async (t) => {
     const { server, view } = await start(t, [TOTAL]);
     const [node] = view.container.querySelectorAll('[data-setting-row]');
@@ -142,7 +168,7 @@ test('Undo restores absence with unset, and restores a previously stored value w
             return response(receipt);
         });
         const outcome = await commitSetting(TOTAL, 250);
-        assert.equal(outcome.oldAbsent, oldAbsent);
+        assert.deepEqual(outcome.unset, oldAbsent ? ['TOTAL_BUDGET'] : []);
         assert.equal(view.line(TOTAL), 'Saved · was 200 · Undo');
         // The real server resolves the omitted key to its effective default in the receipt.
         if (oldAbsent) server.answers.push(() => server.save({ TOTAL_BUDGET: 200 }));
@@ -155,6 +181,36 @@ test('Undo restores absence with unset, and restores a previously stored value w
         assert.equal(view.field(TOTAL).value, '200');
         assert.equal(view.line(TOTAL), 'Saved · was 250 · Undo');
     });
+});
+
+test('Undo uses the effective inverse supplied by the fresh-limit receipt, not its stored absence', async (t) => {
+    const { server, view } = await start(t, [ROUNDS]);
+    server.answers.push(async (body) => {
+        const receipt = await server.save(body).json();
+        Object.assign(receipt.changes[ROUNDS.id], { old_absent: true, undo_unset: false });
+        return response(receipt);
+    });
+    await view.type(ROUNDS, '15');
+    await view.press(view.undo());
+    assert.deepEqual(server.posts[1], { [ROUNDS.id]: 'unlimited', if_unchanged: { [ROUNDS.id]: `${ROUNDS.id}@1` } });
+});
+
+test('A former no-limit budget whose Undo proof is gone reports the unavailable action, not a new edit', async (t) => {
+    const { server, view } = await start(t, [PER_TASK], { values: { [PER_TASK.id]: 0 } });
+    assert.equal(view.meta(PER_TASK), 'No limit set');
+    server.answers.push(async (body) => {
+        const receipt = await server.save(body).json();
+        receipt.changes[PER_TASK.id].undo = 'proof-1';
+        return response(receipt);
+    });
+    await view.type(PER_TASK, '13');
+    const text = 'This Undo is no longer available. Reload Settings to see the current value.';
+    server.answers.push(() => response({ error: text, saved: false, code: 'settings_changed_elsewhere',
+        reason_code: 'settings_undo_unavailable' }, 409));
+    await view.press(view.undo());
+    assert.equal(view.line(PER_TASK), text);
+    assert.equal(view.field(PER_TASK).value, '13');
+    assert.equal(server.log.at(-1), 'GET');
 });
 
 test('Undo of a value changed on another device says so, shows the current value and writes nothing more', async (t) => {
@@ -184,9 +240,9 @@ test('Undo of a pair writes only the bounds its receipt changed, each on its own
         await settle();
     };
     assert.deepEqual([shortest.value, longest.value], ['1800', '3600']);
-    // One bound changed: the write sends the pair as shown, and the receipt names that bound alone.
+    // One bound changed: the other may be supplied only at launch and must not be stored.
     await type(['2400', '3600']);
-    assert.deepEqual(server.posts[0], { [WAKE_MIN]: 2400, [WAKE_MAX]: 3600 });
+    assert.deepEqual(server.posts[0], { [WAKE_MIN]: 2400 });
     assert.equal(view.line(WAKE), 'Saved · applies from the next wake · was 1800 to 3600 · Undo');
     // Another device sets the longest wait before Undo is pressed.
     Object.assign(server.values, { [WAKE_MAX]: 7200 });
@@ -229,6 +285,45 @@ test('one row is one queue: a value given during a write waits, the newest repla
     assert.equal(input.getAttribute('aria-busy'), null);
     assert.equal(document.activeElement, input, 'the focus comes back to the control when it is free');
     assert.equal(view.line(PER_TASK), 'Saved · applies to new tasks · was 60 · Undo');
+});
+
+test('a shared Settings queue writes each job’s own keys after an unanswered write', async (t) => {
+    const { server } = await start(t, [], { values: { A: 1, B: 2 } });
+    const on = testRow('one-editor', { kind: 'custom' }, { keys: ['A', 'B'] });
+    const off = { ...on, keys: ['A'] };
+    const waiting = deferred();
+    server.answers.push(() => waiting.promise.then(() => response({ saved: null, error: 'The reply is missing.' }, 504)));
+    const first = commitSetting(on, [10, 20]);
+    await settle();
+    const second = commitSetting(off, 30);
+    waiting.resolve();
+    assert.deepEqual((await Promise.all([first, second])).map((result) => result.state), ['unknown', 'saved']);
+    assert.deepEqual(server.posts, [{ A: 10, B: 20 }, { A: 30 }]);
+    assert.deepEqual([settingsSnapshot().A, settingsSnapshot().B], [30, 2]);
+    assert.deepEqual(server.log, ['GET', 'POST', 'GET', 'GET', 'POST']);
+});
+
+test('a Settings write rereads only an unordered competing token, keeping any later document', async (t) => {
+    for (const later of [false, true]) await t.test(later ? 'GET observed later commit' : 'GET observed earlier commit', async (t) => {
+        const { server, view } = await start(t, [TOTAL]);
+        const gate = deferred();
+        server.answers.push(async (body) => {
+            const answer = later ? server.save(body) : null;
+            await gate.promise;
+            return answer || server.save(body);
+        });
+        const saving = view.type(TOTAL, '400');
+        await settle();
+        server.values.TOTAL_BUDGET = 300;
+        server.tokens.TOTAL_BUDGET = 'another-device';
+        await readSettings();
+        gate.resolve();
+        await saving;
+        await settle();
+        assert.deepEqual(server.log, ['GET', 'POST', 'GET', 'GET'], 'one post-acknowledgement GET, no second write');
+        assert.equal(view.field(TOTAL).value, later ? '300' : '400');
+        assert.match(view.line(TOTAL), /^Saved/);
+    });
 });
 
 test('a refusal keeps the typed text and says the server\'s sentence; a value refused here sends nothing', async (t) => {

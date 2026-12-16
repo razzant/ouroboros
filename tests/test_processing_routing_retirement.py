@@ -761,7 +761,8 @@ def test_launch_map_beats_a_retained_tier_through_projection_sends_and_children(
         with si.settings_read_environ(child):
             assert _tiers(config.load_settings()) == expected
     si.drop_projection(os.environ)
-    assert os.environ[ROLES] == launch_map  # the launch input comes back, never our mirror of it
+    # The launch input comes back, never our mirror of it; the record keeps a map only in its canonical spelling.
+    assert json.loads(os.environ[ROLES]) == {"main": launch}
     assert _on_disk() == document  # reads and projections write nothing
 
 
@@ -856,22 +857,48 @@ def test_retired_notice_and_colab_respect_a_launch_map_and_a_retained_tier(isola
     assert rows["primary-builder"].get("processing_preference") == "standard"  # minted on Main's launch tier
 
 
-def test_retained_tier_fact_does_not_restore_a_mirrored_websearch_tier(isolated_runtime, monkeypatch):  # noqa: F811
-    from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV, skill_settings
+@pytest.mark.parametrize("launch_model,launch_tier,expected_tier", [
+    pytest.param(None, None, "", id="mirror-only"),
+    pytest.param(MAIN_MODEL, None, "fast", id="launch-model-with-legacy-tier"),
+    pytest.param(MAIN_MODEL, "standard", "standard", id="launch-model-with-explicit-tier"),
+])
+def test_retained_tier_fact_does_not_restore_a_mirrored_websearch_tier(
+    isolated_runtime, monkeypatch, launch_model, launch_tier, expected_tier,  # noqa: F811
+):
+    import os
+
+    from ouroboros import settings_integrity as si
 
     model_key = "OUROBOROS_WEBSEARCH_MODEL"
+    monkeypatch.setenv(si.PROJECTED_SETTINGS_ENV, "{}")
+    monkeypatch.setenv(si.PROJECTED_PROPOSALS_ENV, "{}")
+    if launch_model is not None:
+        monkeypatch.setenv(model_key, launch_model)
+    if launch_tier is not None:
+        monkeypatch.setenv(ROLES, json.dumps({"websearch": launch_tier}))
     _pair("fast", **{model_key: OTHER_MODEL, ROLES: '{"websearch":"economy"}'})
-    projected: dict = {}
-    config.apply_settings_to_env(config.load_settings(), environ=projected)
-    assert projected[model_key] == OTHER_MODEL
-    for key in (model_key, ROLES, PROJECTED_SETTINGS_ENV):
-        monkeypatch.setenv(key, projected[key])
+    config.apply_settings_to_env(config.load_settings())
+    assert os.environ[model_key] == OTHER_MODEL
+    assert json.loads(os.environ[ROLES])["websearch"] == "economy"
+    inputs = si.worker_launch_inputs()
+    assert inputs.get(model_key) == launch_model
 
     document = _pair("fast")  # both saved keys gone; the worker still has their projection
-    assert config.load_settings()[model_key] == OTHER_MODEL
-    live = skill_settings()
-    assert live[model_key] == "" and _tiers(live, ("websearch",)) == ("",)
-    assert config.retained_tier_fact(document) == {"tier": "fast", "launch": {}}
+    for live in (config.load_settings(), si.skill_settings()):
+        assert live[model_key] == (launch_model or "")
+        assert _tiers(live, ("websearch",)) == (expected_tier,)
+    assert config.retained_tier_fact(document) == {
+        "tier": "fast", "launch": {"websearch": expected_tier} if expected_tier else {},
+    }
+    assert si.runtime_environ().get(model_key) == launch_model
+
+    # A newly spawned worker inherits the old mirror, not the spawner's private shadow.
+    si.set_process_shadows({})
+    si.bind_worker_launch_inputs(inputs)
+    assert os.environ[model_key] == OTHER_MODEL  # birth binds provenance without rewriting the mirror
+    worker = config.load_settings()
+    assert (worker[model_key], _tiers(worker, ("websearch",))) == (launch_model or "", (expected_tier,))
+    assert _on_disk() == document  # neither the removed override nor the launch values were written back
 
 
 def _settings_post(monkeypatch, body):
@@ -1084,7 +1111,7 @@ def test_a_launch_map_that_does_not_read_is_never_kept_beneath_our_mirror(
     effective = config.load_settings()  # behind a saved map the launch text is never read
     assert json.loads(effective[ROLES]) == {"main": "economy"}
     config.apply_settings_to_env(effective)
-    assert si.operator_cap_inputs(os.environ)[ROLES] is None  # no launch input for a child to read
+    assert ROLES not in si.operator_inputs(os.environ)  # no launch input for a child to read
     si.drop_projection(os.environ)
     assert ROLES not in os.environ  # nor one that comes back from under our mirror
 
@@ -1173,7 +1200,7 @@ def test_an_incidental_write_never_authors_the_main_chats_tier(isolated_runtime,
 def test_a_role_map_token_follows_the_roles_a_retained_tier_fills(isolated_runtime, monkeypatch, launch_light):  # noqa: F811
     """Clearing an independent Light elsewhere keeps the old tier but moves the map it reads: a token read before is
     stale, and a write of another key leaves it fresh."""
-    from ouroboros.gateway.owner_settings import SettingsChangedElsewhere, _owner_update_settings, setting_tokens
+    from ouroboros.gateway.owner_settings import SettingsChangedElsewhere, _owner_update_settings, setting_tokens, settings_receipt
 
     light = "OUROBOROS_MODEL_LIGHT"
     document = _pair("fast")
@@ -1184,14 +1211,18 @@ def test_a_role_map_token_follows_the_roles_a_retained_tier_fills(isolated_runti
         config.SETTINGS_PATH.write_text(json.dumps(document), encoding="utf-8")
     assert json.loads(config.load_settings()[ROLES]) == {"main": "standard", "light": "fast"}
     token = setting_tokens(_on_disk(), [ROLES])[ROLES]
-    _owner_update_settings(lambda live: {**live, "OUROBOROS_MAX_WORKERS": 3})
+    unrelated = _owner_update_settings(lambda live: {**live, "OUROBOROS_MAX_WORKERS": 3})
     assert setting_tokens(_on_disk(), [ROLES])[ROLES] == token
-    _owner_update_settings(lambda live: {**live, "OUROBOROS_MODEL_LIGHT": ""},
-                           authored_keys=("OUROBOROS_MODEL_LIGHT",), allow_safety_lowering=True)
+    assert ROLES not in settings_receipt(unrelated)["changes"]
+    route_save = _owner_update_settings(lambda live: {**live, light: ""}, authored_keys=(light,),
+                                        if_unchanged={ROLES: token}, allow_safety_lowering=True)
     assert _on_disk()[GLOBAL] == "fast" and ROLES not in _on_disk()
     assert json.loads(config.load_settings()[ROLES]) == {"main": "standard"}
     fresh = setting_tokens(_on_disk(), [ROLES])[ROLES]
     assert fresh != token
+    changes = settings_receipt(route_save)["changes"]
+    assert changes[light]["new"] == ""  # an explicit empty is a saved value
+    assert changes[ROLES] == {"withheld": "structure", "token": fresh}  # a new receipt, not a stored map
 
     def edit(live):
         return {**live, ROLES: json.dumps({"main": "fast", "vision": "economy"})}
@@ -1200,7 +1231,7 @@ def test_a_role_map_token_follows_the_roles_a_retained_tier_fills(isolated_runti
     with pytest.raises(SettingsChangedElsewhere):
         _owner_update_settings(edit, authored_keys=(ROLES,), if_unchanged={ROLES: token}, allow_safety_lowering=True)
     assert config.SETTINGS_PATH.read_bytes() == before
-    _owner_update_settings(edit, authored_keys=(ROLES,), if_unchanged={ROLES: fresh}, allow_safety_lowering=True)
+    _owner_update_settings(edit, authored_keys=(ROLES,), if_unchanged={ROLES: changes[ROLES]["token"]}, allow_safety_lowering=True)
     assert GLOBAL not in _on_disk() and json.loads(_on_disk()[ROLES]) == {"main": "fast", "vision": "economy"}
 
 
@@ -1285,7 +1316,7 @@ def test_a_blank_launch_map_is_never_kept_as_an_empty_one_beneath_our_mirror(
     monkeypatch.setenv(ROLES, "")
     config.apply_settings_to_env(config.load_settings())
     assert os.environ[ROLES] == "{}"  # our mirror of the map in force
-    assert si.operator_cap_inputs(os.environ)[ROLES] is None  # a blank launch names no map for a child to read
+    assert ROLES not in si.operator_inputs(os.environ)  # a blank launch names no map for a child to read
     si.drop_projection(os.environ)
     assert ROLES not in os.environ  # nor one that comes back from under our mirror
 

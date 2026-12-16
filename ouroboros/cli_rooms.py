@@ -10,7 +10,7 @@ import os
 import pathlib
 import subprocess
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Callable, Protocol
 
 from ouroboros.cli_interactive_wire import (
     TERMINAL_UNSAFE,
@@ -19,6 +19,9 @@ from ouroboros.cli_interactive_wire import (
     endpoint,
     installed_owner_client,
 )
+
+if TYPE_CHECKING:
+    from ouroboros.cli_interactive_view import PromptContext
 
 MAIN_CHAT_ID = 1
 PICK_LIMIT = 30
@@ -290,7 +293,8 @@ def attach(client: Any, name: str, folder: str, before_send: Callable[[], None])
     return room
 
 
-Ask = Callable[[str], Awaitable[str | None]]
+class Ask(Protocol):
+    async def __call__(self, prompt: str, /, *, context: PromptContext = ()) -> str | None: ...
 
 
 async def _choose_attachment(client: Any, name: str, folder: str, ask: Ask, say: Callable[[str], None], *,
@@ -348,13 +352,12 @@ async def pick_project(client: Any, ask: Ask, say: Callable[[str], None]) -> Roo
     start = 0
     while True:
         page = shown[start:start + PICK_LIMIT]
-        for index, room in enumerate(page, 1):
-            say(f"  {index:>2}  {safe_text(_room_label(room))}")
+        context = tuple((f"  {index:>2}  {safe_text(_room_label(room))}", "") for index, room in enumerate(page, 1))
         if len(shown) > PICK_LIMIT:
             previous = " · < previous" if start else ""
             following = " · > next" if start + PICK_LIMIT < len(shown) else ""
-            say(f"  {start + 1}–{start + len(page)} of {len(shown)}{previous}{following}")
-        answer = ((await ask("Project number, name or id (Esc goes back): ")) or "").strip()
+            context += ((f"  {start + 1}–{start + len(page)} of {len(shown)}{previous}{following}", ""),)
+        answer = ((await ask("Project number, name or id (Esc goes back): ", context=context)) or "").strip()
         if not answer:
             return None
         if (index := _selection(answer, len(page))) is not None:
@@ -376,13 +379,13 @@ async def choose(client: Any, placement: Placement, ask: Ask, say: Callable[[str
     """Accept one explicit choice, or leave without sending."""
     if placement.room is not None:
         return placement.room
-    if placement.note:
+    note = ((safe_text(placement.note), ""),) if placement.note else ()
+    if not placement.options and placement.note:
         say(safe_text(placement.note))
     options = placement.options
     while options:
-        for index, option in enumerate(options, 1):
-            say(f"  {index}  {safe_text(option.label)}")
-        answer = await ask(f"Choose 1-{len(options)} (Esc leaves): ")
+        context = (*note, *((f"  {index}  {safe_text(option.label)}", "") for index, option in enumerate(options, 1)))
+        answer = await ask(f"Choose 1-{len(options)} (Esc leaves): ", context=context)
         if answer is None:
             return None
         if (index := _selection(answer, len(options))) is None:

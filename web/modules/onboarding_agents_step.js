@@ -192,7 +192,8 @@ export const keptLocalFallback = (state) => (state.localFallbackOnly === true ? 
 /** Main as Skip agent defaults prepares the reviewers for it: its model, account and the tier it runs on, its own, else
  *  the kept old tier until one is picked for Main, Default too (model_role_values.retainedTierOf). */
 export function setupMainBinding(state) {
-    const kept = state.retainedTier && !state.tierChoices?.includes('main') ? state.retainedTier.tier : '';
+    const { tier = '', chosen = [] } = state.retainedTier || {};
+    const kept = chosen.includes('main') || state.tierChoices?.includes('main') ? '' : tier;
     return JSON.stringify([state.mainModel, state.modelAccounts?.main || '', state.modelProcessingPreferences?.main || kept || '']);
 }
 

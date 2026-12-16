@@ -575,21 +575,18 @@ def _recent_review_records(drive_root: Any, task_id: str) -> tuple[list[dict[str
 
 
 def apply_task_start_settings() -> TaskSettingsSnapshot:
-    """Capture a task's normalized projection before publishing the process view."""
+    """Capture a task's projection, read without this tree's earlier mirrors (#5229), before publishing it."""
     from ouroboros import config
     from ouroboros.server_runtime import apply_runtime_provider_defaults
-    from ouroboros.settings_integrity import task_settings_snapshot
+    from ouroboros.settings_integrity import process_settings_environ, process_shadows, settings_read_environ, task_settings_snapshot
 
     fd = config._acquire_settings_lock()
     try:
-        with SETTINGS_ENV_LOCK:
+        with SETTINGS_ENV_LOCK, settings_read_environ(process_settings_environ()):
             effective, _changed, _keys = apply_runtime_provider_defaults(
                 config.load_settings_lock_held(_settings_lock_held=fd is not None, strict=True))
-            projected = dict(os.environ)
-            config.apply_settings_to_env(effective, environ=projected)
-            snapshot = task_settings_snapshot(effective, projected)
             config.apply_settings_to_env(effective)
-            return snapshot
+            return task_settings_snapshot(effective, os.environ, launch_shadows=process_shadows())
     finally:
         config._release_settings_lock(fd)
 
@@ -612,18 +609,18 @@ def apply_task_start_settings_or_disclose(task_id: str, emit_live_log: Any) -> T
     (``settings_integrity.runtime_catalog_settings``) — never the shipped blank,
     which reads as no catalog configured.
     """
-    from ouroboros.settings_integrity import task_settings_snapshot
+    from ouroboros.settings_integrity import process_shadows, task_settings_snapshot
 
     from ouroboros.config import SETTINGS_DEFAULTS, settings_env_keys
 
     with SETTINGS_ENV_LOCK:
         previous_env = dict(os.environ)
+        previous_shadows = dict(process_shadows())
     previous_settings = dict(SETTINGS_DEFAULTS)
     previous_settings.update({key: previous_env.get(key, "") for key in settings_env_keys()})
     previous_settings.pop(SUBAGENTS_SETTING)
     if SUBAGENTS_SETTING in previous_env:
         previous_settings[SUBAGENTS_SETTING] = previous_env[SUBAGENTS_SETTING]
-    previous = task_settings_snapshot(previous_settings, previous_env)
     try:
         return apply_task_start_settings()
     except Exception as exc:
@@ -641,7 +638,7 @@ def apply_task_start_settings_or_disclose(task_id: str, emit_live_log: Any) -> T
                      "from the previously applied configuration; document-only values "
                      "could not be recovered."),
         )
-    return previous
+    return task_settings_snapshot(previous_settings, previous_env, launch_shadows=previous_shadows)
 
 
 SUBAGENTS_OFF_DETAIL = "Subagents are off in this chat; my human can switch the Subagents capsule."

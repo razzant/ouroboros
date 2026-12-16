@@ -7,12 +7,21 @@ The gateway owns first-winner, late routing and delivery; no auto-resend here.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterator
 
 from ouroboros import cli_interactive_wire as wire
 from ouroboros.cli_interactive_view import (
-    RestoreDraft, answer_delivery, answer_input, answer_record, answer_words, clip, one, presence_source,
+    PromptContext,
+    RestoreDraft,
+    answer_delivery,
+    answer_input,
+    answer_record,
+    answer_words,
+    clip,
+    one,
+    presence_source,
+    question_lines,
 )
 from ouroboros.cli_rooms import MAIN_CHAT_ID
 
@@ -182,6 +191,7 @@ def observe(session: Any, view: Any, quiz: dict, *, show: bool, earlier: bool = 
     regresses = _regresses(prior, state) or (prior in _SETTLED and prior != state)
     old_delivery = wire.mapping(old.get("question_delivery"))
     delivery = wire.mapping(quiz.get("question_delivery"))
+    request_id = quiz.get("request_id")
     observed_order = read_order if read_order is not None else arrival_order
     if observed_order is None:
         observed_order = session.next_observation()
@@ -211,15 +221,24 @@ def observe(session: Any, view: Any, quiz: dict, *, show: bool, earlier: bool = 
     # It changes neither a newer observation nor the need to prove the current form before writing.
     if not earlier or old or promotes or (show and state in wire.ANSWERABLE) or quiz.get("secret_request") or presence_source(quiz):
         view.questions[key] = quiz
-    if state in {"closed", "superseded"} or (state == "answered" and (
-        _no_retry(delivery) or (updates_delivery and read_order is not None and delivery.get("kind") != "answer")
-    )):
-        view.answers.pop(key, None)
+    if pending := view.answers.get(key):
+        other_winner = bool(request_id) and request_id != pending.body["request_id"]
+        settled_read = updates_delivery and read_order is not None and (delivery.get("kind") != "answer" or other_winner)
+        if (quiz.get("secret_request") or state in {"closed", "superseded"}
+                or (state == "answered" and (_no_retry(delivery) or settled_read))):
+            del view.answers[key]
+        elif _can_retry(view, key, old, pending) and not _can_retry(view, key, quiz, pending):
+            # Retire any confirmation bound to this object, not the attempt it can read back.
+            view.answers[key] = replace(pending)
     if announce and not show and (not earlier or old) and (old or state == "closed"):
         _announce_change(session, key, old, quiz)
     if show and (reread or earlier or not old.get("question")):
         session.term.say("\nOuroboros asks:", "mind")
         session.term.show_question(quiz, session.gateway.base_url)
+        if state in wire.ANSWERABLE and quiz.get("question") and not quiz.get("secret_request"):
+            # History may show the only remaining form before the next census confirms it.
+            replace_shown = not earlier or questions(view, {}).keys() == {key}
+            session.term.note_question_display((key, _form(view, quiz)), replace_shown=replace_shown)
     session.term.refresh()
 
 
@@ -305,7 +324,8 @@ async def _read_question(session: Any, view: Any, ws: Any, key: QuizKey, ref: di
         # A frame received while this detail was outstanding wins, unless it would undo a recorded settlement.
         quiz_row.update({k: latest[k] for k in _LIFECYCLE_FIELDS if k != "question_delivery" and k in latest})
         if quiz_row["state"] != block["state"]:
-            # Its newer lifecycle supplied the state; a detail about another state cannot vouch for its delivery.
+            # Detail about another state cannot vouch for the newer answer's identity or delivery.
+            quiz_row.pop("request_id", None)
             quiz_row.pop("question_delivery", None)
             read_order = None
     if protected_only and not quiz_row.get("secret_request"):
@@ -329,8 +349,8 @@ def _no_retry(value: Any) -> bool:
             or delivery.get("reason_code") in _READ_ONLY_DELIVERY)
 
 
-def _can_retry(quiz: dict, pending: PendingAnswer) -> bool:
-    if quiz.get("secret_request"):
+def _can_retry(view: Any, key: QuizKey, quiz: dict, pending: PendingAnswer) -> bool:
+    if view.answers.get(key) is not pending or quiz.get("secret_request"):
         return False
     if quiz.get("state") in wire.ANSWERABLE:
         return True  # Same exact identity and previously submitted body; not a fresh selection.
@@ -409,22 +429,59 @@ def _unconfirmed(session: Any, view: Any, key: QuizKey, message: str) -> None:
     session.term.say(message + retry, "system")
 
 
+async def _ask_answer(session: Any, view: Any, key: QuizKey, quiz: dict, pending: PendingAnswer | None = None) -> str | None:
+    original = {**(pending.quiz if pending else quiz), "choice_identity": _identity(key)}
+    origin = session.gateway.base_url
+    form = _form(view, quiz)
+    previous = quiz
+
+    def presentation(current: dict) -> tuple[str, PromptContext, tuple]:
+        if pending:
+            available = _can_retry(view, key, current, pending)
+            prompt = "Retry this exact answer? [y/N] " if available else "Retry is no longer offered here. Esc goes back."
+        else:
+            available = (current.get("state") in wire.ANSWERABLE and not current.get("secret_request")
+                         and _form(view, current) == form)
+            prompt = "Option number or your own words: " if available else "This form is no longer current. Esc goes back."
+        lines = tuple(question_lines(original, origin, hint=False, current=current, show_form=available))
+        if pending:
+            own = {**pending.quiz, "answered_index": pending.body.get("option_index"), "comment": pending.body.get("comment")}
+            lines += ((f"Previous answer: {answer_words(own)}", ""),)
+        return prompt, lines, (key, form) if available and pending is None else ()
+
+    def update() -> tuple[str, PromptContext, tuple] | None:
+        # Only observe() replaces this exact row; the modal never reads the server for a repaint.
+        nonlocal previous
+        current = view.questions.get(key, previous)
+        if current is previous:
+            return None
+        previous = current
+        return presentation(current)
+
+    prompt, context, target = presentation(quiz)
+    return await session.term.ask(prompt, context=context, update=update, target=target)
+
+
 async def _retry(session: Any, view: Any, ws: Any, key: QuizKey, quiz: dict, pending: PendingAnswer) -> None:
-    if not _can_retry(quiz, pending):
-        view.answers.pop(key, None)
-        return  # The canonical state (including a different winner) was already shown.
-    own = {**pending.quiz, "answered_index": pending.body.get("option_index"), "comment": pending.body.get("comment")}
-    session.term.say(f"Previous answer: {answer_words(own)}")
-    yes = await session.term.ask("Retry this exact answer? [y/N] ")
+    if not _can_retry(view, key, quiz, pending):
+        if not _ordinary_closure(quiz):
+            session.term.show_question(quiz, session.gateway.base_url, hint=False)
+        return
+    yes = await _ask_answer(session, view, key, quiz, pending)
     if (yes or "").strip().lower() not in {"y", "yes"} or not session.same(view, ws):
         return
+    if not _can_retry(view, key, view.questions.get(key, quiz), pending):
+        # A later /answer can read back the attempt; a withdrawn confirmation cannot resume it.
+        session.term.say("Retry is no longer offered. Nothing was resent.")
+        return
     current = await _read_question(session, view, ws, key, pending.quiz, announce=True)
-    if _can_retry(current, pending):
+    if _can_retry(view, key, current, pending):
         await _post(session, view, key, pending, retry=True)
-    else:
-        view.answers.pop(key, None)
-        if current.get("state") != "answered" and not _ordinary_closure(current):
-            session.term.show_question(current, session.gateway.base_url, hint=False)
+        return
+    if current.get("state") != "answered" and not _ordinary_closure(current):
+        session.term.show_question(current, session.gateway.base_url, hint=False)
+    if key in view.answers:
+        session.term.say("Retry is no longer offered. Nothing was resent.")
 
 
 def _keep(session: Any, view: Any, draft: Draft, restore: RestoreDraft | None, *, attempted: bool = False) -> None:
@@ -483,8 +540,6 @@ async def answer(session: Any, arg: str, draft: Draft | None, restore: RestoreDr
         key, ref, pending = picked
         announce = pending is None and bool(view.questions.get(key, {}).get("question"))
         quiz = await _read_question(session, view, ws, key, ref, announce=announce)
-        if not _ordinary_closure(quiz) and (not announce or quiz.get("state") != "answered"):
-            session.term.show_question(quiz, session.gateway.base_url, hint=False)
         if quiz.get("secret_request") and keep and not keep.target:
             keep = None  # An unclassified identity just resolved to a protected form, not an ordinary draft.
         if pending is not None:
@@ -492,13 +547,15 @@ async def answer(session: Any, arg: str, draft: Draft | None, restore: RestoreDr
         elif not quiz.get("secret_request") and quiz.get("state") in wire.ANSWERABLE:
             binding = key, _form(view, quiz)
             words = arg if draft is not None and draft.target == binding else ""
-            if not words:
+            if words:
+                session.term.show_question(quiz, session.gateway.base_url, hint=False)
+            else:
                 if keep is not None:
                     _keep(session, view, keep, restore)
                     keep = None
                     session.term.say("The kept draft is not an answer to this form. Choose an answer below.")
                 restore = session.term.restore_slot()
-                words = await session.term.ask("Option number or your own words: ")
+                words = await _ask_answer(session, view, key, quiz)
                 if not words or not words.strip():
                     return
                 keep = Draft(f"/answer {words}", binding)
@@ -519,6 +576,8 @@ async def answer(session: Any, arg: str, draft: Draft | None, restore: RestoreDr
                 view.answers.pop(key, None)
                 keep, attempted = submitted, False
                 raise
+        elif not _ordinary_closure(quiz) and (not announce or quiz.get("state") != "answered"):
+            session.term.show_question(quiz, session.gateway.base_url, hint=False)
     finally:
         if keep is not None:
             _keep(session, view, keep, restore, attempted=attempted)

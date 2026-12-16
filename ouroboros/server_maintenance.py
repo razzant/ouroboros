@@ -176,10 +176,11 @@ def _run_terminal_duty(drive_root: pathlib.Path, step: str, latch: Any,
             return
         if step == "cancel_intent_sweep":
             from supervisor.ended_work_helpers import close_abandoned_helpers
-            from supervisor.task_lifecycle import sweep_cancel_intents
+            from supervisor.task_lifecycle import _CANCEL_TERMINALIZED, sweep_cancel_intents
             outcomes = sweep_cancel_intents()
-            if outcomes:
-                log.info("Cancel-intent watchdog settled: %s", outcomes)
+            custody = {tid: out for tid, out in outcomes.items() if out in _CANCEL_TERMINALIZED}
+            if custody:  # claim/settle records, not these outcomes, prove durable intent settlement
+                log.info("Cancel-intent watchdog custody outcomes: %s", custody)
             close_abandoned_helpers()  # discovery only, after the watchdog: the next sweep settles what it requests
         elif step == "terminal_delivery_replay":
             from ouroboros import custody_owed

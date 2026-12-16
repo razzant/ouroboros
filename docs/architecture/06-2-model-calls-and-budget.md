@@ -18,7 +18,7 @@ I find my API, local and subscription routes, model choices (`switch_model`, `sc
 
 `llm_substitution` queues `model_capability_notice` once per access hold/refusal (`host_notice.phrase`, terminal outbox).
 
-`model_activity` (`llm_claudexor.py`) reports phases, operation IDs and admission blockers; `loop_llm_call.py` binds `main_llm_call_state`, checked by `supervisor.events`. `context_attempt` carries ledger `physical_context` past the call; `physical_attempt_context.fold_attempt` applies late outcomes to their own identities. Direct calls share `TaskModelWait`; `accepted_operation_scope` excludes helper windows after create; no quota wait or lease changes. `vision_process.py` deduplicates strict `_RECEIPT` identifiers (§3).
+`llm_claudexor.py` reports phases, IDs and blockers (`model_activity`) separately from dispatch evidence (engine start is not delivery; response alone dates no send). `loop_llm_call.py` binds `main_llm_call_state` for `supervisor.events`. `context_attempt` carries ledger `physical_context`; `physical_attempt_context.fold_attempt` binds late outcomes to their call. `TaskModelWait` owns waits; `accepted_operation_scope` excludes helper windows after create. `vision_process.py` deduplicates strict `_RECEIPT` IDs (§3).
 
 #### The live turn slot
 

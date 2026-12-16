@@ -19,6 +19,12 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping
 
+from ouroboros.settings_launch_inputs import (
+    PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV, _SHADOWED_CAP_INPUTS, _projection_record,
+    _value_digest, env_digest, expose_inputs, launch_keys, note_launch_input, numeric_keys, operator_inputs,
+    process_shadows, projected_proposals, record_launch_shadow, recorded_keys, set_process_shadows, text_keys,
+)
+
 log = logging.getLogger(__name__)
 
 SETTINGS_INTEGRITY_ENV = "OUROBOROS_SETTINGS_SHA256"
@@ -43,6 +49,7 @@ class TaskSettingsSnapshot:
     # the views ``replace`` derives from this one (its room, a restored cognition) share them
     # (``tool_policy.agent_sessions_configured``).
     answers: dict = field(default_factory=dict, compare=False)
+    launch_shadows: Mapping = field(default_factory=dict)
 
 
 def _next_task_setting(key: str) -> bool:
@@ -59,48 +66,8 @@ def _projected_keys() -> set[str]:
             | {old for old, _new in _LEGACY_SLOT_RENAMES} | {PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV})
 
 
-# The values this process tree projected (``config.apply_settings_to_env``) for the keys whose absence takes a
-# proposal — the model slots; the never-configured factory catalog rides no environment any more — handed down
-# with it: a read of a key the document does not set tells this tree's own echo from an operator's variable, so an
-# absent slot keeps following the configured access and an absent catalog its factory (owner 2A).
-PROJECTED_PROPOSALS_ENV = "OUROBOROS_PROJECTED_PROPOSALS"
-
-
-def projected_proposals(environ: Mapping) -> dict:
-    """``{key: value}`` this process tree last projected into ``environ`` for a proposal key."""
-    try:
-        echo = json.loads(environ.get(PROJECTED_PROPOSALS_ENV) or "{}")
-    except ValueError:
-        return {}
-    return echo if isinstance(echo, dict) else {}
-
-
-# Projected value digests (or explicit absence), handed down beside the proposal echo. Skill reads use this record
-# to distinguish mirrors from the operator's variables; the settings loader also uses it for the live caps
-# (``_launch_input_keys``). Their shadowed launch inputs are non-secret values, kept alongside the digests for the
-# lifetime of the process tree.
-PROJECTED_SETTINGS_ENV = "OUROBOROS_PROJECTED_SETTINGS"
-_SHADOWED_CAP_INPUTS = "_shadowed_cap_inputs"
-_TIER_MAP = "OUROBOROS_MODEL_PROCESSING_PREFERENCES"
 NETWORK_PASSWORD_KEY = "OUROBOROS_NETWORK_PASSWORD"
 LAUNCHER_RESET_PROTECTION_ENV = "OUROBOROS_LAUNCHER_RESET_PROTECTION"
-
-
-def _launch_input_keys() -> tuple[str, ...]:
-    """The keys whose launch input a saved value or our mirror can shadow: the two worker caps and the total budget
-    (immediate settings), so removing the saved value (Undo, Reset) brings the operator's launch value back, and the
-    tier map, whose launch roles a retained legacy tier only completes (``config.settings_of_document``)."""
-    from ouroboros.settings_scales import OWNER_NUMBERS
-
-    return (*OWNER_NUMBERS, "TOTAL_BUDGET", _TIER_MAP)
-
-
-def _projection_record(environ: Mapping) -> dict | None:
-    try:
-        record = json.loads(environ[PROJECTED_SETTINGS_ENV])
-    except (KeyError, TypeError, ValueError, RecursionError):
-        return None
-    return record if isinstance(record, dict) else None
 
 
 def reset_operator_password(environ: Mapping) -> str | None:
@@ -146,52 +113,11 @@ def own_reset_settings(root: Path, document: Path, environ: Mapping) -> bool:
 
 
 
-def _value_digest(value: str) -> str:
-    # 64 bits tell our own value of a key from an operator's, and keep the inherited variable small.
-    return hashlib.sha256(str(value).encode("utf-8", "surrogatepass")).hexdigest()[:16]
-
-
-def _projected_text(key: str, value, *, named: bool = False) -> str | None:
-    """The text a projection writes for ``value`` (``config.apply_settings_to_env``): a budget of 5 or 30 as ``5.0``.
-    ``named``: ``None`` for a text naming no value of its type (a blank budget), whose projection is our fallback."""
-    from ouroboros import config
-
-    try:
-        typed = config._coerce_setting_value(key, value, fallback=config._NO_VALUE if named else None)
-    except ValueError:  # a role map that does not read: no value, no projection
-        return None
-    return None if typed is config._NO_VALUE else config.setting_env_text(key, typed)
-
-
 def projected_settings(environ: Mapping) -> dict:
     """Values this process tree last projected, by digest."""
     record = _projection_record(environ) or {}
     record.pop(_SHADOWED_CAP_INPUTS, None)
     return record
-
-
-def operator_cap_inputs(environ: Mapping, *, record: Mapping | None = None, raw: Mapping | None = None) -> dict:
-    """Launch inputs (``_launch_input_keys``), even while a saved value, a blank or our mirror shadows them.
-
-    These non-secret inputs ride the existing projection record to child processes. A changed variable is
-    independent; an unchanged mirror (including a projected absence) is not a launch choice of its own.
-    Without a record, equality with the already-read document, as written or as a projection spells it, is the
-    legacy mirror convention; a known empty record distinguishes an independent launch input even when it matches
-    the saved number.
-    """
-    record = _projection_record(environ) if record is None else record
-    shadowed = record.get(_SHADOWED_CAP_INPUTS) if record else None
-    legacy = record is None and isinstance(raw, Mapping)
-    result = {}
-    for key in _launch_input_keys():
-        value = environ.get(key)
-        if record and key in record and record[key] == (None if value is None else _value_digest(value)):
-            prior = shadowed.get(key) if isinstance(shadowed, dict) else None
-            value = prior if isinstance(prior, str) else None
-        elif legacy and (saved := raw.get(key)) not in (None, "") and value in (str(saved), _projected_text(key, saved)):
-            value = None
-        result[key] = value
-    return result
 
 
 def drop_projection(environ) -> None:
@@ -200,25 +126,74 @@ def drop_projection(environ) -> None:
         ours, echo = projected_settings(environ), projected_proposals(environ)
         if not ours and not echo:
             return
-        caps = operator_cap_inputs(environ)
+        inputs = operator_inputs(environ)
         for key, digest in ours.items():
             value = environ.get(key)
             if value is not None and _value_digest(value) == digest:
                 del environ[key]
-        environ.update({key: value for key, value in caps.items() if value is not None})
+        environ.update(inputs)
         environ[PROJECTED_SETTINGS_ENV] = "{}"
         environ[PROJECTED_PROPOSALS_ENV] = json.dumps(
-            {key: value for key, value in echo.items() if environ.get(key) == value}, sort_keys=True)
+            {key: value for key, value in echo.items() if key not in inputs and environ.get(key) == value}, sort_keys=True)
+        if environ is os.environ:
+            set_process_shadows({})
+
+
+def successor_settings_environ() -> dict[str, str]:
+    """For the replacement launcher or server only, not a task's subprocesses."""
+    with SETTINGS_ENV_LOCK:
+        env = dict(os.environ)
+        record = _projection_record(env) or {}
+        shadows = process_shadows()
+        restored = {key: shadows.get(key) for key in record.keys() & text_keys()
+                    if record[key] == env_digest(env.get(key))}
+        expose_inputs(env, record, restored)
+        return env
+
+
+def worker_launch_inputs() -> dict[str, str]:
+    """The real spawner's inputs: Linux forkserver may hand the child older mirrors."""
+    with SETTINGS_ENV_LOCK:
+        return operator_inputs(os.environ)
+
+
+def bind_worker_launch_inputs(inputs: Mapping[str, str]) -> None:
+    """Bind the pool's private birth argument to the mirrors this child actually inherited.
+
+    A missing key in this complete (ordinary settings only) argument is not a
+    launch variable. Keep effective env values until the worker projects a task.
+    """
+    # At child entry before any threads start; do not take a lock a fork could have inherited held.
+    record, echo = _projection_record(os.environ) or {}, projected_proposals(os.environ)
+    record.pop(_SHADOWED_CAP_INPUTS, None)
+    shadows = {}
+    for key in launch_keys():
+        value, original = os.environ.get(key), inputs.get(key)
+        if value == original:
+            record.pop(key, None)
+            echo.pop(key, None)
+        else:
+            record[key] = env_digest(value)
+            if key in recorded_keys():
+                record_launch_shadow(record, key, original)
+            elif original is not None:
+                shadows[key] = original
+    set_process_shadows(shadows)
+    os.environ[PROJECTED_SETTINGS_ENV] = json.dumps(record, sort_keys=True)
+    os.environ[PROJECTED_PROPOSALS_ENV] = json.dumps(echo, sort_keys=True)
 
 
 def operator_variables(environ: Mapping, keys) -> dict:
     """``{key: value}`` of an operator's own variables in ``environ`` for proposal ``keys``: present, not blank and not
     this tree's projection — what the loader lets stand in for a key the document does not set."""
+    keys = set(keys)
+    ordinary = operator_inputs(environ, keys=frozenset(keys & text_keys()))
     echo = projected_proposals(environ)
-    return {key: environ[key] for key in keys if environ.get(key) and environ[key] != echo.get(key)}
+    return {**{key: value for key, value in ordinary.items() if value},
+            **{key: environ[key] for key in keys - text_keys() if environ.get(key) and environ[key] != echo.get(key)}}
 
 
-def note_proposal_projection(environ, before: Mapping, settings: Mapping) -> None:
+def note_proposal_projection(environ, before: Mapping, settings: Mapping, *, keys=None) -> None:
     """Record the proposal-key values a projection of ``settings`` left in ``environ`` (``before``: their values
     before it), except where it kept or respelled an operator's own variable (``operator_variables`` of ``before``):
     our echo must never turn the operator's choice into a proposal the next read replaces.
@@ -233,18 +208,20 @@ def note_proposal_projection(environ, before: Mapping, settings: Mapping) -> Non
     for a text naming no value and what the deployment policy supplied stay ours; ``true`` written ``True`` and the
     default spelled the operator's way stay theirs.
 
-    A recorded projection distinguishes an unchanged or only respelled operator input from our mirror even if the
-    document agrees. An unrecorded legacy input still recognizes equality with the document as a mirror, not as
-    operator proof."""
+    A saved ordinary value shadows its independent launch input even when the two agree. Digests still travel;
+    numbers and the tier map keep their normalized input in the record, other original inputs stay private
+    (``settings_launch_inputs``). An endpoint projecting only ``keys`` leaves every other key's evidence untouched."""
     from ouroboros.configured_subagents import SUBAGENTS_SETTING
     from ouroboros.server_runtime import MODEL_SLOT_KEYS
     from ouroboros.settings_defaults import settings_env_keys
 
-    keys, exported = (*MODEL_SLOT_KEYS, SUBAGENTS_SETTING), set(settings_env_keys())
-    echo, operator = projected_proposals(environ), operator_variables(before, keys)
+    proposals, exported = {*MODEL_SLOT_KEYS, SUBAGENTS_SETTING}, set(settings_env_keys())
+    if keys is not None:
+        proposals, exported = proposals & keys, exported & keys
+    echo, operator = projected_proposals(environ), operator_variables(before, proposals)
     prior = _projection_record(before)
     ours = prior or {}
-    for key in keys:
+    for key in proposals:
         after = environ.get(key)
         if key not in exported and after is not None and (
                 after == echo.get(key) or ours.get(key) == _value_digest(after)):
@@ -254,12 +231,35 @@ def note_proposal_projection(environ, before: Mapping, settings: Mapping) -> Non
             echo.pop(key, None)
         else:
             echo[key] = after
-    environ[PROJECTED_PROPOSALS_ENV] = json.dumps(echo, sort_keys=True)
-    document, reading, record = _read_document(), {}, {}
-    caps = operator_cap_inputs(before, record=prior, raw=document[0] if document else None)
-    for key in exported - caps.keys():
+    document = _read_document()
+    private = process_shadows() if environ is os.environ else {}
+    selected = exported if keys is None else keys
+    record = {} if keys is None else {k: v for k, v in ours.items() if k not in selected and k != _SHADOWED_CAP_INPUTS}
+    kept = {} if keys is None else {k: v for k, v in private.items() if k not in selected}
+    if keys is not None and isinstance(shadows := ours.get(_SHADOWED_CAP_INPUTS), dict):
+        if untouched := {k: v for k, v in shadows.items() if k not in selected}:
+            record[_SHADOWED_CAP_INPUTS] = untouched
+    reading = {"private": private}
+    launch = operator_inputs(before, record=prior, raw=document[0] if document else None, shadows=private,
+                             keys=None if keys is None else frozenset(selected))
+    documented = document[1] if document else set()
+    for key in exported - recorded_keys():
         value = environ.get(key)
+        if key in text_keys():
+            original = launch.get(key)
+            if original is not None:
+                if key not in documented and (value == original or (
+                        value is not None and _left_to_operator(key, value, original, before, settings, document, reading))):
+                    echo.pop(key, None)  # an exposed launch model is no longer our proposal
+                    continue
+                kept[key] = original
+            if value is not None or original is not None:
+                record[key] = env_digest(value)
+            continue
         if value is None:
+            continue
+        if key in documented and key in {"OUROBOROS_CONTEXT_MODE", "OUROBOROS_CONTEXT_MODE_AUTO_LOW"}:
+            record[key] = _value_digest(value)  # committed Context, not provenance the operator can confer
             continue
         previous = before.get(key)
         # Unchanged and not held by a record that exists: the operator's, even where the document agrees.
@@ -268,25 +268,13 @@ def note_proposal_projection(environ, before: Mapping, settings: Mapping) -> Non
                        or _left_to_operator(key, value, previous, before, settings, document, reading)))
         if not theirs:
             record[key] = _value_digest(value)
-    _note_launch_inputs(record, environ, caps)
+    for key in recorded_keys() if keys is None else recorded_keys() & selected:
+        # Older bodies can still recover a numeric input or a tier map from this existing record.
+        note_launch_input(record, key, environ.get(key), launch.get(key), saved=key in documented)
+    if environ is os.environ:
+        set_process_shadows(kept)
+    environ[PROJECTED_PROPOSALS_ENV] = json.dumps(echo, sort_keys=True)
     environ[PROJECTED_SETTINGS_ENV] = json.dumps(record, sort_keys=True)
-
-
-def _note_launch_inputs(record: dict, environ: Mapping, caps: Mapping) -> None:
-    """Describe each launch-input key of ``environ`` in ``record`` against ``caps``, its launch inputs. One a
-    projection only respelled (5 as 5.0) stays the operator's, so an older body handed this environment reads it as
-    one; a value that shadows it, or our fallback for a text naming none, is our mirror, kept with the launch input.
-    A tier map's launch input is kept only as a map: a blank or unreadable one, which never stood as a choice, does
-    not come back from under our mirror."""
-    for key in (*_launch_input_keys(), _SHADOWED_CAP_INPUTS):
-        record.pop(key, None)
-    for key, original in caps.items():
-        if (value := environ.get(key)) == original or (None not in (value, original) and (
-                key != _TIER_MAP or original.strip()) and value == _projected_text(key, original, named=True)):
-            continue
-        record[key] = _value_digest(value) if value is not None else None
-        if original is not None and (key != _TIER_MAP or original.strip() and _projected_text(key, original)):
-            record.setdefault(_SHADOWED_CAP_INPUTS, {})[key] = original
 
 
 def _left_to_operator(key: str, value: str, previous: str, before: Mapping, settings: Mapping, document,
@@ -308,7 +296,7 @@ def _left_to_operator(key: str, value: str, previous: str, before: Mapping, sett
     try:
         if "choices" not in reading:
             taken: dict = {}
-            with settings_read_environ(_without_our_mirrors(before)):
+            with settings_read_environ(_without_our_mirrors(before, shadows=reading["private"])):
                 config.settings_of_document(raw, present=raw is not None, sources_out=taken)
             reading["choices"] = taken
         choices = reading["choices"]
@@ -402,8 +390,11 @@ def runtime_environ() -> dict[str, str]:
     # against its own checkout.
     env.pop("OUROBOROS_MANAGED_BY_LAUNCHER", None)
     env.pop("OUROBOROS_MANAGED_REPO_DIR", None)
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
+
     live_record = _projection_record(env)
-    caps = operator_cap_inputs(env, record=live_record)  # this process's launch inputs, beneath its own mirrors
+    # This process's launch map, beneath its own mirror: the route overlay below rewrites the variable.
+    launch_tiers = operator_inputs(env, record=live_record, keys=frozenset({tiers})).get(tiers)
     snapshot = _TASK_SETTINGS.get()
     if snapshot is not None:
         for key in _projected_keys() | snapshot.settings.keys():
@@ -412,24 +403,37 @@ def runtime_environ() -> dict[str, str]:
                     env.pop(key, None)
                 else:
                     env[key] = snapshot.environ[key]
+        if live_record is not None:
+            # An immediate or restart setting's string takes no task overlay: the provenance of its launch input
+            # follows the live generation, a next-task setting's the task's.
+            live = {key for key in numeric_keys() if not _next_task_setting(key)}
+            task = _projection_record(env) or {}
+            merged = {k: v for k, v in task.items() if k not in live and k != _SHADOWED_CAP_INPUTS}
+            merged.update({k: live_record[k] for k in live if k in live_record})
+            shadows = {k: v for source, own in ((task, False), (live_record, True))
+                       if isinstance(source.get(_SHADOWED_CAP_INPUTS), dict)
+                       for k, v in source[_SHADOWED_CAP_INPUTS].items() if (k in live) is own}
+            if shadows:
+                merged[_SHADOWED_CAP_INPUTS] = shadows
+            env[PROJECTED_SETTINGS_ENV] = json.dumps(merged, sort_keys=True)
     from ouroboros.deployment_policy import effective_environ
     from ouroboros.route_choice import live_environ_overlay
 
-    found = env.get(_TIER_MAP)
+    found = env.get(tiers)
     live_environ_overlay(env)  # a model call in a child (vision) uses the current model and key, never a cleared one
     if live_record is not None:
-        # A launch input's provenance follows the string the child gets: a live cap's (no task overlay), and the tier
-        # map as the task and then the live route overlay left it, beside the input this process launched with.
+        # The tier map's provenance follows the string the child gets, as the task and then the live route overlay
+        # left it, beside the launch map this process started with.
         record = _projection_record(env) or {}
-        _note_launch_inputs(record, env, caps)
+        note_launch_input(record, tiers, env.get(tiers), launch_tiers)
         env[PROJECTED_SETTINGS_ENV] = json.dumps(record, sort_keys=True)
-    elif env.get(_TIER_MAP) != found:
+    elif env.get(tiers) != found:
         # Unrecorded, the live map would stand as the child's launch input. The map the task found, read with the
         # same document, gives the child this map, and nothing of a retained tier the document retires later.
         if found is None:
-            env.pop(_TIER_MAP, None)
+            env.pop(tiers, None)
         else:
-            env[_TIER_MAP] = found
+            env[tiers] = found
     effective_environ(env)
     return env
 
@@ -651,18 +655,30 @@ def skill_environ() -> dict:
     (``projected_settings``) — the operator's own variables only."""
     snapshot = _TASK_SETTINGS.get()
     if snapshot is None:
-        with SETTINGS_ENV_LOCK:
-            source = dict(os.environ)
-    else:
-        source = dict(snapshot.environ if snapshot.projected_environ is None else snapshot.projected_environ)
-    return _without_our_mirrors(source)
+        return process_settings_environ()
+    source = snapshot.environ if snapshot.projected_environ is None else snapshot.projected_environ
+    return _without_our_mirrors(source, shadows=snapshot.launch_shadows)
 
 
-def _without_our_mirrors(source: Mapping) -> dict:
+def process_settings_environ() -> dict:
+    """Operator inputs for installation readers and the next task, never the current task's snapshot."""
+    with SETTINGS_ENV_LOCK:
+        return _without_our_mirrors(os.environ)
+
+
+def process_launch_value(key: str, default=None):
+    """One ordinary installation setting, with no task overlay or effective mirror."""
+    with SETTINGS_ENV_LOCK:
+        return operator_inputs(os.environ, keys=frozenset({key})).get(key, default)
+
+
+def _without_our_mirrors(source: Mapping, *, shadows: Mapping | None = None) -> dict:
     """``source`` without the values its own projection record (``projected_settings``) names as this tree's."""
     ours = _projection_record(source) or {}
     clean = {key: value for key, value in source.items() if key not in ours or ours[key] != _value_digest(value)}
-    clean.update({key: value for key, value in operator_cap_inputs(source, record=ours).items() if value is not None})
+    removed = frozenset(ours) - clean.keys()
+    inputs = operator_inputs(source, record=ours, shadows=shadows, keys=removed & launch_keys())
+    expose_inputs(clean, ours, inputs)
     return clean
 
 
@@ -757,10 +773,11 @@ def runtime_catalog_settings(*, settings_reader=None) -> dict:
     return settings
 
 
-def task_settings_snapshot(settings: dict, environ: dict) -> TaskSettingsSnapshot:
+def task_settings_snapshot(settings: dict, environ: dict, *, launch_shadows: Mapping | None = None) -> TaskSettingsSnapshot:
     """Keep document-only values and exact projected presence without serializing either."""
     return TaskSettingsSnapshot(
-        MappingProxyType(copy.deepcopy(settings)), MappingProxyType(dict(environ)))
+        MappingProxyType(copy.deepcopy(settings)), MappingProxyType(dict(environ)),
+        launch_shadows=MappingProxyType(dict(launch_shadows or {})))
 
 
 class SettingsIntegrityError(RuntimeError):
