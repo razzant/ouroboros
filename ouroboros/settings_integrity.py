@@ -421,10 +421,17 @@ def runtime_environ() -> dict[str, str]:
 
     found = env.get(tiers)
     live_environ_overlay(env)  # a model call in a child (vision) uses the current model and key, never a cleared one
+    # The OpenAI SDK uses its default endpoint only when the variable is absent.
+    # Keep the effective blank inside Settings and omit it in the child's copy.
+    empty_endpoint = env.get("OPENAI_BASE_URL") == ""
+    if empty_endpoint:
+        del env["OPENAI_BASE_URL"]
     if live_record is not None:
         # The tier map's provenance follows the string the child gets, as the task and then the live route overlay
         # left it, beside the launch map this process started with.
         record = _projection_record(env) or {}
+        if empty_endpoint and "OPENAI_BASE_URL" in record:
+            record["OPENAI_BASE_URL"] = env_digest(None)
         note_launch_input(record, tiers, env.get(tiers), launch_tiers)
         env[PROJECTED_SETTINGS_ENV] = json.dumps(record, sort_keys=True)
     elif env.get(tiers) != found:
