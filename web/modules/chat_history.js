@@ -1,15 +1,28 @@
 import { isReplayEvidenceRow } from './chat_activity.js';
-import { historyRowIds } from './chat_history_replay.js';
+import { historyRowIds, indexHistoryNodes } from './chat_history_replay.js';
 
 /** Mixed cards have no trustworthy physical boundary. Their navigation stays
  * on the common keyboard-accessible button, never a timestamp separator. */
-export function historyIslandAtEdge(feed, ids, historyNodes) {
-    const roots = [...ids].flatMap(historyNodes).map(node => node.closest('.chat-live-card') || node);
-    const unambiguous = roots.length && roots.every(root =>
-        [...root.querySelectorAll('[data-history-id]')].every(node => ids.has(node.dataset.historyId)));
-    const bottom = Math.max(...roots.map(node => node.getBoundingClientRect().bottom));
+export function historyIslandAtEdge(feed, ids) {
+    if (!ids?.size) return false;
+    const roots = new Set();
+    for (const nodes of indexHistoryNodes(feed, ids).values()) {
+        for (const node of nodes) roots.add(node.closest('.chat-live-card') || node);
+    }
+    if (!roots.size) return false;
+    // A version can locate a bubble, but the card's physical row stamps still decide whether it is mixed.
+    for (const root of roots) {
+        for (const node of root.querySelectorAll('[data-history-id]')) {
+            if (!ids.has(node.dataset.historyId)) return false;
+        }
+    }
     const rect = feed.getBoundingClientRect();
-    return unambiguous && bottom >= rect.top && bottom <= rect.bottom + 80;
+    let bottom = -Infinity;
+    for (const root of roots) {
+        bottom = Math.max(bottom, root.getBoundingClientRect().bottom);
+        if (bottom > rect.bottom + 80) return false;
+    }
+    return bottom >= rect.top;
 }
 
 /** A span keeps its byte coordinates while the newest read's chain (`head`) lists

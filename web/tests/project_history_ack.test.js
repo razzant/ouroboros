@@ -432,6 +432,7 @@ for (const [name, options, refreshes] of [
 // hidden pending-work survivor (its draft and staged files) or builds a new instance.
 function navigationHarness({ pendingWork, exitAtOnce = true, stack = false, covers = stack, proven = true }) {
     const acked = [], built = [], held = [], saved = savedProfiles();
+    const captures = [], navigations = [];
     const instance = (options) => {
         const inst = {
             options, whys: [],  // what app.js built it with, and the action each paint it asked named
@@ -466,10 +467,11 @@ function navigationHarness({ pendingWork, exitAtOnce = true, stack = false, cove
         projectInstances: new Map(), projectPaintRequests: new Map(), projectReveals: new Map(),
         lastProjectRows: [project], state: { projectSeenRevision: {} }, mainChat: null,
         projectPanelTitle: {}, projectPanelBody: {}, ctx: {},
-        pageNavigation: { capture: () => ({}) },
+        pageNavigation: { capture: () => { const place = {}; captures.push(place); return place; } },
         layers: { back: () => context.api.close() },
         // The panel's exit has run by the next sync here (as under reduced motion): a retired room is put away.
-        showPage: async (_name, options) => { options.enter(); return true; }, isStackLayout: () => stack, roomCoversMain: () => covers, createChatInstance: instance,
+        showPage: async (_name, options) => { navigations.push(options); options.enter(); return true; },
+        isStackLayout: () => stack, roomCoversMain: () => covers, createChatInstance: instance,
         document: { hidden: false },
         syncNavigationState() {
             if (context.mainChat) context.syncMainLifetime();
@@ -490,8 +492,23 @@ function navigationHarness({ pendingWork, exitAtOnce = true, stack = false, cove
         globalThis.api = { open: (options) => openProjectPanel(lastProjectRows[0], options), close: () => closeProjectPanel(),
             openAs: (project, options) => openProjectPanel(project, options) };`,
     context);
-    return { acked, built, held, saved, project, context, api: context.api };
+    return { acked, built, held, saved, project, captures, navigations, context, api: context.api };
 }
+
+test('sidebar Project openings skip the outgoing place capture, while a Project reference takes it once', async () => {
+    const h = navigationHarness({ pendingWork: false });
+    await h.api.open({ openOnly: true, map: true });
+    const other = { ...h.project, id: 'p2', chat_id: 10 };
+    await h.api.openAs(other, { openOnly: true, map: true });
+    assert.equal(h.context.navState.activeProjectId, other.id);
+    assert.deepEqual(h.captures, [], 'app.js takes no unused snapshot on a sidebar switch');
+    assert.equal(h.navigations.at(-1).origin, null);
+    h.context.apiClient = { projectById: async () => ({ projects: [h.project] }) };
+    await h.api.openAs({ id: h.project.id, name: h.project.name }, { openOnly: true });
+    assert.equal(h.context.navState.activeProjectId, h.project.id);
+    assert.equal(h.captures.length, 1);
+    assert.equal(h.navigations.at(-1).origin, h.captures[0], 'the reference passes its capture to Back');
+});
 
 // A document a chat opened (the reader, the file dialog) is a modal over the whole
 // app: when its room leaves the screen it closes, and only it; the room is kept for its return.

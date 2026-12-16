@@ -20,7 +20,8 @@ export function createPageNavigation({ layers, capture, canLeave, land = () => {
         const target = pressed?.eventPhase ? pressed.target : null;
         return capture(opener || target?.closest?.('button, a, [role="button"], [role="tab"]') || target || doc.activeElement);
     };
-    async function go(key, commit, { map = false, row = '', opener, origin = currentPlace(opener), current = () => true, resume = false,
+    // The sidebar clears returns. Don't measure the entire outgoing page for a bookmark it will never use.
+    async function go(key, commit, { map = false, row = '', opener, origin = map === true ? null : currentPlace(opener), current = () => true, resume = false,
         continues = null } = {}) {
         const fromKey = pressed?.eventPhase ? pressed.detail === 0 : false;  // a key's click (Enter, Space) counts none
         // A source owns its claim until this commit; covering its room then transfers ownership to the destination.
