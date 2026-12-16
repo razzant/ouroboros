@@ -79,6 +79,8 @@ _KEPT_REASONS = {
                 "payload_shared", "payload_linked", "payload_not_regular", "payload_protected", "payload_unreadable",
                 "retained_changed", "retained_by_other_offer", "retained_is_released", "release_partial"),
     "unproven_excluded_inputs": ("unproven_excluded_inputs",),
+    "checkout_ownership_unproven": ("checkout_ownership_unproven",),
+    "checkout_git_locked": ("checkout_git_locked",),
     "owner_keep": ("owner_keep",),
     "restart": ("generation_closed",),
 }

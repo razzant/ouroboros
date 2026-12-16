@@ -284,9 +284,9 @@ test('a page that would leave an item missing or counted twice is refused, a mov
 
 test('counts of one read as one: in use, kept, deleting, stuck, failed and not started', () => {
     const one = trayHtml(free('ready', { groups: [group('review_evidence', { count: 2, inside_wait: 0, in_use: 1, unreadable: 1 })] }), { ...read(), saved: true });
-    assert.match(one, /1 stays; each item names its reason below\. 1 stays: its task record could not be read\./);
+    assert.match(one, /1 stays\. Choose Back to see Kept\. 1 stays: its task record could not be read\./);
     const many = trayHtml(free('ready', { groups: [group('review_evidence', { count: 5, inside_wait: 0, in_use: 2, unreadable: 3 })] }), { ...read(), saved: true });
-    assert.match(many, /2 stay; each item names its reason below\. 3 stay: their task record could not be read\./);
+    assert.match(many, /2 stay\. Choose Back to see Kept\. 3 stay: their task record could not be read\./);
     assert.deepEqual(doneSentences(free('done', { run: run({ removed: 1, removed_bytes: 1e9, deleting: 1, deleting_bytes: 1e6, stuck: 1, failed: 1, not_started: 1,
         kept: [{ reason: 'in_use', count: 1 }] }) })), [
         '1 could not be deleted.', '1 could not be deleted yet; the app retries at its next maintenance run.',
@@ -445,8 +445,13 @@ test('what the pool leaves out is named by reason, item by item, and the saved g
     ] };
     const html = trayHtml(free('ready', { groups: [...both(), ...saved()] }), { ...read(), excluded });
     assert.match(html, /Kept ·[\s\S]*2 unique work not verified saved · 1 still in use/);
-    const reasons = trayHtml(free('ready', { pool: pool({ excluded: [{ reason: 'unproven_excluded_inputs', count: 1 }, { reason: 'never_seen_before', count: 2 }] }) }), read());
+    const reasons = trayHtml(free('ready', { pool: pool({ excluded: [
+        { reason: 'unproven_excluded_inputs', count: 1 }, { reason: 'never_seen_before', count: 2 },
+        { reason: 'checkout_ownership_unproven', count: 1 }, { reason: 'checkout_git_locked', count: 1 },
+    ] }) }), read());
     assert.match(reasons, /1 a repository or files outside its patch could not be saved first · 2 for another reason/, 'a reason this client lacks words for is still counted');
+    assert.match(reasons, /1 without proof the folder belongs to this review copy/, 'Kept does not imply a live reader');
+    assert.match(reasons, /1 locked by Git/);
     assert.match(html, /data-free-excluded="capture_unproven"[\s\S]*Worktree · unique work not verified saved/);
     assert.match(html, /data-free-excluded="unreadable_record"[\s\S]*Other item · their task record could not be read[\s\S]*\/data\/state\/headless_tasks\/z\.json/);
     assert.doesNotMatch(html.split('data-free-excluded')[1], /size unknown/, 'an item the pool leaves out is not sized, which says nothing');
@@ -520,7 +525,7 @@ test('names from the server are escaped text; titles and accessible names are fi
 
 // Revision 4 of the backend contract (sections 2 and 3): every typed reason a page, a pool or a run's kept rows can carry.
 const CONTRACT_REASONS = ['results_pending', 'in_use', 'busy', 'unreadable_record', 'restart', 'other', 'capture_unproven', 'retained_evidence',
-    'undeclared_environment', 'owner_keep', 'changed', 'unproven_excluded_inputs', 'advanced_group', 'payload_offer'];
+    'undeclared_environment', 'owner_keep', 'changed', 'unproven_excluded_inputs', 'checkout_ownership_unproven', 'checkout_git_locked', 'advanced_group', 'payload_offer'];
 
 test('every reason the server can send has its own words; none falls through to "another reason"', () => {
     for (const reason of CONTRACT_REASONS.filter((name) => name !== 'other')) {
@@ -542,7 +547,7 @@ const CONTRACT_CAUSES = ['child_result_unadopted', 'adoption_deferred', 'child_r
     'related_work_active', 'related_work_unreadable', 'continuation_pending', 'task_process_exit_unconfirmed',
     'task_process_custody_unreadable', 'populated_gitlink',
     'custody_held', 'owner_paused', 'review_custody_active',
-    'seat_checking', 'operation_live', 'review_environment_held', 'copy_source_in_use', 'copy_records_unreadable', 'copy_records_changed',
+    'seat_checking', 'operation_live', 'checkout_ownership_unproven', 'checkout_git_locked', 'review_environment_held', 'copy_source_in_use', 'copy_records_unreadable', 'copy_records_changed',
     'custody_busy', 'mailbox_busy', 'store_busy', 'record_busy',
     'task_result_unreadable', 'unread_mailbox_unreadable', 'record_unreadable', 'review_state_unreadable', 'marker_unreadable',
     'capture_unproven', 'capture_incomplete', 'retained_process_environment', 'undeclared_environment', 'producer_retained',
