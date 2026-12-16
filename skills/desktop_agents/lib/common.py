@@ -381,7 +381,7 @@ def keyset_page(fetch: Callable[[Optional[list], int], list], keep: Optional[Cal
 GAP = "__gap__"  # a stand-in row for a record that could not be read: it proves nothing about what it held
 OFFSET = "__offset__"  # the byte at which a record read by ``jsonl_window`` begins in its file
 TAIL_BYTES = 400_000  # one backward read of a transcript
-READ_TEXT_CHARS = 12_000  # the turn text one read returns, whatever ``last_n`` asks (each turn holds MAX_TURN_CHARS)
+READ_TEXT_CHARS = 12_000  # the turn text after which a read adds no earlier turn; each turn shown is whole
 
 
 def is_gap(row: dict) -> bool:
@@ -489,17 +489,19 @@ def jsonl_tail(path: pathlib.Path, max_bytes: int = TAIL_BYTES) -> list[dict]:
 def transcript(path: pathlib.Path, turns_of: Callable[[list[dict]], list[dict]], last_n: int,
                before: Optional[int] = None) -> dict:
     """``{"earlier"?, "turns"}``: the last ``last_n`` turns ending at ``before`` (``turns_of`` makes turns of the
-    window's readable records, each keeping its record's ``OFFSET``), within ``READ_TEXT_CHARS``. Nothing before them
-    is dropped silently: ``earlier`` is the position a read with ``before`` goes on from, and every record among the
-    shown turns that could not be read stands in its place as ``{"gap": why}`` (consecutive ones as one), as does a
-    transcript that cannot be read at all. A ``before`` past the transcript's end raises ValueError."""
+    window's readable records, each keeping its record's ``OFFSET``), each whole: an earlier turn is added only while
+    the text stays within ``READ_TEXT_CHARS`` (the last one always is), and a record's turns go together. Nothing
+    before them is dropped silently: ``earlier`` is the position a read with ``before`` goes on from, and every record
+    among the shown turns that could not be read stands in its place as ``{"gap": why}`` (consecutive ones as one), as
+    does a transcript that cannot be read at all. A ``before`` past the transcript's end raises ValueError."""
     try:
         rows, start = jsonl_window(path, before)
     except OSError as exc:
         return {"turns": [{"gap": f"the transcript cannot be read ({type(exc).__name__})"}]}
     turns, shown, used = turns_of([r for r in rows if not is_gap(r)]), [], 0
     for turn in reversed(turns):
-        if len(shown) == last_n or (shown and used + len(turn.get("text") or "") > READ_TEXT_CHARS):
+        same = shown and turn.get(OFFSET) == shown[0].get(OFFSET)  # one record's turns go on one page
+        if not same and (len(shown) >= last_n or (shown and used + len(turn.get("text") or "") > READ_TEXT_CHARS)):
             break
         shown.insert(0, turn)
         used += len(turn.get("text") or "")
@@ -512,6 +514,30 @@ def transcript(path: pathlib.Path, turns_of: Callable[[list[dict]], list[dict]],
         elif not (out and "gap" in out[-1]):
             out.append({"gap": item[GAP]})
     return {**({"earlier": begin} if begin else {}), "turns": out}
+
+
+def card(questions: Iterable[dict], answer: Any = None, title: str = "") -> dict:
+    """One question card a chat put to its person, as one turn: each question (``id``, ``header``, ``question``) with
+    its options (``id``, ``label``, ``description``; a plain string is a label) and its ``answer``, then ``answer``
+    for the whole card, each as the program recorded it, so an answer naming an option's id reads against it. A card
+    with no answer recorded (still open, or dismissed) has no answer line; an answer whose questions were not found
+    beside it says so."""
+    questions, lines = list(questions), [str(title)] if title else []
+    for q in questions:
+        name = " ".join(str(x) for x in ("Question", q.get("id"), q.get("header") and f"[{q['header']}]")
+                        if x not in (None, ""))
+        lines.append(f"{name}: {q.get('question') or ''}")
+        for option in q.get("options") or []:
+            o = option if isinstance(option, dict) else {"label": option}
+            lines.append("- " + (f"{o['id']}: " if o.get("id") not in (None, "") else "") + str(o.get("label") or "")
+                         + (f" ({o['description']})" if o.get("description") else ""))
+        if q.get("answer") not in (None, ""):
+            lines.append(f"Answer: {q['answer']}")
+    if not questions:
+        lines.append("Question: asked before this answer, not found beside it")
+    if answer not in (None, ""):
+        lines.append(f"Answer: {answer}")
+    return {"role": "card", "text": redact("\n".join(lines), None)}
 
 
 def file_size(path: Optional[pathlib.Path]) -> int:

@@ -1,7 +1,7 @@
 ---
 name: desktop_agents
 description: "Find the person's Claude Code, Codex, Cursor and Antigravity chats, read them, write a signed message into one of them and bring its answer back to the work that asked."
-version: 1.0.3
+version: 1.0.4
 type: extension
 entry: plugin.py
 plugin_api: "2.6"
@@ -25,7 +25,7 @@ tools:
 when_to_use: "When the person asks Ouroboros to talk to or check on one of their own desktop agent chats, or to answer a note such a chat sent with `ouroboros chat send --from-agent`."
 model_experience:
   what_model_sees: "Four tools: list chats, read a chat or a send, send a signed message (typed status, correlation_id, the reply when it came in time), and manage two optional connections."
-  token_effect: "About 3,600 characters for all four tool descriptions and schemas when loaded. A history page shows up to 12,000 characters of turn text, at most 4,000 per entry."
+  token_effect: "About 3,600 characters for all four tool descriptions and schemas when loaded. A history page shows whole turns and adds no earlier one past 12,000 characters of turn text; its latest turn shows whole however long."
 ---
 
 # Desktop agents
@@ -46,9 +46,17 @@ an unconfirmed send may still have arrived, and a partial setup may already have
   `send_unavailable: session_in_two_profiles`. If the target is ambiguous, ask the person.
   `sent_unconfirmed` means the letter may still arrive, even if the chat no longer shows it.
   Read by `correlation_id`; do not resend or switch transports.
-- **Read earlier turns.** `desktop_agent_read` shows a bounded page of masked turns. Follow
-  `earlier.next` with `before` to read further back. Unreadable records can appear as `gap`.
-  Cursor shows only the latest turn and does not take `before`.
+- **Read earlier turns.** `desktop_agent_read` shows a page of masked turns, each whole, from the end.
+  Follow `earlier.next` with `before` to read further back, to the chat's first message. Unreadable records
+  can appear as `gap`. Tool work is not shown. A question card the chat put to its person is one `card`
+  turn where it was answered: its questions, options with their ids, and the answer as recorded (none while it
+  is open or was dismissed). A Codex card shows its call id; the person's reply naming it is their next input.
+  Claude Code input, also given while a turn ran, carries its recorded author: the person is `user`, another
+  session's letter `peer` (with `from`), input with no author `unattributed`, and the program's own inserted
+  rows (`isMeta`, no author) `system`. Cursor's own messages in the user
+  role are `system`; an input it steered into a running turn has `steer`, and on the first page the latest
+  words have `answers_inputs` when their execution takes more than one input. Cursor's records carry no
+  separate time (`at`): its input shows the program's own `<timestamp>` in its text.
 - **Only the running turn.** No road here can ensure that a letter reaches a turn already running. Mark a
   correction only that turn can use with `current_turn_only`: the send is refused at once as
   `current_turn_unavailable`, the chat is not looked up, and nothing is queued, recorded or sent later in its
@@ -127,7 +135,7 @@ an unconfirmed send may still have arrived, and a partial setup may already have
   Check `observed`, `observed_why` and `last_error`. `expired` ends observation; it does not establish failure.
   A timeout an older version called a failure keeps that label as `historical_status`, not a current verdict.
   Only a completed run on the letter alone can supply an answer. Older answers without this proof stay in
-  history but are not returned or announced. Look at the latest turn for context, including any other inputs.
+  history but are not returned or announced. Read the chat's latest messages for context, including other inputs.
 - An OS or daemon access refusal ends the attempt. Only a proven absent socket or incompatible interface
   (schema mismatch, `unimplemented`, `invalid_argument` or a bare HTTP 404) allows the ordinary next-turn
   hook. Windows uses that hook because its daemon has a named pipe. Send Now has no hook fallback.

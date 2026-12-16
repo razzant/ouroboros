@@ -1,7 +1,8 @@
-"""Read Cursor's local turn records and decide what evidence they give about one letter.
+"""Read Cursor's local turn records and decide what evidence they give about one letter, and page the chat's
+message list for a reader (``page``).
 
 Callers hold one read-only SQLite snapshot. This module reads blobs, the current
-root and its numbered index, but does not resolve chats or query the daemon.
+root, its numbered indexes and the manifest, but does not resolve chats or query the daemon.
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ INDEX_LOOKBACK = 32  # newest indexed turns inspected when needed; a cut at a ru
 MANIFEST = "agentHost:sessionManifest"  # the store's own JSON record of its latest root (``ItemTable``)
 HELD_TURN = "agentHost:heldTurn:"  # + a turn the daemon holds back: an ItemTable row and, same key, its request
 HELD_LOOKBACK = 16  # the held letters one look reads; a chat holding more proves nothing of ours
-PREPEND_LOOKBACK = 8  # earlier input blocks a read gathers for the latest execution
+MESSAGE = "agentHost:prompt:"  # + 12 digits from 0: the chat's messages in order; the value is a message's blob id
 RUNNING, COMPLETED, FAILED, INTERRUPTED = 1, 2, 3, 4  # a turn run record's status (its field 2); 0 is unspecified
 
 
@@ -145,11 +146,156 @@ def _json(value: object) -> object:
         return None
 
 
-def manifest_root(conn) -> str:
+def _manifest(conn) -> dict:
     row = conn.execute("SELECT value FROM ItemTable WHERE key = ?", (MANIFEST,)).fetchone()
     manifest = _json(row[0]) if row else None
-    root_id = manifest.get("latestRootBlobIdHex") if isinstance(manifest, dict) else None
+    return manifest if isinstance(manifest, dict) else {}
+
+
+def manifest_root(conn) -> str:
+    root_id = _manifest(conn).get("latestRootBlobIdHex")
     return root_id if isinstance(root_id, str) else ""
+
+
+_ASK = "AskQuestion"
+_NO_LIST = "the chat's store keeps no message list to read"
+
+
+def page(conn, last_n: int, before: Optional[int] = None) -> dict:
+    """``{"earlier"?, "turns"}``: the chat's messages ending before message number ``before`` (else the list's end,
+    its length the manifest's ``listHeads.prompt``), read back until ``last_n`` are shown or the next would pass
+    ``c.READ_TEXT_CHARS`` (the last one is always shown, each whole). A message is ``{"role", "text"}``: the
+    assistant's text, the person's input (a user message with ``<user_query>``, ``steer`` when Cursor steered it into
+    a running turn; any other user message is the program's own, ``system``), and an ``AskQuestion`` card
+    (``_cards``); a message that is only tool work or reasoning is passed over by its head, never loaded whole. On
+    the page from the end, the latest assistant words say how many inputs their execution takes when that is more
+    than one or one was steered in (``answers_inputs``, ``_inputs``). A message that cannot be read is
+    ``{"gap": why}`` in its place. A ``before`` past the list's end raises ValueError."""
+    heads = _manifest(conn).get("listHeads")
+    count = heads.get("prompt") if isinstance(heads, dict) else None
+    if type(count) is not int or count < 0:
+        return {"turns": [{"gap": _NO_LIST}]}
+    if before is not None and before > count:
+        raise ValueError("this position lies past the chat's last message, so it is not one a read of this chat "
+                         "returned; read again without before")
+    shown, used, n, earlier, latest = [], 0, count if before is None else before, None, None
+    while n > 0:
+        n -= 1
+        found = _message(conn, n, count)
+        if not found:
+            continue
+        if "gap" in found[0]:
+            shown[:0] = [] if shown and "gap" in shown[0] else found
+            continue
+        size = sum(len(t["text"]) for t in found)
+        words = sum("gap" not in t for t in shown)
+        if words and (words >= last_n or used + size > c.READ_TEXT_CHARS):
+            earlier = n + 1
+            break
+        if latest is None and before is None and found[0]["role"] == "assistant":
+            latest = (found[0], n)
+        shown[:0], used = found, used + size
+    inputs = _inputs(conn, latest[1]) if latest else (0, False)
+    if inputs[0] > 1 or inputs[1]:
+        latest[0]["answers_inputs"] = inputs[0]
+    return {**({"earlier": earlier} if earlier else {}), "turns": shown}
+
+
+def _inputs(conn, n: int) -> tuple[int, bool]:
+    """How many of the person's inputs the execution of assistant message ``n`` takes, and whether one was steered
+    into it: back from it over the inputs carried in together and those steered in (``turnSteer``), to the assistant
+    message before its first ordinary input."""
+    taken, steered, ordinary = 0, False, False
+    while (n := n - 1) >= 0 and (head := _head(conn, n)):
+        if head[1] == "assistant" and ordinary:
+            break
+        record = _parts(conn, head[0])[1] if head[1] == "user" else None
+        if record and "<user_query>" in c.text_of(record.get("content")):
+            steer = _steered(record)
+            taken, steered, ordinary = taken + 1, steered or steer, not steer
+    return taken, steered
+
+
+def _steered(record: dict) -> bool:
+    options = record.get("providerOptions")
+    cursor = options.get("cursor") if isinstance(options, dict) else None
+    return isinstance(cursor, dict) and cursor.get("turnSteer") is True
+
+
+def _head(conn, n: int) -> Optional[tuple[str, str, bool]]:
+    """``(blob id, role, whether to load it)`` of message ``n`` from its first bytes, so a tool's long output is never
+    loaded: a tool message only for an ``AskQuestion`` result; None when the entry or its message is missing."""
+    row = conn.execute("SELECT value FROM cursorDiskKV WHERE key = ?", (f"{MESSAGE}{n:012d}",)).fetchone()
+    blob_id = _blob_id(row[0]) if row else ""
+    found = conn.execute("SELECT substr(value, 1, 200) FROM cursorDiskKV WHERE key = ?",
+                         (f"agentKv:blob:{blob_id}",)).fetchone() if blob_id else None
+    if not found or found[0] is None:
+        return None
+    start = found[0] if isinstance(found[0], bytes) else str(found[0]).encode("utf-8")
+    role = start[9:].split(b'"')[0].decode("utf-8", "replace") if start.startswith(b'{"role":"') else ""
+    return blob_id, role, role != "tool" or f'"toolName":"{_ASK}"'.encode() in start
+
+
+def _message(conn, n: int, count: int) -> list:
+    """What message ``n`` shows: none, its turns, or one gap."""
+    head = _head(conn, n)
+    if head is None:
+        return [{"gap": "a message the chat's list names is missing"}]
+    if not head[2]:
+        return []
+    parts, record = _parts(conn, head[0])
+    if record is None:
+        return [{"gap": "a message could not be read"}]
+    role, text = record.get("role"), c.text_of(record.get("content"))
+    said = role if role != "user" or "<user_query>" in text else "system"
+    shown = [{"role": said, "text": c.redact(text, None), **({"steer": True} if _steered(record) else {})}
+             ] if role in ("user", "assistant") and text.strip() else []
+    return shown + _cards(conn, n, count, parts)
+
+
+def _cards(conn, n: int, count: int, parts: list) -> list:
+    """``AskQuestion`` cards (``c.card``), each one turn where its answer is: the tool result and, from the
+    assistant message right before the run of tool results it ends, the call's title, questions and options. A call
+    that no tool result right after it answers (open, or dismissed) is a card of its questions where it was asked."""
+    cards = []
+    for part in parts:
+        call_id, near = part.get("toolCallId"), n
+        if part.get("toolName") != _ASK:
+            continue
+        if part.get("type") == "tool-call":
+            while (near := near + 1) < count and (head := _head(conn, near)) and head[1] == "tool":
+                if any(p.get("toolCallId") == call_id for p in _parts(conn, head[0])[0] if head[2]):
+                    break
+            else:
+                cards.append(_card(part.get("args"), None))
+        elif part.get("type") == "tool-result":
+            while (near := near - 1) >= 0 and (head := _head(conn, near)) and head[1] == "tool":
+                pass
+            asked = _parts(conn, head[0])[0] if near >= 0 and head else []
+            call = c.first((p for p in asked if p.get("toolCallId") == call_id and p.get("type") == "tool-call"), {})
+            result = part.get("result")
+            cards.append(_card(call.get("args"), result if isinstance(result, str)
+                               else json.dumps(result, ensure_ascii=False)))
+    return cards
+
+
+def _parts(conn, blob_id: str) -> tuple[list, Optional[dict]]:
+    """A message's content parts and the message itself; ``([], None)`` when it cannot be read."""
+    try:
+        record = _json(blob(conn, blob_id))
+    except Unreadable:
+        return [], None
+    if not isinstance(record, dict):
+        return [], None
+    content = record.get("content")
+    return [p for p in content if isinstance(p, dict)] if isinstance(content, list) else [], record
+
+
+def _card(args: object, answer: Optional[str]) -> dict:
+    args = args if isinstance(args, dict) else {}
+    asked = args.get("questions") if isinstance(args.get("questions"), list) else []
+    return c.card(({"id": q.get("id"), "question": q.get("prompt"), "options": q.get("options")}
+                   for q in asked if isinstance(q, dict)), answer, str(args.get("title") or ""))
 
 
 def held(conn) -> dict:
@@ -211,18 +357,6 @@ def read_head(conn, raw_root: bytes) -> Head:
         if not latest:
             raise Unreadable("the chat's index skips its latest turn")
     return Head(latest, (start, end), False)
-
-
-def prepended(conn, head: Head, latest: dict) -> list:
-    """The contiguous earlier input blocks of the latest execution, oldest first.
-    Where more may precede them unseen, they start with ``{"gap": why}`` rather than claiming all the inputs."""
-    ids, cut, broken, conflict, _ = _history_ids(conn, head, PREPEND_LOOKBACK)
-    if conflict:
-        return [{"gap": _ORDER_CONFLICT}]
-    edge = f"only {PREPEND_LOOKBACK} indexed turns are read: more inputs of this turn may precede" if cut else ""
-    earlier, gap = _earlier_inputs(ids[1:], latest, broken, lambda tid: read_turn(conn, tid, words=False),
-                                   edge)
-    return ([{"gap": gap}] if gap else []) + earlier[::-1]
 
 
 def _root_word(root: bytes) -> Optional[int]:

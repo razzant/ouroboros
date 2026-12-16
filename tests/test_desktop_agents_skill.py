@@ -5515,16 +5515,12 @@ def test_cursor_root_last_turn_does_not_own_words_from_a_shared_execution(skill,
         state, reply, observed = cu.progress(SID, mark, "x")
         assert (state, reply, observed["took"]) == ("ambiguous", None, True)
         assert cu.letter_answer(SID, mark) == ("ambiguous", None)
-    display = cu.read(SID, 20)
-    assert [row["text"] for row in display["turns"]] == [first, second, answer]
-    assert display["turns"][-1]["answers_inputs"] == 2 and "inputs_incomplete" not in display
     if prior_run == "carried":  # no run of its own, even a different request could have carried it
         return
     separate = _cursor_turns(home, SID, [(first, ["Migrating.", None], "r-2", "m-1", prior_run),
                                         (second, answer, "r-new", "m-2")], indexed=1, index_start=40)
     mark["turn_id"] = separate[0]
     assert cu.progress(SID, mark, "x")[:2] == ("replied", answer)
-    assert [row["text"] for row in cu.read(SID, 20)["turns"]] == [second, answer]
 
 
 def test_cursor_settles_every_prefix_only_after_the_contiguous_shared_execution_ends(skill, home, monkeypatch):
@@ -5620,16 +5616,12 @@ def test_cursor_keeps_the_latest_answer_unattributed_when_an_interrupted_input_l
         _cursor_turns(home, SID, [("migrate", steps, requests[0], "m-1", previous),
                                    (letter, "Backed up.", requests[1], "m-2")], indexed=1, index_start=40)
         state, reply, found = cu.progress(SID, mark, "x")
-        display = cu.read(SID, 20)
         assert (state, found["took"]) == (expected, True)
         if previous != 2:
             assert reply is None and "request id" in found["why"]
             assert cu.letter_answer(SID, mark) == ("running", None)
-            assert "request id" in display["inputs_incomplete"]
-            assert "answers_inputs" not in display["turns"][-1]
-            assert display["turns"][-1]["answers_inputs_at_least"] == 1
         else:
-            assert reply == "Backed up." and "inputs_incomplete" not in display
+            assert reply == "Backed up."
 
 
 def test_a_hole_in_the_index_right_below_our_completed_turn_keeps_its_reply_unattributed(skill, home, monkeypatch):
@@ -5648,57 +5640,192 @@ def test_a_hole_in_the_index_right_below_our_completed_turn_keeps_its_reply_unat
     assert (state, reply, kept["took"]) == ("taken", None, True) and "skips" in kept["why"]
 
 
-def test_a_cursor_read_shows_every_input_its_answer_follows_and_a_closed_chat_takes_nothing(skill, home, monkeypatch):
-    """The latest turn's inputs are all shown, masked and in order, with the input-only block Cursor stored right
-    before it (an interrupted input carried into the correction's run): the answer says how many inputs it follows,
-    even when only it fits ``last_n``, and says when earlier inputs may be unseen. An archived chat is closed wherever
-    it is shown, by its daemon row or without one by its metadata, never offered a letter."""
-    cu, redact = skill.cursor, skill.common.redact
+def _cursor_messages(home, session_id, messages, *, listed=True):
+    """Cursor's message list as its agent host keeps it: ``agentHost:prompt:<12 digits>`` in order, each naming the
+    blob of one compact JSON message ``{role, content}``, its length the manifest's ``listHeads.prompt``. A message
+    given as bytes is stored as those bytes; None leaves its blob out."""
+    folder = home / ".grok" / "agent-host-daemon" / "sessions" / session_id
+    folder.mkdir(parents=True, exist_ok=True)
+    db = folder / "session.sqlite"
+    db.unlink(missing_ok=True)
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB)")
+        conn.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB)")
+        heads = {"listHeads": {"turns": 0, "prompt": len(messages), "archives": 0}} if listed else {}
+        conn.execute("INSERT INTO ItemTable VALUES (?, ?)", ("agentHost:sessionManifest", json.dumps(heads)))
+        for n, message in enumerate(messages):
+            blob_id = os.urandom(32)
+            conn.execute("INSERT INTO cursorDiskKV VALUES (?, ?)", (f"agentHost:prompt:{n:012d}", blob_id))
+            if message is not None:
+                value = message if isinstance(message, bytes) else json.dumps(
+                    message, ensure_ascii=False, separators=(",", ":")).encode()
+                conn.execute("INSERT INTO cursorDiskKV VALUES (?, ?)", (f"agentKv:blob:{blob_id.hex()}", value))
+    conn.close()
+    (folder / "meta.json").write_text(json.dumps({"sessionId": session_id, "title": "Chat",
+                                                  "workspacePaths": ["/w/repo"]}), encoding="utf-8")
+
+
+def _said(role, *parts):
+    return {"role": role, "content": [p if isinstance(p, dict) else {"type": "text", "text": p} for p in parts]}
+
+
+_ASKED = {"type": "tool-call", "toolCallId": "call-1", "toolName": "AskQuestion", "args": {
+    "title": "Two choices", "questions": [
+        {"id": "audio", "prompt": "Which audio?", "options": [{"id": "A", "label": "Keep"}, {"id": "B", "label": "Drop"},
+                                                              {"id": "C", "label": "Mix"}]},
+        {"id": "order", "prompt": "Which order?", "options": [{"id": "A", "label": "First"},
+                                                              {"id": "B", "label": "Last"}]}]}}
+_ANSWERED = "User questions responses:\nQuestion audio: Selected option(s) C\nQuestion order: my own words"
+
+
+def _answer(call_id=_ASKED["toolCallId"], result=_ANSWERED):
+    return {"role": "tool", "content": [{"type": "tool-result", "toolCallId": call_id, "toolName": "AskQuestion",
+                                         "result": result}]}
+
+
+def test_a_cursor_read_pages_its_whole_message_list_back_to_the_first(skill, home, tmp_path, monkeypatch):
+    """Cursor's own message list is read a page at a time from the end, and ``earlier.next`` goes on back to its
+    first message without a hole or a repeat. Each turn is whole (a choice past the 4,000th character is there); a
+    tool's work is passed over by its head, never loaded; a user message without ``<user_query>`` is the
+    program's own (``system``); a question card is one turn where it was answered, its title, questions, options
+    with their ids and the recorded answer. An unreadable message is one gap in its place. An archived chat is
+    closed: no running turn or queue to offer a letter."""
+    cu, c, svc_mod = skill.cursor, skill.common, skill.service
     monkeypatch.setattr(cu, "session_row", lambda sid: ({"sessionId": sid, "status": cu.IDLE}, ""))
-    first, fix, answer = "run the migration", "stop, back up first", "Backed up, then migrated."
-    _cursor_turns(home, "sess-r", [("older", "Old.", "r-0", "m-0"), (first, [], "r-1", "m-1", None),
-                                   (fix, answer, "r-1", "m-2")], indexed=3)
-    out = cu.read("sess-r", 20)
-    assert [(t["role"], t["text"]) for t in out["turns"]] == [
-        ("user", redact(first)), ("user", redact(fix)), ("assistant", redact(answer))]
-    assert out["turns"][-1]["answers_inputs"] == 2 and "omitted" not in out
-    one = cu.read("sess-r", 1)
-    assert [t.get("answers_inputs") for t in one["turns"]] == [2] and one["omitted"] == 2
-    _cursor_turns(home, "sess-r", [([(first, "m-1"), (fix, "m-2", True)], answer, "r-3", "", 2)], indexed=0)
-    shown = cu.read("sess-r", 20)["turns"]
-    assert [t.get("steer", False) for t in shown] == [False, True, False] and shown[-1]["answers_inputs"] == 2
-    _cursor_turns(home, "sess-r", [(first, answer, "r-4", "m-4")], indexed=0)
-    assert "answers_inputs" not in cu.read("sess-r", 20)["turns"][-1]  # one input: the answer is its own
-    # Earlier inputs that may be unseen are said, never counted as all: a hole right below, or the bound reached.
-    _cursor_turns(home, "sess-r", [("older", "Old.", "r-0", "m-0"), (first, [], "r-1", "m-1", None),
-                                   (fix, answer, "r-1", "m-2")], indexed=3)
-    _drop_blob(home, "sess-r", 1, key="agentHost:turns:")
-    one = cu.read("sess-r", 1)
-    assert "skips" in one["inputs_incomplete"] and one["turns"][-1]["answers_inputs_at_least"] == 1
-    assert "answers_inputs" not in one["turns"][-1]
-    bound = cu.history.PREPEND_LOOKBACK
-    _cursor_turns(home, "sess-r", [("older", "Old.", "r-0", "m-0"), *[(f"part {k}", [], "r-1", f"m-{k}", None)
-                                                                     for k in range(bound)],
-                                   (fix, answer, "r-1", "m-f")], indexed=bound + 2)
-    one = cu.read("sess-r", 1)
-    assert f"only {bound}" in one["inputs_incomplete"]
-    assert one["turns"][-1] == {"role": "assistant", "text": redact(answer),
-                                "answers_inputs_at_least": bound}
-    archived = {"sessionId": "sess-r", "status": cu.BUSY, "runningTurnId": "t-x", "queuedTurnIds": ["t-q"],
+    late = "x" * 4028 + "4C, as you asked"
+    shell = (b'{"role":"tool","content":[{"type":"tool-result","toolCallId":"s","toolName":"Shell","result":"'
+             + b"y" * 50_000 + b" never decoded")
+    messages = [_said("user", "<timestamp>Monday 11:36</timestamp>\n<user_query>start</user_query>"),
+                _said("assistant", "Looking.", {"type": "tool-call", "toolCallId": "s", "toolName": "Shell",
+                                                "args": {}}),
+                shell, _said("user", "Your conversation was summarized below."),
+                _said("assistant", "Two questions.", _ASKED),
+                _answer(), _said("assistant", late), _said("user", "<user_query>4. С</user_query>")]
+    _cursor_messages(home, "sess-h", messages)
+    out = cu.read("sess-h", 20)
+    assert [t["role"] for t in out["turns"]] == ["user", "assistant", "system", "assistant", "card", "assistant",
+                                                  "user"] and "earlier" not in out and out["state"] == "idle"
+    card = out["turns"][4]["text"].splitlines()
+    assert card[:4] == ["Two choices", "Question audio: Which audio?", "- A: Keep", "- B: Drop"]
+    assert "Question order: Which order?" in card and "\n".join(card).endswith("Answer: " + _ANSWERED)
+    assert out["turns"][5]["text"] == late
+    service, pages, more = svc_mod.Service(tmp_path / "state"), [], {}
+    while True:
+        got = service.read("cursor", "sess-h", last_n=1, **more)
+        pages.insert(0, got["turns"])
+        if "earlier" not in got:
+            break
+        more = {"before": got["earlier"]["before"]}
+        assert f"before={more['before']}" in got["earlier"]["next"]
+    assert [t for page in pages for t in page] == out["turns"] and len(pages) == 7
+    budget = c.READ_TEXT_CHARS
+    monkeypatch.setattr(c, "READ_TEXT_CHARS", 100)  # the next turn would pass the page's text: it waits
+    last = cu.read("sess-h", 20)
+    assert [t["role"] for t in last["turns"]] == ["user"] and last["earlier"] == 7
+    assert cu.read("sess-h", 20, before=7)["turns"] == [{"role": "assistant", "text": late}]  # alone, still whole
+    monkeypatch.setattr(c, "READ_TEXT_CHARS", budget)
+    from ouroboros.secret_masking import MaskingFailed
+
+    def unmasked(*args, **kwargs):
+        raise MaskingFailed("cannot mask")
+
+    with monkeypatch.context() as patch:  # words that cannot be masked are never a gap that hides them as absent
+        patch.setattr(c, "redact", unmasked)
+        with pytest.raises(MaskingFailed):
+            cu.read("sess-h", 1)
+    past = service.read("cursor", "sess-h", before=len(messages) + 1)
+    assert past["status"] == c.FAILED and "past the chat's last message" in past["error"]
+    # A message that cannot be read stands in its place, consecutive ones as one; an open card has no answer, and
+    # an answer whose card is not beside it says so.
+    _cursor_messages(home, "sess-h", [_said("assistant", "Asking.", _ASKED),
+                                      _said("user", "<user_query>a</user_query>"),
+                                      b'{"role":"assistant","content":[broken', None, _said("assistant", "b"),
+                                      _answer("call-9", "Question q: Selected option(s) B")])
+    shown = cu.read("sess-h", 20)["turns"]
+    assert [t.get("role", "gap") for t in shown] == ["assistant", "card", "user", "gap", "assistant", "card"]
+    assert "Answer" not in shown[1]["text"] and "- C: Mix" in shown[1]["text"]
+    assert shown[-1]["text"] == ("Question: asked before this answer, not found beside it\n"
+                                 "Answer: Question q: Selected option(s) B")
+    # The latest words say when their execution takes more than one input: carried in together, or steered in.
+    steered = {**_said("user", "<user_query>b</user_query>"), "providerOptions": {"cursor": {"turnSteer": True}}}
+    for messages, taken in (([_said("assistant", "old"), _said("user", "<user_query>a</user_query>"),
+                              _said("assistant", "working"), steered, _said("assistant", "done")], 2),
+                            ([_said("assistant", "old"), _said("user", "<user_query>a</user_query>"),
+                              _said("user", "<user_query>b</user_query>"), _said("assistant", "done")], 2),
+                            ([_said("user", "<user_query>a</user_query>"), _said("assistant", "old"),
+                              _said("user", "<user_query>b</user_query>"), _said("assistant", "done")], None)):
+        _cursor_messages(home, "sess-h", messages)
+        [latest] = cu.read("sess-h", 1)["turns"]
+        assert (latest["text"], latest.get("answers_inputs")) == ("done", taken)
+        assert "answers_inputs" not in cu.read("sess-h", 1, before=len(messages) - 1)["turns"][-1]  # a later page
+    assert cu.read("sess-h", 6)["turns"][-2:][0] == {"role": "user", "text": "<user_query>b</user_query>"}
+    _cursor_messages(home, "sess-h", messages[:3] + [steered])
+    assert cu.read("sess-h", 1)["turns"] == [{"role": "user", "text": "<user_query>b</user_query>", "steer": True}]
+    _cursor_messages(home, "sess-h", [])
+    assert cu.read("sess-h", 6)["turns"] == []
+    _cursor_messages(home, "sess-h", [_said("assistant", "a")], listed=False)
+    assert cu.read("sess-h", 6)["turns"] == [{"gap": cu.history._NO_LIST}]
+    archived = {"sessionId": "sess-h", "status": cu.BUSY, "runningTurnId": "t-x", "queuedTurnIds": ["t-q"],
                 "marks": {"isArchived": True}}
     monkeypatch.setattr(cu, "session_row", lambda sid: (dict(archived), ""))
-    out = cu.read("sess-r", 1)
+    out = cu.read("sess-h", 1)
     assert out["state"] == "closed" and "running_turn_id" not in out and "queued_turns" not in out
     monkeypatch.setattr(cu, "session_row", lambda sid: (None, "daemon socket absent"))
-    assert cu.read("sess-r", 1)["state"] == "unknown"  # no daemon and no archive mark: not known
-    meta = home / ".grok" / "agent-host-daemon" / "sessions" / "sess-r" / "meta.json"
+    assert cu.read("sess-h", 1)["state"] == "unknown"  # no daemon and no archive mark: not known
+    meta = home / ".grok" / "agent-host-daemon" / "sessions" / "sess-h" / "meta.json"
     meta.write_text(json.dumps({**json.loads(meta.read_text()), "isArchived": True}), encoding="utf-8")
-    out = cu.read("sess-r", 1)  # its exact metadata closes it on the hook road too: no turn or queue offered
+    out = cu.read("sess-h", 1)  # its exact metadata closes it on the hook road too: no turn or queue offered
     assert out["state"] == "closed" and "running_turn_id" not in out and "queued_turns" not in out
     monkeypatch.setattr(cu, "list_sessions", lambda session_id="", **_: ([dict(archived)], ""))
     assert cu.discover()["sessions"] == []
-    [shown] = cu.discover(include_closed=True)["sessions"]
-    assert (shown["state"], shown["send_capable"]) == ("closed", False)
+    [listed] = cu.discover(include_closed=True)["sessions"]
+    assert (listed["state"], listed["send_capable"]) == ("closed", False)
+
+
+def test_claude_and_codex_reads_show_question_cards_and_words_typed_while_a_turn_ran(skill):
+    """A Claude Code card is one turn where it was answered (``toolUseResult``: each question, its options and the
+    answer recorded, a chosen one or the person's own words); a card not answered on the page shows its questions
+    alone. Input given while a turn ran is shown, but not the chat's own task notifications, and every input
+    carries its recorded author: another session's letter is ``peer``, one with no author ``unattributed``. A Codex
+    card shows its call id, numbered questions and options; the person's reply naming them is their next input."""
+    cc, cx = skill.claude_code, skill.codex
+    asked = [{"question": "Which audio?", "header": "Audio", "multiSelect": False,
+              "options": [{"label": "Keep", "description": "as is"}, {"label": "Drop", "description": "silence"}]},
+             {"question": "Which order?", "header": "Order", "multiSelect": False,
+              "options": [{"label": "First", "description": "now"}]}]
+    ask = {"type": "tool_use", "id": "tu-1", "name": "AskUserQuestion", "input": {"questions": asked}}
+
+    def queued(mode, text, **extra):
+        return {"type": "attachment", "timestamp": mode, "attachment": {
+            "type": "queued_command", "commandMode": mode, "prompt": text, **extra}}
+
+    rows = [_claude_row("assistant", "", message={"role": "assistant", "content": [
+                {"type": "text", "text": "Two questions."}, ask]}, timestamp="t1"),
+            _claude_row("user", "", timestamp="t2", message={"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu-1", "content": "answered"}]},
+                toolUseResult={"questions": asked,
+                               "answers": {"Which audio?": "Drop", "Which order?": "my own words"}}),
+            queued("prompt", "also check the logs", origin={"kind": "human"}),
+            queued("task-notification", "<task-notification>done"),
+            queued("prompt", "a peer's letter", isMeta=True, origin={"kind": "peer", "name": "review chat"}),
+            queued("prompt", [{"type": "text", "text": "no author recorded"}]),
+            _claude_row("user", "a letter as a row", origin={"kind": "peer"}),
+            _claude_row("user", "<system-reminder>a note</system-reminder>", isMeta=True),
+            _claude_row("assistant", "", timestamp="t6",
+                        message={"role": "assistant", "content": [{**ask, "id": "tu-2"}]})]
+    turns = cc._turns(rows)
+    assert [(t["role"], t["at"]) for t in turns] == [
+        ("assistant", "t1"), ("card", "t2"), ("user", "prompt"), ("peer", "prompt"), ("unattributed", "prompt"),
+        ("peer", ""), ("system", ""), ("card", "t6")]
+    assert turns[3]["from"] == "review chat" and turns[4]["text"] == "no author recorded" and "from" not in turns[5]
+    assert turns[1]["text"] == ("Question [Audio]: Which audio?\n- Keep (as is)\n- Drop (silence)\nAnswer: Drop\n"
+                                "Question [Order]: Which order?\n- First (now)\nAnswer: my own words")
+    assert turns[2]["text"] == "also check the logs" and "Answer" not in turns[-1]["text"]
+    call = {"type": "response_item", "timestamp": "t7", "payload": {
+        "type": "function_call", "name": "request_user_input_async", "call_id": "c-1",
+        "arguments": json.dumps({"questions": [{"title": "Ship now?", "options": ["Yes", "Later"]}]})}}
+    assert cx._turns([call]) == [{"role": "card", "text": "request_user_input_async c-1\nQuestion 0: Ship now?\n"
+                                  "- Yes\n- Later", "at": "t7", skill.common.OFFSET: None}]
 
 
 def test_jsonl_window_reads_back_in_bounded_steps_and_names_what_it_passes_over(skill, tmp_path):
@@ -5735,13 +5862,13 @@ def test_a_read_shows_the_last_turns_within_its_text_bound_says_its_gaps_and_goe
     _rollout(rollout, *[_msg("user" if i % 2 else "assistant", f"turn {i}") for i in range(12)])
     with open(rollout, "ab") as handle:
         handle.write(b"{broken\n")
-    _rollout(rollout, _msg("assistant", "turn 12"), *[_msg("user" if i % 2 else "assistant", f"{word} " * 1200)
+    _rollout(rollout, _msg("assistant", "turn 12"), *[_msg("user" if i % 2 else "assistant", f"{word} " * 900)
                                                       for i, word in enumerate(("alpha", "beta", "gamma"))])
     _codex_threads(home, (SID, str(rollout), "/w/repo", "Repo", "", 0, 1, "", "vscode"))
     service = svc_mod.Service(tmp_path / "state")
     last = service.read("codex", SID, last_n=6)
-    # Each long turn is cut to MAX_TURN_CHARS; a third would pass READ_TEXT_CHARS, so it is left for the next read.
-    assert [t["text"].split()[0] for t in last["turns"]] == ["beta", "gamma"]
+    # Each turn is whole; a third would pass READ_TEXT_CHARS, so it is left for the next read.
+    assert [t["text"] for t in last["turns"]] == ["beta " * 900, "gamma " * 900]
     assert list(last)[-1] == "turns" and f"before={last['earlier']['before']}" in last["earlier"]["next"]
     back = service.read("codex", SID, last_n=4, before=last["earlier"]["before"])
     assert [t["text"][:7] if "text" in t else "gap" for t in back["turns"]] == [
@@ -5750,7 +5877,6 @@ def test_a_read_shows_the_last_turns_within_its_text_bound_says_its_gaps_and_goe
     assert service.read("codex", SID, before="later")["status"] == c.FAILED
     past = service.read("codex", SID, before=rollout.stat().st_size + 1)
     assert past["status"] == c.FAILED and "past the transcript's end" in past["error"]
-    assert service.read("cursor", "sess-x", before=0)["status"] == c.FAILED  # Cursor keeps one turn here
     gone = "0a1b2c3d-0000-4000-8000-0000000000ff"
     _codex_threads(home, (gone, str(tmp_path / "gone.jsonl"), "/w/repo", "Gone", "", 0, 2, "", "vscode"))
     assert service.read("codex", gone)["turns"] == [{"gap": "the transcript cannot be read (FileNotFoundError)"}]
