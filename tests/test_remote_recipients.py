@@ -460,12 +460,18 @@ def test_a_wait_switch_for_a_catalog_role_confirms_its_new_recipient(composer):
     assert not _admitted(CIRRUS, role, waiter=waiter, in_check=True)
 
 
-def test_main_move_leaves_followers_old_account_and_window_on_the_old_engine(composer):
+@pytest.mark.parametrize("launch", [False, True], ids=["whole-maps", "launch-maps"])
+def test_main_move_leaves_followers_old_account_and_window_on_the_old_engine(composer, monkeypatch, launch):
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, model_role_option
+    from ouroboros.settings_launch_inputs import role_map_layer_key
 
     _root, client = composer
-    _write(_settings(**{MODEL_ACCOUNTS_KEY: json.dumps({"light": "mac-light", "safety": "mac-safety"}),
-                        MODEL_CONTEXT_WINDOWS_KEY: json.dumps({"light": 8192, "consciousness": 16384})}))
+    maps = {MODEL_ACCOUNTS_KEY: json.dumps({"light": "mac-light", "safety": "mac-safety"}),
+            MODEL_CONTEXT_WINDOWS_KEY: json.dumps({"light": 8192, "consciousness": 16384, "vision": 32000})}
+    if launch:
+        for key, value in maps.items():
+            monkeypatch.setenv(key, value)
+    _write(_settings(**({} if launch else maps)))
     view = _main(client, answer={"preview": True}).json()["recipients"]
     assert "Light: account and manual window" in view["options_note"]
     kept = _main(client, answer={"fingerprint": view["fingerprint"], "checker": "keep"})
@@ -475,6 +481,14 @@ def test_main_move_leaves_followers_old_account_and_window_on_the_old_engine(com
     assert model_role_option(MODEL_CONTEXT_WINDOWS_KEY, "light", settings=saved, model=THERE) == 0
     assert model_role_option(MODEL_CONTEXT_WINDOWS_KEY, "consciousness", settings=saved, model=THERE) == 0
     assert model_role_option(MODEL_ACCOUNTS_KEY, "safety", settings=saved, model=HERE) == "mac-safety"
+    if launch:
+        assert all(saved[role_map_layer_key(key)] is True for key in maps)
+        monkeypatch.setenv(MODEL_CONTEXT_WINDOWS_KEY, '{"light":10000,"consciousness":17000,"vision":96000}')
+        served = config.load_settings()
+        assert model_role_option(MODEL_CONTEXT_WINDOWS_KEY, "vision", settings=served) == 96000
+        assert model_role_option(MODEL_CONTEXT_WINDOWS_KEY, "safety", settings=served) == 8192
+        assert all(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, role, settings=served) == 0
+                   for role in ("light", "consciousness"))
 
 
 @pytest.mark.parametrize("configured", [False, True], ids=["legacy", "configured"])

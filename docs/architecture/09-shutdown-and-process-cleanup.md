@@ -71,4 +71,4 @@ Journal measured birth/command mismatches as `process_not_ours`; EPERM, non-lead
 
 ### Test runs
 
-Lanes/`safe_test`: `ProcessContainer`, scrubbed roots (`test_environment.py`); a passed test's `tmp_path` goes after its processes, a marker keeps its folder; private-copy records join its task (PERSISTENCE).
+Lanes/`safe_test`: `ProcessContainer`, scrubbed roots (`test_environment.py`); a passed test's `tmp_path` goes after its processes, a marker keeps its folder; private-copy records join its task (PERSISTENCE). Disk: DEVELOPMENT §14.

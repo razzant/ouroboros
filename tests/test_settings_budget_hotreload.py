@@ -14,11 +14,13 @@ from tests.test_owner_settings_write_seam import row_client as row_client  # pyt
 def _settings_client(monkeypatch, tmp_path, current: dict):
     import server as srv
     import ouroboros.gateway.settings as gateway_settings
+    from ouroboros.gateway.owner_settings import DecidedSettings
 
     monkeypatch.setattr(srv, "load_settings", lambda: dict(current))
 
-    def fake_save_settings(settings, *args, **kwargs):
-        current.clear()
+    def fake_save_settings(settings, *args, **kwargs):  # a whole document replaces the store; a Save's keys land on it
+        if not isinstance(settings, DecidedSettings):
+            current.clear()
         current.update(settings)
 
     monkeypatch.setattr(srv, "save_settings", fake_save_settings)
@@ -55,8 +57,7 @@ def test_settings_post_updates_budget_limits_and_per_task_threshold(monkeypatch,
 
     client = _settings_client(monkeypatch, tmp_path, current)
 
-    def write_document(settings, *args, **kwargs):  # replaced whole, as the owner writer replaces it
-        current.clear()
+    def write_document(settings, *args, **kwargs):  # the Save's keys land on the document, as the owner writer lands them
         current.update(settings)
         write_text_atomic(document, json.dumps(current))
 

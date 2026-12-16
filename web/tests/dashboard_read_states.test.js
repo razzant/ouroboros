@@ -902,6 +902,351 @@ test('Logs calls a stop completed only when it cancelled its task: a settled rec
     assert.equal(row('Stop handed back').querySelector('.log-words').textContent, 'worker survived kill escalation');
 });
 
+test('Logs keeps a Stop request and its actual transitions through repeated passes, presses and reconnect', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    const works = [{ work_id: 'root-1', name: 'Release notes', episode: { task_id: 'root-1', live: false } }];
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' }, stateSnapshots: { latest: () => ({ works }) } });
+    await settle();
+    // Even two identical descriptions can share a clock stamp. Only a replay of the same record is a twin.
+    let tick = 0;
+    const record = (control_id, event, fields = {}) => ({ ts: '2026-12-13T10:00:00Z', cancel_record_id: `row-${++tick}`,
+        type: 'cancel_intent', event, task_id: 'root-1', request_id: 'ci_r1', control_id, ...fields });
+    const emit = (data) => ws.emit('log', { data });
+    const wait = (control, waiting_for) => record(control, 'cascade_waiting', { waiting_for });
+    const unknown = 'Stop pending: could not reach an engine to check its delegated runs';
+    const refused = 'Stop pending: an engine refused to stop a delegated run';
+    const first = wait('c1', 'delegated_engine_unavailable');
+    const sent = [record('c1', 'requested'), record('c1', 'claimed'), first,
+        record('c1', 'claimed'), record('c1', 'cascade_settle_deferred')];
+    sent.forEach(emit);
+    const entries = mount.querySelector('#log-entries');
+    const part = (node, name) => node.querySelector(name).textContent;
+    assert.equal(entries.children.length, 1);
+    const [card] = entries.children;
+    assert.deepEqual(['.log-name', '.log-task', '.log-count', '.log-facts'].map((name) => part(card, name)),
+        [unknown, 'Release notes', '5 events', 'task root-1'], 'an in-flight pass cannot hide the reason');
+    assert.equal(card.dataset.category, 'system', 'an unknown exit does not prove a refusal');
+    card.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: card });
+    const timeline = () => card.querySelector('.log-task-timeline').querySelectorAll('.log-task-event');
+    const original = timeline().find((row) => part(row, '.log-name') === unknown);
+    original.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: original });
+    await settle();
+    const late = [wait('c1', 'delegated_cancel_refused'), wait('c1', 'delegated_engine_unavailable')];
+    emit(late[0]);
+    assert.equal(part(card, '.log-name'), refused);
+    assert.equal(card.dataset.category, 'errors');
+    emit(late[1]);
+    assert.equal(part(card, '.log-name'), unknown);
+    assert.equal(card.dataset.category, 'errors', 'the refusal remains discoverable through Errors');
+    assert.deepEqual(timeline().map((row) => part(row, '.log-name')).filter((name) => name === unknown || name === refused),
+        [unknown, refused, unknown], 'A→B→A is three actual records');
+    const second = [record('c2', 'claimed'), wait('c2', 'delegated_run'), record('c2', 'settled', { outcome: 'cancelled' }),
+        wait('c1', 'delegated_engine_unavailable')];
+    second.forEach(emit);
+    assert.equal(entries.children.length, 1);
+    assert.deepEqual(['.log-name', '.log-task', '.log-count'].map((name) => part(card, name)), ['Stop completed', 'Release notes', '11 events']);
+    assert.match(part(timeline().find((row) => part(row, '.log-name') === 'Stop completed'), '.log-facts'), /Stop press c2/);
+    // A record naming no control (an older build's ledger) proves no press: it stays its own row, joined by no id.
+    ws.emit('log', { data: { ts: '2026-12-13T10:01:00.000001+00:00', type: 'cancel_intent', event: 'cascade_settle_deferred',
+        task_id: 'root-1', request_id: 'ci_r1', outcome: 'already_settled' } });
+    assert.equal(entries.children.length, 2);
+    assert.deepEqual(['.log-name', '.log-count'].map((name) => part(entries.children.at(-1), name)),
+        ['Stop pending until everything it covers has stopped', '']);
+    // A reconnect enriches the live twin with a source without interrupting reading of the opened received event.
+    routes.set(logUrl('supervisor'), response({ entries: [...sent, ...late, ...second].map((evt) => evt !== first ? evt :
+        { ...evt, _raw: { ref: 'stored-original', source: { log: 'supervisor' } } }) }));
+    ws.emit('open');
+    await settle();
+    assert.equal(entries.children.length, 2);
+    assert.deepEqual([part(card, '.log-count'), part(card, '.log-name')], ['11 events', 'Stop completed']);
+    assert.ok(timeline().includes(original));
+    assert.match(part(original, '.log-raw-status'), /Received event/);
+    assert.equal(JSON.parse(part(original, '.log-raw')).cancel_record_id, first.cancel_record_id);
+});
+
+test('Logs marks an open Stop as last observed when reconnect history misses its ending', async (t) => {
+    const { mount, routes, ws, calls } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    const row = (n, event, fields = {}) => ({ type: 'cancel_intent', task_id: 'root', request_id: 'ci_request', control_id: 'press',
+        cancel_record_id: `row-${n}`, ts: `2026-12-13T10:00:00.${String(n).padStart(6, '0')}Z`, event, ...fields });
+    const emit = data => ws.emit('log', { data });
+    const wait = row(1, 'cascade_waiting', { waiting_for: 'review_operation' });
+    const ended = row(2, 'settled', { outcome: 'cancelled' });
+    emit(wait);
+    const entries = mount.querySelector('#log-entries');
+    const [card] = entries.children;
+    const name = () => card.querySelector('.log-name').textContent;
+    const reason = 'Stop pending: a review it covers has not stopped yet';
+    assert.equal(name(), reason);
+    card.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: card });
+    const [original] = card.querySelectorAll('.log-task-event');
+    original.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: original });
+    await settle();
+    ws.emit('close');
+    assert.equal(name(), `Last observed: ${reason}`);
+    const stored = [wait, ended, ...Array.from({ length: 150 }, (_, i) => ({ type: 'unrelated', ts: row(i + 3).ts }))];
+    routes.set(logUrl('supervisor'), response({ entries: stored.slice(-150) }));
+    ws.emit('open', { previouslyConnected: true });
+    await settle();
+    assert.equal(entries.children.length, 151, 'the unrelated tail is drawn without evicting the old card');
+    assert.equal(name(), `Last observed: ${reason}`);
+    const note = () => card.querySelector('[data-log-timeline-note]').textContent;
+    assert.match(note(), /connection gap.*logs\/supervisor\.jsonl · task root · request ci_request/);
+    assert.ok(card.querySelectorAll('.log-task-event').includes(original), 'the open original stays in place');
+    assert.deepEqual(JSON.parse(original.querySelector('.log-raw').textContent), wait);
+    assert.equal(calls.length, 8, 'no additional history read');
+
+    // An ending later recovered from a bounded read settles this exact request, even if the prior reason is not in that tail.
+    routes.set(logUrl('supervisor'), response({ entries: [ended, ...stored.slice(2, -1)] }));
+    ws.emit('close');
+    ws.emit('open', { previouslyConnected: true });
+    await settle();
+    assert.equal(name(), 'Stop completed');
+    emit(row(200, 'cascade_waiting', { waiting_for: 'delegated_run' }));
+    assert.equal(name(), 'Stop completed', 'a later wait cannot reopen the witnessed end');
+    assert.match(note(), /connection gap/, 'the end does not fill the history gap');
+});
+
+test('Logs needs clean supervisor overlap or a newer reason to stop qualifying an old Stop observation', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    const row = (n, event, waiting_for) => ({ type: 'cancel_intent', task_id: 'root', request_id: 'ci_request',
+        cancel_record_id: `row-${n}`, ts: `2026-12-13T10:00:0${n}Z`, event, waiting_for });
+    const older = row(1, 'cascade_waiting', 'review_operation');
+    ws.emit('log', { data: older });
+    const [card] = mount.querySelector('#log-entries').children;
+    const name = () => card.querySelector('.log-name').textContent;
+    const reconnect = async () => { ws.emit('close'); ws.emit('open', { previouslyConnected: true }); await settle(); };
+    routes.set(logUrl('supervisor'), response({ entries: [older], skipped_rows: 1, gaps: ['torn_archive_line'] }));
+    await reconnect();
+    assert.match(name(), /^Last observed:.*review/);
+    const claim = row(2, 'claimed');
+    ws.emit('log', { data: claim });
+    assert.match(name(), /^Last observed:.*review/, 'bookkeeping alone does not renew the reason');
+    const newer = row(3, 'cascade_waiting', 'delegated_run');
+    ws.emit('log', { data: newer });
+    assert.equal(name(), 'Stop pending: a delegated run it covers has not stopped yet');
+    routes.set(logUrl('supervisor'), response({ entries: [older, claim, newer], skipped_rows: 0, gaps: [] }));
+    await reconnect();
+    assert.equal(name(), 'Stop pending: a delegated run it covers has not stopped yet', 'exact, clean overlap bridges this reconnect');
+    card.open = true;
+    mount.querySelector('#log-entries').dispatchEvent({ type: 'toggle', target: card });
+    assert.equal(card.querySelector('[data-log-timeline-note]').hidden, true, 'a clean tail reached the earlier gap too');
+    assert.equal(card.querySelector('.log-count').textContent, '3 events', 'the replay did not duplicate the rows');
+});
+
+test('Logs reads clipped Stop history without inventing a press or replacing actual Raw rows', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    let tick = 0;
+    const record = (event, fields = {}) => ({ ts: `2026-12-13T10:00:${String(tick++).padStart(2, '0')}.000001+00:00`,
+        type: 'cancel_intent', event, task_id: 'root-1', request_id: 'ci_r1', control_id: 'c1', ...fields });
+    // The history's window opens after the press's request: its passes still say what the Stop waits for.
+    const history = [1, 2].flatMap(() => [record('claimed', { claim_owner: 'supervisor', generation: tick }),
+        record('cascade_waiting', { waiting_for: 'review_operation' })]);
+    for (const name of ['events', 'tools', 'progress']) routes.set(logUrl(name), response({ entries: [] }));
+    routes.set(logUrl('supervisor'), response({ entries: history }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    await settle();
+    const entries = mount.querySelector('#log-entries');
+    const part = (node, name) => node.querySelector(name).textContent;
+    assert.equal(entries.children.length, 1);
+    const [card] = entries.children;
+    assert.deepEqual(['.log-name', '.log-task', '.log-count'].map((name) => part(card, name)),
+        ['Stop pending: a review it covers has not stopped yet', '', '4 events']);
+    card.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: card });
+    const rows = card.querySelector('.log-task-timeline').querySelectorAll('.log-task-event');
+    const waiting = 'Stop pending: a review it covers has not stopped yet';
+    assert.deepEqual(rows.map((row) => part(row, '.log-name')), ['Stop picked up', waiting, 'Stop picked up', waiting]);
+    rows[3].open = true;
+    entries.dispatchEvent({ type: 'toggle', target: rows[3] });
+    await settle();
+    await settle();
+    assert.equal(JSON.parse(rows[3].querySelector('.log-raw').textContent).ts, history[3].ts, 'its own record');
+    // The same records arriving live are met once.
+    history.forEach((data) => ws.emit('log', { data }));
+    assert.equal(part(card, '.log-count'), '4 events');
+    // A wait is said in its own words when this client knows its part, by its name when not, and as pending without one.
+    const said = (waiting_for) => summarizeLogEvent({ type: 'cancel_intent', event: 'cascade_waiting', task_id: 'x', waiting_for });
+    assert.deepEqual(['post_task_synthesis', 'some_new_part', ''].map((code) => [said(code).headline, said(code).phase]), [
+        ['Stop pending: the task is still finalizing', 'info'], ['Stop pending: waiting for some new part', 'info'], ['Stop pending', 'info']]);
+});
+
+test('Logs keeps a witnessed wait above claim progress but discloses a real hand-back failure', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    let tick = 0;
+    const emit = (event, fields = {}) => ws.emit('log', { data: { type: 'cancel_intent', task_id: 'root',
+        request_id: 'ci_request', control_id: 'press', ts: `2026-12-13T10:00:0${tick++}Z`, event, ...fields } });
+    emit('cascade_waiting', { waiting_for: 'review_operation' });
+    const [card] = mount.querySelector('#log-entries').children;
+    emit('claim_released', { waiting_for: 'review_operation', error: 'review operation still owns paid work' });
+    emit('scope_recorded', { scope: 'cascade' });
+    assert.equal(card.querySelector('.log-name').textContent, 'Stop pending: a review it covers has not stopped yet');
+    emit('claim_released', { error: 'worker survived kill escalation' });
+    assert.equal(card.querySelector('.log-name').textContent, 'Stop handed back');
+    assert.equal(card.querySelector('.log-words').textContent, 'worker survived kill escalation');
+});
+
+test('Logs can open mid-wait on a current request without a press', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    const row = (n, event, fields = {}) => ({ type: 'cancel_intent', task_id: 'root', request_id: 'ci_skill',
+        cancel_record_id: `skill-row-${n}`, ts: `2026-12-13T10:00:00.${String(n).padStart(6, '0')}Z`, event, ...fields });
+    const release = row(2, 'claim_released', { waiting_for: 'review_operation', error: 'review still owns work' });
+    for (const name of ['events', 'tools', 'progress']) routes.set(logUrl(name), response({ entries: [] }));
+    routes.set(logUrl('supervisor'), response({ entries: [row(1, 'claimed'), release, row(3, 'claimed')] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    const entries = mount.querySelector('#log-entries');
+    assert.equal(entries.children.length, 1);
+    const [card] = entries.children;
+    const name = () => card.querySelector('.log-name').textContent;
+    assert.equal(name(), 'Stop pending: a review it covers has not stopped yet');
+    card.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: card });
+    const handedBack = card.querySelectorAll('.log-task-event').find((item) => item.querySelector('.log-name').textContent === 'Stop handed back');
+    assert.match(handedBack.querySelector('.log-facts').textContent, /review it covers/);
+    assert.doesNotMatch(handedBack.querySelector('.log-facts').textContent, /Stop press|undefined/);
+    const emit = (data) => ws.emit('log', { data });
+    emit(row(4, 'cascade_waiting', { waiting_for: 'delegated_cancel_refused' }));
+    emit(row(5, 'claim_released', { waiting_for: 'review_operation' }));
+    assert.equal(name(), 'Stop pending: an engine refused to stop a delegated run');
+    emit(row(6, 'settled', { outcome: 'cancelled' }));
+    emit(row(7, 'claim_released', { waiting_for: 'review_operation' }));
+    assert.equal(name(), 'Stop completed');
+    assert.equal(entries.children.length, 1);
+});
+
+test('Logs explains an unverified review controller in its expanded release', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    const error = 'review controller liveness could not be confirmed';
+    ws.emit('log', { data: { type: 'cancel_intent', event: 'claim_released', task_id: 'root', request_id: 'ci_review',
+        control_id: 'press', ts: '2026-12-13T10:00:00Z', waiting_for: 'review_controller_unverified', error } });
+    const entries = mount.querySelector('#log-entries'), [card] = entries.children;
+    assert.equal(card.querySelector('.log-name').textContent, 'Stop pending: could not confirm whether a review has stopped');
+    card.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: card });
+    const [release] = card.querySelectorAll('.log-task-event');
+    release.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: release });
+    assert.equal(release.querySelector('.log-words').textContent, error);
+});
+
+test('Logs paints a late live Stop refusal in place with its Errors count and Raw', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    const press = { request_id: 'request', control_id: 'press' };
+    const row = (n, event, fields = {}) => ({ type: 'cancel_intent', ...press, task_id: 'root', event,
+        ts: `2026-12-13T10:00:00.00000${n}Z`, ...fields });
+    const emit = (data) => ws.emit('log', { data });
+    emit(row(1, 'requested'));
+    emit({ type: 'task_cancel_subtree_snapshot', root_task_id: 'root', ...press,
+        ts: '2026-12-13T10:00:00.000002Z', descendant_task_ids: ['child'], descendant_count: 1 });
+    emit(row(4, 'claimed'));
+    const entries = mount.querySelector('#log-entries');
+    const [card] = entries.children;
+    assert.equal(entries.children.length, 1, 'a bound membership snapshot is a timeline row of the Stop');
+    emit(row(5, 'claimed', { task_id: 'other' }));
+    const order = [...entries.children];
+    const timestamp = card.querySelector('.log-ts').textContent;
+    card.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: card });
+    const refusal = row(3, 'cascade_waiting', { waiting_for: 'delegated_cancel_refused', reason: 'engine_refused' });
+    emit(refusal);  // no later frames, retry, refresh or filter click to make this paint
+    assert.deepEqual([...entries.children], order);
+    assert.equal(card.querySelector('.log-ts').textContent, timestamp);
+    assert.equal(card.querySelector('.log-name').textContent, 'Stop pending: an engine refused to stop a delegated run');
+    assert.equal(card.querySelector('.log-failure').hidden, true, 'a pending Stop is not a failed Stop');
+    assert.equal(card.dataset.category, 'errors');
+    const errors = mount.querySelector('[data-log-kind="errors"]');
+    assert.equal(errors.hidden, false);
+    assert.equal(errors.querySelector('.filter-count').textContent, '1');
+    const [, membership, late, claim] = card.querySelectorAll('.log-task-event');
+    assert.match(membership.querySelector('.log-name').textContent, /its subagent/);
+    assert.equal(late.querySelector('.log-failure-word').textContent, 'Failed');
+    assert.match(late.querySelector('.log-facts').textContent, /engine_refused.*Stop press press/);
+    assert.equal(claim.querySelector('.log-name').textContent, 'Stop picked up');
+    late.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: late });
+    await settle();
+    assert.deepEqual(JSON.parse(late.querySelector('.log-raw').textContent), refusal);
+});
+
+for (const delivery of ['history', 'live with backfilled source']) {
+    test(`Logs retains a Stop refusal and opens its Raw after the timeline clips (${delivery})`, async (t) => {
+        const { mount, routes, ws, calls, window } = setup(t);
+        let tick = 0;
+        const row = (event, fields = {}) => ({ type: 'cancel_intent', task_id: 'root', request_id: 'ci_request', control_id: 'press',
+            cancel_record_id: `row-${tick}`, ts: `2026-12-13T10:00:${String(tick++).padStart(2, '0')}Z`, event, ...fields });
+        const refusal = row('cascade_waiting', { waiting_for: 'delegated_cancel_refused', reason: 'engine_refused' });
+        const text = JSON.stringify(refusal), sha256 = 'a'.repeat(64), representation = 'stored';
+        const source = { v: 1, kind: 'log_row', log: 'supervisor', start: 10, length: text.length, sha256 };
+        const compact = { ...refusal, _raw: { ref: 'refusal-ref', source, representation } };
+        const history = [compact, row('cascade_waiting', { waiting_for: 'delegated_run' })];
+        for (let i = 0; i < 15; i++) history.push(row('claimed'), row('cascade_settle_deferred'));
+        history.push(row('settled', { outcome: 'cancelled' }), row('claimed', { task_id: 'different-root' }));
+        for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+        if (delivery === 'history') routes.set(logUrl('supervisor'), response({ entries: history }));
+        const rawUrl = '/api/logs/supervisor/raw?ref=refusal-ref&offset=0&limit=65536';
+        routes.set(rawUrl, response({ source, representation, offset: 0, next_offset: text.length,
+            total_bytes: text.length, has_more: false, sha256, text }));
+        initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+        await settle();
+        if (delivery !== 'history') {
+            [refusal, ...history.slice(1)].forEach((data) => ws.emit('log', { data }));
+            routes.set(logUrl('supervisor'), response({ entries: history }));
+            ws.emit('open');
+            await settle();
+        }
+        const entries = mount.querySelector('#log-entries');
+        const card = entries.children.find((node) => node.dataset.taskGroup === 'stop|root|ci_request');
+        assert.equal(entries.children.length, 2, 'same request and press strings on another task do not join');
+        assert.equal(card.dataset.category, 'errors');
+        mount.querySelector('[data-log-kind="errors"]').dispatchEvent({ type: 'click' });
+        assert.equal(card.hidden, false);
+        assert.equal(card.querySelector('.log-name').textContent, 'Stop completed');
+        assert.equal(card.querySelector('.log-count').textContent, '33 events');
+        card.open = true;
+        entries.dispatchEvent({ type: 'toggle', target: card });
+        assert.match(card.querySelector('[data-log-timeline-note]').textContent, /Earlier records are omitted/);
+        assert.match(card.querySelector('[data-log-timeline-note]').textContent, /logs\/supervisor\.jsonl · task root · request ci_request/);
+        const rows = card.querySelectorAll('.log-task-event');
+        assert.equal(rows.length, 31, 'the normal tail plus just one retained refusal');
+        const retained = rows[0];
+        assert.match(retained.querySelector('.log-name').textContent, /an engine refused/);
+        assert.match(retained.querySelector('.log-facts').textContent, /engine_refused.*Stop press press/);
+        retained.open = true;
+        entries.dispatchEvent({ type: 'toggle', target: retained });
+        await settle();
+        assert.ok(calls.includes(rawUrl));
+        assert.deepEqual(JSON.parse(retained.querySelector('.log-raw').textContent), refusal);
+        t.after(() => loadDictionary({ language: '', english: true, entries: {} }));
+        const key = `${CODE_PREFIX}logs.stop.waiting_delegated_cancel_refused`;
+        loadDictionary({ language: 'de', english: false, revision: 7, entries: { [key]: { text: 'Das Stoppen wurde abgelehnt' } } });
+        window.dispatchEvent({ type: 'ouro:language-changed' });
+        assert.equal(retained.querySelector('.log-name').textContent, 'Das Stoppen wurde abgelehnt');
+        assert.ok(retained.open);
+        assert.deepEqual(JSON.parse(retained.querySelector('.log-raw').textContent), refusal);
+    });
+}
+
 test('Logs keeps the other task\'s id off a closed card: a message sent, a message received; the opened row says it', async (t) => {
     const { mount, routes, ws } = setup(t);
     for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));

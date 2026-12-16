@@ -36,6 +36,9 @@ def reader(monkeypatch):
 
 
 def test_actual_reader_reuses_bytes_and_reports_fallback(isolated_runtime, reader, caplog, monkeypatch):  # noqa: F811
+    from ouroboros.gateway.history_attribution import drain
+
+    drain()  # the process's window: this case counts only its own reads
     root = isolated_runtime
     confirm_first_use(root)
     import_all(root)
@@ -95,6 +98,12 @@ def test_actual_reader_reuses_bytes_and_reports_fallback(isolated_runtime, reade
         assert caplog.text.count("room_history_reader_fallback cause=connection_lost") == 1
 
     asyncio.run(exercise())
+    # Finished work by reader path, apart from the GET groups: five reads before the child started and
+    # two after it was lost built in the server; the eight sent to it completed, the 409 refusal included.
+    paths = drain()["read_paths"]
+    assert (paths["server"]["n"], paths["child"]["n"]) == (7, 8)
+    assert all(bucket["total_ms"] >= bucket["max_ms"] >= 0 for bucket in paths.values())
+    assert drain() == {}
 
 
 @pytest.mark.parametrize("user_site_enabled", [True, False])
@@ -910,14 +919,20 @@ def test_cancelled_inline_history_is_counted_with_the_decoded_kind(tmp_path, rea
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            [row] = drain()["groups"]
+            window = drain()
+            [row] = window["groups"]
             assert (row["mode"], row["status"], row["n"], row["bytes"]) == ("after", "none", 1, 0)
+            assert "read_paths" not in window, "the inline build is still in progress"
         finally:
             release.set()
             if not task.done():
                 await task
 
     asyncio.run(exercise())
+    # asyncio.run joins the default executor, including the abandoned inline build.
+    window = drain()
+    assert window["read_paths"]["server"]["n"] == 1
+    assert "groups" not in window
 
 
 @pytest.mark.parametrize("where, lost", [("pending", False), ("lane", True), (None, False)])

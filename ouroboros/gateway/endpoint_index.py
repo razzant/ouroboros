@@ -500,8 +500,8 @@ HTTP_SHAPES: dict[str, Shape] = {
                                     query="view provider_id source_id harness_id credential_profile_id processing_model",
                                     note="read-only; a provider that failed is an errors row, not a failed read; "
                                          "processing_model answers ModelProcessingResponse for that one route"),
-    "POST /api/providers/test": Shape("200:ProviderTestResponse 400:ErrorResponse", "ProviderTestRequest",
-                                      note="a failed probe is 200 with ok false; nothing is saved"),
+    "POST /api/providers/test": Shape("200:ProviderTestResponse 400,409:ErrorResponse", "ProviderTestRequest",
+                                      note="an outdated edit refuses before discovery; a failed probe is 200 with ok false; nothing is saved"),
     "POST /api/tasks": Shape(
         f"200:TaskCreateResponse {_TASK_ERRORS} 422:TaskCreateResponse", "TaskCreateRequest",
         note="task_id is the operation identity; 503 status unconfirmed is an unknown outcome: never resend under a new id"),

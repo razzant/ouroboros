@@ -167,7 +167,7 @@ def test_a_reservation_prices_the_routing_its_sealed_candidate_carries(monkeypat
                                                                        pinned):
     """The tier pool's routing fact is read off the exact candidate, so a connection whose routing changes before
     reserve, or a rung that adds its own provider selection, is priced as sent; the settings are not reread."""
-    from ouroboros import llm_routing
+    from ouroboros import llm_route_options, llm_routing
     from ouroboros import usage_accounting as ua
     from ouroboros.llm import LLMClient
     from ouroboros.llm_attempt import _attempt_request, apply_processing_preference
@@ -179,7 +179,8 @@ def test_a_reservation_prices_the_routing_its_sealed_candidate_carries(monkeypat
     apply_processing_preference(target, payload)
     request = _attempt_request(target, payload)
     assert request.submitted_processing_mode == native and request.provider_routing_pinned is pinned
-    monkeypatch.setattr(llm_routing, "_resolve_or_provider", lambda *_a: pytest.fail("settings reread at reserve"))
+    for module in (llm_route_options, llm_routing):
+        monkeypatch.setattr(module, "_resolve_or_provider", lambda *_a: pytest.fail("settings reread at reserve"))
     seen = []
     monkeypatch.setattr(ua, "estimate_cost_optional", lambda model, *a, **kw: seen.append(
         (kw["processing_mode"], kw["routing_pinned"])) or 1.0)

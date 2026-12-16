@@ -995,10 +995,13 @@ def choice_error(kind: str, field: str, value: Any) -> str:
     return f"must be {choices[1]}" if choices and text and text not in choices[0] else ""
 
 
-def normalize_builtin_choices(settings: dict) -> str:
-    """Lower-case the built-in connections' closed choices in place; the first invalid one's message, else ''."""
+def normalize_builtin_choices(settings: dict, keys=None) -> str:
+    """Lower-case the built-in connections' closed choices in place, of ``keys`` only where given (what a save chose:
+    another value it carries stays as its author wrote it); the first invalid one's message, else ''."""
     for kind, field in _KIND_CHOICES:
         key = PROVIDER_KINDS[kind].flat_key(field)
+        if keys is not None and key not in keys:
+            continue
         if error := choice_error(kind, field, settings.get(key)):
             return f"{key} {error}."
         settings[key] = str(settings.get(key) or "").strip().lower()

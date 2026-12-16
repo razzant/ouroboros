@@ -62,7 +62,7 @@ from ouroboros.review_checking import (
     seat_dir,
 )
 from ouroboros.session_scratch import release_seat_scratch
-from ouroboros.unindexed import unindexed
+from ouroboros.unindexed import SUFFIX, unindexed
 from ouroboros.workspace_preflight import SESSION_SCRATCH_DIRNAME
 
 _PASS_LOCK = threading.Lock()
@@ -108,6 +108,16 @@ def _view_containers(views: pathlib.Path, source: Mapping[str, Any]) -> set:
     paths = [pathlib.Path(str(path)).resolve(strict=False)
              for path in [source.get("view"), *(source.get("evidence_views") or {}).values()] if path]
     return {views / path.relative_to(views).parts[0] for path in paths if path.is_relative_to(views) and path != views}
+
+
+def _checking_source_root(source: Any) -> pathlib.Path:
+    """The root a seat can still read, in the same domain spelling as the checkout it might hold."""
+    from ouroboros import work_domain
+
+    root = source.get("root") if isinstance(source, dict) else None
+    if not isinstance(root, str) or "\0" in root or not pathlib.Path(root).is_absolute():
+        raise ValueError("no absolute checking source root")
+    return work_domain.settle(root)
 
 
 def _started_after(started: Any, since: Any) -> bool:
@@ -215,14 +225,15 @@ def _review_rounds(data_root: Any, *, repair: bool = False) -> tuple:
 
 
 def _checkout_hold(data_root: Any, entry: pathlib.Path, *, rounds: tuple, sources: set,
-                   live: Callable[[str], Optional[bool]], cutoff: float) -> str:
-    """Why the isolated checkout ENTRY stays, or ``""`` when no review can still read it."""
+                   live: Callable[[str], Optional[bool]], cutoff: float, for_offer: bool = False) -> str:
+    """Why the isolated checkout stays: custody first, then addressed ownership and lock for Free."""
     from ouroboros import work_domain
     from ouroboros.review_operation import task_has_live_review_operation
     from ouroboros.store import StoreBusy
     from ouroboros.task_results import load_task_result
     from ouroboros.task_status import SETTLED_STATUSES
     from ouroboros.tools.review_checkout import (
+        _checkout_offer_hold,
         _linked_checkout,
         _retirement_marker,
         _settled_preparation_repo,
@@ -237,19 +248,24 @@ def _checkout_hold(data_root: Any, entry: pathlib.Path, *, rounds: tuple, source
         return "marker_unreadable"
     task_id = str(marker.get("task_id") or "") if marker is not None else owners.get(entry.name, "")
     name = marker and marker.get("removal_checkout" if marker.get("removal_ended") else "writer_checkout")
-    repo = work_domain.settle(entry / name if name in ("repo", "repo.noindex") else checkout_path(entry))
+    repo = entry / name if name in ("repo", "repo.noindex") else checkout_path(entry)
+    source = work_domain.settle(repo)
+    if not for_offer:
+        repo = source  # the background reader keeps its old comparison; Free checks the remover's spelling
     if _writer_unconfirmed(marker) or (
             marker and marker.get("preparing") and not marker.get("removal_ended") and not _linked_checkout(repo)
             and not _settled_preparation_repo(marker, repo, task_id)):
         return "preparation_unconfirmed"
-    if not task_id:
+    if not task_id and not for_offer:
         return "owner_unknown"
-    if is_kept(data_root, task_id):
+    if task_id and is_kept(data_root, task_id):
         return OWNER_KEEP
     if entry.name in active:
         return "review_custody_active"
-    if any(root == repo or root.is_relative_to(repo) for root in sources):
+    if any(root == source or root.is_relative_to(source) for root in sources):
         return "seat_checking"
+    if not task_id:
+        return _checkout_offer_hold(repo, marker or {}, "") or "owner_unknown"
     if marker is None and _last_use(entry) >= cutoff:
         return "younger_than_retention"
     try:
@@ -276,7 +292,7 @@ def _checkout_hold(data_root: Any, entry: pathlib.Path, *, rounds: tuple, source
         return "store_busy"
     except (OSError, ValueError, KeyError, TypeError):
         return "task_result_unreadable"
-    return ""
+    return _checkout_offer_hold(repo, marker or {}, task_id) if for_offer else ""
 
 
 def _remove_unless_kept(data_root: Any, entry: pathlib.Path, rounds: tuple, judged: Optional[dict],
@@ -448,39 +464,46 @@ def retire_seat_home(data_root: Any, home: pathlib.Path, live: Callable[[str], A
 
 def orphan_review_checkouts(data_root: Any, live: Callable[[str], Any], homes: Optional[list] = None,
                             *, causes: Optional[dict] = None, stop: Optional[Callable[[], bool]] = None) -> list:
-    """For the owner's Storage -> Free: ``(checkout, verdict)`` per isolated review checkout, ``offer``
-    when no task owns it (made before the marker, named by no recorded round) or the background pass
-    would retire it now, else ``owner_keep``, ``in_use`` or ``unreadable``. Pure, like ``finished_seat_homes``."""
+    """Storage -> Free's offers and holds. Offers need addressed ownership and readable seat custody;
+    the run lists again before the separate removal checks. Pure, like ``finished_seat_homes``."""
     from ouroboros.store import StoreBusy
 
     entries = _checkout_entries(pathlib.Path(data_root) / "state" / "review_checkouts")
     if not entries:
         return []
+
+    def unreadable() -> list:  # an unknown reader cannot be matched to only one checkout
+        if stop is not None and stop():
+            return []
+        if causes is not None:
+            causes.update((entry, "review_state_unreadable") for entry in entries)
+        return [(entry, "unreadable") for entry in entries]
+
     try:
         rounds = _review_rounds(data_root)
         if stop is not None and stop():
             return []
-    except Exception:  # unknown custody: every checkout is shown, never offered
-        if causes is not None:
-            causes.update((entry, "review_state_unreadable") for entry in entries)
-        return [(entry, "unreadable") for entry in entries]
+    except Exception:
+        return unreadable()
     sources = set()
     for home, verdict, _task in finished_seat_homes(data_root, live, stop or (lambda: False)) if homes is None else homes:
         if stop is not None and stop():
             return []  # a cancelled preview never publishes
+        if verdict == "offer":
+            continue  # the seat is proven over and its area is gone
         try:
-            root = json.loads((home / "checking.json").read_text(encoding="utf-8")).get("source", {}).get("root")
-        except (OSError, ValueError, AttributeError):
-            root = None
-        if verdict != "offer" and root:  # a seat that may still run can read the checkout it came from
-            sources.add(pathlib.Path(str(root)).resolve(strict=False))
+            marker = json.loads((home / "checking.json").read_text(encoding="utf-8"))
+            sources.add(_checking_source_root(marker.get("source")))
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
+            if _checking_area_present(home / "area") or _checking_area_present(home / ("area" + SUFFIX)):
+                return unreadable()
     found = []
     for entry in entries:
         if stop is not None and stop():
             return []
         try:  # an active round first: its marker may name no task yet
             hold = "review_custody_active" if entry.name in rounds[0] else _checkout_hold(
-                data_root, entry, rounds=rounds, sources=sources, live=live, cutoff=float("inf"))
+                data_root, entry, rounds=rounds, sources=sources, live=live, cutoff=float("inf"), for_offer=True)
         except StoreBusy:
             hold = "store_busy"
         except Exception:
@@ -582,6 +605,7 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
             restore_seat_scratch_notes(data_root, stop=stopped)
         cutoff = age_cutoff(get_gc_retention_days() if retention_days is None else retention_days, now)
         named, kept_views, unread, busy, sources = set(), set(), [], [], set()
+        unknown_source = False
 
         def remove(path: pathlib.Path) -> None:
             if not _checking_area_present(path):
@@ -676,6 +700,7 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
 
         def seat(home: pathlib.Path) -> set:
             """One seat home; returns the views it still needs."""
+            nonlocal unknown_source
             area = unindexed(home, "area")
             if home.is_symlink():  # never followed; it names no copy this pass could own
                 if views:
@@ -718,8 +743,12 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                 except Exception as exc:  # its views are known and stay; the views pass need not wait for it
                     report["errors"].append(f"{home.name}: {type(exc).__name__}: {exc}")
                     kept = True
-                if kept and source.get("root"):  # a copy that stays may still read the checkout it came from
-                    sources.add(pathlib.Path(str(source["root"])).resolve(strict=False))
+                if kept and checkouts:  # a copy that stays may still read the checkout it came from
+                    try:
+                        sources.add(_checking_source_root(source))
+                    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+                        unknown_source = True  # the views are known, but the checkout's identity is not
+                        report["errors"].append(f"{home.name}: {type(exc).__name__}: {exc}")
                 return views_of if kept else set()
 
         for home in sorted(seats.iterdir()) if seats.is_dir() else ():
@@ -733,7 +762,7 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
             except Exception as exc:  # a seat whose views are unknown never stops the pass; it keeps every view
                 unread.append(home.name)
                 report["errors"].append(f"{home.name}: {type(exc).__name__}: {exc}")
-        if checkouts and not unread and not busy and not stopped():
+        if checkouts and not unread and not busy and not unknown_source and not stopped():
             _retire_checkouts(data_root, checkouts, live, cutoff, sources, stopped, holds, report)
         elif checkouts:  # a seat could not be judged: the checkouts wait, and the row keeps their holds
             report["partial"] = True

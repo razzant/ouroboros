@@ -209,6 +209,11 @@ async function callWidgetRoute(tab, spec, values, signal) {
     }
 }
 
+// A kanban card's drag carries a type of its own, new at each dragstart: an engine shows a drag's types (never its data)
+// while it passes over a column, so the type alone proves which gesture it is (#5036).
+const KANBAN_CARD_TYPE = 'application/x-ouroboros-kanban-card';
+let kanbanGestures = 0;
+
 // `input` (a living card showing this widget in a message: `show_card(widget={..., input})`) gives the
 // widget's form fields of the same names their first values; what the owner typed in this page session wins.
 export async function mountDeclarativeWidget(mount, tab, render, { input = null } = {}) {
@@ -702,31 +707,52 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
         const board = select?.closest('[data-widget-kanban-key]');
         if (board) moveCard(board, select.dataset.widgetKanbanCardId || '', select.value || '');
     });
-    let draggedCardId = '';
+    // A column takes only the drag a card of its own board started here (#5036): that gesture's own type, no file, the
+    // card still on the board as it was taken up: its id (it can be its place: widget_render.js), words, column and the
+    // board's route. Any other drag (a desktop file, words, a card of another board or widget, or one an update moved or
+    // sent elsewhere) is left to whoever takes it, the window a file (window_file_drop.js). The gesture ends at its drop,
+    // at its card's own dragend (heard there: an update may take the card out) and with the mount.
+    let carried = null;  // { type, board, card, id, as }
+    const asTaken = (board, card) => JSON.stringify([card.dataset.widgetKanbanCard || '', card.firstElementChild?.textContent ?? '',
+        card.closest('[data-widget-kanban-col]')?.dataset.widgetKanbanCol ?? '', board.dataset.widgetKanbanRoute || '']);
+    interactions.signal.addEventListener('abort', () => { carried = null; });
+    const carries = (event, board) => {
+        const types = Array.from(event.dataTransfer?.types || []);
+        return Boolean(carried) && types.includes(carried.type) && !types.includes('Files') && carried.board === board
+            && board.contains(carried.card) && asTaken(board, carried.card) === carried.as
+            && !pendingActions.has(`kanban:${board.dataset.widgetKanbanKey}`);
+    };
     listen('dragstart', (event) => {
-        const card = event.target.closest('[data-widget-kanban-card]');
+        carried = null;
+        const card = event.target.closest?.('[data-widget-kanban-card]');
         const board = card?.closest('[data-widget-kanban-key]');
         if (!board) return;
         if (pendingActions.has(`kanban:${board.dataset.widgetKanbanKey}`)) {
             event.preventDefault();
             return;
         }
-        draggedCardId = card.dataset.widgetKanbanCard || '';
+        const id = card.dataset.widgetKanbanCard || '';
+        carried = { type: `${KANBAN_CARD_TYPE}-${++kanbanGestures}`, board, card, id, as: asTaken(board, card) };
+        const gesture = carried;
+        card.addEventListener('dragend', () => { if (carried === gesture) carried = null; }, { once: true, signal: interactions.signal });
         if (event.dataTransfer) {
             event.dataTransfer.effectAllowed = 'move';
-            event.dataTransfer.setData('text/plain', draggedCardId);
+            event.dataTransfer.setData(gesture.type, id);
         }
     });
     for (const type of ['dragover', 'drop']) listen(type, (event) => {
-        const column = event.target.closest('[data-widget-kanban-col]');
+        const at = event.target?.nodeType === 3 ? event.target.parentElement : event.target;  // an engine may name a text node
+        const column = at?.closest?.('[data-widget-kanban-col]');
         const board = column?.closest('[data-widget-kanban-key]');
-        if (!board?.dataset.widgetKanbanRoute) return;
-        event.preventDefault();
-        if (type === 'dragover') {
-            if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-        } else {
-            moveCard(board, event.dataTransfer?.getData('text/plain') || draggedCardId, column.dataset.widgetKanbanCol || '');
+        if (!board?.dataset.widgetKanbanRoute || !carries(event, board)) return;
+        const gesture = carried;
+        if (type === 'drop') {
+            carried = null;
+            if (event.dataTransfer.getData(gesture.type) !== gesture.id) return;
         }
+        event.preventDefault();
+        if (type === 'dragover') event.dataTransfer.dropEffect = 'move';
+        else moveCard(board, gesture.id, column.dataset.widgetKanbanCol || '');
     });
     renderAll();
     return dispose;

@@ -24,15 +24,234 @@ def test_admitted_placed_source_handle_carries_digest_to_copy(tmp_path, monkeypa
     copy_file = artifacts.copy_artifact_file
     expectations = []
 
-    def observe_copy(source, destination, *, expected):
+    def observe_copy(source, destination, *, expected, mode):
         expectations.append(expected)
-        return copy_file(source, destination, expected=expected)
+        return copy_file(source, destination, expected=expected, mode=mode)
 
     monkeypatch.setattr(artifacts, "copy_artifact_file", observe_copy)
     selected = resolve_selection(ctx, [{"root": ref["root"], "path": ref["path"]}])
     [receipt] = copy_selection(selected, tmp_path / "copy")
     assert expectations == [{"sha256": ref["sha256"]}]
     assert receipt["sha256"] == ref["sha256"] and pathlib.Path(receipt["local"]).read_bytes() == data
+
+
+@pytest.mark.parametrize("failure", ["occupied-address", "work-identity", "local-identity"])
+def test_selected_input_refusal_survives_cleanup_error(tmp_path, monkeypatch, caplog, failure):
+    from ouroboros import artifact_storage, artifacts, delegate_readonly_inputs as inputs, work_domain
+
+    source = tmp_path / "brief.txt"
+    source.write_bytes(b"selected bytes")
+    row = {"root": "active_workspace", "path": source.name, "source": str(source)}
+    root = tmp_path / "copies"
+    if failure.endswith("-identity"):
+        row["_expected"] = {"size": source.stat().st_size + 1}
+        if failure == "work-identity":
+            monkeypatch.setattr(work_domain, "is_work", lambda path: path == str(source))
+            monkeypatch.setattr(work_domain, "measure", artifacts.stream_artifact_file)
+        else:
+            assert not work_domain.is_work(source)
+            monkeypatch.setattr(artifact_storage, "clone_file", lambda *_: False)
+    else:
+        [first] = inputs.copy_selection([row], root)
+        occupant = pathlib.Path(first["local"])
+        occupant.write_bytes(b"unrelated bytes")
+
+    cleanup_error = PermissionError("selected staging file cannot be removed")
+    unlink = pathlib.Path.unlink
+    prefix = f".{source.name}.tmp."
+    if failure == "local-identity":
+        prefix = "." + prefix
+
+    def fail_owned_unlink(path, *args, **kwargs):
+        if path.parent == root / inputs.SELECTED_DIR and path.name.startswith(prefix):
+            raise cleanup_error
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "unlink", fail_owned_unlink)
+    with pytest.raises(inputs.InputSelectionError) as refused:
+        inputs.copy_selection([row, row], root)
+    error = refused.value
+    assert error.code == "input_files_unavailable"
+    failed, later = error.results
+    assert failed["source"] == str(source) and later["status"] == "not_attempted"
+    assert failed["detail"] == str(error.__cause__)
+    if failure.endswith("-identity"):
+        assert isinstance(error.__cause__, artifacts.ArtifactIdentityError)
+        assert failed["status"] == "changed"
+        if failure == "local-identity":
+            assert error.__cause__.source_path == source
+            [staging] = (root / inputs.SELECTED_DIR).iterdir()
+            assert staging.name.startswith(prefix) and staging.read_bytes() == source.read_bytes()
+    else:
+        assert failed["status"] == "copy_failed" and "already holds other bytes" in failed["detail"]
+        assert occupant.read_bytes() == b"unrelated bytes"
+    [warning] = [record for record in caplog.records if record.name == artifact_storage.__name__]
+    assert warning.exc_info[1] is cleanup_error
+    assert str(root / inputs.SELECTED_DIR) in warning.getMessage()
+
+
+def test_selected_input_cleanup_only_error_surfaces_inside_callers_exception_handler(tmp_path, monkeypatch):
+    from ouroboros import delegate_readonly_inputs as inputs
+
+    source = tmp_path / "brief.txt"
+    source.write_bytes(b"selected bytes")
+    row = {"root": "active_workspace", "path": source.name, "source": str(source)}
+    root = tmp_path / "copies"
+    [first] = inputs.copy_selection([row], root)
+    cleanup_error = OSError("redundant staging file cannot be removed")
+    unlink = pathlib.Path.unlink
+
+    def fail_redundant_unlink(path, *args, **kwargs):
+        if path.parent == root / inputs.SELECTED_DIR and path.name.startswith(f".{source.name}.tmp."):
+            raise cleanup_error
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "unlink", fail_redundant_unlink)
+    try:
+        raise ValueError("unrelated caller error")
+    except ValueError:
+        with pytest.raises(OSError) as caught:
+            inputs.copy_selection([row], root)
+    assert caught.value is cleanup_error
+    assert pathlib.Path(first["local"]).read_bytes() == source.read_bytes()
+
+
+def test_selected_input_refusal_preserves_replacement_at_staging_name(tmp_path, monkeypatch):
+    from ouroboros import delegate_readonly_inputs as inputs
+
+    source = tmp_path / "brief.txt"
+    source.write_bytes(b"selected bytes")
+    row = {"root": "active_workspace", "path": source.name, "source": str(source)}
+    root = tmp_path / "copies"
+    selected = root / inputs.SELECTED_DIR
+
+    def refuse(_reader, _path):
+        [staging] = selected.iterdir()
+        staging.rename(tmp_path / "moved-original")
+        staging.write_bytes(b"another writer's file")
+        raise PermissionError("receiver cannot read selected address")
+
+    monkeypatch.setattr(inputs, "_admit_copy_address", refuse)
+    with pytest.raises(inputs.InputSelectionError) as refused:
+        inputs.copy_selection([row], root, receiving=object())
+    assert refused.value.results[0]["status"] == "denied"
+    [staging] = selected.iterdir()
+    assert staging.read_bytes() == b"another writer's file"
+
+
+@pytest.mark.parametrize("blocked", [False, True], ids=["duplicate", "rejected-after-chmod"])
+def test_readonly_windows_staging_is_removed_without_unlocking_the_selected_file(tmp_path, monkeypatch, blocked):
+    from types import SimpleNamespace
+
+    from ouroboros import artifact_storage, delegate_readonly_inputs as inputs
+
+    source = tmp_path / "brief.txt"
+    source.write_bytes(b"selected bytes")
+    source.chmod(stat.S_IREAD)
+    root = tmp_path / "copies"
+    selected = root / inputs.SELECTED_DIR
+    row = {"root": "active_workspace", "path": source.name, "source": str(source)}
+    [first] = inputs.copy_selection([row], root)
+    original = pathlib.Path(first["local"])
+    first_stamp = original.stat()
+    staging_unlink = pathlib.Path.unlink
+
+    def windows_unlink(path, *args, **kwargs):
+        if path.parent == selected and not path.stat().st_mode & stat.S_IWRITE:
+            raise PermissionError("Windows cannot unlink a read-only file")
+        return staging_unlink(path, *args, **kwargs)
+
+    if sys.platform != "win32":
+        monkeypatch.setattr(artifact_storage, "sys", SimpleNamespace(platform="win32"))
+        monkeypatch.setattr(pathlib.Path, "unlink", windows_unlink)
+    try:
+        if blocked:
+            def deny(_reader, _address):
+                raise PermissionError("reader denied after copying")
+
+            monkeypatch.setattr(inputs, "_admit_copy_address", deny)
+            with pytest.raises(inputs.InputSelectionError) as caught:
+                inputs.copy_selection([row], root, receiving=object())
+            assert caught.value.results[0]["detail"] == "reader denied after copying"
+        else:
+            assert inputs.copy_selection([row], root) == [first]
+        assert list(selected.iterdir()) == [original.parent]
+        assert original.read_bytes() == b"selected bytes"
+        assert os.path.samestat(first_stamp, original.stat()) and not os.path.samefile(source, original)
+        assert not (original.stat().st_mode | source.stat().st_mode) & stat.S_IWRITE
+    finally:  # Windows's ordinary temp cleanup also needs writable fixture files.
+        original.chmod(stat.S_IWRITE | stat.S_IREAD)
+        source.chmod(stat.S_IWRITE | stat.S_IREAD)
+
+
+@pytest.mark.parametrize("flag", [
+    pytest.param(0, id="stream-without-copystat"),
+    pytest.param(stat.UF_IMMUTABLE, id="macos-immutable",
+                 marks=pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS file flags")),
+    pytest.param(stat.UF_APPEND, id="macos-append-only",
+                 marks=pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS file flags")),
+])
+def test_selected_files_stage_and_retire_without_source_flags(tmp_path, monkeypatch, flag):
+    from ouroboros import artifact_storage, delegate_readonly_inputs as inputs
+
+    ctx = _payload_ctx(tmp_path, monkeypatch)
+    ctx.task_metadata["resource_intent"] = {"kind": "explicit_none"}
+    source = (ctx.drive_root / "task_drives" / ctx.task_id / "brief.txt").resolve()
+    source.parent.mkdir(parents=True)
+    body = b"selected bytes\n"
+    source.write_bytes(body)
+    source.chmod(0o600)
+    selection = [{"root": "task_drive", "path": source.name}]
+    digest = hashlib.sha256(body).hexdigest()
+
+    if not flag:
+        monkeypatch.setattr(artifact_storage, "clone_file", lambda *_: False)
+        real_copystat = shutil.copystat
+
+        def blocking_copystat(origin, target, **kwargs):
+            if pathlib.Path(origin) == source:
+                raise PermissionError("selected source metadata would block removal")
+            return real_copystat(origin, target, **kwargs)
+
+        monkeypatch.setattr(shutil, "copystat", blocking_copystat)
+
+    try:
+        if flag:
+            os.chflags(source, flag)
+        retained_root = inputs._retained_root(ctx, "success")
+        delivery = inputs.prepare_readonly_inputs(ctx, "success", selection)
+        [row] = delivery.selected
+        assert (row["sha256"], row["size"]) == (digest, len(body))
+        for path in (pathlib.Path(row["retained"]), pathlib.Path(row["local"])):
+            assert path.read_bytes() == body and not path.samefile(source)
+            if os.name != "nt":
+                assert stat.S_IMODE(path.stat().st_mode) == 0o600
+            if flag:
+                assert path.stat().st_flags & flag == 0
+        shutil.rmtree(delivery.scope_root)
+        shutil.rmtree(retained_root)
+
+        failed_root = inputs._retained_root(ctx, "failure")
+
+        def fail_manifest(root, _lineage, rows):
+            assert root == failed_root
+            [copied] = rows
+            assert pathlib.Path(copied["local"]).read_bytes() == body
+            raise OSError("manifest could not be written")
+
+        monkeypatch.setattr(inputs, "_write_manifest", fail_manifest)
+        with pytest.raises(OSError, match="manifest could not be written"):
+            inputs.prepare_readonly_inputs(ctx, "failure", selection)
+        assert not failed_root.exists()
+        assert source.read_bytes() == body
+        if flag:
+            assert source.stat().st_flags & flag == flag
+    finally:
+        if flag:
+            # A failing regression can leave a flagged temporary behind. Only these fixture files share the name.
+            for path in tmp_path.rglob("*brief.txt*"):
+                if path.is_file() and (flags := path.stat().st_flags) & flag:
+                    os.chflags(path, flags & ~flag)
 
 
 def test_readonly_source_permissions_do_not_prevent_exact_session_input(tmp_path, monkeypatch):
@@ -158,6 +377,38 @@ def test_input_copy_failure_is_typed_unrun_without_pending_engine_custody(tmp_pa
     record = {"status": "failed", "reason_code": usage["reason_code"], "outcome_axes": {"execution": {
         "status": usage["execution_status"], "reason_code": usage["reason_code"]}}}
     assert _completion_verdict(record, {}) == "No start sent: input files not prepared; nothing was spent."
+
+
+@pytest.mark.parametrize("replaced", [False, True], ids=["owned-folder", "replaced-folder"])
+def test_interrupted_lineage_staging_cleans_only_its_own_folder(tmp_path, monkeypatch, replaced):
+    from ouroboros.delegate_readonly_inputs import CONTAINER, prepare_readonly_inputs
+    from ouroboros.task_custody import PublicationClosed, publication_fence
+    from ouroboros.tool_access import folderless_scratch_dir
+
+    ctx = _payload_ctx(tmp_path, monkeypatch)
+    ctx.task_metadata.update(resource_intent={"kind": "explicit_none"}, parent_task_id="parent")
+    parent = tmp_path / "data/task_drives/parent"
+    parent.mkdir(parents=True)
+    for name in ("first.txt", "second.txt"):
+        (parent / name).write_text(name, encoding="utf-8")
+    root = folderless_scratch_dir(ctx, create=False) / CONTAINER / "cancelled"
+
+    def cancelled():
+        if not any(root.rglob("*.txt")):
+            return False
+        if replaced:
+            root.rename(root.with_name("moved"))
+            root.mkdir()
+            (root / "other.txt").write_bytes(b"other owner")
+        return True
+
+    with publication_fence(cancelled), pytest.raises(PublicationClosed):
+        prepare_readonly_inputs(ctx, root.name)
+    if replaced:
+        assert (root / "other.txt").read_bytes() == b"other owner"
+    else:
+        assert not root.exists()
+    assert (parent / "first.txt").read_text(encoding="utf-8") == "first.txt"
 
 
 @pytest.mark.parametrize("refused", ["invocation_folder", "task_scratch"])
@@ -666,8 +917,9 @@ def test_a_selected_exported_file_reaches_the_helper_as_its_own_copy_and_delegat
     assert pid == "" and code == "ACCESS_BLOCKED" and "only its current project" in refusal
 
 
+@pytest.mark.parametrize("sparse", [False, True], ids=["text", "sparse-binary"])
 def test_an_explicit_selection_of_a_capture_only_its_container_holds_is_delivered_without_a_loose_copy(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, sparse,
 ):
     """A delegated run's captured file lives only in its task's container: an explicit ``input_files`` selection of
     it is admitted as ``read_file`` reads it, and its verified bytes stream into the selection's own retained copy,
@@ -675,10 +927,15 @@ def test_an_explicit_selection_of_a_capture_only_its_container_holds_is_delivere
     from ouroboros import claudexor_daemon, safety, task_source_store as tss
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.tools.registry import ToolRegistry
+    from tests._sparse_files import assert_sparse_like_native
 
     ctx = _payload_ctx(tmp_path, monkeypatch)
     ctx.task_metadata = {"root_task_id": ctx.task_id, "resource_intent": {"kind": "explicit_none"}}
     body = b"the prior run's result, kept once in the task's container\n" * 64
+    if sparse:
+        if os.name != "posix":
+            pytest.skip("POSIX sparse allocation")
+        body = b"\0" * (1 << 18) + b"\xffretained extent\n" + b"\0" * (2 << 20)
     tss.put_source(ctx.drive_root, ctx.task_id, "delegated_runs/prior/after-0", body, category="delegated_capture",
                    source_id="prior")
     runs = task_artifact_dir_path(ctx.drive_root, ctx.task_id) / "delegated_runs"
@@ -697,6 +954,9 @@ def test_an_explicit_selection_of_a_capture_only_its_container_holds_is_delivere
     assert receipt["size"] == len(body) and pathlib.Path(receipt["retained"]).read_bytes() == body
     [view] = engine.views
     assert list(view["bytes"].values()) == [body]
+    if sparse:
+        for key in ("retained", "local"):
+            assert_sparse_like_native(pathlib.Path(receipt[key]), len(body), [(1 << 18, b"\xffretained extent\n")])
     assert [path.name for path in runs.rglob("*")] == [], "no loose copy of the capture"
 
 

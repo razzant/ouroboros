@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import time
@@ -193,6 +194,45 @@ def test_a_checkout_a_review_may_still_read_stays(subject, hold):
     assert entry.is_dir() and report["checkouts_removed"] == 0 and not report["errors"], report
 
 
+@pytest.mark.parametrize("area_leaf", ["area", "area.noindex", None], ids=["legacy", "noindex", "no-area"])
+def test_prune_and_free_agree_on_the_source_of_an_occupied_seat(subject, monkeypatch, area_leaf):
+    from ouroboros import delegate_custody_current as current
+
+    entry = _retain(subject)
+    checkout = entry / "repo.noindex"
+    home = entry.parent / "seats" / "seat-with-source-gap"
+    home.mkdir(parents=True)
+    record = home / "checking.json"
+    marker = {"task_id": TASK, "operation_id": "op-1", "source": {"kind": "git_tree"} if area_leaf else {}}
+    record.write_text(json.dumps(marker), encoding="utf-8")
+
+    def live(_task):
+        return False
+
+    if area_leaf:
+        area = home / area_leaf
+        area.mkdir()
+        monkeypatch.setattr(current, "task_snapshot", lambda *_: {
+            "runs": {"run-active": SimpleNamespace(execution_root=str(area), terminal_state="")}, "pending": []})
+        causes = {}
+        assert dict(rp.orphan_review_checkouts(subject.data, live, causes=causes))[entry] == "unreadable"
+        assert causes == {entry: "review_state_unreadable"}
+        assert rp.retire_orphan_checkouts(subject.data, [entry], live, lambda: False) == causes
+        report = _prune(subject)
+        assert report["checkouts_removed"] == 0 and report["partial"], report
+        assert any(hold["class"] == "run_open" for hold in report["holds"])
+        assert checkout in _registered(subject.repo) and (checkout / "a.txt").read_bytes() == b"two\n"
+        marker["source"]["root"] = str(subject.repo)  # the same active seat is now known to read another root
+        record.write_text(json.dumps(marker), encoding="utf-8")
+
+    assert dict(rp.orphan_review_checkouts(subject.data, live))[entry] == "offer"
+    report = rp.prune_review_checkouts(subject.data, set(), views_since=0.0)  # reads the no-area marker too
+    assert report["checkouts_removed"] == 1 and not report.get("partial") and not report["errors"], report
+    assert not entry.exists() and checkout not in _registered(subject.repo)
+    if area_leaf:
+        assert area.is_dir(), "learning where the active seat reads did not release its area"
+
+
 @pytest.mark.parametrize("probe_result, expected", [(True, "in_use"), (False, "offer"), (None, "in_use")])
 def test_orphan_checkout_unknown_liveness_is_not_reported_as_live(subject, probe_result, expected):
     """An unknown census is distinct from a live owner and is sampled only once."""
@@ -350,6 +390,10 @@ def test_checkout_retirement_keeps_a_git_locked_checkout_until_its_registration_
 
     entry = _retain(subject)
     _git(subject.repo, "worktree", "lock", "--reason", "reader retains this copy", str(entry / "repo.noindex"))
+    causes = {}
+    assert dict(rp.orphan_review_checkouts(subject.data, lambda _: False, homes=[], causes=causes))[entry] == "in_use"
+    assert causes == {entry: "checkout_git_locked"}
+    assert rp.retire_orphan_checkouts(subject.data, [entry], lambda _: False, lambda: False) == causes
     with pytest.raises(subprocess.CalledProcessError) as refusal:
         _git(subject.repo, "worktree", "remove", "--force", str(entry / "repo.noindex"))
     message = refusal.value.stderr.strip()
@@ -365,8 +409,71 @@ def test_checkout_retirement_keeps_a_git_locked_checkout_until_its_registration_
     assert report["checkouts_removed"] == 0
     assert (entry / "repo.noindex" / "a.txt").read_text() == "two\n"
     _git(subject.repo, "worktree", "unlock", str(entry / "repo.noindex"))
+    assert dict(rp.orphan_review_checkouts(subject.data, lambda _: False, homes=[]))[entry] == "offer"
     report = _prune(subject)
     assert not report["errors"] and report["checkouts_removed"] == 1 and not entry.exists()
+
+
+@pytest.mark.parametrize("name", ["repo.noindex", "repo"])
+def test_free_reads_the_registration_lock_of_a_finished_checkout_moved_outside_its_token(subject, monkeypatch, name):
+    from ouroboros import worktree_removal
+    from ouroboros.tools import review_checkout
+    from ouroboros.tools.review_subject import restore_released_subject
+
+    if name == "repo":  # Continue restores a recorded legacy address and writes the current finished marker.
+        entry = subject.data / "state" / "review_checkouts" / subject.name
+        tree = _git(subject.repo, "rev-parse", "HEAD^{tree}")
+        mapping = {"root": str(entry / name), "owner_task": TASK, "subject": _recorded(subject, tree)}
+        assert restore_released_subject(subject.data, mapping) is True
+        write_task_result(subject.data, TASK, "completed", result="done")
+    else:
+        entry = _retain(subject)
+    checkout = entry / name
+    marker_path = entry / CHECKOUT_MARKER
+    marker = marker_path.read_bytes()
+    finished_marker = json.loads(marker)
+    assert "writer_checkout" not in finished_marker
+    folder, admin_name = finished_marker["finished_checkout"]
+    assert pathlib.Path(folder[0]) == checkout
+    admin = pathlib.Path(admin_name)
+    original = (checkout / "a.txt").read_bytes()
+    moved = subject.repo.parent / "moved-review-checkout"
+    _git(subject.repo, "worktree", "lock", "--reason", "owner retains this checkout", str(checkout))
+    checkout.rename(moved)  # only the folder moved; Git still registers its old address
+    assert not (entry / "repo").exists() and not (entry / "repo.noindex").exists()
+    assert checkout in _registered(subject.repo) and (admin / "locked").is_file()
+
+    def live(_task):
+        return False
+
+    def no_git_or_walk(*_args, **_kwargs):
+        pytest.fail("Free must read only the recorded registration")
+
+    def preview(causes):
+        with monkeypatch.context() as reads:
+            reads.setattr(worktree_removal, "_registry_entries", no_git_or_walk)
+            reads.setattr(review_checkout, "_git_run", no_git_or_walk)
+            reads.setattr(review_checkout, "_git_bytes", no_git_or_walk)
+            return dict(rp.orphan_review_checkouts(subject.data, live, causes=causes))[entry]
+
+    causes = {}
+    assert preview(causes) == "in_use" and causes == {entry: "checkout_git_locked"}
+    assert rp.retire_orphan_checkouts(subject.data, [entry], live, lambda: False) == causes
+    assert marker_path.read_bytes() == marker and (admin / "locked").is_file()
+
+    other = entry / ("repo" if name == "repo.noindex" else "repo.noindex")
+    other.mkdir()
+    conflict = {}
+    assert preview(conflict) == "in_use" and conflict == {entry: "checkout_ownership_unproven"}
+    assert rp.retire_orphan_checkouts(subject.data, [entry], live, lambda: False) == conflict
+    assert marker_path.read_bytes() == marker and (admin / "locked").is_file()
+    other.rmdir()
+
+    _git(subject.repo, "worktree", "unlock", str(checkout))
+    assert preview({}) == "offer"
+    assert rp.retire_orphan_checkouts(subject.data, [entry], live, lambda: False) == {entry: ""}
+    assert not entry.exists() and not admin.exists() and checkout not in _registered(subject.repo)
+    assert (moved / "a.txt").read_bytes() == original
 
 
 @pytest.mark.parametrize("replacement", [False, True], ids=["deleted", "recloned"])
@@ -381,6 +488,7 @@ def test_checkout_of_a_deleted_subject_retires_only_after_review_custody_ends(su
     assert held["checkouts_kept"] == 1 and not held["errors"] and entry.is_dir(), held
 
     _attempt(subject, "succeeded")
+    assert dict(rp.orphan_review_checkouts(subject.data, lambda _: False, homes=[]))[entry] == "offer"
     report = _prune(subject)
     assert not report["errors"] and report["checkouts_removed"] == 1 and not entry.exists(), report
     if replacement:
@@ -399,6 +507,9 @@ def test_existing_broken_git_metadata_keeps_the_checkout_and_reports_the_git_err
     with pytest.raises(subprocess.CalledProcessError) as refusal:
         _git(entry / "repo.noindex", "rev-parse", "--git-common-dir")
 
+    causes = {}
+    assert dict(rp.orphan_review_checkouts(subject.data, lambda _: False, homes=[], causes=causes))[entry] == "in_use"
+    assert causes[entry] == "checkout_ownership_unproven"
     report = _prune(subject)
     assert report["errors"] == [f"{entry.name}: Git common directory unavailable: {refusal.value.stderr.strip()}"]
     assert report["checkouts_removed"] == 0 and (entry / "repo.noindex" / "a.txt").read_text() == "two\n"
@@ -628,6 +739,7 @@ def test_a_measured_abnormal_add_releases_only_its_own_initializing_registration
             assert pathlib.Path(frozen.checkout) == checkout and (checkout / "a.txt").read_bytes() == b"two\n"
     else:
         write_task_result(subject.data, TASK, "completed", result="done")
+        assert dict(rp.orphan_review_checkouts(subject.data, lambda _: False, homes=[]))[entry] == "offer"
         if retire in {"background", "no_git_or_producer"}:
             assert _prune(subject)["checkouts_removed"] == 1
         else:
@@ -929,6 +1041,9 @@ def test_a_legacy_preparing_checkout_locked_initializing_stays(subject):
     (entry / CHECKOUT_MARKER).write_text(json.dumps({"schema_version": 1, "task_id": TASK, "preparing": True}))
     _git(subject.repo, "worktree", "lock", "--reason", "initializing", str(checkout))
     assert "no wave or retirement removes it" in _left_facts(str(subject.repo), checkout)
+    causes = {}
+    assert dict(rp.orphan_review_checkouts(subject.data, lambda _: False, homes=[], causes=causes))[entry] == "in_use"
+    assert causes == {entry: "checkout_git_locked"}
     report = _prune(subject)
     assert report["checkouts_removed"] == 0 and checkout in _registered(subject.repo)
 
@@ -1307,8 +1422,11 @@ def test_left_checkout_diagnosis_and_retirement_report_the_observed_state(subjec
 @pytest.mark.parametrize("then", ["wave", "retirement", "foreign_files"])
 def test_a_removal_git_began_and_ended_is_never_read_again_only_removed_again(subject, monkeypatch, end, then):
     """A measured Stop or Git's own fatal exit may leave partial files. Retry only the original registration."""
+    from ouroboros import worktree_removal
+    from ouroboros.tools import review_checkout
     from ouroboros.tools.review_checkout import CheckoutPreparationUnconfirmed, _retained_checkout_proof
     from ouroboros.tools.review_subject import round_checkout_ready
+    from ouroboros.worktree_removal import worktree_admin_path, worktree_registration_identity
 
     entry = subject.data / "state" / "review_checkouts" / subject.name
     checkout, tree = entry / "repo.noindex", _git(subject.repo, "rev-parse", "HEAD^{tree}")
@@ -1337,6 +1455,9 @@ def test_a_removal_git_began_and_ended_is_never_read_again_only_removed_again(su
         with pytest.raises(CheckoutPreparationUnconfirmed, match="unlinked folder"):
             _wave(subject)
         write_task_result(subject.data, TASK, "completed", result="done")
+        causes = {}
+        assert dict(rp.orphan_review_checkouts(subject.data, lambda _: False, homes=[], causes=causes))[entry] == "in_use"
+        assert causes[entry] == "checkout_ownership_unproven"
         assert not _prune(subject)["checkouts_removed"]
         assert (checkout / "unrelated").read_bytes() == b"do not remove"
         assert json.loads((entry / CHECKOUT_MARKER).read_bytes()) == marker
@@ -1347,6 +1468,67 @@ def test_a_removal_git_began_and_ended_is_never_read_again_only_removed_again(su
             assert "removal_ended" not in json.loads((entry / CHECKOUT_MARKER).read_text(encoding="utf-8"))
     else:
         write_task_result(subject.data, TASK, "completed", result="done")
+        assert dict(rp.orphan_review_checkouts(subject.data, lambda _: False, homes=[]))[entry] == "offer"
+        if end == "stopped":
+            # The address and both link contents stay the same, but the recorded admin directory did not survive.
+            admin = worktree_admin_path(checkout)
+            saved = subject.repo.parent / "saved-admin"
+            saved_checkout = subject.repo.parent / "saved-checkout"
+
+            def no_git_or_walk(*_args, **_kwargs):
+                pytest.fail("Free must read the retry's recorded registration directly")
+
+            def preview(causes):
+                with monkeypatch.context() as reads:
+                    reads.setattr(worktree_removal, "_registry_entries", no_git_or_walk)
+                    reads.setattr(review_checkout, "_git_run", no_git_or_walk)
+                    reads.setattr(review_checkout, "_git_bytes", no_git_or_walk)
+                    return dict(rp.orphan_review_checkouts(subject.data, lambda _: False, homes=[], causes=causes))[entry]
+
+            _git(subject.repo, "worktree", "lock", str(checkout))  # a lock without a reason also holds
+            checkout.rename(saved_checkout)
+            try:
+                causes = {}
+                assert preview(causes) == "in_use"
+                assert causes == {entry: "checkout_git_locked"}
+                assert rp.retire_orphan_checkouts(subject.data, [entry], lambda _: False, lambda: False) == causes
+                assert json.loads((entry / CHECKOUT_MARKER).read_bytes()) == marker and admin.is_dir()
+                _rewrite(admin / "locked", b"initializing\n")
+                assert preview({}) == "offer"  # the exact, ended removal still qualifies without its forward link
+            finally:
+                saved_checkout.rename(checkout)
+                _git(subject.repo, "worktree", "unlock", str(checkout))
+            admin.rename(saved)
+            try:
+                shutil.copytree(saved, admin)
+                current = worktree_registration_identity(subject.repo / ".git", checkout)
+                assert current[0] == marker["removal_registration"][0] and current != marker["removal_registration"]
+                causes = {}
+                assert dict(rp.orphan_review_checkouts(
+                    subject.data, lambda _: False, homes=[], causes=causes))[entry] == "in_use"
+                assert causes == {entry: "checkout_ownership_unproven"}
+                assert rp.retire_orphan_checkouts(subject.data, [entry], lambda _: False, lambda: False) == causes
+                assert json.loads((entry / CHECKOUT_MARKER).read_bytes()) == marker
+                assert (checkout / ".git").is_file()
+                checkout.rename(saved_checkout)
+                try:
+                    for empty in (False, True):
+                        if empty:
+                            checkout.mkdir()
+                        causes = {}
+                        assert preview(causes) == "in_use"
+                        assert causes == {entry: "checkout_ownership_unproven"}
+                        assert rp.retire_orphan_checkouts(subject.data, [entry], lambda _: False, lambda: False) == causes
+                        assert json.loads((entry / CHECKOUT_MARKER).read_bytes()) == marker
+                        assert admin.is_dir()
+                finally:
+                    if checkout.is_dir():
+                        checkout.rmdir()
+                    saved_checkout.rename(checkout)
+            finally:
+                if admin.exists():
+                    force_rmtree(admin)
+                saved.rename(admin)
         report = _prune(subject)
         assert report["checkouts_removed"] == 1 and not report["errors"], report
     assert not entry.exists() and checkout not in _registered(subject.repo)
@@ -1500,7 +1682,8 @@ def test_a_call_with_no_task_removes_only_the_failed_preparation_it_wrote(subjec
     report = _prune(subject)
     assert report["checkouts_removed"] == 0 and report["holds"] == [
         {"class": "owner_unknown", "count": 1, "example": entry.name}], report
-    assert rp.retire_orphan_checkouts(subject.data, [entry], lambda _task: False, lambda: False) == {entry: "other"}
+    assert rp.retire_orphan_checkouts(subject.data, [entry], lambda _task: False, lambda: False) == {
+        entry: "checkout_ownership_unproven"}
     with pytest.raises(CheckoutPreparationUnconfirmed,
                        match="earlier preparation at this path is left because its checkout.json records a prep"):
         _wave(subject)

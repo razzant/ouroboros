@@ -13,6 +13,7 @@ result-review material; a review checkout's registration, read in the work repos
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import io
 import json
@@ -21,8 +22,10 @@ import pathlib
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
+from contextlib import nullcontext
 
 import pytest
 
@@ -361,6 +364,113 @@ def test_patches_and_file_results_stream_to_the_work_domain(env, monkeypatch):
     assert (repo / "big.bin").read_bytes() == payload
 
 
+@pytest.mark.parametrize("restore_fails", [False, True])
+def test_mapped_work_file_result_prepares_sparse_bytes_and_keeps_failed_rollback(env, monkeypatch, restore_fails):
+    from ouroboros.workspace_file_outputs import prepare_file_outputs
+    from tests._sparse_files import assert_sparse_like_native
+
+    _managed(env, monkeypatch)
+    monkeypatch.setattr(tempfile, "tempdir", str(env.root))  # owned by tmp_path, even on the failure path
+    source = env.work / "disk.bin"
+    size = (2 << 20) + 17
+    with source.open("xb") as handle:
+        handle.write(b"first block")
+        handle.truncate(size)
+    source.chmod(0o644)
+    body = source.read_bytes()
+    before = {"kind": "file", "size": size, "sha256": hashlib.sha256(body).hexdigest(), "mode": 0o644}
+    offset = 1 << 20
+    payload = bytes(offset) + b"new block" + bytes(size - offset - len(b"new block"))
+    archive = env.root / "replacement.zip"
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
+        zipped.writestr(source.name, payload)
+    after = {"kind": "file", "size": size, "sha256": hashlib.sha256(payload).hexdigest(), "mode": 0o640}
+    row = {"path": source.name, "before": before, "after": after, "archive_path": str(archive), "member": source.name}
+    restore_error = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+    outcome = pytest.raises(OSError) if restore_fails else nullcontext()
+    with outcome as caught, prepare_file_outputs([row], env.work) as prepared:
+        backup, replacement = (prepared.temporary / name for name in ("0.before", "0.after"))
+        assert backup.read_bytes() == body and replacement.read_bytes() == payload
+        assert_sparse_like_native(backup, size, [(0, b"first block")])
+        assert_sparse_like_native(replacement, size, [(offset, b"new block")])
+        prepared.apply()
+        assert source.read_bytes() == payload and stat.S_IMODE(source.stat().st_mode) == after["mode"]
+        if restore_fails:
+            def refuse_restore(path, data, **kwargs):
+                assert path == source and data == backup and kwargs == {"mode": before["mode"]}
+                raise restore_error
+
+            monkeypatch.setattr(work_domain, "write_file", refuse_restore)
+        prepared.rollback()
+    if restore_fails:
+        assert caught.value is restore_error
+        assert str(prepared.recovery_manifest) in prepared.recovery
+        assert backup.read_bytes() == body  # the caller already exited preparation despite the error
+        recovery = json.loads(prepared.recovery_manifest.read_text(encoding="utf-8"))
+        assert recovery == {"target": str(env.work), "preimages": [{"path": source.name, **before, "file": backup.name}]}
+        assert not replacement.exists()
+        assert source.read_bytes() == payload
+    else:
+        assert not backup.parent.exists()
+        assert source.read_bytes() == body and stat.S_IMODE(source.stat().st_mode) == before["mode"]
+
+
+def test_mapped_file_materializations_skip_holes_before_publication(env, monkeypatch):
+    """Inspect the plaintext stages themselves; their consumers could sparsify a dense input and hide the defect."""
+    from ouroboros import artifact_directories, artifacts
+    from ouroboros.result_material import _retained_copy
+    from tests._sparse_files import assert_sparse_like_native, native_allocation
+
+    _managed(env, monkeypatch)
+    monkeypatch.setattr(tempfile, "tempdir", str(env.root))
+    source, out = env.work / "disk.bin", env.work / "outputs"
+    out.mkdir()
+    position, data, size = 1 << 20, b"mapped data", (2 << 20) + 17
+    with source.open("xb") as handle:
+        handle.seek(position)
+        handle.write(data)
+        handle.truncate(size)
+    extents, payload = [(position, data)], source.read_bytes()
+    identity = {"size": size, "sha256": hashlib.sha256(payload).hexdigest()}
+    ctx = _registry(env, env.work)._ctx
+    copy, package = artifacts.copy_artifact_file, artifact_directories._package_directory
+    checked = []
+
+    def observe_copy(spool, target, **kwargs):
+        if isinstance(spool, pathlib.Path) and spool.name == source.name:
+            assert spool != source
+            assert_sparse_like_native(spool, size, extents)
+            checked.append("artifact")
+        elif hasattr(spool, "fileno") and kwargs.get("expected") == identity:
+            info = os.fstat(spool.fileno())
+            native = native_allocation(env.root, size, extents)
+            assert info.st_size == size
+            assert info.st_blocks * 512 <= max(native, size // 8 - 1)
+            checked.append("result")
+        return copy(spool, target, **kwargs)
+
+    def observe_package(ctx, root, entries, *args, **kwargs):
+        [(name, spool)] = entries
+        assert name == "disk.bin" and spool != source
+        assert_sparse_like_native(spool, size, extents)
+        checked.append("archive")
+        return package(ctx, root, entries, *args, **kwargs)
+
+    monkeypatch.setattr(artifacts, "copy_artifact_file", observe_copy)
+    monkeypatch.setattr(artifact_directories, "_package_directory", observe_package)
+    artifact = artifacts.copy_file_to_task_artifacts(ctx, source)
+    assert artifact["source_path"] == str(source) and artifact["sha256"] == identity["sha256"]
+    assert pathlib.Path(artifact["path"]).read_bytes() == payload
+    retained = _retained_copy(ctx.drive_root, ctx.task_id, {"path": str(source), **identity})
+    assert "retained" in retained, retained
+    assert pathlib.Path(retained["retained"]).read_bytes() == payload
+    ledger, archive = artifact_directories.copy_directory_to_task_artifacts(ctx, out, member_sources=[("disk.bin", source)])
+    assert json.loads(pathlib.Path(ledger["path"]).read_text(encoding="utf-8"))["files"] == [{"path": "disk.bin", **identity}]
+    with zipfile.ZipFile(archive["path"]) as zipped:
+        assert zipped.read("disk.bin") == payload
+    assert checked == ["artifact", "result", "archive"]
+
+
 def test_an_unconfirmed_work_domain_end_reaches_its_consumer_and_keeps_its_record(env, monkeypatch):
     """When the container does not confirm a process group ended, a write and a Git read report it
     (``WorkDomainUnsettled``, never ``process_not_started``) with what arrived, and the executor records stay."""
@@ -411,14 +521,28 @@ def test_staged_inputs_are_held_by_their_task_and_retired_with_it(env, monkeypat
 
     staging = env.work / "staging"
     _managed(env, monkeypatch, staging_root=str(staging))
-    repo = _work_repo(env.work / "app", {"input.txt": "selected input\n", "kept.txt": "kept input\n"})
+    repo = _work_repo(env.work / "app", {"kept.txt": "kept input\n"})
     registry = _registry(env, repo)
     drive = env.root / "drive" / "task_drives" / "exec-task"
+    source = repo / "input.bin"
+    with source.open("xb") as handle:
+        handle.seek(1 << 18)
+        handle.write(b"\xffselected extent\n")
+        handle.truncate(2 << 20)
+    expected = source.read_bytes()
     folders = []
-    for invocation, name in (("inv-1", "input.txt"), ("inv-2", "kept.txt")):
+    for invocation, name in (("inv-1", source.name), ("inv-2", "kept.txt")):
         inputs = delegate_readonly_inputs.prepare_readonly_inputs(
             registry._ctx, invocation, [{"root": "active_workspace", "path": name}])
-        folder = pathlib.Path(inputs.selected[0]["local"]).parents[3]
+        [row] = inputs.selected
+        local = pathlib.Path(row["local"])
+        if name == source.name:
+            retained = pathlib.Path(row["retained"])
+            assert (row["size"], row["sha256"]) == (len(expected), hashlib.sha256(expected).hexdigest())
+            assert retained.read_bytes() == local.read_bytes() == expected
+            if source.stat().st_blocks * 512 < len(expected) // 8:
+                assert retained.stat().st_blocks * 512 < len(expected) // 8
+        folder = local.parents[3]
         record = json.loads((drive / "session_scratch_owners" / f"inputs-{invocation}" / "scratch.json").read_text())
         assert folder.name == "w" and folder.parent.parent == staging / "scratch" and record["path"] == str(folder.parent), (folder, record)
         folders.append(folder)
@@ -907,7 +1031,7 @@ def test_a_checkout_registration_in_a_work_repository_is_read_confined_by_its_ow
 
     from ouroboros import worktree_removal
     from ouroboros.tools.review_checkout import (
-        CheckoutPreparationUnconfirmed, _discard_checkout, _materialize_checkout, _registration,
+        CheckoutPreparationUnconfirmed, _checkout_offer_hold, _discard_checkout, _materialize_checkout, _registration,
     )
     from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject, isolated_checkout
     from ouroboros.worktree_removal import directory_identity, listed_worktree, worktree_registration_identity
@@ -932,6 +1056,7 @@ def test_a_checkout_registration_in_a_work_repository_is_read_confined_by_its_ow
     assert (service_checkout / "unrelated").read_bytes() == b"service files"
     if mapping == "another_address":
         assert _registration(str(repo), checkout).startswith("unknown (worktree list failed: WorkDomainRefused(")
+        assert _checkout_offer_hold(checkout, {}, "") == "checkout_ownership_unproven"
         with pytest.raises(ValueError, match="at another address"):
             worktree_registration_identity(common, checkout)
         with pytest.raises(CheckoutPreparationUnconfirmed, match="identical paths"):
@@ -954,8 +1079,19 @@ def test_a_checkout_registration_in_a_work_repository_is_read_confined_by_its_ow
     assert _registration(str(repo), checkout) == "registered"  # Git in the container prints the service's spelling
     with service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen:
         identity, linked = directory_identity(common), worktree_registration_identity(common, checkout)
+        with monkeypatch.context() as reads:
+            reads.setattr(worktree_removal, "_registry_entries", lambda *_: pytest.fail("preview may not list Git"))
+            reads.setattr(work_domain, "run_in_work", lambda *_a, **_k: pytest.fail("preview may not run commands"))
+            assert _checkout_offer_hold(checkout, {}, "") == ""
     assert seen == [], seen
     assert identity[0] == str(common) and linked[0] == str(common / "worktrees" / "repo.noindex"), (identity, linked)
+    _git(repo, "worktree", "lock", "--reason", "retained outside Free", str(checkout))
+    with service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen, monkeypatch.context() as reads:
+        reads.setattr(worktree_removal, "_registry_entries", lambda *_: pytest.fail("preview may not list Git"))
+        reads.setattr(work_domain, "run_in_work", lambda *_a, **_k: pytest.fail("preview may not run commands"))
+        assert _checkout_offer_hold(checkout, {}, "") == "checkout_git_locked"
+    assert seen == [], seen
+    _git(repo, "worktree", "unlock", str(checkout))
     service_admin = env.root / "service" / "fake-admin"
     service_admin.mkdir()
     (service_admin / "gitdir").write_text(str(checkout / ".git"), encoding="utf-8")
@@ -969,6 +1105,7 @@ def test_a_checkout_registration_in_a_work_repository_is_read_confined_by_its_ow
             return lstat(path)
 
         host.setattr(work_domain, "lstat", no_service_stat)
+        assert _checkout_offer_hold(checkout, {}, "") == "checkout_ownership_unproven"
         with pytest.raises(ValueError, match="outside its registry"):
             worktree_registration_identity(common, checkout)
     assert not seen
@@ -978,6 +1115,7 @@ def test_a_checkout_registration_in_a_work_repository_is_read_confined_by_its_ow
     (common / "worktrees" / "half-made").mkdir()
     with service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen:
         found = worktree_registration_identity(common, checkout)
+        assert worktree_registration_identity(common, checkout, linked_only=True) == []
     assert seen == [] and found == linked, (seen, found)
     (common / "worktrees" / "linked").symlink_to(common / "worktrees" / "repo.noindex", target_is_directory=True)
     with pytest.raises(ValueError, match="is a link this cannot read"):

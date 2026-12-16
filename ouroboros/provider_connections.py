@@ -249,9 +249,8 @@ def connections_meta(settings: Mapping[str, Any], document: Mapping[str, Any],
 
 def launch_connection_ids(environ: Mapping[str, Any] | None = None) -> set[str]:
     """The ids of the named rows the operator's own launch ``OUROBOROS_CONNECTIONS`` supplies (``environ``, by default
-    ``settings_integrity.skill_environ``: never a value this process tree projected). The loader shows that list again
-    whenever the saved one is empty (``config.settings_of_document``), so the app can turn such a key off, not remove
-    it. Ids only, no values."""
+    ``settings_integrity.skill_environ``: never a value this process tree projected). Settings offers Turn off for
+    these rows, even when a saved choice also names one. Ids only, no values."""
     from ouroboros.settings_integrity import skill_environ
 
     source = skill_environ() if environ is None else environ

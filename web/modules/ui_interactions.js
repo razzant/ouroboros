@@ -250,7 +250,7 @@ export function bindOptionPress(list, selector, choose) {
         return stationary || atStart || press.row.contains(list.ownerDocument.elementFromPoint(x, y)) ? press.row : null;
     }
     function pick(row) {
-        if (row && list.contains(row) && row.getAttribute('aria-disabled') !== 'true') choose(row);
+        if (row && list.contains(row) && row.getAttribute('aria-disabled') !== 'true') return choose(row);
     }
     const listeners = [
         ['pointerdown', event => {
@@ -262,17 +262,19 @@ export function bindOptionPress(list, selector, choose) {
             if (press) press.row = releasedRow(event.clientX, event.clientY);
         }],
         ['pointercancel', () => { press = { row: null }; }],
+        // The drawer cancels the move at the touch's target once it owns the gesture.
+        ['touchmove', event => { if (event.defaultPrevented && press) press.row = null; }, { passive: true }],
         ['touchend', event => {
             if (event.touches.length || !press?.row) return;
             const touch = event.changedTouches[0], row = releasedRow(touch.clientX, touch.clientY);
             // The browser's compatibility click can target the row or control now under the finger.
             event.preventDefault(); press = null;
-            pick(row);
+            return pick(row);
         }, { passive: false }],
         ['click', event => {
             const row = event.detail && press ? press.row : event.target.closest(selector);
             press = null;
-            pick(row);
+            return pick(row);
         }],
     ];
     for (const [type, listener, options] of listeners) list.addEventListener(type, listener, options);

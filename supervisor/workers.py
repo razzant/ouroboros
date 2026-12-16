@@ -1205,11 +1205,10 @@ def _settle_terminalization_retry_task(
         from ouroboros.cancel_intents import active_intents, release_claim
 
         if release_claim(
-            DRIVE_ROOT,
-            str(task.get("id") or ""),
-            error="terminalization retry completed",
+            DRIVE_ROOT, str(task.get("id") or ""), error="terminalization retry completed",
             expected_generation=claim.get("generation"),
             request_id=str(claim.get("request_id") or ""),
+            observed_intent=claim,
         ):
             return True
         current = active_intents(DRIVE_ROOT, strict=True).get(str(task.get("id") or ""))
@@ -1849,7 +1848,7 @@ def _settle_cancelled_pending_row(
         try:
             if release_claim is not None and release_claim(
                 DRIVE_ROOT, task_id, error=error,
-                expected_generation=claim.get("generation"), request_id=request_id,
+                expected_generation=claim.get("generation"), request_id=request_id, observed_intent=claim,
             ):
                 return True
         except Exception:

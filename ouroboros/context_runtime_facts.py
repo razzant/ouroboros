@@ -203,7 +203,7 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None, *,
 def _owner_wait_fact(ctx: Any) -> str:
     """This turn's own wait, from the process-local registry (``TurnExecution.receipt``): when my human's
     message was accepted and how much later this request comes, so far, with the slowest phase; once
-    the first dispatch was observed, when it went out and on which basis. A resumed attempt's wait
+    dispatch evidence arrives, what was observed and on which basis. A resumed attempt's wait
     starts at its own entry, the message's acceptance named beside it. Elapsed only, never a
     dispatch that has not happened; "" for a turn nobody awaits or a process that serves none."""
     from supervisor.active_activity import turn_execution
@@ -214,16 +214,18 @@ def _owner_wait_fact(ctx: Any) -> str:
     receipt = execution.receipt()
     slowest = (f"; slowest phase so far {receipt['slowest_phase']} {receipt['slowest_phase_sec']:.1f} s"
                if receipt.get("slowest_phase") else "")
-    if receipt.get("accepted_at"):
-        origin, wait = f"my human's message accepted at {receipt['accepted_at']}", receipt["owner_wait_sec"]
-    elif receipt.get("resumed"):
-        origin, wait = (f"my resumed turn ({receipt['resumed']}) began at {receipt['entered_at']}, its message accepted "
-                        f"at {receipt.get('origin_accepted_at') or 'an unknown time'}"), receipt["handler_wait_sec"]
-    else:
-        origin, wait = f"my turn began at {receipt['entered_at']} (acceptance stamp unknown)", receipt["handler_wait_sec"]
-    if receipt["dispatch"] == "not_observed":
+    basis = receipt["dispatch"]
+    origin = (f"my human's message accepted at {receipt['accepted_at']}" if receipt.get("accepted_at") else
+              f"my resumed turn ({receipt['resumed']}) began at {receipt['entered_at']}, its message accepted at "
+              f"{receipt.get('origin_accepted_at') or 'an unknown time'}" if receipt.get("resumed") else
+              f"my turn began at {receipt['entered_at']} (acceptance stamp unknown)")
+    if basis == "response_only":
+        return f"{origin}; first response confirmed, send time unknown{slowest}"
+    wait = receipt.get("owner_wait_sec", receipt.get("handler_wait_sec"))
+    if basis == "not_observed":
         return f"{origin}; this request {wait:.1f} s later{slowest}"
-    return f"{origin}; my first request went out {wait:.1f} s later ({receipt['dispatch']}){slowest}"
+    endpoint = "engine dispatch start observed" if basis == "engine_dispatch_observed" else "call started, send unobserved"
+    return f"{origin}; {endpoint} {wait:.1f} s later{slowest}"
 
 
 def _context_clock_note(task: Dict[str, Any]) -> str:
@@ -640,17 +642,20 @@ def _owner_turn(row: Dict[str, Any], ended: Dict[str, Any], today: Any) -> str:
     when the acceptance stamp was unknown; a resumed attempt's from its own entry), the slowest phase, the dispatch
     basis when it was not a seen send, the turn's transactions per store (r/w) and chronicle opens, the stall episode's
     top frame when its end row is still in the tail, and a journal row that was not written."""
-    wait, entry = row.get("owner_wait_sec"), _sec(row.get("handler_wait_sec"))
+    from ouroboros.update_generation_facts import receipt_owner_wait
+    wait, entry = receipt_owner_wait(row), _sec(row.get("handler_wait_sec"))
     waited = (f"waited {_sec(wait)}" if wait is not None
               else f"resumed ({row['resumed']}) {entry} from its own entry, its message accepted "
                    f"{_clock(row.get('origin_accepted_at'), today) if row.get('origin_accepted_at') else 'at an unknown time'}"
               if row.get("resumed")
               else f"waited {entry} from entry (acceptance stamp unknown)")
+    basis = row.get("dispatch")
+    waited = "response confirmed, send time unknown" if basis == "response_only" else waited
     text = f"{_clock(row.get('ts'), today)} chat {row.get('chat_id')} {waited}"
     if row.get("slowest_phase"):
         text += f", slowest {row['slowest_phase']} {_sec(row.get('slowest_phase_sec'))}"
-    if row.get("dispatch") not in (None, "observed_send"):
-        text += f", {row['dispatch']}"
+    if basis not in (None, "observed_send", "response_only"):
+        text += f", {basis}"
     meter = row.get("meter") if isinstance(row.get("meter"), dict) else {}
     stores: Dict[str, str] = {}
     for key, value in meter.items():
@@ -805,10 +810,10 @@ def _runtime_facts(root: pathlib.Path) -> Tuple[str, str]:
 
 
 def _last_update(root: pathlib.Path) -> str:
-    """The retained managed update in one line: outcome and target, the first request's wait before
-    and after, RSS before and after (named peak when a side only knew its high-water mark), the duty
-    overruns the newest side counted; "" without a retained attempt."""
-    from ouroboros.update_generation_facts import projection
+    """The retained managed update in one line: outcome and target, the first model call's waits before
+    and after (from acceptance where measured, and the handler's), RSS before and after (named peak when a
+    side only knew its high-water mark), the duty overruns the newest side counted; "" without a retained attempt."""
+    from ouroboros.update_generation_facts import first_call_words, projection
 
     facts = projection(drive_root=root)
     if not isinstance(facts, dict):
@@ -817,9 +822,8 @@ def _last_update(root: pathlib.Path) -> str:
     text = f"{facts.get('outcome')} {str(facts.get('target_sha') or '')[:12]}"
     if not sides:
         return text
-    dispatch = {name: (sample.get("direct_message_first_dispatch") or {}).get("seconds") for name, sample in sides}
-    text += ": first request from handler entry " + " → ".join(
-        f"{name} {_sec(dispatch[name]) if dispatch[name] is not None else 'none'}" for name, _s in sides)
+    text += ": first model call " + " → ".join(
+        f"{name} {first_call_words(sample.get('direct_message_first_dispatch'))}" for name, sample in sides)
     if any(sample.get("rss_bytes") is not None for _n, sample in sides):
         text += "; rss " + " → ".join(f"{int(sample['rss_bytes']) // 1048576}" if sample.get("rss_bytes") is not None else "?"
                                       for _n, sample in sides) + " MiB"

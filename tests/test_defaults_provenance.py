@@ -331,8 +331,32 @@ def test_the_fallback_box_moves_a_chain_nobody_chose_and_keeps_a_chosen_one(inst
     assert read["_meta"]["effects"][ONLY] == "next_call", "its Save says it applies from the next model call"
     chosen = client.post("/api/settings", json={ONLY: True, "if_unchanged": {key: read["_meta"]["tokens"][key]}})
     assert chosen.status_code == 200, chosen.text
+    assert "no_changes" not in chosen.json(), "the choice alone moves the chain in force"
     assert (_saved(install).get(key), _saved(install).get(ONLY), _task_start().settings[key]) == ("", True, shown)
     assert save(USE_LOCAL_FALLBACK=False) == ("", "") and ONLY not in _saved(install)
+
+
+def test_a_save_read_before_the_local_only_choice_is_refused_and_keeps_it(install, monkeypatch):
+    """The local-only choice changes the effective chain and its token even though the saved chain stays blank.
+    A save using the earlier token is refused; the same edit using the new token replaces the local-only choice."""
+    main, key = "claudexor::codex=fixture-main", "OUROBOROS_MODEL_FALLBACKS"
+    _write(install, {"OUROBOROS_MODEL": main, "OPENAI_API_KEY": "sk-openai-present-key", key: "", "USE_LOCAL_FALLBACK": True})
+    pin_safety_model()
+    client = _settings_client(monkeypatch)
+    keys = (key, "USE_LOCAL_FALLBACK")
+    stale = {k: v for k, v in client.get("/api/settings").json()["_meta"]["tokens"].items() if k in keys}
+    assert set(stale) == set(keys), stale
+    chosen = client.post("/api/settings", json={ONLY: True, "if_unchanged": {key: stale[key]}})
+    assert chosen.status_code == 200 and "no_changes" not in chosen.json(), chosen.text
+    network = {key: "openai::fixture-reserve", "USE_LOCAL_FALLBACK": False}
+    refused = client.post("/api/settings", json={**network, "if_unchanged": stale})
+    assert refused.status_code == 409 and refused.json()["code"] == "settings_changed_elsewhere", refused.text
+    assert (_saved(install)[key], _saved(install).get(ONLY), _saved(install)["USE_LOCAL_FALLBACK"]) == ("", True, True)
+    fresh = {k: v for k, v in client.get("/api/settings").json()["_meta"]["tokens"].items() if k in keys}
+    assert fresh[key] != stale[key] and fresh["USE_LOCAL_FALLBACK"] == stale["USE_LOCAL_FALLBACK"]
+    landed = client.post("/api/settings", json={**network, "if_unchanged": fresh})
+    assert landed.status_code == 200, landed.text
+    assert (_saved(install)[key], ONLY in _saved(install)) == ("openai::fixture-reserve", False)
 
 
 def test_a_local_only_fallback_cleared_again_keeps_an_operators_chain_off(install, monkeypatch):

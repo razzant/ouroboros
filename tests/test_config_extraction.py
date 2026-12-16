@@ -51,6 +51,8 @@ _ADDED_OWNERS = {
     "_owner_rules": safety_config,
     # The Supervisor's model with its lane, one reader for a document and a live send.
     "safety_route": model_slots,
+    "MODEL_ROLE_OPTION_KEYS": model_slots,
+    "_whole_tier_map": model_slots,
     "WORKER_READY_CEILING_SEC": runtime_limits,
     # A spawned direct-Restart successor's bounded wait for its exiting parent's data-root admission.
     "SERVER_ADMISSION_WAIT_SEC": runtime_limits,
@@ -133,6 +135,11 @@ _ADDED_OWNERS = {
     # apart (config read and persist seams, the GitHub origin endpoint).
     "GITHUB_LOCAL_REVISION": settings_defaults,
     "legacy_github_blank": settings_defaults,
+    # A saved clear can override launch input unlike a legacy whole-form blank.
+    "EXPLICIT_BLANKS_KEY": settings_defaults,
+    "EXPLICIT_BLANK_KEYS": settings_defaults,
+    "explicit_blank_choices": settings_defaults,
+    "store_explicit_blanks": settings_defaults,
     "get_finalization_grace_sec": runtime_limits,
     "CHILD_RESUME_CONFIRM_WAIT_SEC": runtime_limits,
     "PROMOTE_CONFIRM_WAIT_SEC": runtime_limits,

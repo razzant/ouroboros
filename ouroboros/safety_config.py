@@ -126,16 +126,20 @@ def _guard_safety_configuration(settings: dict, *, stored: dict | None, owner_wr
         return
     # A copy: the retirement below must not take the old tier out of the pre-image the rooms' seed reads afterwards.
     previous = normalize_consciousness_safety(dict(stored or {}))
-    from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY as tiers, migrate_retired_processing_preference,
-                                       retained_processing_pair)
+    from ouroboros.model_slots import (MODEL_ACCOUNTS_KEY as accounts, MODEL_CONTEXT_WINDOWS_KEY as windows,
+                                       MODEL_PROCESSING_PREFERENCES_KEY as tiers,
+                                       migrate_retired_processing_preference, retained_processing_pair)
     from ouroboros.settings_defaults import SETTINGS_DEFAULTS
+    from ouroboros.settings_launch_inputs import has_role_map_layer, without_unset
     integrity = cfg._settings_integrity
     environ = integrity.skill_environ()
-    if (retained_processing_pair(previous) or retained_processing_pair(settings) or tiers in unset
-            or (environ.get(tiers) and (tiers not in previous or tiers not in settings))):
-        # Even after the old tier is retired, an absent map can inherit the launch map. Judge both sides with
-        # the same operator inputs (not our mirrors) and omit explicit unsets from the document that would land.
-        landed = {key: value for key, value in settings.items() if key not in unset}
+    maps = {accounts, tiers, windows}
+    if (retained_processing_pair(previous) or retained_processing_pair(settings) or maps.intersection(unset)
+            or any(has_role_map_layer(document, key) for document in (previous, settings) for key in maps)
+            or any(environ.get(key) and (key not in previous or key not in settings) for key in maps)):
+        # An absent role map can inherit launch choices. Judge both sides with the same operator inputs
+        # (not our mirrors) and omit explicit unsets from the document that would land.
+        landed = without_unset(settings, unset)
         with integrity.settings_read_environ(environ):
             before = cfg.settings_of_document(stored, present=stored is not None)
             after = cfg.settings_of_document(landed)

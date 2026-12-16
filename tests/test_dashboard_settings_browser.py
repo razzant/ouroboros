@@ -87,8 +87,9 @@ def _open(ui, *, tab=None, width=1087, height=740, consciousness=None, touch=Fal
             return
         body = route.request.post_data_json
         saves.append(body)
-        changes = {key: {"old": ui["settings"].get(key), "new": value, "token": f"{key}@{len(saves)}"} for key, value in body.items()}
-        ui["settings"].update(body)
+        keys = {key: value for key, value in body.items() if key != "if_unchanged"}
+        changes = {key: {"old": ui["settings"].get(key), "new": value, "token": f"{key}@{len(saves)}"} for key, value in keys.items()}
+        ui["settings"].update(keys)
         route.fulfill(content_type="application/json", body=json.dumps({"status": "saved", "changes": changes}))
 
     def quota(route):
@@ -248,8 +249,10 @@ def test_every_n_tasks_shows_its_count_and_saves_both_keys_in_one_body(ui):
 def test_the_wake_range_is_typed_in_minutes_sent_in_seconds_and_keeps_its_unit_while_a_field_is_in_use(ui):
     """Owner decision 27.11.2026: the stored 300 to 7200 s read 5 to 120 min; 1.5 minutes goes out as 90 s and, the range
     left, a pair no longer in whole minutes reads in seconds; a read while a field of the range has the focus keeps the
-    unit that field reads in, so its number goes out as it read; Undo puts the exact seconds back. Real typing, Tab and
-    focus in both engines (a row is disabled while it saves, so Tab from a field leaves the range)."""
+    unit that field reads in, so its number goes out as it read; Undo puts the exact seconds back. Both bounds remain
+    editable during a save, so the first Tab moves to the other bound and the second leaves the range."""
+    from playwright.sync_api import expect
+
     page, saves = _open(ui, tab="consciousness")
     row = '#page-dashboard [data-setting-row="OUROBOROS_BG_WAKEUP"]'
     shortest, longest = f"{row} input >> nth=0", f"{row} input >> nth=1"
@@ -261,8 +264,11 @@ def test_the_wake_range_is_typed_in_minutes_sent_in_seconds_and_keeps_its_unit_w
     assert shown() == ["5", "to", "120", "min"]
     page.fill(shortest, "1.5")
     page.keyboard.press("Tab")
+    expect(page.locator(longest)).to_be_focused()
     said("Saved · applies from the next wake · was 5 to 120 min · Undo")
-    assert saves == [{"OUROBOROS_BG_WAKEUP_MIN": 90, "OUROBOROS_BG_WAKEUP_MAX": 7200}], saves
+    assert [{key: value for key, value in save.items() if key != "if_unchanged"} for save in saves] == [{"OUROBOROS_BG_WAKEUP_MIN": 90}], saves
+    assert shown() == ["1.5", "to", "120", "min"], "the unit stays while the other bound is in use"
+    page.keyboard.press("Tab")
     assert shown() == ["90", "to", "7200", "s"], "left, 90 s is not a whole minute: the range reads in seconds"
     # The longest has the focus when another device makes the pair whole minutes: the read keeps seconds.
     page.focus(longest)
@@ -274,12 +280,13 @@ def test_the_wake_range_is_typed_in_minutes_sent_in_seconds_and_keeps_its_unit_w
     page.fill(longest, "600")
     page.keyboard.press("Tab")
     said("Saved · applies from the next wake · was 2 to 120 min · Undo")
-    assert saves[-1] == {"OUROBOROS_BG_WAKEUP_MIN": 120, "OUROBOROS_BG_WAKEUP_MAX": 600}, "its 600 went out as the seconds it read"
+    assert {key: value for key, value in saves[-1].items() if key != "if_unchanged"} == {"OUROBOROS_BG_WAKEUP_MAX": 600}
     assert shown() == ["2", "to", "10", "min"]
     page.click(f"{row} [data-setting-undo]")
     said("Saved · applies from the next wake · was 2 to 10 min · Undo")
     assert {key: value for key, value in saves[-1].items() if key != "if_unchanged"} == {
-        "OUROBOROS_BG_WAKEUP_MIN": 120, "OUROBOROS_BG_WAKEUP_MAX": 7200}, saves[-1]
+        "OUROBOROS_BG_WAKEUP_MAX": 7200}, saves[-1]
+    assert saves[-1]["if_unchanged"]["OUROBOROS_BG_WAKEUP_MAX"] == "OUROBOROS_BG_WAKEUP_MAX@2"
     assert shown() == ["2", "to", "120", "min"], "Undo put the exact seconds back"
 
 
@@ -314,6 +321,8 @@ def test_a_translated_wake_range_keeps_its_words_while_in_use_and_writes_them_on
     typed in, refreshed and read again; a change of unit writes each once, in English, and the overlay translates them.
     Review of 02.12.2026: every keystroke and every refresh wrote the English back, a one-frame flash of "min" and a
     screen reader's announcement each time."""
+    from playwright.sync_api import expect
+
     page, saves = _open(ui, tab="consciousness")
     row = '#page-dashboard [data-setting-row="OUROBOROS_BG_WAKEUP"]'
     shortest = f"{row} input >> nth=0"
@@ -338,9 +347,15 @@ def test_a_translated_wake_range_keeps_its_words_while_in_use_and_writes_them_on
     # 1.5 minutes is 90 s, no whole minute: once saved and left the range reads in seconds, each word written once.
     page.locator(shortest).select_text()
     page.keyboard.type("1.5")
+    with page.expect_response(_answers("/api/settings", "POST")) as saved:
+        page.keyboard.press("Tab")
+    _applied(page, saved)
+    expect(page.locator(f"{row} input >> nth=1")).to_be_focused()
+    assert page.evaluate(WAKE_WORDS, row) == in_minutes
+    assert page.evaluate("() => window.wakeWrites") == [], "saving while in the range keeps its translated unit"
     page.keyboard.press("Tab")
     word_is("с")
-    assert saves == [{"OUROBOROS_BG_WAKEUP_MIN": 90, "OUROBOROS_BG_WAKEUP_MAX": 7200}], saves
+    assert [{key: value for key, value in save.items() if key != "if_unchanged"} for save in saves] == [{"OUROBOROS_BG_WAKEUP_MIN": 90}], saves
     assert sorted(page.evaluate("() => window.wakeWrites")) == ["Longest wait, in seconds", "Shortest wait, in seconds", "s"]
     with page.expect_response(_answers("/api/settings")) as reread:
         page.evaluate(NOW)

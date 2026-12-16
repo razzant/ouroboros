@@ -14,6 +14,7 @@ import {
 } from '../modules/consciousness_dashboard.js';
 import { consciousnessMark, wakeCheckChip, wakeCheckText, wakeCostText } from '../modules/consciousness_words.js';
 import { applyPayload, pendingMisses, setMissTransport } from '../modules/i18n.js';
+import { hostLivePage, settingsShows } from '../modules/live_pages.js';
 
 const FIXTURE = JSON.parse(fs.readFileSync(new URL('./fixtures/consciousness_contract.json', import.meta.url), 'utf8'));
 const STATE_LIFETIME = api.STATE_READ_LIFETIME_MS ?? 60_000;  // a namespace read keeps base trees loadable
@@ -357,6 +358,190 @@ test('returned to, the page reads once in a window in view and nothing behind a 
     window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'consciousness' } }));
     assert.equal(asked(), 1, 'its tab chosen: one read');
     document.hidden = false;
+    controller.destroy();
+});
+
+// A window the test puts away and brings back as a browser does: `hidden` changes, then `visibilitychange` is heard.
+// The settings rows a shown page reads are asked of no server.
+function windowInView(t) {
+    const prior = { window: globalThis.window, document: globalThis.document, fetch: globalThis.fetch };
+    const window = new EventTarget();
+    const document = Object.assign(new EventTarget(), { hidden: false });
+    Object.assign(globalThis, { window, document, fetch: async (url) => { throw new Error(`No server for ${url}`); } });
+    t.after(() => Object.assign(globalThis, prior));
+    const turn = (hidden) => { document.hidden = hidden; document.dispatchEvent(new Event('visibilitychange')); };
+    return { window, document, turn };
+}
+
+// The page's two lists (live_pages.js): the Dashboard shows it mounted on its tab; Settings opens it as one of its levels.
+const LISTS = {
+    dashboard: {
+        state: () => ({ activePage: 'dashboard', dashboardActiveSubtab: 'consciousness', settingsPath: '' }),
+        open() {},
+        leave: (state, window) => { state.activePage = 'chat'; window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'chat' } })); },
+        back: (state, window) => { state.activePage = 'dashboard'; window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'dashboard' } })); },
+    },
+    settings: {
+        state: () => ({ activePage: 'settings', dashboardActiveSubtab: 'activity', settingsPath: 'consciousness' }),
+        open: () => { hostLivePage('consciousness', { append(node) { node.parentElement = this; } }); settingsShows('consciousness', 'opened'); },
+        leave: (state) => { state.settingsPath = 'models'; settingsShows('models', 'opened'); },
+        back: (state) => { state.settingsPath = 'consciousness'; settingsShows('consciousness', 'returned'); },
+    },
+};
+
+for (const [list, entry] of Object.entries(LISTS)) {
+    test(`under ${list}, a window put away stops the page's reads; brought back, it reads once and the period resumes (#5037)`, async (t) => {
+        const advance = clock(t);
+        const { window, document, turn } = windowInView(t);
+        const state = entry.state();
+        const mount = fakeMount();
+        let reads = 0;
+        let fallbacks = 0;
+        let answer = null;  // a read the test answers itself
+        const signals = [];  // what each read may be ended by
+        const controller = initConsciousnessDashboard({ mount, state,
+            read: (init) => { reads += 1; signals.push(init?.signal); return answer ? answer.promise : Promise.resolve(full()); },
+            readFallback: async () => { fallbacks += 1; throw new Error('offline'); } });
+        const asked = async (ms = 0) => { await advance(ms); const count = reads; reads = 0; return count; };
+        const hold = () => {  // the next reads wait for the test's answer
+            let settle;
+            answer = { promise: new Promise((resolve, reject) => { settle = { resolve, reject }; }) };
+            return settle;
+        };
+        const status = () => mount.regions.get('[data-cx-status]').textContent;
+        entry.open();
+        assert.equal(await asked(), 1, 'opened: one read');
+        assert.equal(await asked(20_000), 1, 'in view, the period reads');
+        turn(true);
+        assert.equal(await asked(60_000), 0, 'the window put away: nothing is read');
+        turn(false);
+        assert.equal(await asked(), 1, 'brought back: one read at once');
+        assert.equal(await asked(20_000), 1, 'and the period resumes');
+        document.hidden = true;  // already away when the period's turn comes, before its event is heard
+        assert.equal(await asked(20_000), 0, 'the period asks again when it fires');
+        turn(false);
+        assert.equal(await asked(), 1);
+        for (let round = 0; round < 2; round += 1) { turn(true); turn(false); }
+        assert.equal(await asked(), 2, 'each return reads once');
+        assert.equal(await asked(20_000), 1, 'one period follows them, not two');
+        // The period's read still out when the window is put away ends there: its request is cancelled, and its late
+        // failure reads no fallback, says nothing and starts no period.
+        let settle = hold();
+        assert.equal(await asked(20_000), 1);
+        turn(true);
+        assert.equal(signals.at(-1)?.aborted, true, 'its request is cancelled');
+        settle.reject(new Error('offline'));
+        assert.equal(await asked(60_000), 0);
+        assert.deepEqual([fallbacks, status()], [0, ''], 'no fallback and no failure said behind the window');
+        answer = null;
+        turn(false);
+        assert.equal(await asked(), 1, 'brought back: one read');
+        assert.equal(await asked(20_000), 1);
+        // So does one out when the page is left, even one refused by a server without the panel: its fallback is not read.
+        settle = hold();
+        assert.equal(await asked(20_000), 1);
+        entry.leave(state, window);
+        assert.equal(signals.at(-1)?.aborted, true);
+        settle.reject(Object.assign(new Error('HTTP 404'), { status: 404 }));
+        answer = null;
+        turn(true); turn(false);
+        assert.equal(await asked(60_000), 0, 'the page left: the window brought back reads nothing, and no period runs');
+        assert.deepEqual([fallbacks, status()], [0, '']);
+        entry.back(state, window);
+        assert.equal(await asked(), 1, 'returned to: one read');
+        assert.equal(await asked(20_000), 1);
+        entry.leave(state, window);
+        turn(true);
+        entry.back(state, window);
+        assert.equal(await asked(), 0, 'returned to behind a hidden window: nothing yet');
+        turn(false);
+        assert.equal(await asked(), 1, 'the window brought back reads once');
+        assert.equal(await asked(20_000), 1, 'and the period resumes');
+        controller.destroy();
+        turn(true); turn(false);
+        assert.equal(await asked(60_000), 0, 'torn down: nothing reads');
+    });
+
+    test(`under ${list}, the page's own read failing once its state names another page, before that is heard, reads no fallback (#5037)`, async (t) => {
+        const advance = clock(t);
+        const { window } = windowInView(t);
+        const state = entry.state();
+        const mount = fakeMount();
+        const answers = [];
+        let fallbacks = 0;
+        const controller = initConsciousnessDashboard({ mount, state,
+            read: () => new Promise((resolve, reject) => { answers.push({ resolve, reject }); }),
+            readFallback: async () => { fallbacks += 1; return fromState(); } });
+        entry.open();
+        answers[0].resolve(full());
+        await advance(20_000);
+        assert.equal(answers.length, 2, 'the period reads');
+        Object.assign(state, list === 'dashboard' ? { activePage: 'chat' } : { settingsPath: 'models' });  // its event not heard yet
+        answers[1].reject(Object.assign(new Error('HTTP 404'), { status: 404 }));
+        await advance(0);
+        assert.deepEqual([fallbacks, mount.regions.get('[data-cx-status]').textContent], [0, ''], 'no fallback and nothing said');
+        entry.leave(state, window);
+        await advance(60_000);
+        assert.equal(answers.length, 2, 'and no period follows');
+        controller.destroy();
+    });
+}
+
+test('a failed read a newer read replaced, or one out when the page is torn down, reads no fallback (#5037)', async (t) => {
+    windowInView(t);
+    const mount = fakeMount();
+    const answers = [];
+    let fallbacks = 0;
+    const controller = initConsciousnessDashboard({ mount, state: { activePage: 'chat' },
+        read: () => new Promise((resolve, reject) => { answers.push({ resolve, reject }); }),
+        readFallback: async () => { fallbacks += 1; return fromState(); } });
+    const notServed = () => Object.assign(new Error('HTTP 404'), { status: 404 });
+    const replaced = controller.refresh();
+    const newer = controller.refresh();
+    answers[0].reject(notServed());
+    await replaced;
+    assert.equal(fallbacks, 0, 'the newer read stands: the one it replaced reads nothing more');
+    answers[1].resolve(full());
+    await newer;
+    assert.match(mount.regions.get('[data-cx-summary]').innerHTML, /Sleeping until/, 'the newer read paints');
+    const out = controller.refresh();
+    controller.destroy();
+    answers[2].reject(notServed());
+    await out;
+    assert.equal(fallbacks, 0, 'torn down while its read was out: nothing more is read');
+});
+
+// The page opened behind a hidden window, a press or a command's settle (a plain refresh) asked for their read: putting
+// the window or the page away ends none of them, a server without the panel still has its state read, and nothing
+// starts a period behind them.
+test('a read someone asked for finishes behind a hidden window or a page left, its fallback too, and starts no period there (#5037)', async (t) => {
+    const advance = clock(t);
+    const { window, turn } = windowInView(t);
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'activity', settingsPath: '' };
+    const mount = fakeMount();
+    const answers = [];
+    let fallbacks = 0;
+    const controller = initConsciousnessDashboard({ mount, state,
+        read: (init) => new Promise((resolve, reject) => { answers.push({ resolve, reject, signal: init?.signal }); }),
+        readFallback: async () => { fallbacks += 1; return fromState(); } });
+    const summary = () => mount.regions.get('[data-cx-summary]').innerHTML;
+    turn(true);
+    state.dashboardActiveSubtab = 'consciousness';
+    window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'consciousness' } }));
+    assert.deepEqual(answers.map((read) => read.signal), [undefined], 'its tab chosen behind the hidden window: one read');
+    answers[0].reject(Object.assign(new Error('HTTP 404'), { status: 404 }));
+    await advance(0);
+    assert.equal(fallbacks, 1, "a server without the panel: the page's state is read instead");
+    assert.match(summary(), /dashboard-hero-kicker">Consciousness · when Ouroboros acts</);
+    const settled = controller.refresh();
+    state.activePage = 'chat';
+    window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'chat' } }));
+    assert.equal(answers[1].signal, undefined, 'the page left ends no read someone asked for');
+    answers[1].resolve(full());
+    await settled;
+    assert.match(summary(), /Sleeping until/, 'it lands behind them');
+    await advance(60_000);
+    assert.equal(answers.length, 2, 'and no period reads behind them');
     controller.destroy();
 });
 

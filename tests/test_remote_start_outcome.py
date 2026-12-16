@@ -36,7 +36,9 @@ def test_remote_start_keeps_permission_and_copy_unless_nonstart_is_proven(monkey
     monkeypatch.setattr(deadline, 'stop_wanted', lambda *_: case == 'local_stop')
     monkeypatch.setattr(remote_engines, 'admit_new_work', lambda *a, **k: effects.append('admit'))
     monkeypatch.setattr(gateway, '_record_phase', lambda _, phase: effects.append(phase))
-    monkeypatch.setattr(gateway, '_prepare_start', lambda *_: {'_staged_folder': {'created': True, 'folder': 'fixture'}})
+    monkeypatch.setattr(gateway, '_prepare_start', lambda _request, _key, *, prepared_transfer=None: {
+        '_staged_folder': {'created': True, 'folder': 'fixture'},
+    })
     monkeypatch.setattr(remote_workspace, 'remove_unstarted_folder', lambda *_: effects.append('release') or ' released')
 
     def post(_self, _request, *, idempotency_key):
@@ -195,7 +197,9 @@ def _fresh_gateway(monkeypatch, records, effects):
     monkeypatch.setattr(remote_identity, 'installation_id', lambda: 'fixture-install')
     monkeypatch.setattr(model_wait, 'current_model_wait', lambda: None)
     monkeypatch.setattr(remote_engines, 'admit_new_work', lambda *a, **k: effects.append('admit'))
-    monkeypatch.setattr(gateway, '_prepare_start', lambda *_: {'_staged_folder': {'created': True, 'folder': 'fixture'}})
+    monkeypatch.setattr(gateway, '_prepare_start', lambda _request, _key, *, prepared_transfer=None: {
+        '_staged_folder': {'created': True, 'folder': 'fixture'},
+    })
     monkeypatch.setattr(remote_workspace, 'remove_unstarted_folder', lambda *_: effects.append('release') or ' released')
 
     def post(_self, _request, *, idempotency_key):

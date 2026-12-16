@@ -38,8 +38,19 @@ def role_ui(subscription_ui):
         if route.request.method == "POST":
             payload = route.request.post_data_json
             ui["posts"].append(("/api/settings", payload))
-            ui["settings"].update(payload)
+            fields = {key: value for key, value in payload.items() if key != 'if_unchanged'}
             result = {"status": "saved", "saved": True, "restart_required": False}
+            search = ('OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL')
+            if any(key in fields for key in search):
+                tokens = ui['settings']['_meta']['tokens']
+                if payload.get('if_unchanged') != {key: tokens[key] for key in search}:
+                    route.fulfill(status=409, json={'saved': False, 'code': 'settings_changed_elsewhere'})
+                    return
+                result['changes'] = {}
+                for key in fields.keys() & set(search):
+                    tokens[key] += '-next'
+                    result['changes'][key] = {'old': ui['settings'].get(key), 'new': fields[key], 'token': tokens[key]}
+            ui["settings"].update(fields)
         else:
             result = ui["settings"]
         route.fulfill(content_type="application/json", body=json.dumps(result))
@@ -265,7 +276,8 @@ def test_model_picker_roundtrips_openrouter_native_model_and_connection(role_ui,
             row = page.locator('[data-model-role="main"]')
             source = row.locator('[data-model-role-source]')
             field = row.locator('[data-model-role-model]')
-        if source.input_value() != 'api:' + lane:
+        source_changed = source.input_value() != 'api:' + lane
+        if source_changed:
             source.select_option('api:' + lane)
         elif agent != 'legacy':
             field.fill('')  # keep the desired suggestion within the editable field's search
@@ -273,9 +285,22 @@ def test_model_picker_roundtrips_openrouter_native_model_and_connection(role_ui,
         popup = page.locator('[role="listbox"]:visible')
         popup.locator(f'[data-model-value="{ident}"]').click(timeout=5000)
         assert field.input_value() == ident
+        before = len(ui['posts'])
         result = press_editor_save(page)
         if surface == 'main' and agent == 'legacy':
             assert result == 'Nothing to save.'
+            assert ui['posts'][before:] == []
+        elif surface == 'main':
+            writes = ui['posts'][before:]
+            assert len(writes) == 1 and writes[0][0] == '/api/owner/safety-model', (lane, result, writes)
+            body = writes[0][1]
+            guards = {'OUROBOROS_MODEL', 'USE_LOCAL_MAIN', 'OUROBOROS_MODEL_ACCOUNTS',
+                      'OUROBOROS_MODEL_PROCESSING_PREFERENCES'}
+            if source_changed:
+                guards.add('OUROBOROS_MODEL_CONTEXT_WINDOWS')
+            assert body == {'settings': {'OUROBOROS_MODEL': setting},
+                            'if_unchanged': {key: settings['_meta']['tokens'][key] for key in guards}}
+            assert settings['OUROBOROS_MODEL'] == setting and result.startswith('Saved')
         else:
             assert result.startswith('Saved')
         if surface == 'agents':

@@ -518,6 +518,10 @@ class PreflightTestProof(NamedTuple):
     selection: object = None
 
     @property
+    def tested_checkout(self) -> dict:
+        return worktree_test_identity(self.head, self.tree, self.index_tree)
+
+    @property
     def tier(self) -> str:
         if self.selection is not None:
             return self.selection.tier
@@ -533,6 +537,12 @@ class PreflightTestProof(NamedTuple):
         return candidate is not None and self == candidate
 
 
+def worktree_test_identity(head, tree, index_tree) -> dict:
+    """The hermetic test command starts in the disposable working files, with its own HEAD and index."""
+    relation = "unknown" if not (tree and index_tree) else "same_git_tree" if tree == index_tree else "different_git_tree"
+    return {"head": head, "tree": tree, "index_tree": index_tree, "file_surface": "worktree", "worktree_vs_index": relation}
+
+
 def _executable_identity(executable: str) -> tuple:
     import shutil
 
@@ -546,6 +556,20 @@ def _executable_identity(executable: str) -> tuple:
 
 def workload_fingerprint(workload: tuple) -> str:
     return hashlib.sha256(json.dumps(workload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _proof_disclosure_identity(proof: PreflightTestProof, evidence) -> dict:
+    return {"type": "preflight_test_proof", "head": proof.head, "tree": proof.tree, "index_tree": proof.index_tree,
+            "workload_fingerprint": workload_fingerprint(proof.workload), "evidence": evidence}
+
+
+def preflight_proof_disclosure(ctx, proof: PreflightTestProof, *, previous: bool = False) -> dict:
+    """Read the proof's own event, not an equal checkout's other workload or evidence folder."""
+    evidence = getattr(ctx, "_preflight_previous_evidence" if previous else "_preflight_test_evidence", None)
+    row = getattr(ctx, "_preflight_test_disclosure", None)
+    if not evidence or not isinstance(row, dict):
+        return {}
+    return row if all(row.get(key) == value for key, value in _proof_disclosure_identity(proof, evidence).items()) else {}
 
 
 def log_preflight_test_proof(ctx, proof: PreflightTestProof, *, reused: bool, phase: str,
@@ -566,21 +590,14 @@ def log_preflight_test_proof(ctx, proof: PreflightTestProof, *, reused: bool, ph
     from ouroboros.preflight_receipts import canonical_data_root
     from ouroboros.preflight_inventory import scope_record
 
-    fingerprint = workload_fingerprint(proof.workload)
-    prior = getattr(ctx, "_preflight_test_disclosure", None)
-    prior = prior if isinstance(prior, dict) else {}
-    if reused and receipt is None and empty_lanes is None and (
-            prior.get("head"), prior.get("tree"), prior.get("index_tree"), prior.get("workload_fingerprint")
-    ) == (proof.head, proof.tree, proof.index_tree, fingerprint):
+    if reused and receipt is None and empty_lanes is None:
+        prior = preflight_proof_disclosure(ctx, proof, previous=True)
         receipt, empty_lanes = prior.get("receipt"), prior.get("empty_lanes")
     event = {
-        "ts": utc_now_iso(), "type": "preflight_test_proof",
+        **_proof_disclosure_identity(proof, getattr(ctx, "_preflight_test_evidence", None)), "ts": utc_now_iso(),
         "action": "reused" if reused else "created", "phase": phase,
         "task_id": str(getattr(ctx, "task_id", "") or ""),
         "pass_seconds": dict(passes or ()), "budget_sec": proof.workload[1],
-        "head": proof.head, "tree": proof.tree, "index_tree": proof.index_tree,
-        "workload_fingerprint": fingerprint,
-        "evidence": getattr(ctx, "_preflight_test_evidence", None),
         **scope_record(proof, getattr(ctx, "_preflight_test_inventory", None)),
         **({"receipt": receipt} if receipt is not None else {}),
         **({"empty_lanes": list(empty_lanes)} if isinstance(empty_lanes, list) else {}),

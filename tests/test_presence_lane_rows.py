@@ -558,19 +558,22 @@ def test_a_witnessed_carried_authors_stop_is_its_runners_never_a_carrier_kill(ro
     assert seen["reads"] == (True, False)  # a carried author reads its Stop; a pooled worker's Stop stays the kill
 
 
-def test_a_moved_turns_pooled_author_the_census_witnesses_takes_its_stop_on_its_runners_rail(root, monkeypatch):
-    """Review R2 F3 (Grok): a Resume or a restart's return runs a moved text turn's saved work as its author in a
-    pool worker, its row stamped ``pooled``. Once the census witnesses that author, the owner's Stop is its runner's
-    as on the lane (#2012): custody captures and kills no worker and writes nothing, the Stop stays pending
-    (``finish_in_process_turn``) while the author reads it itself, and custody settles it from the author's own
-    terminal. An author not yet witnessed (its carrier has not taken the conversation) and ordinary pooled work keep
-    the capture and kill; a parked turn's saved work keeps the queue's cancel (``test_a_stop_reaches_saved_work_...``
-    in ``test_presence_moved_lifecycle``)."""
+@pytest.mark.parametrize("scope", ("single", "cascade"))
+def test_a_moved_turns_pooled_author_the_census_witnesses_takes_its_stop_on_its_runners_rail(root, monkeypatch, caplog, scope):
+    """A moved turn resumed by a pool worker still publishes its own Stop terminal once witnessed.
+
+    Single custody settles from that terminal. A cascade reports the cooperative wait once and settles through
+    the subtree postcondition. Unwitnessed and ordinary pooled work still take the capture-and-kill path.
+    A parked turn takes the queue's Cancel (``test_a_stop_reaches_saved_work_...`` in ``test_presence_moved_lifecycle``).
+    """
+    import json
+    import logging
     import os
     from types import SimpleNamespace
 
     from ouroboros import presence_runner
     from ouroboros.cancel_intents import active_intent, request_cancel
+    from ouroboros.gateway import tasks as routes
     from ouroboros.task_results import load_task_result, write_task_result
     from supervisor import cancel_publication, queue as q, task_lifecycle, workers
     from supervisor.owner_stop import in_process_stop_now, owner_stop_origin
@@ -583,17 +586,18 @@ def test_a_moved_turns_pooled_author_the_census_witnesses_takes_its_stop_on_its_
                         lambda task_id, worker, *_a, **_k: captured.append(task_id) or "cancelled")
     _seed, built = _seed_and_built(root)
 
-    def running(task_id, wid, task):
+    def running(task_id, wid, task, *, stop_scope="single"):
         _mirror_assigned_running_status(task)
         workers.RUNNING[task_id] = {"task": task, "worker_id": wid, "attempt": 2}
-        request_cancel(root, task_id, source="http_cascade", requested_stop_policy="immediate")
+        request_cancel(root, task_id, source=f"http_{stop_scope}", scope=stop_scope, requested_stop_policy="immediate")
         return _slot(workers, wid, os.getpid(), task_id, lane="project")
 
-    def continuation(task_id, wid):
+    def continuation(task_id, wid, *, stop_scope="single"):
         _boot_window_row(root, task_id, {**built, "id": task_id})
         return running(task_id, wid, {**built, "id": task_id, "drive_root": str(root), "_attempt": 2,
                                       "_working_recovery": {"cause": "owner_restart"},
-                                      "metadata": {**built["metadata"], "presence_request_waits": False}})
+                                      "metadata": {**built["metadata"], "presence_request_waits": False}},
+                       stop_scope=stop_scope)
 
     # Not witnessed yet: the ordinary capture and kill of its worker.
     early = built["id"] + "-early"
@@ -614,17 +618,37 @@ def test_a_moved_turns_pooled_author_the_census_witnesses_takes_its_stop_on_its_
     assert captured == [early, "ordinary-work"]
     # The author its carrier bound (``presence_carrier._SavedCarrier.bind``): the census witnesses it.
     tid = built["id"]
-    slot = continuation(tid, 91)
+    slot = continuation(tid, 91, stop_scope=scope)
     lease, _busy = presence_runner._configured_gate(root).try_admit(_event().conversation_key)
     lease.bind_author(tid)
     try:
         assert cancel_publication.runner_takes_stop(q, tid, load_task_result(root, tid)) is True
-        assert task_lifecycle.cancel_task_custody(tid) == "failed"  # pending, for its runner's next stop check
+        intent = active_intent(root, tid)
+        assert intent["scope"] == scope
+        if scope == "cascade":
+            incidents = []
+            monkeypatch.setattr(routes, "_record_cascade_incident", lambda *args: incidents.append(args))
+            response = routes._drive_stop(tid, intent, cascade=True)
+            assert response.status_code == 202
+            pending = json.loads(response.body)
+            assert (pending["cancel_state"], pending["request_id"]) == ("pending", intent["request_id"])
+            assert task_lifecycle.cancel_task_by_id(tid) is False  # the same request still waits
+            rows = [json.loads(line) for line in (root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
+            assert not [row for row in rows if row.get("type") == "task_cancel_subtree_snapshot"
+                        and row.get("root_task_id") == tid], "two drives on a root with no descendants add no snapshot cards"
+            [waiting] = [row for row in rows if row.get("type") == "cancel_intent"
+                         and row.get("event") == "cascade_waiting" and row.get("task_id") == tid]
+            assert (waiting["request_id"], waiting["waiting_for"]) == (intent["request_id"], "inline_presence")
+            assert incidents == []
+            assert not [record for record in caplog.records if record.name == cancel_publication.__name__
+                        and record.levelno >= logging.ERROR]
+        else:
+            assert task_lifecycle.cancel_task_custody(tid) == "failed"  # waits on its runner
         assert captured == [early, "ordinary-work"] and slot.busy_task_id == tid and not slot.reaping
         assert workers.RUNNING[tid]["worker_id"] == 91 and load_task_result(root, tid)["status"] == "running"
-        intent = active_intent(root, tid)
-        assert intent["state"] == "requested"
-        assert intent["last_error"] == "Presence turn has not reached its next stop check"
+        open_intent = active_intent(root, tid)
+        assert (open_intent["state"], open_intent["request_id"]) == ("requested", intent["request_id"])
+        assert open_intent["last_error"] == "Presence turn has not reached its next stop check"
         waiter = SimpleNamespace(worker_slot_held=True, task_id=tid, canonical_root=root, task={"_presence_turn": True})
         assert in_process_stop_now(SimpleNamespace(model_wait_context=waiter)) is True
         # Its stop check lands its own cancelled terminal while custody's next pass is under way: that pass settles the
@@ -637,11 +661,16 @@ def test_a_moved_turns_pooled_author_the_census_witnesses_takes_its_stop_on_its_
             return real_read(queue_module, task_id)
 
         monkeypatch.setattr(cancel_publication, "_load_result_row", read_after_terminal)
-        assert task_lifecycle.cancel_task_custody(tid) == "cancelled"
+        if scope == "cascade":
+            assert routes._drive_stop(tid, intent, cascade=True).status_code == 200
+        else:
+            assert task_lifecycle.cancel_task_custody(tid) == "cancelled"
     finally:
         lease.release()
     assert captured == [early, "ordinary-work"] and active_intent(root, tid) is None
-    assert load_task_result(root, tid)["cancel_origin"]["request_id"] == origin["request_id"] == intent["request_id"]
+    terminal = load_task_result(root, tid)
+    assert terminal["status"] == "cancelled"
+    assert terminal["cancel_origin"]["request_id"] == origin["request_id"] == intent["request_id"]
 
 
 def test_a_pooled_author_that_leaves_its_census_before_its_terminal_keeps_the_stop_for_the_next_pass(root, monkeypatch):

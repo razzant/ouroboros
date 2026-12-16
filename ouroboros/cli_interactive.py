@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 from itertools import count
-from typing import Any, Awaitable
+from typing import Any, Awaitable, Callable
 from urllib.parse import urlencode
 
 from ouroboros import cli_interactive_wire as wire
@@ -199,25 +199,30 @@ class Session:
 
         self.modal = asyncio.create_task(run_action())
 
-    def special(self, text: str) -> bool:
+    def special(self, text: str, echo: Callable[[], None] | None = None) -> bool:
         word = text.strip().casefold()
-        if word in ("/exit", "/quit"):
-            self.term.finish()
-        elif word in ("/panic", "/panic now"):
-            if self.panic_task is None:
-                # The captured connection can carry Panic even when no room is ready. Keep its reader alive.
-                self.panic_task = asyncio.create_task(self.panic(self.ws))
-                self.ready = False
-                self.attachments.on_panic(self)
-                for task in (self.modal, self.sync_task, self.state_task, *self.writes):
-                    if task and not task.done():
-                        task.cancel()
-            else:
-                self.term.say("Panic was already attempted in this session.", "system")
-        elif word.startswith("/panic"):
-            self.term.say("Use /panic or /panic now. Nothing was sent.", "system")
-        else:
+        leaving = word in ("/exit", "/quit")
+        if not leaving and not word.startswith("/panic"):
             return False
+        panic = word in ("/panic", "/panic now")
+        starting = panic and self.panic_task is None
+        if starting:
+            # The captured connection can carry Panic even when no room is ready. Keep its reader alive.
+            self.panic_task = asyncio.create_task(self.panic(self.ws))
+            self.ready = False
+        if echo is not None:
+            echo()  # Queue the input before synchronous feedback; no output I/O or wait here.
+        if leaving:
+            self.term.finish()
+        elif starting:
+            self.attachments.on_panic(self)
+            for task in (self.modal, self.sync_task, self.state_task, *self.writes):
+                if task and not task.done():
+                    task.cancel()
+        elif panic:
+            self.term.say("Panic was already attempted in this session.", "system")
+        else:
+            self.term.say("Use /panic or /panic now. Nothing was sent.", "system")
         self.term.refresh()
         return True
 
@@ -834,14 +839,13 @@ class Session:
                             view.routing_receipts.summary(latest) if latest and not sending else "")
 
     async def pick(self, title: str, items: list[tuple[str, Any]]) -> Any:
-        self.term.say(title, "strong")
-        for ix, (label, _) in enumerate(items, 1):
-            self.term.say(f"  {ix}. {one(label)}")
-        answer = await self.term.ask(f"Choose 1–{len(items)} (Esc goes back): ")
-        value = pick_index(answer or "", len(items))
+        selected = tuple(items)
+        context = ((title, "strong"), *((f"  {ix}. {one(label)}", "") for ix, (label, _) in enumerate(selected, 1)))
+        answer = await self.term.ask(f"Choose 1–{len(selected)} (Esc goes back): ", context=context)
+        value = pick_index(answer or "", len(selected))
         if answer and value is None:
             self.term.say("No option selected. The message draft is unchanged.")
-        return items[value][1] if value is not None else None
+        return selected[value][1] if value is not None else None
 
     async def history(self, arg: str) -> None:
         view, ws = self.view, self.ws

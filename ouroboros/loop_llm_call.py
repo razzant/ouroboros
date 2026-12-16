@@ -1415,7 +1415,7 @@ def call_llm_with_retry(
                 "model_role": model_role, "model_turn_state": model_turn_state,
                 "model_operation_observer": lambda fact, identity=call_identity, prior=prior: _emit_main_llm_call_state(
                     event_queue, identity, "observed", fact.get("model_activity"),
-                    _own_capture(last_physical_attempt_capture(), prior)),  # sent: its own attempt's fact
+                    _own_capture(last_physical_attempt_capture(), prior), dispatch_evidence=fact.get("dispatch_evidence")),
                 **send_options, "model_account_override": account,
                 **({"work_role": work_role} if work_role else {}),
                 "reasoning_effort": effort,

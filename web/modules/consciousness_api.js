@@ -512,10 +512,9 @@ export async function saveSafetyRules(rules, { headers } = {}) {
 }
 
 /**
- * The settings only the owner's checker transaction may change (`gateway/safety_settings.py`
- * SAFETY_MODEL_KEYS): the Safety Supervisor slot and the slots an empty one inherits (Light, then Main),
- * their Local flags and per-slot options, and the Agents roster, where the second-check row is marked.
- * Outside Cyber Pro the generic settings save refuses any change to the checker they resolve.
+ * Keys that may need the owner transaction (`gateway/safety_settings.py`): Safety, the roles it follows,
+ * their Local flags, role maps, and Agents. Fallback-only map changes go with the chain in generic Settings,
+ * which refuses changes to the resolved checker outside Cyber Pro.
  */
 export const SAFETY_MODEL_KEYS = Object.freeze([
     'OUROBOROS_MODEL_SAFETY', 'OUROBOROS_MODEL_LIGHT', 'OUROBOROS_MODEL', 'USE_LOCAL_LIGHT', 'USE_LOCAL_MAIN',
@@ -523,13 +522,13 @@ export const SAFETY_MODEL_KEYS = Object.freeze([
     'OUROBOROS_SUBAGENTS',
 ]);
 
-/** One owner transaction for any of SAFETY_MODEL_KEYS; a refusal throws the server's sentence. A roster that
+/** One owner transaction, including a Vision or Consciousness route paired with map changes. A roster that
  *  leaves no reviewer saves only with the owner's confirmation, sent beside the settings as the generic save does;
  *  `ifUnchanged` (`{ KEY: token }`) makes the write refuse when one of those keys changed since it was read. */
 export async function saveCheckerSettings(settings, { allowEmptyReviewPool = false, ifUnchanged = null, headers,
-    recipientConfirmation = null, projectRetainedMainTier = false } = {}) {
+    recipientConfirmation = null, roleOptions = '' } = {}) {
     const body = { settings, ...(allowEmptyReviewPool ? { allow_empty_review_pool: true } : {}), ...(ifUnchanged ? { if_unchanged: ifUnchanged } : {}),
-        ...(projectRetainedMainTier ? { project_retained_main_tier: true } : {}),
+        ...(roleOptions ? { role_options: roleOptions } : {}),
         // the owner's answer about what Main or a role following it sends to a server engine (recipient_disclosure.js)
         ...(recipientConfirmation ? { recipient_confirmation: recipientConfirmation } : {}) };
     return ownerAnswer(await jsonPost('/api/owner/safety-model', body, { headers }), 'The change');

@@ -399,8 +399,9 @@ def restart_current_process(
     keeps inheriting it exactly as before.
     """
     from ouroboros.node_runtime import without_selected_driver_node
+    from ouroboros.settings_integrity import successor_settings_environ
 
-    env = without_selected_driver_node(os.environ.copy())  # the successor selects Playwright's driver Node itself
+    env = without_selected_driver_node(successor_settings_environ())  # select Playwright's driver Node again
     desired_host = str(host)
     try:
         from ouroboros.config import load_settings

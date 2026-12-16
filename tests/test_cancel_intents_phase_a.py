@@ -525,7 +525,7 @@ def test_withdraw_intent_retires_only_the_callers_own_withdrawable_row(tmp_path)
 def test_mark_intent_scope_is_widen_only(tmp_path):
     """GR2-1d: single→cascade widens; cascade→single is refused as a no-op plus
     a forensic row (a narrowed record would replay the root alone)."""
-    ci.request_cancel(tmp_path, "w1")
+    original = ci.request_cancel(tmp_path, "w1", source="http_single", stop_action_id="first-press")
     assert ci.active_intent(tmp_path, "w1")["scope"] == ci.SCOPE_SINGLE
     assert ci.mark_intent_scope(tmp_path, "w1", ci.SCOPE_CASCADE) is True
     assert ci.active_intent(tmp_path, "w1")["scope"] == ci.SCOPE_CASCADE
@@ -534,6 +534,9 @@ def test_mark_intent_scope_is_widen_only(tmp_path):
     assert ci.active_intent(tmp_path, "w1")["scope"] == ci.SCOPE_CASCADE
     trail = (tmp_path / "logs" / "supervisor.jsonl").read_text(encoding="utf-8")
     assert "scope_narrow_refused" in trail
+    [changed] = [row for row in map(json.loads, trail.splitlines()) if row.get("event") == "scope_recorded"]
+    assert (changed["task_id"], changed["request_id"], changed["control_id"]) == (
+        "w1", original["request_id"], original["followup_stop"]["control_id"])
 
     # The re-request path is widen-only too: an explicit single re-request over
     # a cascade intent must not narrow the recorded shape.

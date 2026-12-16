@@ -357,7 +357,7 @@ def container_blob_bytes(
     opened again; a walk's part cache answers a part it already read), and one nothing holds raises
     ``FileNotFoundError``."""
     from ouroboros import task_source_store as tss
-    from ouroboros.evidence_packs import EvidenceCorrupt, blob_ref_fields
+    from ouroboros.evidence_packs import EvidenceCorrupt, blob_ref_fields, shared_part_reader
     from ouroboros.shared_values import splice_chunks
 
     sha256, kind, size = blob_ref_fields(ref)
@@ -384,24 +384,16 @@ def container_blob_bytes(
             except ValueError as exc:
                 raise EvidenceCorrupt(f"evidence_corrupt: call body {name} failed verification") from exc
 
-        def part(digest: str) -> bytes:
-            raw = row(call_body_name(digest, "json"), max_bytes)
-            if raw is None:  # a part stored before the container, or by a refused write: loose or packed
-                from ouroboros.evidence_packs import active_part_cache, blob_bytes
-
-                cache = active_part_cache.get()  # the walk's part cache, as a loose skeleton's splice reads it
-                raw = cache.get((os.path.realpath(root), digest)) if cache is not None else None
-                if raw is None:
-                    raw = blob_bytes(root, {"sha256": digest, "kind": "json", "encoding": "gzip"},
-                                     expected_kind="json", max_bytes=max_bytes, admit=admit)
-                    if cache is not None:
-                        cache.offer(root, digest, raw)
-            return raw
-
         raw = row(call_body_name(sha256, kind), max_bytes)
         if raw is None and kind == "json":
             skeleton = row(call_body_name(sha256, kind, shared=True), None)
             if skeleton is not None:
+                fallback = shared_part_reader(root, max_bytes=max_bytes, admit=admit, task_id=task, inside_container=True)
+
+                def part(digest: str) -> bytes:
+                    found = row(call_body_name(digest, "json"), max_bytes)
+                    return fallback(digest) if found is None else found
+
                 raw = splice_chunks((skeleton,), part, limit=max_bytes, context=f"view {sha256[:12]}")
     if raw is None:
         return None

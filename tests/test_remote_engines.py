@@ -363,8 +363,9 @@ def test_a_baseline_that_does_not_list_exactly_the_manifest_sent_commits_nothing
     copy = _local_copy(tmp_path)
     real = remote_workspace._selected_files
 
-    def doubled(root, *, git):
-        files, excluded = real(root, git=git)
+    def doubled(root, **selection):
+        files, excluded = real(root, **selection)
+        assert files, "the mismatch needs a real entry to duplicate"
         return files + files[:1], excluded
     monkeypatch.setattr(remote_workspace, "_selected_files", doubled)
     request = {"prompt": "p", "instructions": "i", "scope": {"kind": "project", "root": str(copy)}}
@@ -485,17 +486,22 @@ def test_a_start_in_a_declared_remote_workspace_is_promised_no_folder_beside_it(
 
 
 def test_a_declared_remote_workspace_works_there_and_reports_its_remote_effects(host, tmp_path):
+    from ouroboros.review_session_preparation import prepare_review_transfer
+
     copy = _local_copy(tmp_path)
     brief = tmp_path / "local" / "brief.md"
     brief.write_text("the owner's brief")
     request = {"prompt": f"Work in {copy}", "instructions": f"Root {copy}; brief {brief}.",
                "scope": {"kind": "project", "root": str(copy), "ephemeral": True},
-               "execution": {"isolation": "live", "workspaceRoot": str(copy), "auxiliaryWritableRoots": ["/x"]},
+               "execution": {"isolation": "live", "workspaceKind": "directory",
+                             "workspaceRoot": str(copy), "auxiliaryWritableRoots": ["/x"]},
                "_host_inputs": [str(brief)]}
     client = remote_engines.gateway("vps")
     client.engine_ref = {**client.engine_ref, "workspace": str(host.workspace / "app")}
     try:
-        client.start_run(request, idempotency_key="inv-ws")
+        with prepare_review_transfer(client, {**request, "_result_source": {"neutral": False}}, "inv-ws", {}) as transfer:
+            assert transfer is None  # A declared/live start still uses the direct workspace's transfer path.
+            client.start_run(request, idempotency_key="inv-ws")
         client.start_run({**request, "continueFrom": "run-remote-1"}, idempotency_key="inv-ws-next")
         client.engine_ref = {**client.engine_ref, "workspace": "/srv/undeclared"}
         with pytest.raises(ClaudexorUnavailable) as undeclared:
@@ -2725,6 +2731,36 @@ def test_a_remote_catalog_carries_that_engines_own_roster_and_never_an_empty_one
     host.state["profiles_error"], host.state["profiles"] = False, {"profiles": [{"profile": {}}], "accountPools": []}
     assert _catalog("vps")["accounts_code"] == "malformed_response"
     assert TOKEN not in json.dumps(catalog)
+
+
+def test_a_remote_row_carries_googles_refusal_only_as_that_engines_typed_fact(host):
+    """Claudexor #793: the roster GET asks for the reason; a flattened row keeps one scoped flag, never its words."""
+    from ouroboros.gateway.engine_connections import _catalog
+
+    remote_engines.gateway("vps").close()
+    sentence = ("Your current account is not eligible for Antigravity, because it is not currently available in "
+                "your location.")
+    # Dated when Google was asked (the engine's probe start): still a refusal, never a confirmed sign-in.
+    typed = {"availability": "available", "verification": "failed", "verification_source": "vendor",
+             "verification_reason": "unsupported_location", "detail": sentence,
+             "last_verified_at": "2026-12-13T08:00:00.000Z"}
+
+    def row(profile_id, harness="agy", status_profile="", **change):
+        return {"profile": {"harness_id": harness, "profile_id": profile_id, "enabled": True},
+                "status": {**typed, "harness_id": harness, "profile_id": status_profile or profile_id, **change}}
+
+    host.state["profile_reasons"] = []
+    host.state["profiles"] = {"profiles": [
+        row("abroad"), row("unreasoned", verification_reason=None), row("misfiled", status_profile="abroad"),
+        row("codex-abroad", harness="codex"), row("local", verification_source="local_store"),
+        row("offline", availability="unavailable"), row("passed", verification="passed"), row("aged", stale=True)],
+        "accountPools": []}
+    catalog = _catalog("vps")
+    assert catalog["accounts"][0] == {"harness_id": "agy", "profile_id": "abroad", "label": "abroad", "enabled": True,
+                                      "verification": "failed", "availability": "available", "location_refused": True}
+    assert all("location_refused" not in account for account in catalog["accounts"][1:])
+    assert sentence not in json.dumps(catalog) and "unsupported_location" not in json.dumps(catalog)
+    assert host.state["profile_reasons"] and set(host.state["profile_reasons"]) == {"1"}
 
 
 def test_a_review_panels_owed_start_is_never_re_sent_by_its_rejoin(host, tmp_path):

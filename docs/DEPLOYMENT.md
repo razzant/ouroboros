@@ -783,3 +783,16 @@ deployment connects a destination of its own.
   refuses or cannot be reached is shown there while work and the local logs go on.
   Failures that happen before the extension loads stay in the local logs only,
   as do the launcher's and the Claudexor daemon's.
+- `history_reads` in `logs/supervisor.jsonl` (`supervisor_load`) reports two measurements.
+  Cause groups time GET endpoint exits, including unanswered exits with no status or
+  bytes. `read_paths` (`n`, `total_ms`, `max_ms`) records reader work: `server` times each
+  inline build, including exceptions; `child` times admitted dispatch, including input
+  capture, through a complete status reply, including HTTP refusals returned by the child.
+  Slot waits, server-side refusals before a build and child failures without complete
+  status replies do not count. A HEAD that produces timed work counts only by path.
+  Path counts follow completion, even after a client leaves; they can differ from GET
+  counts, and elapsed times can overlap. In an observed window an absent path has no
+  recorded completions. An idle supervisor defers publication, and exit can lose the
+  open window. Compare server PSS with the row's UTC `ts` and `window_sec`;
+  `room_history_reader_fallback` in `logs/server.log` names changes in fallback cause.
+  A rise in both server reads and PSS does not establish a cause.

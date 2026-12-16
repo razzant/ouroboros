@@ -2,7 +2,7 @@
 // The native program's session model catalog is independent of a raw transport with a similar name.
 import { fetchJson } from './api_client.js';
 import { modelCatalog } from './model_catalog_store.js';
-import { DEFAULT_API_PROVIDER, ROUTE_KIND_AGENT_SESSION, connectionParts, routeModelFields, tierPriced } from './route_editor_primitives.js';
+import { DEFAULT_API_PROVIDER, ROUTE_KIND_AGENT_SESSION, accountScopedModelCatalog, connectionParts, harnessModelsKnown, routeModelFields, tierPriced } from './route_editor_primitives.js';
 import { createScopedModelCatalog, mergeHarnessModelCatalog, modelSlotCatalogQuery } from './settings_catalog.js';
 
 function catalogQuery(row) {
@@ -25,7 +25,10 @@ function withoutFamilies(envelope) {
     }) };
 }
 
-export function createAgentModelCatalog({ state, saved, rows, readApiCatalog, apiCatalogAllowed, supportsScopes, readLegacySessions, changed, adoptSources }) {
+export const legacySessionAnswered = (harness, route, known) => Boolean(harness && harnessModelsKnown(
+    accountScopedModelCatalog(harness, route.credential_profile_id || route.profile_id), known));
+
+export function createAgentModelCatalog({ state, saved, rows, readApiCatalog, apiCatalogAllowed, supportsScopes, readLegacySessions, legacyAnswered = () => false, changed, adoptSources }) {
     const requested = new Set();
     const sessions = new Map();
     const scoped = createScopedModelCatalog({ supportsScopes, legacyCatalog: () => saved ? modelCatalog.catalog() : state.modelCatalog,
@@ -58,7 +61,8 @@ export function createAgentModelCatalog({ state, saved, rows, readApiCatalog, ap
         const had = requested.has(query);
         requested.add(query);
         if (query.startsWith('harness_id=') && !supportsScopes()) {
-            if (force || !had) return readLegacySessions();
+            // A general retry ('unanswered') reads the one legacy session list again only while this session's discovery has not answered.
+            if (force === 'unanswered' ? !legacyAnswered(row) : force || !had) return readLegacySessions();
             return;
         }
         return scoped.read(query, { force });
@@ -66,6 +70,7 @@ export function createAgentModelCatalog({ state, saved, rows, readApiCatalog, ap
     return {
         read,
         open(row) {
+            if (!supportsScopes() && catalogQuery(row).startsWith('harness_id=')) return read(row, 'unanswered');
             const prior = scoped.get(catalogQuery(row));
             return read(row, ['failed', 'transport'].includes(prior?.read_state));
         },
