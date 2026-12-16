@@ -795,7 +795,7 @@ class BootDocument:
     from the caller at snapshot time so one latch serves the API and this document).
     ``supervisor_load``: the latest load row's ``ts`` and ``max_event_lag_sec``
     (None before this generation's first row). ``steps``: every named boot step in the order
-    it started, with its outcome. A failed
+    it started, with its outcome, and what a running one waits on (``wait``). A failed
     fail-soft step (an extension that did not load) is reported as such and does not fail the
     phase; a step that ends the boot calls ``fail``. The document is per generation
     (``reset`` at every lifespan start) and lives in memory: durable boot facts stay where
@@ -849,6 +849,17 @@ class BootDocument:
             if row is None:
                 row = self._steps[name] = {"name": name, "started_at": utc_now_iso()}
             row.update(state="failed" if error else "done", ended_at=utc_now_iso(), error=error or None)
+            row.pop("wait", None)
+
+    def step_waiting(self, name: str, wait: Optional[Dict[str, str]]) -> None:
+        """A running step's ``wait`` names a closed ``code`` and, for owner action, a ``step``
+        (server_boot.SavedQueueWait). None or the step's end clears it."""
+        with self._lock:
+            row = self._steps.get(name)
+            if row is not None and wait:
+                row["wait"] = dict(wait)
+            elif row is not None:
+                row.pop("wait", None)
 
     @contextlib.contextmanager
     def step(self, name: str) -> Iterator[None]:

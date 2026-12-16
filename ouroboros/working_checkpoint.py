@@ -129,10 +129,6 @@ def save_resumed(tools: Any, state: Dict[str, Any], messages: list, trace: dict,
         "candidate" if resume_point.get("phase") == "candidate" else RESUMED, resumed_from=state)
 
 
-def _encode_working(ctx: Any, state: Dict[str, Any], encode: Any) -> tuple:
-    return working_checkpoint_encoding.encode_working(ctx, _root(ctx), state, encode)
-
-
 def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
            resumed_from: Optional[Dict[str, Any]] = None) -> None:
     from ouroboros.budget_pause import pending_tool_call_ids
@@ -182,10 +178,10 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
     def encode(value: Any) -> bytes:
         return json.dumps(value, ensure_ascii=False, default=opaque).encode("utf-8")
 
-    data, whole_bytes, parts_written = _encode_working(ctx, state, encode)
+    data, whole_bytes, parts_written = working_checkpoint_encoding.encode_working(ctx, _root(ctx), state, encode)
     if degraded:
         state["working"]["opaque_values"] = sorted(set(degraded))
-        data, whole_bytes, more = _encode_working(ctx, state, encode)
+        data, whole_bytes, more = working_checkpoint_encoding.encode_working(ctx, _root(ctx), state, encode)
         parts_written += more
     encoded = time.perf_counter()
     path = checkpoint_path(_root(ctx), ctx.task_id, int(getattr(ctx, "task_attempt", None) or 1), create=True)
@@ -462,7 +458,7 @@ def registered_answer(root: Any, task_id: str, *, attempt: int | None = None) ->
     return read_registered_answer(root, task_id, attempt=attempt)
 
 
-def final_answer_registered(root: Any, task_id: str) -> bool:
+def final_answer_registered(root: Any, task_id: str, *, strict: bool = False) -> bool:
     """An answer the host owes or recorded as sent must not be generated again.
 
     A legacy delivered id proves no exact answer bytes, but still prevents a
@@ -471,6 +467,8 @@ def final_answer_registered(root: Any, task_id: str) -> bool:
     from supervisor.terminal_delivery import terminal_answer_receipts
 
     receipts = terminal_answer_receipts(root, task_id)
+    if strict and receipts.get("registry") == "unreadable":
+        raise OSError("the terminal delivery registry cannot answer now")
     return (receipts.get("state") in {"delivered", "owed", "exhausted"}
             or bool(receipts.get("unverified_delivery_ids")) or receipts.get("registry") == "unreadable")
 
@@ -593,8 +591,12 @@ def _recovery_bytes(root, task_id, attempt, **options):
         raise InvalidWorkingCheckpoint(str(exc)) from exc
 
 
+def _read_once(operation, /, *args, **kwargs):
+    return operation(*args, **kwargs)
+
+
 def prepare_recovery(root: Any, task_id: str, *, from_attempt: int, cause: str, retain_unavailable: bool = False,
-                     expected_sha256: str = "") -> Dict[str, Any]:
+                     expected_sha256: str = "", read=_read_once) -> Dict[str, Any]:
     """Freeze the dead attempt's exact working state (expanded, whole); ``{}`` when there is nothing to continue.
 
     Raises when a checkpoint exists but cannot be read or frozen: the caller
@@ -602,9 +604,10 @@ def prepare_recovery(root: Any, task_id: str, *, from_attempt: int, cause: str, 
     """
     from ouroboros.artifacts import store_actor_source_bytes
 
-    data, state = _recovery_bytes(root, task_id, from_attempt, retain_unavailable=retain_unavailable,
-                                  expected_sha256=expected_sha256)
-    if not state or final_answer_registered(root, task_id) or live_park(root, task_id, from_attempt):
+    data, state = read(_recovery_bytes, root, task_id, from_attempt, retain_unavailable=retain_unavailable,
+                       expected_sha256=expected_sha256)
+    if (not state or read(final_answer_registered, root, task_id, strict=read is not _read_once)
+            or read(live_park, root, task_id, from_attempt)):
         return {}
     working = state["working"]
     locator = {"pending_rolling_sha256": state.get("_pending_rolling_sha256")}
@@ -627,7 +630,7 @@ def prepare_recovery(root: Any, task_id: str, *, from_attempt: int, cause: str, 
 
 def attach_recovery(root: Any, task: Dict[str, Any], *, source_task_id: str, from_attempt: int,
                     cause: str, prior_task: Optional[Dict[str, Any]] = None,
-                    defer_unavailable: bool = False, retain_unavailable: bool = False) -> bool:
+                    defer_unavailable: bool = False, retain_unavailable: bool = False, read=_read_once) -> bool:
     """An EXISTING automatic retry continues the dead attempt's saved work (owner 2026-10-08,
     quiz 1b1a2d93): eligibility, count and cadence stay the caller's. On success the
     frozen source rides ``task["_working_recovery"]``. Without prior saved work the
@@ -636,7 +639,8 @@ def attach_recovery(root: Any, task: Dict[str, Any], *, source_task_id: str, fro
 
     The rolling file STAYS: this locator lives in memory until the caller's own
     queue/snapshot publication, so a crash or refused publication here must find
-    the same file and freeze the same bytes again. Only the consumer that loaded
+    the same file and freeze the same bytes again. A selected boot supplies ``read`` to retry
+    only observations and receives exceptions instead of false absence. Only the consumer that loaded
     the frozen source removes it (``consume_recovery``); terminal cleanup removes
     its own attempt's file (``discard``), the retirer an earlier one's."""
     from ouroboros.store import StoreBusy
@@ -648,12 +652,12 @@ def attach_recovery(root: Any, task: Dict[str, Any], *, source_task_id: str, fro
         task.pop("_working_recovery", None)
     try:
         handoff = prepare_recovery(root, source_task_id, from_attempt=from_attempt, cause=cause,
-                                   retain_unavailable=retain_unavailable)
+                                   retain_unavailable=retain_unavailable, read=read)
         if not handoff and prior.get("_working_recovery"):
             handoff = _carry_recovery(root, prior, str(task.get("id") or source_task_id),
-                                      source_task_id, from_attempt, cause)
+                                      source_task_id, from_attempt, cause, read=read)
     except Exception as exc:
-        if defer_unavailable and isinstance(exc, (OSError, StoreBusy)):
+        if read is not _read_once or defer_unavailable and isinstance(exc, (OSError, StoreBusy)):
             raise
         log.warning("Working checkpoint of %s attempt %s could not be frozen for its retry",
                     source_task_id, from_attempt, exc_info=True)
@@ -665,7 +669,7 @@ def attach_recovery(root: Any, task: Dict[str, Any], *, source_task_id: str, fro
 
 
 def _carry_recovery(root: Any, prior: Dict[str, Any], target_id: str, task_id: str,
-                    attempt: int, cause: str) -> Dict[str, Any]:
+                    attempt: int, cause: str, *, read=_read_once) -> Dict[str, Any]:
     """A dead receiver with no newer checkpoint carries its exact source one step.
 
     Only the existing retry/restore producer calls this, after capturing its
@@ -674,14 +678,14 @@ def _carry_recovery(root: Any, prior: Dict[str, Any], target_id: str, task_id: s
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
 
     if (prior.get("id") != task_id or prior.get("_attempt") != attempt
-            or not recovery_source_for_task(root, prior)
-            or checkpoint_path(root, task_id, attempt).exists()
-            or final_answer_registered(root, task_id) or live_park(root, task_id, attempt)):
+            or not read(recovery_source_for_task, root, prior)
+            or read(checkpoint_path(root, task_id, attempt).exists)
+            or read(final_answer_registered, root, task_id, strict=read is not _read_once)):
         return {}
-    stored = load_task_result(pathlib.Path(root), task_id, strict=True) or {}
+    stored = read(load_task_result, pathlib.Path(root), task_id, strict=True) or {}
     mark = stored.get("admitted_dispatch_attempt")
     if (stored.get("task_id") != task_id or type(mark) is not int or mark != attempt
-            or stored.get("status") in _TRULY_TERMINAL_STATUSES):
+            or stored.get("status") in _TRULY_TERMINAL_STATUSES or recorded_park(stored, attempt)):
         return {}
     return {**prior["_working_recovery"], "target_task_id": target_id, "target_attempt": attempt + 1,
             "continued_from_task_id": task_id, "continued_from_attempt": attempt, "cause": cause}

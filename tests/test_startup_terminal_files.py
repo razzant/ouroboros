@@ -199,16 +199,33 @@ def test_host_terminal_without_child_terminal_does_not_disable_retention(
     assert result_signature(root, task_id) == settled_bytes
 
 
-def test_no_provider_unrestored_wait_is_preserved_but_other_saved_work_recovers(roots, monkeypatch):
+@pytest.mark.parametrize("late_fault", [None, "second_snapshot_read", "heartbeat_read"])
+def test_no_provider_unrestored_wait_is_preserved_but_other_saved_work_recovers(roots, monkeypatch, late_fault):
+    from pathlib import Path
+
     root, repo = roots
     _terminal(root, "dead")
     waiting = _terminal(root, "waiting", phase="running")
-    (root / "state/queue_snapshot.json").write_text(json.dumps({"pending": [{"task": {
-        "id": "waiting", "_owner_wait_resume": {"wait_id": "saved-question"}}}]}))
+    (root / "state/queue_snapshot.json").write_text(json.dumps({"running": [], "pending": [{"task": {
+        "id": "waiting", "_owner_wait_resume": {"wait_id": "saved-question"}}}]}))  # both lanes, as writers save them
+    if late_fault == "second_snapshot_read":
+        monkeypatch.setattr("ouroboros.task_status._load_queue_snapshot", lambda _root: {"_snapshot_missing": True})
+    elif late_fault == "heartbeat_read":
+        read = Path.read_bytes
+
+        def unreadable_certificate(path):
+            if path == root / "state/queue.alive":
+                raise PermissionError("only the heartbeat file is unreadable")
+            return read(path)
+
+        monkeypatch.setattr(Path, "read_bytes", unreadable_certificate)
+    resumed = []
+    monkeypatch.setattr("ouroboros.server_boot.resume_peer_replies", resumed.append)
     before = load_task_result(root, "waiting")
     report = _recovery(root, repo)
     assert report["protected"] == ["waiting"] and report["recovered"] == ["dead"]
     assert load_task_result(root, "waiting") == before and waiting.exists()
+    assert resumed == [root]
 
 
 def test_live_data_test_guard_precedes_every_recovery_read(roots, monkeypatch):

@@ -974,7 +974,7 @@ def resume_into_writer_wait(q: Any, task: Dict[str, Any], writers: Any, *, prede
 
 
 def hold_restored_budget_pause(task: Dict[str, Any], drive_root: Any, *, reason: str,
-                               detail: str = "") -> Dict[str, Any]:
+                               detail: str = "", wait_look=None) -> Dict[str, Any]:
     """Restore-time hold for a paused row the restart could not clear for dispatch.
 
     A corrupt, missing or refused checkpoint source, or an acceptance fence over
@@ -985,12 +985,16 @@ def hold_restored_budget_pause(task: Dict[str, Any], drive_root: Any, *, reason:
     readable again is granted (releasing this hold), one that is not refuses
     typed and leaves the saved pause where it is.
     """
+    from ouroboros.owner_wait_restart import retained_native_wait_choice
+
     prior = task.get("_budget_pause") if isinstance(task.get("_budget_pause"), dict) else {}
+    choice = retained_native_wait_choice(task, wait_look)
     hold_budget_row(
         task, reason=reason,
         detail=detail or "the exact budget-pause continuation could not be cleared for dispatch after a restart",
         extra={"pause_id": str((prior.get("checkpoint") or {}).get("pause_id") or ""),
-               "root_task_id": str(prior.get("root_task_id") or task.get("root_task_id") or "")},
+               "root_task_id": str(prior.get("root_task_id") or task.get("root_task_id") or ""),
+               **({"restart_choice": choice} if choice else {})},
         result_root=pathlib.Path(task.get("budget_drive_root") or drive_root),
     )
     return task
@@ -1118,6 +1122,7 @@ def observe_held_budget_selection(q: Any, task_id: str) -> Dict[str, Any]:
         # A paused, already-dispatched episode's choices belong to its own census.
         with accepting_unknown(()) if own_saved_pause else nullcontext():
             blockers = action_writers(q, predecessor, purpose=CONTINUE_PURPOSE) if predecessor else []
+        native_choice = None
         if native_continuation_repair(candidate):
             from ouroboros.owner_wait import restore_owner_wait_allowed
 
@@ -1126,6 +1131,10 @@ def observe_held_budget_selection(q: Any, task_id: str) -> Dict[str, Any]:
             else:
                 root = pathlib.Path(candidate.get("budget_drive_root") or q.DRIVE_ROOT)
                 safe = restore_owner_wait_allowed(root, candidate, strict=True)
+                if not safe and (basis := continuation_refusal(candidate).get("restart_choice")):
+                    safe = restore_owner_wait_allowed(root, candidate, strict=True, reselect=True)
+                    if safe:
+                        native_choice = basis
                 error, basis = ("", "") if safe else ("dispatch_outcome_unknown", "saved_wait_unverified")
         else:
             safe, error, basis = pending_member_replay_safe(q, candidate)
@@ -1141,6 +1150,7 @@ def observe_held_budget_selection(q: Any, task_id: str) -> Dict[str, Any]:
         if safe and authority["app_stop_child"]:
             carried["app_stop_refusal"] = observe_app_stop_resume(q, candidate, candidate["root_task_id"])
         return {"candidate": task, "authority": authority, "blockers": blockers, **carried,
+                **({"native_choice": native_choice} if native_choice else {}),
                 "safe": safe, "unsafe_error": error, **({"refusal_basis": basis} if basis else {}), **prestart}
     except Exception:
         log.warning("Held selection observation unavailable for %s", task_id, exc_info=True)
@@ -1177,6 +1187,8 @@ def select_held_budget_row(q: Any, task: Dict[str, Any], hold: Dict[str, Any], *
             result_root, task, budget=q.BUDGET_ROOT_FENCES, owner=current["owner_fence"]), resume_author()):
         return refusal
     native_read_gap = native_continuation_repair(task)
+    if selected_by and observation.get("native_choice"):
+        return unsafe_replay_response({"unsafe_error": "dispatch_outcome_unknown", "refusal_basis": "saved_wait_unverified"})
     # This native repair cannot complete a shadow working carrier's root Resume.
     completing = {} if selected_by or native_read_gap else current["consumed_resume"]
     if locked_tree is not None and completing:
@@ -1322,7 +1334,12 @@ def select_held_budget_row(q: Any, task: Dict[str, Any], hold: Dict[str, Any], *
     def publish() -> bool:
         clear_refusal(task)
         task.pop(BUDGET_HOLD_KEY, None)
-        if not native_read_gap:  # A native repair rejoins its wait without creating a money or child grant.
+        if native_read_gap and (choice := observation.get("native_choice")):
+            from ouroboros.delegate_recovery import _receiver
+
+            task["_owner_wait_resume"] = {**task["_owner_wait_resume"], "resume_only_from": choice,
+                                          "resume_receiver": list(_receiver()), "without_delegates": True}
+        elif not native_read_gap:  # A native repair rejoins its wait without creating a money or child grant.
             task[SELECTION_KEY] = selection if not current['app_stop_child'] else {
                 **selection, 'prior_app_stop': hold}  # queue only: an unused selection can return to this exact hold
         for member, key, prior in rebound:

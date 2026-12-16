@@ -486,12 +486,12 @@ def test_supervisor_sweep_wiring_passes_a_zero_wait_factory(monkeypatch):
     captured: dict = {}
 
     def fake_reconcile(
-        drive_root, *, running_task_ids, gateway_factory, recoverable_handles, replay_pending, observe_pending,
+        drive_root, *, running_task_ids, gateway_factory, owner_wait_custody, replay_pending, observe_pending,
         attach_remote,
     ):  # no boot-only variant is left: the one pass reaches every engine, remote ones included
         captured["factory"] = gateway_factory
         captured["attach_remote"] = attach_remote
-        captured["recoverable_handles"] = set(recoverable_handles)
+        captured["owner_wait_custody"] = owner_wait_custody
         captured["replay_pending"] = replay_pending
         captured["observe_pending"] = observe_pending
         return []
@@ -506,7 +506,7 @@ def test_supervisor_sweep_wiring_passes_a_zero_wait_factory(monkeypatch):
     monkeypatch.setattr(daemon_mod, "ensure_owned_gateway", fake_ensure)
     server_mod._reconcile_delegated_runs(set())
     assert "factory" in captured, "the sweep never reached the reconciler"
-    assert captured["recoverable_handles"] == set()
+    assert callable(captured["owner_wait_custody"])
     with pytest.raises(ClaudexorUnavailable):
         captured["factory"]()
     assert ensure_calls == [0]  # the sweep's posture: skip until the next tick

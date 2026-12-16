@@ -140,14 +140,15 @@ def test_update_readiness_spends_its_remaining_budget_on_the_lifecycle_lock(tmp_
     assert not real_lock._is_owned() and not worker_chat_lane._PROOF_HOLD[0]
 
 
-def test_an_empty_boot_pool_does_not_refuse_recovery(tmp_path, monkeypatch):
+def test_an_empty_boot_pool_cannot_prove_resolver_readiness(tmp_path, monkeypatch):
     from supervisor import update_candidate, worker_chat_lane
 
     system = _system(tmp_path, monkeypatch)
     _assisted(system, monkeypatch)
+    monkeypatch.setattr(worker_chat_lane, "_PROOF_HOLD", [""])
     assert not system.workers.WORKERS
-    assert update_candidate._boot_resolver_ready(0.1)
-    assert worker_chat_lane.marker_window_closed()  # nothing to warm, but a later replacement still waits
+    assert not update_candidate._boot_resolver_ready(0.1)
+    assert not worker_chat_lane._PROOF_HOLD[0]
 
 
 @pytest.mark.parametrize("staged", [True, False])

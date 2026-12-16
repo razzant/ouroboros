@@ -441,6 +441,11 @@ def _commit_launch(queue, candidate, unsubmitted=None):
     from supervisor import schedule_occurrence as occurrences
     from supervisor.task_admission import commit_dispatch_marks, project_dispatch_projection
 
+    if candidate.get("_owner_wait_resume"):
+        from ouroboros.delegate_restart_records import receiver_revoked
+
+        if receiver_revoked():
+            return False  # an inline Restore displaced the boot that admitted this queued owner wait
     task_id = str(candidate.get("id") or "")
     witness = _unsent(candidate)
     if witness is None:

@@ -864,7 +864,7 @@ def test_each_lifespan_of_an_imported_host_takes_its_last_pass_and_hands_its_soc
     monkeypatch.setattr(srv.app.app.state, "drive_root", drive_root)
     monkeypatch.setattr(srv.app.app.state, "repo_dir", tmp_path / "repo")
     _patch_lifespan_for_drive_root_test(monkeypatch, srv, {}, request)
-    monkeypatch.setattr(srv, "_boot_managed_update_tasks", lambda: None)
+    monkeypatch.setattr(srv, "_boot_managed_update_tasks", lambda *_: None)
     monkeypatch.setattr("ouroboros.config.get_skills_repo_path", lambda: "")
     monkeypatch.setattr("supervisor.workers.kill_workers", lambda **_kw: None)
     grace_end = time.monotonic() + 60

@@ -16,7 +16,8 @@ const CAVEAT_GLYPH = fluentIcon('warning', 16, 'filled');
 const STAGE_GLYPH = fluentIcon('arrow-sync', 16, 'filled');
 const RESTART_GLYPH = fluentIcon('arrow-clockwise', 16, 'regular');
 const UNRESOLVED_GLYPH = fluentIcon('alert', 16, 'filled');
-import { updateVerdict } from '../modules/updates.js';
+import { lastObservedAttempt, restartStatusCanSettle, updateVerdict } from '../modules/updates.js';
+import { afterChannelSave, heldStatusOutranks, UPDATE_QUEUE_WAIT } from '../modules/update_status.js';
 import { checkFailure } from '../modules/update_letter_view.js';
 import { apiClient } from '../modules/api_client.js';
 
@@ -615,6 +616,196 @@ test('one reading of the bound transaction serves the panel verdict and the atte
             }
         }
     }
+});
+
+test('a restarted update waiting for the queue offers no second Restart on the panel or attempt', () => {
+    const boot_waiting = 'saved_queue';
+    for (const result of ['assisted_started', 'restart_required', 'restart_requested']) {
+        const tx = checkedTx('passed');
+        const progress = { ...resolverStart, result, restart_required: result === 'restart_required', current_generation: false };
+        const status = { managed: true, update_tx: tx, update_progress: progress, boot_waiting, boot_deferred: true };
+        assert.equal(restartStatusCanSettle(status), true, 'a reconnected page releases synthetic Restarting');
+        for (const phase of ['', 'restarting', 'restart_required']) {
+            const verdict = updateVerdict(status, phase);
+            assert.equal(verdict.headline, UPDATE_QUEUE_WAIT);
+            assert.notEqual(verdict.action?.id, 'restart');
+        }
+        const attempt = updateAttemptView(progress, tx, { bootWaiting: boot_waiting });
+        assert.deepEqual([attempt.says, attempt.headline, attempt.terminal], ['stage', UPDATE_QUEUE_WAIT, false]);
+        assert.equal(lastObservedAttempt(status).view.headline, UPDATE_QUEUE_WAIT);
+        assert.equal(updateVerdict(afterChannelSave(status)).headline, UPDATE_QUEUE_WAIT);
+        assert.notEqual(updateAttemptView(progress, { ...tx, attempt_id: 'different' }, { bootWaiting: boot_waiting }).headline,
+            UPDATE_QUEUE_WAIT, 'the retained attempt is not bound to this wait');
+        const failed = { ...status, update_progress: unfinished };
+        assert.equal(updateVerdict(failed).tone, 'error');
+        assert.equal(lastObservedAttempt(failed).view.terminal, true, 'unfinished recovery still shows');
+        assert.equal(updateVerdict({ ...status, update_tx: { ...tx, local_work_recovery: true } }).recoveryInstruction, true);
+    }
+});
+
+test('assisted recovery names Settings without a Restart action or a running glyph', async () => {
+    const progress = { ...resolverStart, current_generation: false };
+    const tx = { active: true, phase: 'assisted_resolution', attempt_id: progress.tx_attempt_id };
+    const status = { managed: true, update_tx: tx, update_progress: progress, boot_deferred: true,
+        boot_waiting: 'assisted_provider' };
+    const wait = updateVerdict(status, 'restarting');
+    assert.match(wait.hint, /Set up a model provider in Settings/);
+    assert.doesNotMatch(wait.headline, /being resolved under review/);
+    assert.equal(wait.action, null);
+    assert.equal(restartStatusCanSettle(status), true);
+    assert.equal(updateVerdict({ ...status, update_progress: {} }).headline, wait.headline,
+        'a legacy transaction can report the wait without a retained attempt');
+    assert.notEqual(updateAttemptView(progress, { ...tx, attempt_id: 'different' },
+        { bootWaiting: status.boot_waiting }).headline, wait.headline);
+    await withIndicator(async ({ show, pill }) => {
+        await show(status);
+        assert.match(pill().title, /Set up a model provider in Settings/);
+        assert.equal(pillGlyph(pill()), UNRESOLVED_GLYPH);
+        await show({ ...status, boot_waiting: 'assisted_dispatch' });
+        assert.doesNotMatch(pill().title, /Settings/);
+        assert.match(pill().title, /ready to start tasks/);
+        const active = { ...status, boot_deferred: undefined, boot_waiting: undefined };
+        await show(active);
+        assert.equal(updateVerdict(active).headline, 'A conflicting update is being resolved under review.');
+        assert.equal(pillGlyph(pill()), STAGE_GLYPH);
+    });
+});
+
+test('a held assisted recovery retains the hold but gives the current boot instruction once', async () => {
+    const progress = { ...resolverStart, current_generation: false };
+    const held = { active: true, phase: 'assisted_resolution', attempt_id: progress.tx_attempt_id, assisted_recovery_held: true };
+    const status = { managed: true, update_tx: held, update_progress: progress };
+    assert.equal(updateVerdict(status, 'restarting').hint, RECOVERY_RETRY);
+    assert.equal(updateAttemptView(progress, held, { bootWaiting: 'saved_queue' }).text, '');
+    await withIndicator(async ({ show, pill }) => {
+        for (const [kind, need] of [['assisted_provider', /Set up a model provider in Settings/],
+            ['assisted_dispatch', /ready to start tasks/]]) {
+            const live = { ...status, boot_deferred: true, boot_waiting: kind };
+            const verdict = updateVerdict(live, 'restarting');
+            assert.equal(verdict.headline, 'Update recovery is on hold.');
+            assert.match(verdict.hint, need);
+            assert.doesNotMatch(verdict.hint, /reopen|restart/i);
+            assert.deepEqual([verdict.state, verdict.tone, verdict.action],
+                ['resolving', 'warn', { id: 'check', label: 'Check again' }]);
+            assert.equal(restartStatusCanSettle(live), true);
+            const instruction = `${verdict.headline} ${verdict.hint}`;
+            const seen = lastObservedAttempt(live);
+            assert.equal(seen.guidance, instruction);
+            assert.equal(seen.view.text, '', 'the panel already gives the instruction');
+            assert.match(lastObservedAttempt({ ...live, update_progress: { ...progress, retention_unconfirmed: true } }).view.text,
+                /could not be saved/);
+            await show(live);
+            assert.deepEqual([pill().hidden, pill().textContent, pill().title, pillGlyph(pill())],
+                [false, 'Unfinished', instruction, UNRESOLVED_GLYPH]);
+            const foreign = { ...held, attempt_id: 'other' };
+            const attempt = updateAttemptView(progress, foreign, { bootWaiting: kind });
+            assert.deepEqual([attempt.pill, attempt.headline, attempt.text],
+                ['Update not concluded', 'This update has not concluded yet.', '']);
+            await show({ ...live, update_tx: foreign });
+            assert.equal(pill().title, attempt.headline);
+            const local = { ...live, update_tx: { ...held, local_work_recovery: true } };
+            assert.match(updateVerdict(local).hint, /^Quit and reopen/);
+            const refused = { ...live, warnings: ['git_checkout_unverified:proof unavailable'] };
+            assert.equal(updateVerdict(refused).headline, 'Updates are waiting for Git.');
+            assert.equal(updateAttemptView(progress, held, { bootWaiting: kind, checkoutUnverified: true }).text, '');
+        }
+    });
+});
+
+test('a failed rollback keeps its outcome and the bound assisted boot instruction (#5136)', async () => {
+    const tx = boundTx('assisted_resolution');
+    const status = { managed: true, update_tx: tx, update_progress: unfinished };
+    const headline = updateAttemptView(unfinished, tx).headline;
+    await withIndicator(async ({ show, pill, close }) => {
+        globalThis.window.dispatchEvent = (event) => globalThis.window.emit(event.type, { detail: event.detail });
+        await show(status);
+        shareLocalRestart({ state: 'restarting', headline: 'Restarting…' }, 'restarting');
+        await settle();
+        assert.equal(pill().textContent, 'Updating…');
+        for (const update_tx of [tx, { ...tx, assisted_recovery_held: true }]) {
+            for (const [boot_waiting, need] of [['assisted_provider', /model provider in Settings/],
+                ['assisted_dispatch', /ready to start tasks/]]) {
+                const live = { ...status, update_tx, boot_deferred: true, boot_waiting };
+                const { hint } = updateVerdict(live, 'restarting');
+                assert.match(hint, need);
+                assert.equal(lastObservedAttempt(live).view.text, '', 'the panel already gives the instruction');
+                await show(live);
+                assert.deepEqual([pill().textContent, pill().title, pill().dataset.tone, pillGlyph(pill()), close().hidden],
+                    ['Failed', `${headline} ${hint}`, 'error', CAVEAT_GLYPH, false]);
+                for (const [record, options] of [[{ ...update_tx, local_work_recovery: true }, {}],
+                    [update_tx, { checkoutUnverified: true }]]) {
+                    assert.equal(updateAttemptView(unfinished, record, { bootWaiting: boot_waiting, ...options }).text, RECOVERY_RETRY);
+                }
+            }
+        }
+        await show({ ...status, update_tx: boundTx('assisted_resolution', 'other'),
+            boot_deferred: true, boot_waiting: 'assisted_provider' });
+        assert.equal(pill().textContent, 'Updating…', 'a foreign wait does not displace the local restart');
+        shareLocalRestart(null, '');
+        await settle();
+        assert.equal(pill().title, headline, 'a foreign wait adds no instruction to the failed attempt');
+    });
+});
+
+// R4-13: a check the page asked for while the update waits keeps the wait's words and says Checking…, never a second press.
+test('a check asked for while the update waits for the queue says Checking… until it settles (#5136)', () => {
+    const tx = checkedTx('passed');
+    const status = { update_tx: tx, boot_waiting: 'saved_queue', boot_deferred: true,
+        update_progress: { ...resolverStart, result: 'restart_requested', current_generation: false } };
+    const checking = updateVerdict(status, 'checking');
+    assert.equal(checking.headline, UPDATE_QUEUE_WAIT, 'the wait keeps its words while the check is out');
+    assert.deepEqual(checking.action, { id: 'check', label: 'Checking…', disabled: true });
+    assert.deepEqual(updateVerdict(status, '').action, { id: 'check', label: 'Check again' }, 'settled: pressable again');
+    const recovering = updateVerdict({ ...status, update_tx: { ...tx, local_work_recovery: true } }, 'checking');
+    assert.equal(recovering.recoveryInstruction, true);
+    assert.deepEqual(recovering.action, { id: 'check', label: 'Checking…', disabled: true });
+});
+
+test('an unsaved Check carries live boot facts; an older check stamp cannot hold their passive replacement', async () => {
+    const stable = { managed: true, available: false, update_channel: 'stable', checked_at: 't9' };
+    const attempt = { update_tx: checkedTx('passed'), update_progress: { ...resolverStart, current_generation: false } };
+    const holding = { ...stable, ...attempt, boot_waiting: 'saved_queue', boot_deferred: true };
+    const older = { ...stable, ...attempt, checked_at: 't2' };
+    assert.equal(heldStatusOutranks(holding, 1, { ...older, boot_waiting: 'saved_queue' }, 2), false,
+        'omitting only boot_deferred is a live change as well');
+    await withIndicator(async ({ parts, pill, show, world }) => {
+        await show(stable);
+        parts().check.click();
+        world.checks[0].resolve({ ...holding, check_ok: true, check_saved: false });
+        await settle();
+        assert.match(pill().title, /waiting for the saved task queue/);
+        await show(older);
+        assert.equal(pill().textContent, 'Restart', 'the same attempt stopped reporting a wait');
+        assert.match(pill().title, /waiting for a restart to finish/);
+        await show({ ...older, boot_waiting: 'saved_queue', boot_deferred: true });
+        assert.match(pill().title, /waiting for the saved task queue/, 'the same attempt can start reporting a wait');
+    });
+});
+
+test('a current checkout refusal outranks the queue wait without reviving a prior Restart', async () => {
+    const tx = checkedTx('passed');
+    const waiting = { managed: true, available: false, update_channel: 'stable', checked_at: 't1',
+        update_tx: tx, update_progress: { ...resolverStart, current_generation: false }, boot_waiting: 'saved_queue', boot_deferred: true };
+    const refusal = { ...waiting, check_ok: false, warnings: ['git_checkout_unverified:proof unavailable'] };
+    await withIndicator(async ({ show, pill, parts }) => {
+        await show(waiting);
+        assert.match(pill().title, /waiting for the saved task queue/);
+        const late = updateReadTicket();
+        await show(refusal);
+        assert.equal(pill().hidden, true);
+        assert.equal(parts().check.hidden, false);
+        globalThis.window.emit('ouro:update-status-read', { detail: { status: waiting, ticket: late, source: 'page' } });
+        assert.equal(pill().hidden, true, 'a stale wait cannot replace the refusal');
+        await show(waiting);
+        assert.match(pill().title, /waiting for the saved task queue/, 'fresh proof restores the wait, not Restart');
+    });
+    const verdict = updateVerdict(refusal, 'checking');
+    assert.equal(verdict.headline, 'Updates are waiting for Git.');
+    assert.deepEqual(verdict.action, { id: 'check', label: 'Checking…', disabled: true });
+    assert.notEqual(lastObservedAttempt(refusal).view.says, 'restart');
+    const assisted = { ...waiting, update_tx: { ...tx, phase: 'assisted_resolution', assisted_recovery_held: true } };
+    assert.equal(updateVerdict(assisted, 'restart_required').headline, 'Update recovery is on hold.');
+    assert.equal(lastObservedAttempt(assisted).view.says, 'unresolved');
 });
 
 // R4 (Astra, rl-20261125T100917-7711b6c1fd40): a reviewed merge records pending_boot_smoke BEFORE its dependency and

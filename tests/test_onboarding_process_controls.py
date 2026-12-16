@@ -217,7 +217,7 @@ def test_onboarding_panic_runs_real_panic_marker_and_exit_99(startup_without_con
     obj = startup_without_consumer
     exits, stops = [], []
     panic_finished = threading.Event()
-    from ouroboros import config, delegate_recovery, install_identity, peer_ssh, peer_ssh_exec, remote_stops, server_control
+    from ouroboros import config, install_identity, peer_ssh, peer_ssh_exec, remote_stops, server_control
     from ouroboros.startup_historical_audit import audit
     from tests.launcher_network_guard import deny_real_network
 
@@ -251,8 +251,8 @@ def test_onboarding_panic_runs_real_panic_marker_and_exit_99(startup_without_con
 
     monkeypatch.setattr(install_identity, 'require_owned_root', observe_ownership)
     monkeypatch.setattr(remote_stops, 'close_forwards', observe_root_call(forward_closes, remote_stops.close_forwards))
-    monkeypatch.setattr(delegate_recovery, 'remote_engines_named',
-                        observe_root_call(remote_checks, delegate_recovery.remote_engines_named))
+    monkeypatch.setattr(remote_stops, 'remote_configured',
+                        observe_root_call(remote_checks, remote_stops.remote_configured))
     monkeypatch.setattr(remote_stops, 'panic_stop_work', deny_remote_dispatch)
     # The deployment policy and in-process SSH handles are not scoped by DATA_DIR.
     monkeypatch.setattr('ouroboros.execution_domain.panic_scope', lambda: False)
