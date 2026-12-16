@@ -497,6 +497,150 @@ def test_backslash_recovery_published_through_disposition_and_drive_retirement(t
         assert reader.get_bytes(f"/api/tasks/child/artifacts/{recovery}") == literal
 
 
+@pytest.mark.skipif(os.name == "nt", reason="literal backslash is a POSIX filename")
+@pytest.mark.parametrize("case", [
+    "exact", "disjoint", "alias", "distinct", "hardlink", "unverifiable", "regular_parent",
+    "restored_alias", "ambiguous_disjoint", "ambiguous_overlap", "legacy_restored_alias", "legacy_ambiguous_disjoint",
+])
+def test_native_saved_recovery_path_cannot_also_be_applied(tmp_path, monkeypatch, case):
+    import json
+
+    from ouroboros import headless
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.delegate_custody_current import marks
+    from ouroboros.task_results import write_task_result
+    from ouroboros.task_status import load_effective_task_result
+    from ouroboros.tools.join_ledger import _current_child_result_disposition
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.subagent_integration import _integrate_subagent_patch
+    from tests._task_file_http import task_file_client, use_cli_http
+    from tests._workspace_git import (
+        RECOVERY_BYTES, RECOVERY_LITERAL, RECOVERY_READER_REFUSALS, prepare_recovery_reader_target,
+        recovery_reader_target, recovery_target_state, restore_recovery_at_git_lock, saved_recovery_capture,
+    )
+
+    legacy = case.startswith("legacy_")
+    case = case.removeprefix("legacy_")
+    code_only = case == "ambiguous_disjoint"
+    drive = tmp_path / "data"
+    drive.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(drive))
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    target, indexed = recovery_reader_target(tmp_path / "target", case)
+    source = tmp_path / "child"
+    git(tmp_path, "clone", "-q", str(target), str(source))
+    base = git(source, "rev-parse", "HEAD").decode().strip()
+    binding = None if legacy else {
+        "source_root": str(target), "baseline_sha": base, "target_head": base, "source_index_clean": True,
+    }
+    task = {
+        "id": "child", "parent_task_id": "parent", "root_task_id": "parent",
+        "delegation_role": "subagent", "workspace_root": str(source),
+        "workspace_mode": "self_worktree", **({"metadata": {"workspace_copy": binding}} if binding else {}),
+        "task_constraint": {"mode": "acting_subagent", "surface": "self_worktree",
+                            "write_root": str(source), "base_sha": base},
+    }
+    write_task_result(drive, "parent", "running")
+    with monkeypatch.context() as old_writer:
+        old_writer.setattr(headless, "write_workspace_patch_artifacts",
+                           lambda root, folder, **_: saved_recovery_capture(
+                               root, folder, overlap=not code_only and case not in {"disjoint", "unverifiable", "regular_parent"},
+                               workspace_copy=binding, indexed=indexed, regular_parent=case == "regular_parent",
+                               code_only=code_only))
+        folder, manifest = publish_capture(drive, task)
+    if case == "regular_parent":
+        assert manifest["untracked_excluded"][0]["path"] == r"out/a\b"
+    recovery = manifest["untracked_excluded"][0]["unapplied_postimage"]["name"]
+    prepare_recovery_reader_target(target, indexed, case, monkeypatch)
+    refusal = RECOVERY_READER_REFUSALS.get(case)
+    git(target, "apply", "--check", "--index", str(folder / "workspace.patch"))
+    before = recovery_target_state(target)
+    ctx = ToolContext(repo_dir=target, drive_root=drive, task_id="parent")
+    verdict = task_artifact_dir_path(drive, "parent") / "subagent_patch_verdict_child.json"
+    if case == "restored_alias":
+        parked = restore_recovery_at_git_lock(target, indexed, monkeypatch)
+    text = _integrate_subagent_patch(ctx, task_id="child")
+    if case == "restored_alias":
+        assert not parked.exists(), "the preimage was restored at the real target Git lock"
+    if refusal:
+        assert refusal in text and "workspace.patch" in text and "workspace_patch.json" in text, text
+        assert ("injected target directory listing failure" if case == "unverifiable" else repr(indexed)) in text
+        assert recovery_target_state(target) == before
+        assert not verdict.exists() and not marks(drive, "parent").get("patch_verdicts")
+        assert not _current_child_result_disposition(load_effective_task_result(drive, "child"))
+        rejected = _integrate_subagent_patch(ctx, task_id="child", decision="reject")
+        assert "Rejected subagent patch" in rejected and recovery in rejected, rejected
+        assert recovery_target_state(target) == before
+        assert json.loads(verdict.read_bytes())["outcome"] == "rejected"
+    else:
+        assert "✅ Integrated" in text and recovery in text, text
+        assert json.loads(verdict.read_bytes())["outcome"] == "applied"
+        assert git(target, "show", ":code.txt") == (target / "code.txt").read_bytes() == b"after\n"
+        if code_only:
+            assert git(target, "diff", "--cached", "--name-only", "-z") == b"code.txt\0"
+            assert git(target, "show", f":{indexed}") == before[0][indexed]
+            assert (target / "backup.bin").samefile(target / indexed)
+        else:
+            assert git(target, "show", ":same/path") == (target / "same/path").read_bytes() == b"portable\n"
+        if not code_only and indexed == RECOVERY_LITERAL:
+            assert git(target, "show", f":{RECOVERY_LITERAL}") == before[0][RECOVERY_LITERAL]
+        elif not code_only:
+            assert not (target / indexed).exists()
+            assert indexed.encode() not in git(target, "ls-files", "-z").split(b"\0")
+        assert (target / RECOVERY_LITERAL).read_bytes() == before[0][RECOVERY_LITERAL]
+        if case == "regular_parent":
+            assert git(target, "show", ":out") == (target / "out").read_bytes() == before[0]["out"] == b"owner file\n"
+
+    assert _current_child_result_disposition(load_effective_task_result(drive, "child")) == (
+        "irrelevant" if refusal else "integrated"
+    )
+    with task_file_client(drive) as http:
+        reader, _ = use_cli_http(monkeypatch, http)
+        assert reader.get_bytes(f"/api/tasks/child/artifacts/{recovery}") == RECOVERY_BYTES
+
+
+@pytest.mark.skipif(os.name == "nt", reason="exercises POSIX confined descent")
+def test_recovery_overlap_does_not_descend_through_a_symlink(tmp_path):
+    from ouroboros.workspace_patch_rules import recovery_overlaps
+
+    root, sibling = tmp_path / "target", tmp_path / "sibling"
+    root.mkdir()
+    sibling.mkdir()
+    (root / "kept").write_bytes(b"target")
+    (sibling / "kept").write_bytes(b"sibling")
+    (root / "linked").symlink_to(sibling, target_is_directory=True)
+    with pytest.raises(OSError):
+        recovery_overlaps(root, ["kept"], ["linked/kept"])
+    (root / "linked-file").symlink_to(sibling / "kept")
+    with pytest.raises(OSError):
+        recovery_overlaps(root, ["kept"], ["linked-file/kept"])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="exercises POSIX confined descent")
+def test_recovery_overlap_leaves_file_to_directory_change_to_git(tmp_path):
+    from ouroboros.workspace_patch_rules import recovery_overlaps
+
+    (tmp_path / "x").write_bytes(b"tracked preimage\n")
+    assert recovery_overlaps(tmp_path, ["kept"], ["x", "x/y"]) == set()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="literal backslash is a POSIX filename")
+def test_recovery_overlap_does_not_guess_an_alias_for_absent_names(tmp_path):
+    from ouroboros.tools.patch_staging import index_entries
+    from ouroboros.workspace_patch_rules import recovery_overlaps
+    from tests._workspace_git import seeded_repository
+
+    root = seeded_repository(tmp_path / "target", {"code.txt": b"before\n"})
+    recovery, candidate = r"same\path", r"Same\path"
+    for name in (recovery, candidate):
+        with pytest.raises(FileNotFoundError):
+            (root / name).lstat()
+    assert index_entries(root, [recovery, candidate]) == {}
+    before = (root / ".git" / "index").read_bytes()
+    assert recovery_overlaps(root, [recovery], [candidate]) == set()
+    assert (root / ".git" / "index").read_bytes() == before
+
+
 @pytest.mark.parametrize("parent_state", ["running", "missing", "unreadable"])
 def test_captured_patch_does_not_release_drive_until_its_real_parent_ends(tmp_path, monkeypatch, parent_state):
     from ouroboros.task_custody import settle_child_drive

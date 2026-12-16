@@ -1246,7 +1246,8 @@ def _apply_to_parent_repo(ctx: ToolContext, child_task_id: str, *, reason: str, 
             f"⚠️ INTEGRATE_PATCH_UNREADABLE: cannot parse {child_task_id} workspace.patch for the "
             f"protected-path check (git apply --numstat failed): {parse_error[:300]}"
         )
-    touched = sorted(patch_touched | {row["path"] for row in file_rows})
+    all_touched = patch_touched | {row["path"] for row in file_rows}
+    touched = sorted(all_touched)
     target_is_body = source_is_system_repo(target, system_repo_dir_for(ctx)) if child_copy else _target_is_system_repo(ctx)
     protected = protected_paths_in(touched) if target_is_body else []
     if protected:
@@ -1271,7 +1272,8 @@ def _apply_to_parent_repo(ctx: ToolContext, child_task_id: str, *, reason: str, 
                 ctx, target, patch_path, touched, child_copy["baseline_sha"],
                 file_changes=file_rows, file_baseline=child_copy.get("file_baseline", {}),
                 three_way=bool(child_copy.get("source_index_clean") and child_copy.get("target_head") == child_copy["baseline_sha"]),
-                admission_check=lambda: copy_apply_refusal(ctx, target, touched))
+                admission_check=lambda: copy_apply_refusal(ctx, target, touched),
+                locked_preflight=lambda: recovery_path_apply_refusal(target, manifest, all_touched))
         except (OSError, ValueError, KeyError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
             outcome = {"uncertain": True, "staging_failure": f"{type(exc).__name__}: {exc}"}
         if outcome.get("lock_error"):  # a busy target is no conflict (06.11): nothing applied, no verdict, result kept
@@ -1284,6 +1286,8 @@ def _apply_to_parent_repo(ctx: ToolContext, child_task_id: str, *, reason: str, 
         except Exception as exc:
             return f"⚠️ INTEGRATE_NOT_STARTED: {child_task_id} into {target}: the target is busy ({type(exc).__name__}: {exc}). Retry later."
         try:
+            if refusal := recovery_path_apply_refusal(target, manifest, all_touched):
+                return refusal
             # Match --index semantics for file results too: never replace a parent's
             # staged preimage merely because its working copy matches the child base.
             index_tree = subprocess.run(
@@ -1302,6 +1306,8 @@ def _apply_to_parent_repo(ctx: ToolContext, child_task_id: str, *, reason: str, 
             outcome = {"drift_error": str(exc)}
         finally:
             _release_git_lock(_git_lock)
+    if refusal := outcome.get("preflight_refusal"):
+        return refusal
     proc, unindexed = outcome.get("proc"), outcome.get("unindexed") or []
     failure = apply_failure_detail(outcome)
     reached, reverted = outcome.get("transfer_reached") is True, outcome.get("reverted", False)
@@ -1442,7 +1448,7 @@ def _compare_subagent_patches(ctx: ToolContext, task_ids: Any = None) -> str:
 
 
 from ouroboros.workspace_patch_rules import (  # noqa: E402 — patch-rule SSOT
-    declared_capture_paths, format_patch_exclusions as _format_patch_exclusions,
+    declared_capture_paths, format_patch_exclusions as _format_patch_exclusions, recovery_path_apply_refusal,
 )
 
 
