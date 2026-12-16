@@ -3,6 +3,9 @@ from ouroboros.memory_view_job import canonical_view
 import dataclasses
 import json
 import random
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +16,25 @@ from ouroboros.section_floor import HostSection
 from ouroboros.context_timing import measured_sections, section_spans
 from ouroboros.context_view_facts import memory_facts
 from tests import _memory_scale_fixture as scale, _memory_view_synthetic as syn
+
+
+def test_cold_reply_protection_does_not_load_the_context_floor(tmp_path):
+    """Capture can protect replies in a fresh worker without loading section pricing or the reference books."""
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from ouroboros.memory_forms import mark_reply_protection
+
+rows = [{"kind": "ouroboros", "pos": 1, "address": "row:reply"}]
+mark_reply_protection(rows, {})
+assert rows[0]["protected_reply"]
+loaded = {"ouroboros.section_floor", "ouroboros.context_layout", "ouroboros.reference_books"} & sys.modules.keys()
+assert not loaded, sorted(loaded)
+"""
+    checkout = Path(__file__).resolve().parents[1]
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", script, str(checkout)], cwd=tmp_path,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("groups", [100, 1000])

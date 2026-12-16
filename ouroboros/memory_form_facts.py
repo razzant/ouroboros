@@ -9,7 +9,6 @@ from ouroboros.memory_view_work import (works, folded_work_rows, task_line, task
                                         snapshot_works, work_folds, work_line)
 from ouroboros.memory_view_conversation_forms import folds
 from ouroboros.memory_view_parts import StoryPrices, story_record_form, story_record_lines
-from ouroboros.section_floor import tokens_of
 
 
 def _aggregate_source(source, room_id):
@@ -263,6 +262,8 @@ def memory_composition(snapshot, level):
     ``pieces`` supply section boundaries. No inventory of alternative rungs is priced here.
     Escaped characters add; tokens are rounded once per block, never per row.
     """
+    from ouroboros.section_floor import tokens_of
+
     gone, room = dict(level.addressed), snapshot.room or {}
     hidden, _ = folded_work_rows(room, gone)
     work_sources = {rows[-1]["address"]: [row for row in rows if row["address"] in hidden]
@@ -586,6 +587,8 @@ def holding_room(snapshot, level):
 
 def _holding_room(snapshot, level):
     """Disjoint source kinds; untold remote words retain their whole-text price under every form."""
+    from ouroboros.section_floor import tokens_of
+
     gone = {step: set(ids) for step, ids in level.addressed}
     totals, ready, without_lead, counts = {}, {}, {}, {}
     def price(text):
@@ -602,7 +605,7 @@ def _holding_room(snapshot, level):
             unit[2][label] = None
     def held(key, make):  # a source's tokens in one form, priced once per snapshot (``_kept``)
         return _kept(snapshot, ("holding", *key), lambda: price(make()))
-    seen = _hold_story(snapshot, gone, hold, held)
+    seen = _hold_story(snapshot, gone, hold, held, tokens_of)
     room, listed = snapshot.room or {}, snapshot_works(snapshot)
     own_reader, own_label = _rows_reader(room.get("room_id"), room.get("lane1", ())), room.get("label", "this room")
     for entry in [*room.get("legacy", ()), *room.get("under_parts", ())]:
@@ -676,7 +679,7 @@ def _holding_room(snapshot, level):
             "largest": units}
 
 
-def _hold_story(snapshot, gone, hold, held):
+def _hold_story(snapshot, gone, hold, held, tokens_of):
     """Receipt groups omit their framing and round once per unit, independently of the story block's price."""
     prices = StoryPrices(snapshot, mv.json_chars)
     pages = [e for e in snapshot.story if not e.get("told_by") and e.get("kind") != "legacy"]
@@ -727,7 +730,7 @@ def _rows_reader(room_id, rows=(), *, bounds=None):
     return f"{reader}, from='{bounds[0]}', to='{bounds[1]}')" if bounds else reader + ")"
 
 
-def _holding_pieces(entries, kind, pieces, label):
+def _holding_pieces(entries, kind, pieces, label, tokens_of):
     """Price escaped lengths as one joined form, including newlines and rounding, while naming its source readers.
 
     A shared count or gist can cover several rooms. Its existing price is divided
@@ -749,7 +752,7 @@ def _holding_pieces(entries, kind, pieces, label):
             used = share
 
 
-def _holding_unread(snapshot, words):
+def _holding_unread(snapshot, words, tokens_of):
     """Unread rows cost their joined text, rounded once; one newly addressed row never re-escapes the others."""
     padded = sum(_kept(snapshot, ("holding unread row", id(word)), lambda: mv.json_chars(word["line"]) + 2) for word in words)
     return tokens_of(max(0, padded - 2))
@@ -757,6 +760,8 @@ def _holding_unread(snapshot, words):
 
 def _hold_conversations(snapshot, gone, hold, price, counts):
     from ouroboros import memory_view_conversation_forms as conv
+    from ouroboros.section_floor import tokens_of
+
     index = conv.source_index(snapshot)
     cache = snapshot.__dict__.setdefault("_holding_conversations", {})
     for group in snapshot.conversations:
@@ -783,7 +788,7 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
                         size = (_kept(snapshot, ("holding whole rows", group["key"], room_id, source_kind), joined_chars)
                                 if render is None and include is None else joined_chars())
                         pieces.append((size, [(_rows_reader(room_id, kept), 1)]))
-                _holding_pieces(entries, kind, pieces, group["label"])
+                _holding_pieces(entries, kind, pieces, group["label"], tokens_of)
             rows("untold in other conversations", "untold")
             if not form:
                 rows("replies of completed works", "told", lambda w: w["line"], lambda w: w["id"] not in words)
@@ -813,7 +818,7 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
                     elif not form:
                         whole = [w for w in unread if w["id"] not in words]
                         folded = [w for w in unread if w["id"] in words]
-                        add("unread words in other conversations", _holding_unread(snapshot, whole),
+                        add("unread words in other conversations", _holding_unread(snapshot, whole, tokens_of),
                             _rows_reader(remote["room_id"], whole))
                         if folded:
                             add("unread host facts", price(conv._unread_line(folded)), _rows_reader(remote["room_id"], folded))
@@ -827,7 +832,7 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
                             len(data["rooms"][r["room_id"]]["unread"])) for r in group["rooms"]
                            if r.get("overheard") and data["rooms"][r["room_id"]]["unread"]]
                 if line := conv._overheard_line(group, data):
-                    _holding_pieces(entries, "unread host facts", [(mv.json_chars(line), readers)], group["label"])
+                    _holding_pieces(entries, "unread host facts", [(mv.json_chars(line), readers)], group["label"], tokens_of)
             if form < 4:
                 gists = (data["gists"][-1:] if form == 3 else data["gists"]) if form else conv._visible_gists(group, data, words)
                 lines = conv._gist_lines(group, gists=gists, replies=data["replies"] if form else None)
@@ -839,7 +844,7 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
                     spans = (form and data["reply_rooms"].get(work)) or [(own, gist["address"], gist["address"])]
                     pieces.append((mv.json_chars(line), [(_rows_reader(room, bounds=(first, last)), 1)
                                                         for room, first, last in spans]))
-                _holding_pieces(entries, "work gists", pieces, group["label"])
+                _holding_pieces(entries, "work gists", pieces, group["label"], tokens_of)
             if not form:
                 for remote in group["rooms"]:
                     for task in remote["tasks"]:

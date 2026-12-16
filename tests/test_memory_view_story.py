@@ -519,9 +519,11 @@ def test_saved_story_quotes_and_fixes_are_read_in_form_order(quotes, fixes, step
         assert ident in story and "- quote (" not in story
         assert holding_room(snapshot, level)["tokens"]["pages without part"] > 0
         assert mv.story_chars(snapshot, level) == mv.json_chars(story)
-        # The no-quote run may now be cached, but revealing the broken quote must still fail.
-        with pytest.raises(AttributeError, match="has no attribute 'get'"):
-            mv.story_chars(snapshot)
+        # The no-quote run may be cached, but revealing the broken quote must fail on every attempt.
+        for _ in range(2):
+            with pytest.raises(AttributeError, match="has no attribute 'get'"):
+                mv.story_chars(snapshot)
+            assert mv.story_chars(snapshot, level) == mv.json_chars(story)
     else:
         for read in (mv.render_story, mv.story_chars, holding_room):
             with pytest.raises(error, match=match):
@@ -602,6 +604,46 @@ def test_unfolded_pages_price_each_full_record_including_quotes_omitted_by_the_f
     scanned.clear()
     assert mf.unfolded_pages(snapshot) == expected
     assert not scanned
+
+
+def test_story_prices_reuse_two_forms_when_fit_alternates_a_real_f7_quote(monkeypatch):
+    from ouroboros import memory_view_parts as parts
+
+    plain, quoted = syn.placed_pages(2, 100)
+    row = syn.said(0, "human", 'Keep "this".\nЯ сказал: \\')
+    quoted["quotes"] = [{"speaker": "human", "address": row["address"], "text": row["line"]}]
+    snapshot = syn.snapshot(story=[plain, quoted])
+    quote_id, = mv.story_quote_rows(snapshot)
+    full, f7 = mv.FULL_VIEW, mv.FloorLevel((("F7", (quote_id,)),))
+    f7_with_room = mv.FloorLevel((("F7", (quote_id, row["address"])),))
+    third = mv.FloorLevel((("F5", (plain["id"],)),))
+    before = mv.snapshot_json(snapshot)
+    expected = {level: mv.json_chars(mv.render_story(snapshot, level)) for level in (full, f7, third)}
+    assert expected[full] > expected[f7]
+    assert mv.json_chars(mv.render_story(snapshot, f7_with_room)) == expected[f7]
+    other = syn.snapshot(story=[dict(plain, text="A different capture."), quoted])
+    other_expected = mv.json_chars(mv.render_story(other, full))
+    assert other_expected != expected[full]
+
+    walked, runs, page_quotes = [], mv._story_runs, parts.page_quotes
+
+    def walk(view, gone, put):
+        walked.append(gone)
+        return runs(view, gone, put)
+
+    def nonempty_page_quotes(entry, *args, **kwargs):
+        assert entry.get("quotes"), "no quote walk for a plain record"
+        return page_quotes(entry, *args, **kwargs)
+
+    monkeypatch.setattr(mv, "_story_runs", walk)
+    monkeypatch.setattr(parts, "page_quotes", nonempty_page_quotes)
+    for level in (full, f7, full, f7_with_room, full, third, full, f7):
+        assert mv.story_chars(snapshot, level) == expected[f7 if level == f7_with_room else level]
+    # The third form displaced the less recent F7 total, not the just-used full total.
+    assert walked == [{}, {"F7": (quote_id,)}, {"F5": (plain["id"],)}, {"F7": (quote_id,)}]
+    assert mv.snapshot_json(snapshot) == before
+    assert mv.story_chars(other, full) == other_expected
+    assert len(walked) == 5
 
 
 def test_story_measure_matches_rendered_prices_without_reformatting_cold_pages(monkeypatch):

@@ -62,8 +62,9 @@ class StoryPrices:
                    for n, quote in page_quotes(entry, gone, short=short))
 
     def quoted_lines(self, key, make, entry, gone, *, short):
-        piece = ("story run", key)
-        if not short and entry.get("quotes") and piece not in self.pieces:
+        fixed = self.pieces.get(("story run", key))
+        has_quotes = entry.get("quotes")
+        if not short and has_quotes and fixed is None:
             # A full page reads its body, selected quotes, then fixes. Price quotes at that point without
             # including them in the fixed run; each selected quote is formatted and escaped only on a miss.
             quote_chars = 0
@@ -74,7 +75,9 @@ class StoryPrices:
 
             fixed = self.lines(key, lambda: make(gone, quote_sink=take_quotes))
             return fixed + quote_chars
-        return self.lines(key, lambda: make(None)) + self.quotes(entry, gone, short=short)
+        if fixed is None:
+            fixed = self.lines(key, lambda: make(None))
+        return fixed + self.quotes(entry, gone, short=short) if has_quotes else fixed
 
     def put(self, key, make, _kind="framing", sources=(), form="whole", *, quotes=None):
         if quotes is None:
@@ -84,13 +87,18 @@ class StoryPrices:
 
 
 def story_block_chars(snapshot, key, emit, json_chars):
-    """Reuse the most recent exact level across room-only changes without retaining a key for every whole level."""
-    previous, chars = vars(snapshot).get("_story_size", (None, 0))
-    if previous != key:
-        prices = StoryPrices(snapshot, json_chars)
-        emit(snapshot, dict(key), prices.put)
-        chars = max(0, prices.total - 2)
-        vars(snapshot)["_story_size"] = key, chars
+    """Keep just two exact story totals: a tight fit can alternate its level and the owner-word probe."""
+    state = vars(snapshot)
+    recent = state.get("_story_size", ())
+    for index, (priced, chars) in enumerate(recent):
+        if priced == key:
+            if index:
+                state["_story_size"] = recent[::-1]
+            return chars
+    prices = StoryPrices(snapshot, json_chars)
+    emit(snapshot, dict(key), prices.put)
+    chars = max(0, prices.total - 2)
+    state["_story_size"] = ((key, chars), *recent[:1])
     return chars
 
 
