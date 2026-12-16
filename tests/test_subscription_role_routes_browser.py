@@ -32,13 +32,27 @@ def api_lane(ui, provider="openrouter"):
 
 @pytest.fixture
 def role_ui(subscription_ui):
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ROLE_OPTION_KEYS
+
     ui = subscription_ui
+    settings = ui["settings"]
+    meta = settings["_meta"]
+    # This fixture serves saved maps except for the retained tier's launch inputs.
+    tiers = MODEL_PROCESSING_PREFERENCES_KEY
+    settings.update(USE_LOCAL_LIGHT=False, USE_LOCAL_FALLBACK=False)
+    for key in ("OUROBOROS_MODEL_LIGHT", "USE_LOCAL_LIGHT", "OUROBOROS_MODEL_FALLBACKS", "USE_LOCAL_FALLBACK"):
+        meta["tokens"][key] = f"fixture-{key.lower()}"
 
     def settings_route(route):
         if route.request.method == "POST":
             payload = route.request.post_data_json
-            ui["posts"].append(("/api/settings", payload))
-            fields = {key: value for key, value in payload.items() if key != 'if_unchanged'}
+            path = urlparse(route.request.url).path
+            role = payload.get("role_options")
+            if path == "/api/owner/safety-model" and not role:
+                return route.fallback()
+            ui["posts"].append((path, payload))
+            fields = dict(payload["settings"]) if path == "/api/owner/safety-model" else {
+                key: value for key, value in payload.items() if key not in ("if_unchanged", "role_options")}
             result = {"status": "saved", "saved": True, "restart_required": False}
             search = ('OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL')
             if any(key in fields for key in search):
@@ -50,12 +64,25 @@ def role_ui(subscription_ui):
                 for key in fields.keys() & set(search):
                     tokens[key] += '-next'
                     result['changes'][key] = {'old': ui['settings'].get(key), 'new': fields[key], 'token': tokens[key]}
-            ui["settings"].update(fields)
+            if role:
+                for key in fields.keys() & set(MODEL_ROLE_OPTION_KEYS):
+                    assert list(fields[key]) == [role]
+                    fields[key] = {**settings.get(key, {}), **fields[key]}
+                    if key == tiers and (retained := meta.get("retained_tier")):
+                        retained.update(launch=fields[key], chosen=sorted({*retained.get("chosen", []), role}))
+                    meta["tokens"][key] += "-next"
+                    result.setdefault("changes", {})[key] = {"withheld": "structure", "token": meta["tokens"][key]}
+            settings.update(fields)
         else:
-            result = ui["settings"]
+            saved = {key: list(settings[key]) for key in MODEL_ROLE_OPTION_KEYS if key in settings}
+            if retained := meta.get("retained_tier"):
+                saved[tiers] = retained.get("chosen", [])
+            meta["role_options_saved"] = saved
+            result = settings
         route.fulfill(content_type="application/json", body=json.dumps(result))
 
     ui["page"].route("**/api/settings", settings_route)
+    ui["page"].route("**/api/owner/safety-model", settings_route)
     ui["page"].route("**/api/owner/runtime-mode", lambda route: route.fulfill(
         content_type="application/json", body=json.dumps({"ok": True, "saved": True,
             "runtime_mode": "advanced", "restart_required": False})))
