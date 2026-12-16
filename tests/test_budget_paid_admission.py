@@ -983,6 +983,7 @@ def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(da
         monkeypatch.setattr(pricing, name, {})
     monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *_a, **_k: {"openai/gpt-test": (1.0, 0.1, None, 4.0)})
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", data_root)
+    monkeypatch.setattr("supervisor.queue_snapshot.saved_queue_ready", lambda: True)  # isolate money admission
     (data_root / "logs").mkdir(exist_ok=True)
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
     monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: (_ for _ in ()).throw(Admitted()))
@@ -1111,6 +1112,7 @@ def test_the_update_door_keeps_unreadable_money_a_spent_budget_and_a_bad_roster_
         pass
 
     _at_the_update_door(data_root, monkeypatch)
+    monkeypatch.setattr("supervisor.queue_snapshot.saved_queue_ready", lambda: True)  # isolate money admission
     route = ({"kind": "agent_session", "target_id": "off", "credential_profile_id": "p"} if case == "roster" else
              {"kind": "api_model", "target_id": "vendor/paid-model" if case == "paid" else "vendor/free-model"})
     monkeypatch.setenv("OUROBOROS_SUBAGENTS", json.dumps({"enabled": True, "items": [

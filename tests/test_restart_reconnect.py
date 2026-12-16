@@ -292,9 +292,16 @@ def test_auto_resume_skips_owner_restart_no_resume_flag(tmp_path, monkeypatch):
     monkeypatch.setattr(workers, "load_state", fail_load_state)
     workers.auto_resume_after_restart()
 
-    assert snapshot.is_file(), "the Restart holds were not published"
     assert not flag.exists()
     assert compat_flag.read_bytes() == b""  # the old byte's file, emptied in place
+    from ouroboros import delegate_recovery
+
+    door = delegate_recovery.pending_owner_restart(tmp_path)
+    assert door and not snapshot.exists(), "no restore here held the door it translated: it stays (#5136)"
+    delegate_recovery.owner_restart_held(tmp_path, door)  # the next start's restore holds its work by it
+    workers.auto_resume_after_restart()
+    assert snapshot.is_file(), "the Restart holds were not published"
+    assert not delegate_recovery.pending_owner_restart(tmp_path)
 
 
 def test_owner_restart_proceeds_when_worker_shutdown_fails(tmp_path, monkeypatch, owner_restart_generation):  # noqa: F811 - pytest fixture

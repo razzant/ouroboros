@@ -155,7 +155,7 @@ def acknowledge(case, monkeypatch, transport, parent=None, binding=None):
             case.root, supervisor_pid=os.getpid(), exit_code=42,
         )
         return
-    # The production restore predicate consumes this one-shot token.
+    # A direct successor takes this token at the pre-serve entrance, before queue restore.
     monkeypatch.setenv(delegate_recovery.PLANNED_RESTART_TRANSACTION_ENV, case.transaction_id)
     monkeypatch.setattr(delegate_recovery, "IS_WINDOWS", transport == "windows_spawn")
     if transport == "windows_spawn":
@@ -189,6 +189,7 @@ def windows_successor(monkeypatch, root, transaction_id, parent=None, binding=No
 
 
 def restore_stale_snapshot(case):
+    delegate_recovery.receive_restart_return(case.root)
     snapshot = json.loads(queue.QUEUE_SNAPSHOT_PATH.read_text())
     snapshot["ts"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)).isoformat()
     atomic_write_json(queue.QUEUE_SNAPSHOT_PATH, snapshot)

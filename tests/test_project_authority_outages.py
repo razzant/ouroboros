@@ -1053,6 +1053,7 @@ def test_assisted_apply_reports_started_only_for_an_admitted_resolver(pool, monk
     monkeypatch.setattr(update_merge, "materialize_assisted_merge_live", lambda *_a: (True, "ok", "m0tree"))
     monkeypatch.setattr(update_merge, "rollback_managed_update", record_rollback)
     monkeypatch.setattr(worker_chat_lane, "preload_owner_control_path", lambda: [])
+    monkeypatch.setattr("supervisor.queue_snapshot.saved_queue_ready", lambda: True)  # isolate resolver admission
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
     # Mirror the serving lifespan: this process requires a fresh resolver proof.
     monkeypatch.setattr(update_merge, "_unrecorded_assisted_hold", None)

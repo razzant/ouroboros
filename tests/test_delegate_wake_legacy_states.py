@@ -1,7 +1,7 @@
 """Wakes saved before a wake carried only its loop controls still replay through their legacy readers.
 
 Base 1a0e1e9d saved a spilled wake with an owner mail inside and counted its cut summary as seen; such a saved
-state is delivered by ``unseen_wake_view``, ``delegate_recovery.seen_without_cut_mail`` and the ACK split until
+state is delivered by ``unseen_wake_view``, ``delegate_cut_mail.seen_without_cut_mail`` and the ACK split until
 those readers are removed. A wake published now carries no mail (tests/test_delegate_wake_mail_delivery.py)."""
 import json
 from dataclasses import replace

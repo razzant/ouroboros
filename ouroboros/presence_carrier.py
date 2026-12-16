@@ -247,11 +247,11 @@ def carry_presence_turn(task: dict[str, Any], out_q: Any, repo_dir: Any, drive_r
     """
     from ouroboros.owner_wait import governing_continuation
 
-    if task.get(PRESENCE_RUN_KEY) is None or (
-            governing_continuation(task) and _authorized_continuation(task)
-            and moved_text_turn(drive_root, str(task.get("id") or ""), task.get("metadata"))):
-        return carry_saved_turn(task, out_q, repo_dir, drive_root, owner_wait_callback=owner_wait_callback,
-                                worker_id=worker_id)
+    if task.get(PRESENCE_RUN_KEY) is None or (governing_continuation(task) and _authorized_continuation(task)):
+        carried = carry_saved_turn(task, out_q, repo_dir, drive_root, owner_wait_callback=owner_wait_callback,
+                                   worker_id=worker_id)
+        if carried is not None:
+            return carried
     from dataclasses import replace
 
     from ouroboros.presence_admission import admit_presence_turn
@@ -484,14 +484,48 @@ def moved_text_turn_binding(drive_root: Any, task_id: str, metadata: Any = None)
     if metadata.get("execution_transport") is not None or not isinstance(metadata.get("presence"), Mapping):
         return {}
     from ouroboros.projects_registry import project_binding_for_task
+    from ouroboros.store import StoreError
 
-    binding = project_binding_for_task(Path(drive_root), str(task_id or ""), strict=True)
+    try:
+        binding = project_binding_for_task(Path(drive_root), str(task_id or ""), strict=True)
+    except (OSError, ValueError) as exc:
+        raise StoreError("Presence move binding is unavailable") from exc
     if binding is None:
         return {}
     chat, origin = binding.get("project_chat_id"), binding.get("origin_bound", False)
     if type(chat) is not int or chat <= 0 or type(origin) is not bool:
-        raise ValueError("Presence move binding is unavailable")
+        raise StoreError("Presence move binding is unavailable")
     return {} if origin else binding
+
+
+def _carried_move(task: dict[str, Any], drive_root: Any) -> dict[str, Any] | None:
+    """One addressed placement probe for carry; after a gap the same slot waits, without a lease or agent.
+
+    None hands back to immediate Stop custody without a settlement frame. {} is a positive refusal of the move.
+    Neither the queued project id nor the earlier boot read can substitute for this read.
+    """
+    from ouroboros.store import StoreError, acquisition_budget
+
+    task_id = str(task.get("id") or "")
+    root = task.get("budget_drive_root") or drive_root
+    with acquisition_budget(0):
+        try:
+            return moved_text_turn_binding(root, task_id, task.get("metadata"))
+        except StoreError as exc:
+            log.warning("Saved Presence %s awaits its Project binding: %s", task_id, exc)
+    from ouroboros.cancel_intents import immediate_stop
+
+    metadata = task.get("metadata") or {}
+    stop_root = task.get("budget_drive_root") or metadata.get("budget_drive_root") or drive_root
+    while True:
+        try:
+            with acquisition_budget(0):
+                # A grace request can be withdrawn. Leave it to the normal start controls and the reaper.
+                if immediate_stop(stop_root, task_id) is not None:
+                    return None
+                return moved_text_turn_binding(root, task_id, metadata)
+        except StoreError:
+            time.sleep(_HOLD_POLL_SEC)
 
 
 def saves_exact_pause(ctx: Any, rail: str) -> bool:
@@ -663,38 +697,48 @@ def _saved_record(task: Mapping[str, Any]) -> bool:
     return metadata.get("presence_request_waits") is False and isinstance(task.get("task_contract"), Mapping)
 
 
-def adopt_saved_records(rows: Any, drive_root: Any) -> None:
+def adopt_saved_records(rows: Any, drive_root: Any, *, read_for=None, on_gap=None) -> None:
     """Recovery keeps the complete record: a restored moved text turn's row is still the seed its admission wrote, so
     before any gate reads it (its Project's readmission pins the folder from these facts, its start reads the allowance
     and ceiling) it becomes the turn's own built record, or holds typed when none is readable. A row already complete
     may be older than the owner's decision on its durable row (a crash after a release, before the snapshot carrying
-    it): it takes that decision. Other rows stay. Never raises."""
+    it): it takes that decision. Other rows stay. Only the selected restore's reader can ask ``on_gap`` to
+    propagate an unanswered source before the queue has been replaced."""
     from ouroboros.task_results import load_task_result
 
     for task in rows or ():
+        if not (isinstance(task, dict) and task.get("_presence_turn")):
+            continue
+        task_id = str(task.get("id") or "")
+        read = read_for(task_id) if read_for is not None else None
         try:
-            if not (isinstance(task, dict) and task.get("_presence_turn")):
-                continue
             if _saved_record(task):
                 root = Path(task.get("budget_drive_root") or task.get("drive_root") or drive_root)
-                stored = load_task_result(root, str(task.get("id") or "")) or {}
+                stored = (read(load_task_result, root, task_id, strict=True) if read else load_task_result(root, task_id)) or {}
                 if _identity(stored) == _identity(task):
                     lift_allowance(task, kept_allowance_lift(stored))
                     from ouroboros.owner_model import preserve_carrier
                     task.update(preserve_carrier(stored, task))
-            elif moved_text_turn(drive_root, str(task.get("id") or ""), task.get("metadata")):
-                record = park_record(task, drive_root)
+            elif (read(moved_text_turn_binding, drive_root, task_id, task.get("metadata")) if read else
+                  moved_text_turn(drive_root, task_id, task.get("metadata"))):
+                try:
+                    stored = (read(load_task_result, Path(drive_root), task_id, strict=True) or {}) if read else None
+                except (ValueError, TypeError):  # Known malformed result: keep the seed under its existing typed hold.
+                    stored = {}
+                task.update(park_record(task, drive_root, stored=stored))
+                # A typed hold can carry a copy of the seed. Neither it nor a saved turn is a fresh Host admission.
                 for key in (PRESENCE_RUN_KEY, "_conversation_prepare", "_execution_owner", "execution_owner", "worker_id"):
                     task.pop(key, None)
-                task.update(record)
-        except Exception:
+        except Exception as exc:
+            if read is not None and on_gap is not None:
+                on_gap(exc)
             log.warning("Presence turn %s: its saved record was not adopted at restore", task.get("id"), exc_info=True)
 
 
-def park_record(task: Mapping[str, Any], drive_root: Any, carried: Any = None) -> dict[str, Any]:
+def park_record(task: Mapping[str, Any], drive_root: Any, carried: Any = None, *, stored: Any = None) -> dict[str, Any]:
     """The row a Presence turn's park or restart keeps in the queue: its saved record, else (no complete
     record) the row it had under a typed hold that never dispatches, so no seed runs wider than admitted."""
-    record = saved_turn_record(task, drive_root, carried=carried)
+    record = saved_turn_record(task, drive_root, carried=carried, stored=stored)
     if record is not None:
         return record
     from supervisor.events_budget import hold_budget_row
@@ -959,21 +1003,28 @@ def reenter(ctx: Any) -> _SavedCarrier | None:
 
 
 def carry_saved_turn(task: dict[str, Any], out_q: Any, repo_dir: Any, drive_root: Any, *,
-                     owner_wait_callback: Any = None, worker_id: Any = None) -> list:
+                     owner_wait_callback: Any = None, worker_id: Any = None) -> list | None:
     """A moved turn's saved work in the pool worker the queue dispatched it to (an owner's Resume, a restart's
     return): the same factory with no generic owner wait, the review/private-question park through this worker's
     pooled wait, the gate taken at ``reenter``, the turn's own end under its lock (``finish_turn``). Its events
     go back to ``run_worker_task`` (``task_done`` releases the row); a new park answers with one parked
     settlement frame after its hold. A record no owner act or restart authorized (a crash retry, an unmoved turn)
     is refused retained, building no agent, as its lost attempt always was: its ended terminal is published first
-    (``_end_refused_attempt``) and its ``task_done`` ends the work like any task's."""
+    (``_end_refused_attempt``) and its ``task_done`` ends the work like any task's. Only an answered non-move on a
+    row still carrying Host admission facts returns None to let the fresh Host door make its own decision."""
     from ouroboros.presence_continuation import bind_review_wait
     from ouroboros.presence_owner_contact import flush_owner_events
     from ouroboros.presence_runner import _configured_gate, _refused_turn, _stored_turn, finish_turn
 
     root, turn_id = Path(drive_root), str(task.get("id") or "")
-    metadata = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
     identity = _identity(task)
+    moved = {}
+    if task.get(PRESENCE_RUN_KEY) is not None:
+        moved = _carried_move(task, drive_root)
+        if moved is None:
+            return []  # Immediate Stop owns the attempt; a gap never reopens the original input.
+        if not moved:
+            return None
 
     def settle(error: Exception) -> list:
         out_q.put({"type": "presence_turn_settled", "turn_id": turn_id, "task_id": turn_id, "physical_id": turn_id,
@@ -984,7 +1035,12 @@ def carry_saved_turn(task: dict[str, Any], out_q: Any, repo_dir: Any, drive_root
     # this attempt's RUNNING row and slot, never a frame releasing them over a row no producer writes any more.
     stored = _stored_turn(root, turn_id, identity)
     built = task if _saved_record(task) else saved_turn_record(task, root, stored=stored)
-    refused = not (identity and built and _authorized_continuation(task) and moved_text_turn(root, turn_id, metadata))
+    refused = not (identity and built and _authorized_continuation(task))
+    if not refused:
+        moved = moved or _carried_move(task, drive_root)  # a seed's same-stack probe already answered
+        if moved is None:
+            return []  # no model, no fresh input, no terminal over the control that stopped this wait
+        refused = not moved
     if refused and not stored:  # no row to end: the frame alone releases this attempt
         return settle(_refused_turn(root, turn_id, stored, "presence_attempt_outcome_unknown"))
     if refused:

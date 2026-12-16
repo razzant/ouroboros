@@ -487,7 +487,7 @@ def _behind_grantless_door(root, built, task_id, door, *, move=True):
     owner Pause caught while queued, and a start parked before it ran its body."""
     from supervisor import workers
     from supervisor.owner_pause_control import request_owner_pause
-    from supervisor.restart_retention import hold_stopped_queue
+    from supervisor.restart_returns import hold_stopped_queue
 
     row = _saved_record_row(built, task_id, _stored_turn(root, built, task_id, move=move), admitted_dispatch="none")
     if door == "start_never_ran":

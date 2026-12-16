@@ -274,7 +274,7 @@ def test_t1_door_defers_assignment_while_supervisor_not_ready(tmp_path, monkeypa
     monkeypatch.setattr(peer_door, "serve_peer_door", _fake_serve)
     monkeypatch.setattr(server, "BOOT", types.SimpleNamespace(reset=lambda: None, serving=lambda: None, stopping=lambda: None))
     monkeypatch.setattr(server, "admit_data_root", lambda *_: None)
-    monkeypatch.setattr(server.process_scope, "initialize_installation_scope", lambda *_: None)
+    monkeypatch.setattr(server_boot, "prepare_process_scope", lambda *_: None)
     monkeypatch.setattr(server.store_switch, "start", lambda *_a, **_k: None)
     monkeypatch.setattr(server.store_switch, "when_ready", lambda *_a, **_k: None)
     monkeypatch.setattr(server, "bind_body_lifespan", lambda *_a, **_k: (lambda: None))

@@ -6,8 +6,9 @@ import { showToast } from './toast.js';
 import { apiClient, apiFetch } from './api_client.js';
 import { fmt, isEnglish, lookupString } from './i18n.js';
 import {
-    ASSISTED_RECOVERY_TITLE, RECOVERY_RETRY, UPDATE_STAGE_LABELS, afterChannelSave, afterUpdateRows, assistedUpdatePhase, attemptOutcome, attemptTime, dashboardInstallFacts,
-    checkedSince, failureWords, unfinishedRecovery, updateAttemptView, updateReadTicket,
+    ASSISTED_RECOVERY_TITLE, RECOVERY_RETRY, UPDATE_QUEUE_WAIT, UPDATE_STAGE_LABELS, afterChannelSave, afterUpdateRows,
+    assistedBootWait, assistedUpdatePhase, attemptOutcome, attemptTime, dashboardInstallFacts, checkedSince, failureWords,
+    unfinishedRecovery, updateAttemptView, updateReadTicket,
     updateRestartReadiness, updateTarget, applyTitle, verifiedUpdatePlan, relativeAge, progressVerdict,
     bindUpdateRefreshEvents, heldStatusOutranks, newerStamp, sameHead, shareLocalRestart, shareStatusRead, statusReadFailed,
     staleRestartCheckoutRefusal, updateCheckoutUnverified,
@@ -119,29 +120,38 @@ export function channelVerdict(data = {}, phase = '', appVersion = '', checkFail
 
     const warnings = extraWarnings(data);
     const base = { chips, warnings, checkedAgo };
-    // `recoveryInstruction`: this verdict's hint is the quit/reopen instruction, so Last attempt does not repeat one.
+    // A check this page asked for is out: a verdict that keeps its own words still says so, and takes no second press.
+    const check = phase === 'checking' ? { id: 'check', label: 'Checking…', disabled: true } : { id: 'check', label: 'Check again' };
+    // `recoveryInstruction`: this verdict gives the current instruction; Last attempt does not repeat it.
     if (data.update_tx?.active && data.update_tx.local_work_recovery) {
         return { ...base, state: 'resolving', tone: 'warn', recoveryInstruction: true,
             headline: 'Local changes still need recovery confirmation.',
             hint: 'Quit and reopen the desktop app, or restart the server process for a web deployment. '
                 + 'In-app Restart is deferred to preserve the current files. The saved update stash is retained.',
-            action: { id: 'check', label: 'Check again' } };
+            action: check };
     }
     if (updateCheckoutUnverified(data)) {
         return { ...base, state: 'resolving', tone: 'warn', recoveryInstruction: true, codes: warnings, warnings: [],
             headline: 'Updates are waiting for Git.',
             hint: data.update_tx?.active ? RECOVERY_RETRY : 'Check that the installation opens its own Git checkout, then try again.',
-            action: { id: 'check', label: 'Check again' } };
+            action: check };
     }
+    // A prior hold survives until boot can dispatch the resolver. Its live wait says what is needed now.
+    const bootWait = assistedBootWait(data.update_tx, data.boot_waiting);
     if (data.update_tx?.active && data.update_tx.assisted_recovery_held === true) {
         return { ...base, state: 'resolving', tone: 'warn', recoveryInstruction: true, codes: warnings, warnings: [],
-            headline: ASSISTED_RECOVERY_TITLE, hint: RECOVERY_RETRY, action: { id: 'check', label: 'Check again' } };
+            headline: ASSISTED_RECOVERY_TITLE, hint: bootWait?.hint ?? RECOVERY_RETRY, action: check };
     }
     const attempt = data.update_progress;
     const recovery = data.update_tx?.active && (
         ['corrupt', 'gate_blocked', 'marker_cleanup_retry'].includes(data.update_tx.phase)
         || attemptOutcome(attempt) === 'failed' || (!attempt?.active && attempt?.result === 'failed')
     );
+    if (!recovery && updateRestartReadiness(data.update_tx, data.boot_waiting) === 'waiting') {
+        return { ...base, state: 'resolving', tone: 'neutral', headline: UPDATE_QUEUE_WAIT,
+            hint: 'If you need to do anything, Main says what.', action: check };
+    }
+    if (bootWait) return { ...base, ...bootWait, state: 'resolving', tone: 'neutral', recoveryInstruction: true, action: null };
     if (recovery) phase = ''; // Durable recovery always outranks an older progress observation.
     if (!recovery && !['restarting', 'restart_needed', 'restart_required'].includes(phase)) {
         const pendingRequest = ['checking', 'preflighting', 'updating'].includes(phase);
@@ -151,7 +161,7 @@ export function channelVerdict(data = {}, phase = '', appVersion = '', checkFail
     }
 
     if (phase === 'loading') return { ...base, state: 'loading', tone: 'neutral', headline: 'Loading update status…', hint: '', action: null };
-    if (phase === 'checking') return { ...base, state: 'checking', tone: 'neutral', headline: 'Checking the official channel…', hint: '', action: { id: 'check', label: 'Checking…', disabled: true } };
+    if (phase === 'checking') return { ...base, state: 'checking', tone: 'neutral', headline: 'Checking the official channel…', hint: '', action: check };
     if (phase === 'preflighting') return { ...base, state: 'preflighting', tone: 'neutral', headline: 'Preparing the update…', hint: '', action: { id: 'update', label: 'Preparing…', disabled: true } };
     if (phase === 'updating') return { ...base, state: 'updating', tone: 'neutral', headline: 'Applying the update…', hint: '', action: { id: 'update', label: 'Updating…', disabled: true } };
     if (phase === 'restarting') return { ...base, state: 'restarting', tone: 'ok', headline: 'Restarting the server…', hint: 'This page updates itself when the server is back.', action: { id: 'restart', label: 'Restarting…', disabled: true } };
@@ -337,7 +347,8 @@ export function lastObservedAttempt(status) {
     const verdict = channelVerdict(status);
     const held = ['resolving', 'updating', 'restarting', 'restart_needed', 'restart_required'].includes(verdict.state);
     const view = updateAttemptView(status.update_progress, status.update_tx,
-        { showRecoveryInstruction: !verdict.recoveryInstruction });
+        { showRecoveryInstruction: !verdict.recoveryInstruction, bootWaiting: status.boot_waiting,
+            checkoutUnverified: updateCheckoutUnverified(status) });
     return { guidance: held ? [verdict.headline, verdict.hint].filter(Boolean).join(' ') : '',
         view: view && { ...view, restoreTarget: '' }, afterUpdate: status.after_update };
 }
@@ -876,7 +887,8 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     function renderAttempt(verdict) {
         const previous = latestStatus?.lastObservedAttempt;
         const view = previous ? previous.view : updateAttemptView(latestStatus?.update_progress, latestStatus?.update_tx,
-            { showRecoveryInstruction: !verdict.recoveryInstruction });
+            { showRecoveryInstruction: !verdict.recoveryInstruction, bootWaiting: latestStatus?.boot_waiting,
+                checkoutUnverified: updateCheckoutUnverified(latestStatus) });
         const above = !previous && !view?.terminal && ['updating', 'restarting', 'restart_required'].includes(verdict.state);
         attemptSection.hidden = !view || (above && !view.text);
         if (attemptSection.hidden) return;

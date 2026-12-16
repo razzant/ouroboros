@@ -17,9 +17,10 @@ import pytest
 from ouroboros import config, platform_layer, server_control
 from ouroboros import delegate_recovery as dr
 from ouroboros import process_custody as pc
+from ouroboros.delegate_restart_records import active_path
 from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
 from supervisor.events_budget import HOLD_SAVED_WORK, budget_hold_fact
-from supervisor.restart_retention import fresh_return_transaction, prepare_restart_returns
+from supervisor.restart_retention import prepare_restart_returns
 from tests.test_restart_saved_work import _install_queue, _pool_events, _queued, _working_run
 from tests._cases import chosen_rows
 
@@ -109,6 +110,7 @@ def direct_restart(tmp_path, monkeypatch):
         case.env.update(case.child_env)
 
     def restore():
+        dr.receive_restart_return(tmp_path)  # worker restore itself does not spend a transfer token
         queue.restore_pending_from_snapshot()
         return {row["id"]: row for row in workers.PENDING}
 
@@ -140,7 +142,7 @@ def test_direct_spawn_returns_saved_work_and_runnable_queue_once(direct_restart,
             case.parent_birth, case.pid, case.birth)
     else:  # POSIX exec failed: S1's exact custodied spawn
         assert tx["ack_source"] == "direct_spawn_successor" and tx["direct_spawn_successor"] == receipt
-    assert tx["returns_restored_at"] and fresh_return_transaction(case.root) == {}
+    assert tx["returns_restored_at"] and dr.restart_queue_source(case.root) == {}
     assert dr.PLANNED_RESTART_TRANSACTION_ENV not in case.env
     assert case.calls == (["spawn"] if windows else ["exec", "spawn"])
 
@@ -186,7 +188,7 @@ def test_direct_spawn_cannot_return_work_without_its_exact_fresh_receipt(direct_
     elif fault == "unknown-birth":
         case.birth = ""
     elif fault in {"wrong-active", "stale-preparation"}:
-        active = dr._active_restart_transaction_path(case.root)
+        active = active_path(case.root)
         row = json.loads(active.read_text())
         row["transaction_id" if fault == "wrong-active" else "prepared_at"] = "another"
         active.write_text(json.dumps(row))
@@ -250,7 +252,8 @@ def test_early_spawned_successor_waits_for_custody_publication(direct_restart, m
 
     def boot():
         try:
-            observed.append(fresh_return_transaction(case.root))
+            dr.receive_restart_return(case.root)
+            observed.append(dr.restart_queue_source(case.root))
         finally:
             done.set()
 
@@ -331,12 +334,12 @@ def test_acknowledged_spawn_cannot_lend_its_return_to_a_later_process(direct_res
     case.prepare()
     case.transfer()
     case.successor()
-    assert fresh_return_transaction(case.root)["ack_source"] == dr.WINDOWS_PARENT_ACK
+    assert dr.restart_queue_source(case.root)["ack_source"] == dr.WINDOWS_PARENT_ACK
     if fault == "wrong-pid":
         case.current += 1
     elif fault == "recycled-pid":
         case.birth = "later-process"
     else:
-        active = dr._active_restart_transaction_path(case.root)
+        active = active_path(case.root)
         active.write_text(json.dumps({**json.loads(active.read_text()), "prepared_at": "later-restart"}))
     assert all(budget_hold_fact(row)["reason"] == HOLD_SAVED_WORK for row in case.restore().values())
