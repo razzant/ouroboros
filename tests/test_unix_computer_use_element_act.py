@@ -332,6 +332,303 @@ def test_set_value_is_verified_by_readback_and_a_completed_action_survives_a_fai
     assert ax.balanced() and normalizing.balanced() and gone.balanced()
 
 
+def test_a_window_sessions_hook_runs_once_just_before_the_action_with_the_fresh_element_read():
+    order: list = []
+    ax = FakeAX(deck(), windows=["win"], focused="win",
+                perform=lambda el, action: order.append(("perform", el)) or 0)
+
+    def hook(element, seconds_left):
+        order.append(("hook", element["identifier"], (element["x"], element["y"], element["w"], element["h"])))
+        assert 0 < seconds_left <= 3.0
+        return True
+
+    out = native.op_act(200, "press", {"identifier": "toolbar.play"}, ax=ax, front=lambda: app_dict(SAFARI),
+                        settle=lambda _s: None, before_action=hook)
+    assert out["ok"] is True and order == [("hook", "toolbar.play", (10, 10, 40, 20)), ("perform", "play")]
+    refused = native.op_act(200, "press", {"label": "Play"}, ax=ax, front=lambda: app_dict(SAFARI),
+                            settle=lambda _s: None, before_action=hook)
+    assert refused["reason"] == "element_ambiguous" and len(order) == 2, "no hook without an action"
+    assert ax.balanced()
+
+
+def test_a_failing_hook_never_blocks_the_action_and_only_an_explicit_false_withholds_it():
+    def raising(_element, _left):
+        raise RuntimeError("pointer gone")
+
+    ax = FakeAX(deck(), windows=["win"], focused="win")
+    out = native.op_act(200, "set_value", {"role": "TextField", "text": "kept"}, ax=ax, front=lambda: None,
+                        settle=lambda _s: None, before_action=raising)
+    assert out["ok"] is True and ax.sets == [("field", "kept")]
+    for answer in (None, 0, "no"):  # only False withholds
+        out = native.op_act(200, "press", {"identifier": "toolbar.play"}, ax=ax, front=lambda: None,
+                            settle=lambda _s: None, before_action=lambda _e, _l, answer=answer: answer)
+        assert out["dispatched"] is True
+    cancelled = native.op_act(200, "press", {"identifier": "toolbar.play.b"}, ax=ax, front=lambda: None,
+                              settle=lambda _s: None, before_action=lambda _e, _l: False)
+    assert cancelled["reason"] == "cancelled" and cancelled["dispatched"] is False and not marked(cancelled)
+    assert ("play2", "AXPress") not in ax.performed and ax.balanced()
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = 0.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def hooked(ax: FakeAX, do: str, select: dict, hook=None, guard=None, clock=None, cancelled=None) -> dict:
+    """``op_act`` as a window session calls it: a pointer hook (a glide that may let the window change) and/or a guard."""
+    hook = hook or (lambda _element, _left: True)
+    return native.op_act(200, do, select, ax=ax, front=lambda: None, settle=lambda _s: None, before_action=hook,
+                         guard=guard, cancelled=cancelled, **({"now": clock} if clock else {}))
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"title": "Pause"}, "element_changed"),                # redrawn: the same element now says something else
+    ({"pos": (300, 10)}, "element_changed"),                # moved: the pointer reached where it was
+    ({"identifier": "toolbar.pause"}, "element_changed"),
+    ({"unread": ["description"]}, "element_unread"),        # a named attribute now unanswered: the match is unproved
+    ({"unread": ["subrole"]}, "element_changed"),           # an attribute it answered before is now unanswered
+    ({"value": 1.0}, "element_changed"),                    # toggled meanwhile: pressing again would undo that
+    ({"actions": ["AXShowMenu"]}, "action_unsupported"),    # capability is checked again
+    ({"enabled": False}, "element_disabled"),
+])
+def test_a_button_invalidated_during_the_glide_is_never_pressed_nor_retargeted_by_nth(change, reason):
+    nodes = deck()
+    ax = FakeAX(nodes, windows=["win"], focused="win")
+    seen = []
+
+    def glide(element, _left):
+        seen.append(element["identifier"])
+        nodes["play"].update(change)
+        return True
+
+    out = hooked(ax, "press", {"role": "Button", "label": "Play", "nth": 1}, glide)
+    assert seen == ["toolbar.play"] and out["reason"] == reason and out["dispatched"] is False and not marked(out)
+    assert ax.performed == [] and out["note"] == "no action was made", "neither the changed element nor play2 (now nth=1)"
+    assert out["element"]["identifier"] == "toolbar.play" and ax.balanced()
+
+
+def test_an_unchanged_target_is_acted_on_after_the_glide_and_a_changed_sibling_does_not_matter():
+    nodes = deck()
+    ax = FakeAX(nodes, windows=["win"], focused="win")
+
+    def glide(_element, _left):
+        nodes["play2"].update(description="Pause", pos=(500, 500))  # a sibling redrawn meanwhile
+        nodes["field"]["value"] = "typed elsewhere"
+        nodes["play"]["focused"] = True  # focus may move: it is not what the pointer was aimed at
+        return True
+
+    out = hooked(ax, "press", {"identifier": "toolbar.play"}, glide)
+    assert out["ok"] is True and out["action_outcome"] == "completed" and ax.performed == [("play", "AXPress")]
+    written = hooked(ax, "set_value", {"role": "TextField", "text": "new"})
+    assert written["ok"] is True and written["verified"] is True and ax.sets == [("field", "new")]
+    assert ax.balanced()
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"value": "old and what the user typed"}, "element_changed"),
+    ({"value": ""}, "element_changed"),
+    ({"unread": ["value"]}, "element_changed"),
+    ({"settable": False}, "value_not_settable"),
+])
+def test_text_edited_or_unreadable_after_the_glide_is_never_overwritten(change, reason):
+    nodes = deck()
+    ax = FakeAX(nodes, windows=["win"], focused="win")
+    out = hooked(ax, "set_value", {"role": "TextField", "text": "replacement"},
+                 lambda _e, _l: nodes["field"].update(change) or True)
+    assert out["reason"] == reason and out["dispatched"] is False and ax.sets == [] and not marked(out)
+    assert nodes["field"].get("value") == change.get("value", "old"), "the user's edit stands"
+    assert ax.balanced()
+
+
+def test_a_session_writes_only_text_it_could_read_while_an_unhooked_call_keeps_its_rule():
+    nodes = deck()
+    del nodes["field"]["value"]  # no AXValue answered, before and after the glide
+    ax = FakeAX(nodes, windows=["win"], focused="win")
+    out = hooked(ax, "set_value", {"role": "TextField", "text": "x"})
+    assert out["reason"] == "value_unread" and out["dispatched"] is False and ax.sets == []
+    plain = act(ax, "set_value", {"role": "TextField", "text": "x"})
+    assert plain["ok"] is True and ax.sets == [("field", "x")], "without a pointer hook nothing new is asked"
+    assert ax.balanced()
+
+
+@pytest.mark.parametrize("spent_in", ["glide", "reread", "guard"])
+def test_a_deadline_spent_during_the_glide_the_reread_or_the_guard_prevents_dispatch(spent_in):
+    clock = Clock()
+    ax = FakeAX(deck(), windows=["win"], focused="win")
+    multi, reads = ax.multi, []
+
+    def slow_multi(el, names):
+        reads.append(el) if names == native._ELEMENT_ATTRS else None
+        if spent_in == "reread" and names == native._ELEMENT_ATTRS and len(reads) == 2:
+            clock.t += 4.0
+        return multi(el, names)
+
+    def glide(_element, left):
+        assert left == pytest.approx(3.0)
+        clock.t += 4.0 if spent_in == "glide" else 0.0
+        return True
+
+    def guard():
+        clock.t += 4.0 if spent_in == "guard" else 0.0
+        return ""
+
+    ax.multi = slow_multi
+    out = hooked(ax, "press", {"identifier": "toolbar.play"}, glide, guard, clock)
+    assert out["reason"] == "budget_exhausted" and out["dispatched"] is False and ax.performed == [] and not marked(out)
+    assert reads == (["play", "play"] if spent_in == "reread" else ["play"]), "no reread once glide or guard spent the budget"
+    assert ax.balanced()
+
+
+def test_the_guard_precedes_final_element_checks_and_only_an_empty_string_lets_the_action_go():
+    order = []
+    nodes = deck()
+    ax = FakeAX(nodes, windows=["win"], focused="win", perform=lambda el, action: order.append("perform") or 0)
+    multi = ax.multi
+    ax.multi = lambda el, names: (order.append("read") if names == native._ELEMENT_ATTRS else None) or multi(el, names)
+
+    def guard():
+        order.append("guard")
+        return ""
+
+    out = hooked(ax, "press", {"identifier": "toolbar.play"}, lambda _e, _l: order.append("glide") or True, guard)
+    assert out["ok"] is True and order == ["read", "glide", "guard", "read", "read", "perform", "read"]
+    for answer, reason in (("session_ended", "session_ended"), (" ", " "), (None, "guard_failed"), (0, "guard_failed"),
+                           (b"", "guard_failed"), (False, "guard_failed")):
+        refused = hooked(ax, "press", {"identifier": "toolbar.play"}, guard=lambda answer=answer: answer)
+        assert refused["reason"] == reason and refused["dispatched"] is False and not marked(refused), answer
+    raising = native.op_act(200, "set_value", {"role": "TextField", "text": "x"}, ax=ax, front=lambda: None,
+                            settle=lambda _s: None, guard=lambda: (_ for _ in ()).throw(RuntimeError("session lost")))
+    assert raising["reason"] == "guard_failed" and ax.sets == []
+    assert raising["error"] == "the caller's last check failed or answered no string", "a fixed error, never the raise's text"
+    unhooked = native.op_act(200, "press", {"identifier": "toolbar.play"}, ax=ax, front=lambda: None,
+                             settle=lambda _s: None, guard=lambda: "")
+    assert unhooked["ok"] is True and order.count("perform") == 2 and ax.balanced()
+
+
+def test_a_refused_or_cancelled_glide_never_asks_the_guard():
+    asked = []
+    ax = FakeAX(deck(), windows=["win"], focused="win")
+    out = hooked(ax, "press", {"identifier": "toolbar.play"}, lambda _e, _l: False, lambda: asked.append(1) or "")
+    assert out["reason"] == "cancelled" and asked == [] and ax.performed == []
+    out = hooked(ax, "press", {"label": "Stop"}, guard=lambda: asked.append(1) or "")
+    assert out["reason"] == "element_disabled" and asked == [] and ax.balanced()
+
+
+@pytest.mark.parametrize("during", ["settable", "guard"])
+@pytest.mark.parametrize("edit", ["old and what the user typed", None])
+def test_text_typed_while_the_capability_or_the_guard_is_asked_is_never_overwritten(during, edit):
+    nodes = deck()
+    ax = FakeAX(nodes, windows=["win"], focused="win")
+    settable, asked = ax.settable, []
+
+    def type_now() -> None:
+        nodes["field"].update({"value": edit} if edit is not None else {"unread": ["value"]})
+
+    def late_settable(el, name):
+        asked.append("settable")
+        if during == "settable" and asked.count('settable') == 2:  # after the guard and the reread
+            type_now()
+        return settable(el, name)
+
+    def guard():
+        asked.append("guard")
+        if during == "guard":
+            type_now()
+        return ""
+
+    ax.settable = late_settable
+    out = hooked(ax, "set_value", {"role": "TextField", "text": "replacement"}, guard=guard)
+    assert out["reason"] == 'element_changed' and out["dispatched"] is False and ax.sets == [] and not marked(out)
+    assert asked == ["settable", "guard"] + (["settable"] if during == "settable" else [])
+    assert nodes["field"].get("value") == (edit or "old"), "the user's edit stands"
+    assert ax.balanced()
+
+
+@pytest.mark.parametrize(("slow", "asked_before"), [
+    ("reread", ["settable", "guard"]),
+    ("settable", ["settable", "guard", "settable"]),
+    ("last read", ["settable", "guard", "settable"]),
+])
+def test_a_deadline_spent_on_the_reread_the_capability_call_or_the_last_read_writes_nothing(slow, asked_before):
+    clock, asked, reads = Clock(), [], []
+    ax = FakeAX(deck(), windows=["win"], focused="win")
+    multi, settable = ax.multi, ax.settable
+
+    def slow_multi(el, names):
+        if names == native._ELEMENT_ATTRS:
+            reads.append(el)
+            clock.t += 4.0 if (slow, len(reads)) in (("reread", 2), ("last read", 3)) else 0.0
+        return multi(el, names)
+
+    def slow_settable(el, name):
+        asked.append("settable")
+        clock.t += 4.0 if (slow, asked.count('settable')) == ("settable", 2) else 0.0
+        return settable(el, name)
+
+    ax.multi, ax.settable = slow_multi, slow_settable
+    out = hooked(ax, "set_value", {"role": "TextField", "text": "x"}, guard=lambda: asked.append("guard") or "", clock=clock)
+    assert out["reason"] == "budget_exhausted" and out["dispatched"] is False and ax.sets == [] and not marked(out)
+    assert asked == asked_before and ax.balanced()
+    assert len(reads) == (3 if slow == 'last read' else 2)
+
+
+@pytest.mark.parametrize(("first", "then", "ok"), [
+    ([], ["focused"], True),                # focus went unanswered during the glide: not what the pointer aimed at
+    (["focused"], [], True),
+    ([], ["focused", "subrole"], False),    # another attribute going unanswered still refuses
+])
+def test_focus_going_unanswered_during_the_glide_is_not_a_change_of_the_target(first, then, ok):
+    nodes = deck()
+    nodes["field"]["unread"] = first
+    nodes["play"]["unread"] = first
+    ax = FakeAX(nodes, windows=["win"], focused="win")
+
+    def glide(_element, _left):
+        nodes["field"]["unread"] = nodes["play"]["unread"] = then
+        return True
+
+    written = hooked(ax, "set_value", {"role": "TextField", "text": "new"}, glide)
+    nodes["play"]["unread"] = first
+    pressed = hooked(ax, "press", {"identifier": "toolbar.play"}, glide)
+    assert written["ok"] is ok and pressed["ok"] is ok
+    assert ax.sets == ([("field", "new")] if ok else []) and ax.performed == ([("play", "AXPress")] if ok else [])
+    assert ok or written["reason"] == pressed["reason"] == "element_changed"
+    assert ax.balanced()
+
+
+def test_a_cancellation_is_read_last_after_the_guard_and_the_last_text_read():
+    order: list = []
+    ax = FakeAX(deck(), windows=["win"], focused="win")
+    multi = ax.multi
+    ax.multi = lambda el, names: (order.append("read") if names == native._ELEMENT_ATTRS else None) or multi(el, names)
+
+    def call(do: str, select: dict, answer) -> dict:
+        def cancelled():
+            order.append("cancelled")
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return hooked(ax, do, select, lambda _e, _l: order.append("glide") or True, lambda: order.append("guard") or "",
+                      cancelled=cancelled)
+
+    out = call("set_value", {"role": "TextField", "text": "new"}, False)
+    assert out["ok"] is True and order == ["read", "glide", "guard", "read", "read", "cancelled", "read"]
+    for answer in (True, RuntimeError("session gone")):
+        order.clear()
+        refused = call("set_value", {"role": "TextField", "text": "late"}, answer)
+        assert refused["reason"] == "cancelled" and refused["dispatched"] is False and not marked(refused), answer
+        assert order == ["read", "glide", "guard", "read", "read", "cancelled"], answer
+    assert call("press", {"identifier": "toolbar.play"}, True)["reason"] == "cancelled"
+    stop: list = []
+    unhooked = native.op_act(200, "press", {"identifier": "toolbar.play"}, ax=ax, front=lambda: None, settle=lambda _s: None,
+                             guard=lambda: stop.append(1) or "", cancelled=lambda: bool(stop))
+    assert unhooked["reason"] == "cancelled" and stop == [1], "a cancellation arriving during the guard is honoured"
+    assert ax.performed == [] and ax.sets == [("field", "new")] and ax.balanced()
+
+
 def normalizing_gone(ax: FakeAX, el: str, _value: str) -> None:
     del ax.nodes[el]
 
