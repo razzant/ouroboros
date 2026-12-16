@@ -11,7 +11,6 @@ from ouroboros import cli_interactive_wire as wire
 from ouroboros.cli_interactive_view import Terminal
 from ouroboros.cli_rooms import Room
 
-
 STAMP = "2026-12-15T10:00:00Z"
 PROFILE = "synthetic-terminal"
 PROJECT = Room(1503, "launch", "Launch", "/selected", 1)
@@ -24,6 +23,7 @@ class Transcript(Terminal):
         self.lines, self.voices = [], []
         self.color = False
         self.ending = False
+        self._shown_target, self._queued_target = (), None
         self.session = SimpleNamespace(app=SimpleNamespace(is_running=False))
 
     def _flush_lines(self):

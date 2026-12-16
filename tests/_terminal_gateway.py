@@ -286,8 +286,12 @@ _CONTROL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\
 class Pty:
     """Drive one real CLI child; raw holds VT bytes and text is scrollback without controls (not a screen emulator)."""
 
-    def __init__(self, root: Path, url: str, *, cols=100, rows=30, bare=False):
+    def __init__(self, root: Path, url: str, *, cols=100, rows=30, bare=False, plain_term=None):
         self.env = cli_environment(root, url)
+        self._answer_cpr = plain_term is None
+        if plain_term is not None:
+            self.env["TERM"] = plain_term
+            self.env.pop("NO_COLOR", None)  # The client must choose plain output on its own.
         # The child's environment has no user site (isolated_environment). Under a commit gate the managed
         # packages are this session's user site, which sys.executable would not give it.
         self.argv = [suite_python(), "-m", "ouroboros.cli"]
@@ -330,6 +334,8 @@ class Pty:
         if select.select([self.master], [], [], wait)[0]:
             with contextlib.suppress(OSError):  # some PTYs report EIO at slave close
                 self.raw += os.read(self.master, 65536)
+                if not self._answer_cpr:
+                    return
                 requests = self.raw.count(b"\x1b[6n")
                 for _ in range(requests - self._cursor_requests):
                     # A PTY doesn't answer DSR on its own. Return a cursor position so the renderer

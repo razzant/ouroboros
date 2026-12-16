@@ -13,25 +13,14 @@ from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import DummyInput
 from prompt_toolkit.output import DummyOutput
 
-from ouroboros import cli_interactive as cli, cli_local_http, cli_questions
+from ouroboros import cli_interactive as cli
+from ouroboros import cli_local_http, cli_questions
 from ouroboros.cli_interactive_view import Terminal
 from ouroboros.cli_rooms import Room
 from ouroboros.project_dialogue import project_question_pointer
 from tests._terminal_gateway import Gateway, Pty, editor
 
 requires_pty = pytest.mark.skipif(not hasattr(os, "openpty"), reason="requires a POSIX pseudo-terminal")
-
-
-def _main(tty):
-    tty.expect(r"Choose 1-2")
-    tty.send("1\r")
-    welcome = tty.expect(r"Connected to .*Main\.")
-    return tty.expect("›", after=welcome)
-
-
-def _leave(tty):
-    tty.send("\x03/exit\r")
-    assert tty.wait() == 0
 
 
 def _decisions(gateway):
@@ -201,7 +190,8 @@ def test_answer_race_keeps_the_recorded_winner_and_unsent_draft(raced_at, monkey
                         send("/answer 1\r")
                         await shown("Recorded answer: Use three · Desktop chose", after=ready)
                         release.set()
-                    await shown("› /answer 1", after=ready)
+                    kept = await shown("Answer draft kept in the editor.", after=ready)  # after the typed echo
+                    await shown("› /answer 1", after=kept)
                     # Flush a buffered twin after the detail/POST response has been applied.
                     gateway.push(lifecycle)
                     gateway.push(gateway.live(gateway.row(1, "After the buffered quiz state")))
@@ -309,6 +299,11 @@ class _Transcript(Terminal):
     def text(self):
         return "\n".join(args[0] for args, _ in self.say.call_args_list)
 
+    def check_form(self, title):
+        self.ask.assert_awaited_once()
+        assert self.ask.await_args.args == ("Option number or your own words: ",)
+        assert (title, "") in self.ask.await_args.kwargs["context"]
+
 
 def _ready_session(room=None, *, local=False):
     room = Room() if room is None else room
@@ -334,9 +329,7 @@ def test_older_displayed_question_cannot_retarget_a_draft_after_it_closes(initia
     view = session.view
     session.state = current  # The last successful census knew A, but not the older page.
     session.apply_history(view, {"messages": fixture.history[1], "has_more": True, "next_cursor": "older"}, newest=True)
-    after_render = session.term.session.app.after_render
     assert "Newest question" in session.term.text()
-    after_render.fire()
     unambiguous = session.term.drawn_target
     assert unambiguous and unambiguous[0] == ("newest", "a")
     posts = []
@@ -365,7 +358,8 @@ def test_older_displayed_question_cannot_retarget_a_draft_after_it_closes(initia
             assert path == "/api/tasks/newest"  # The successful later census offers A, not B.
             return fixture.tasks["newest"]
 
-        async def fresh_choice(_prompt):
+        async def fresh_choice(_prompt, *, context, update, target):
+            assert target == unambiguous
             assert not posts  # The old draft must not have made a press.
             return "2"
 
@@ -380,14 +374,12 @@ def test_older_displayed_question_cannot_retarget_a_draft_after_it_closes(initia
                 assert not survey.done()
             await session.history("")
             assert "Older question on this page" in session.term.text()
-            after_render.fire()
             assert session.term.drawn_target == ()
             session.term.keep("/answer 1")
             assert session.term.draft_target == ()
             session.receive({"type": "quiz_state", "task_id": "older", "quiz_id": "b", "state": "closed",
                              "closed_reason": "Closed on the desktop."})
             session.apply_history(view, {"messages": earlier}, newest=False, earlier=True)
-            after_render.fire()
             assert session.term.drawn_target == unambiguous  # A fresh draft can use the shortcut again.
             assert session.term.draft_target == ()  # Redrawing cannot bind an existing draft.
             draft = cli_questions.Draft("/answer 1", session.term.draft_target)
@@ -399,7 +391,7 @@ def test_older_displayed_question_cannot_retarget_a_draft_after_it_closes(initia
 
     asyncio.run(run())
     assert posts == [{"decision_id": "quiz:newest:a", "request_id": "after-history", "option_index": 1}]
-    session.term.ask.assert_awaited_once_with("Option number or your own words: ")
+    session.term.check_form("Newest question")
     assert view.questions[("older", "b")]["state"] == "closed"  # Revisit did not resurrect B.
     assert session.term.session.default_buffer.text == "/answer 1"
 
@@ -529,7 +521,7 @@ def test_closure_winner_reason_and_delivery_are_rendered_once_with_draft_kept(fi
     if first_closure == "final-get":
         session.term.ask.return_value = "1"
         asyncio.run(cli_questions.answer(session, "", None, None, "pending"))
-        session.term.ask.assert_awaited_once_with("Option number or your own words: ")
+        session.term.check_form("Which table layout?")
     else:
         draft = cli_questions.Draft("/answer 1", session.answer_target())
         asyncio.run(cli_questions.answer(session, "1", draft, session.term.restore_slot(), "pending"))
@@ -589,7 +581,7 @@ def test_project_pointer_only_labels_the_main_copy_in_the_question_chooser(main)
     session.pick, session.gateway.call = pick, call
     session.term.ask.return_value = "2"
     asyncio.run(cli_questions.answer(session, "", None, None, "same-form"))
-    assert ("From Project Planning" in session.term.text()) == main
+    assert (("From Project Planning", "strong") in session.term.ask.await_args.kwargs["context"]) == main
     assert "Answer recorded: Shared" in session.term.text()
 
 
@@ -653,7 +645,10 @@ def test_terminal_actions_preserve_the_identified_project_question_through_detai
         gateway.replies["POST", "/api/decisions"] = (200, {"ok": True, "state": "answered", "forwarded": True,
                                                           "answered_after_terminal": True, "answered_index": 1})
         with Pty(tmp_path, gateway.url) as tty:
-            start = _main(tty)
+            tty.expect(r"Choose 1-2")
+            tty.send("1\r")
+            welcome = tty.expect(r"Connected to .*Main\.")
+            start = tty.expect("›", after=welcome)
             tty.send("/actions\r")
             action = tty.expect(r"1\. Answer a question", after=start)
             tty.expect(r"Esc goes back", after=action)
@@ -679,7 +674,8 @@ def test_terminal_actions_preserve_the_identified_project_question_through_detai
                 [body] = _decisions(gateway)
                 assert body["decision_id"] == "quiz:from-beta:q-table" and body["option_index"] == 1
                 assert "chat_id" not in body and "project_id" not in body
-            _leave(tty)
+            tty.send("\x03/exit\r")
+            assert tty.wait() == 0
 
 
 def test_failed_question_read_retains_exact_answer_without_overwriting_new_editor_input():
@@ -854,10 +850,8 @@ def test_project_census_keeps_the_exact_observed_private_main_question(transport
                 return item
         pytest.fail("Private card lost from the chooser")
 
-    async def read_state():
-        return session.state
-
-    session.gateway.call, session.read_state, session.pick = call, read_state, pick
+    session.read_state = AsyncMock(return_value=session.state)
+    session.gateway.call, session.pick = call, pick
     session.term.ask.return_value = "2"
     keep = Mock(return_value=True)
     answer = cli_questions.answer(session, "1", cli_questions.Draft("/answer 1", ()), keep, "request-1")
@@ -870,7 +864,7 @@ def test_project_census_keeps_the_exact_observed_private_main_question(transport
         return
     asyncio.run(answer)
     keep.assert_called_once_with("/answer 1", ())
-    session.term.ask.assert_awaited_once_with("Option number or your own words: ")
+    session.term.check_form("Which storage?")
     assert calls == [("GET", f"/api/tasks/{key[0]}", None)] * 2 + [
         ("POST", "/api/decisions", {"decision_id": f"quiz:{key[0]}:{key[1]}", "request_id": "request-1", "option_index": 1}),
     ]
