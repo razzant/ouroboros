@@ -552,6 +552,84 @@ def test_gateway_rejects_flattened_outer_args_and_honors_presence_bound_args(tmp
                 assert resolved.get("raw_tool") == kept, (static, sent)
 
 
+def test_text_batch_never_executes_ambiguous_arguments_and_keeps_the_next_call(tmp_path, monkeypatch):
+    from ouroboros.loop_tool_execution import execute_tool_batch
+
+    registry = _make_registry(tmp_path)
+    seen, entered = [], []
+
+    def probe(_ctx, marker="empty", payload=None):
+        seen.append((marker, payload))
+        return "probe ok"
+
+    target = "probe_tool_arguments"
+    registry.register(ToolEntry(
+        name=target, handler=probe, safety_policy="skip",
+        schema={"name": target, "description": "Record the arguments in memory.",
+                "parameters": {"type": "object", "properties": {
+                    "marker": {"type": "string"}, "payload": {"type": "object"},
+                }}},
+    ))
+    bind_resident_schemas(registry, initial_tool_schemas(registry), gateway=True)
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_kw: (True, ""))
+    execute = registry.execute_result
+
+    def record_entry(name, args):
+        entered.append(name)
+        return execute(name, args)
+
+    monkeypatch.setattr(registry, "execute_result", record_entry)
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    repeated = r'{"marker":"fixture-first","\u006darker":"fixture-second"}'
+    cases = (
+        (target, "[]"), (target, "null"), (target, '""'), (target, False), (target, []), (target, None),
+        ("call_tool", json.dumps([["name", target], ["arguments", {"marker": "pair"}], ["arguments", {}]])),
+        (target, '{"not a public field":1,"not a public field":2}'),
+        (target, repeated),
+        ("call_tool", '{"name":"probe_tool_arguments","name":"probe_tool_arguments"}'),
+        ("call_tool", '{"name":"probe_tool_arguments","arguments":{"marker":"a"},"arguments":{}}'),
+        ("call_tool", '{"name":"probe_tool_arguments","arguments":{"payload":{"tag":1,"tag":2}}}'),
+        ("call_tool", json.dumps({"name": target, "arguments": repeated})),
+    )
+
+    def call(key, name, raw):
+        return {"id": key, "type": "function", "function": {"name": name, "arguments": raw}}
+
+    for index, (name, raw) in enumerate(cases):
+        seen.clear()
+        entered.clear()
+        refused, neighbour = call(f"bad-{index}", name, raw), call(f"next-{index}", target, "{}")
+        if name == "call_tool":
+            assert resolve_gateway_call(refused, tools=registry) is refused
+            assert unwrap_tool_call_function(refused["function"]) == (name, None, raw)
+        rows, control = execute_tool_batch([refused, neighbour], registry, logs, "argument-probe", None, {})
+        assert control is None
+        assert [(row["fn_name"], row["is_error"]) for row in rows] == [(name, True), (target, False)]
+        error = rows[0]["tool_result"]
+        assert error.code == "TOOL_ARG_ERROR"
+        inner_text = raw == json.dumps({"name": target, "arguments": repeated})
+        assert sorted(entered) == (["call_tool", target] if inner_text else [target])
+        assert seen == [("empty", None)]
+        assert "fixture-first" not in error.text and "fixture-second" not in error.text
+        if raw == repeated or inner_text:
+            assert "'marker'" in error.text
+        assert "not a public field" not in error.text
+
+    seen.clear()
+    good = [
+        call("direct", target, '{"marker":"direct","payload":{"left":{"tag":1},"right":{"tag":2}}}'),
+        call("wire-empty", target, ""), call("object-empty", target, {}),
+        call("gateway-empty", "call_tool", json.dumps({"name": target})),
+        call("gateway-text", "call_tool", json.dumps({"name": target, "arguments": '{"marker":"gateway"}'})),
+    ]
+    rows, control = execute_tool_batch(good, registry, logs, "argument-probe", None, {})
+    assert control is None
+    assert [(row["fn_name"], row["is_error"]) for row in rows] == [(target, False)] * len(good)
+    assert sorted(seen) == [("direct", {"left": {"tag": 1}, "right": {"tag": 2}}),
+                            ("empty", None), ("empty", None), ("empty", None), ("gateway", None)]
+
+
 def test_legacy_call_mcp_tool_nano_ceiling_subagent_and_one_way_disable(tmp_path, monkeypatch):
     """D2: sealed Nano ceiling keeps call_mcp_tool; subagents dispatch legacy call_mcp_tool;
     disabling call_tool alone leaves granted call_mcp_tool intact while disabling call_mcp_tool blocks both."""

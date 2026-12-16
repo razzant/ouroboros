@@ -225,7 +225,8 @@ def build(facts: Mapping[str, Any]) -> Receipt:
     ``folder``, ``write_root``, ``knowledge_notes`` (``{named, session}`` at scheduling, a start's sent facts and
     gaps), ``service_gap`` (``service_gaps``), ``access`` (``(subject, text, applied)`` grants; ``applied`` None is not
     known yet, False says nothing about it), ``inputs`` (prepared rows; None: nothing selected), ``inputs_outside``
-    (how many of them lie outside a session's folder), ``inputs_when``, ``inputs_note``, ``lineage`` (automatic
+    (how many of them lie outside a session's folder), ``inputs_when``, ``inputs_note``, ``inherited_copies``
+    (opening attachments retained under an explicit selection), ``lineage`` (automatic
     copies: ``(count, bytes)``), ``memory_view`` (``view``, ``role``, ``session_leaf``; at scheduling also ``held``,
     ``floor``, ``kept`` and ``declared``, which its story names: ``story_text``), ``owner_words`` (the record's fields, or a measured line)
     and ``assignment`` (``(text, stage)``: what was measured)."""
@@ -253,12 +254,18 @@ def build(facts: Mapping[str, Any]) -> Receipt:
         summary.append((REQUESTED, f"{subject}: {text}{shown}"))
     if rows == [] and isinstance(facts.get("lineage"), tuple):
         differences.append(f"input_files [] selected nothing; automatic lineage was copied instead [{PREPARED}]")
+    inherited = facts.get("inherited_copies")
+    input_label = "inputs: " if inherited is None else "input_files: "
     if rows is not None:
         where = f", map {facts['inputs_map']}" if facts.get("inputs_map") else ""
         when = facts.get("inputs_when", "retained before queueing")
-        summary.append((PREPARED, f"inputs: {inputs_text(rows)}, {when} (prepared is not read){where}"))
+        summary.append((PREPARED, f"{input_label}{inputs_text(rows)}, {when} (prepared is not read){where}"))
     if facts.get("inputs_note"):
-        summary.append((REQUESTED, "inputs: " + ("" if rows is not None else "none selected. ") + facts["inputs_note"]))
+        summary.append((REQUESTED, input_label + ("" if rows is not None else "none selected. ") + facts["inputs_note"]))
+    if inherited is not None:
+        count = _plural(inherited, "file") if inherited else "none selected ([])"
+        summary.append((PREPARED, f"inherited copies: {count}, separate from input_files and engine imports. "
+                        "Selection covers files already received at scheduling, even unread ones."))
     if lineage := facts.get("lineage"):
         counted = NO_RECORD if isinstance(lineage, str) else f"{_plural(lineage[0], 'file')}, {lineage[1]} bytes"
         summary.append((PREPARED, "inputs: automatic lineage, " + counted))

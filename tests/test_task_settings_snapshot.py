@@ -428,8 +428,9 @@ def test_simultaneous_admission_cannot_capture_half_projected_credentials(monkey
             release.set()
         write.result(timeout=10)
         snapshot = capture.result(timeout=10)
-    # The capture waited for the complete projection: both credentials, never one half of it.
-    assert snapshot.environ["OPENAI_API_KEY"] == "test-key-old" and snapshot.environ["OPENROUTER_API_KEY"] == "test-router-old"
+    # The capture waited for the complete projection. Neither mirror is an independent launch input.
+    for key in ("OPENAI_API_KEY", "OPENROUTER_API_KEY"):
+        assert key not in snapshot.environ and snapshot.settings[key] == ""
     with config.task_settings_scope(snapshot):
         # The document on disk authors no key: the projection's mirror is this tree's own and never answers a
         # route read (route_choice); Main is absent on disk too, so the task reads the proposal for its access.

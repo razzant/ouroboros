@@ -31,7 +31,7 @@ import {
 } from './utils.js';
 import { formatLimitUsd } from './storage_format.js';
 import { renderSkillIcon } from './page_icons.js';
-import { syncLiveCardToggle } from './chat_render_batch.js';
+import { keepSelection, restoreSelection, syncLiveCardToggle } from './chat_render_batch.js';
 
 // The work card's chevron, the shared control glyph as an element (::after stays the touch hit area): chat.js draws it
 // after Details and on Reviews, and a line that unfolds in place wears the same one after the same word.
@@ -1551,22 +1551,21 @@ function paintHeadClock(record, text) {
     return true;
 }
 
-// The Reviews door stands in a root card's head beside Details; a child docks it in its own foot, before its
-// controls, the action row under its metadata (DESIGN "Reviews inside task cards"). The same node moves, never a copy.
-export function dockChildReviewDoor(record) {
-    const door = record?.reviewSummaryEl;
-    const end = ownFootEnd(record);
-    if (!record?.isSubagent || !door || !end || door.parentElement === end) return false;
-    end.prepend(door);
-    return true;
+// A root card's name stands on its own line under its status row. A child docks its name in its identity row after the
+// chip's own group (found as that group, never as the chip's parent) and its Reviews door in its foot before its controls
+// (DESIGN "Reviews inside task cards"): the same nodes move, never copies, the words selected and keyboard kept (chat.js).
+export function dockChildParts(record) {
+    if (!record?.isSubagent) return;
+    const door = record.reviewSummaryEl, end = ownFootEnd(record), title = record.titleEl;
+    const main = record.summaryButtonEl?.querySelector?.('.chat-live-summary-main');
+    const moves = main && title && title.previousElementSibling !== main, saved = moves && title.isConnected ? keepSelection(title.ownerDocument) : null;
+    if (moves) { main.after(title); if (saved) restoreSelection(title.ownerDocument, title, saved); }
+    if (door && end && door.parentElement !== end) end.prepend(door);
 }
 
-// Only host-attested cancelable queue roots receive this control.
-// A card's OWN actions row: a nested child card carries a row of its own, and a
-// descendant lookup would hand a root without one its child's.
-// The row lives at the end of the card's own foot: a root's beside its meta line, right-docked, and under it
-// when the two do not fit; a child's and a portal's under the meta line, after the child's docked Reviews door
-// or the portal's Project reference. A nested child's foot is its own, so a descendant lookup is never used.
+// The end of a card's OWN foot, where its actions row lives: a root's beside its meta line, right-docked, and under it
+// when the two do not fit; a child's and a portal's under the meta line, after the child's docked Reviews door or the
+// portal's Project reference. A nested child's is its own: a descendant lookup would hand a root without one its child's.
 function ownFootEnd(record) {
     const foot = record?.footEl;
     const end = record?.footEndEl;

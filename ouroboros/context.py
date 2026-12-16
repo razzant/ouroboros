@@ -176,6 +176,14 @@ def _first_user_content(task: Dict[str, Any], env: Any, *, attachment_facts=None
     from ouroboros.chat_uploads import attachment_delivery_block
     from ouroboros.owner_quiz import late_answer_ref, resolved_late_quiz
 
+    contract = task.get("task_contract") or {}
+    if "inherited_attachment_paths" in contract:
+        from ouroboros.artifacts import render_attachment_lines
+
+        lines = render_attachment_lines(contract)
+        task = {**task, "attachment_manifest": contract.get("attachment_manifest", []), "attachment_images": []}
+        if lines:
+            task["text"] = f"{task.get('text', '')}\n\n[ATTACHMENTS]\n{lines}\n[END_ATTACHMENTS]"
     content = build_user_content(task if task.get("drive_root") else {**task, "drive_root": env.drive_root},
                                  attachment_facts=attachment_facts)
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}

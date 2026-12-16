@@ -115,8 +115,10 @@ def test_capped_details_parts_are_keyboard_regions_only_while_they_scroll(engine
                 card.wait_for(state='visible')
                 door = card.locator(':scope > [data-live-summary-button] [data-live-disclosure]')
                 assert card.get_attribute('data-children') is not None
-                # The two children add the map on a later frame. Include it in the order Details must preserve.
-                card.locator(':scope > .task-map[data-map-for="root"]').wait_for(state='attached')
+                # The two children add the map on a later frame, its open fork in the head on a wide card (its words flow
+                # around it) and after the foot on a narrow one. Include it in the order Details must preserve.
+                card.locator(':scope > .task-map[data-map-for="root"], '
+                             ':scope > .chat-live-summary-button > .task-map[data-map-for="root"]').wait_for(state='attached')
                 # Closed: nothing Details would open is a tab stop.
                 for part in PART.values():
                     closed = page.evaluate(STATE, part)

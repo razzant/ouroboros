@@ -3164,14 +3164,15 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 }
 
 .chat-live-card:not(.subagent) > .chat-live-summary-button .chat-live-title {
-    order: 3;
     flex: 1 1 100%;
     font-size: var(--type-section);
     line-height: var(--line-title);
 }
 
-/* The whole name wraps at the reading measure of the line under it (a portal keeps its own two lines). */
+/* The whole name wraps at the reading measure of the line under it (a portal keeps its own two lines), its status row's
+   8px above it: the head's 4px gap is the one before its latest line. */
 .chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-summary-button .chat-live-title {
+    margin-block-start: var(--space-1);
     font-weight: 600;
     line-height: 1.45;
 }
@@ -3583,6 +3584,20 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     .chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot:has(> .chat-live-model:not([hidden])) {
         padding-top: var(--space-2);
     }
+    /* Over an open map the band is a grid with no row gap: the lines above its model part by the two overshoots too (a
+       session's Check status, the commands'). */
+    @container livecard (min-width: 29rem) {
+        .chat-live-card:is([data-task-map="fork"], [data-task-map="team"]) > .chat-live-foot > :is(.chat-live-swarm-receipt, .remote-session-line):has(~ .chat-live-model:not([hidden])) {
+            margin-block-end: var(--space-4);
+        }
+    }
+    /* Beside a wide card's fork the band is a column: its rows part by the two overshoots too (the model's, Team's). */
+    @container livecard (min-width: 561px) {
+        .chat-live-card[data-band="beside"]:not(.subagent) > .chat-live-foot > .chat-live-foot-end { margin-block-start: var(--space-4); }
+        .chat-live-card[data-band="beside"]:not(.subagent) > .chat-live-foot > :is(.chat-live-swarm-receipt, .remote-session-line):has(~ .remote-session-line, ~ .chat-live-model:not([hidden]), ~ .chat-live-meta > *) {
+            margin-block-end: var(--space-4);
+        }
+    }
 }
 
 /* Shown once it holds something. Written without :empty inside :has(): WebKit does not re-match that when a control
@@ -3687,6 +3702,13 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 .chat-live-phase-secondary[hidden] {
     display: none;
+}
+
+/* While its reader holds the card, a line that says less keeps the box it had, never wider than its row
+   (task_phase_chip.js keepBox). */
+.chat-live-phase-secondary[data-held] {
+    min-width: min(var(--held-inline), 100%);
+    min-height: var(--held-block);
 }
 
 /* HQ1: an applied owner hurry, never a chat bubble — the house fast-forward vector
@@ -4180,25 +4202,26 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .chat-subagents[data-map] .chat-live-card.subagent:not([data-map-place]),   /* a newcomer until the map places it */
 .chat-live-card.subagent[data-map-place="path"] > :not(.chat-subagents) { display: none; }
 
-/* The root's two columns while its fork stands open (`data-task-map="fork"`): its words and commands at the start, the
-   fork beside them in the A2 proportions, its rows from the card's top inset, so the root's words grow or shrink beside
-   them without moving a target; what follows (Reviews, Details, notes, the member read, earlier episodes) spans the
-   card. A card cannot query its own width, so a narrow one keeps the grid with every part across it, the map under the
-   commands. Its team's list (`team`) opens under the root in the card's own composition, compact at its width. */
-.chat-live-card[data-task-map="fork"] {
-    display: grid;
-    grid-template-columns: minmax(0, 0.96fr) minmax(0, 1.04fr);
-    grid-template-rows: auto 1fr;   /* a fork taller than the words grows the commands' row, never a gap above it */
-    align-items: start;
-}
-.chat-live-card[data-task-map="fork"] > * { grid-column: 1 / -1; }
+/* The root's words flow around its open fork (`data-task-map="fork"`, the owner's A2). On a wide card the fork stands at
+   the end beside the status row, from the card's top inset; the head is no box there, so the root's name, origin and
+   latest line wrap beside it and take the card's width under it, its rows still as the words grow. The band closes the
+   card under both; where the fork overhangs the words by more than a command (task_map.js `data-band`), it is the
+   words' column beside the fork instead, ending the card no lower. The map stands between the status row and the name
+   there (task_map.js seats it), under the foot otherwise: a narrow card's fork, the team's list (`team`), a fold. What
+   follows (Reviews, Details, notes, the member read, earlier episodes) spans the card under both. An engine without
+   the logical sides reads the physical ones. */
+.chat-live-card[data-task-map="fork"]:not(.subagent, [hidden]) { display: flow-root; }
 .chat-live-card[data-task-map] > .task-map { padding: 0 var(--live-card-inset-inline) var(--space-4); }
 .chat-subagents[data-map] > .task-map { padding-bottom: var(--space-3); }   /* an earlier episode's, over its team */
 @container livecard (min-width: 561px) {
-    .chat-live-card[data-task-map="fork"] > .chat-live-summary-button { grid-column: 1; grid-row: 1; }
-    /* The fork shares this gutter with its root's head; use the small gaps between the chip and quiet doors. */
-    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button { padding-inline-end: var(--space-1); }
+    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button { display: block; }
+    /* The status row keeps the A2's start column on the small gaps between its chip and its quiet doors; a pixel's slack
+       keeps rounding from dropping the fork under it. */
     .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button > .chat-live-summary {
+        float: left;
+        float: inline-start;
+        inline-size: calc(50% - var(--space-4) - 1px);
+        margin-block-end: var(--space-2);
         column-gap: var(--space-1);
     }
     .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button .chat-live-doors {
@@ -4208,48 +4231,36 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button .chat-live-doors > button {
         padding-inline: var(--space-1);
     }
-    /* Its facts and commands stand as one column at the fork's rhythm: the model, its telemetry, the command row. */
-    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-foot {
-        grid-column: 1;
-        grid-row: 2;
-        flex-direction: column;
-        align-items: flex-start;
-        row-gap: var(--space-2);
+    /* Its gutter parts its first control (Back, the centre) from the status row's last door. */
+    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button > .task-map {
+        float: right;
+        float: inline-end;
+        inline-size: calc(50% + var(--space-1));
+        margin-inline-start: var(--space-3);
+        margin-block-end: var(--space-3);
     }
-    /* A line of its own (a Swarm receipt, a remote session) still spans the root's column. */
-    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-foot > :is(.chat-live-swarm-receipt, .remote-session-line) {
-        align-self: stretch;
+    .chat-live-card[data-band="beside"]:not(.subagent) > .chat-live-summary-button > .task-map { margin-block-end: var(--space-4); }
+    /* The words start under the status row, beside the fork or under it, at the head's 4px rhythm. */
+    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button > :not(.chat-live-summary, .task-map) {
+        clear: left;
+        clear: inline-start;
+        margin-block-start: var(--space-1);
     }
-    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-foot > .chat-live-foot-end,
-    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-foot > .chat-live-foot-end > .chat-live-actions {
-        justify-content: flex-start;
-        margin-inline-start: 0;
-    }
-    /* Its own gutter parts its first control (Back, the centre) from the root's last door; its end keeps the card's inset. */
-    .chat-live-card[data-task-map="fork"] > .task-map {
-        grid-column: 2;
-        grid-row: 1 / span 2;
-        padding-block: var(--space-4);
-        padding-inline: var(--space-2) var(--live-card-inset-inline);
-    }
+    .chat-live-card[data-task-map="fork"]:not(.subagent) > :not(.chat-live-summary-button) { clear: both; }
 }
-/* Under a finger the command row parts from the model's reach above it by the two overshoots (see the band's rule). */
-@media (pointer: coarse) {
-    @container livecard (min-width: 561px) {
-        .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-foot > .chat-live-foot-end { margin-top: var(--space-2); }
-    }
-}
-/* The root's band over an open map (A2), its model shown: the facts stand as a column (the model over its telemetry
+/* The root's band while its map is open (A2), its model shown: the facts stand as a column (the model over its telemetry
    line) and the commands, `Team N` first while the map is the card's own (task_map.js teamDoor), at the band's end,
-   the facts keeping 12rem. Under 29rem it stands on two rows: `Team N` ends the model's row; the telemetry line and
-   the work's own commands stand on the next, those at its end. The line keeps all but those commands' room (10rem:
-   Turn into project and Stop…), so it never stands beside the model and Team; more commands wrap under it at its
-   end. The map follows at the fork's rhythm; under a finger the rows keep the band's air. */
+   the facts keeping 12rem, for the fork under the words and the team's list alike, so no command moves sideways between
+   them. Under 29rem it stands on two rows: `Team N` ends the model's row; the telemetry line and the work's own
+   commands stand on the next, those at its end. The line keeps all but those commands' room (10rem: Turn into project
+   and Stop…), so it never stands beside the model and Team; more commands wrap under it at its end. A map under it
+   follows at the fork's rhythm; under a finger the rows keep the band's air. Beside a wide card's fork (`data-band`)
+   the commands follow the facts instead, so Team opening its list there moves them to the band's end. */
 .chat-live-foot > :is(.chat-live-model, .chat-live-meta) { grid-column: 1; }
 .chat-live-foot > .chat-live-foot-end { grid-column: 2; grid-row: span 2; }
 .chat-live-foot > :is(.chat-live-swarm-receipt, .remote-session-line) { grid-column: 1 / -1; }
 @container livecard (min-width: 29rem) {
-    .chat-live-card[data-task-map="team"] > .chat-live-foot:has(> .chat-live-model:not([hidden])) {
+    .chat-live-card:is([data-task-map="fork"], [data-task-map="team"]) > .chat-live-foot:has(> .chat-live-model:not([hidden])) {
         display: grid;
         grid: auto-flow dense / minmax(12rem, 1fr) auto;
         align-items: center;
@@ -4257,13 +4268,26 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
         padding-bottom: var(--space-2);
     }
 }
-@container livecard (min-width: 29rem) and (not (min-width: 561px)) {
-    .chat-live-card[data-task-map="fork"] > .chat-live-foot:has(> .chat-live-model:not([hidden])) {
-        display: grid;
-        grid: auto-flow dense / minmax(12rem, 1fr) auto;
-        align-items: center;
-        gap: 0 var(--space-3);
-        padding-bottom: var(--space-2);
+@container livecard (min-width: 561px) {
+    .chat-live-card[data-task-map="fork"] > .chat-live-foot:has(> .chat-live-model:not([hidden])) { padding-bottom: var(--space-4); }
+    .chat-live-card[data-task-map="fork"][data-band="beside"]:not(.subagent) > .chat-live-foot {
+        clear: none;
+        display: flex;
+        flex-flow: column nowrap;
+        align-items: flex-start;
+        row-gap: 0;
+        padding-inline-end: 0;
+    }
+    [data-band="beside"] > .chat-live-foot > :is(.chat-live-swarm-receipt, .remote-session-line) { align-self: stretch; }
+    /* Its model fits the column as it wraps (a long waiting choice under it), whatever its one-line width would be. */
+    [data-band="beside"] > .chat-live-foot > .chat-live-model { inline-size: auto; }
+    /* A column has no row gap (the model over its line): the band's lines and its commands keep its air. */
+    [data-band="beside"] > .chat-live-foot > :is(.chat-live-swarm-receipt, .remote-session-line):has(~ .remote-session-line, ~ .chat-live-model:not([hidden]), ~ .chat-live-meta > *) { margin-block-end: var(--space-3); }
+    [data-band="beside"] > .chat-live-foot > .chat-live-foot-end { margin-block-start: var(--space-3); }
+    .chat-live-card[data-band="beside"]:not(.subagent) > .chat-live-foot > .chat-live-foot-end,
+    .chat-live-card[data-band="beside"]:not(.subagent) > .chat-live-foot > .chat-live-foot-end > .chat-live-actions {
+        justify-content: flex-start;
+        margin-inline-start: 0;
     }
 }
 @container livecard not (min-width: 29rem) {
@@ -4638,7 +4662,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
         flex: 0 0 auto;
     }
 
-    .chat-live-title {
+    .chat-live-summary > .chat-live-title {
         order: 3;
         flex: 1 1 100%;
         overflow-wrap: anywhere;

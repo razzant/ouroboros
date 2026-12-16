@@ -19,6 +19,29 @@ OUTCOME_ORDER = ("failed", "stuck", "kept", "not_started", "deleting", "removed"
 RUN_EVIDENCE = ("removed", "deleting", "stuck", "failed", "kept")  # a run whose result has one is a storage_free event
 ADVANCED = "advanced_group"  # offered only as a whole saved-work group, with that group's own words
 LARGEST_ITEMS = 20  # a group's largest items the tray names
+REQUEST_PAGE_SIZE = 30  # the mind's tool; the Dashboard keeps its existing page size
+
+
+def plan_request_refusal(request: Any) -> str:
+    """The worker's two plan-addressed forms; malformed selection never means the whole pool."""
+    if not isinstance(request, dict) or not isinstance(request.get("plan_id"), str) or not request["plan_id"].strip():
+        return "preview_outdated"
+    common = {"action", "plan_id", "version"}
+    if "version" in request and (not isinstance(request["version"], str) or not request["version"].strip()):
+        return "view_changed"
+    if request.get("action") == "remove":
+        if request.keys() - (common | {"items"}):
+            return "selection_conflict"
+        items = request.get("items")
+        if not isinstance(items, list) or any(not isinstance(item, str) or not item.strip() for item in items):
+            return "unknown_item"
+        return "" if items else "nothing_selected"
+    if request.get("action") != "page" or request.keys() - (common | {"cursor", "limit"}):
+        return "selection_conflict"
+    cursor, limit = request.get("cursor", 0), request.get("limit", REQUEST_PAGE_SIZE)
+    if type(cursor) is not int or cursor < 0 or type(limit) is not int or not 1 <= limit <= REQUEST_PAGE_SIZE:
+        return "bad_view"
+    return "view_changed" if cursor and "version" not in request else ""
 
 
 # The whole folder goes, never selected paths.
@@ -170,8 +193,8 @@ class StorageFree(TypedDict):
     plan: Optional[str]
     revision: int  # 0 until sized; a completed count advances the pool, excluded and manual pages together
     version: Optional[str]  # the version those pages answer with now (``plan.revision``); null: no plan
-    # the listing, count or run under way, a new id each; null when none. Stop sends it. The mind's ``free_storage``
-    # that removes keeps one id: its state reads ``listing`` until its run starts, then ``running``
+    # Stop addresses the active listing, count or run; null when idle. A whole-pool tool run keeps its listing's id.
+    # An exact run starts in ``running``; paging starts no operation.
     operation: Optional[str]
     started_at: Optional[str]
     finished_at: Optional[str]

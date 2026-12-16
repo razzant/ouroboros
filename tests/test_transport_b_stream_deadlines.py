@@ -1094,7 +1094,7 @@ def test_default_timeout_and_no_proxy_phases(isolated, monkeypatch, asynchronous
     assert seen[-1]["timeout"].as_dict() == {"connect": 5, "read": 5, "write": 5, "pool": 5}
 
 
-def native_events():
+def native_events(tool_fragments=('{"q":', '"yes"}')):
     blocks = [{"type": "thinking", "thinking": "reasoning", "signature": "private-signature"},
               {"type": "redacted_thinking", "data": "private-redacted"},
               {"type": "text", "text": "read this", "citations": [{"type": "char_location", "cited_text": "source"}]},
@@ -1111,7 +1111,7 @@ def native_events():
                       {"type": "signature_delta", "signature": "private-"}, {"type": "signature_delta", "signature": "signature"}]
         elif block["type"] == "tool_use":
             start["input"] = {}
-            deltas = [{"type": "input_json_delta", "partial_json": '{"q":'}, {"type": "input_json_delta", "partial_json": '"yes"}'}]
+            deltas = [{"type": "input_json_delta", "partial_json": part} for part in tool_fragments]
         elif block["type"] == "text":
             start.update(text="", citations=[])
             deltas = [{"type": "text_delta", "text": "read "}, {"type": "text_delta", "text": "this"},
@@ -1153,6 +1153,48 @@ def test_native_sse_private_receipt_and_json_parity(isolated, monkeypatch, no_pr
     assert "private-signature" not in json.dumps(public_custody_projection(msg))
     assert sent[0]["stream"] is True and sent[0]["json"]["stream"] is True
     assert response.closed and rows(isolated)[-1]["cost_usd"] == 0.4
+
+
+@pytest.mark.parametrize(("fragments", "expected_args"), [
+    pytest.param(('{"arguments":{"items":["first"]},', '"arguments":{}}'), None, id="duplicate"),
+    pytest.param(('{"q":{"tags":[{"tag":1,', r'"\u0074ag":2}]}}'), None, id="nested-duplicate"),
+    pytest.param(("{",), None, id="malformed-control"),
+    pytest.param(("[]",), None, id="non-object-control"),
+    pytest.param((), {}, id="empty-start"),
+    pytest.param(("{", "}"), {}, id="empty-fragments"),
+    pytest.param(('{"q":{"left":{"tag":1},', '"right":{"tag":2}}}'),
+                 {"q": {"left": {"tag": 1}, "right": {"tag": 2}}}, id="distinct-objects"),
+])
+def test_native_stream_tool_input_keeps_billing_on_terminal_verdict(isolated, monkeypatch, fragments, expected_args):
+    import requests
+
+    events, _ = native_events(fragments)
+    response = WireResponse(sse(*events, done=False))
+    sent = []
+
+    def post(*a, **kw):
+        sent.append(kw)
+        return response
+
+    monkeypatch.setattr(requests, "post", post)
+    client = LLMClient()
+    args = (target("anthropic"), MESSAGES, TOOLS, "high", 1024, "auto")
+    if expected_args is None:
+        with pytest.raises(RejectedProviderStream) as caught:
+            client._chat_anthropic(*args, stream=True)
+        assert caught.value.stream_receipt["complete"] is True
+        assert caught.value.stream_usage["output_tokens"] == 12
+        verdict = classify_llm_exception(caught.value)
+        assert (verdict.kind, verdict.retry_same_request) == ("provider_error", False)
+    else:
+        message, usage = client._chat_anthropic(*args, stream=True)
+        [call] = message["tool_calls"]
+        assert call["id"] == "native-tool"
+        assert json.loads(call["function"]["arguments"]) == expected_args
+        assert usage["stream_receipt"]["complete"] is True
+
+    assert len(sent) == 1 and response.closed
+    assert [(row["state"], row["cost_usd"]) for row in rows(isolated)] == [("settled", 0.4)]
 
 
 @pytest.mark.parametrize("omit", ["message_stop", "content_block_stop"])

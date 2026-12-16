@@ -191,8 +191,8 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
 
 ## How to build a screen
 
-A screen is the shared parts in one order. Each step names the rule that owns it, so building a screen and reviewing
-one walk the same path; its quantities are records in the style sheets (below), never numbers in this book.
+A screen is the shared parts in one order. Each step names the rule that owns it, so building and reviewing a screen
+take the same steps; its quantities follow.
 
 1. **Header.** The one header (`web/modules/page_header.js`, §10 "Page header"): Back named by where it leads, the
    place's name and status, its actions at the end, all on the band's line (in the macOS window, the lights' row). A
@@ -200,17 +200,18 @@ one walk the same path; its quantities are records in the style sheets (below), 
 2. **Body.** A place with pages is one section list (§10 "A section with pages"). Every control comes from the register
    of parts in `web/ui.css` (principle 8); a part that cannot do the job changes there, every consumer named.
 3. **First row and edges.** The first row starts under the band (in the macOS window under the lights' row, §10 "Page
-   header"; in a room it clears the bar, "A room's edges"). Content passes under the one edge where more waits (§10
-   "One edge"), except the Widgets board, crisp, and a room's feed, unmasked; a long description folds on the shared
-   edge, its door outside the fold (principle 9).
+   header"; in a room it clears the bar, "A room's edges"). Content passes under the one edge where more waits, a long
+   description folding on it, its door outside (principle 9, §10 "One edge").
 4. **States.** Each place draws its reading, empty, partial and failed states in its own words, at the counts and the
-   longest names real installations reach; what is unknown is said, never drawn as zero (principles 5 and 7).
+   longest names real installations reach; what is unknown is said, never drawn as zero (principles 5 and 7). Parts
+   growing apart (a work's words, its team) are checked together: smallest non-empty against longest, then swapped, on
+   both sides of each breakpoint.
 5. **Messages.** News is the toast, a place's state stays in the place, a decision is its question card or dialog (§4,
    the channel table beside the notices rule); what may cover what is in §10 "Layers and dismissal".
-6. **Frames.** A visible change is looked at before and after on the flows it touches (CONTRIBUTING's evidence); a
-   frame nobody looked at verifies nothing. `devtools/ui_physical_checks.py` measures the band's line, the scale and
-   what a notice, a floating command, a menu or a sheet lies on, on the finished screen; it judges nothing and blocks
-   nothing.
+6. **Frames.** A visible change is looked at before, through and after on the flows it touches (CONTRIBUTING's
+   evidence); a frame nobody looked at verifies nothing. `devtools/ui_physical_checks.py` measures the band's line, the
+   scale and what a notice, a floating command, a menu or a sheet lies on, on the finished screen; it judges and
+   blocks nothing.
 
 ### Quantities
 
@@ -1535,17 +1536,17 @@ preference when it opens and on every reconnect; there is no file watcher.
   row naming the refused selection, never a child's lifecycle. The root keeps primary title
   ink at weight 500, children secondary ink at 400. Nested frames keep real
   ancestry on an opaque secondary surface, so white tints never accumulate.
-- **The subagent map** (`task_map.js`). Beside the root's words (below on narrow cards), thin curves link a team's centre token to at most four
-  rows: the selected member, owner moves, busy branches and leads first, order and targets stable. A row shows the executor's logo, state mark,
+- **The subagent map** (`task_map.js`). The root's words flow around it (under them on narrow cards); thin curves link a team's centre token to at most four
+  rows: the selected member, owner moves, busy branches and leads first, order and targets stable. A row shows executor logo, state mark,
   name, status (omit a plain Done) and model (`req. …` for a request); a lead adds its team's buds and count; namesakes get numbers. `Team N`,
   marked when a member awaits the owner or failed, swaps the fork for a full-width list in the card: all descendants with paths at the root,
-  direct members and `All` at a lead. It shows states, known settled spend, search from five members and Last/Top on long lists. Rows only select;
-  the card below holds that member's Details, Reviews, Reply and controls. The root keeps its own. The fork and door name helpers, telemetry counts
+  direct members and `All` at a lead. It shows states, known settled spend, search from five members, Last/Top on long lists. Rows only select;
+  the card below holds that member's Details, Reviews, Reply and controls; the root its own. Fork and door name helpers; telemetry counts
   external runs the chip confirms. The named Projects glyph converts the root. A lead heads its fork; a leaf stays among siblings.
   Back restores the list's query, scroll and focus, or focuses Team on a fold. Root and parent lead up. Only a gesture (a pick, the door, a quote,
-  search row or work reference landing on the innermost member) moves the map. Its card holds position even at the live edge. A settled tree
-  under a closed root folds behind its door unless a pick holds it open; a working grandchild keeps its branch (the exception to "a state change
-  never moves a neighbour").
+  search row or work reference landing on the innermost member) moves the map. Its card holds position even at the live edge. A press or popup holds
+  only helpers' paint, height and count. A settled tree under a closed root folds behind its door unless a pick holds it open; a working grandchild
+  keeps its branch (principle 6's exception).
 - **An executor label names the executor and states only exceptions.** The
   ordinary case is the logo and bare name — a selected session before dispatch,
   an assigned route beside `Working`, or every settled run ok; it names the
@@ -2848,8 +2849,8 @@ roots and direct turns the same card: a coined name or narration headline
 host-attested Stop, and server-gated `Turn into project` (`convertible_to_project`) on unbound convertible Main roots. A naming refusal
 explains why and leaves the card and button for explicit retry. Bound turns route
 later rows like `move_to_project`. The foot holds metadata and one action row:
-`Team N` when present, Turn into project, Resume, Stop…, one primary (Reply in the row menu). On a root the row wraps whole at right
-(owner 30.10, B); beside a fork it starts below the facts, and over an open map on a card under 29rem `Team N` ends the
+`Team N` if any, Turn into project, Resume, Stop…, one primary (Reply in the row menu). On a root the row wraps whole at right
+(owner 30.10, B); beside a taller fork, under the facts; under 29rem `Team N` ends the
 model's row, the rest the telemetry's. Nested children stay inside their root, carry
 no root control, and convert with it. Attention-only blocks and workless non-Done endings have
 status and wait controls but no title or conversion until the first work row

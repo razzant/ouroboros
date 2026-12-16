@@ -1072,10 +1072,10 @@ def test_successor_directory_apply_keeps_exact_target(tmp_path, monkeypatch):
     assert engine.applies == []
 
 
-def captured_result(tmp_path, monkeypatch, kind):
+def captured_result(tmp_path, monkeypatch, kind, *, clean=False, prepared=None):
     from ouroboros.subagent_worktrees import provision_execution_snapshot, provision_payload_snapshot
     from ouroboros.tools.delegate_integration import capture_terminal_patch_for_drive
-    from tests.test_delegated_run_isolation import _seed_target
+    from tests.test_delegated_run_isolation import _git, _seed_target
     from tests.test_delegated_skill_payload import _seed_skill
 
     ctx = retry_context(tmp_path, monkeypatch, chain=("retry-a", "retry-b", "retry-c"), split=True,
@@ -1085,7 +1085,20 @@ def captured_result(tmp_path, monkeypatch, kind):
         seed = tmp_path / "git-project"
         seed.mkdir()
         target = _seed_target(seed)
+        if clean:
+            _git(target, "config", "core.autocrlf", "false")
+            (target / ".gitignore").write_bytes(b".env\n")
+            _git(target, "add", "--", "tracked.txt", "staged.txt", "untracked.txt", ".gitignore")
+            _git(target, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "clean dispatch")
+        if prepared is not None:
+            path = target / "tracked.txt"
+            original = path.read_bytes()
+            path.write_bytes(prepared.encode())
+            _git(target, "add", "--", "tracked.txt")
+            path.write_bytes(original)
+            assert _git(target, "show", ":tracked.txt").stdout == prepared
         handle = provision_execution_snapshot(target_root=target, task_id="retry-a", snapshot_id="retry-snapshot")
+        assert handle.clean_dispatch is clean
         authority, resource_ref = "external_workspace_root", {}
         changed_path, body = "tracked.txt", "one\ntwo\nCHILD-EDIT\n"
     else:
@@ -1100,6 +1113,8 @@ def captured_result(tmp_path, monkeypatch, kind):
                         baseline_sha=handle.baseline_sha, authority_source=authority,
                         resource_ref=resource_ref, access="workspace_write")
     (Path(handle.path) / changed_path).write_text(body, encoding="utf-8", newline="\n")  # LF: the tests compare bytes
+    if clean:
+        (Path(handle.path) / "staged.txt").write_bytes(b"neighbour edit\n")
     block = capture_terminal_patch_for_drive(data, entry)
     assert block["status"] == "ready_with_changes", block
     if kind == "payload":
@@ -1314,18 +1329,23 @@ def test_git_effect_survives_a_failed_refresh_after_its_unwritten_disposition(tm
     assert receipt["reason"] == "apply" and run(drive, rid).patch_disposed == "applied"
 
 
-def legacy_result(tmp_path, monkeypatch, exclusions=()):
+def legacy_result(tmp_path, monkeypatch, exclusions=(), *, raw_projection=None):
     """A copy recorded before result commits, with a copied file input, whose capture row did not land."""
     from ouroboros.subagent_worktrees import _update_record, provision_execution_snapshot
     from ouroboros.tools.delegate_integration import capture_terminal_patch_for_drive
     from ouroboros.workspace_file_outputs import _side
-    from tests.test_delegated_run_isolation import _seed_target
+    from tests.test_delegated_run_isolation import _git, _seed_target
 
     ctx = retry_context(tmp_path, monkeypatch, chain=("retry-a", "retry-b", "retry-c"), split=True,
                         fixed_ownership_clock=True)
     data = custody.custody_root(ctx)
     (tmp_path / "git-project").mkdir()
     target = _seed_target(tmp_path / "git-project")
+    if raw_projection:
+        _git(target, "config", "core.autocrlf", "false")
+        (target / "phantom.txt").write_bytes(b"same raw bytes\r\n")
+        _git(target, "add", "--", "phantom.txt")
+        _git(target, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "raw CR blob")
     handle = provision_execution_snapshot(target_root=target, task_id="retry-a", snapshot_id="retry-snapshot")
     copy_root = Path(handle.path)
     for root in (target, copy_root):  # an input copied beside Git, as such copies received it
@@ -1337,6 +1357,14 @@ def legacy_result(tmp_path, monkeypatch, exclusions=()):
                         authority_source="external_workspace_root", resource_ref={}, access="workspace_write")
     (copy_root / "tracked.txt").write_text("one\ntwo\nCHILD-EDIT\n", encoding="utf-8")
     (copy_root / "input.dat").write_bytes(b"input after\n")
+    if raw_projection:
+        import os
+
+        (target / ".git" / "info" / "attributes").write_bytes(b"phantom.txt text eol=lf\n")
+        phantom = copy_root / "phantom.txt"
+        assert phantom.read_bytes() == b"same raw bytes\r\n"
+        stat = phantom.stat()
+        os.utime(phantom, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**10))
     for kind in exclusions:  # inert files the current writer excludes by policy
         if kind == "evidence":
             evidence = copy_root / ".review-evidence"
@@ -1348,14 +1376,51 @@ def legacy_result(tmp_path, monkeypatch, exclusions=()):
             (copy_root / r"a\b").write_bytes(b"literal\x00file")
     emit = custody.emit
     with monkeypatch.context() as unavailable:  # the capture saves its files; its receipt row does not land
+        if raw_projection == "old":  # Model the old writer independently: no raw-proof filter, no marker.
+            unavailable.setattr("ouroboros.workspace_patch_capture.raw_unchanged_paths", lambda *_, **_kw: set())
         unavailable.setattr(custody, "emit", lambda root, event, row, **kw:
                             event != custody.PATCH_CAPTURED and emit(root, event, row, **kw))
         first = capture_terminal_patch_for_drive(data, entry)
     assert (first["status"], first["retry"]) == ("failed", "transient"), first
-    manifest = json.loads(Path(first["manifest_artifact"]).read_bytes())
+    manifest_path = Path(first["manifest_artifact"])
+    manifest = json.loads(manifest_path.read_bytes())
+    if raw_projection == "old":
+        manifest.pop("raw_capture_version", None)
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     assert "result_commit" not in manifest and [row["path"] for row in manifest["file_output_changes"]] == ["input.dat"]
     custody._CUSTODY.clear()
     return ctx, entry, target, copy_root, Path(first["manifest_artifact"]).parent
+
+
+@pytest.mark.parametrize("projection", ["old", "new", "changed-old"])
+def test_unreceipted_legacy_capture_replays_its_raw_projection(tmp_path, monkeypatch, projection):
+    from ouroboros.tools.delegate_integration import capture_terminal_patch_for_drive
+    from tests.test_delegated_run_isolation import _git
+
+    old = projection != "new"
+    ctx, entry, _target, clone, cap_dir = legacy_result(tmp_path, monkeypatch, raw_projection="old" if old else "new")
+    saved = {path: path.read_bytes() for path in cap_dir.iterdir() if path.is_file()}
+    manifest = json.loads(saved[cap_dir / "workspace_patch.json"])
+    patch = saved[cap_dir / "workspace.patch"]
+    plain = _git(clone, "--no-optional-locks", "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color",
+                 entry.baseline_sha, "--", "phantom.txt", "tracked.txt").stdout
+    assert "tracked.txt" in manifest["tracked_changed"] and b"CHILD-EDIT" in patch
+    assert ("phantom.txt" in manifest["tracked_changed"]) is old
+    assert (b"diff --git a/phantom.txt" in patch) is old and "a/phantom.txt" in plain
+    assert manifest.get("raw_capture_version") == (None if old else 1)
+    if projection == "changed-old":
+        (clone / "phantom.txt").write_bytes(b"genuinely different\r\n")
+    drive = custody.custody_root(ctx)
+    observed = capture_terminal_patch_for_drive(drive, entry)
+    receipts = [row for row in custody.custody_rows(drive) if row["type"] == custody.PATCH_CAPTURED]
+    if projection == "changed-old":
+        assert observed["status"] == "failed" and "does not yield these bytes" in observed["note"]
+        assert not receipts
+    else:
+        assert observed["status"] == "ready_with_changes", observed
+        receipt, = receipts
+        assert receipt["manifest_sha256"] == hashlib.sha256(saved[cap_dir / "workspace_patch.json"]).hexdigest()
+    assert {path: path.read_bytes() for path in saved} == saved
 
 
 _RULES_REFUSED = ("rules_unknown", "rules_missing", "rules_711_exclusion_changed", "rules_711_copy_changed",
@@ -1826,8 +1891,43 @@ def test_index_entries_keeps_nfd_paths_and_flags_under_precomposeunicode(tmp_pat
     assert git("config", "--get", "core.precomposeunicode").strip() == b"true"
 
 
-_RECORDED = ("unchanged", "successor", "verdict_folder_unavailable", "native_unwritten", "busy")
+_RECORDED = ("unchanged", "successor", "verdict_folder_unavailable", "native_unwritten", "busy", "kept-index")
 _AMBIGUOUS = ("index_drift", "head_moved", "other_apply_key", "verdict_unwritten", "postimage_unreadable")
+
+
+@pytest.mark.parametrize("released", [False, True])
+def test_clean_delegated_dispatch_refuses_late_split_then_retries_whole_patch(tmp_path, monkeypatch, released):
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.subagent_worktrees import find_execution_snapshot, release_snapshot_checkout
+    from tests.test_delegated_run_isolation import _git
+
+    ctx, entry, target, path, expected = captured_result(tmp_path, monkeypatch, "git", clean=True)
+    drive = custody.custody_root(ctx)
+    snapshot = find_execution_snapshot(entry.snapshot_id)
+    assert snapshot["clean_dispatch"] is True and snapshot["target_head"] != entry.baseline_sha
+    cap_dir = custody.delegated_capture_dir(drive, entry.task_id, custody.capture_key(entry))
+    original = (cap_dir / "workspace_patch.json").read_bytes()
+    assert json.loads(original)["clean_dispatch"] is True
+    if released:
+        assert release_snapshot_checkout(entry.snapshot_id)
+        assert not Path(snapshot["path"]).exists()
+    chosen = "staged after dispatch\n"
+    selected = target / path
+    starting = selected.read_bytes()
+    selected.write_bytes(chosen.encode()); _git(target, "add", "--", path); selected.write_bytes(starting)
+    first = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert "INTEGRATE_CONFLICT" in first.text and path in first.text, first.text
+    assert selected.read_bytes() == starting and _git(target, "show", f":{path}").stdout == chosen
+    assert (target / "staged.txt").read_bytes() == b"staged\n"
+    assert _git(target, "show", ":staged.txt").stdout == "staged\n"
+    assert (cap_dir / "workspace_patch.json").read_bytes() == original
+    custody._CUSTODY.clear()
+    assert not run(drive, entry.run_id).patch_disposed
+    _git(target, "reset", "--quiet", "HEAD", "--", path)
+    retry = call(copy(ctx), "integrate_delegated_patch", run_id=entry.run_id)
+    assert retry.status == "ok", retry.text
+    assert selected.read_bytes() == expected.encode() and _git(target, "show", f":{path}").stdout == expected
+    assert (target / "staged.txt").read_bytes() == b"neighbour edit\n"
 
 
 @pytest.mark.parametrize("state", [*_RECORDED, *_AMBIGUOUS, "unadmitted"])
@@ -1840,11 +1940,15 @@ def test_git_disposition_write_failure_preserves_effect_and_never_applies_twice(
     from tests.test_delegate_retry_consumers import queue_snapshot
     from tests.test_delegated_run_isolation import _git
 
-    ctx, entry, target, changed_path, expected = captured_result(tmp_path, monkeypatch, "git")
+    prepared = "owner's separate index choice\n" if state == "kept-index" else None
+    ctx, entry, target, changed_path, expected = captured_result(tmp_path, monkeypatch, "git", prepared=prepared)
     drive, rid = custody.custody_root(ctx), entry.run_id
     cap_dir = custody.delegated_capture_dir(drive, entry.task_id, custody.capture_key(entry))
     pinned = find_execution_snapshot(entry.snapshot_id)["result_ref"]
     index = target / ".git" / "index"
+    if prepared:
+        assert (target / changed_path).read_bytes() == b"one\ntwo\n"
+        assert "clean_dispatch" not in json.loads((cap_dir / "workspace_patch.json").read_bytes())
     reason = "original apply: " + " ".join(f"kept whole {n}" for n in range(60))  # longer than a row's 600
     apply, emit, applied, attempted = integration._locked_apply, custody.emit, [], []
     monkeypatch.setattr(integration, "_locked_apply", lambda *a, **kw: applied.append(a[1]) or apply(*a, **kw))
@@ -1868,7 +1972,7 @@ def test_git_disposition_write_failure_preserves_effect_and_never_applies_twice(
     with monkeypatch.context() as unavailable:
         unavailable.setattr(custody, "emit", fail)
         if state == "postimage_unreadable":
-            unavailable.setattr("ouroboros.tools.subagent_integration_delegated.staged_postimage", lambda *_: "")
+            unavailable.setattr("ouroboros.tools.patch_staging.staged_postimage", lambda *_: "")
         if state == "verdict_folder_unavailable":  # the optional verdict file's folder cannot be prepared
             unavailable.setattr("ouroboros.tools.patch_verdict.task_artifact_dir_path",
                                 lambda *_a, **_k: (_ for _ in ()).throw(OSError("artifact folder unavailable")))
@@ -1886,7 +1990,10 @@ def test_git_disposition_write_failure_preserves_effect_and_never_applies_twice(
     assert len(effects(first, True)) == 1
     assert ("native copy's capture could not record" in first.text) == (state == "native_unwritten")
     assert (target / changed_path).read_bytes() == expected.encode()
-    assert _git(target, "show", f":{changed_path}").stdout == expected
+    assert _git(target, "show", f":{changed_path}").stdout == (prepared or expected)
+    if prepared:
+        assert first.meta["index_preserved_count"] == 1
+        assert f"Index left unchanged for {changed_path} (staged version)" in first.text
     custody._CUSTODY.clear()  # later call uses a fresh registry and reconstructs from committed custody
     pending = run(drive, rid)
     assert pending.patch_apply_pending and pending.patch_apply_key and not pending.patch_disposed
@@ -1952,6 +2059,11 @@ def test_git_disposition_write_failure_preserves_effect_and_never_applies_twice(
         assert receipt["reason"] == reason and receipt["apply_idempotency_key"] == pending.patch_apply_key
         assert receipt["disposed_by_task_id"] == caller.task_id
         assert final.patch_disposed == "applied" and not final.patch_apply_pending
+        if prepared:
+            assert f"Index left unchanged for {changed_path} (staged version)" in second.text
+            _git(target, "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", "commit", "-qm", "plain commit")
+            assert _git(target, "show", f"HEAD:{changed_path}").stdout == prepared
+            assert (target / changed_path).read_bytes() == expected.encode()
     else:
         assert second.status == "blocked", second.text
         assert ("INTEGRATE_DELEGATED_NOT_OWNED" if state == "unadmitted"

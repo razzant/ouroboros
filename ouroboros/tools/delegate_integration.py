@@ -783,19 +783,17 @@ def _write_result_commit_artifacts(entry: _RunCustody, snapshot: Dict[str, Any],
                 "untracked_excluded": len(excluded), "sensitive_blocked": 0},
         result_commit=result["result_sha"], result_tree=result["result_tree"], baseline_entries=baseline_entries,
         result_ref=result["result_ref"], baseline_ref=result["baseline_ref"])
+    if snapshot.get("clean_dispatch") is True:
+        manifest["clean_dispatch"] = True  # An admission fact survives the checkout and both pins.
     atomic_write_json(cap_dir / "workspace_patch.json", manifest, trailing_newline=True)
     return manifest
 
 
 def _capture_terminal_patch(ctx: ToolContext, entry: Optional[_RunCustody], *, gateway=None) -> Optional[Dict[str, Any]]:
-    """Capture a terminal mutating run's diff from its execution snapshot, durably.
+    """Durably capture a terminal mutating C1 snapshot; read-only/legacy in-place returns None.
 
-    Idempotent: the durable ``patch_captured`` flag (replayed) plus the manifest on
-    disk mean a re-wait re-reads the existing capture instead of re-diffing. Runs
-    only for C1-isolated runs (``execution_root`` recorded); read-only and legacy
-    in-place runs return None. Capture failure is disclosed in the block, never
-    raised — the settlement and delivery around it must not die on a diff error.
-    """
+    A durable patch_captured row and saved manifest re-read the same capture, never re-diff.
+    A capture failure stays in the block so settlement and delivery continue."""
     if entry is None:
         return None
     block = capture_terminal_patch_for_drive(custody.custody_root(ctx), entry, gateway=gateway)
@@ -864,7 +862,8 @@ def _legacy_recapture_gap(drive: Any, entry: _RunCustody, record: Dict[str, Any]
         verify_retained_outputs(file_output_changes(manifest, cap_dir))
         verify_unapplied_file_artifacts(manifest, cap_dir)
         with tempfile.TemporaryDirectory(prefix="ouroboros-legacy-capture-") as scratch:
-            again = _legacy_copy_capture(entry, record, pathlib.Path(scratch), scratch_dir=cap_dir)
+            again = _legacy_copy_capture(entry, record, pathlib.Path(scratch), scratch_dir=cap_dir,
+                                         legacy_raw_projection="raw_capture_version" not in manifest)
     except ValueError as exc:
         return f"its saved file results do not verify ({exc})", ""
     except Exception as exc:  # noqa: BLE001 - an unreadable copy or file proves nothing either way
@@ -887,12 +886,13 @@ def _capture_root(entry: _RunCustody, snapshot: Dict[str, Any]) -> tuple[pathlib
 
 
 def _legacy_copy_capture(entry: _RunCustody, snapshot: Dict[str, Any], out_dir: pathlib.Path,
-                         scratch_dir: Optional[pathlib.Path] = None) -> Dict[str, Any]:
+                         scratch_dir: Optional[pathlib.Path] = None, *, legacy_raw_projection: bool = False) -> Dict[str, Any]:
     """A copy provisioned before the one-primitive update keeps its own capture: its file inputs live outside
     Git and would read as new files in C."""
     from ouroboros.headless import write_workspace_patch_artifacts
     clone, evidence = _capture_root(entry, snapshot)
-    return write_workspace_patch_artifacts(clone, out_dir, scratch_dir=scratch_dir, task={"metadata": {
+    return write_workspace_patch_artifacts(clone, out_dir, scratch_dir=scratch_dir,
+        legacy_raw_projection=legacy_raw_projection, task={"metadata": {
         "workspace_preflight": {"git": {"head": entry.baseline_sha}},
         "file_baseline": snapshot.get("file_baseline") or {}, "host_evidence": evidence}})[1]
 

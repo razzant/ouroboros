@@ -181,21 +181,20 @@ _SCHEDULE_SUBAGENT_DESCRIPTION = (
     # The default child reads; only a write_surface value below makes it acting. Both words stay in this lead,
     # which is all a custom projection without parameter prose shows of that choice.
     "Default native READ-ONLY: repo/data/history, web/browser; no other writes or shell/review/runtime/skills. "
-    "workspace_root: existing folder (default yours; omit for genesis). "
+    "workspace_root: existing (default yours; omit for genesis). "
     f"Owner picks computer. input_files: read-only file/git_range {STAGED_INDEX}. "
-    "ACTING write_surface: self_worktree (Git worktree root) isolates eligible files, uncommitted too (integrate_subagent_patch); "
-    "external_workspace shares writes: write_root, else workspace_root (match if both), else new Git tree. "
-    "genesis: own empty durable Git repo. Private harness snapshots: integrate_delegated_patch. "
-    "Non-acting sessions: configured access, private evidence-only copies; access='readonly' forces read-only. "
+    "ACTING write_surface: self_worktree (Git root) isolates eligible files incl. uncommitted (integrate_subagent_patch); "
+    "external_workspace shares write_root or workspace_root (match if both), else new Git tree; "
+    "genesis: own empty durable Git repo. Harness copies: integrate_delegated_patch. "
+    "Non-acting sessions: private evidence-only copies, configured access or access='readonly'. "
     # The input choice stays here for the same reason: the ordinary choice first, then the deliberate exception.
-    "Omit input_sources: share room context or inherit declared (blind starts only). "
-    "Shared session starts/Continue may carry whole eligible linked rows. "
+    "Omit input_sources: shared room or inherited declared (blind only). "
+    "Shared: inherited_attachment_paths=[] skips opening copies; sessions/Continue may carry whole eligible linked rows. "
     "First session start: persistent=owner's verbatim opt-in; whole knowledge_notes even declared. "
     "API: knowledge_read addresses. Reselect; []/omit for none. "
-    "Cyber children inherit bounded review/skill/runtime tools. Same-round starts run concurrently; "
-    "either input may pay a full cold prefix write. "
-    "Native children message any task in-tree; name interim reports, recipients and when to stop. "
-    "Continue: delegate_start(subagent_id=id, continue_from=run_id, prompt=''); work may repeat."
+    "Cyber: bounded review/skill/runtime. Same-round starts overlap. Either input risks a full cold prefix write. "
+    "Native: message any task in-tree; set interim reports, recipients, when to stop. "
+    "delegate_start(subagent_id=id,continue_from=run,prompt='') may redo work."
 )
 
 

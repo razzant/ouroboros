@@ -7,7 +7,7 @@ document as saved (``saved_document``):
 
 - each key it changed from that view, and each its caller names as an explicit choice (a wait card's role, the
   context pair, the desktop consent), which lands even when it equals the value in force;
-- every other key the document holds, in its saved spelling;
+- other saved keys in their saved spelling, except for legacy effort bounds whose effective value needs preserving
 - a key it only carried, solely where leaving it out would move the value in force: the two task bounds and the
   new install's Safety coverage of owner work in a document it creates (``settings_scales.OPTIONAL_BOUND_LEGACY``,
   ``EXISTING_DOCUMENT_DEFAULTS``) unless the environment sets them, the consciousness coverage a saved foreground
@@ -153,9 +153,9 @@ def saved_role_entries(raw: Mapping, shown: Mapping) -> dict[str, list[str]]:
 
 def landed_document(proposed: Mapping[str, Any], *, view: Mapping[str, Any], saved: Mapping[str, Any],
                     decided: Iterable[str], environ: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
-    """``proposed`` reduced to what the write authors: each ``decided`` key as proposed, each saved key as saved, and a
-    carried key only where its absence would move the value in force (``view``), a proposal never (``config``'s
-    ``propose_unauthored_model_slots`` and read seam). A key ``proposed`` drops is gone."""
+    """Store the decided changes and keep other saved values, converting legacy effort bounds as needed.
+    Carry a value only if omission would change the effective setting in ``view``. Never store a generated
+    proposal (``config.propose_unauthored_model_slots`` and the read seam). A key ``proposed`` drops is gone."""
     from ouroboros import settings_scales as scales
     from ouroboros.review_pool_migration import environment_overridable_keys
     from ouroboros.server_runtime import MODEL_SLOT_KEYS
@@ -171,6 +171,13 @@ def landed_document(proposed: Mapping[str, Any], *, view: Mapping[str, Any], sav
         if decided & keys and marker in proposed:  # a decided value lands with the format it is written in
             landed[marker] = proposed[marker]
     after, follows = in_force(landed, environ=environ), {*MODEL_SLOT_KEYS, *environment_overridable_keys(landed)}
+    # The first independent effort edit also converts legacy bounds that used to widen around Main.
+    # Carry only a bound whose effective value would move, leaving ordinary inheritance alone.
+    if saved.get(scales.EFFORT_FORMAT_KEY) != 1 and landed.get(scales.EFFORT_FORMAT_KEY) == 1:
+        floor, _, ceiling = scales.EFFORT_RANGE_KEYS
+        for key in (floor, ceiling):
+            if key in landed and key not in decided and after.get(key) != view.get(key):
+                landed[key] = view[key]
     landed.update({key: value for key, value in proposed.items()
                    if key not in landed and key not in follows and after.get(key) != view.get(key)})
     # Compare the saved marker and the keys this partial write actually chose, never the blank in a merged view.

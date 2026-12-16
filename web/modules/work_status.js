@@ -381,6 +381,7 @@ export function lineReason(work = {}) {
 // `leave` the tails a root's subagent map says itself: its helpers on the fork and its Team door, its external runs on
 // the card's telemetry line (chat_activity.js renderLiveCardMeta; projectedCardView).
 const TEAM_TAILS = new Set(['helpers_running', 'delegated_running']), RUN_TAILS = new Set(['delegated_running']);
+const HELPER_TAILS = new Set(['helpers_running']);
 export function workLine(work = {}, word = activityWord(work), { leave = null } = {}) {
     const first = lineReason(work);
     const said = first?.code === 'owner_answer' && word === chipWord('ownerWait') ? '' : reasonText(first);
@@ -552,15 +553,18 @@ function projectedCardView(work, member, census = true) {
     const note = resumeAttemptWords(work.last_resume) || behindWords(work);
     // A root's line while its subagent map stands (task_phase_chip.js recordPhase): `beside` once the map names every
     // helper the server counts (`helpers` their ids), `unmapped` while it does not, keeping that count; and the words its
-    // telemetry line says of its external runs then (`runs`, chat_activity.js). Each kept only where it says more.
+    // telemetry line says of its external runs then (`runs`, chat_activity.js). With no map, `alone` is its line without
+    // its helpers' count, which a held card keeps (rootLine). Each kept only where it says more.
     const beside = member ? line : workLine(work, word, { leave: TEAM_TAILS });
     const unmapped = member ? line : workLine(work, word, { leave: RUN_TAILS });
+    const alone = member ? line : workLine(work, word, { leave: HELPER_TAILS });
     const counted = member ? 0 : countedTail(list(work.tails), 'delegated_running')?.count;
     const runs = counted ? runsWords(counted) : '';
     const helpers = list(countedTail(list(work.tails), 'helpers_running')?.ids);
     return {
         phase: running ? 'working' : work.activity, text: word, secondary: line, classes,
-        ...(beside !== line ? { beside } : {}), ...(unmapped !== beside ? { unmapped, helpers } : {}), ...(runs ? { runs } : {}),
+        ...(beside !== line ? { beside } : {}), ...(unmapped !== beside ? { unmapped, helpers } : {}),
+        ...(alone !== line ? { alone } : {}), ...(runs ? { runs } : {}),
         tone: waiting ? 'neutral' : 'live', waiting, ...(finalizing ? { finalizing } : {}),
         ...(running && work.transition === 'pausing' ? { pausing: true } : {}),
         ...(note ? { note } : {}),

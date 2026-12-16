@@ -25,6 +25,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+from contextlib import ExitStack
 from hashlib import sha256
 from typing import Any, BinaryIO, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -32,7 +33,7 @@ from ouroboros import work_domain
 from ouroboros.delegate_named_evidence import _held_named_evidence as _held_named_evidence, workspace_evidence_exclusions
 from ouroboros.artifact_storage import compress_in_place
 from ouroboros.contracts.task_constraint import normalize_task_constraint
-from ouroboros.git_observation import numstat_paths
+from ouroboros.git_observation import RawProofError, host_git_env, numstat_paths, raw_unchanged_paths
 from ouroboros.headless_status import (
     ARTIFACT_STATUS_FAILED,
     ARTIFACT_STATUS_READY_NO_CHANGES,
@@ -77,43 +78,6 @@ def _evidence_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
             "files": len(summary.get("files") or []), "gaps": len(summary.get("gaps") or [])}
 
 
-def _capture_file_results(root, base_ref, artifact_dir, file_baseline, output_paths, large_tracked, captured_inputs,
-                          excluded, tracked_excluded, errors, *, tracked):
-    """File-route paths partition here, before ZIP and change rows can name an apply target."""
-    from ouroboros.artifacts import copy_directory_to_task_artifacts
-    from ouroboros.workspace_file_outputs import (
-        capture_file_output_changes, retain_unapplied_file, unapplied_file_artifacts,
-    )
-
-    outputs, retained, changes = [], [], []
-    if errors:
-        return outputs, retained, changes
-    portable, exclusions = [], {row["path"]: row for row in [*excluded, *tracked_excluded]}
-    members = set(output_paths)
-    try:
-        for rel in sorted(members.union(large_tracked, captured_inputs)):
-            if "\\" not in rel:
-                portable.append(rel)
-                continue
-            row = retain_unapplied_file(root, rel, artifact_dir,
-                                        present=rel in members or work_domain.kind(root / rel) != "missing")
-            if rel in exclusions:
-                exclusions[rel].update(row)
-            else:
-                (tracked_excluded if rel in tracked else excluded).append(row)
-            retained.extend({**item, "path": str(artifact_dir / item["name"]), "immutable": True}
-                            for item in unapplied_file_artifacts({"untracked_excluded": [row]}))
-        if selected := [root / rel for rel in portable if rel in members]:
-            outputs = copy_directory_to_task_artifacts(None, root, kind="workspace_file_outputs",
-                                                      artifact_dir=artifact_dir, member_paths=selected)
-        if portable:
-            changes = capture_file_output_changes(root, base_ref, portable, outputs, artifact_dir,
-                                                  file_baseline=file_baseline)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        errors.append({"type": "file_capture_failed", "message": f"{type(exc).__name__}: {exc}"})
-    return outputs, retained, changes
-
-
 def write_workspace_patch_artifacts(
     workspace_root: pathlib.Path,
     artifact_dir: pathlib.Path,
@@ -121,11 +85,13 @@ def write_workspace_patch_artifacts(
     task: Dict[str, Any],
     scratch_dir: Optional[pathlib.Path] = None,
     retain_evidence_dir: Optional[pathlib.Path] = None, retained_evidence: Optional[Dict[str, Any]] = None,
+    legacy_raw_projection: Optional[bool] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Stream workspace patch and manifest artifacts into ``artifact_dir``; the copy's evidence folder is held out
     (``workspace_evidence_exclusions``) and, given ``retain_evidence_dir``, retained once (``retained_evidence``: last summary)."""
 
     from ouroboros.artifacts import stream_artifact_file
+    from ouroboros.workspace_file_outputs import _capture_file_results, changed_file_inputs, received_diff_index
 
     root = work_domain.settle(workspace_root)  # a work tree keeps its spelling; its Git and probes are the work's
     artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -169,39 +135,62 @@ def write_workspace_patch_artifacts(
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     workspace_copy = metadata.get("workspace_copy") or task.get("workspace_copy") or {}
     file_baseline = metadata.get("file_baseline") or workspace_copy.get("file_baseline") or {}
-    selected_files = set(received) | (set(file_baseline) if isinstance(file_baseline, dict) else set())
-    file_input_paths: List[str] = []
-    try:
-        from ouroboros.workspace_file_outputs import changed_file_inputs
-        file_input_paths = changed_file_inputs(root, file_baseline, base_ref=base_ref, received=received)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        errors.append({"type": "file_capture_failed", "message": f"{type(exc).__name__}: {exc}",
-                       "paths": sorted(selected_files)})
-        file_baseline = {}
+    base_sizes = baseline_blob_sizes(root, base_ref, errors=errors)
+    source_preimages = workspace_copy.get("received_git_preimages")
+    copied = file_baseline.keys() if isinstance(file_baseline, dict) else set()
+    selected_files = set(received) | copied
     # Confirm binary rows too, keeping unchanged large files out of outputs without index writes.
     cmd = ["git", "diff", "--numstat", "--no-renames", "-z", "--no-ext-diff", "--no-color", base_ref, "--"]
     changed_tracked = numstat_paths(_git_bytes(cmd, root, errors=errors), cmd,
                                    lambda args: _git_bytes(args, root, errors=errors))
     # A tracked WAL index (committed beside its database, or staged in a copy) is shared memory as an
     # untracked one is: never diffed, and never named for an integration to stage over the target's own.
-    wal_indexes = {rel: reason for rel in changed_tracked if (reason := _wal_index_reason(root, rel))}
-    tracked_excluded.extend({"path": rel, "reason": reason} for rel, reason in wal_indexes.items())
-    changed_tracked = [rel for rel in changed_tracked if rel not in wal_indexes]
-    diffstat = ""
     untracked = _git_path_list(["git", "ls-files", "-z", "--others", "--exclude-standard"], root, errors)
-    # Copied inputs were deliberately never Git additions. Their exact baseline
-    # owns unchanged/modified/deleted detection even if the child stages them.
+    tracked_names = set(changed_tracked)
+    wal_candidates = tracked_names | (selected_files & set(untracked)) | (selected_files & base_sizes.keys())
+    wal_indexes = {rel: reason for rel in sorted(wal_candidates) if (reason := _wal_index_reason(root, rel))}
+    for rel, reason in wal_indexes.items():
+        records = tracked_excluded if rel in tracked_names or rel in base_sizes else excluded
+        records.append({"path": rel, "reason": reason})
+    changed_tracked = [rel for rel in changed_tracked if rel not in wal_indexes]
     untracked = [rel for rel in untracked if rel not in selected_files]
-    # v6.52.2: declared ephemeral scratch (run_command/run_script `scratch=[...]`) never leaks into the patch.
     scratch = _declared_scratch(scratch_dir or artifact_dir, root)
-    base_sizes = baseline_blob_sizes(root, base_ref, errors=errors)
     held, named_evidence = workspace_evidence_exclusions(
         root, metadata.get("host_evidence"), set(untracked + changed_tracked),
         base_sizes.keys() | selected_files, retain_evidence_dir, retained_evidence)
     excluded.extend(held[rel] for rel in untracked if rel in held)
     held_tracked = sorted(held.keys() - set(untracked))
     tracked_excluded.extend(held[rel] for rel in held_tracked)
-    changed_tracked = [rel for rel in changed_tracked if rel not in held]
+    file_input_paths, received_preimages, git_received = [], {}, set()
+    if not errors:
+        try:
+            if source_preimages is not None and not isinstance(source_preimages, dict):
+                raise ValueError("received Git preimages are not a path map")
+            eligible = selected_files - wal_indexes.keys() - held.keys()
+            if source_preimages is not None:
+                # A literal backslash goes through the recovery-only file route, never a Git return.
+                git_received = {p for p in (eligible & base_sizes.keys()) - copied - source_preimages.keys() if "\\" not in p}
+            selected_files.difference_update(git_received)
+            eligible_copies = ({p: file_baseline[p] for p in copied & eligible}
+                               if isinstance(file_baseline, dict) else file_baseline)
+            file_input_paths = changed_file_inputs(root, eligible_copies, base_ref=base_ref,
+                                                   received=(set(received) & eligible) - git_received,
+                                                   received_preimages=received_preimages,
+                                                   source_preimages=source_preimages, base_paths=base_sizes)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            errors.append({"type": "file_capture_failed", "message": f"{type(exc).__name__}: {exc}",
+                           "paths": sorted(selected_files | git_received)})
+    unchanged: set[str] = set()
+    if not errors and not legacy_raw_projection:
+        try:
+            unchanged = raw_unchanged_paths(
+                lambda *args, stdin=b"": work_domain.run(["git", *args], cwd=str(root), env=host_git_env(),
+                                                        capture_output=True, check=True, input=stdin, timeout=30).stdout,
+                lambda rel: work_domain.lstat(root / rel), base_ref,
+                set(changed_tracked) - held.keys() - selected_files, base_sizes=base_sizes)
+        except RawProofError as exc:
+            errors.append({"type": "raw_proof_failed", "message": str(exc), "paths": exc.paths})
+    changed_tracked = [rel for rel in changed_tracked if rel not in held and rel not in unchanged]
     untracked = [rel for rel in untracked if rel not in held]
     # Batch git's binary verdicts, preserving per-file policy order without one process per path.
     # Empty files may need a second batch for their attribute verdict (#1241).
@@ -218,17 +207,17 @@ def write_workspace_patch_artifacts(
         else:
             included_untracked.append(rel)
     captured_inputs: List[str] = []
-    for rel in file_input_paths:
-        if reason := _patch_exclude_reason(rel):
+    for rel in sorted(set(file_input_paths) | git_received):
+        if rel not in base_sizes and (reason := _patch_exclude_reason(rel)):
             excluded.append({"path": rel, "reason": reason})
-            continue
-        sensitive_reason = _sensitive_untracked_reason(rel) or pem_capture_refusal(root, rel, warnings=diagnostics)
-        if sensitive_reason:
-            sensitive.append({"path": rel, "reason": sensitive_reason})
-            continue
-        captured_inputs.append(rel)
-        if work_domain.kind(root / rel) == "file":
-            file_output_paths.append(rel)
+        elif reason := _sensitive_untracked_reason(rel) or pem_capture_refusal(root, rel, warnings=diagnostics):
+            sensitive.append({"path": rel, "reason": reason})
+            git_received.discard(rel)
+            selected_files.add(rel)
+        elif rel not in git_received:
+            captured_inputs.append(rel)
+            if work_domain.kind(root / rel) == "file":
+                file_output_paths.append(rel)
     def pnpm_lock_sources(rel: str) -> Iterable[bytes]:
         kind = work_domain.kind(root / rel)
         if kind == "file":
@@ -272,30 +261,37 @@ def write_workspace_patch_artifacts(
     file_outputs, retained_files, file_changes = _capture_file_results(
         root, base_ref, artifact_dir, file_baseline, file_output_paths, large_tracked, captured_inputs,
         excluded, tracked_excluded, errors, tracked=changed_tracked,
+        received_preimages=received_preimages, source_preimages=source_preimages,
+        base_paths=base_sizes, dispatch_preimages=workspace_copy.get("git_file_preimages"),
     )
-    total_size = 0
-    with patch_path.open("wb") as fh:
+    recovery = _recovery_patch_paths(root, tracked_names, included_untracked, excluded, tracked_excluded,
+                                     errors, legacy=legacy_raw_projection)
+    included_untracked = [rel for rel in included_untracked if rel not in recovery]
+    total_size, diffstat = 0, ""
+    tracked_lock_excludes = set(changed_tracked) & incidental_lock_excludes
+    # Batch native received lockfile omissions through the private index, not argv.
+    received_locks = ((tracked_lock_excludes & set(received)) - recovery
+                      if source_preimages is not None and not legacy_raw_projection else set())
+    with patch_path.open("wb") as fh, ExitStack() as scratch_index:
+        diff_base, env = base_ref, None
+        omit = (selected_files.intersection(changed_tracked) - recovery) | received_locks
+        restore = git_received - set(large_tracked) - recovery - omit
+        if not errors and (omit or restore or unchanged):
+            try:
+                diff_base, env = received_diff_index(scratch_index, root, base_ref, restore=restore,
+                                                    omit=omit, unchanged=unchanged)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                errors.append({"type": "raw_capture_index_failed", "message": str(exc),
+                               "paths": sorted(omit | restore | unchanged)})
         if not errors:
-            tracked_lock_excludes = sorted(set(changed_tracked) & incidental_lock_excludes)
-            tracked_pathspec = ["--"]
-            if tracked_lock_excludes or large_tracked or selected_files or wal_indexes or held_tracked:
-                tracked_pathspec += ["."] + [f":(exclude,literal){rel}" for rel in [
-                    *tracked_lock_excludes, *large_tracked, *sorted(selected_files), *wal_indexes, *held_tracked]]
-            tracked_excluded.extend({"path": rel, "reason": _INCIDENTAL_LOCKFILE_REASON} for rel in tracked_lock_excludes)
-            diffstat = _git_stdout(
-                ["git", "diff", "--stat", "--no-ext-diff", "--no-textconv", "--no-color", base_ref, *tracked_pathspec],
-                root,
-                allow_rc={0},
-                errors=errors,
-            )
-            total_size += _append_git_output(
-                ["git", "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", base_ref, *tracked_pathspec],
-                root,
-                fh,
-                allow_rc={0},
-                errors=errors,
-                diagnostics=diagnostics,
-            )
+            exclusions = sorted((tracked_lock_excludes - received_locks) | set(large_tracked) | wal_indexes.keys()
+                                | set(held_tracked) | (recovery & tracked_names))
+            tracked_pathspec = ["--", ".", *(f":(exclude,literal){rel}" for rel in exclusions)] if exclusions else ["--"]
+            tracked_excluded.extend({"path": rel, "reason": _INCIDENTAL_LOCKFILE_REASON} for rel in sorted(tracked_lock_excludes))
+            scope = ["--no-ext-diff", "--no-textconv", "--no-color", diff_base, *tracked_pathspec]
+            diffstat = _git_stdout(["git", "diff", "--stat", *scope], root, errors=errors, env=env)
+            total_size += _append_git_output(["git", "diff", "--binary", *scope], root, fh, allow_rc={0},
+                                             errors=errors, diagnostics=diagnostics, env=env)
             total_size = _append_untracked_patches(root, included_untracked, fh, total_size, errors=errors,
                                                    diagnostics=diagnostics)
     head_errors: List[Dict[str, Any]] = []
@@ -369,6 +365,7 @@ def write_workspace_patch_artifacts(
         "untracked_excluded": excluded,
         "sensitive_blocked": sensitive,
         "exclude_rules_version": _PATCH_EXCLUDE_RULES_VERSION,
+        **({"raw_capture_version": 1} if legacy_raw_projection is False else {}),
         "diagnostics": diagnostics,
         "errors": errors,
         # Where this capture retained the evidence folder, or why not; absent when a run owns it or nothing is new.
@@ -379,6 +376,33 @@ def write_workspace_patch_artifacts(
         artifacts.insert(0, {"kind": "workspace_patch", "name": patch_path.name, "path": str(patch_path),
                              "size": total_size, "sha256": digest, "workspace_root": str(root)})
     return [*artifacts, *file_outputs, *retained_files], manifest
+
+
+def _recovery_patch_paths(root, tracked, untracked, excluded, tracked_excluded, errors, *, legacy):
+    """Keep recovery-only entries out of the Git projection, not out of the record."""
+    from ouroboros.workspace_patch_rules import unapplied_file_rows
+
+    recovery = {row["path"] for row in unapplied_file_rows({
+        "untracked_excluded": excluded, "tracked_excluded": tracked_excluded,
+    })}
+    if not recovery or errors or legacy:  # Exact replay does not reclassify a saved patch.
+        return recovery
+
+    from ouroboros.workspace_patch_rules import recovery_overlaps
+
+    try:
+        candidates = tracked.difference(row["path"] for row in tracked_excluded).union(untracked)
+        aliases = recovery_overlaps(root, recovery, candidates) - recovery
+    except (OSError, ValueError) as exc:
+        errors.append({"type": "recovery_path_unverifiable", "paths": sorted(recovery),
+                       "message": f"Could not verify recovery-only entries: {exc}"})
+        return recovery
+
+    for rel in sorted(aliases):
+        (tracked_excluded if rel in tracked else excluded).append({
+            "path": rel, "reason": "same workspace entry as a recovery-only path",
+        })
+    return recovery | aliases
 
 
 def _declared_scratch(artifact_dir: pathlib.Path, root: pathlib.Path) -> Tuple[Dict[str, str], Dict[str, str]]:
@@ -421,15 +445,9 @@ def _is_declared_scratch(root: pathlib.Path, rel: str, by_rel: Dict[str, str], b
         return False
 
 
-def _git_stdout(
-    cmd: Sequence[str],
-    cwd: pathlib.Path,
-    *,
-    allow_rc: Iterable[int] = (0,),
-    errors: Optional[List[Dict[str, Any]]] = None,
-) -> str:
-    """Text projection of ``_git_bytes`` (same rc/timeout/error handling)."""
-    return _git_bytes(cmd, cwd, allow_rc=allow_rc, errors=errors).decode("utf-8", errors="replace")
+def _git_stdout(cmd: Sequence[str], cwd: pathlib.Path, **options: Any) -> str:
+    """Text projection of ``_git_bytes`` (same environment, rc and error handling)."""
+    return _git_bytes(cmd, cwd, **options).decode("utf-8", errors="replace")
 
 
 def _workspace_patch_base(
@@ -531,8 +549,6 @@ def _looks_like_git_oid(value: str) -> bool:
 
 def _git_path_list(cmd: Sequence[str], root: pathlib.Path, errors: Optional[List[Dict[str, Any]]] = None) -> List[str]:
     output = _git_bytes(cmd, root, errors=errors)
-    if not output:
-        return []
     return [part.decode("utf-8", errors="replace") for part in output.split(b"\0") if part]
 
 
@@ -545,16 +561,9 @@ def _git_bytes(
     env: Optional[Dict[str, str]] = None, data: Optional[bytes] = None, timeout: float = 30,
 ) -> bytes:
     """``cmd``'s standard output; ``env`` adds variables to the host Git environment, ``data`` is its input."""
-    from ouroboros.git_observation import host_git_env
     try:
-        result = work_domain.run(
-            list(cmd),
-            cwd=str(cwd),
-            capture_output=True,
-            timeout=timeout,
-            env=host_git_env({**os.environ, **env} if env else None),
-            input=data,
-        )
+        result = work_domain.run(list(cmd), cwd=str(cwd), capture_output=True, timeout=timeout,
+                                 env=host_git_env({**os.environ, **env} if env else None), input=data)
     except subprocess.TimeoutExpired:
         if errors is not None:
             errors.append({"type": "git_timeout", "command": list(cmd), "message": "git command timed out"})
@@ -585,7 +594,6 @@ def _append_git_output(
     diagnostics: List[Dict[str, Any]],
     env: Optional[Dict[str, str]] = None, timeout: float = 30,
 ) -> int:
-    from ouroboros.git_observation import host_git_env
     if work_domain.is_work(cwd):  # the same command, run as the work domain
         return _append_work_git_output(cmd, cwd, fh, allow_rc=allow_rc, errors=errors, diagnostics=diagnostics,
                                        env=env, timeout=timeout)
@@ -664,8 +672,6 @@ def _append_work_git_output(cmd: Sequence[str], cwd: pathlib.Path, fh: BinaryIO,
                             errors: List[Dict[str, Any]], diagnostics: List[Dict[str, Any]],
                             env: Optional[Dict[str, str]] = None, timeout: float = 30) -> int:
     """``_append_git_output`` for a work tree: the command runs as the work domain, its output appended once it ended."""
-    from ouroboros.git_observation import host_git_env
-
     try:
         done, written = work_domain.run_into(fh, list(cmd), cwd=str(cwd), stderr=subprocess.PIPE,
                                              env=host_git_env({**os.environ, **env} if env else None), timeout=timeout)

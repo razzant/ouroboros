@@ -171,12 +171,13 @@ copy's capture stays partial): its one debt is that copy's whole unnamed rest, a
 not one excluded file; then, as when the listing is gone from the engine or the run ended without success and made
 none (`ended`), the card's last receipt (`unlisted`) says how its return ended, with no file count or delivery time. Any other folder run, a writer or an ordinary folder's investigation (which has no Apply),
 still refuses remotely (`remote_directory_unsupported`). Folderless readonly and
-investigation starts stage every permitted lineage file unless a nonempty
-`input_files` selection replaces them (3b), a scheduled origin's whole `task_drive`/`artifact_store` included
-(`tool_access_reads.scheduled_origin`), bytes only (`artifacts.copy_artifact_file`): an APFS or reflink clone
+investigation starts stage eligible lineage files, including a scheduled origin's
+`task_drive`/`artifact_store` files (`tool_access_reads.scheduled_origin`). The attachment selector
+excludes ancestor attachment copies (§3a). A nonempty `input_files` selection replaces the automatic
+walk (§3b). Staging copies bytes only (`artifacts.copy_artifact_file`): an APFS or reflink clone
 taken at one instant, else a full copy by bounded stream. An uncompressed record in `record_compression.in_scope` where
 compression is supported, a store file and an immutable or append-only source always stream. One
-unreadable or unavailable file (including a slot a Free moved without settling), a nonregular entry such as an
+unreadable or unavailable eligible file (including a slot a Free moved without settling), a nonregular entry such as an
 `artifact_store` socket, a Free crossing the walk, or an unreadable schedule receipt refuses the start
 (`readonly_inputs_unavailable`). A `task_drive` entry must resolve to the path the walk found: a rewritten name
 could mistake a file for a socket. The walk's `InputUnavailable` errors and space refusals (3b) suggest a nonempty
@@ -302,15 +303,51 @@ for the first start of that child's work order. Each entry is an exact manifest 
 (`attachments/<name>`) of a staged, non-image row of the task's own inputs; images, rejected
 or unknown rows refuse typed. Omission keeps the work order's input paths and readonly
 copies and a byte-identical run body; `[]` adds none. API children refuse the selection. A
-`declared` child receives only its selected inputs, disclosed in its work order.
+`declared` child's scheduled attachment manifest contains only the selected documents from the
+parent's retained inputs (manifest and `owner_text` mail). Its work order lists them
+(`subagent_work_order.py`). Without nonempty `input_files` (§3b), a folderless session start
+can still copy other eligible files from ancestor attachment directories. Read rights stay.
+
+With shared inputs, `schedule_subagent(inherited_attachment_paths=...)` selects opening
+copies on either route. Omit it for the default, pass `[]` for none, or list up
+to 32 distinct staged `attachments/<name>` paths, including images. Eligible sources are the
+parent's initial inputs (including a late answer that starts a turn) and `owner_text` mail
+(including late answers routed to that thread). A live task's `quiz_answer` mail is excluded.
+Use `attachment_paths` to import documents within the selected set. Missing, ambiguous or
+changed selections refuse before queueing. `[]` reads neither the parent manifest nor document custody.
+
+All inherited copies keep safe staged basenames, including with the selector omitted.
+A dotfile's added prefix or a collision suffix can extend a name past the raw-name limit.
+Copies now retain those full names where earlier versions truncated them again.
+
+Owner words, references and marks stay. With an explicit shared selection, scheduling fixes one
+exclusive chat boundary before reading words or copying files. An upload already received at that
+point is an opening file, even if the caller has not seen it. The receipt counts selected copies
+separately from `input_files` and engine imports. The first canonical occurrence of the exact row decides
+whether a file is later, even if that row is already in the frozen session work order.
+API children read room words at start, not at scheduling. The child view names verified selected copies
+and marks uncopied openings `not given to this work`. Later room or addressed files can stage
+there or through a relay, including after restore. Passive carriage, a missing boundary or an
+unresolved original does not make a file later. A folderless first start skips ancestor
+attachment directories and copies the child's eligible files plus verified files of later
+owner text accepted by the parent or root, from their exact mailbox manifests. For a later
+direct Web Reply the mailbox confirms the original upload; its size and digest bind the
+already staged file under its upload name. START neither drains mail nor imports these files
+as documents. If a helper already staged a late file too, both copies can count against the
+destination reserve. Explicit `input_files` follow §3b. A named
+workspace or separately delivered owner message keeps its own file behavior. This governs host copies. Existing read authority,
+native filesystem reach, and files already in a workspace or engine thread still apply.
+Each new `schedule_subagent` call makes its own choice. An image copied to the child
+can appear in its native input and as a file in a folderless session. Engine
+document import remains limited to non-images.
 
 A scheduled selection, its `attachment_import` and the new-import intent saved for `new`
 are scheduling intent (`SUBAGENT_INTENT_FIELDS`): they cross admission, the queue snapshot
 and the worker payload to the host's first start. When that start is refused unrun with an
 unknown, in-flight or busy import, the child is woken with the refusal instead of ending
-unrun, and its route stays available. Until a physical start exists (in that episode or a
-restored one), a start without `attachment_paths` of its own is still the work order's first
-start: it carries the saved selection, and the saved choice and intent unless it names its
+unrun, and its route stays available. Independent runs do not count as starts of the work
+order. Its first physical start, even after restore, uses the saved selection if it omits
+`attachment_paths`. It then carries the saved choice and intent unless it names its
 own `attachment_import`. The saved intent begins only the first import of an input the task
 holds no import record for; an input already imported, under that intent or by one of the
 child's own starts (its explicit `new` included), keeps its current key, so a start that does

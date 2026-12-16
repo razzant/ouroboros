@@ -582,10 +582,11 @@ class AnthropicAccumulator(_Accumulator):
             if kind == "content_block_stop":
                 self.open_blocks.remove(index)
                 if index in self.inputs:
+                    from ouroboros.tool_capabilities import load_unique_tool_json
                     try:
-                        block["input"] = json.loads(self.inputs[index])
-                    except ValueError:
-                        self._note(f"block {index}: tool input is not JSON; left for the terminal verdict")
+                        block["input"] = load_unique_tool_json(self.inputs[index])
+                    except (ValueError, RecursionError):
+                        self._note(f"block {index}: invalid or ambiguous tool input JSON; left for the terminal verdict")
                         block["input"] = self.inputs[index]
                 return
             delta = chunk.get("delta")
@@ -645,8 +646,7 @@ class AnthropicAccumulator(_Accumulator):
 
     def output_received(self) -> bool:
         """Text, thinking or redacted-thinking data, or tool input text (``ChatAccumulator`` rule)."""
-        return (any(isinstance(block, dict) and any(_has_text(block.get(key)) for key in ("text", "thinking", "data"))
-                    for block in self.blocks.values())
+        return (any(_has_text(block.get(key)) for block in self.blocks.values() for key in ("text", "thinking", "data"))
                 or any(_has_text(fragment) for fragment in self.inputs.values()))
 
     def partial(self) -> dict:

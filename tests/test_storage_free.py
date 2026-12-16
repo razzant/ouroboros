@@ -2373,6 +2373,18 @@ def test_leftover_groups_offer_only_proven_leftovers_and_the_run_frees_exactly_t
     requested = []
     monkeypatch.setattr(maintenance.child, "request", lambda **asked: requested.append(asked))
 
+    # A real Dashboard offer in an owner-only group still cannot enter the tool's exact pool.
+    refused = []
+    reply = owner.request(
+        root, repo, actor="mind:checkout-test", request_id="54300000000000000000000000000000",
+        exact={"action": "remove", "plan_id": view["plan"], "items": ["checkout:orphan"]},
+        notify=lambda _: pytest.fail("a refusal must not notify Main"),
+        refusal_writer=lambda _root, row: refused.append(row),
+    )
+    assert reply == {"started": False, "reason": "not_offered"}
+    assert [row["refusal"] for row in refused] == ["not_offered"]
+    assert checkouts["orphan"].is_dir() and not requested
+
     view = _run(owner, root, tmp_path, groups=LEFTOVER_GROUPS)
     assert view["state"] == "done" and view["run"]["kept"] == []
     assert requested and all(asked == {"lane": "trash"} for asked in requested), "the seat home's move asks the trash lane"
