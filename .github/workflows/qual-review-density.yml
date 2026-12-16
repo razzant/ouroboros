@@ -1,0 +1,474 @@
+name: "Tokenizer-scoped review packet qualification"
+
+'on':
+  push:
+    branches: [qual/review-density-20261216]
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: >-
+      github.repository == 'razzant/ouroboros' &&
+      github.event.created == true && github.run_attempt == 1
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, interpreter: shipped}
+          - {os: windows-latest, interpreter: setup-python}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      PRODUCT_SHA: '478c212fb82609075769a0bfa1de8724d2183285'
+      PRODUCT_TREE: '7f71c63392a1627df1632e013760cedcafd2fb9d'
+      TARGET_BASE: '6a599c7ac2fce5e041561c6f79262c3bc5b1f25c'
+      QUAL_CASES: |
+        1 tests/test_capability_evidence.py::test_main_density_uses_the_cold_family_until_this_route_has_a_witness
+        1 tests/test_consolidator_route_repairs.py::test_exact_account_density_is_read_from_the_existing_evidence_store
+        3 tests/test_context_comparable_density.py::test_real_start_and_first_send_use_comparable_density
+        3 tests/test_context_comparable_density.py::test_real_route_rebind_sizes_its_running_input
+        3 tests/test_context_comparable_density.py::test_round_one_uses_only_comparable_same_model_evidence
+        2 tests/test_context_comparable_density.py::test_a_start_compares_density_at_the_size_it_can_send
+        1 tests/test_claudexor_context_evidence.py::test_reviewer_keeps_the_one_settings_read_across_account_and_window_resolution
+        1 tests/test_claudexor_context_evidence.py::test_light_fitting_and_consolidation_use_the_account_bound_inherited_window
+        3 tests/test_context_local_density.py::test_local_witness_reaches_startup_rebind_and_first_round
+        1 tests/test_context_local_density.py::test_a_cold_local_start_counts_its_request_once_and_plans_at_that_density
+        2 tests/test_context_local_density.py::test_a_witness_too_small_for_what_the_start_sends_leaves_it_to_a_count
+        1 tests/test_context_local_density.py::test_a_warm_route_is_neither_counted_again_nor_overwritten
+        4 tests/test_context_local_density.py::test_a_max_or_low_start_counts_nothing_and_plans_as_the_development_branch_does
+        2 tests/test_context_local_density.py::test_a_local_starts_cold_count_files_no_density_under_the_configured_name
+        1 tests/test_context_local_density.py::test_legacy_model_labels_cannot_warm_either_side_even_with_the_same_route_fingerprint
+        1 tests/test_context_local_density.py::test_named_compatible_servers_never_share_density_even_with_the_same_wire_model
+        1 tests/test_context_local_density.py::test_claudexor_fallback_to_another_account_reads_only_the_same_served_tokenizer
+        2 tests/test_context_local_density.py::test_a_local_low_or_max_start_asks_no_count_at_all
+        5 tests/test_context_local_density.py::test_only_an_ordinary_local_nano_start_is_counted_an_own_wake_keeps_its_own_rescue
+        2 tests/test_context_local_density.py::test_an_accepted_wakes_density_crosses_its_routes_new_spelling_as_on_the_development_branch
+        5 tests/test_context_local_density.py::test_128k_cloud_reviewer_stays_on_its_own_evidence_after_local_wakes
+        1 tests/test_context_local_density.py::test_each_tokenizer_retains_its_own_five_witnesses
+        3 tests/test_context_local_density.py::test_physical_settlement_and_anchor_share_the_serving_scope
+        4 tests/test_context_local_density.py::test_a_child_its_stub_instance_refused_sheds_in_that_counts_units
+        2 tests/test_context_local_density.py::test_a_view_its_count_admitted_whose_send_is_refused_goes_out_with_the_exact_input_pointer
+        1 tests/test_context_local_density.py::test_a_remote_route_keeps_its_estimates_refusal_without_asking_the_instance
+        3 tests/test_context_presend_fit.py::test_new_size_density_witness_reaches_real_admission
+        5 tests/test_context_refused_density.py::test_a_renewal_publishes_the_seed_its_known_window_holds_without_the_handbook
+        5 tests/test_context_refused_density.py::test_a_renewed_seed_is_priced_at_the_band_its_own_request_reads
+        2 tests/test_context_refused_density.py::test_a_cut_across_a_witness_band_is_the_least_one_the_next_round_admits
+        3 tests/test_context_refused_density.py::test_an_unprepared_next_round_ends_a_renewal_only_where_its_size_is_a_bound
+        3 tests/test_context_start_advice.py::test_the_issue_rows_refusal_names_a_window_its_own_start_holds_at
+        3 tests/test_context_start_advice.py::test_a_notice_is_repriced_across_witness_bands
+        12 tests/test_context_start_advice.py::test_native_ollama_window_retry_uses_model_maximum_and_the_other_roles
+        1 tests/test_context_start_advice.py::test_a_shorter_opening_reply_can_cost_more_with_a_separate_serving_buffer
+        1 tests/test_context_start_bound.py::test_a_provider_route_uses_the_lowest_fresh_witness_capped_at_one
+        1 tests/test_context_start_bound.py::test_the_bound_never_exceeds_the_fitted_minimum[fresh-provider-witness-under-1-max]
+        1 tests/test_context_start_bound.py::test_the_bound_never_exceeds_the_fitted_minimum[fresh-provider-witness-under-1-low]
+        1 tests/test_context_start_bound.py::test_the_bound_never_exceeds_the_fitted_minimum[fresh-provider-witness-under-1-nano]
+        1 tests/test_context_start_bound.py::test_the_bound_never_exceeds_the_fitted_minimum[mature-provider-witness-under-1-max]
+        1 tests/test_context_start_bound.py::test_the_bound_never_exceeds_the_fitted_minimum[mature-provider-witness-under-1-low]
+        1 tests/test_context_start_bound.py::test_the_bound_never_exceeds_the_fitted_minimum[mature-provider-witness-under-1-nano]
+        1 tests/test_gemini_live_window_cold_start.py::test_a_real_first_receipt_between_the_window_and_the_accepted_input_asks_for_a_quiet_fresh_fit
+        2 tests/test_gemini_live_window_refusal.py::test_a_catch_up_cannot_flip_the_calibration_advice
+        1 tests/test_live_context_recovery.py::test_a_call_lists_the_review_that_fits_at_the_density_its_own_size_is_priced_at
+        2 tests/test_live_context_recovery.py::test_a_fresh_call_prices_a_chosen_read_in_the_windows_measured_tokens
+        1 tests/test_live_conversation.py::test_provider_density_uses_only_selected_text_and_estimator_stays_raw
+        1 tests/test_live_start_room.py::test_nano_wire_reply_pricing_converges_across_digit_and_density_boundaries
+        1 tests/test_known_route_reply_budget.py::test_unbound_helper_uses_known_window_and_its_own_accepted_density
+        1 tests/test_known_route_reply_budget.py::test_vllm_reply_alone_over_window_changes_the_next_real_request
+        2 tests/test_known_route_reply_budget.py::test_a_refused_raised_reply_is_resent_with_its_view_at_the_reserve
+        1 tests/test_max_tokens_constants.py::test_review_input_limit_is_density_calibrated
+        1 tests/test_max_tokens_constants.py::test_calibrated_input_limit_shared_helper
+        1 tests/test_max_tokens_constants.py::test_scope_cap_of_an_unwitnessed_reviewer_ignores_another_models_witness
+        1 tests/test_max_tokens_constants.py::test_measured_density_never_loosens_a_models_own_review_pack_cap
+        2 tests/test_openrouter_constraint_contracts.py::test_a_helpers_input_is_counted_at_its_own_measured_density
+        1 tests/test_review_density_probe_gate.py::test_triad_cold_store_probes_the_overflowed_slot_once_and_fits
+        1 tests/test_review_density_probe_gate.py::test_oversized_local_packet_probes_locally_beside_a_cloud_native_seat
+        1 tests/test_review_density_probe_gate.py::test_triad_warm_store_never_probes
+        1 tests/test_review_density_probe_gate.py::test_triad_budget_refused_probe_keeps_the_typed_fit_terminal
+        1 tests/test_review_density_probe_gate.py::test_triad_without_a_ctx_never_sends
+        1 tests/test_review_density_probe_gate.py::test_triad_probes_every_overflowing_cold_slot_and_recomputes_the_quorum_cap
+        1 tests/test_review_density_probe_gate.py::test_triad_probes_only_the_cold_overflowing_slots
+        1 tests/test_review_density_probe_gate.py::test_probe_is_exactly_one_physical_attempt_even_when_the_transport_would_redial
+        1 tests/test_review_density_probe_gate.py::test_probe_one_successful_physical_attempt_records_the_witness
+        2 tests/test_review_density_probe_gate.py::test_an_unbound_remote_probe_does_not_send_a_sample
+        1 tests/test_review_density_probe_gate.py::test_first_send_bound_reads_the_seat_once_and_uses_its_scoped_density
+        1 tests/test_review_density_probe_gate.py::test_gate_uses_the_review_surface_client_seam_and_types_a_constructor_failure
+        3 tests/test_subscription_reviewer_binding.py::test_existing_density_rung_keeps_frozen_binding_and_does_not_swallow_typed_error
+        1 tests/test_subscription_reviewer_binding.py::test_density_after_owner_model_switch_is_never_written_under_the_old_model
+        1 tests/test_subscription_reviewer_binding.py::test_same_model_slots_keep_their_actual_distinct_capacity
+        1 tests/test_subscription_reviewer_binding.py::test_plan_fit_excludes_only_the_small_account_of_same_model
+        4 tests/test_context_local_density.py::test_retry_of_main_role_does_not_resize_the_builtin_serving_buffer
+        3 tests/test_tool_result_delivery.py::test_a_mixed_batch_does_not_spend_a_density_change_as_body_room
+        6 tests/test_tool_result_delivery.py::test_growing_a_file_reprices_ordinary_output_on_the_candidate_kept
+        6 tests/test_openrouter_failure_settlement.py::test_only_the_undisputed_reply_teaches_review_density
+        5 tests/test_context_local_density.py::test_a_cold_count_prices_only_the_request_it_measured
+        2 tests/test_context_economy_window.py::test_a_fallback_and_its_return_resend_the_shown_history_byte_for_byte_on_the_wire
+        2 tests/test_context_economy_window.py::test_an_account_reprepare_that_selects_nano_narrows_the_shown_low_view_and_keeps_its_provenance
+        2 tests/test_context_economy_window.py::test_a_second_narrowing_in_nano_still_names_what_the_low_budget_took
+        1 tests/test_context_economy_window.py::test_a_selected_lower_view_with_an_unsent_ones_counts_still_carries_the_shown_budget
+        2 tests/test_context_economy_window.py::test_an_owner_max_task_in_task_local_low_rebinds_a_fallback_and_its_return_from_low
+        1 tests/test_context_economy_window.py::test_memory_pays_a_presend_overflow_it_can_answer_and_max_keeps_its_body_map
+        2 tests/test_context_economy_window.py::test_a_presend_low_fold_publishes_only_the_necessary_concessions
+        2 tests/test_context_economy_window.py::test_a_chosen_read_above_target_reaches_the_model_inside_the_known_window
+        3 tests/test_context_economy_window.py::test_a_window_bounded_chosen_read_survives_next_host_rows_and_source_shrink
+        1 tests/test_context_economy_window.py::test_a_chosen_read_on_an_unknown_window_stays_whole_after_an_unmeasured_engine_refusal
+        2 tests/test_context_local_density.py::test_a_cold_own_wake_counts_no_sample_and_sends_its_whole_input_as_the_development_branch_does
+        2 tests/test_context_local_density.py::test_a_cold_own_wake_under_a_configured_claude_name_prices_its_start_as_the_development_branch_does
+        4 tests/test_owner_turn_yield.py::test_ollama_auto_sizing_does_not_reuse_a_replaced_loaded_digest
+        10 tests/test_owner_turn_yield.py::test_ollama_closing_ps_can_withdraw_density_independently_of_window
+        12 tests/test_owner_turn_yield.py::test_ollama_settlement_does_not_teach_a_pre_wait_manifest
+        2 tests/test_context_presend_fit.py::test_main_keeps_the_accepted_floor_without_learning_from_the_planned_tokenizer
+        3 tests/test_context_anchor.py::test_an_accepted_local_count_needs_its_own_tokenizer_for_a_new_anchor
+        4 tests/test_llm_ollama_gateway.py::test_the_permitted_chat_and_its_read_name_one_connection
+        6 tests/test_owner_turn_yield.py::test_a_request_that_gave_way_is_read_again_even_when_its_slot_is_free_at_once
+        4 tests/test_aimlapi_provider.py::test_aimlapi_ledger_and_density_share_the_same_reply
+        1 tests/test_deepseek_provider.py::TestReviewWaveHardening::test_deepseek_usage_is_density_witness_eligible
+        1 tests/test_token_density_basis.py::test_density_observer_uses_the_bounded_basis
+        1 tests/test_token_density_basis.py::test_density_observer_falls_back_to_raw_for_legacy_producers
+        1 tests/test_usage_accounting.py::test_cache_bearing_sends_are_measured_on_every_cache_inclusive_route
+        1 tests/test_deepseek_pricing.py::test_the_reply_shows_the_same_amount_its_attempt_row_settled
+        4 tests/test_context_start_advice.py::test_the_start_advice_bounds_the_reply_where_the_send_does
+        7 tests/test_known_route_reply_budget.py::test_the_measurement_plans_a_raised_reply_only_on_the_plans_own_proof
+        4 tests/test_known_route_reply_budget.py::test_an_owners_maximum_above_what_the_route_serves_steps_down_once
+        4 tests/test_openrouter_send_contracts.py::test_cold_tier_tariff_sizes_and_prices_the_first_sealed_reply
+        4 tests/test_llm_ollama_physical_admission.py::test_replacing_compatible_with_ollama_retires_only_its_old_reply_room
+        1 tests/test_llm_extraction.py::test_llm_leaves_never_import_their_parent
+        1 tests/test_llm_extraction.py::test_llm_facade_reexports_every_moved_module_identity
+        1 tests/test_llm_extraction.py::test_claudexor_catalog_aliases_keep_the_metadata_owner_identity
+        1 tests/test_llm_extraction.py::test_llm_client_members_resolve_to_their_mixin_owners
+        1 tests/test_llm_extraction.py::test_llm_client_member_inventory_is_unchanged
+        1 tests/test_llm_extraction.py::test_llm_mixin_composition_order_is_pinned
+        1 tests/test_llm_extraction.py::test_llm_leaf_import_graph_is_acyclic_and_shallow
+        1 tests/test_llm_extraction.py::test_native_ollama_imports_do_not_cycle_back_to_the_router
+        1 tests/test_context_anchor.py::test_a_count_that_cannot_be_this_requests_input_teaches_nothing
+        1 tests/test_two_part_brief.py::test_a_tool_less_packet_delivers_at_least_its_measured_delivery
+        1 tests/test_capability_evidence.py::test_first_successful_call_seeds_density_so_the_next_projection_is_measured
+        8 tests/test_model_substitution_rail.py::test_only_the_generation_its_own_model_produced_teaches_a_density
+        3 tests/test_context_presend_fit.py::test_the_anchor_binds_the_answered_attempt_across_retry_and_reprepare
+        1 tests/test_llm_claudexor.py::test_confirmed_provider_failure_settles_real_usage_before_raising
+        3 tests/test_llm_claudexor.py::test_operation_observer_has_recovery_identity_without_provider_content
+        1 tests/test_capability_evidence.py::test_density_scope_keeps_path_separators_and_ignores_kimi_app_version
+        1 tests/test_capability_evidence.py::test_unconfirmed_owned_settlement_cannot_warm_a_window_or_density
+        1 tests/test_context_local_admission.py::test_exact_fit_reaches_ordinary_round_dispatch
+        1 tests/test_deep_self_review.py::TestRunSystemReview::test_session_governance_uses_its_own_window_not_the_local_main
+        1 tests/test_local_context_evidence.py::test_actual_pooled_worker_reads_the_serving_instance_its_server_process_owns
+        7 tests/test_local_context_evidence.py::test_owned_chat_learns_only_after_a_reply_bound_to_its_prepared_launch
+        2 tests/test_local_index_form.py::test_ordinary_main_start_teaches_from_its_one_accepted_wire
+        1 tests/test_model_substitution_rail.py::test_remote_density_requires_the_engine_the_target_bound
+        2 tests/test_plan_dialogue_snapshot.py::test_a_session_with_a_resolved_window_is_fitted_and_without_one_is_whole
+        1 tests/test_review_model_override.py::test_triad_cold_probe_is_sent_as_its_own_seat
+        1 tests/test_measure_review_pack.py::test_window_resolution_reads_the_evidence_cache_only
+        1 tests/test_measure_review_pack.py::test_o200k_is_never_downloaded
+        1 tests/test_measure_review_pack.py::test_headroom_is_derived_from_the_zero_diff_message
+        1 tests/test_measure_review_pack.py::test_direct_native_rows_use_the_resolved_delivery_vector
+        1 tests/test_measure_review_pack.py::test_saved_direct_native_panel_has_no_packet_headroom
+        1 tests/test_measure_review_pack.py::test_only_the_rows_that_receive_the_api_pack_bound_the_headroom
+        1 tests/test_measure_review_pack.py::test_an_all_retrieving_panel_reports_no_api_pack_instead_of_a_number
+        1 tests/test_measure_review_pack.py::test_a_checkout_whose_index_is_not_its_working_tree_is_refused
+        1 tests/test_measure_review_pack.py::test_repo_selects_every_governance_corpus
+        1 tests/test_measure_review_pack.py::test_a_staged_deletion_is_parsed_like_the_host_parses_name_status
+        1 tests/test_measure_review_pack.py::test_main_prints_the_triad_packet_parts
+        4 tests/test_llm_ollama_load_contract.py::test_retained_manual_plan_meets_a_confirmed_replacement
+        4 tests/test_llm_ollama_load_contract.py::test_parallel_manual_plan_does_not_discard_a_closing_load
+        8 tests/test_llm_ollama_load_contract.py::test_manual_plan_overtaking_the_closing_read_keeps_its_window
+        2 tests/test_llm_ollama_load_contract.py::test_late_changed_manual_read_cannot_teach_a_plan_without_a_conflicting_receipt
+        1 tests/test_llm_ollama_load_contract.py::test_manual_plan_overtaking_the_opening_read_keeps_its_window
+        2 tests/test_llm_ollama_load_contract.py::test_manual_closing_read_keeps_a_newer_receipt_even_at_the_same_size
+        1 tests/test_llm_ollama_load_contract.py::test_a_new_manual_plan_ignores_an_older_refusal_under_the_same_intent
+        1 tests/test_llm_ollama_load_contract.py::test_manual_plan_requires_its_own_intent_even_for_an_equal_buffer
+        4 tests/test_llm_ollama_load_contract.py::test_manual_plan_accepts_a_reobserved_equal_load
+        1 tests/test_llm_ollama_load_contract.py::test_an_acknowledgement_caps_growth_without_becoming_a_role_setting
+        2 tests/test_llm_ollama_load_contract.py::test_a_running_turn_reads_the_runners_current_load_in_its_next_round
+        2 tests/test_llm_ollama_load_contract.py::test_a_running_turn_fits_the_third_round_with_its_answering_tokenizer
+        1 tests/test_llm_ollama_load_contract.py::test_one_plan_meets_each_reload_and_a_late_answer_lifts_nothing
+        2 tests/test_llm_ollama_load_contract.py::test_an_auto_read_overtaken_by_a_newer_statement_publishes_nothing
+        4 tests/test_llm_ollama_load_contract.py::test_an_auto_answer_stays_with_the_load_it_was_sent_under
+        4 tests/test_llm_ollama_load_contract.py::test_an_auto_refusal_stays_with_the_load_it_was_sent_under
+        1 tests/test_llm_ollama_load_contract.py::test_a_role_cap_outlives_every_acceptance_on_the_shared_load
+        1 tests/test_llm_ollama_load_contract.py::test_what_the_old_80k_load_refused_does_not_press_a_new_120k_choice
+        1 tests/test_llm_ollama_load_contract.py::test_an_unloaded_or_unread_runner_is_no_capacity
+        6 tests/test_llm_ollama_load_contract.py::test_raised_native_reply_uses_current_load_or_independent_total
+        4 tests/test_llm_ollama_load_contract.py::test_a_compatible_servers_same_named_usage_fields_are_no_host_observation
+        3 tests/test_llm_ollama_load_contract.py::test_a_new_chat_is_sized_by_what_the_same_80k_load_refused
+        1 tests/test_llm_ollama_load_contract.py::test_native_limit_uses_the_kind_and_identity_of_its_own_load
+        1 tests/test_llm_ollama_load_contract.py::test_an_80k_refusal_caps_neither_a_120k_reload_nor_a_new_80k_load
+        1 tests/test_context_anchor.py::test_a_substituted_answer_or_unknown_cache_semantics_leave_the_anchor_unchanged
+        2 tests/test_context_presend_fit.py::test_an_answer_teaches_the_density_of_the_bytes_it_was_sent
+        1 tests/test_context_local_admission.py::test_changed_serving_instance_never_reaches_admission
+        1 tests/test_context_local_admission.py::test_exact_facts_are_bound_to_the_final_input_and_local_lane
+        2 tests/test_context_local_admission.py::test_unproven_count_cannot_override_admission
+        3 tests/test_local_context_evidence.py::test_running_local_dispatch_uses_serving_capacity_without_cloud_fallback
+        2 tests/test_local_context_evidence.py::test_a_local_servers_usage_extension_states_no_host_fact
+        1 tests/test_local_context_evidence.py::test_a_bound_count_accepts_the_owners_own_process_without_a_service_binding
+        1 tests/test_local_context_evidence.py::test_a_bound_candidate_takes_its_serving_facts_from_the_named_endpoint
+        2 tests/test_local_context_evidence.py::test_the_count_opens_no_connection_to_an_endpoint_this_lane_does_not_dispatch_to
+        1 tests/test_local_context_evidence.py::test_local_reviewer_keeps_its_served_window_when_its_remote_spelling_cannot_resolve
+        1 tests/test_local_context_evidence.py::test_ordinary_builtin_send_names_the_endpoint_its_sdk_client_reaches
+        5 tests/test_owner_turn_yield.py::test_after_a_wait_a_cold_request_goes_only_under_the_load_its_own_attempt_made
+        1 tests/test_llm_ollama_policy.py::test_native_usage_calibrates_density_without_teaching_padding
+        1 tests/test_llm_ollama_policy.py::test_failed_metadata_leaves_explicit_main_and_reviewer_windows
+        1 tests/test_capability_route.py::test_reviewer_reply_reserve_keeps_the_window_endpoint
+        1 tests/test_capability_route.py::test_native_reviewer_inspection_and_episode_facts_exclude_capability_carrier
+        1 tests/test_max_tokens_constants.py::test_reviewer_window_default_resolves_the_effective_local_route
+        1 tests/test_max_tokens_constants.py::test_plan_review_sizing_honors_the_local_route
+        1 tests/test_max_tokens_constants.py::test_triad_fit_sizes_against_the_local_route
+        1 tests/test_review_brief_coupling.py::test_reviewer_window_uses_the_seat_route_not_main
+        1 tests/test_review_model_override.py::test_catalog_id_main_is_a_distinct_send_role_from_the_builtin_main_reviewer
+        1 tests/test_review_model_override.py::test_triad_density_switch_reprepares_cap_and_mutates_only_the_frozen_slot
+        1 tests/test_review_session_scope_wiring.py::test_triad_mixed_panel_builds_the_pack_once_for_api_rows_only
+        1 tests/test_subscription_reviewer_binding.py::test_retrieving_seat_sizing_uses_frozen_role_pin_and_not_main
+        1 tests/test_subscription_reviewer_binding.py::test_triad_fit_uses_the_already_frozen_rows
+        1 tests/test_two_part_brief.py::test_retrieving_seat_gets_both_parts_and_contract_b
+        1 tests/test_plan_dialogue_snapshot.py::test_budget_prices_the_actual_window_fitted_inputs
+        1 tests/test_commit_gate_wave_admission.py::test_native_episode_seats_are_paid_and_priced_by_their_first_send
+        2 tests/test_deep_self_review.py::TestRunSystemReview::test_a_bare_review_sends_mains_whole_binding
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind the workflow carrier and detach at the reviewed product
+        id: bind
+        run: |
+          set -euo pipefail
+          for id in "$PRODUCT_SHA" "$PRODUCT_TREE" "$TARGET_BASE"; do
+            [[ "$id" =~ ^[0-9a-f]{40}$ ]]
+          done
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PRODUCT_SHA"
+          test "$(git diff --no-renames --name-status "$PRODUCT_SHA" HEAD)" = \
+            $'A\t.github/workflows/qual-review-density.yml'
+          test "$(git rev-parse --verify "$TARGET_BASE^{commit}")" = "$TARGET_BASE"
+          test "$(git show -s --format=%P "$PRODUCT_SHA")" = "$TARGET_BASE"
+          git checkout --detach "$PRODUCT_SHA"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SHA"
+          test "$(git write-tree)" = "$PRODUCT_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          mkdir -p "$RUNNER_TEMP/qual-review-density"
+          printf 'workflow=%s product=%s tree=%s base=%s run=%s attempt=%s os=%s\n' \
+            "$GITHUB_SHA" "$PRODUCT_SHA" "$PRODUCT_TREE" "$TARGET_BASE" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$RUNNER_OS" |
+            tee "$RUNNER_TEMP/qual-review-density/binding.txt"
+
+      - name: Put Windows test temp on the work disk
+        if: ${{ runner.os == 'Windows' }}
+        run: |
+          printf 'TEMP=%s\nTMP=%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: ${{ matrix.interpreter }}
+          install-project: 'false'
+
+      - name: Qualify the exact checkout with synthetic inputs
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from collections import Counter, defaultdict
+          import os
+          from pathlib import Path
+          import platform
+          import sqlite3
+          import subprocess as sp
+          import sys
+          sys.excepthook = lambda cls, _exc, _tb: print(
+              f"qualification harness failed ({cls.__name__}); see last recorded phase", file=sys.stderr)
+
+          from tests.ci_verdicts import final, write_json
+
+          out = Path(os.environ["RUNNER_TEMP"]) / "qual-review-density"
+          proof = {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version}
+          product, tree, base = (os.environ[k] for k in ("PRODUCT_SHA", "PRODUCT_TREE", "TARGET_BASE"))
+          event = {k: os.environ["GITHUB_" + k.upper()] for k in ("sha", "run_id", "run_attempt")}
+          assert sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == product
+          assert sp.check_output(["git", "write-tree"], text=True).strip() == tree
+          sp.run(["git", "diff", "--quiet", "--"], check=True)
+
+          def record(phase, **facts):
+              proof[phase] = facts
+              write_json(out / "proof.json", proof)
+
+          def covers(selector, node):
+              bare = node.split("[", 1)[0]
+              return node == selector or bare == selector or bare.startswith(selector + "::")
+
+          passed_phases = Counter({"setup": 1, "call": 1, "teardown": 1})
+
+          def run(phase, selectors, *, skips=(), marker=None, expected_count=None, required=(), counts=None):
+              assert len(selectors) == len(set(selectors)), phase
+              directory = out / phase
+              directory.mkdir()  # No stale evidence or retries.
+              listed = directory / "requested.txt"
+              listed.write_text("\n".join(selectors) + "\n", encoding="utf-8")
+              files = sorted({s.split("::", 1)[0] for s in selectors})
+              args = ["-m", marker] if marker else []  # Otherwise keep default live-lane exclusions.
+              record(phase, result="started", requested=selectors)
+              rc = sp.run([sys.executable, "-m", "pytest", *files, *args, "-q", "-n", "0",
+                           "--timeout=300", f"--ci-evidence-dir={directory}", f"--ci-listed={listed}"],
+                          stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode
+              try:
+                  data, error = final(directory)
+              except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                  record(phase, result="unproven", process_exit=rc, reason=type(exc).__name__)
+                  return False
+              env = data.get("environment")
+              reason = (error or
+                        ("wrong_run" if data.get("github") != event else "") or
+                        ("wrong_os" if not isinstance(env, dict) or
+                         env.get("platform") != os.environ["RUNNER_OS"] else ""))
+              if reason:
+                  record(phase, result="unproven", process_exit=rc, reason=reason)
+                  return False
+              selected = data.get("selected_nodeids")
+              if (not isinstance(selected, list) or not all(isinstance(n, str) for n in selected)
+                      or type(data.get("tests_collected")) is not int
+                      or type(data.get("session_exit_code")) is not int
+                      or not isinstance(data.get("collection_failures"), list)
+                      or not isinstance(data.get("collection_skips"), list)):
+                  record(phase, result="unproven", process_exit=rc, reason="invalid_session_facts")
+                  return False
+              rows = data["reports"]
+              phases = defaultdict(Counter)
+              for r in rows:
+                  if not r.get("is_subtest"):
+                      phases[r["nodeid"]][(r["phase"], r["outcome"], r.get("wasxfail") is not None)] += 1
+              passed = {n for n, p in phases.items()
+                        if p == Counter({(k, "passed", False): v for k, v in passed_phases.items()})}
+              missing_required = sorted(set(required) - passed)
+              skipped = {n for n, p in phases.items() if p in (
+                  Counter({("setup", "skipped", False): 1, ("teardown", "passed", False): 1}),
+                  Counter({("setup", "passed", False): 1, ("call", "skipped", False): 1,
+                           ("teardown", "passed", False): 1}),
+              )}
+              coverage_drift = {}
+              if counts is not None:
+                  assert set(counts) == set(selectors), phase
+                  for selector, expected in counts.items():
+                      observed = sum(covers(selector, node) for node in selected)
+                      if observed != expected:
+                          coverage_drift[selector] = [expected, observed]
+              missed = [s for s in selectors if s not in skips and not any(covers(s, n) for n in passed)]
+              ok = (rc == data["session_exit_code"] == 0 and bool(selected)
+                    and not coverage_drift and set(phases) == set(selected)
+                    and len(set(selected)) == len(selected) == data["tests_collected"]
+                    and (expected_count is None or len(selected) == expected_count)
+                    and not data["collection_failures"] and not data.get("collection_skips")
+                    and data.get("listed") == {"unmatched": []} and not data.get("worker_crash")
+                    and skipped == set(skips) and passed | skipped == set(selected)
+                    and all(any(covers(s, n) for s in selectors) for n in selected)
+                    and not missed and not missing_required and all(r["nodeid"] in phases and r["outcome"] == "passed" and r.get("wasxfail") is None
+                                           for r in rows if r.get("is_subtest")))
+              wanted = (*selectors, *required, *skips)
+              def label(n):
+                  return max((s for s in wanted if covers(s, n)), key=len, default="outside_selection")
+
+              bad = []
+              for n in dict.fromkeys([*selected, *phases]):
+                  if n in passed or (n in skipped and n in skips):
+                      continue
+                  seen = {name for name, _outcome, _xfail in phases[n]}
+                  bad.append({"check": label(n),
+                              "missing_phases": sorted({"setup", "call", "teardown"} - seen)})
+              errors = Counter((label(r["nodeid"]), r["phase"], r["outcome"],
+                                r.get("error_type") or "no_exception_type")
+                               for r in rows
+                               if r["outcome"] != "passed" or r.get("wasxfail") is not None)
+              listed = data.get("listed")
+              unmatched = listed.get("unmatched") if isinstance(listed, dict) else None
+              record(phase, result="passed" if ok else "failed", process_exit=rc, coverage_drift=coverage_drift,
+                     pytest_exit=data["session_exit_code"], selected=len(selected),
+                     collected=data["tests_collected"], passed=len(passed),
+                     expected_count=expected_count, duplicate_selection=len(selected) - len(set(selected)),
+                     collection_failed=len(data["collection_failures"]),
+                     collection_skipped=len(data["collection_skips"]),
+                     listed_valid=isinstance(unmatched, list),
+                     unmatched=[s for s in selectors if isinstance(unmatched, list) and s in unmatched],
+                     crash=bool(data.get("worker_crash")),
+                     skipped=[s for s in skips if s in skipped],
+                     unexpected_skips=len(skipped - set(skips)),
+                     missing_expected_skips=[s for s in skips if s not in skipped],
+                     missing=missed, missing_required=missing_required,
+                     incomplete_cases=len(bad), incomplete=bad[:20],
+                     errors=[[*key, count] for key, count in errors.most_common(20)])
+              return ok
+
+          cases = {}
+          for line in os.environ['QUAL_CASES'].splitlines():
+              if not line.strip(): continue
+              count, node = line.split(maxsplit=1)
+              assert count.isdecimal() and int(count) > 0
+              assert node.startswith('tests/') and '.py::' in node and node not in cases
+              cases[node] = int(count)
+          assert cases
+          windows = platform.system() == 'Windows'
+          from importlib.util import find_spec
+          skips = () if find_spec("tiktoken") else ("tests/test_measure_review_pack.py::test_o200k_is_never_downloaded",)
+          checks = [run('targeted', list(cases), skips=skips, counts=cases, expected_count=sum(cases.values()))]
+
+          if not windows:
+              from tests import test_reference_book_budgets as books
+
+              book_file = "tests/test_reference_book_budgets.py"
+              skipped_growth = [f"{book_file}::{name}" for name in (
+                  "test_a_change_does_not_grow_the_body_map",
+                  "test_a_change_does_not_grow_bible_or_the_prompts",
+                  "test_a_change_does_not_grow_first_request_low_max",
+                  "test_a_change_does_not_grow_first_request_nano",
+              )]
+              os.environ["OURO_SIZE_RATCHET_BASE_REF"] = base
+              os.environ["OURO_BOOK_GROWTH_MODE"] = "block"
+              checks.append(run("size", ["tests/test_smoke.py", "tests/test_repo_health_smoke.py", book_file],
+                                skips=skipped_growth, marker="size_ratchet", expected_count=11))
+              checks.append(run("structure_docs", [
+                  "tests/test_domain_manifest.py", "tests/test_domain_report.py",
+                  "tests/test_architecture_facts.py", "tests/test_generated_inventories.py",
+                  "tests/test_docs_sync.py",
+              ], required=["tests/test_docs_sync.py::test_architecture_component_map_covers_every_live_runtime_module"]))
+
+              # This remains a qual-branch push. Evaluate the four skipped rules
+              # separately with their production measurement/verdict functions.
+              repo = Path.cwd()
+              measures = {k: lambda ref, k=k: books.ruled_text_bytes(repo, k, ref)
+                          for k in books.RULED_TEXTS}
+              measures[books.BODY_MAP_TEXT] = lambda ref: books.body_map_bytes(repo, ref)
+              for mode in ("low", "max", "nano"):
+                  key = "first_request_" + mode
+                  measures[key] = lambda ref, key=key: books.first_request_bytes(repo, key, ref)
+              pairs = {}
+              for key, measure in measures.items():
+                  before, after = (books._measured(measure, ref) for ref in (base, ""))
+                  numeric = all(type(n) is int and n > 0 for n in (before, after))
+                  ok, _ = books.book_growth_verdict(key, before, after, "block")
+                  pairs[key] = [before, after, ok] if numeric else [None, None, False]
+              ok = all(row[2] for row in pairs.values())
+              record("paired_growth", result="passed" if ok else "failed", base_tip_bytes=pairs)
+              checks.append(ok)
+
+          assert sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == product
+          assert sp.check_output(["git", "write-tree"], text=True).strip() == tree
+          sp.run(["git", "diff", "--quiet", "--"], check=True)
+          record("complete", result="passed" if all(checks) else "failed")
+          for phase, facts in proof.items():
+              if isinstance(facts, dict):
+                  print(phase, facts["result"], facts.get("reason", ""),
+                        "pytest_exit=", facts.get("pytest_exit", facts.get("process_exit")))
+          sys.exit(0 if all(checks) else 1)
+          PY
+
+      - name: Retain qualification facts only
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qual-review-density-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qual-review-density/binding.txt
+            ${{ runner.temp }}/qual-review-density/proof.json
+          retention-days: 7
+          if-no-files-found: error
