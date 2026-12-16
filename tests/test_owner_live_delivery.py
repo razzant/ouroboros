@@ -377,7 +377,7 @@ def test_peer_receipt_follows_public_project_placement_and_real_delivery(runtime
         assert words == "OK: message queued for delivery to the peer conversation."
     else:
         assert not delivered and not peer_replies
-        assert "PEER_DELIVERY_UNSUPPORTED" in words and "not delivered" in words
+        assert "PEER_DELIVERY_UNSUPPORTED" in words and "not delivered" in words and "](/api/" not in words
         assert not queued and not getattr(ctx, "_owner_message_sent", False)
     if name == "show_card":
         from ouroboros.card_store import load_card
@@ -413,7 +413,7 @@ class TestShowRecord:
         doc = tmp_path / "mockup.html"
         doc.write_bytes(b"<p>dock</p>")
         digest = hashlib.sha256(b"<p>dock</p>").hexdigest()
-        receipt, show = _send_file(ctx, file_path=str(doc)).split("\n")
+        receipt, show, _link = _send_file(ctx, file_path=str(doc)).split("\n")
         assert receipt == "OK: file 'mockup.html' accepted for delivery to owner chat."
         assert show == (f"Host fact: accepted for delivery: mockup.html, sha256 {digest[:12]}, 11 B. "
                         "Reviews on record naming these bytes: none in this task's recent records.")
@@ -432,7 +432,7 @@ class TestShowRecord:
             f"Reviews on record naming these bytes: result review {record_id} (settled, PASS); plan ask a1.")
         other = tmp_path / "other.html"
         other.write_bytes(b"<p>other</p>")
-        assert _send_file(ctx, file_path=str(other)).endswith(
+        assert _send_file(ctx, file_path=str(other)).split("\n")[1].endswith(
             "Reviews on record naming these bytes: none in this task's recent records.")
 
     @pytest.mark.parametrize("name, label", [("report-雪.txt", "report-雪.txt"),
@@ -458,13 +458,14 @@ class TestShowRecord:
         caption = r"Exact caption: \udcff."
         text = _send_file(ctx, file_path=str(doc), caption=caption)
         text.encode("utf-8")
-        receipt, show = text.split("\n")
+        receipt, show, link = text.split("\n")
         assert receipt == f"OK: file '{label}' accepted for delivery to owner chat."
         assert show.startswith(f"Host fact: accepted for delivery: {label}, sha256 {hashlib.sha256(data).hexdigest()[:12]}")
         [event] = ctx.event_queue.items  # fake sink, no real recipient
         assert ctx._owner_message_sent and not ctx.pending_events
         assert event["filename"] == name and event["caption"] == caption
         assert resolve_task_file_reference(ctx.drive_root, ctx.task_id, event["file_ref"]).read_bytes() == data
+        assert link == f"Link to it for any message: [{name if name == label else 'Download'}]({event['download_url']})"
 
     def test_material_fact_distinguishes_byte_and_literal_labels_without_filesystem_assumptions(self, tmp_path, monkeypatch):
         from ouroboros.tools.owner_delivery import show_record, shown_material

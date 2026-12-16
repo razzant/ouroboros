@@ -602,7 +602,7 @@ ouroboros/ — agent core and shared runtime (§6)
     tool_discovery.py — `list_available_tools`/`enable_tools`/`call_tool` (+ legacy hidden `call_mcp_tool`, grants nothing)
     tool_result.py, tool_catalog.py, tool_resolution.py — `ToolResult`, descriptors, arg/target binding
     arg_feedback.py — ignored-arg disclosures, typed refusals (DEVELOPMENT "LLM-first affordances")
-    owner_delivery.py — live/sticky `pending_events`, room-naming receipts
+    owner_delivery.py — live/sticky `pending_events`, room-naming receipts, a stored file's link
     recent_tasks.py — read-only context recovery
     query_code.py — `query_code` (Code navigation)
     edit_ops.py — `apply_patch`/`edit_batch` syntax/diff backing `write_file`, diff pulse
