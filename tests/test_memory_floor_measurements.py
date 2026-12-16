@@ -729,6 +729,44 @@ def test_story_holding_prices_the_rendered_records_and_list_without_headings():
         assert [totals.get(kind, 0) for kind in ("pages without part", "story lists")] == expected, level
 
 
+@pytest.mark.parametrize("holding_first", [False, True], ids=["story", "holding"])
+def test_cold_whole_story_formats_and_escapes_each_selected_quote_once(monkeypatch, holding_first):
+    from collections import Counter
+
+    from ouroboros import memory_view_account, memory_view_parts
+    from ouroboros.memory_form_facts import holding_room
+
+    page = _quoted_pages()[0]
+    snapshot = syn.snapshot(story=[page])
+    omit = f"quote:{page['id']}:0"
+    cases = [(_story_level(F7=(omit,)), {omit}, page["quotes"][1:]), (mv.FULL_VIEW, set(), page["quotes"])]
+    quote_line, escape = mv.quote_line, mv.json_chars
+    quote_lines = {quote_line(quote) for quote in page["quotes"]}
+    oracles = [(level, escape(mv.render_story(snapshot, level)), mf.view_tokens("\n".join(mv._page_lines(page, gone))),
+                Counter(map(quote_line, selected))) for level, gone, selected in cases]
+    formatted, escaped = Counter(), Counter()
+
+    def format_quote(quote):
+        line = quote_line(quote)
+        formatted[line] += 1
+        return line
+
+    def escape_text(text):
+        if text in quote_lines:
+            escaped[text] += 1
+        return escape(text)
+
+    monkeypatch.setattr(memory_view_account, "quote_line", format_quote)
+    monkeypatch.setattr(memory_view_parts, "quote_line", format_quote)
+    monkeypatch.setattr(mv, "json_chars", escape_text)
+    for level, chars, held, expected in oracles:
+        checks = ((lambda: mv.story_chars(snapshot, level), chars),
+                  (lambda: holding_room(snapshot, level)["tokens"]["pages without part"], held))
+        for price, value in reversed(checks) if holding_first else checks:
+            assert price() == value
+            assert formatted == escaped == expected
+
+
 def test_story_runs_price_draws_with_accounts_tellings_and_retold_rooms():
     """Simultaneous changes in grouped records and quotes leave the other runs' prices exact."""
     snapshot = _composition_snapshot()

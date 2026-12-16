@@ -279,6 +279,29 @@ def test_story_hit_does_not_skip_a_nested_source_failure_in_the_new_capture(tmp_
     assert not result["story"]
 
 
+@pytest.mark.parametrize("reader", ["standalone", "passive", "story-only", "linked-only"])
+def test_fresh_story_only_seeds_sealing_for_live_consumers(tmp_path, captures, monkeypatch, reader):
+    _store, _page, _revision, telling, _empty, _rows = _sealing_world(tmp_path)
+    calls = []
+    original = memory_sealing.sealing_records
+
+    def counted(store, story_records=None):
+        calls.append(story_records is not None)
+        return original(store, story_records)
+
+    monkeypatch.setattr(memory_sealing, "sealing_records", counted)
+    if reader == "standalone":
+        story, _status, _refusals = _story(tmp_path)
+    else:
+        spec = dataclasses.replace(mv.ROLE_DEFAULTS["integrator"], room_id="1" if reader == "passive" else None,
+                                   other_conversations=reader == "linked-only")
+        snapshot = mv.capture_memory_view(tmp_path, MAIN, spec, activate=reader != "passive")
+        assert snapshot.active and snapshot.room is None
+        story = snapshot.story
+    assert len(captures) == 1 and telling in {entry["id"] for entry in story}
+    assert calls == ([True, False] if reader == "linked-only" else [])
+
+
 def test_an_empty_sealing_capture_is_not_a_miss_or_a_future_answer(tmp_path, monkeypatch):
     from ouroboros.chronicle_store import capture
 

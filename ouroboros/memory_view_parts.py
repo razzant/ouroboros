@@ -31,9 +31,9 @@ def story_record_form(entry, addressed, leads):
     return "whole"
 
 
-def story_record_lines(entry, form, gone, whole, shorter):
+def story_record_lines(entry, form, gone, whole, shorter, *, quote_sink=None):
     """The fixed record framing and its selected lines, used in delivery and in the holding receipt."""
-    return whole(entry, gone) if form == "whole" else ["", shorter(entry, gone, lead=form != "address")]
+    return whole(entry, gone, quote_sink=quote_sink) if form == "whole" else ["", shorter(entry, gone, lead=form != "address")]
 
 
 class StoryPrices:
@@ -64,11 +64,16 @@ class StoryPrices:
     def quoted_lines(self, key, make, entry, gone, *, short):
         piece = ("story run", key)
         if not short and entry.get("quotes") and piece not in self.pieces:
-            # A full page reads its body, selected quotes, then fixes. Let the first draw keep that order,
-            # but subtract the quote prices before caching the fixed run for other selections.
-            padded = self._measure_lines(piece, lambda: make(gone))
-            self.pieces[piece] = padded - self.quotes(entry, gone, short=False)
-            return padded
+            # A full page reads its body, selected quotes, then fixes. Price quotes at that point without
+            # including them in the fixed run; each selected quote is formatted and escaped only on a miss.
+            quote_chars = 0
+
+            def take_quotes():
+                nonlocal quote_chars
+                quote_chars = self.quotes(entry, gone, short=False)
+
+            fixed = self.lines(key, lambda: make(gone, quote_sink=take_quotes))
+            return fixed + quote_chars
         return self.lines(key, lambda: make(None)) + self.quotes(entry, gone, short=short)
 
     def put(self, key, make, _kind="framing", sources=(), form="whole", *, quotes=None):

@@ -526,3 +526,25 @@ def test_saved_story_quotes_and_fixes_are_read_in_form_order(quotes, fixes, step
         for read in (mv.render_story, mv.story_chars, holding_room):
             with pytest.raises(error, match=match):
                 read(snapshot, level)
+
+
+def test_a_grouped_story_record_without_kind_still_fails_without_told_members():
+    page, = syn.placed_pages(1, 100)
+    del page["kind"]
+    snapshot = syn.snapshot(story=[page])
+    level = mv.FloorLevel((("F5", (page["id"],)), ("F5a", ("story",))))
+    for read in (mv.render_story, mv.story_chars):
+        with pytest.raises(KeyError, match="kind"):
+            read(snapshot, level)
+
+
+def test_a_whole_story_record_reads_its_body_before_quotes_and_fixes():
+    from ouroboros.memory_form_facts import holding_room
+
+    page, = syn.placed_pages(1, 100)
+    del page["text"]
+    page.update(quotes=[None], fixes=[{}])
+    snapshot = syn.snapshot(story=[page])
+    for read in (mv.render_story, mv.story_chars, holding_room):
+        with pytest.raises(KeyError, match="text"):
+            read(snapshot)

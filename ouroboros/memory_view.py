@@ -409,7 +409,8 @@ def _record_words(record: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def _story_pages(store: ChronicleStore, label: Callable[..., str], units: Mapping[str, memory_inventory.LegacyUnit],
-                 room_id: Optional[str] = None, terminal: Optional[Callable[..., Any]] = None) -> List[Dict[str, Any]]:
+                 room_id: Optional[str] = None, terminal: Optional[Callable[..., Any]] = None, *,
+                 seed_sealing: bool = False) -> List[Dict[str, Any]]:
     """Every acting page, part and telling not folded into a part (``room_id``'s alone, when named), and every
     account my selection shows, all rooms; the records a shown account tells in its place are marked ``told_by``.
 
@@ -421,7 +422,7 @@ def _story_pages(store: ChronicleStore, label: Callable[..., str], units: Mappin
 
     fixes = fix_map(store, acceptances := {})
     records = store.room_records(room_id, kinds=("page", "part", "telling"))
-    if room_id is None:
+    if seed_sealing and room_id is None:
         sealing_records(store, records)
     records = [record for record in records if not record.get("folded_into")]
     getattr(label, "warm", lambda _rooms: None)({str(record["room_id"]) for record in records
@@ -499,8 +500,8 @@ _STORIES_KEPT = 4
 
 
 @timed_section("memory_view.story")
-def capture_story(store: ChronicleStore, root: pathlib.Path, label: Callable[..., str],
-                   ) -> Tuple[List[Dict[str, Any]], Dict[str, Any], List[Dict[str, Any]]]:
+def capture_story(store: ChronicleStore, root: pathlib.Path, label: Callable[..., str], *,
+                  seed_sealing: bool = False) -> Tuple[List[Dict[str, Any]], Dict[str, Any], List[Dict[str, Any]]]:
     """``(story entries, story status, helper refusals)``; folded or not is ``memory_inventory``'s verdict.
 
     Every unfolded retold record keeps its current words, whatever its block: whole in the story until the
@@ -510,13 +511,14 @@ def capture_story(store: ChronicleStore, root: pathlib.Path, label: Callable[...
     the journal size of the last one, with equal legacy units, and whose room labels, page writers' later terminal
     rows and helper route answer as they did, is that capture byte for byte, so it is reused in this process; any
     other answer captures the story whole. Its entries are shared, and no reader mutates them (as a parsed view's).
+    ``seed_sealing`` shares a fresh read with the enclosing view's room or conversation readers, never a story hit.
     """
     with capture(root, tail="terminal"):  # one state for the identity and every read; inside a capture, that one
         size, units = store.stored_state(), memory_inventory.legacy_units(store, root)
         held = _STORIES.get(str(store.index_path)) if size is not None else None
         if held is None or held[:2] != (size, units) or not held[2].unchanged(label):
             sources = _StorySources(root, label)
-            held = (size, units, sources, _capture_story(store, sources, units))
+            held = (size, units, sources, _capture_story(store, sources, units, seed_sealing=seed_sealing))
             if size is not None:
                 _STORIES.pop(str(store.index_path), None)  # the newest last
                 _STORIES[str(store.index_path)] = held
@@ -526,8 +528,8 @@ def capture_story(store: ChronicleStore, root: pathlib.Path, label: Callable[...
     return list(story), dict(status), list(refusals)
 
 
-def _capture_story(store: ChronicleStore, sources: _StorySources, units: List[memory_inventory.LegacyUnit],
-                   ) -> Tuple[List[Dict[str, Any]], Dict[str, Any], List[Dict[str, Any]]]:
+def _capture_story(store: ChronicleStore, sources: _StorySources, units: List[memory_inventory.LegacyUnit], *,
+                   seed_sealing: bool) -> Tuple[List[Dict[str, Any]], Dict[str, Any], List[Dict[str, Any]]]:
     label = sources.label
     pointers = {pointer["node_id"]: pointer for pointer in memory_inventory.legacy_pointers(store)}
     open_rooms = {unit.room_id for unit in units if not unit.folded}
@@ -569,7 +571,8 @@ def _capture_story(store: ChronicleStore, sources: _StorySources, units: List[me
             refusals.append({"id": unit.record_id, "revision": entry.get("revision"), "label": entry["label"], "period": entry["period"],
                              "kind": str(unit.refusal.get("kind") or "refused"), "path": str(read.get("path") or ""),
                              **({"source_ref": _portable_ref(response)} if response.get("kind") == "task_source" else {})})
-    pages = _story_pages(store, label, {unit.record_id: unit for unit in units}, terminal=sources.terminal)
+    pages = _story_pages(store, label, {unit.record_id: unit for unit in units}, terminal=sources.terminal,
+                         seed_sealing=seed_sealing)
     told = told_map([entry for entry in pages if entry["kind"] == "account"])  # a retold record an account tells
     story = [{**entry, "told_by": told[entry["id"]]} if entry["id"] in told else entry for entry in story]
     progress = memory_inventory.legacy_progress(units)  # the helper retelling's alone: a transfer is no block
@@ -973,7 +976,9 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
                 "terminal" if spec.story or spec.room_id is not None and spec.room_page else "none")
         with capture(root, tail=tail) as derived:
             frontier, sequence = legacy_frontier(store), store.newest_sequence()  # the marks below read this state
-            story, story_status, refusals = capture_story(store, root, label) if spec.story else ([], {}, [])
+            seed_sealing = activate and (spec.room_id is not None or spec.other_conversations)
+            story, story_status, refusals = (capture_story(store, root, label, seed_sealing=seed_sealing)
+                                             if spec.story else ([], {}, []))
             if activate:
                 room, groups, marks, waiting, acting, registry = _capture_live(store, root, spec, label, story)
             else:  # standing-memory measurement keeps Main's mark selection but reads no open dialogue
@@ -1084,11 +1089,15 @@ def _told_lines(account_id: str, children: Mapping[str, List[Dict[str, Any]]]) -
             f"{_period(span)}{basis}; exact records and selections in the composition reader"]
 
 
-def _page_lines(entry: Mapping[str, Any], gone=()) -> List[str]:
+def _page_lines(entry: Mapping[str, Any], gone=(), *, quote_sink=None) -> List[str]:
     head = f"### {entry['label']} · {entry['period']} · {entry['kind']} {entry['id']}"
     if entry.get("kind") == "account":  # its words, compact composition, and new source changes still in full
         return ["", head, *account_lines(entry)]
-    lines = ["", head, _indented(entry["text"]), *page_quote_lines(entry, gone)]
+    lines = ["", head, _indented(entry["text"])]
+    if quote_sink is None:
+        lines.extend(page_quote_lines(entry, gone))
+    else:
+        quote_sink()  # pricing consumes the selected quotes here, outside the fixed run
     if entry.get("status") == "draft":
         lines.append(f"(draft by a helper ({entry.get('signer') or 'Light'}), not yet accepted or rejected by me)")
     elif entry.get("status") == "accepted":
@@ -1290,9 +1299,9 @@ def _story_runs(snapshot, gone, put):
             put(("story quotes", id(entry)), lambda omit=quotes: page_quote_lines(entry, omit, short=True),
                 "story_quotes", [entry], "counted_record_quotes", quotes=quotes)
         else:
-            put(("story record", id(entry), form), lambda omit=quotes: story_record_lines(entry, form, omit,
-                _page_lines, _page_short), "story_record", [entry], form, quotes=quotes)
-        has_told = ident in told and entry["kind"] != "telling"  # a telling's own line counts
+            put(("story record", id(entry), form), lambda omit=quotes, quote_sink=None: story_record_lines(
+                entry, form, omit, _page_lines, _page_short, quote_sink=quote_sink), "story_record", [entry], form, quotes=quotes)
+        has_told = entry["kind"] != "telling" and ident in told  # a telling's own line counts
         if grouped and has_told:
             put(("teller", id(entry)), lambda: [f"Account {ident}; memory_read(node_id='{ident}')"], "teller", [entry], "address")
         put(("told records", id(entry) if has_told else None), lambda: _told_lines(ident, told) if has_told else [],

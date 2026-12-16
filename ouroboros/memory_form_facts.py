@@ -699,8 +699,8 @@ def _hold_story(snapshot, gone, hold, held):
             tokens = held(("account", id(entry)), lambda: "\n".join(mv._page_lines(entry)))
         else:
             short = form != "whole"
-            padded = prices.quoted_lines(("story record", id(entry), form), lambda omit: story_record_lines(
-                entry, form, omit, mv._page_lines, mv._page_short), entry, quotes, short=short)
+            padded = prices.quoted_lines(("story record", id(entry), form), lambda omit, quote_sink=None: story_record_lines(
+                entry, form, omit, mv._page_lines, mv._page_short, quote_sink=quote_sink), entry, quotes, short=short)
             tokens = tokens_of(padded - (4 if short else 2))  # remove the trailing LF and, when short, the opening LF
         hold({"account": "accounts", "part": "parts", "telling": "tellings"}.get(kind, "pages without part"), "",
              f"memory_read(node_id='{ident}')", label=f"{entry.get('label', kind)} {ident}",
