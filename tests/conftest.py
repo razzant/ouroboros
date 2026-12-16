@@ -1081,6 +1081,7 @@ def _reset_display_projection_memory_between_tests(monkeypatch):
         monkeypatch.setattr(projections, "_CLOSED", threading.Event())
     if (facts := sys.modules.get("ouroboros.update_generation_facts")) is not None:
         monkeypatch.setattr(facts, "_pending", False)
+        monkeypatch.setattr(facts, "_retry_at", None)
         monkeypatch.setattr(facts, "_direct", None)
 
 
