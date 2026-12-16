@@ -43,18 +43,15 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "subagent_id": {
             "type": "string",
             "description": (
-                "Exact Available subagents actor id. The child snapshots that row; later Settings "
-                "edits cannot retarget it."
+                "Exact actor id from Available subagents. The child freezes that row against later Settings edits."
             ),
         },
         **computer_request_parameters(),
         "supervisor": {
             "type": "string",
             "description": (
-                "Optional enabled API-model row id from Available subagents for an Agent-session "
-                "child's supervisor, including subscription-backed models. Captures its model, "
-                "effort, account and processing preference. Omit to inherit my actual current "
-                "send binding. Agent-session rows cannot supervise; API children have no separate supervisor."
+                "Session-only supervisor: enabled API-model id from Available subagents (subscriptions too). "
+                "Captures model, effort, account and processing preference; omit for my current send binding."
             ),
         },
         "access": {"type": "string", "enum": ["inherit", *SESSION_ACCESS_LOWERING], "default": "inherit", "description":
@@ -65,29 +62,28 @@ def schedule_subagent_properties() -> Dict[str, Any]:
                 'private checking copy owes no apply: do not call integrate_delegated_patch to apply or reject its '
                 'changes.'
             )},
-        "objective": {"type": "string", "description": "Focused OUTCOME and scope, not a step-by-step script. A harness-dispatched child forwards work to its delegated run; a scripted objective can read as orders to execute natively."},
+        "objective": {"type": "string", "description": "Focused OUTCOME and scope, not steps. A session child forwards it to its run; a script can read as native orders."},
         "expected_output": {"type": "string", "description": "Child's concrete handoff."},
         "role": {"type": "string", "description": "Freeform lineage/UI role, e.g. architecture-reviewer; omit for none."},
-        "context": {"type": "string", "description": "Optional reference context, not instructions: give the purpose, prior decisions and material paths. For a harness-dispatched child this goes in the work order. See input_sources for what the host adds; it does not attach the whole conversation. Put recipes and details here, not in objective."},
+        "context": {"type": "string", "description": "Optional reference context, not instructions: purpose, prior decisions, material paths, recipes and details. For sessions it goes in the work order. See input_sources for what the host adds; it does not attach the whole conversation."},
         "input_sources": {
             "type": "string", "enum": ["shared", "declared"],
             "description": (
                 (
                     "Every child starts with my human's words for the work verbatim and dated, the marks in force and "
-                    'the knowledge outline, plus task authority. Native children/nannies also receive full SYSTEM/BIBLE '
-                    'and the body map. Omit or shared: normal research, implementation and review. Native adds '
+                    'the knowledge outline and task authority. Native children/nannies get full SYSTEM/BIBLE '
+                    'and the body map. Omit or shared: normal work. Native adds '
                     "room-claiming and linked note heads, my identity, life's top-level account (except nannies), room "
-                    'page, full assignment and attachments. Session leaves get the work order and those heads. Each '
-                    "fresh start or Continue may repeat eligible linked sources' complete rows from recorded link "
-                    "positions, including other people's words. See delegate_start for fit/refusals. declared: only for "
-                    'an independent first position or judge kept deliberately blind. Supply '
+                    'page, full assignment and eligible attachments. Sessions get the order and those heads. '
+                    "Starts and Continues may repeat eligible linked sources' complete rows from recorded link "
+                    "positions, including others' words (fit: delegate_start). declared: only for "
+                    'an independent first position or blind judge. Supply '
                     'objective/context/constraints without automatically loaded note heads or other shared memory '
-                    '(identity, life account, room page), dialogue, inherited parent context or attachments. Give the '
-                    "question and common raw material without my answer or peers' conclusions. Either choice can select "
-                    'knowledge_notes. Other knowledge stays one read away. A declared parent passes declared by omission '
-                    'and refuses shared. Selection lasts this task. The assignment defines retention/collaboration; results/messages may '
-                    'broaden input. It prescribes no exchange sequence or transport, provides no access isolation and '
-                    'implies nothing about provider context or priors.'
+                    '(identity, life account, room page), dialogue, inherited parent context or attachments in the brief. '
+                    "Give the question and common sources without my or peers' answers. Either choice can select "
+                    'knowledge_notes. Other knowledge stays one read away. A declared parent passes declared and refuses shared. '
+                    'Selection lasts this task. The assignment defines retention/collaboration; results/mail may broaden input. '
+                    'Selection prescribes no exchange sequence or transport, isolates no access and implies no provider context or priors.'
                 )
             ),
         },
@@ -100,14 +96,13 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "memory_view": {
             "type": "object",
             "description": (
-                "Optional widening of the child's memory view by field, e.g. {\"knowledge\": true} starts it with the whole "
-                "knowledge base instead of the outline. Fields: story, room_page, room_lanes, origin_words, "
-                "other_conversations, marks (all|room_and_global), knowledge, owner_words. An API child starts with my "
-                "story at the level my memory fits at now, whole where I hold none, each shortened record by its address: "
-                "story true starts it whole, false leaves it out. Otherwise it only widens: my human's words and the marks "
-                "in force can be turned on, never off (owner_words false and marks none are refused), and any other "
-                "field is refused here. Omitted: the role's default view. A value the view does not know is refused "
-                "at the child's start with the role default and one event."),
+                "Omit for the role default. Widen by field: {\"knowledge\": true} gives the whole knowledge base, "
+                "not its outline. Fields: story, room_page, room_lanes, origin_words, other_conversations, "
+                "marks (all|room_and_global), knowledge, owner_words. An API child gets my story at the level my memory "
+                "fits at now, whole if I hold none, shortened records by address. story true sends it whole, false "
+                "omits it. Otherwise widen only: my human's words and active marks can be turned on, never off. "
+                "Other fields, owner_words false and marks none are refused here. Unknown values at child start: "
+                "refusal, role default, one event."),
         },
         "memory_mode": {
             "type": "string",
@@ -131,7 +126,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             # self_worktree (the trap behind the read-only-audit cancel-storm). It is NOT
             # an acting VALID_WRITE_SURFACES member — it normalizes to the omit path.
             "enum": ["read_only", "self_worktree", "external_workspace", "genesis"],
-            "description": "read_only (default/omitted) keeps the native child/nanny read-only. Acting surfaces self_worktree, external_workspace (native children write shared files directly) and genesis are defined with their integration in the tool description; they require mutative subagents enabled (default ON in advanced/pro).",
+            "description": "read_only (default) keeps native child/nanny read-only. Acting surfaces above require mutative subagents enabled (default ON in advanced/pro). With external_workspace native children write shared files directly.",
         },
         "write_root": {"type": "string", "description": "external_workspace project directory, with or without Git; never runtime data, including installed skills. Omit for a new cooperative shared Git tree. Ignored for self_worktree (source: workspace_root), read_only and genesis (own empty root)."},
         "directory_strategy": {
@@ -147,17 +142,25 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "description": "Agent-session ordinary folders: relative inputs for copy (nonempty required), or direct capture footprint including future outputs. ['.'] selects the whole folder. Native children declare outputs on file/process tools.",
         },
         **attachment_parameters(
-            "Your retained inputs, for an agent_session child only (API children refuse both): the first start of "
-            "the child's work order attaches them; its later starts, continuations and replacements select their own. "
-            "With input_sources=declared only these inputs are copied to the child."),
+            "Session children only (API children refuse both). First work-order start imports selected retained "
+            "inputs (parent manifest or owner_text mail, listed in the work order). Later starts, continuations and "
+            "replacements reselect. With declared inputs only these enter the scheduled manifest. Automatic folderless "
+            "lineage copies can include other files unless replaced by nonempty input_files. Read rights stay."),
+        "inherited_attachment_paths": {
+            "type": "array", "items": {"type": "string"},
+            "description": "Shared only: omit for default initial copies, [] for none, or list up to 32 distinct staged "
+            "attachments/<name> paths (images allowed) from initial inputs or owner_text mail (routed late answers "
+            "included, live quiz_answer excluded). The cutoff is at scheduling, even for unread mail. "
+            "Read rights and later addressed files stay. "
+            "attachment_paths imports within this set.",
+        },
         **input_files_parameter(
-            "Omit write_surface or use read_only. Checked for caller and child before queueing; [] reports an empty "
-            "receipt. API children read each copy with read_file. The first session start verifies retained bytes "
-            "unless it explicitly replaces the selection."),
+            "Omit write_surface or use read_only. Checks caller and child before queueing. [] gives an empty receipt. "
+            "API children use read_file. The first session start verifies retained bytes unless it replaces the selection."),
         **knowledge_notes_parameter(
-            "Checked before queueing. The first session start uses these whole current notes unless it explicitly "
-            "selects its own. Continuations and replacements do not inherit the selection. An API child receives "
-            "only the addresses. Explicit selections work with declared input. Omit or pass [] to name none."),
+            "Checked before queueing. The first session start uses these whole current notes unless it selects its own. "
+            "Continuations and replacements reselect. An API child receives only the addresses. "
+            "Explicit selections work with declared input. Omit or [] for none."),
         "protected_paths_grant": {"type": "boolean", "default": False, "description": "Allow the child to modify protected paths in its self_worktree, directly or by applying its own children's patches. Pro runtime mode needs it, Cyber Pro does not, lower modes refuse either way; you still re-check at integration."},
         "external_tool_grants": {"type": "array", "items": {"type": "string"}, "description": "Optional extension/MCP tool names to grant this mutative child. Denied by default."},
         "allowed_origins": {
@@ -195,9 +198,10 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "Concrete, checkable done claims (plain strings), stored as contract acceptance_claims with IDs claim_1..N in list order. "
-                "verify_and_record links receipts by criterion_id for per-claim support at absorption. "
-                "Parent claims are NEVER inherited. Omitted/empty/blank means no claims."
+                "Checkable done claims as strings; omit unless you can name real checks. "
+                "Contract acceptance_claims assigns IDs claim_1..N in order. "
+                "verify_and_record links receipts by criterion_id for per-claim support at absorption. Parent claims are NEVER inherited. "
+                "Omitted, empty or blank means no claims."
             ),
         },
         "route_options": {
@@ -450,6 +454,19 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
             input_source_fields["input_sources"] = selected
     except ValueError as exc:
         return {"reason": "INPUT_SOURCE_SELECTION_INVALID"}, f"⚠️ TOOL_ARG_ERROR (schedule_subagent): {exc}."
+    if "inherited_attachment_paths" in params:
+        from ouroboros.delegate_documents import DocumentSelectionError, validate_attachment_paths
+
+        paths = params["inherited_attachment_paths"]
+        try:
+            validate_attachment_paths(paths, "inherited_attachment_paths")
+        except DocumentSelectionError as exc:
+            return {}, SCHEDULE_REFUSAL + exc.detail
+        if input_source_fields.get("input_sources") == "declared":
+            return {}, SCHEDULE_REFUSAL + "inherited_attachment_paths requires shared input_sources."
+        if not set(directory_options.get("attachment_paths", ())).issubset(paths):
+            return {}, SCHEDULE_REFUSAL + "attachment_paths must be a subset of inherited_attachment_paths."
+        input_source_fields["inherited_attachment_paths"] = list(paths)
     resource_policy = normalize_resource_policy(parent.get("resource_policy") or metadata.get("resource_policy"))
     if "allowed_origins" in selections:
         origins = selections["allowed_origins"]
