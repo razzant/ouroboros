@@ -488,6 +488,10 @@ def get_tools() -> List[ToolEntry]:
                         "owner_words": {"type": "string", "description": (
                             "Cite only a real request for this assignment. Your human's independent work does not wait "
                             "for Consciousness to be on. " + _OWNER_WORDS_PARAM)},
+                        "workspace": {"type": "string", "default": "", "description": (
+                            "'none' starts the future task without this Project's folder, as start_task does, so it "
+                            "never waits for another work writing there; empty keeps the folder. A note starts no task "
+                            "and work for a place keeps its binding's choice: neither changes.")},
                         "mine": {"type": "boolean", "description": (
                             "true: your own work waits while Consciousness is off. An uncited assignment you start "
                             "from a wake or place waits too, even without mine.")},
@@ -629,11 +633,10 @@ def _destination_error(ctx: ToolContext, destination: Any, *, new_work: bool) ->
 
 def _handle_schedule_followup(ctx: ToolContext, **params) -> str:
     if _is_delegated_subagent(ctx):
-        return (
-            publish_no_effect(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=("ERROR: FOLLOWUP_SUBAGENT_REFUSED: a delegated subagent holds narrower-than-parent "
-            "authority and may not mint future root tasks. Report the wait instant to your "
-            "parent instead; the parent (or the owner) decides whether to schedule a follow-up.")))
-        )
+        return publish_no_effect(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=(
+            "ERROR: FOLLOWUP_SUBAGENT_REFUSED: a delegated subagent holds narrower-than-parent authority and may not "
+            "mint future root tasks. Report the wait instant to your parent instead; the parent (or the owner) decides "
+            "whether to schedule a follow-up.")))
     task_id = str(getattr(ctx, "task_id", "") or "").strip()
     if not task_id:
         return publish_no_effect(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=("ERROR: FOLLOWUP_TASK_ID_REQUIRED: a durable follow-up must belong to a real task.")))
@@ -646,6 +649,9 @@ def _handle_schedule_followup(ctx: ToolContext, **params) -> str:
     if not isinstance(notify, bool):
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
             "ERROR: FOLLOWUP_NOTIFY_INVALID: notify must be true (a note) or false (a wake-up task). Nothing was scheduled.")))
+    if (folderless := str(params.get("workspace") or "").strip().lower()) not in ("", "none"):
+        return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+            f"ERROR: FOLLOWUP_WORKSPACE_INVALID: workspace={folderless!r}; it is 'none' or empty. Nothing was scheduled.")))
     if notify:
         from ouroboros.tools.control_runtime import owner_contact_refusal
 
@@ -655,10 +661,8 @@ def _handle_schedule_followup(ctx: ToolContext, **params) -> str:
     run_at_raw = str(params.get("run_at") or "").strip()
     cron = str(params.get("cron") or "").strip()
     if bool(run_at_raw) == bool(cron):
-        return (
-            publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=("ERROR: FOLLOWUP_TRIGGER_REQUIRED: supply exactly one of run_at (one-shot) "
-            "or cron (recurring).")))
-        )
+        return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+            "ERROR: FOLLOWUP_TRIGGER_REQUIRED: supply exactly one of run_at (one-shot) or cron (recurring).")))
     timezone = str(params.get("timezone") or "").strip()
     timezone_note = ""
     if run_at_raw:
@@ -676,10 +680,9 @@ def _handle_schedule_followup(ctx: ToolContext, **params) -> str:
                 "timezone", timezone, "it applies only to recurring cron follow-ups; run_at carries its own offset") + "."
             timezone = ""
         if instant is None:
-            return (
-                publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(f"ERROR: FOLLOWUP_RUN_AT_INVALID: {run_at_raw!r} is not a parseable ISO 8601 "
-                "instant. Example: 2026-08-19T12:20:00+03:00 (naive times read as UTC).")))
-            )
+            return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+                f"ERROR: FOLLOWUP_RUN_AT_INVALID: {run_at_raw!r} is not a parseable ISO 8601 instant. "
+                "Example: 2026-08-19T12:20:00+03:00 (naive times read as UTC).")))
         trigger = {"type": "once", "run_at": instant.isoformat()}
     else:
         from ouroboros.schedule_contract import cron_error, timezone_error
@@ -759,7 +762,7 @@ def _handle_schedule_followup(ctx: ToolContext, **params) -> str:
             return _register_followup(ctx, task_id, drive_root, objective, context,
                                       trigger, cron, timezone, timezone_note, origin, relation,
                                       reasoning_effort=effort, name=str(params.get("name") or "").strip(),
-                                      owner_basis=owner_basis, mine=mine is True)
+                                      owner_basis=owner_basis, mine=mine is True, folderless=folderless == "none")
     except ScheduleStoreUnreadable as exc:
         # A missed table lock (ScheduleLockTimeout) or an unparseable table: the
         # follow-up was NOT registered, and the refusal says so in the text ABI
@@ -867,7 +870,7 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
                        objective: str, context: str, trigger: Dict[str, Any], cron: str,
                        timezone: str, timezone_note: str, origin: dict, relation: dict,
                        *, reasoning_effort: str = "", name: str = "", owner_basis: dict | None = None,
-                       mine: bool = False) -> str:
+                       mine: bool = False, folderless: bool = False) -> str:
     """The pending read, the record build and the write — all under the schedule lock."""
     from supervisor.queue import upsert_scheduled_task
 
@@ -947,6 +950,8 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
     elif not carrier:
         # The owner's own work related to a place: an ordinary follow-up keeping only the relation.
         record["task"]["metadata"].update(presence_root_relation(metadata_src))
+    if folderless := folderless and bool(project_id) and not carrier:  # start_task's opt-out (worker_promotion)
+        record["task"]["metadata"]["resource_intent"] = {"kind": "explicit_none", "project_id": project_id}
     from supervisor.queue import ScheduleRefused, ScheduleStoreUnreadable
 
     try:
@@ -990,5 +995,6 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
         f"record is durable in state/scheduled_tasks.json and {lifecycle}; the owner can "
         f"disable or delete it from the Schedules surface. Relationship: {relation['kind']}; "
         f"hold: {stored.get('followup_hold') or 'none'}; wait: {stored.get('followup_wait') or 'none'}."
-        f"{audit_note}{timezone_note}{_own_time_note(drive_root, stored)}"
+        + (" Folder: none (workspace='none'), so it never waits for a writer of this room's folder." if folderless else "")
+        + f"{audit_note}{timezone_note}{_own_time_note(drive_root, stored)}"
     )
