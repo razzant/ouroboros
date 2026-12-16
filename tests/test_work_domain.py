@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import io
 import os
 import pathlib
@@ -199,6 +200,87 @@ def test_architecture_impact_reads_only_admitted_work_book_sources(env, monkeypa
     partial = registry.execute("query_code", options)
     assert "incomplete frozen-contract table row" in partial
     assert "frozen-contract row(s) affected" not in refused + unavailable + partial
+
+
+@pytest.mark.parametrize("managed", [False, pytest.param(True, marks=posix_host)], ids=["native", "managed"])
+def test_cached_patch_observation_borrows_work_objects_without_forwarding_service_alternates(env, monkeypatch, managed):
+    from ouroboros.tools.patch_staging import observed_index
+
+    suffix = ":\n" if os.name != "nt" else ""  # a list delimiter and newline are literal pathname bytes
+    repo = _work_repo(env.work / ("repo ; space" + suffix), {"a.txt": "before\n"})
+    _git(repo, "config", "core.autocrlf", "false")
+    (repo / "a.txt").write_bytes(b"before\n")
+    _git(repo, "add", "--", "a.txt")
+    _git(repo, "commit", "-qm", "LF fixture", "--allow-empty")
+    (repo / "a.txt").write_bytes(b"after\n")
+    patch = _git(repo, "--no-optional-locks", "diff", "--full-index")
+    index = repo / ".git" / "index"
+    before = index.read_bytes()
+    if managed:
+        foreign = env.root / "service-only-objects"
+        foreign.mkdir()
+        monkeypatch.setenv("GIT_ALTERNATE_OBJECT_DIRECTORIES", str(foreign))
+        docker = _managed(env, monkeypatch, staging_root=str(env.work / "staging"))
+    with service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen:
+        with observed_index(repo, private_objects=True) as git:
+            git("read-tree", "HEAD")
+            assert git("show", ":a.txt").rstrip() == b"before"
+            git("apply", "--cached", "--3way", "-", stdin=patch)
+            assert git("show", ":a.txt").rstrip() == b"after"
+            oid = git("rev-parse", ":a.txt").decode("ascii").strip()
+    assert index.read_bytes() == before and (repo / "a.txt").read_bytes() == b"after\n"
+    assert not (repo / ".git" / "objects" / oid[:2] / oid[2:]).exists()
+    if managed:
+        assert seen == [] and attached(docker, "--cached") and not docker.records()
+        assert all(str(foreign) not in str(call) for call in docker.calls())
+
+
+@posix_host
+def test_native_preimages_keep_crlf_in_the_bound_work_mapping(env, monkeypatch):
+    from ouroboros import confined_files, workspace_file_outputs as outputs
+
+    repo = env.work / "repo"
+    nested = repo / "nested"
+    nested.mkdir(parents=True)
+    source_alias = env.root.resolve() / "source-alias"
+    source_alias.symlink_to(repo, target_is_directory=True)
+    env.manage(section(env, engine=False, path_mappings=[
+        {"host_path": str(env.work), "backend_path": str(env.work)},
+        {"host_path": str(nested), "backend_path": "/nested-bind"},
+    ]))
+    assert work_domain.work_spelling(source_alias) == str(repo)
+    assert work_domain.container_path(nested / "raw.txt") == "/nested-bind/raw.txt"
+
+    crlf, lf = b"one\r\ntwo\r\n", b"one\ntwo\n"
+    paths = ["raw.txt", "nested/raw.txt", "nested/clean.txt"]
+    for name in paths:
+        (repo / name).write_bytes(lf if name.endswith("clean.txt") else crlf)
+        (repo / name).chmod(0o644)
+
+    def git(*args):
+        assert args == ("rev-parse", "--show-object-format")
+        return b"sha1\n"
+
+    def no_work_process(*_args, **_kwargs):
+        pytest.fail("preimage intake must not launch a process in Work")
+
+    anchored, confined = [], confined_files.confined_directory
+
+    def open_parent(root, parts=(), **kwargs):
+        anchored.append((os.fspath(root), tuple(parts)))
+        return confined(root, parts, **kwargs)
+
+    monkeypatch.setattr(work_domain, "run_in_work", no_work_process)
+    monkeypatch.setattr(confined_files, "confined_directory", open_parent)
+    clean_oid = hashlib.sha1(b"blob 8\0" + lf).hexdigest().encode("ascii")
+    inventory = b"".join(b"100644 blob " + clean_oid + b"\t" + n.encode() + b"\0" for n in paths)
+    with service_effects_on(env.work, source_alias, allowed_opens=(str(env.work), str(nested))) as seen:
+        observed = outputs.observe_native_preimages(source_alias, git, b"", paths, set())
+        receipt = outputs.finish_native_preimages(source_alias, source_alias, inventory, observed)
+    assert seen == [], seen
+    assert anchored == [(str(env.work), ("repo",)), (str(nested), ())] * 2
+    side = {"kind": "file", "size": len(crlf), "sha256": hashlib.sha256(crlf).hexdigest(), "mode": 0o644}
+    assert receipt == {"received_git_preimages": {}, "git_file_preimages": {"raw.txt": side, "nested/raw.txt": side}}
 
 
 @posix_host

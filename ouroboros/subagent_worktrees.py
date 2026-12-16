@@ -542,7 +542,7 @@ class ExecutionSnapshotHandle:
     provisioning_sec: float = 0.0
     git_dir: str = ""  # Stable shared Git metadata survives deletion of a source worktree.
     copy_root: str = ""  # Set when the run starts below the root of this prepared copy.
-
+    clean_dispatch: bool = False
 
 def _git_env_index(index_path: Path) -> Dict[str, str]:
     return _host_env(GIT_INDEX_FILE=str(index_path))
@@ -588,7 +588,7 @@ _SNAPSHOT_IDENTITY = {"GIT_AUTHOR_NAME": "Ouroboros", "GIT_AUTHOR_EMAIL": "ourob
 def snapshot_commit(source: Path, *, message: str, parent: str = "",
                     held_out: str = "", held_keep: frozenset = frozenset(), plan_reading: bool = False,
                     keep_out: Optional[Callable[[str], bool]] = None, run: Optional[Callable[..., Any]] = None,
-                    ) -> Tuple[str, str, str, List[Dict[str, Any]]]:
+                    source_preimages: Optional[dict] = None) -> Tuple[str, str, str, List[Dict[str, Any]]]:
     """Commit ``source``'s current files without touching its index, HEAD or files.
 
     A private index copied from the source's real index (its stat cache makes an
@@ -603,9 +603,9 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
     ``held_out`` names a folder (a run's ``.review-evidence/``) whose files stay out
     of the commit unless listed in ``held_keep`` (what the baseline already holds):
     named evidence is retained beside the capture, never hashed into the source's
-    object database. ``plan_reading`` keeps a resolved gitlink's recorded reference and an unmerged one's stage-2
-    row at stage 0 (named ``unmerged_gitlink`` with its rows); ``keep_out`` leaves out the untracked paths it accepts
-    (its caller names them); ``run`` stands for ``work_domain.run``. Returns ``(commit, tree, head, excluded)``."""
+    object database. ``plan_reading`` keeps recorded gitlinks (stage 2 for unmerged links, naming their stages);
+    ``keep_out`` leaves out untracked paths for its caller to name. ``source_preimages`` receives native
+    file-return observations. ``run`` replaces ``work_domain.run``. Returns ``(commit, tree, head, excluded)``."""
     head_proc = _git(source, "rev-parse", "--verify", "HEAD", check=False, run=run)
     head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
     located = Path(_git(source, "rev-parse", "--git-path", "index", run=run).stdout.strip())
@@ -621,9 +621,9 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
             work_domain.copy_file(real_index, index)
         else:
             _git_env(source, "read-tree", "--empty", env=env, run=run)
-        absent = git_observation.unhide_live_entries(
-            lambda *args, stdin=b"": _git_env(source, *args, env=env, input_bytes=stdin, run=run).stdout,
-            lambda rel: work_domain.lexists(source / rel))
+        def git(*args: str, stdin: bytes = b"") -> bytes:
+            return _git_env(source, *args, env=env, input_bytes=stdin, run=run).stdout
+        absent = git_observation.unhide_live_entries(git, lambda rel: work_domain.lexists(source / rel))
         stage: List[str] = []
         dropped: List[str] = []
         ours: List[bytes] = []  # an unmerged gitlink's stage-2 row at stage 0, written to this private index only
@@ -633,7 +633,7 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
             return bool(prefix) and (rel == prefix.rstrip("/") or rel.startswith(prefix)) and rel not in held_keep
 
         rows: Dict[str, tuple] = {}  # every stage's "mode object stage": a conflict may name a gitlink in any of them
-        for item in _git_env(source, "ls-files", "-s", "-z", env=env, run=run).stdout.split(b"\0"):
+        for item in git("ls-files", "-s", "-z").split(b"\0"):
             meta, _, raw = item.partition(b"\t")
             if raw:
                 rows.setdefault(raw.decode("utf-8", errors="surrogateescape"), (raw, []))[1].append(meta)
@@ -679,16 +679,17 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
         if prefix:
             excluded.append({"path": prefix.rstrip("/"), "reason": "named_evidence"})
         if dropped:
-            _git_env(source, "update-index", "-z", "--force-remove", "--stdin", env=env,
-                     input_bytes=_nul_input(dropped), run=run)
+            git("update-index", "-z", "--force-remove", "--stdin", stdin=_nul_input(dropped))
         if ours:  # after that removal: the conflicted link's own side, as one stage-0 entry
-            _git_env(source, "update-index", "-z", "--index-info", env=env, input_bytes=b"".join(ours), run=run)
-        if stage:
-            # Each named path's CURRENT bytes (an absent one leaves the index), and nothing else.
-            _git_env(source, "update-index", "-z", "--add", "--remove", "--stdin", env=env,
-                     input_bytes=_nul_input(stage), run=run)
-        tree = _git_env(source, "write-tree", env=env, run=run).stdout.decode("utf-8").strip()
+            git("update-index", "-z", "--index-info", stdin=b"".join(ours))
         base = parent or head
+        unchanged = git_observation.raw_unchanged_paths(git, lambda rel: work_domain.lstat(source / rel), base, stage, whole_tree=True)
+        if source_preimages is not None:
+            from ouroboros.workspace_file_outputs import observe_native_preimages
+            source_preimages["native"] = observe_native_preimages(source, git, head, stage, unchanged)
+        if stage := [rel for rel in stage if rel not in unchanged]:
+            git("update-index", "-z", "--add", "--remove", "--stdin", stdin=_nul_input(stage))
+        tree = git("write-tree").decode("utf-8").strip()
         commit = _git_env(source, "commit-tree", tree, *(["-p", base] if base else []), "-m", message,
                           env=_host_env(**_SNAPSHOT_IDENTITY), run=run).stdout.decode("utf-8").strip()
     finally:
@@ -700,8 +701,7 @@ def provision_execution_snapshot(
     *, target_root: Any, task_id: Any, snapshot_id: str,
     worktree_root: Optional[Any] = None, data_dir: Optional[Any] = None,
 ) -> ExecutionSnapshotHandle:
-    """Provision a run-owned current-tree snapshot; custody owns its lifetime.
-    Writers and evidence-only investigations get the same linked worktree."""
+    """Provision a run-owned current-tree snapshot; custody owns its lifetime."""
     return _provision_git_copy(
         target_root=target_root, task_id=task_id, snapshot_id=snapshot_id,
         worktree_root=worktree_root, data_dir=data_dir,
@@ -732,14 +732,11 @@ def _provision_git_copy(
     parent_task_id: str = "",
     source_is_system_repo: bool = True,
 ) -> ExecutionSnapshotHandle | WorktreeHandle:
-    """Snapshot ``target_root``'s REAL current tree into a private linked worktree.
+    """Pin the real current tree and publish custody before creating the linked checkout.
 
-    The snapshot commit is pinned (``refs/ouroboros/delegated/<snap>``, or the
-    task copy's ``subagent/<task>`` branch) and the copy's record is written
-    BEFORE the worktree exists, so a crash at any later point leaves a copy that
-    custody GC can name. A failure undoes everything it made and raises with
-    git's own words.
+    The pin is the delegated baseline ref or native child branch. Failure unwinds its own claim and checkout.
     """
+    from ouroboros.workspace_file_outputs import finish_native_preimages
     target = work_domain.settle(target_root, identical=True)  # a work repository's copy: Git names folders as here
     if not work_domain.exists(target / ".git"):
         raise ValueError(f"delegated execution snapshot target {target} is not a git working tree")
@@ -766,15 +763,13 @@ def _provision_git_copy(
     # its admin dir and pin are replaced below.
     if _deletable(wt_path, root) and work_domain.exists(wt_path):
         work_domain.remove_tree(wt_path, local=_force_rmtree)
+    observations, preimages = {}, {"received_git_preimages": {}}
     baseline_sha, tree_sha, target_head, excluded = snapshot_commit(
-        target, message=f"ouroboros: delegated-run baseline {snap}")
+        target, message=f"ouroboros: delegated-run baseline {snap}", source_preimages=observations if task_copy else None)
     manifest_raw = _git_env(target, "ls-tree", "-r", "-z", tree_sha, env=_host_env()).stdout
-    if task_copy and target_head and tree_sha == _git(target, "rev-parse", f"{target_head}^{{tree}}").stdout.strip():
+    at_head, source_index_clean = git_observation.dispatch_basis(target, target_head, tree_sha, manifest_raw, _git)
+    if task_copy and target_head and at_head:
         baseline_sha = target_head
-    source_index_clean = bool(target_head and _git(
-        target, "diff-index", "--cached", "--quiet", target_head, "--", check=False).returncode == 0)
-    manifest_digest = hashlib.sha256(manifest_raw).hexdigest()
-    entry_count = sum(1 for chunk in manifest_raw.split(b"\0") if chunk)
 
     def recorded(provisioning_sec: float) -> Tuple[Any, Dict[str, Any]]:
         if task_copy:
@@ -783,13 +778,13 @@ def _provision_git_copy(
                 repo_dir=str(target), created_at=time.time(), parent_task_id=parent_task_id,
                 source_is_system_repo=source_is_system_repo, target_head=target_head,
                 source_index_clean=source_index_clean, git_dir=git_dir)
-            return owned, asdict(owned)
+            return owned, {**asdict(owned), "clean_dispatch": at_head and source_index_clean, **preimages}
         handle = ExecutionSnapshotHandle(
             snapshot_id=snap, task_id=task, path=str(wt_path), target_root=str(target),
             baseline_ref=baseline_ref, baseline_sha=baseline_sha, baseline_tree=tree_sha,
-            manifest_digest=manifest_digest, target_head=target_head, created_at=time.time(),
-            entry_count=entry_count, excluded_untracked=tuple(excluded),
-            provisioning_sec=provisioning_sec, git_dir=git_dir)
+            manifest_digest=hashlib.sha256(manifest_raw).hexdigest(), target_head=target_head, created_at=time.time(),
+            entry_count=manifest_raw.count(b"\0"), excluded_untracked=tuple(excluded),
+            provisioning_sec=provisioning_sec, git_dir=git_dir, clean_dispatch=at_head and source_index_clean)
         return handle, {**asdict(handle), "kind": _KIND_DELEGATED_EXEC}
 
     _, row = recorded(0.0)
@@ -799,6 +794,8 @@ def _provision_git_copy(
         claimed = True
         _git(target, "update-ref", baseline_ref, baseline_sha)
         _check_out(target, wt_path, baseline_sha, branch=branch)
+        if observations:
+            preimages = finish_native_preimages(target, wt_path, manifest_raw, observations["native"])
         handle, row = recorded(round(time.monotonic() - started, 3))
         _put_record(row, data_dir)
     except Exception:
