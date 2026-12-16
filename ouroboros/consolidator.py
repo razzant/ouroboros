@@ -147,7 +147,8 @@ def _call_consolidation_llm(
                 credentialProfileId=getattr(evidence, "credential_profile_id", "") or options.get("credential_profile_id", ""),
                 accountFingerprint=getattr(evidence, "account_fingerprint", "") or options.get("account_fingerprint", ""),
             )
-        density = _route_calibration_ratio(None, evidence.route_fp, route["model"])
+        from ouroboros.density_identity import route_scope
+        density = _route_calibration_ratio(None, evidence.route_fp, route["model"], tokenizer=route_scope(route, evidence))
         def measure(messages: List[Dict[str, Any]]) -> int:
             return ceil(estimate_context_prompt_tokens(
                 messages, values["tools"],

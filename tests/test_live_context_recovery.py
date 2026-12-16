@@ -223,7 +223,8 @@ def test_a_call_lists_the_review_that_fits_at_the_density_its_own_size_is_priced
     evidence_store.record_token_density(root, host.plan.model, prompt_chars=4 * witness,
                                         prompt_tokens=round(witness * 1.45),
                                         route_fp=host.turn.observation_fingerprint(),
-                                        basis=evidence_store.MAIN_DENSITY_BASIS, view_kind=host.plan.view_kind)
+                                        basis=evidence_store.MAIN_DENSITY_BASIS, view_kind=host.plan.view_kind,
+                                        tokenizer=host.plan.density_scope)
     seen['cut'] = None
     window = alone + reserve + 80
     _, request, evidence = session(window)
@@ -265,7 +266,8 @@ def test_a_fresh_call_prices_a_chosen_read_in_the_windows_measured_tokens(host_w
             'measurement']
     raw = measured()['raw_input_tokens']
     record_token_density(host.ctx.drive_root, host.plan.model, prompt_chars=4 * raw, prompt_tokens=round(raw * ratio),
-                         route_fp=host.plan.route_fp, view_kind=host.plan.view_kind, basis=MAIN_DENSITY_BASIS)
+                         route_fp=host.plan.route_fp, view_kind=host.plan.view_kind, basis=MAIN_DENSITY_BASIS,
+                         tokenizer=host.plan.density_scope)
     body = cc._context_tokens_for_messages([result], 1.0) - cc._context_tokens_for_messages(
         [{**result, 'content': ''}], 1.0)
     # The usable input lies between the raw body and its measured price.

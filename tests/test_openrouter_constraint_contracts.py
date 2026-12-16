@@ -232,8 +232,10 @@ def test_a_helpers_input_is_counted_at_its_own_measured_density(catalog, monkeyp
                                    "openrouter", ts=ce.utc_now_iso())
     monkeypatch.setattr(ce, "probe", lambda *_a, **_k: window)  # the cached window, never fetched
     if witness:
+        from ouroboros.density_identity import target_scope
         ce.record_token_density(ce.canonical_evidence_root(), MODEL, prompt_chars=280_000, prompt_tokens=140_000,
-                                route_fp=fingerprint, basis=ce.MAIN_DENSITY_BASIS, view_kind="helper")
+                                route_fp=fingerprint, basis=ce.MAIN_DENSITY_BASIS, view_kind="helper",
+                                tokenizer=target_scope(_TARGET))
     with with_work_route_options({"only": ["baidu/fp8"]}, route=ROUTE, by="mind"):
         sent, prov = _send(dict(_TARGET), _tokens(70_000))
     if witness:

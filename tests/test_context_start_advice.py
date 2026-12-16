@@ -15,6 +15,7 @@ import pytest
 
 from ouroboros import capability_evidence as ce, context_fit as fit, usage_accounting as ua
 from ouroboros.agent_dispatch import _context_capacity_terminal
+from ouroboros.density_identity import route_scope, target_scope
 from ouroboros.model_slots import MODEL_CONTEXT_WINDOWS_KEY, normalize_model_role_options
 from ouroboros.response_limits import apply_context_role_window
 from tests import _memory_scale_fixture as scale
@@ -67,9 +68,11 @@ def issue_row(tmp_path, monkeypatch):
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: root)
     path = ce._store_path(root)
     path.parent.mkdir(parents=True)
+    target = {"provider": "gemini_live", "base_url": "wss://speech.example.invalid/v1", "resolved_model": "gemini_live"}
+    tokenizer = target_scope(target)
     pairs = [_witness(0.8, 40_000, hours=5, fp="gemini_live-route"),
              _witness(0.95, 400_000, hours=1, fp="gemini_live-route")]
-    path.write_text(json.dumps({"token_density": {"gemini_live": {"pairs": pairs}}}), encoding="utf-8")
+    path.write_text(json.dumps({"token_density": {tokenizer: {"pairs": pairs}}}), encoding="utf-8")
     # Pin the captured inputs, not their price: at 0.8 the fixed frame (with either assignment form) fits
     # in 19,956 input tokens; protected owner words put it past that edge. At cold density it exceeds 25,000.
     # The test of a real Main capture below still reads the running checkout's books and catalog.
@@ -78,7 +81,7 @@ def issue_row(tmp_path, monkeypatch):
     core = dataclasses.replace(_small_core(owner_chars=4_800, fixed=syn.prose(90_800)),
                                user_content_json=json.dumps(task["text"]))
     schemas = scale.tools()
-    route = {"provider": "gemini_live", "model": "gemini_live", "model_role": "main"}
+    route = {"provider": "gemini_live", "model": "gemini_live", "model_role": "main", "_resolved_target": target}
     advise, pointer = context_start_advice.advise, context_input_selection.task_input_pointer
 
     def save_pointer(*args):
@@ -371,6 +374,9 @@ def test_a_notice_is_repriced_across_witness_bands(main_loop, tmp_path, monkeypa
     from tests import _memory_view_synthetic as syn
 
     model, fp, reserve = "openai::test-model", "startup-band", 10_000
+    target = {"provider": "openai", "base_url": "https://text.example.invalid/v1", "resolved_model": "test-model"}
+    tokenizer = target_scope(target)
+    wrong = target_scope({**target, "provider": "openai-compatible", "base_url": "http://127.0.0.1:9999/v1"})
     root = tmp_path / "evidence"
     path = ce._store_path(root)
     path.parent.mkdir(parents=True)
@@ -391,7 +397,7 @@ def test_a_notice_is_repriced_across_witness_bands(main_loop, tmp_path, monkeypa
     def start(window):
         def route(*_a, **_kw):
             reads.append(window)
-            binding = {"model": model, "provider": "openai", "model_role": "main"}
+            binding = {"model": model, "provider": "openai", "model_role": "main", "_resolved_target": target}
             return binding, _main_window(binding, ce.CapabilityEvidence(100_000, "confirmed", "provider_metadata", fp,
                 route_facts={"working_reserve_tokens": reserve}), window)
         return fit.build_context_fit_plan(env, core, task, preferred_mode="nano", tool_schemas=[], reasoning_effort="medium",
@@ -401,7 +407,11 @@ def test_a_notice_is_repriced_across_witness_bands(main_loop, tmp_path, monkeypa
         pairs = [_witness(0.8, edge_input * 2, hours=5, fp=fp)]
         if dense:
             pairs.append(_witness(1.3, 208_000, hours=1, fp=fp))
-        path.write_text(json.dumps({"token_density": {model: {"pairs": pairs}}}), encoding="utf-8")
+        # Even an equal route hash and newer observation cannot lend a different tokenizer or a legacy row.
+        foreign = [_witness(2.4, 120_000, hours=0, fp=fp)]
+        path.write_text(json.dumps({"token_density": {
+            tokenizer: {"pairs": pairs}, wrong: {"pairs": foreign}, model: {"pairs": foreign},
+        }}), encoding="utf-8")
 
     initial = 29_956 if dense else 29_100
     witnesses(20_000)
@@ -415,7 +425,22 @@ def test_a_notice_is_repriced_across_witness_bands(main_loop, tmp_path, monkeypa
         assert old_measure.memory_measured and initial < need < rounded
         witnesses(rounded - reserve - (edge == "rounding"))
     reads.clear()
-    unfit = _refused(start, initial)
+    read_store = ce.main_density_witnesses
+    with monkeypatch.context() as scoped:
+        lookups = []
+        advice = context_start_advice.advise
+
+        def watch_advice(*args, **kwargs):
+            with scoped.context() as trial:
+                def witnesses(*args, **kwargs):
+                    lookups.append(kwargs["tokenizer"])
+                    return read_store(*args, **kwargs)
+                trial.setattr(ce, "main_density_witnesses", witnesses)
+                return advice(*args, **kwargs)
+
+        scoped.setattr(context_start_advice, "advise", watch_advice)
+        unfit = _refused(start, initial)
+    assert lookups == [tokenizer]  # fitting all candidate bands never reopens the evidence store
     assert unfit.memory_measured and unfit.measurement_density == pytest.approx(0.8, abs=0.001)
     old = _rounded(unfit.estimated_input_tokens + reserve)
     named = _named(unfit)
@@ -427,7 +452,8 @@ def test_a_notice_is_repriced_across_witness_bands(main_loop, tmp_path, monkeypa
             assert prior.projection(prior.initial_mode).calibration_ratio == pytest.approx(0.8, abs=0.001)
             raw = estimate_context_prompt_tokens(prior.messages_for(prior.initial_mode), [], provider="openai",
                                                  reasoning_effort="medium")
-            assert ce.resolve_main_token_density(root, fp, model, estimate_tokens=raw, view_kind="owner_turn")[0] == 1.0
+            assert ce.resolve_main_token_density(root, fp, model, estimate_tokens=raw, view_kind="owner_turn",
+                                                 tokenizer=tokenizer)[0] == 1.0
             assert raw > old - reserve
         else:
             again = _refused(start, old)
@@ -782,9 +808,11 @@ def test_native_ollama_window_retry_uses_model_maximum_and_the_other_roles(
                     OUROBOROS_MODEL_CONTEXT_WINDOWS={"main": role, "light": light})
     saved_settings(monkeypatch, drive, **settings)
     if dense:
-        _, evidence = fit.resolve_context_fit_route(task, allow_fetch=True)
+        route, evidence = fit.resolve_context_fit_route(task, allow_fetch=True)
+        tokenizer = route_scope(route, evidence)
+        assert tokenizer.startswith("tokenizer-v1:ollama:")
         ce.record_token_density(drive, model, prompt_chars=45_000 * 4, prompt_tokens=58_500, route_fp=evidence.route_fp,
-                                basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn")
+                                basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn", tokenizer=tokenizer)
 
     def start():
         return fit.build_context_fit_plan(env, core, task, preferred_mode="nano", reasoning_effort="medium",
@@ -870,13 +898,14 @@ def test_a_shorter_opening_reply_can_cost_more_with_a_separate_serving_buffer(tm
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
     evidence_path = ce._store_path(tmp_path)
     evidence_path.parent.mkdir(parents=True, exist_ok=True)
-    evidence_path.write_text(json.dumps({"token_density": {model: {"pairs": [
+    tokenizer = "tokenizer-v1:owned:split-buffer-fixture"
+    evidence_path.write_text(json.dumps({"token_density": {tokenizer: {"pairs": [
         _witness(0.5, 560_000, hours=2, fp=fp), _witness(0.6, 370_000, hours=1, fp=fp),
     ]}}}), encoding="utf-8")
     route = {"model": model, "provider": "local", "use_local": True, "model_role": "main"}
     load = WindowLimit(serving, "total", ce.SOURCE_LOCAL_HEALTH, ce.utc_now_iso(), instance_id="fixture-runner")
     evidence = ce.CapabilityEvidence(serving, "confirmed", ce.SOURCE_LOCAL_HEALTH, fp, model=model, provider="local",
-                                    ts=load.observed_at, server_window=dataclasses.asdict(load))
+                                    ts=load.observed_at, server_window=dataclasses.asdict(load), density_scope=tokenizer)
 
     def role_window(tokens):
         return resolve_window(ce.with_role_window(evidence, tokens), reserve, bound=True,
@@ -884,7 +913,7 @@ def test_a_shorter_opening_reply_can_cost_more_with_a_separate_serving_buffer(tm
 
     state = SimpleNamespace(evidence=ce.with_role_window(evidence, initial), route=route, window_record=role_window(initial),
                             output_reserve=ceiling, working_reserve=0, bound=True, tool_frames=(), api_surface="chat",
-                            window_basis="route")
+                            window_basis="route", density_scope=tokenizer, cold_sample=None)
     env = SimpleNamespace(drive_root=tmp_path)
     core = _small_core()
     forms = SimpleNamespace(core=core, preferred="nano", effort="medium")
@@ -903,7 +932,8 @@ def test_a_shorter_opening_reply_can_cost_more_with_a_separate_serving_buffer(tm
         for messages in opening_forms:
             payload = {"messages": messages, "max_tokens": ceiling}
             raw = bounded_prompt_tokens_for_payload(payload, 0)
-            ratio, basis = ce.resolve_main_token_density(tmp_path, fp, model, estimate_tokens=raw, view_kind="owner_turn")
+            ratio, basis = ce.resolve_main_token_density(tmp_path, fp, model, estimate_tokens=raw, view_kind="owner_turn",
+                                                        tokenizer=tokenizer)
             physical = ua.PhysicalAttemptContext("owner_nano", "nano", basis, fp, "1", None, window, False, False,
                                                 response_reserve_tokens=reserve, window_record=record, measurement_density=ratio)
             sized, _, charged, _ = window_reply_candidate(payload, "max_tokens", physical, serving, None, helper=False)

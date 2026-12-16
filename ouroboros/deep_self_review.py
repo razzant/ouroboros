@@ -681,6 +681,7 @@ def _run_retrieving_review(
     from ouroboros.review_native_episode import review_native_transcript_bound
     from ouroboros.review_session_preparation import review_first_start_window
     from ouroboros.review_substrate import ReviewRequest
+    from ouroboros.reviewer_window import reviewer_window_binding
     from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
 
     sendable = str(model or row.target_id)
@@ -692,9 +693,7 @@ def _run_retrieving_review(
     task_text, task_facts = _retrieving_task(
         repo_dir, drive_root, required_sources=required_sources, required_sources_ref=required_sources_ref,
         usable_window_tokens=review_native_transcript_bound(
-            sendable, output_reserve=_DEEP_MAX_OUTPUT_TOKENS, use_local=row.use_local,
-            model_role=f"reviewer:{row.slot_id}",
-            credential_profile_id=row.profile_id or None) // 4,
+            sendable, output_reserve=_DEEP_MAX_OUTPUT_TOKENS, **reviewer_window_binding(row)) // 4,
         ask=ask)
     policy = {"output_contract": _REPORT_CONTRACT, "native_data_root": str(drive_root)}
     policy.update(native_required_sources=task_facts["required_sources"],
@@ -726,7 +725,7 @@ def _run_retrieving_review(
         slot_id=row.slot_id, model=sendable, effort=row_effort(row),
         timeout_sec=window, max_tokens=_DEEP_MAX_OUTPUT_TOKENS,
         role_hint="deep self-reviewer",
-        use_local=row.use_local if row.use_local is not None else review_model_uses_local(sendable),
+        use_local=not row.is_session and (row.use_local if row.use_local is not None else review_model_uses_local(sendable)),
         route=ReviewRouteKind.AGENT_SESSION if row.is_session else ReviewRouteKind.API_CHAT,
         session_target=row.session_target, session_profile=row.profile_id,
         session_access=row.access if row.is_session else "", engine=row.engine if row.is_session else "",

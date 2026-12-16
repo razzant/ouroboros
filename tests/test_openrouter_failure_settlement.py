@@ -362,6 +362,102 @@ def test_wallet_evidence_drives_both_price_and_owner_baseline_send(transport, mo
         assert retained == body
 
 
+@pytest.mark.parametrize("cost,outcome", [
+    pytest.param(None, "error", id="disputed"),
+    pytest.param(0.0, "ok", id="settled-zero"),
+    pytest.param(0.25, "ok", id="settled-paid"),
+    pytest.param(0.25, "error", id="settled-paid-error"),
+    pytest.param(0.25, "error-finish", id="settled-paid-error-finish"),
+    pytest.param(0.25, "warning", id="settled-paid-warning"),
+])
+def test_only_the_undisputed_reply_teaches_review_density(transport, monkeypatch, cost, outcome):
+    from ouroboros import capability_evidence as ce
+    from ouroboros.density_identity import target_scope
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+    from tests._openrouter_wire import completion
+
+    root, client, _ = transport
+    monkeypatch.setattr(ua, "_reservation_cost", lambda _: 1.0)
+    monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", PUBLIC)
+    target = {"provider": "openrouter", "connection": "default", "resolved_model": MODEL,
+              "usage_model": ROUTE, "dispatch_account": "api:openrouter@default#fixture",
+              "base_url": PUBLIC, "api_key": "test-key", "supports_openrouter_extensions": True}
+    tokenizer = target_scope(target)
+    assert tokenizer
+    physical = PhysicalAttemptContext(
+        profile="owner_max", rendered_mode="max", measurement_basis="cold_estimate", route_fp="route",
+        round_id="r1", target_total_tokens=None, capacity_total_tokens=1_000_000,
+        context_target_miss=False, automatic_pass_used=False, view_kind="owner_turn",
+        window_witness_bound=True, window_observation_fp="window")
+    cold = (ce.COLD_START_TOKEN_DENSITY, "cold_conservative")
+    assert ce.resolve_review_token_density(root, ROUTE, tokenizer=tokenizer) == cold
+
+    counts = {"prompt_tokens": 50_000, "completion_tokens": 2, "total_tokens": 50_002}
+    if cost is None:
+        answer = completion(
+            model=MODEL, choices=[], error={"code": 400, "message": "Request rejected"},
+            metadata={"is_byok": True}, total_cost_usd=0,
+            usage={**counts, "cost": 0, "cost_details": {"upstream_inference_cost": .03}},
+        )
+    else:
+        answer = completion(model=MODEL, usage={**counts, "cost": cost})
+        if outcome in {"warning", "error"}:
+            answer["error"] = {"code": 502, "message": "Late upstream report"}
+        if outcome == "error":
+            answer["choices"] = []
+        if outcome == "error-finish":
+            answer["choices"][0]["finish_reason"] = "error"
+
+    posts = []
+
+    def serve(request):
+        assert (request.method, str(request.url)) == ("POST", PUBLIC + "/chat/completions")
+        posts.append(json.loads(request.content))
+        return httpx.Response(200, json=answer)
+
+    with httpx.Client(transport=httpx.MockTransport(serve), trust_env=False) as http, ua.bind_physical_attempt_context(physical):
+        sdk = openai.OpenAI(api_key="test-key", base_url=PUBLIC, http_client=http, max_retries=0)
+        response = client._create_chat_completion_with_retries(sdk.chat.completions.create, {
+            "model": MODEL, "messages": [{"role": "user", "content": "word " * 32_000}],
+            "stream": False, "max_tokens": 16,
+        }, target)
+
+    [post], [row] = posts, ledger_rows(root)
+    capture = ua.last_physical_attempt_capture()
+    assert post["model"] == MODEL and response.usage.prompt_tokens == 50_000
+    assert capture.attempt_id == row["attempt_id"]
+    assert 5_000 <= capture.prompt_tokens_bounded_estimate <= 100_000
+    assert row["reservation_upper_bound_usd"] == 1.0
+    assert ua.usage_projection(root)["unresolved_upper_bound_usd"] == (1.0 if cost is None else 0.0)
+    density = ce.resolve_review_token_density(root, ROUTE, tokenizer=tokenizer)
+    facts = ce._read(root)
+    store, windows = facts.get("token_density", {}), facts.get("main_windows", {})
+    if cost is None:
+        assert capture.state == row["state"] == "unresolved"
+        assert row["reason"] == "Received failure does not establish a complete bill"
+        assert row.get("cost_usd") is None and not row.get("cost_final")
+        assert store == windows == {} and density == cold
+    else:
+        assert capture.state == row["state"] == "settled"
+        assert row["cost_usd"] == cost and row["cost_final"] is True
+        assert row["prompt_tokens"] == 50_000
+        if outcome in {"error", "error-finish"}:
+            assert row["physical_failure"]["stage"] == "response_body_error"
+            assert capture.density_scope == "" and store == windows == {} and density == cold
+            return
+        assert response.choices[0].message.content == "done" and "physical_failure" not in row
+        assert capture.density_scope == tokenizer
+        assert windows["window"]["observations"][-1]["accepted"] == 50_000
+        assert set(store) == {tokenizer}
+        [witness] = store[tokenizer]["pairs"]
+        estimate = capture.prompt_tokens_bounded_estimate
+        assert (witness["prompt_tokens"], witness["prompt_chars"], witness["basis"], witness["source"]) == (
+            50_000, 4 * estimate, ce.MAIN_DENSITY_BASIS, "dispatch_usage",
+        )
+        assert density[1] == "measured"
+        assert density[0] == pytest.approx(50_000 / estimate * ce.MEASURED_DENSITY_SAFETY_FACTOR)
+
+
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("wallet", [False, True], ids=["clean-signature-refusal", "partial-wallet-bill"])
 def test_signature_repair_does_not_repeat_a_post_with_wallet_evidence(transport, monkeypatch, asynchronous, wallet):

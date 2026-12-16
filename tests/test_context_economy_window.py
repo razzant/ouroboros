@@ -686,6 +686,8 @@ def _native(main_call, monkeypatch, tmp_path, *, task_text="hi", owner_mode="low
     ``holds_reply``: accounts whose stated total is known to hold the reply too (as after a size refusal), so a request
     under way reads it less the whole reserve; any other stated total is read less the reply floor."""
     from ouroboros import capability_evidence as ce, context, loop_transport
+    from ouroboros.density_identity import target_scope
+    from ouroboros.llm_routing import resolve_target
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
     from ouroboros.tool_policy import initial_tool_schemas
     from tests._memory_view_context import world
@@ -716,7 +718,8 @@ def _native(main_call, monkeypatch, tmp_path, *, task_text="hi", owner_mode="low
         explicit = task.get("credential_profile_id")
         account = (explicit if explicit is not None else "account-b" if task["model_role"] == "fallback:0"
                    else "account-a") or (task.get("model_route") or {}).get("credentialProfileId") or "account-a"
-        return {"model": MODEL, "provider": "claudexor", "options": options(account)}, evidence(account, windows[account])
+        return {"model": MODEL, "provider": "claudexor", "options": options(account),
+                "density_scope": target_scope(resolve_target(MODEL))}, evidence(account, windows[account])
 
     monkeypatch.setattr(context, "_context_fit_route", route)
     tools = _loop_tools(ctx, owner)
@@ -734,7 +737,8 @@ def _native(main_call, monkeypatch, tmp_path, *, task_text="hi", owner_mode="low
 
     def plan(window):
         built = context._build_context_fit_plan(env, core, task, preferred_mode=owner_mode, tool_schemas=schemas,
-            route_resolver=lambda *_a, **_kw: ({"model": MODEL, "provider": "claudexor", "options": options("account-a")},
+            route_resolver=lambda *_a, **_kw: ({"model": MODEL, "provider": "claudexor", "options": options("account-a"),
+                                               "density_scope": target_scope(resolve_target(MODEL))},
                                                evidence("account-a", window)))
         return dataclasses.replace(built, model_role="main", model_route=copy.deepcopy(ROUTE))
 

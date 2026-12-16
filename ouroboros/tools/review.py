@@ -418,7 +418,7 @@ def _build_preflight_staged(target_repo: str, fallback: str = "") -> str:
 # The api pack's guaranteed-fit ladder lives with the rest of the pre-dispatch
 # assembly machinery; the module-level name stays importable and patchable here.
 from ouroboros.tools.review_admission import (fit_triad_prompt as _fit_triad_prompt, index_compact_diff, index_moved,
-                                              packet_quorum_limit, packet_seats)
+                                              packet_quorum_limit, packet_seats, packet_slot_reserves)
 from ouroboros.tools.review_brief_coupling import release_wave_copies as _release_wave_copies
 
 
@@ -434,8 +434,7 @@ def _triad_governance_usable_window(api_models: list, api_slots: list, votes=Non
     usable: dict = {}
     for model, slot in zip(api_models, api_slots):
         window = reviewer_context_window(model, **(binding := reviewer_window_binding(slot)))
-        output_reserve, tokenizer_margin = window_scaled_reserves(
-            window, output_reserve=_review_output_budget(), tokenizer_margin=50_000, model_id=model, binding=binding)
+        output_reserve, tokenizer_margin = packet_slot_reserves(model, window, binding)
         usable[slot.slot_id] = max(0, reviewer_input_limit(window, output_reserve) - int(tokenizer_margin))
     return packet_quorum_limit(list(usable), usable, votes) if usable else 0
 

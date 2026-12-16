@@ -1059,8 +1059,12 @@ class LocalModelManager:
         evidence = {"context_window": capacity if known else None, "confirmed": known,
                     "source": "owned_server_arguments" if known else "serving_window_unobserved",
                     "process_id": process.pid if known else None}
-        if bind_endpoint and known:
-            evidence["port"] = int(self._port)  # ready health outlives a failed binding write (``_wait_for_healthy``)
+        if known:
+            binding = getattr(self, "_service_binding", None)
+            if binding and (binding.get("pid"), binding.get("port")) == (process.pid, int(self._port)):
+                evidence["density_binding"] = binding
+            if bind_endpoint:
+                evidence["port"] = int(self._port)  # ready health outlives a failed binding write (``_wait_for_healthy``)
         return evidence
 
     def serving_artifact(self) -> Dict[str, Any]:
@@ -1113,7 +1117,7 @@ class LocalModelManager:
         except Exception:
             return unknown
         return {"context_window": window, "confirmed": True, "source": "published_server_arguments",
-                "process_id": int(binding["pid"]), "port": port}
+                "process_id": int(binding["pid"]), "port": port, "density_binding": binding}
 
     def measure_prepared_input(self, payload: Dict[str, Any], *, expected_port: Optional[int] = None,
                                loaded_only: bool = False) -> Dict[str, Any]:
