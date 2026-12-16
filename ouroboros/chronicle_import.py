@@ -58,10 +58,11 @@ import json
 import os
 import pathlib
 import re
+from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from ouroboros.chronicle_store import ChronicleStore, source_time_span
+from ouroboros.chronicle_store import ChronicleStore, capture_memo, source_time_span
 from ouroboros.platform_layer import file_lock_exclusive, file_lock_exclusive_nb, file_unlock
 from ouroboros.utils import assert_test_data_path
 
@@ -153,7 +154,9 @@ def legacy_frontier(store: Any) -> Dict[str, Any]:
     under ``unknown`` the position is the chain end observed at activation. Empty before
     activation.
     """
-    return dict(store.scan_state().get("legacy_frontier") or {})
+    frontier = capture_memo(store.data_root, "legacy_frontier", lambda: dict(store.scan_state().get("legacy_frontier") or {}))
+    # Only the frontier stays pinned. Each caller still owns its nested values, as after a fresh parse.
+    return deepcopy(frontier)
 
 
 def row_lineage(root: Any) -> Dict[str, Any]:

@@ -636,6 +636,117 @@ def test_a_level_is_priced_by_its_pieces_exactly_as_its_drawn_text(note):
         assert mv.room_chars(snapshot, level, floor_note=note) == mv.json_chars(mv.render_room(fresh, level, floor_note=note))
 
 
+def _story_level(**steps) -> mv.FloorLevel:
+    return mv.FloorLevel(tuple((step, tuple(ids)) for step, ids in steps.items() if ids))
+
+
+def _quoted_pages():
+    pages = syn.placed_pages(6, 1200)
+    pages[1].pop("lead_rule")
+    for i, page in enumerate(pages):
+        page["quotes"] = [
+            {"speaker": speaker, "address": syn.spoken(i * 3 + n, speaker, 50)["address"],
+             "text": f'Quote {i}/{n}: "Keep this"\n\tКириллица 😀\\path' + "!" * (i + n)}
+            for n, speaker in enumerate(("human", "ouroboros", "human"))
+        ]
+    return pages
+
+
+def test_partial_story_fit_does_not_rebuild_unchanged_records(monkeypatch):
+    """A real fit keeps some pages whole. Pricing its successive levels must not draw those pages again."""
+    from collections import Counter
+
+    pages = _quoted_pages()
+    snapshot = syn.snapshot(story=pages)
+    control = dataclasses.replace(snapshot)
+    leads = _story_level(F5l=[page["id"] for page in pages if "lead_rule" in page])
+
+    def drawing_price(level):
+        return mf.view_tokens(mv.render_story(control, level)) + mf.view_tokens(mv.render_room(control, level))
+
+    bound = (drawing_price(mv.FULL_VIEW) + drawing_price(leads)) // 2
+    allowances = {"physical": bound}
+    expected = mf.fit_memory_view(control, allowances, measure=drawing_price)
+    assert 0 < len(dict(expected.addressed)["F5l"]) < len(dict(leads.addressed)["F5l"])
+    assert drawing_price(expected) <= bound < drawing_price(mv.FULL_VIEW)
+
+    # Listing prices the alternative forms once. Count only the work the walk adds to that listing.
+    mf.degradable_elements(snapshot)
+    pages_drawn, levels_drawn = Counter(), []
+    record, story = mv._page_lines, mv._story_text
+
+    def counted_record(entry, *args, **kwargs):
+        pages_drawn[entry["id"]] += 1
+        return record(entry, *args, **kwargs)
+
+    def counted_story(*args, **kwargs):
+        levels_drawn.append(args[1])
+        return story(*args, **kwargs)
+
+    monkeypatch.setattr(mv, "_page_lines", counted_record)
+    monkeypatch.setattr(mv, "_story_text", counted_story)
+    assert mf.fit_memory_view(snapshot, allowances) == expected
+    assert pages_drawn == Counter(page["id"] for page in pages), pages_drawn
+    assert not levels_drawn, "pricing drew an entire story level"
+    assert mv.render_story(snapshot, expected) == mv.render_story(control, expected)
+    assert len(levels_drawn) == 2  # the spy also sees real delivery, on both snapshots
+
+
+def _quoted_levels(pages):
+    whole, opening, lead, addressed, listed, _ = [p["id"] for p in pages]
+    return (mv.FULL_VIEW,
+            _story_level(F7=(f"quote:{whole}:0",)),
+            _story_level(F5l=(opening, lead), F5=(addressed,)),
+            _story_level(F5l=(opening, lead), F5=(addressed, listed), F5a=("story",),
+                         F7=(f"quote:{whole}:2", f"quote:{listed}:0")),
+            _story_level(F5=(listed,), F5a=("story",), F7=(f"quote:{listed}:2",)),
+            mv.FULL_VIEW)
+
+
+def test_story_holding_prices_the_rendered_records_and_list_without_headings():
+    from ouroboros.memory_form_facts import holding_room
+
+    pages = _quoted_pages()
+    snapshot = syn.snapshot(story=pages)
+    for level in _quoted_levels(pages):
+        per_page, listed = [], []
+
+        def part(lines, kind="framing", sources=(), form="whole", room_id=None):
+            if kind == "story_record":
+                per_page.append(lines if form == "whole" else lines[1:])
+            elif kind == "story_records":
+                listed.extend(lines[2:])  # the count line, not the heading that introduces it
+            elif kind == "story_quotes":
+                listed.extend(lines)
+            return lines
+
+        rendered = mv.render_story(dataclasses.replace(snapshot), level, part=part)
+        assert mv.story_chars(snapshot, level) == mv.json_chars(rendered)
+        # A holding receipt rounds each ungrouped record and the entire list independently of the block.
+        expected = [sum((mv.json_chars("\n".join(lines)) + 5) // 4 for lines in units)
+                    for units in (per_page, [listed] if listed else [])]
+        totals = holding_room(snapshot, level)["tokens"]
+        assert [totals.get(kind, 0) for kind in ("pages without part", "story lists")] == expected, level
+
+
+def test_story_runs_price_draws_with_accounts_tellings_and_retold_rooms():
+    """Simultaneous changes in grouped records and quotes leave the other runs' prices exact."""
+    snapshot = _composition_snapshot()
+    quoted = _quoted_pages()
+    pages = {entry["id"]: entry for entry in snapshot.story}
+    for page in quoted:
+        pages[page["id"]]["quotes"] = page["quotes"]
+    pages["page-004"].update(kind="part")
+    pages["page-005"].update(kind="telling", scope="conversation")
+    fresh = dataclasses.replace(snapshot)
+    old_room = next(entry["room_id"] for entry in snapshot.story if entry["kind"] == "legacy")
+    for level in _quoted_levels(quoted):
+        for variant in (level, mv.FloorLevel((("F3", (old_room,)), *level.addressed))):
+            assert mv.story_chars(snapshot, variant) == mv.json_chars(mv.render_story(fresh, variant)), variant
+    inactive = dataclasses.replace(snapshot, store_status={"state": "importing", "reason": 'Waiting for "archive".\n'})
+    assert mv.story_chars(inactive) == mv.json_chars(mv.render_story(inactive))
+
+
 def test_a_level_names_a_whole_story_exactly_when_it_names_no_story_step():
     """``story_is_whole`` reads the level alone, as ``render_story`` does: of F7 its story quotes count, a room row's
     address and a note's do not. A level it calls whole draws the whole story's text; no text is drawn to learn it."""
@@ -678,28 +789,31 @@ def _fact_of(plan):
 
 
 def test_a_start_builds_a_story_or_room_text_only_as_a_counted_piece_or_render(tmp_path, monkeypatch):
-    """Counted at the builders themselves: a start builds a story or room text once per piece key to price it, keeping
-    its length (``view_pieces``), and whole for what it delivers (``view_renders``), never elsewhere. One text built
-    outside those two paths breaks the equality."""
-    from ouroboros import context_timing
+    """Price both blocks from runs; draw each once for delivery and once for the cached facts composition."""
+    from collections import Counter
 
-    built = []
-    for name in ("_story_text", "_room_text"):
-        def building(*args, _build=getattr(mv, name), **kwargs):
-            built.append(name)
-            return _build(*args, **kwargs)
+    built, rendered = Counter(), Counter()
 
-        monkeypatch.setattr(mv, name, building)
+    def spy(name, counts, block):
+        draw = getattr(mv, name)
 
-    def counted():  # the story and room pieces the window counted, its whole renders, and each composition's two
-        work, seen = context_timing._WORK.get()
-        return (sum(verb == "view_pieces" and key[1][0] in ("story", "room") for verb, key in seen) + work["view_renders"]
-                + 2 * work.get("view_compositions", 0))
+        def record(*args, **kwargs):
+            counts[block] += 1
+            return draw(*args, **kwargs)
+
+        monkeypatch.setattr(mv, name, record)
+
+    for block in ("story", "room"):
+        spy(f"_{block}_text", built, block)
+        spy(f"render_{block}", rendered, block)
 
     snapshot = scale.snapshot()  # each build holds a fresh instance of it: no piece priced by an earlier test
     with measured_sections():
         plan = scale.build(tmp_path, monkeypatch, snap=snapshot)
-        assert section_spans()["work"]["view_renders"] == 2 and len(built) == counted() > 2
+        work = section_spans()["work"]
+        assert work["view_renders"] == rendered.total() == 2
+        assert not work.get("view_pieces_again")
+        assert built == rendered == {"story": 1, "room": 1}, built
         # The first facts row draws the gate's telling once as a counted composition; a real rebind over the same
         # captured core and a second row draw nothing again.
         assert _fact_of(plan).get("telling") and memory_facts(plan, plan.initial_mode)
@@ -707,9 +821,12 @@ def test_a_start_builds_a_story_or_room_text_only_as_a_counted_piece_or_render(t
                                            output_reserve=plan.output_reserve_tokens, tool_schemas=None)
         assert memory_facts(rebound, rebound.initial_mode) and memory_facts(plan, plan.initial_mode)
         work = section_spans()["work"]
-        assert work["view_compositions"] == 1 and not work.get("view_compositions_again") and len(built) == counted()
-        mv._story_text(snapshot, {})  # a text built outside a piece and a render
-        assert len(built) == counted() + 1
+        assert work["view_compositions"] == 1 and not work.get("view_compositions_again")
+        assert work["view_renders"] == rendered.total()
+        assert built == rendered + Counter(story=1, room=1), (built, rendered)
+        before = work["view_renders"] + 2 * work["view_compositions"]
+        mv._story_text(snapshot, {})  # a draw that no delivery or composition requested
+        assert built.total() == before + 1 and section_spans()["work"] == work
 
 
 def test_a_walk_measures_each_level_once_but_a_new_frame_prices_it_again():

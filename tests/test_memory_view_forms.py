@@ -43,6 +43,39 @@ def test_record_openings_are_emergencies_unless_the_writer_received_the_lead_rul
     assert story[0]["text"] in mv.render_story(snapshot)
 
 
+def test_story_forms_draw_each_whole_record_once_per_listing(monkeypatch):
+    from collections import Counter
+
+    from ouroboros import memory_forms
+
+    lead, opening, blank = syn.placed_pages(3, 700)
+    opening.update(kind="part", text=lead["text"])
+    del opening["lead_rule"]
+    blank.update(text=" \n ", stamp="host stamp: one completed task")
+    quote = syn.said(0, "human", "Keep this exact.")
+    lead["quotes"] = [{"speaker": "human", "address": quote["address"], "text": "Keep this exact."}]
+    draft = dict(opening, id="telling-draft", kind="telling", scope="across", status="draft", floor_order=[900, 1])
+    snapshot = syn.snapshot(story=[blank, opening, dict(draft, id="telling-accepted", status="accepted"),
+                                   lead, dict(lead, id="already-told", told_by=draft["id"]), draft, *syn.pointers(1)])
+
+    render = mv._page_lines
+    addressed = (draft, lead, opening, blank)
+    # Ordinary leads precede emergency openings; each rung otherwise keeps floor order.
+    expected = [(step, entry["id"], "\n".join(render(entry)), mv._page_short(entry, lead=step == "F5l"))
+                for step, records in (("F5l", (lead, draft, opening)), ("F5", addressed)) for entry in records]
+    rendered = Counter()
+
+    def count_render(entry, *args, **kwargs):
+        rendered[entry["id"]] += 1
+        return render(entry, *args, **kwargs)
+
+    monkeypatch.setattr(mv, "_page_lines", count_render)
+    for _ in range(2):  # Reuse within a listing must not retain the strings for its next call.
+        rendered.clear()
+        assert [element for element in memory_forms.list_elements(snapshot) if element[0] in ("F5l", "F5")] == expected
+        assert rendered == Counter(entry["id"] for entry in addressed)
+
+
 def test_a_legacy_conversation_without_gist_facts_has_only_host_counts():
     both = syn.place_threads()[0]
     sentences = [task["line"].split("«")[1].split("»")[0] for room in both["rooms"] for task in room["tasks"]]

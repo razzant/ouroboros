@@ -7,8 +7,41 @@ position its writer recorded there (``metadata.terminal_after_pos``)."""
 from __future__ import annotations
 
 from ouroboros import chat_chain, memory_inventory
-from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
+from ouroboros.chronicle_rules import mapping
+from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES, capture_memo
 from ouroboros.dialogue_provenance import recorded_finality
+
+_SEAL_FIELDS = ("id", "kind", "room_id", "revision", "author", "metadata", "covers")
+_SEAL_KINDS = ("page", "telling")
+
+
+def sealing_records(store, story_records=None):
+    """The sealing inputs shared by a room and the open-conversation reader for one pinned capture.
+
+    A fresh global story already interpreted these records in order, including folded pages (before
+    its display filter). A story hit or no story uses the same full reader here, preserving refusals
+    from nested sources. Retain only references to the sealing fields, not the interpreted text,
+    corrections, or expanded source graph. Outside a capture nothing is retained.
+    """
+    def project():
+        records = (store.room_records(None, kinds=_SEAL_KINDS) if story_records is None else
+                   (row for row in story_records if row.get("kind") in _SEAL_KINDS))
+        return tuple({**{key: row[key] for key in _SEAL_FIELDS if key in row},
+                      **({"over": {"rooms": mapping(row.get("over")).get("rooms")}} if row.get("kind") == "telling" else {})}
+                     for row in records)
+
+    return capture_memo(store.data_root, "sealing_records", project)
+
+
+def room_seals(store, room, label):
+    """A room's telling count and the addresses of pages and tellings homed elsewhere that took its rows."""
+    from ouroboros import memory_view_telling as tellings
+
+    sealing = [record for record in sealing_records(store) if room in tellings.rooms_of(record)]
+    return tellings.room_fact(sealing), [
+        {"id": record["id"], "revision": record["revision"], "room_id": str(record["room_id"]),
+         "label": str(mapping(record.get("metadata")).get("room_label") or label(record["room_id"])),
+         **tellings.kind_fact(record)} for record in sealing if str(record["room_id"]) != room]
 
 
 def _terminal_writer(record):
@@ -83,7 +116,7 @@ def linked_rows(root, store, by_room, projects=()):
     each closure's own notice among the open rows ``by_room`` (``closure_notices``, over the registry's ``projects``
     the capture holds): that page's or closed record's, never read as an open row of my other conversations
     (``memory_view_conversations``) or a debt."""
-    pages = store.room_records(None, kinds=("page", "telling"))
+    pages = sealing_records(store)
     grouped = capture_terminal_rows(root, pages)
     return {address["row_sha256"] for rows in grouped.values() for address, _facts, _pos in rows} | closure_notices(
         pages, by_room, projects)

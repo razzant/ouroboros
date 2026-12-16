@@ -436,6 +436,16 @@ def list_elements(snapshot):
                 covered |= {r["address"] for r in taken} if len(short) < len(whole) else set()
     mine = sorted((r for r in lane1 if r["kind"] == "ouroboros" and r["address"] not in covered), key=lambda r: r["pos"])
     story = sorted(snapshot.story, key=lambda r: tuple(r.get("floor_order", (0, 0))))
+    leads, addresses = [], []
+    for r in story:
+        kind = r.get("kind")
+        if kind in ("legacy", "account") or mv.tellings.kept_whole(r) or r.get("told_by"):
+            continue
+        # The two rungs replace the same whole text, but only pages, parts and tellings with words have a lead form.
+        ident, whole = r["id"], "\n".join(mv._page_lines(r))
+        if kind in ("page", "part", "telling") and r.get("text", "").strip():
+            leads.append((ident, whole, mv._page_short(r, lead=True)))
+        addresses.append((ident, whole, mv._page_short(r)))
     work_keys = {key for key, _rows in works(room)}
     steps = {
         "F1": [(r["first"], r["line"], ("" if n else mv._facts_line(room, [r]))
@@ -454,11 +464,8 @@ def list_elements(snapshot):
               + block["F7"] + [(r["address"], r["line"], mv._row_pointer(r, "words")) for r in lane1
                               if r.get("owner_side", r["kind"] == "human") and not r.get("immune")]
               + [(ident, row["line"], "") for ident, row in mv.story_quote_rows(snapshot).items()],
-        "F5l": [(r["id"], "\n".join(mv._page_lines(r)), mv._page_short(r, lead=True)) for r in story
-                 if r.get("kind") in ("page", "part", "telling") and not mv.tellings.kept_whole(r)  # a telling by its scope
-                 and r.get("text", "").strip() and not r.get("told_by")],  # (within one conversation as a page) and whose it is
-        "F5": [(r["id"], "\n".join(mv._page_lines(r)), mv._page_short(r)) for r in story
-                if r.get("kind") not in ("legacy", "account") and not mv.tellings.kept_whole(r) and not r.get("told_by")],
+        "F5l": leads,
+        "F5": addresses,
         "F7a": [(str(room['room_id']), '', '')] if lane1 else [],
         "F5a": [('story', '', '')] if snapshot.story else [],
         "F8": [(n['id'], '\n'.join(mv._note_lines([n])), mv._note_pointer(n)) for n in room.get('notes', ())],

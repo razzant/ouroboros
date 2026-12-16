@@ -1,11 +1,14 @@
-"""The memory view's line sink and mapping read: a renderer's default ``part`` returns the lines it is given, and a
-captured fact that is not a mapping reads as an empty one. ``RoomLines`` is the room block's sink, which also says
-where the record's closed pages end for a local server's send (``llm_messages.project_local_system_prefix``)."""
+"""Line sinks and shared fragments of the memory view: rendering and numeric story prices, and the room
+offsets a local server's send uses (``llm_messages.project_local_system_prefix``). A renderer's default ``part``
+returns its lines, and a captured fact that is not a mapping reads as an empty one."""
 from __future__ import annotations
 
 import hashlib
 import itertools
 from typing import Any, Dict, List, Mapping, Optional
+
+from ouroboros.context_timing import counted
+from ouroboros.memory_view_account import page_quotes, quote_line
 
 LANE_RUNS = frozenset({"room_row", "room_rows", "work"})  # the runs ``memory_view._room_runs`` draws for lane 1's rows
 
@@ -17,6 +20,60 @@ def mapping(value: Any) -> Mapping[str, Any]:
 def rendered(lines, kind="framing", sources=(), form="whole", room_id=None):
     """An optional inspection sink observes these exact lines, without choosing their form."""
     return lines
+
+
+def story_record_form(entry, addressed, leads):
+    """One record's visible form: an address takes precedence over its lead or uncertified opening."""
+    if entry["id"] in addressed:
+        return "address"
+    if entry["id"] in leads:
+        return "lead" if "lead_rule" in entry else "opening"
+    return "whole"
+
+
+def story_record_lines(entry, form, gone, whole, shorter):
+    """The fixed record framing and its selected lines, used in delivery and in the holding receipt."""
+    return whole(entry, gone) if form == "whole" else ["", shorter(entry, gone, lead=form != "address")]
+
+
+class StoryPrices:
+    """A joined story run's escaped characters with an extra LF for each emitted line, including an empty line.
+
+    Subtract one LF after joining. Store only local numbers: a quotation costs its own line and LF, whether inside
+    one of a record's strings or between strings. A removed quote changes the sum, never a fixed run's price key.
+    """
+
+    def __init__(self, snapshot, json_chars):
+        self.pieces, self.identity = vars(snapshot).setdefault("_pieces", {}), id(snapshot)
+        self.json_chars, self.total = json_chars, 0
+
+    def lines(self, key, make):
+        piece = ("story run", key)
+        if piece not in self.pieces:
+            counted("view_pieces", key=(self.identity, piece))
+            self.pieces[piece] = sum(self.json_chars(line) + 2 for line in make())
+        return self.pieces[piece]
+
+    def quotes(self, entry, gone, *, short):
+        return sum(self.lines(("quote", id(entry), n), lambda: [quote_line(quote)])
+                   for n, quote in page_quotes(entry, gone, short=short))
+
+    def put(self, key, make, _kind="framing", sources=(), form="whole", *, quotes=None):
+        if quotes is None:
+            self.total += self.lines(key, make)
+        else:
+            self.total += self.lines(key, lambda: make(None)) + self.quotes(sources[0], quotes, short=form != "whole")
+
+
+def story_block_chars(snapshot, key, emit, json_chars):
+    """Reuse the most recent exact level across room-only changes without retaining a key for every whole level."""
+    previous, chars = vars(snapshot).get("_story_size", (None, 0))
+    if previous != key:
+        prices = StoryPrices(snapshot, json_chars)
+        emit(snapshot, dict(key), prices.put)
+        chars = max(0, prices.total - 2)
+        vars(snapshot)["_story_size"] = key, chars
+    return chars
 
 
 class RoomLines:
