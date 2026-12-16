@@ -752,8 +752,8 @@ export function outcomeLine(row, outcome) {
     if (!isTyped(row) && outcome.effect === 'now' && !outcome.message) return null;
     const known = outcome.old !== undefined;
     const parts = ['Saved'];
-    // A restart is why the line takes the warning's ink: it says so even without a receipt.
-    if ((known || outcome.withheld || outcome.effect === 'restart') && EFFECT_WORDS[outcome.effect]) parts.push(EFFECT_WORDS[outcome.effect]);
+    // A confirmed save can still owe an engine start even when no former value or Undo is available.
+    if ((known || outcome.withheld || ['next_task_engine', 'restart'].includes(outcome.effect)) && EFFECT_WORDS[outcome.effect]) parts.push(EFFECT_WORDS[outcome.effect]);
     const undo = known && !outcome.withheld && Boolean(outcome.token) && GUARDED_WRITERS.has(row.writer || 'generic');
     const tone = outcome.message || outcome.effect === 'restart' ? 'warn' : 'ok';
     // A switch has one other value and a restart row says both values in its meta: neither repeats it here. Never spell a secret.

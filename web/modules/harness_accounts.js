@@ -365,7 +365,7 @@ function withEngineFacts(line, payload, note) {
     if (!line) return line;
     const { visible, diagnostics, storeWarning, caRefused } = engineFacts(payload);
     // A startup CA warning supplements the chosen status; it does not decide which read to report.
-    const chosen = note ? faultOutranksReassurance(line, note, storeWarning) : line;
+    const chosen = note ? faultOutranksReassurance(line, note) : line;
     const healthWarning = storeWarning || caRefused;
     const shown = visible.filter((fact) => !chosen.text.includes(fact));
     const known = new Set((chosen.facts || []).map(([label]) => label));
@@ -788,9 +788,9 @@ function joinSubjects(names) {
 
 const TONE_RANK = { ok: 0, muted: 0, warn: 1, error: 2 };
 
-function faultOutranksReassurance(service, note, storeWarning) {
-    // A MUTED note is a reassurance: "nothing below is missing or wrong". It
-    // may not be the last word while the service line has a FAULT to report.
+function faultOutranksReassurance(service, note) {
+    // A muted gap does not replace a specific lifecycle fault. Store and CA
+    // warnings are independent facts already appended by withEngineFacts.
     // Every settled non-running state — runtime `error`, `foreign_daemon`, an
     // ownership problem, a recorded daemon `last_error` — leaves all three
     // facets unread, so the benign note used to be the ONLY sentence the owner
@@ -805,7 +805,7 @@ function faultOutranksReassurance(service, note, storeWarning) {
     // leaves all three facets unread, so the generic note always spoke instead.
     // The generic note explains nothing the service line does not; it is the
     // FALLBACK for when the service line has nothing concrete to say.
-    if (note.tone === 'muted' && (service.tone === 'error' || service.tone === 'warn' || service.explainsUnread || storeWarning)) {
+    if (note.tone === 'muted' && (service.tone === 'error' || service.tone === 'warn' || service.explainsUnread)) {
         return { tone: service.tone, text: service.text, ...(service.version ? { version: service.version } : {}) };
     }
     // A failed facet owns its diagnosis, not the separate lower-pin warning.

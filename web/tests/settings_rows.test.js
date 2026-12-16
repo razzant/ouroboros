@@ -37,7 +37,8 @@ const [TOTAL, PER_TASK, ALLOWANCE, ROUNDS] = ['TOTAL_BUDGET', 'OUROBOROS_PER_TAS
 
 const EFFECTS = { TOTAL_BUDGET: 'now', OUROBOROS_PER_TASK_COST_USD: 'next_task', OUROBOROS_CONSCIOUSNESS_DAILY_USD: 'next_wake',
     OUROBOROS_MAX_ROUNDS: 'next_task', OUROBOROS_TASK_ABS_CEILING_SEC: 'next_task', T_SWITCH: 'now', T_REVIEW: 'next_task',
-    T_SECRET: 'next_task', T_ACCESS: 'restart', OUROBOROS_MODEL_SAFETY: 'next_call', [WAKE_MIN]: 'next_wake', [WAKE_MAX]: 'next_wake' };
+    T_SECRET: 'next_task', T_ACCESS: 'restart', OUROBOROS_MODEL_SAFETY: 'next_call', OUROBOROS_EXTRA_CA_BUNDLE: 'next_task_engine',
+    [WAKE_MIN]: 'next_wake', [WAKE_MAX]: 'next_wake' };
 
 function fakeServer(routes, values = {}) {
     const server = { log: [], posts: [], answers: [], version: 0, values: { TOTAL_BUDGET: 200, OUROBOROS_PER_TASK_COST_USD: 50,
@@ -593,6 +594,29 @@ test('the Extra CA receipt keeps a previous path in raw Details and Undo, not in
     const first = outcomeLine(row, { state: 'saved', effect: 'next_task_engine', old: '', token: 't' });
     assert.equal(first.text, `${line.text} · was none`);
     assert.deepEqual([first.details, first.undo], ['', true]);
+});
+
+test('Extra CA keeps the engine-start timing for a confirmed save with no receipt or a confirmed readback', async (t) => {
+    const key = 'OUROBOROS_EXTRA_CA_BUNDLE';
+    const row = rowById(key);
+    const { server } = await start(t, [], { values: { [key]: '' } });
+    for (const [observed, path] of [[false, '/tmp/first.pem'], [true, '/tmp/second.pem']]) {
+        server.answers.push((body) => {
+            server.save(body);
+            return observed ? response({ error: 'Save did not answer', saved: null }, 503)
+                : response({ status: 'saved', receipt: 'unavailable' });
+        });
+        const outcome = await commitSetting(row, path);
+        assert.equal(outcome.state, 'saved');
+        assert.equal(Boolean(outcome.observed), observed);
+        assert.equal(outcome.old, undefined);
+        const line = outcomeLine(row, outcome);
+        assert.match(line.text, /^Saved · applies to new tasks and .*Restart Claudexor/);
+        assert.equal(line.undo, false);
+        assert.equal(line.details, '');
+    }
+    assert.deepEqual(server.posts, [{ [key]: '/tmp/first.pem' }, { [key]: '/tmp/second.pem' }]);
+    assert.deepEqual(server.log, ['GET', 'POST', 'POST', 'GET']);
 });
 
 test('writeEntry changes one entry of a fresh read with its token, and a stale list is refused, never retried', async (t) => {

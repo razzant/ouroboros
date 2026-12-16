@@ -1538,7 +1538,7 @@ test('the ONE banner names the SECOND gap, instead of dropping it silently', asy
     // On the first status answer, a startup CA refusal is not a verdict on the accounts read.
     const daemon = { state: 'running', extra_ca: { refused: 'file_unreadable' } };
     for (const [accounts, expected] of [
-        ['not_read', /agent accounts were never checked/],
+        ['not_read', /agent accounts were not read for this view/],
         ['failed', /agent accounts could not be read \(account probe failed\)/],
     ]) {
         const store = storeWithReads({ catalog: 'ok', accounts, quota: 'ok' }, {
@@ -1550,6 +1550,7 @@ test('the ONE banner names the SECOND gap, instead of dropping it silently', asy
             assert.equal(store.reads.accounts, accounts);
             const banner = serviceBannerLine(store);
             assert.match(banner.text, expected);
+            assert.doesNotMatch(banner.text, /was not asked|never checked/, 'not_read can also be a superseded answer');
             assert.match(banner.text, /Your agents and subscription limits were read normally/);
             assert.equal(banner.text.match(/Extra certificate bundle not used at startup/g)?.length, 1);
             assert.match(Object.fromEntries(banner.facts)['Extra certificates'], /readable|permissions?/i);
