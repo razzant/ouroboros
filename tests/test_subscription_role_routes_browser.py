@@ -728,6 +728,7 @@ def test_image_generation_has_no_settings_default(role_ui):
     """Real Settings render/save keeps generation separate from chat model roles."""
     ui = role_ui
     configure_mixed(ui)
+    ui['settings']['_meta']['tokens']['OUROBOROS_MODEL_VISION'] = 'fixture-vision'
     lane = api_lane(ui)
     page = open_models(ui, 'vision')
     assert page.locator('[data-model-role="image"]').count() == 0
@@ -739,9 +740,11 @@ def test_image_generation_has_no_settings_default(role_ui):
     page.locator('[data-model-role-source]').select_option(lane)
     page.locator('[data-model-role-model]').fill('owner-vision')
     page.locator('[data-model-role-model]').press('Escape')
-    press_editor_save(page)
+    actual = press_editor_save(page)
+    assert actual.startswith('Saved'), actual
     saved = settings_saves(ui)[-1]
     assert saved['OUROBOROS_MODEL_VISION'] == 'owner-vision'
+    assert saved['if_unchanged']['OUROBOROS_MODEL_VISION'] == 'fixture-vision'
     assert 'OUROBOROS_MODEL_IMAGE' not in saved
 
 

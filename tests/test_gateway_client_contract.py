@@ -447,6 +447,8 @@ def test_contract_modules_name_typed_dicts_only():
 
 def test_the_setup_bootstrap_types_mirror_the_producer_rows():
     from ouroboros import settings_setup_contract as producer
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
+    from ouroboros.settings_launch_inputs import role_map_layer_key
 
     bootstrap = producer.build_setup_bootstrap({}, "web", fresh_install=True)
     assert set(bootstrap) == set(typing.get_type_hints(client_contracts.SetupBootstrap))
@@ -474,8 +476,15 @@ def test_the_setup_bootstrap_types_mirror_the_producer_rows():
     assert set(saved["initialState"]) == initial | {"role_tiers_if_unchanged"}
     kept = producer.build_setup_bootstrap({}, "web", document={"OUROBOROS_PROCESSING_PREFERENCE": "fast"})
     assert set(kept["initialState"]) == fixed | keyed
-    assert set(kept["initialState"]["retainedTier"]) == set(typing.get_type_hints(client_contracts.RetainedTier))
-    for sample in (bootstrap, saved, kept):
+    assert set(kept["initialState"]["retainedTier"]) == {"tier", "launch"}
+    # Saving Default for one role keeps the global tier for the others.
+    edited = producer.build_setup_bootstrap({}, "web", document={
+        "OUROBOROS_PROCESSING_PREFERENCE": "fast", tiers: '{"vision":""}', role_map_layer_key(tiers): True,
+    })
+    fact = edited["initialState"]["retainedTier"]
+    assert set(fact) == set(typing.get_type_hints(client_contracts.RetainedTier))
+    assert fact["tier"] == "fast" and fact["chosen"] == ["vision"]
+    for sample in (bootstrap, saved, kept, edited):
         assert not validate_ingress(json.loads(json.dumps(sample)), client_contracts.SetupBootstrap)
 
 

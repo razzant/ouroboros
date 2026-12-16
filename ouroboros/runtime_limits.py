@@ -1,14 +1,16 @@
-"""Ouroboros — the numeric runtime knobs and their clamps.
+"""Ouroboros — numeric runtime settings and bounds.
 
 Worker count, task liveness windows, reviewer budgets,
 subagent caps and delegation windows, plus fixed process and transport
-bounds. Environment-or-default getters clamp into documented bands, so a typo
-falls back to the shipped value instead of disabling a rail.
+bounds. Clamped settings use shipped values for malformed input. The optional
+host-environment helper input reserve instead refuses copying on malformed input;
+only an unset value or zero disables the reserve.
 """
 
 from __future__ import annotations
 
 import math
+import os
 from typing import Optional
 
 from ouroboros.settings_defaults import (
@@ -460,6 +462,26 @@ def get_bg_wakeup_max_sec() -> int:
     collapses to a fixed interval instead of an empty range."""
     return _clamped_number_setting(
         "OUROBOROS_BG_WAKEUP_MAX", low=get_bg_wakeup_min_sec(), cast=int)
+
+
+HELPER_INPUT_RESERVE_KEY = "OUROBOROS_HELPER_INPUT_RESERVE_BYTES"
+
+
+def helper_input_reserve_bytes() -> int:
+    """The free-space floor, in bytes, that every local copy of a helper's read-only inputs keeps on its volume
+    (``delegate_readonly_inputs``); unset or 0 keeps none and measures nothing; a blank or non-number is malformed.
+    Host-only: the installation's environment, never a setting. Only a start that copies reads it, so a malformed
+    value refuses that start by name, never by its own text, instead of copying without the floor its operator chose."""
+    raw = os.environ.get(HELPER_INPUT_RESERVE_KEY)
+    if raw is None:
+        return 0
+    try:
+        floor = int(raw.strip())
+    except ValueError:
+        floor = -1
+    if floor < 0:
+        raise ValueError(f"{HELPER_INPUT_RESERVE_KEY} must be a whole number of bytes, 0 or more")
+    return floor
 
 
 def get_search_code_wall_sec() -> float:

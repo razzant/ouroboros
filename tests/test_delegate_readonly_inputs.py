@@ -24,9 +24,9 @@ def test_admitted_placed_source_handle_carries_digest_to_copy(tmp_path, monkeypa
     copy_file = artifacts.copy_artifact_file
     expectations = []
 
-    def observe_copy(source, destination, *, expected, mode):
+    def observe_copy(source, destination, *, expected, mode, **kwargs):
         expectations.append(expected)
-        return copy_file(source, destination, expected=expected, mode=mode)
+        return copy_file(source, destination, expected=expected, mode=mode, **kwargs)
 
     monkeypatch.setattr(artifacts, "copy_artifact_file", observe_copy)
     selected = resolve_selection(ctx, [{"root": ref["root"], "path": ref["path"]}])
@@ -1006,3 +1006,574 @@ def test_a_container_only_capture_is_selected_through_a_linked_task_folder_as_re
     assert result["status"] == "started", result
     [receipt] = result["input_files"]
     assert receipt["status"] == "prepared" and pathlib.Path(receipt["retained"]).read_bytes() == body
+
+
+# -- #5522: the operator's free-space floor under a helper's local input copies ----------------------------------
+
+_MIB = 1 << 20
+_FLOOR = 8 << 20
+_RESERVE = "OUROBOROS_HELPER_INPUT_RESERVE_BYTES"
+
+
+def _volume(monkeypatch, *frees):
+    """A helper's input folder (``.../delegated_readonly_inputs/<invocation>``) reports ``frees`` in turn, then the
+    last again; any other path its real count. Returns the folders asked, one entry per sample."""
+    from types import SimpleNamespace
+
+    from ouroboros.delegate_readonly_inputs import CONTAINER
+
+    real, asked = shutil.disk_usage, []
+
+    def usage(path):
+        if pathlib.Path(path).parent.name != CONTAINER:
+            return real(path)
+        asked.append(pathlib.Path(path))
+        free = frees[min(len(asked), len(frees)) - 1]
+        if isinstance(free, OSError):
+            raise free
+        return SimpleNamespace(free=free() if callable(free) else free)
+
+    monkeypatch.setattr(shutil, "disk_usage", usage)
+    return asked
+
+
+@pytest.mark.parametrize("body, branch, frees, refused", [
+    ("sparse", "file", [_FLOOR + 65536], None),
+    ("sparse", "contained", [_FLOOR + 65536], None),
+    ("dense", "file", [_FLOOR + 65536], 983040),
+    ("dense", "file", [_FLOOR + 4 * _MIB, _FLOOR + _MIB // 2],
+     524288),
+    ("dense", "contained", [_FLOOR + 4 * _MIB, _FLOOR + _MIB // 2],
+     524288),
+    ("small", "file", [_FLOOR + _MIB, _FLOOR - 1], 1),
+    ("dense", "clone", [_FLOOR + 1024], None),
+    ("dense", "clone", [_FLOOR + 1024, _FLOOR - 1], 1),
+], ids=["sparse-fits", "contained-sparse-fits", "dense-refused-at-its-first-write", "dense-refused-partway",
+        "contained-refused-partway", "refused-once-complete", "clone-fits", "clone-refused-once-made"])
+def test_a_selected_copy_keeps_the_operators_free_space_floor_under_its_data(tmp_path, monkeypatch, body, branch,
+                                                                             frees, refused):
+    """With ``OUROBOROS_HELPER_INPUT_RESERVE_BYTES`` set, a copy into a helper's input folder samples that folder's free
+    space before its data, again once that sample no longer covers a write or a MiB carrying data has passed, and once
+    the file is complete. Data counts; holes and a clone's shared blocks do not, so a mostly empty 4 MiB image and a
+    3 MiB clone fit a volume with far less room above the floor. A refusal, at the first write, partway or once the
+    file is complete, leaves no partial copy, names the folder and its shortfall, and says nothing was delivered."""
+    from ouroboros import artifact_storage
+    from ouroboros import delegate_readonly_inputs as inputs
+    from ouroboros import task_source_store as tss
+
+    if body == "sparse" and os.name != "posix":
+        pytest.skip("zero blocks are skipped on POSIX only")
+    data = {"sparse": b"\xff" + bytes(4 * _MIB - 2) + b"\xff", "small": b"a short note\n"}.get(body) or os.urandom(3 * _MIB)
+    source = tmp_path / "image.bin"
+    source.write_bytes(data)
+    row = {"root": "active_workspace", "path": source.name, "source": str(source)}
+    if branch == "contained":  # a capture only its task's container holds, poured from its chunks
+        row["_contained"] = (("drive", "task", "delegated_runs/run/image.bin"),
+                             {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)})
+        monkeypatch.setattr(tss, "iter_source_chunks",
+                            lambda *_a: (data[at:at + _MIB] for at in range(0, len(data), _MIB)))
+
+    def cloned(origin, destination):  # a clone: the volume gives it no new data blocks
+        shutil.copyfile(origin, destination)
+        return True
+
+    monkeypatch.setattr(artifact_storage, "clone_file", cloned if branch == "clone" else lambda *_a: False)
+    monkeypatch.setenv(_RESERVE, str(_FLOOR))
+    asked = _volume(monkeypatch, *frees)
+    root = tmp_path / inputs.CONTAINER / "inv"
+    root.mkdir(parents=True)
+    if refused is None:
+        [receipt] = inputs.copy_selection([row], root)
+        assert pathlib.Path(receipt["local"]).read_bytes() == data
+        assert set(asked) == {root} and len(asked) <= 3, asked  # in batches, never a sample per block
+        return
+    with pytest.raises(inputs.InputSelectionError) as caught:
+        inputs.copy_selection([row], root)
+    error, [failed] = caught.value, caught.value.results
+    assert isinstance(error.__cause__, artifact_storage.CopySpaceError) and error.__cause__.errno is None
+    assert str(root) in str(error) and _RESERVE in str(error)
+    assert f"{refused} bytes short" in str(error) and "No selected input was delivered" in str(error)
+    assert failed["status"] == "copy_failed" and failed["detail"] == str(error.__cause__)
+    assert not [path for path in root.rglob("*") if path.is_file()], "no partial copy is left"
+    assert source.read_bytes() == data
+
+
+@pytest.mark.parametrize("stage", ["stream-close", "clone-verify", "probe-offline"])
+def test_space_is_checked_on_the_closed_verified_copy(tmp_path, monkeypatch, stage):
+    """The verified copier's own publication (also used by automatic lineage) has no outer selection check."""
+    import errno
+    import io
+
+    from ouroboros import artifact_storage
+    from ouroboros import delegate_readonly_inputs as inputs
+
+    root = tmp_path / inputs.CONTAINER / "inv"
+    source = tmp_path / "note.txt"
+    source.write_bytes(b"note")
+    complete = False
+    real_open, stream = pathlib.Path.open, artifact_storage.stream_artifact_file
+
+    class ClosingWriter(io.BufferedWriter):
+        def close(self):
+            nonlocal complete
+            super().close()
+            complete = True
+
+    def opener(path, mode="r", *args, **kwargs):
+        if mode == "xb" and root in path.parents:
+            return ClosingWriter(io.FileIO(path, "xb"))
+        return real_open(path, mode, *args, **kwargs)
+
+    def cloned(origin, destination):
+        shutil.copyfile(origin, destination)
+        return True
+
+    def measured(path, sink=None, **kwargs):
+        nonlocal complete
+        result = stream(path, sink, **kwargs)
+        if root in pathlib.Path(path).parents and sink is None:
+            complete = True
+        return result
+
+    if stage == "clone-verify":
+        monkeypatch.setattr(artifact_storage, "clone_file", cloned)
+        monkeypatch.setattr(artifact_storage, "stream_artifact_file", measured)
+    else:
+        monkeypatch.setattr(artifact_storage, "clone_file", lambda *_a: False)
+        monkeypatch.setattr(pathlib.Path, "open", opener)
+    probe_error = OSError(errno.EIO, "space probe offline")
+    asked = _volume(monkeypatch, probe_error if stage == "probe-offline"
+                    else lambda: _FLOOR - 1 if complete else _FLOOR + _MIB)
+    with pytest.raises(artifact_storage.CopySpaceError) as caught:
+        artifact_storage.copy_artifact_file(source, root / source.name, mode=0o600,
+                                            expected={"sha256": hashlib.sha256(b"note").hexdigest(), "size": 4},
+                                            guard=artifact_storage.FreeSpaceFloor(root, _FLOOR))
+    cause = caught.value
+    assert str(root) in str(cause)
+    if stage == "probe-offline":
+        assert cause.__cause__ is probe_error and cause.errno == errno.EIO and not complete and asked == [root]
+    else:
+        assert complete and "1 bytes short" in str(cause) and asked == [root, root]
+    assert not [path for path in root.rglob("*") if path.is_file()]
+    assert source.read_bytes() == b"note"
+
+
+def test_a_contained_copy_checks_space_after_verification_before_publication(tmp_path, monkeypatch):
+    """A contained file uses the selection's publication check without going through the verified copier."""
+    from ouroboros import artifact_storage, artifacts
+    from ouroboros import delegate_readonly_inputs as inputs
+    from ouroboros import task_source_store as tss
+
+    root = tmp_path / inputs.CONTAINER / "inv"
+    data = b"contained note"
+    row = {"path": "note.txt", "source": str(tmp_path / "note.txt"),
+           "_contained": (("drive", "task", "note.txt"), {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()})}
+    verified = False
+
+    def measure(path, *, expected):
+        nonlocal verified
+        result = artifact_storage.stream_artifact_file(path, expected=expected)
+        assert root in path.parents and result == row["_contained"][1]
+        verified = True
+        return result
+
+    monkeypatch.setattr(tss, "iter_source_chunks", lambda *_a: iter((data,)))
+    monkeypatch.setattr(artifacts, "stream_artifact_file", measure)
+    monkeypatch.setenv(_RESERVE, str(_FLOOR))
+    asked = _volume(monkeypatch, lambda: _FLOOR - 1 if verified else _FLOOR + _MIB)
+    with pytest.raises(inputs.InputSelectionError) as caught:
+        inputs.copy_selection([row], root)
+    [failed] = caught.value.results
+    assert verified and asked == [root, root]
+    assert isinstance(caught.value.__cause__, artifact_storage.CopySpaceError)
+    assert failed["status"] == "copy_failed" and "1 bytes short" in failed["detail"]
+    assert not [path for path in root.rglob("*") if path.is_file()]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="zero blocks are skipped on POSIX only")
+@pytest.mark.parametrize("straddles", [False, True], ids=["shared-last-block", "straddles-after-hole"])
+def test_unaligned_contained_chunks_meter_each_touched_block_once(tmp_path, monkeypatch, straddles):
+    from ouroboros import delegate_readonly_inputs as inputs
+    from ouroboros import task_source_store as tss
+
+    block = 4096
+    first = b"x" * (4 * block + 1)  # five blocks; last block still has room
+    if straddles:
+        # The seek leaves the same one-byte offset in a new block. The final write touches two blocks.
+        chunks, frees = (first, bytes(4 * block), b"y" * block), (_FLOOR + 6 * block, _FLOOR + block)
+    else:
+        # One byte before a hole still lands in a block already charged to this sample.
+        chunks, frees = (first, b"y" + bytes(4 * block - 1)), (_FLOOR + 5 * block, _FLOOR)
+    data = b"".join(chunks)
+    root = tmp_path / inputs.CONTAINER / "inv"
+    row = {"path": "image.bin", "source": str(tmp_path / "image.bin"),
+           "_contained": (("drive", "task", "image.bin"), {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()})}
+    monkeypatch.setattr(tss, "iter_source_chunks", lambda *_a: iter(chunks))
+    monkeypatch.setenv(_RESERVE, str(_FLOOR))
+    asked = _volume(monkeypatch, *frees)
+    if straddles:
+        with pytest.raises(inputs.InputSelectionError, match="4096 bytes short"):
+            inputs.copy_selection([row], root)
+        assert not [path for path in root.rglob("*") if path.is_file()]
+    else:
+        [receipt] = inputs.copy_selection([row], root)
+        assert pathlib.Path(receipt["local"]).read_bytes() == data
+    assert asked == [root, root]  # preflight and either write refusal or publication, never a probe per fragment
+
+
+def test_a_contained_file_samples_before_reading_any_of_its_bytes(tmp_path, monkeypatch):
+    """A new file may not spend the previous ordinary file's still-unused sample."""
+    from ouroboros import artifact_storage
+    from ouroboros import delegate_readonly_inputs as inputs
+    from ouroboros import task_source_store as tss
+
+    root = tmp_path / inputs.CONTAINER / "inv"
+    source = tmp_path / "first.txt"
+    source.write_bytes(b"first")
+    second = {"path": "second.txt", "source": str(tmp_path / "second.txt"),
+              "_contained": (("drive", "task", "second.txt"), {"size": 6, "sha256": hashlib.sha256(b"second").hexdigest()})}
+    pulled = []
+
+    def chunks(*_args):
+        pulled.append(True)
+        yield b"second"
+
+    monkeypatch.setattr(tss, "iter_source_chunks", chunks)
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda *_a: False)
+    monkeypatch.setenv(_RESERVE, str(_FLOOR))
+    _volume(monkeypatch, lambda: _FLOOR - 1 if list(root.glob("inputs/selected/*/first.txt")) else _FLOOR + _MIB)
+    with pytest.raises(inputs.InputSelectionError) as caught:
+        inputs.copy_selection([{"path": source.name, "source": str(source)}, second], root)
+    assert not pulled and [row["status"] for row in caught.value.results] == ["not_delivered", "copy_failed"]
+
+
+@pytest.mark.parametrize("value", [None, "0", "12MB", "-1"])
+def test_the_floor_is_off_unless_set_and_a_malformed_one_refuses_only_a_start_that_copies(tmp_path, monkeypatch,
+                                                                                         value):
+    """Unset or 0 keeps no floor and asks the volume nothing, even one that would say it is full. A malformed value
+    refuses a copy by its setting's name before anything is copied, a start's automatic lineage copies included;
+    verifying a retained copy in place copies nothing and never reads it."""
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_readonly_inputs as inputs
+
+    monkeypatch.delenv(_RESERVE, raising=False)
+    source = tmp_path / "brief.txt"
+    source.write_bytes(b"selected bytes")
+    row = {"root": "active_workspace", "path": source.name, "source": str(source)}
+    [kept] = inputs.copy_selection([row], tmp_path / inputs.CONTAINER / "kept")
+    asked = _volume(monkeypatch, 0)  # a volume that, if asked, has no room left at all
+    if value is not None:
+        monkeypatch.setenv(_RESERVE, value)
+    assert inputs.copy_selection([kept], None)[0]["sha256"] == kept["sha256"], "in place: no copy, no floor"
+    root = tmp_path / inputs.CONTAINER / "again"
+    if value in (None, "0"):
+        [again] = inputs.copy_selection([row], root)
+        assert pathlib.Path(again["local"]).read_bytes() == b"selected bytes" and asked == []
+        return
+    with pytest.raises(ValueError, match=_RESERVE) as caught:
+        inputs.copy_selection([row], root)
+    assert value not in str(caught.value)
+    assert not root.exists() and asked == []
+    ctx = _payload_ctx(tmp_path, monkeypatch)
+    ctx.task_metadata["resource_intent"] = {"kind": "explicit_none"}
+    readonly = SimpleNamespace(access="readonly", investigation=False)
+    empty, refusal = inputs.start_inputs(ctx, readonly, "empty", None, None)
+    assert refusal is None and not empty.lineage and asked == []
+    lineage = ctx.drive_root / "task_drives" / ctx.task_id / "lineage.txt"
+    lineage.parent.mkdir(parents=True, exist_ok=True)
+    lineage.write_bytes(b"actual lineage bytes")
+    _inputs, refusal = inputs.start_inputs(ctx, readonly, "with-lineage", None, None)
+    result = json.loads(refusal.text)
+    assert result["reason"] == "readonly_inputs_unavailable" and _RESERVE in result["detail"], result
+
+
+@pytest.mark.parametrize("where", ["write", "buffered-close", "close-quota", "folder", "write-floor", "elsewhere"])
+def test_a_volume_that_refuses_room_is_named_for_the_copy_it_refused(tmp_path, monkeypatch, where):
+    """Distinguish destination writes, actual close and mkdir from a source with the same errno."""
+    import errno
+    import io
+
+    from ouroboros import artifact_storage
+    from ouroboros import delegate_readonly_inputs as inputs
+
+    monkeypatch.delenv(_RESERVE, raising=False)
+    data = b"a short note\n" if where in {"buffered-close", "close-quota"} else os.urandom(2 * _MIB)
+    code = getattr(errno, "EDQUOT", None) if where == "close-quota" else errno.ENOSPC
+    if code is None:
+        pytest.skip("platform does not expose EDQUOT")
+    source = tmp_path / "image.bin"
+    source.write_bytes(data)
+    row = {"root": "active_workspace", "path": source.name, "source": str(source)}
+    root = tmp_path / inputs.CONTAINER / "inv"
+    root.mkdir(parents=True)
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda *_a: False)
+    asked = _volume(monkeypatch, _FLOOR + 2 * _MIB, OSError(errno.EIO, "cannot resample"))
+    if where == "write-floor":
+        monkeypatch.setenv(_RESERVE, str(_FLOOR))
+
+    class FullVolume(io.FileIO):  # every write to this new file is refused for room
+        def write(self, _data):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    class LateQuota(io.BufferedWriter):
+        def close(self):
+            if not self.closed:
+                super().close()
+                raise OSError(code, os.strerror(code))
+
+    real_open, real_mkdir, real_stream = pathlib.Path.open, pathlib.Path.mkdir, artifact_storage.stream_artifact_file
+
+    def opener(path, mode="r", *args, **kwargs):
+        if mode == "xb" and root in path.parents:
+            if where == "close-quota":
+                return LateQuota(io.FileIO(path, "xb"))
+            return io.BufferedWriter(FullVolume(path, "xb"))
+        return real_open(path, mode, *args, **kwargs)
+
+    def mkdir(path, *args, **kwargs):
+        if root in path.parents:
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(path))
+        return real_mkdir(path, *args, **kwargs)
+
+    def unreadable(path, sink=None, **kwargs):
+        if sink is not None:  # the copy's read of its source, not the copy
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        return real_stream(path, sink, **kwargs)
+
+    if where == "folder":
+        monkeypatch.setattr(pathlib.Path, "mkdir", mkdir)
+    elif where == "elsewhere":
+        monkeypatch.setattr(artifact_storage, "stream_artifact_file", unreadable)
+    else:
+        monkeypatch.setattr(pathlib.Path, "open", opener)
+    with pytest.raises(inputs.InputSelectionError) as caught:
+        inputs.copy_selection([row], root)
+    error, cause = caught.value, caught.value.__cause__
+    assert not [path for path in root.rglob("*") if path.is_file()], "no partial copy is left"
+    if where == "elsewhere":
+        assert type(cause) is OSError and cause.errno == errno.ENOSPC
+        assert "the destination rejected" not in str(error)
+        return
+    assert isinstance(cause, artifact_storage.CopySpaceError) and cause.errno == code, cause
+    assert cause.__cause__.errno == code
+    assert str(root) in str(error) and "additional space needed is unknown" in str(error)
+    if where == "write-floor":
+        assert "free space could not be read" in str(error) and _RESERVE in str(error), error
+    else:
+        assert asked == [], (error, asked)
+
+
+def test_restaging_reports_a_measured_deficit_when_the_hash_address_rename_fails(tmp_path, monkeypatch):
+    import errno
+
+    from ouroboros import artifact_storage
+    from ouroboros import delegate_readonly_inputs as inputs
+
+    source = tmp_path / "note.txt"
+    data = b"selected bytes"
+    source.write_bytes(data)
+    monkeypatch.delenv(_RESERVE, raising=False)
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda *_a: False)
+    container = tmp_path / inputs.CONTAINER
+    [kept] = inputs.copy_selection([{"path": source.name, "source": str(source)}], container / "kept")
+    previous = pathlib.Path(kept["local"])
+    root = container / "retry"
+    local = root / previous.relative_to(container / "kept")
+    replace = pathlib.Path.replace
+    rejected = OSError(errno.ENOSPC, "simulated full volume at final rename")
+    rename_attempts = []
+
+    def replace_at_address(path, target):
+        if target == local:
+            assert path.parent == root / inputs.SELECTED_DIR and path.read_bytes() == data
+            rename_attempts.append(path)
+            raise rejected
+        return replace(path, target)
+
+    monkeypatch.setenv(_RESERVE, str(_FLOOR))
+    asked = _volume(monkeypatch, lambda: _FLOOR - 7 if rename_attempts else _FLOOR + _MIB)
+    monkeypatch.setattr(pathlib.Path, "replace", replace_at_address)
+    with pytest.raises(inputs.InputSelectionError, match="No selected input was delivered") as caught:
+        inputs.copy_selection([kept], root)
+    [failed], cause = caught.value.results, caught.value.__cause__
+    assert len(rename_attempts) == 1 and set(asked) == {root}
+    assert isinstance(cause, artifact_storage.CopySpaceError) and cause.__cause__ is rejected
+    assert cause.errno == errno.ENOSPC and failed["status"] == "copy_failed"
+    detail = failed["detail"]
+    assert detail in str(caught.value) and str(root) in detail and _RESERVE in detail
+    assert f"{_FLOOR - 7} bytes free, 7 bytes below its {_FLOOR}-byte floor" in detail
+    assert "additional space needed is unknown" in detail
+    assert previous.read_bytes() == source.read_bytes() == data
+    assert not local.exists() and not [path for path in root.rglob("*") if path.is_file()]
+
+
+def test_one_volume_keeps_the_floor_across_retention_restaging_and_a_retry(tmp_path, monkeypatch):
+    """Retention and a start's restaging share one volume: the retained copy fits above the floor, restaging would
+    cross it and is refused partway with the retained map named; trying again retains a new copy first, and that is
+    refused before it crosses the floor. Free space never falls under it."""
+    from types import SimpleNamespace
+
+    from ouroboros import artifact_storage
+    from ouroboros import delegate_readonly_inputs as inputs
+    from ouroboros.tool_access import resource_root_path
+
+    size = 3 * _MIB
+    ctx = _payload_ctx(tmp_path, monkeypatch)
+    ctx.task_metadata["resource_intent"] = {"kind": "explicit_none"}
+    selected = resource_root_path(ctx, "task_drive") / "image.bin"
+    selected.parent.mkdir(parents=True, exist_ok=True)
+    selected.write_bytes(os.urandom(size))
+    monkeypatch.setenv(_RESERVE, str(_FLOOR))
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda *_a: False)  # every copy writes its data here
+    real, frees = shutil.disk_usage, []
+
+    def usage(path):  # the input folders' one volume: what their files leave of the floor and 1.5 copies
+        if pathlib.Path(path).parent.name != inputs.CONTAINER:
+            return real(path)
+        used = sum(item.stat().st_size for item in tmp_path.rglob("*")
+                   if inputs.CONTAINER in item.parts and item.is_file())
+        frees.append(_FLOOR + size * 3 // 2 - used)
+        return SimpleNamespace(free=frees[-1])
+
+    monkeypatch.setattr(shutil, "disk_usage", usage)
+    readonly = SimpleNamespace(access="readonly", investigation=False)
+    entry = [{"root": "task_drive", "path": str(selected)}]
+    first = json.loads(inputs.start_inputs(ctx, readonly, "inv-1", entry, None)[1].text)
+    retry = json.loads(inputs.start_inputs(ctx, readonly, "inv-2", entry, None)[1].text)
+    for refused in (first, retry):
+        assert (refused["reason"], refused["definitely_unrun"]) == ("input_files_unavailable", True), refused
+        assert f"bytes short of its {_FLOOR}-byte floor ({_RESERVE})" in refused["detail"], refused
+        assert "No selected input was delivered" in refused["detail"]
+        assert [row["status"] for row in refused["input_files"]] == ["copy_failed"], refused
+    assert "Open the retained selection's map" in first["detail"], "restaging was refused: the retained copy is named"
+    assert "Open the retained selection's map" not in retry["detail"], "the retry's own retention was refused"
+    [kept] = [item for item in tmp_path.rglob("image.bin") if inputs.CONTAINER in item.parts]
+    assert "source_handles" in kept.parts and kept.read_bytes() == selected.read_bytes()
+    assert min(frees) >= _FLOOR, frees
+
+
+@pytest.mark.parametrize("limit", ["floor", "full-volume"])
+def test_lineage_copies_refused_for_room_send_nothing_and_suggest_a_selection(tmp_path, monkeypatch, limit):
+    """A start's automatic lineage copies keep the same floor, and a full volume is named even without one. Either
+    refusal leaves no copy, sends nothing and says that a nonempty selection would replace the automatic copy."""
+    import errno
+
+    from ouroboros import artifact_storage, delegate_custody
+    from ouroboros.delegate_readonly_inputs import CONTAINER
+
+    data = tmp_path / "data"
+    _root_materials(data)
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda *_a: False)  # each lineage file writes its data
+    if limit == "floor":
+        monkeypatch.setenv(_RESERVE, str(1 << 30))
+        _volume(monkeypatch, (1 << 30) + 65536)
+    else:
+        monkeypatch.delenv(_RESERVE, raising=False)
+        real_mkdir = pathlib.Path.mkdir
+
+        def mkdir(path, *args, **kwargs):  # the volume refuses the first folder a lineage copy needs
+            if CONTAINER in path.parts and "inputs" in path.parts:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(path))
+            return real_mkdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(pathlib.Path, "mkdir", mkdir)
+    engine = _Reader()
+    result = _start_as(tmp_path, monkeypatch, engine, "c-one", ROOT)
+    assert (result["reason"], result["definitely_unrun"]) == ("readonly_inputs_unavailable", True), result
+    assert (f"bytes short of its {1 << 30}-byte floor ({_RESERVE})" if limit == "floor" else
+            "the destination rejected the copy") in result["detail"], result
+    assert ("This start copies every lineage file it may read; a nonempty input_files selection replaces that "
+            "automatic copy with the files it names") in result["detail"], result
+    assert engine.views == [] and not delegate_custody.pending_invocations(data)
+    assert not [path for path in data.rglob("*") if CONTAINER in path.parts and path.is_file()]
+
+
+@pytest.mark.parametrize("case", ["settled", "unsettled", "spool-full", "spool-shared", "spool-shared-off"])
+def test_a_work_files_copy_refused_for_room_keeps_its_reads_unconfirmed_end_and_the_spool_apart(tmp_path, monkeypatch,
+                                                                                               case):
+    """A work file with a link on its path is read through the work domain itself (``cat`` into a service spool) and
+    poured into the guarded copy. Refused for room partway, a settled read refuses the start as any copy does; a read
+    whose end is unconfirmed refuses it as ``work_domain_unsettled``, the floor's words kept. The spool's own lack of
+    room is never named as the copy's. On a shared volume its open spool reduces room for the first write;
+    a sample after it closes would miss that shortage. A disabled floor still asks the volume nothing."""
+    import contextlib
+    import errno
+    import subprocess
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_readonly_inputs as inputs
+    from ouroboros import work_domain
+
+    ctx = _payload_ctx(tmp_path, monkeypatch)
+    ctx.task_metadata["resource_intent"] = {"kind": "explicit_none"}
+    origin = tmp_path / "work" / "linked" / "scan.bin"
+    origin.parent.mkdir(parents=True)
+    shared = case.startswith("spool-shared")
+    size = 3 * _MIB // 4 if shared else 2 * _MIB + 4
+    origin.write_bytes(b"x" * size)
+    monkeypatch.setenv(_RESERVE, "0" if case == "spool-shared-off" else str(_FLOOR))
+    spool = None
+    sampled_during_spool = []
+
+    def shared_volume_free():
+        spool_open = spool is not None and not spool.closed
+        sampled_during_spool.append(spool_open)
+        if spool_open:
+            [staging] = (asked[-1] / inputs.SELECTED_DIR).iterdir()
+            assert staging.stat().st_size == 0, "sample before the first staging write"
+        return _FLOOR + _MIB - (size if spool_open else 0)
+
+    asked = (_volume(monkeypatch, shared_volume_free) if shared else
+             _volume(monkeypatch, _FLOOR + 4 * _MIB, _FLOOR + 4 * _MIB, _FLOOR + _MIB // 2))
+    spool_error = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(tmp_path / "service-spool"))
+
+    @contextlib.contextmanager
+    def linked(spelling):  # the confined descent meets a link: the work domain's own cat reads the file
+        raise OSError(errno.ELOOP, "a link", spelling)
+        yield  # pragma: no cover
+
+    def cat(argv, *, stdout, **_kwargs):
+        nonlocal spool
+        if case == "spool-full":  # the service's spool, not the copy, has no room for the read
+            raise spool_error
+        stdout.write(origin.read_bytes())
+        spool = stdout
+        result = subprocess.CompletedProcess(argv, 0, None, b"")
+        result.backend_settled, result.cli_settled = True, case != "unsettled"
+        return result
+
+    monkeypatch.setattr(work_domain, "is_work", lambda path: str(path) == str(origin))
+    monkeypatch.setattr(work_domain, "managed", lambda: False)  # exercise only the service's local input copy
+    monkeypatch.setattr(work_domain, "work_spelling", lambda path: str(path) if str(path) == str(origin) else "")
+    monkeypatch.setattr(work_domain, "container_path", str)
+    monkeypatch.setattr(work_domain, "_confined_parent", linked)
+    monkeypatch.setattr(work_domain, "run_in_work", cat)
+    row = {"root": "active_workspace", "path": origin.name, "source": str(origin)}
+    prepared, refusal = inputs.start_inputs(ctx, SimpleNamespace(access="readonly", investigation=False),
+                                            "inv-1", None, [row])
+    if case == "spool-shared-off":
+        assert refusal is None and asked == []
+        [copied] = prepared.selected
+        assert pathlib.Path(copied["local"]).read_bytes() == origin.read_bytes()
+        return
+    assert refusal is not None, "the shared spool must not let the copy spend its stale preflight sample"
+    result = json.loads(refusal.text)
+    assert result["definitely_unrun"] is True, result
+    if case == "spool-full":
+        assert result["reason"] == "input_files_unavailable" and "cause" not in result, result
+        assert "the destination rejected" not in refusal.text and "short of its" not in refusal.text, result
+        assert len(asked) == 1  # the preflight; no diagnosis of the source spool as destination failure
+        assert result["input_files"][0]["detail"] == str(spool_error), result
+        return
+    floor_words = f"524288 bytes short of its {_FLOOR}-byte floor ({_RESERVE})"
+    assert floor_words in result["detail"], result
+    if case in {"settled", "spool-shared"}:
+        assert result["reason"] == "input_files_unavailable" and "cause" not in result, result
+        assert [row["status"] for row in result["input_files"]] == ["copy_failed"], result
+        if shared:
+            assert sampled_during_spool == [False, True] and spool.closed
+            assert not asked[-1].exists(), "failed invocation left no partial copy"
+    else:
+        assert (result["reason"], result["cause"]) == ("readonly_inputs_unavailable", "work_domain_unsettled"), result
+        assert "stopped by CopySpaceError" in result["detail"] and "copy_failed" not in refusal.text, result

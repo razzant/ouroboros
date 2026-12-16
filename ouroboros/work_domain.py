@@ -835,13 +835,29 @@ def measure(path: Any, sink: Any = None, *, strict: bool = False) -> Dict[str, A
     except OSError as exc:
         if strict or exc.errno not in (errno.ELOOP, errno.EACCES, errno.EPERM, errno.ENOTDIR) or size:
             raise
-        with tempfile.TemporaryFile() as spool:
-            result = work_runner(run_in_work)(["cat", "--", container_path(spelling)], stdout=spool, timeout_sec=_READ_TIMEOUT_SEC)
-            if result.returncode != 0:
-                raise OSError(f"the work domain did not read {path}") from exc
-            spool.seek(0)
-            pour(spool)
-            _confirmed(result, f"read of {path}")  # the bytes poured into ``sink`` stand either way
+        result = None
+        spool = tempfile.TemporaryFile()
+        poured = False
+        try:
+            try:
+                result = work_runner(run_in_work)(["cat", "--", container_path(spelling)], stdout=spool, timeout_sec=_READ_TIMEOUT_SEC)
+                if result.returncode != 0:
+                    raise OSError(f"the work domain did not read {path}") from exc
+                spool.seek(0)
+                pour(spool)
+                poured = True
+            finally:
+                try:
+                    spool.close()
+                except OSError:
+                    if poured:  # close is the first failure; otherwise do not replace the read failure or Stop
+                        raise
+                    log.debug("The service spool did not close while unwinding a work-domain read", exc_info=True)
+        except Exception as failure:
+            if result is not None:
+                _confirmed(result, f"read of {path}, stopped by {type(failure).__name__}: {failure}")
+            raise
+        _confirmed(result, f"read of {path}")  # the bytes poured into ``sink`` stand either way
     return {"size": size, "sha256": digest.hexdigest()}
 
 
