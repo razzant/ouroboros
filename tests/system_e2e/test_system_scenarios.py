@@ -847,7 +847,7 @@ def test_s3_poisoned_parent_credentials_never_reach_the_server_tree(
     # Everything that must be invisible to the child tree: the planted fakes PLUS
     # every real credential-shaped value the operator shell happens to carry.
     must_not_appear = set(S3_PLANTED.values()) | set(secret_values_in_parent_env().values())
-    from ouroboros.config import normalize_settings_raw
+    from ouroboros.config import normalize_settings_raw, setting_env_text
     from ouroboros.server_runtime import apply_runtime_provider_defaults
 
     root = tmp_path_factory.mktemp("s3")
@@ -856,15 +856,14 @@ def test_s3_poisoned_parent_credentials_never_reach_the_server_tree(
         # What the server legitimately projects into its children: the boot pipeline
         # (server.py lifespan) is load_settings — normalize_settings_raw over the file,
         # merged over SETTINGS_DEFAULTS — then apply_runtime_provider_defaults, then
-        # apply_settings_to_env exporting every non-empty settings_env_keys() value.
-        # The same pure seams here, so the name pin below is equality against the
-        # projection, not a hand list of what the file happens to name.
+        # apply_settings_to_env exporting setting_env_text. An explicit blank endpoint
+        # setting can be present as an empty string. Credential names must stay absent.
         effective, _changed, _keys = apply_runtime_provider_defaults(
             {**SETTINGS_DEFAULTS, **normalize_settings_raw(settings)})
         projected = {
-            key: str(effective[key])
-            for key in settings_env_keys()
-            if key in STRIPPED_PROVIDER_ENV_KEYS and effective.get(key) not in (None, "")
+            key: text for key in settings_env_keys()
+            if key in STRIPPED_PROVIDER_ENV_KEYS and not _CREDENTIAL_SHAPE_RE.search(key)
+            and (text := setting_env_text(key, effective.get(key))) is not None
         }
         server = start_server(e2e_clone, root, settings)
         try:
