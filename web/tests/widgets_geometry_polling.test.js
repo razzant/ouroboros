@@ -1786,7 +1786,7 @@ test('a growth left at any step, visit after visit, goes on and stops where it w
             try {
                 const step = [exchange, () => harness.frame(card.applied()), () => harness.flushFrame()];
                 for (let at = 0; at < steps; at += 1) {
-                    beforeStep(at);
+                    beforeStep(at, harness);
                     step[at % 3]();
                     most = Math.max(most, card.applied());
                 }
@@ -1816,6 +1816,18 @@ test('a growth left at any step, visit after visit, goes on and stops where it w
             const back = await visit(board, boardFollower, 18);
             assert.deepEqual([first.most, back.most, ...kept(board), back.scrolls], [368, 368, 368, 16, true],
                 `the single step after a fade survives leaving after ${steps} steps`);
+        }
+        // The end may also arrive after the stop. Leave as soon as the parent accepts that last height.
+        for (const steps of [10, 18]) {
+            const board = cardBoard(render);
+            const panel = {};
+            const first = await visit(board, boardFollower, steps, (at, frame) => {
+                if (at === 0) transitionCue(frame, panel, 'transitionstart');
+                if (at === 7) transitionCue(frame, panel, 'transitionend');
+            });
+            const back = await visit(board, boardFollower, 18);
+            assert.deepEqual([first.most, back.most, ...kept(board), back.scrolls], [368, 368, 368, 16, true],
+                `the last height after a delayed transition end survives leaving after ${steps} steps`);
         }
         const grower = { ...boardPage, rootOf: (inner) => Math.ceil(inner * 1.1) };
         // calc(100vh + 160px) under its own 799 px max-height: 480, 640, then 799, an extra a pixel short of 160 px.

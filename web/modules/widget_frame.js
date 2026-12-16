@@ -310,6 +310,14 @@ export function moduleResizeScript(frameFloor, maxHeight, borderReserve,
                 movingEcho = false;
                 probing = false;
             };
+            // The parent may unmount this document after accepting the last look, before its
+            // frame answers. Carry that confirmed excess in both the immediate and delayed cases.
+            const beginProbe = (excess) => {
+                endEpisode();
+                echoed = excess;
+                carried = false;
+                probing = true;
+            };
             // The board's window (above); the height last asked, as asked or as the parent lays it out.
             const onBoard = (inner) => (awaitedFrame ? near(inner, awaitedFrame)
                 : [namedFrame, seenInner, ceiling, lastHeight, Math.min(ceiling, Math.max(floor, lastHeight + reserve))]
@@ -339,8 +347,8 @@ export function moduleResizeScript(frameFloor, maxHeight, borderReserve,
                         moved = false;
                     }
                     held = null;
-                    endEpisode();
-                    probing = looked;
+                    if (looked) beginProbe(excess);
+                    else endEpisode();
                 }
                 const asked = near(inner, lastHeight);
                 const answers = asked && inner !== received;
@@ -370,11 +378,7 @@ export function moduleResizeScript(frameFloor, maxHeight, borderReserve,
                     // A finite transition can end between the two echoes or before confirmation.
                     // Take its one last look now, while there is still a measurement to give it.
                     if (movingEcho && !moving) {
-                        // A remount before the frame answers must continue from this confirmed request.
-                        endEpisode();
-                        echoed = excess;
-                        carried = false;
-                        probing = true;
+                        beginProbe(excess);
                         return false;
                     }
                     held = { inner, excess, height: lastHeight, moving, final: probing };
