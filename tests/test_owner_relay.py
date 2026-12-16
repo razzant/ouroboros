@@ -607,6 +607,8 @@ def test_carried_files_respect_the_birth_copy_selection(tmp_path, already_at_bir
     messages = [{"role": "user", "content": "Your assignment."}]
     if already_at_birth:
         digest = owner_row_identity(entry["owner_rows"][0])["row_sha256"]
+        if selected:
+            helper.task_metadata["inherited_attachment_rows"] = [digest]
         helper._historical_author_inputs = {"task_id": "helper", "anchors": [{
             "position": "first", "status": "captured", "physical_source_status": "observed_projection",
             "source_ref": "context_checkpoints/first", "helper_owner_rows": {digest: "context"},
@@ -645,6 +647,7 @@ def test_resumed_api_helper_copies_later_files_even_in_the_rebuilt_view(tmp_path
 
     initial_row, initial_addr, initial, initial_file = rows["initial"]
     later_row, later_addr, later, later_file = rows["later"]
+    original.task_metadata["inherited_attachment_rows"] = [initial]
     original._historical_author_inputs = {"task_id": "helper", "anchors": [{
         "position": "first", "source_ref": "context_checkpoints/first", "status": "captured",
         "physical_source_status": "observed_projection", "helper_owner_rows": {initial: "context"},
@@ -652,6 +655,7 @@ def test_resumed_api_helper_copies_later_files_even_in_the_rebuilt_view(tmp_path
     state = owner_wait.continuation_state(original, messages, {}, {}, 1, [], set())
     resumed = _helper(child)
     resumed.task_contract = original.task_contract
+    resumed.task_metadata = original.task_metadata
     seen = set()
     owner_wait.restore_continuation_state(SimpleNamespace(_ctx=resumed), state, messages, {}, {}, seen)
     assert resumed._restore_accepted_owner_mail
@@ -660,6 +664,7 @@ def test_resumed_api_helper_copies_later_files_even_in_the_rebuilt_view(tmp_path
     state = json.loads(json.dumps(owner_wait.continuation_state(resumed, messages, {}, {}, 2, [], seen)))
     resumed = _helper(child)
     resumed.task_contract = original.task_contract
+    resumed.task_metadata = original.task_metadata
     messages, seen = [], set()
     owner_wait.restore_continuation_state(SimpleNamespace(_ctx=resumed), state, messages, {}, {}, seen)
     view = SimpleNamespace(spec=SimpleNamespace(role="child"), owner_words=rebuilt, owner_words_sources={"rows": [
@@ -707,9 +712,9 @@ def _nanny_owner_view(ctx, rows):
 
 
 @pytest.mark.parametrize("source_kind", ["nanny-view", "session-order", "prior-passive-carriage",
-                                         "legacy-order", "legacy-display-ref", "selector-omitted"])
+                                         "no-digest", "display-ref", "selector-omitted"])
 def test_paused_session_nanny_distinguishes_later_files_from_the_opening_row(tmp_path, source_kind):
-    from ouroboros import owner_held_state, owner_wait, owner_words
+    from ouroboros import owner_wait, owner_words
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.owner_relay import owner_quote
     from ouroboros.subagent_work_order import compile_external_work_order
@@ -720,7 +725,10 @@ def test_paused_session_nanny_distinguishes_later_files_from_the_opening_row(tmp
     nanny._configured_subagent_route_kind = "agent_session"
     if source_kind != "selector-omitted":
         nanny.task_metadata["task_contract"] = {"inherited_attachment_paths": []}
-    frozen_in_order = source_kind in ("session-order", "prior-passive-carriage", "legacy-order")
+    if source_kind != "no-digest":
+        key = "ref" if source_kind == "display-ref" else "row_sha256"
+        nanny.task_metadata["inherited_attachment_rows"] = [birth_words[0][key]]
+    frozen_in_order = source_kind in ("session-order", "prior-passive-carriage")
     if frozen_in_order:
         nanny.task_metadata[owner_words.ROOM_FIELD] = birth_words
         order = compile_external_work_order({"id": "helper", "objective": "Read the selected evidence.",
@@ -728,7 +736,6 @@ def test_paused_session_nanny_distinguishes_later_files_from_the_opening_row(tmp
         assert birth["text"] in order
     messages = [_nanny_owner_view(nanny, [] if frozen_in_order else birth_words), {"role": "user", "content": "Your assignment."},
                 {"role": "assistant", "content": "Waiting for the owner."}]
-    owner_held_state.pin_session_attachment_birth(nanny, messages)
     seen = set()
     previously_carried = source_kind == "prior-passive-carriage"
     if previously_carried:
@@ -739,10 +746,6 @@ def test_paused_session_nanny_distinguishes_later_files_from_the_opening_row(tmp
         _drain_incoming_messages(messages, queue.Queue(), child, "helper", None, seen, owner_ctx=nanny)
         assert birth["text"] in messages[-1]["content"]
     state = owner_wait.continuation_state(nanny, messages, {}, {}, 1, [], seen)
-    if source_kind == "legacy-order":
-        state.pop("session_attachment_birth")
-    elif source_kind == "legacy-display-ref":
-        state["session_attachment_birth"] = [birth_words[0]["ref"]]  # no host digest
     new, new_address, new_words, new_upload = _nanny_owner_input(tmp_path, b"later upload", "new.txt")
     assert new_address != birth_address and new_words[0]["ref"] == birth_words[0]["ref"]
 
@@ -773,7 +776,7 @@ def test_paused_session_nanny_distinguishes_later_files_from_the_opening_row(tmp
     copies = task_artifact_dir_path(child, "helper") / "attachments"
     assert (copies / new_upload["upload"]).read_bytes() == b"later upload"
     earlier_copy = copies / birth_upload["upload"]
-    if source_kind in ("legacy-display-ref", "selector-omitted"):
+    if source_kind in ("no-digest", "display-ref", "selector-omitted"):
         assert earlier_copy.read_bytes() == b"earlier upload"
     else:
         assert not earlier_copy.exists()
@@ -790,7 +793,6 @@ def test_paused_session_nanny_distinguishes_later_files_from_the_opening_row(tmp
 
 
 def test_live_nanny_credits_only_the_exact_row_in_the_opening_view(tmp_path):
-    from ouroboros import owner_held_state
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.owner_relay import owner_quote
 
@@ -801,7 +803,7 @@ def test_live_nanny_credits_only_the_exact_row_in_the_opening_view(tmp_path):
     birth, first_address, rows, first = _nanny_owner_input(tmp_path, b"earlier upload", "earlier.txt")
     later, second_address, _, second = _nanny_owner_input(tmp_path, b"later upload", "later.txt")
     messages = [_nanny_owner_view(nanny, rows), {"role": "user", "content": "Your assignment."}]
-    owner_held_state.pin_session_attachment_birth(nanny, messages)
+    nanny.task_metadata["inherited_attachment_rows"] = [rows[0]["row_sha256"]]
     for row, address in ((birth, first_address), (later, second_address)):
         assert _carried_entry(tmp_path, child, "helper", owner_quote(tmp_path, row, address=address))[1]
 

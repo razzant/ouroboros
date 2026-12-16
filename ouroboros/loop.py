@@ -771,7 +771,6 @@ def _reset_turn_state(ctx: Any) -> None:
     # A reused context cannot acknowledge a previous turn's unsaved mail.
     # Its durable mailbox will deliver those entries to the next real consumer.
     ctx._pending_content_acks, ctx._restore_accepted_owner_mail = [], False
-    ctx._session_attachment_birth = None
     ctx._restored_owner_revision, ctx._restored_owner_inputs, ctx._restored_held_read_pending = None, None, False
     ctx._presence_completion, ctx._presence_completion_accepted = None, False
     ctx._presence_forced_declaration = ctx._presence_forced_pending = ctx._forced_completion = None
@@ -829,9 +828,6 @@ def _resume_continuation(tools: Any, carriers: tuple, messages: list, trace: dic
             resumed = (*resumed, _resolve_task_cost_ceiling(tools._ctx, budget_remaining_usd), tool_tail,
                        not tool_tail and boundary in {working_checkpoint.RESUMED, "post_batch"}, not tool_tail and boundary != "post_batch")
         else:
-            from ouroboros.owner_held_state import pin_session_attachment_birth
-
-            pin_session_attachment_birth(tools._ctx, messages)
             resumed = (*route, cost_ceiling, False, False, False)
             apply_current(tools._ctx)
             if carried is None and retry_mail_root is not None:

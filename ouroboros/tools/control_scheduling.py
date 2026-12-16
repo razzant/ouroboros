@@ -950,10 +950,24 @@ def _story_floor_intent(ctx: ToolContext, fields: Dict[str, Any], *, session: bo
     return {"story_floor": floor} if floor else {}
 
 
-def _scheduled_owner_origin(ctx: ToolContext, child_contract: Dict[str, Any], *, session: bool) -> Dict[str, Any]:
+def _attachment_copy_origin(ctx: ToolContext, *, session: bool) -> dict:
+    """Freeze the copy decision before staging. The first live room view can already contain later mail."""
+    from ouroboros.owner_words import FIELD, ROOM_FIELD
+
+    words = governing_words_for_schedule(ctx, session=True)
+    words["inherited_attachment_rows"] = sorted({
+        row["row_sha256"] for key in (FIELD, ROOM_FIELD) for row in words.get(key, ())
+        if row.get("attachments") and row.get("row_sha256")
+    })
+    if not session:
+        words.pop(ROOM_FIELD, None)  # API helpers still read their own room at start
+    return words
+
+
+def _scheduled_owner_origin(ctx: ToolContext, child_contract: Dict[str, Any], *, session: bool, words=None) -> Dict[str, Any]:
     """Carry the governing words and freeze visible Reply sources for a session order separately."""
     origin = {
-        **governing_words_for_schedule(ctx, session=session),
+        **(words if words is not None else governing_words_for_schedule(ctx, session=session)),
         **declared_words_fact(child_contract),
         TYPED_STAMPS_FACT: True,
         FORM_AUTHORSHIP_FACT: True,
@@ -1077,7 +1091,8 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
                 "selected write root for this surface in the inherited capability ceiling."
             )
     resource_intent = _schedule_resource_intent(ctx, metadata, workspace_root, parent_workspace, parent_project_id)
-    named = (fields, (tid, status_drive_root, resource_intent), requested_executor == "harness")
+    session = requested_executor == "harness"
+    named = (fields, (tid, status_drive_root, resource_intent), session)
     effective_write_root, caller_profile, task_constraint = _child_constraint(
         ctx, params, requested_surface, (workspace_root, workspace_mode), metadata, named)
     if isinstance(task_constraint, str):
@@ -1107,6 +1122,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ERROR", _drive_err)
     child_attachment_authority, attachment_error = ({"attachment_manifest": []}, "")
     inherited_paths = fields.get("inherited_attachment_paths")
+    words = _attachment_copy_origin(ctx, session=session) if inherited_paths is not None else None
     input_error = _prepare_child_input_files(ctx, fields, tid, workspace_root, child_drive, resource_intent,
                                             parent_project_id)
     if not input_error and inherited_paths != [] and (fields.get("input_sources") != "declared" or fields.get("attachment_paths")):
@@ -1141,13 +1157,8 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
     })
     # Requested-status carries intent; derived dispatch fields stay empty until dispatch.
     envelope = build_subagent_envelope(
-        task_id=tid,
-        parent_task_id=parent_task_id,
-        root_task_id=root_task_id,
-        depth=new_depth,
-        role=role,
-        requested_lane=requested_model_lane,
-        executor=requested_executor,
+        task_id=tid, parent_task_id=parent_task_id, root_task_id=root_task_id,
+        depth=new_depth, role=role, requested_lane=requested_model_lane, executor=requested_executor,
         status=STATUS_REQUESTED,
     )
     intent_fields = {
@@ -1163,11 +1174,11 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         **{key: fields[key] for key in ("directory_strategy", "scope_paths", "delegated_mode", "workspace",
                                         "attachment_paths", "attachment_import", "document_import_intent",
                                         "prepared_input_files", "memory_view", "knowledge_notes", "persistent") if key in fields},
-        **_story_floor_intent(ctx, fields, session=requested_executor == "harness"),
+        **_story_floor_intent(ctx, fields, session=session),
         **({ORIGINAL_INPUTS_FACT: True} if fields.get("prepared_input_files") else {}),
         "resource_intent": resource_intent,
     }
-    owner_origin = _scheduled_owner_origin(ctx, child_contract, session=requested_executor == "harness")
+    owner_origin = _scheduled_owner_origin(ctx, child_contract, session=session, words=words)
     from ouroboros.held_notes import carried_situation  # my situation names, by value, where the install records claims
 
     held_origin, held_note = carried_situation(ctx, canonical_data_root(ctx), declared=bool(declared_words_fact(child_contract)))

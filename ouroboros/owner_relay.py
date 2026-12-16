@@ -835,8 +835,8 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
     proved in the ordinary helper's first usable input renders no words, only the host fact when a context row
     is now addressed to this work. Until that input is pinned its view is not known: a draft may be rebuilt before
     it is sent, so the quote is delivered as a row of the transcript, which no rebuilding of the view replaces (a
-    repeat beside the view's own copy is the cheaper error than a loss). Only the opening view identifies which rows
-    already had their copies decided by the selector. Other files are staged by saved hash. Returns addressed rows."""
+    repeat beside the view's own copy is the cheaper error than a loss). Only the scheduler's exact row digests
+    identify files covered by the selector. Other files are staged by saved hash. Returns addressed rows."""
     from ouroboros import context_input_selection, loop, reply_source
     from ouroboros.answer_facts import card_input, mark_press_arrival, row_source
     from ouroboros.delegate_documents import task_contract
@@ -857,20 +857,17 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
     recovering = getattr(ctx, "_restore_accepted_owner_mail", False)
     restored = getattr(ctx, "_restored_owner_inputs", None)
     limited_attachments = "inherited_attachment_paths" in task_contract(ctx)
-    birth_rows, seen_rows = (), {}
+    selected_rows = set(metadata.get("inherited_attachment_rows") or ()) if limited_attachments else set()
+    seen_rows = {}
     if helper:
         # A saved pin retains the first accepted view; neither the current system message nor a draft not yet
         # sent can stand for it.
         seen_rows = first.get("helper_owner_rows") if first.get("position") == "first" and first.get("source_ref") and (
             first.get("status") == "captured" and first.get("physical_source_status") == "observed_projection") else None
         seen_rows = seen_rows if isinstance(seen_rows, dict) else {}
-        if limited_attachments:
-            birth_rows = (seen_rows if first or recovering
-                          else context_input_selection.helper_owner_rows_in_system(ctx, messages))
     elif session and limited_attachments:
         if not recovering:
             seen_rows = context_input_selection.helper_owner_rows_in_system(ctx, messages)
-        birth_rows = getattr(ctx, "_session_attachment_birth", None) or ()
     elif not recovering:
         stamps = first_request_stamps(messages)
     addressed, addressed_here = [], owner_held_state.is_addressed(fact_of)
@@ -917,7 +914,7 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
             seen, from_context = bool(sources), any(part.startswith("room_message") for part in sources)
         cited = (addressed_here and (not seen or from_context)  # the row its Reply answers, before its words or fact
                  and reply_source.append_carried_reply(messages, ctx, row, entry))
-        copy_files = not (passive_mail(entry) or digest in birth_rows)
+        copy_files = not (passive_mail(entry) or digest in selected_rows)
         if not seen:
             source_root = row.get("_owner_source_root") or entry.get("relay_canonical_root") or getattr(ctx, "drive_root", None)
             living = card_input(row, source_root)

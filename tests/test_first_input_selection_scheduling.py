@@ -60,6 +60,50 @@ def _schedule(registry, **options):
     })
 
 
+@pytest.mark.parametrize("kind", ["api_model", "agent_session"])
+def test_file_arriving_between_schedule_and_first_view_is_still_delivered(registry, monkeypatch, kind):
+    import queue
+
+    from ouroboros import owner_words
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.owner_relay import owner_quote, task_words_text
+    from tests.test_owner_relay import (_carried_entry, _drain_incoming_messages, _helper,
+                                        _nanny_owner_input, _nanny_owner_view)
+
+    monkeypatch.setattr(control, "load_settings", lambda: _settings(kind))
+    canonical = registry._ctx.drive_root
+    before = _nanny_owner_input(canonical, b"old", "before.txt")
+    live = list(before[2])
+    monkeypatch.setattr(owner_words, "_live_words", lambda *a, **kw: (copy.deepcopy(live), []))
+    result = _schedule(registry, inherited_attachment_paths=[])
+    assert result.status == "ok", result.text
+    event = registry._ctx.pending_events[-1]
+    task = build_scheduled_task_payload({**event, "tid": event["task_id"], "parent_id": "parent", "desc": event["objective"]})
+    drive, tid = Path(task["drive_root"]), task["id"]
+    ctx = _helper(drive, tid)
+    ctx.task_metadata.update(task["metadata"])
+    ctx.task_contract = build_task_contract(task)
+    after = _nanny_owner_input(canonical, b"new", "after.txt")
+    live.extend(after[2])  # same displayed reference, distinct physical rows
+    for row, address, _, _ in (before, after):
+        assert _carried_entry(canonical, drive, tid, owner_quote(canonical, row, address=address))[1]
+    rendered = []
+    task_words_text(canonical, task, stage=True, rendered=rendered, source_metadata={})
+    assert {r['row_sha256'] for r in rendered} == {r['row_sha256'] for r in live}
+    messages = [_nanny_owner_view(ctx, rendered), {"role": "user", "content": "Read the evidence."}]
+    if kind == "agent_session":
+        ctx._configured_subagent_route_kind = kind
+    else:
+        ctx._historical_author_inputs = {"task_id": tid, "anchors": [{
+            "position": "first", "status": "captured", "physical_source_status": "observed_projection",
+            "source_ref": "context_checkpoints/first", "helper_owner_rows": {r["row_sha256"]: "context" for r in rendered},
+        }]}
+    _drain_incoming_messages(messages, queue.Queue(), drive, tid, None, set(), owner_ctx=ctx)
+    copies = task_artifact_dir_path(drive, tid) / "attachments"
+    assert not (copies / before[3]["upload"]).exists()
+    assert (copies / after[3]["upload"]).read_bytes() == b"new"
+
+
 def test_public_selector_is_optional_and_closed(registry):
     schema = registry.get_schema_by_name("schedule_subagent")["function"]["parameters"]
     assert schema["properties"]["input_sources"]["enum"] == ["shared", "declared"]

@@ -4,7 +4,7 @@ from __future__ import annotations
 import copy
 import logging
 
-from ouroboros.chat_chain import _FULL_DIGEST, row_address
+from ouroboros.chat_chain import row_address
 from ouroboros.context_budget import HOST_TEXT_SHA_KEY, OWNER_INPUT_STAMP_KEY, REPLY_SOURCE_SHA_KEY
 
 log = logging.getLogger(__name__)
@@ -359,30 +359,12 @@ def keep_restored_reply_state(ctx, held: dict) -> bool:
     return True
 
 
-def pin_session_attachment_birth(ctx, messages: list | None = None, *, saved=None) -> None:
-    """Keep only the opening identities used to match the session's copy policy."""
-    if getattr(ctx, "_configured_subagent_route_kind", "") != "agent_session":
-        return
-    from ouroboros.delegate_documents import task_contract
-
-    if "inherited_attachment_paths" not in task_contract(ctx):
-        return
-    if isinstance(saved, list):
-        ctx._session_attachment_birth = {item for item in saved if isinstance(item, str) and _FULL_DIGEST.fullmatch(item)}
-        return
-    from ouroboros.context_input_selection import session_birth_owner_rows
-
-    ctx._session_attachment_birth = session_birth_owner_rows(ctx, messages)
-
-
 def capture_held_rows(ctx) -> dict:
     """An unbuilt or unreadable map is not an explicitly empty checkpoint map."""
     held = getattr(ctx, "_held_owner_messages", None)
     fields = {"held_owner_messages": dict(held)} if isinstance(held, dict) else {}
     if (retry := getattr(ctx, "_held_reply_recovery", None)) is not None:
         fields["held_reply_recovery"] = copy.deepcopy(retry)
-    if (birth := getattr(ctx, "_session_attachment_birth", None)) is not None:
-        fields["session_attachment_birth"] = sorted(birth)
     return fields
 
 
@@ -390,8 +372,6 @@ def restore_held_rows(ctx, state: dict) -> None:
     """Join source facts on restore independently of the open-return and confirmed-reply state."""
     same_work = bool(ctx.task_id and str(state.get("task_id") or "") == str(ctx.task_id))
     ctx._restore_accepted_owner_mail = same_work
-    ctx._session_attachment_birth = None
-    pin_session_attachment_birth(ctx, saved=state.get("session_attachment_birth") if same_work else None)
     parked, live = state.get("held_owner_messages"), getattr(ctx, "_held_owner_messages", None)
     helper = (getattr(ctx, "task_metadata", None) or {}).get("delegation_role") == "subagent"
     # A provisional prebuild can already own a dictionary. The reply seed below is unrelated to whether its read finished.

@@ -317,11 +317,11 @@ All inherited copies keep safe staged basenames, including with the selector omi
 A dotfile's added prefix or a collision suffix can extend a name past the raw-name limit.
 Copies now retain those full names where earlier versions truncated them again.
 
-The child keeps its owner's words, file references and marks. A relay uses the scheduled
-copies only for the same physical opening row. The accepted API opening or the session's
-saved opening digests govern matching on every same-task restore. For older saves, the
-frozen session order can also prove a row by digest. Later files travel with their
-separately delivered words.
+The child keeps its owner's words, file references and marks. For either route, the scheduler
+records the physical digests of file-bearing tree and room rows before staging (`inherited_attachment_rows`
+in the task metadata). Only those exact rows use the scheduled copies, including on restore.
+Later addressed files travel with their own delivery even if their words already appear in the
+child's first view. A display reference alone does not establish a match.
 A folderless session's automatic inputs
 include the child's eligible copies and skip ancestor attachment directories. Explicit
 `input_files` follow §3b. A named workspace or separately delivered owner message

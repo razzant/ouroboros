@@ -78,23 +78,6 @@ def owner_row_standing(row) -> str:
     return "context" if carrier in _BACKGROUND_CARRIERS or carrier.startswith("went to ") else "tree"
 
 
-def session_birth_owner_rows(ctx, messages=None) -> set[str]:
-    """Exact opening row digests from the frozen session order and the fresh nanny view.
-
-    When restoring a legacy save without a pin, only the frozen order attests to birth.
-    A parked system message may already hold a newer view.
-    """
-    from ouroboros.chat_chain import _FULL_DIGEST
-    from ouroboros.subagent_work_order import work_order_owner_rows
-
-    rows, _, _ = work_order_owner_rows(getattr(ctx, "task_metadata", None) or {}) or ([], "", False)
-    digests = {digest for row in rows if isinstance(digest := row.get("row_sha256"), str)
-               and _FULL_DIGEST.fullmatch(digest)}
-    if messages is not None:
-        digests.update(helper_owner_rows_in_system(ctx, messages))
-    return digests
-
-
 def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=None) -> dict[str, str]:
     """Exact row identities in the helper's rendered owner-word fragment, at its system slot.
 
