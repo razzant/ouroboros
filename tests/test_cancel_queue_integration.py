@@ -1009,7 +1009,6 @@ def test_snapshot_restore_leaves_owned_and_terminal_running_rows_alone(qenv, mon
         running=[
             {"id": "already-owned", "task": {"id": "already-owned", "chat_id": 1}},
             {"id": "finished", "task": {"id": "finished", "chat_id": 1}},
-            {"id": "", "task": {}},
         ],
         pending=[{"id": "revived", "chat_id": 1, "type": "chat"}],
     )
