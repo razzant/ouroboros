@@ -1,9 +1,8 @@
 """How an applied patch result reaches a Git index, for both patch pipelines.
 
-Each touched path stages by its index membership BEFORE the apply, and a failed
-staging undoes the whole attempt: file results, the patch in the tree and exactly
-the index entries and flags it changed. The callers own the lock, the apply and
-every message; this module stages and undoes.
+Both tools apply and stage under their target lock here. A settled failure undoes
+only what it can prove is ours; an unsettled process stops mutation and keeps
+any preimages. The callers own admission and receipts.
 """
 
 from __future__ import annotations
@@ -11,7 +10,7 @@ from __future__ import annotations
 import os
 import pathlib
 import subprocess
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Sequence
 
 from ouroboros import work_domain  # a work target's Git and files are the work domain's (its container)
 
@@ -20,10 +19,20 @@ def git_apply(target: pathlib.Path, patch_path: Any, flags: List[str], **options
     """``git apply FLAGS <patch>`` in TARGET. A work target cannot see the service's patch file, so the open file
     streams on stdin there (``-``), never read whole; any other target reads the file by its path, as before."""
     if work_domain.is_work(target):
-        with open(patch_path, "rb") as patch:
+        try:
+            patch = open(patch_path, "rb")
+        except OSError as exc:  # the service could not open the input for dispatch
+            exc.process_not_started = True
+            raise
+        with patch:
             return work_domain.run(["git", "apply", *flags, "-"], cwd=str(target), stdin=patch, capture_output=True,
                                    **{key: value for key, value in options.items() if key in ("text", "env")})
-    return subprocess.run(["git", "apply", *flags, str(patch_path)], cwd=str(target), capture_output=True, **options)
+    try:
+        return subprocess.run(["git", "apply", *flags, str(patch_path)], cwd=str(target), capture_output=True, **options)
+    except OSError as exc:
+        if exc.filename in ("git", str(target)):  # exec or chdir failed, not a pipe error after spawn
+            exc.process_not_started = True
+        raise
 
 
 def _git_paths(target: pathlib.Path, args: List[str], paths: List[str], prefix: bytes = b"") -> Any:
@@ -34,8 +43,10 @@ def _git_paths(target: pathlib.Path, args: List[str], paths: List[str], prefix: 
 
 def _git_failure(proc: Any) -> str:
     """A failed Git command's own words; never empty, so a silent failure cannot read as success."""
-    return ((proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip()
-            or f"Git exited {proc.returncode} without a message")
+    detail = proc.stderr or proc.stdout or ""
+    if isinstance(detail, bytes):
+        detail = detail.decode("utf-8", errors="replace")
+    return detail.strip() or f"Git exited {proc.returncode} without a message"
 
 
 # An intent-to-add entry lists as the empty blob (SHA-1 or SHA-256); only such entries need the second look.
@@ -133,10 +144,7 @@ def stage_applied(target: pathlib.Path, paths: List[str], indexed: Dict[str, tup
     has nothing to stage. Pathspecs are literal. Returns ``(git_failure, delivered_unindexed)``."""
     tracked = [path for path in paths if path in indexed]
     if gone := [path for path in tracked if not os.path.lexists(target / path)]:
-        try:
-            held = index_entries(target, gone)
-        except (OSError, subprocess.SubprocessError) as exc:
-            return f"the target's index could not be read: {exc}", []
+        held = index_entries(target, gone)
         tracked = [path for path in tracked if path not in gone or path in held]
     flagged = {path: indexed[path] for path in tracked
                if {"+assume-unchanged", "+skip-worktree"} & set(indexed[path])}
@@ -157,10 +165,7 @@ def stage_applied(target: pathlib.Path, paths: List[str], indexed: Dict[str, tup
                         (["update-index", "-z", "--force-remove", "--stdin"], ignored)):
         if group and (proc := _git_paths(target, ["--literal-pathspecs", *args], group)).returncode:
             return _git_failure(proc), []
-    try:  # a flagged path the result deleted has no entry left to mark
-        held = index_entries(target, list(flagged)) if flagged else {}
-    except (OSError, subprocess.SubprocessError) as exc:
-        return f"the target's index could not be read: {exc}", []
+    held = index_entries(target, list(flagged)) if flagged else {}  # no flag on a deleted entry
     failure = _mark_flags(target, {path: record for path, record in flagged.items() if path in held})
     return failure, [] if failure else ignored
 
@@ -176,12 +181,13 @@ def beyond_symlink(target: pathlib.Path, path: str) -> bool:
     return False
 
 
-def restore_index(target: pathlib.Path, paths: List[str], indexed: Dict[str, tuple]) -> str:
+def restore_index(target: pathlib.Path, paths: List[str], indexed: Dict[str, tuple], *, require_settled=False) -> str:
     """Return every path of PATHS whose index record differs from INDEXED to it, then prove it: all stages in
     one ``--index-info`` write (absent before means removed), the written entries' stat cache refreshed for
     exactly those paths, then the flags Git kept beside them. An intent-to-add entry has no content to write:
     ``add -N`` recreates exactly that intent, ``-f`` only because ignore rules may cover the name. No other
-    entry, staged or not, is written. "" once the index holds INDEXED again, else what is still wrong."""
+    entry, staged or not, is written. "" once the index holds INDEXED again, else what is still wrong. Integration
+    also carries an unsettled work-domain process to its apply receipt (``require_settled``)."""
     try:
         now = index_entries(target, paths)
         if not (changed := [path for path in paths if now.get(path) != indexed.get(path)]):
@@ -207,6 +213,8 @@ def restore_index(target: pathlib.Path, paths: List[str], indexed: Dict[str, tup
             return failure
         now = index_entries(target, changed)
     except (OSError, subprocess.SubprocessError) as exc:
+        if require_settled and isinstance(exc, work_domain.WorkDomainUnsettled):
+            raise
         return f"{type(exc).__name__}: {exc}"
     return "" if all(now.get(path) == indexed.get(path) for path in changed) else "the index still differs"
 
@@ -218,29 +226,147 @@ def sparse_absent(target: pathlib.Path, paths: List[str], indexed: Dict[str, tup
 
 
 def undo_applied(target: pathlib.Path, patch_path: Any, prepared: Any, paths: List[str], indexed: Dict[str, tuple],
-                 sparse: List[str]) -> tuple[bool, str]:
+                 sparse: List[str], unproven: Sequence[str] = ()) -> tuple[bool, str]:
     """Undo an applied result whose staging failed: file results, then the patch (PATCH_PATH, None when there
     is none) reversed in the tree after a check, the SPARSE files it materialized removed once that holds,
     then exactly the index entries and flags it changed. ``(reverted, problems)``: reverted only when all are
-    back; PROBLEMS names what is not, for an honest partial."""
+    back; PROBLEMS names what is not. Unproven three-way preimages keep the patch and index as they stand;
+    a reverse check proves applicability, not whether a hunk was already the parent's. An unsettled
+    process stops the remaining rollback steps."""
     problems: List[str] = []
-    try:
-        if prepared:
-            prepared.rollback()
-    except Exception as exc:
-        problems.append(f"file rollback: {type(exc).__name__}: {exc}")
-    tree_reverted = patch_path is None or all(
-        git_apply(target, patch_path, [*check, "--reverse"]).returncode == 0 for check in (["--check"], []))
-    if not tree_reverted:
-        problems.append("the patch could not be reversed in the working tree")
-    for path in sparse if tree_reverted else ():
-        try:  # the attempt's own file: the sparse checkout had none
-            work_domain.remove(target / path) if work_domain.is_work(target) else (target / path).unlink(missing_ok=True)
-        except OSError as exc:
-            problems.append(f"sparse file {path}: {exc}")
-    if problem := restore_index(target, paths, indexed):
-        problems.append(f"index restore: {problem}")
+
+    def attempt(label, action):
+        try:
+            detail = action()
+        except work_domain.WorkDomainUnsettled as exc:
+            detail = "; ".join([*problems, f"{label}: {exc}"])
+            raise work_domain.WorkDomainUnsettled(detail, exc.result) from exc
+        except Exception as exc:
+            detail = f"{type(exc).__name__}: {exc}"
+        if detail:
+            problems.append(f"{label}: {detail}")
+        return not detail
+
+    def reverse():
+        for flags in (["--check", "--reverse"], ["--reverse"]):
+            if (proc := git_apply(target, patch_path, flags)).returncode:
+                return _git_failure(proc)
+        return ""
+
+    if prepared:
+        attempt("file rollback", prepared.rollback)
+    if patch_path is not None and unproven:
+        problems.append(f"patch and index left for inspection: three-way preimages differ from the patch base "
+                        f"or could not be proved for {', '.join(map(repr, unproven))}")
+        return False, "; ".join(problems)
+    if patch_path is not None and attempt("patch reversal", reverse):
+        for name in sparse:
+            path = target / name  # the sparse checkout had no file at this name
+            attempt(f"sparse file {name}", lambda: work_domain.remove(path) if work_domain.is_work(target)
+                    else path.unlink(missing_ok=True))
+    if paths:
+        attempt("index restore", lambda: restore_index(target, paths, indexed, require_settled=True))
     return not problems, "; ".join(problems)
+
+
+def apply_and_stage(target, patch_path, prepared, paths, indexed, sparse, *, three_way, verify_files=False,
+                    unproven=()):
+    """Own the mutation and compensation shared by both tools. ``patch_path=None`` means file-only.
+
+    ``transfer_reached`` records positive evidence even if the final file effects are unknown;
+    ``transfer_complete`` requires all patch and file transfers before staging.
+    A failed Git apply is not reversed by guessing which hunks ran. Ordinary later staging failures
+    use the existing undo, preserving originals on any incomplete rollback. No extra reads on success.
+    """
+    result = dict(proc=None, staging_failure="", unindexed=[], reverted=False)
+    phase = "patch apply"
+    try:
+        proc = (git_apply(target, patch_path, ["--3way", "--index"] if three_way else [], text=True)
+                if patch_path is not None else subprocess.CompletedProcess([], 0, "", ""))
+        result["proc"] = proc
+        if proc.returncode != 0:
+            failure = f"{phase} failed: {_git_failure(proc)}"
+            # Direct, single-input Git apply without --3way or --reject returns 1 for a pre-write
+            # rejection (apply.c: apply_patch, apply_all_patches); write errors return 128.
+            # With --3way --index a written conflict also writes the unmerged index, so prove
+            # whether it changed. A transport code is not Git's.
+            try:
+                if proc.returncode == 1 and not work_domain.is_work(target):
+                    if not three_way or index_entries(target, paths) == indexed:
+                        return result
+                    result["transfer_reached"] = True
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                failure += f"; could not verify the index: {type(exc).__name__}: {exc}"
+            result["uncertain"] = True
+            # Never implement an inverse over a patch that may have been partly applied.
+            return _retain_failed_apply(result, prepared, failure)
+        result["transfer_reached"] = patch_path is not None
+        phase = "file result apply"
+        if prepared:
+            prepared.apply()
+            result["transfer_reached"] |= prepared.write_confirmed
+            if verify_files and not prepared.verify_applied():
+                raise OSError("file outputs changed before staging")
+        result["transfer_complete"] = True
+        phase = "Git staging"
+        failure, result["unindexed"] = stage_applied(target, paths, indexed)
+        if not failure:
+            return result
+    except Exception as exc:
+        failure = f"{phase} failed: {type(exc).__name__}: {exc}"
+        not_started = getattr(exc, "process_not_started", None) is True
+        if not_started and (
+            phase == "patch apply" or (phase == "file result apply" and patch_path is None and not prepared.applied)
+        ):
+            return {**result, "proc": None, "not_started": failure}
+        if phase == "file result apply" and prepared and prepared.write_confirmed:
+            result["transfer_reached"] = True
+        if result["proc"] is None or work_domain.exit_unconfirmed(exc):
+            result.update(uncertain=True, process_unconfirmed=True)
+
+    if not result.get("uncertain"):
+        try:
+            result["reverted"], problems = undo_applied(
+                target, patch_path, prepared, paths if patch_path is not None or phase == "Git staging" else [],
+                indexed, sparse, sorted(set(unproven) - set(sparse)))
+            if problems:
+                result["rollback_problem"] = problems
+        except work_domain.WorkDomainUnsettled as exc:
+            result.update(rollback_problem=str(exc), uncertain=True, process_unconfirmed=True)
+    return _retain_failed_apply(result, prepared, failure)
+
+
+def _retain_failed_apply(result, prepared, failure):
+    if prepared and not result["reverted"]:
+        prepared.keep_preimages()
+        result["file_recovery"] = prepared.recovery
+    return {**result, "staging_failure": failure}
+
+
+def apply_failure_receipt(ctx, text, target, paths, *, reached=None, no_effect=False, **facts):
+    """Count attempted paths without making an unobserved write a reviewable effect."""
+    from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
+
+    meta = ({"operation_outcome": "completed_no_effect", "target_files_changed": False} if no_effect else
+            {"operation_outcome": "unknown", "target_files_changed": True if reached else None,
+             "files_attempted": len(paths), "files_changed": None})
+    return _publish_tool_result(ctx, ToolResult("blocked", "INTEGRATION_BLOCKED", text,
+                                {**meta, **target_root_facts(target), **facts}))
+
+
+def target_root_facts(target):
+    """A target's typed address stays in its share of the meta envelope; text may name it whole."""
+    import json
+
+    root = str(target)
+    return {"target_root": root} if len(json.dumps(root, ensure_ascii=True)) <= 2048 else {"target_root_omitted": True}
+
+
+def apply_failure_detail(outcome):
+    """The whole diagnostic for the verdict and tool result, including any later rollback failure."""
+    failure = outcome.get("staging_failure", "")
+    problems = outcome.get("rollback_problem", "")
+    return f"{failure}; rollback incomplete: {problems}" if problems else failure
 
 
 def staging_receipt(count: int, unindexed: List[str]) -> tuple[str, str, str]:

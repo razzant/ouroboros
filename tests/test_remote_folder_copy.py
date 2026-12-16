@@ -1003,6 +1003,37 @@ def test_a_local_folderless_copy_publishes_its_results_as_task_files_too(tmp_pat
     assert (_store(ctx) / FIGURE_NAME).read_bytes() == FIGURE
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX sparse capture")
+def test_a_new_local_folderless_result_stays_sparse_in_capture_and_publication(tmp_path, monkeypatch):
+    from ouroboros import artifact_storage
+    from tests._sparse_files import assert_sparse_like_native
+
+    body = b"head" + bytes((2 << 20) - 4) + b"tail" + bytes((1 << 20) - 4)
+
+    _, metadata = _folderless(tmp_path)
+    ctx, engine, start = _consumer(tmp_path, monkeypatch, "workspace_write", metadata=metadata)
+    run_id = start()["run_id"]
+    held = custody.replay(ctx.drive_root)[run_id]
+    _product(engine, {"disk.img": (None, body)})
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda *_: False)
+
+    block = _capture(ctx, held, engine)
+    assert block["disposition"] == custody.EVIDENCE_RETAINED and engine.decisions == [{"action": "discard"}], block
+    assert "final/files/0/after" in engine.requested
+    capture_dir = custody.delegated_capture_dir(ctx.drive_root, held.task_id, run_id)
+    manifest = json.loads((capture_dir / "workspace_patch.json").read_bytes())
+    [capture] = [record for record in manifest["file_outputs"] if record.get("side") == "after"]
+    [published] = block["published"]
+    target = _store(ctx) / _named("disk.img", body)
+    assert published["outcome"] == "published" and published["read"]["path"] == str(target)
+    digest = sha256(body).hexdigest()
+    for path, record in ((capture_dir / capture["name"], capture), (target, published)):
+        assert path.read_bytes() == body
+        info = path.stat()
+        assert (record["size"], record["sha256"], info.st_size) == (len(body), digest, len(body))
+        assert_sparse_like_native(path, len(body), [(0, b"head"), (2 << 20, b"tail")], divisor=4)
+
+
 def test_an_unconfirmed_discard_keeps_the_copy_and_a_definite_nothing_held_settles_it(tmp_path, monkeypatch):
     from ouroboros.delegate_directory import NOTHING_HELD
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
@@ -1951,6 +1982,39 @@ def test_identical_results_stage_one_copy_and_need_room_for_it_once(tmp_path, mo
     assert {row["source_path"]: row["name"] for row in block["published"]} == {"a/table.csv": TABLE_NAME,
                                                                                 "b/table.csv": TABLE_NAME}
     assert _root_files(ctx) == [TABLE_NAME] and (_store(ctx) / TABLE_NAME).read_bytes() == TABLE
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX sparse fallback")
+def test_folder_result_publication_stays_sparse_when_the_clone_is_refused(tmp_path, monkeypatch):
+    from ouroboros import artifact_storage, artifacts
+    from tests._sparse_files import assert_sparse_like_native
+
+    scratch, metadata = _folderless(tmp_path)
+    ctx, engine, start, _sent = _remote(tmp_path, monkeypatch, "workspace_write", metadata=metadata)
+    run_id = start()["run_id"]
+    held = custody.replay(ctx.drive_root)[run_id]
+    custody._CUSTODY.clear()
+    body = b"head" + bytes((2 << 20) - 4) + b"tail" + bytes((1 << 20) - 4)
+    digest = sha256(body).hexdigest()
+    _product(engine, {"disk.img": (None, body)})
+    store, refused = _store(ctx), []
+
+    def refuse_clone(source, destination):
+        refused.append((source, destination))
+        return False
+
+    monkeypatch.setattr(artifact_storage, "clone_file", refuse_clone)
+    block = _capture(ctx, held, engine)
+    assert block["disposition"] == custody.EVIDENCE_RETAINED, block
+    [row] = block["published"]
+    target = store / _named("disk.img", body)
+    assert row["outcome"] == "published" and row["read"]["path"] == str(target)
+    assert (row["size"], row["sha256"]) == (len(body), digest)
+    [(source, temporary)] = refused
+    assert source.parent == custody.delegated_capture_dir(ctx.drive_root, held.task_id, held.run_id)
+    assert temporary.parent == store and not temporary.exists()
+    assert artifacts.stream_artifact_file(target, expected=row) == {"size": len(body), "sha256": digest}
+    assert_sparse_like_native(target, len(body), [(0, b"head"), (2 << 20, b"tail")], divisor=4)
 
 
 def test_a_publication_whose_receipt_is_lost_reads_each_registered_result_once(tmp_path, monkeypatch):

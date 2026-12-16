@@ -1,13 +1,14 @@
 """Explicit ``input_files`` for read-only delegated research (#2593), at the real start seams.
 
-Every start goes through the registered ``delegate_start`` handler (``exact_start`` and
-``_delegate_start``); only the engine is a recording double. Scheduling goes through
+Start scenarios use the registered ``delegate_start`` handler (``exact_start`` and
+``_delegate_start``), except when checking exceptions at the preparation boundary. Scheduling goes through
 ``_schedule_task``. The real schedule -> admission -> snapshot -> worker chain, and what a
 child actually receives, is ``tests/test_delegate_input_files_admission.py``.
 """
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import os
@@ -93,6 +94,44 @@ def _sources(ctx):
 def _expected(ctx):
     drive = _drive(ctx)
     return [drive / "a" / "same.txt", drive / "отчёт.bin", ctx.repo_dir / "src" / "same.txt"]
+
+
+@pytest.mark.parametrize("has_data", [True, False], ids=["mixed-extents", "all-hole"])
+def test_folderless_selected_input_keeps_holes_when_clone_is_unavailable(tmp_path, monkeypatch, has_data):
+    from ouroboros import artifact_storage
+
+    ctx, engine = _ctx(tmp_path, monkeypatch, folderless=True)
+    source = _drive(ctx) / "sparse.bin"
+    source.parent.mkdir(parents=True)
+    chunk = artifact_storage._COPY_CHUNK
+    size = 4 * chunk + 37
+    with source.open("wb") as handle:
+        if has_data:
+            for offset in (1 << 16, chunk - 7, 3 * chunk + 11):
+                handle.seek(offset)
+                handle.write(b"fictional input")
+        handle.truncate(size)
+    sparse_volume = os.name == "posix" and source.stat().st_blocks * 512 < size // 8
+    expected = hashlib.sha256(source.read_bytes()).hexdigest()
+    clone_attempts = []
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda src, dst: clone_attempts.append(src) or False)
+
+    result = _start(ctx, input_files=[{"root": "task_drive", "path": source.name}])
+    assert result["status"] == "started", result
+    [row] = result["input_files"]
+    retained, local = (pathlib.Path(row[key]) for key in ("retained", "local"))
+    assert clone_attempts == [source, retained]
+    assert local.is_relative_to(engine.requests[0]["scope"]["root"])
+    assert (row["size"], row["sha256"]) == (size, expected)
+    for copied in (retained, local):
+        assert copied.stat().st_size == size
+        if sparse_volume:
+            assert copied.stat().st_blocks * 512 < size // 8
+        assert artifact_storage.stream_artifact_file(copied, expected=row) == {"size": size, "sha256": expected}
+    assert not source.samefile(retained) and not retained.samefile(local)
+    with source.open("r+b") as handle:
+        handle.write(b"changed")
+    assert hashlib.sha256(local.read_bytes()).hexdigest() == expected
 
 
 def test_repository_start_keeps_its_root_and_names_verified_copies_outside_it(tmp_path, monkeypatch):
@@ -395,23 +434,115 @@ def test_a_copy_failure_is_never_prepared(tmp_path, monkeypatch, failure):
 
     ctx, engine = _ctx(tmp_path, monkeypatch)
     selection = _sources(ctx)
+    older = _retained_home(ctx) / "older" / "kept.txt"
+    older.parent.mkdir(parents=True)
+    older.write_bytes(b"prior selection")
     real = artifacts.copy_artifact_file
     calls = []
 
-    def flaky(source, destination, *, expected=None):
+    def flaky(source, destination, **kwargs):
         calls.append(source)
         if len(calls) == 2:
             raise failure
-        return real(source, destination, expected=expected)
+        return real(source, destination, **kwargs)
 
     monkeypatch.setattr(artifacts, "copy_artifact_file", flaky)
     result = _start(ctx, input_files=selection)
     assert result["reason"] == "input_files_unavailable" and result["definitely_unrun"] is True, result
-    assert [row["status"] for row in result["input_files"]] == ["prepared", "copy_failed", "not_attempted"]
+    assert [row["status"] for row in result["input_files"]] == ["not_delivered", "copy_failed", "not_attempted"]
+    assert all("local" not in row and "retained" not in row for row in result["input_files"])
     assert result["input_files"][1]["detail"] == str(failure)
     assert result["host_code"] == "TOOL_REPORTED_FAILURE", result
     assert "receipt" not in result and "receipt:" not in json.dumps(result), "a refusal is its own answer"
     assert engine.requests == [] and not custody.pending_invocations(ctx.drive_root)
+    assert list(_retained_home(ctx).iterdir()) == [older.parent]
+    assert older.read_bytes() == b"prior selection"
+
+
+@pytest.mark.parametrize("fault", ["first-file", "second-file", "scope-manifest"])
+def test_folderless_disk_full_after_retention_reports_the_kept_selection(tmp_path, monkeypatch, fault):
+    from ouroboros import artifact_storage
+    from ouroboros.tools.registry import ToolRegistry
+
+    ctx, engine = _ctx(tmp_path, monkeypatch, folderless=True)
+    sources = [(_drive(ctx) / name) for name in ("a/same.txt", "отчёт.bin", "b/same.txt")]
+    for source, body in zip(sources, (b"prior selection\r\n", b"\xff\x00\x10binary\n", b"another selected file\n")):
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(body)
+    # With no workspace, active_workspace is not the fixture repository.
+    selection = [{"root": "task_drive", "path": source.relative_to(_drive(ctx)).as_posix()} for source in sources]
+    prior = _start(ctx, input_files=selection)
+    assert prior["status"] == "started", json.dumps(prior, ensure_ascii=False)
+    [prior_request] = engine.requests
+    prior_scope = pathlib.Path(prior_request["scope"]["root"])
+    home = _retained_home(ctx)
+    prior_retained = home / prior["invocation_id"]
+    before = _tree(prior_scope), _tree(prior_retained)
+    prior_record = custody.invocation_record(ctx.drive_root, prior["invocation_id"])
+    invocation = "f" * 32
+    scope, retained = prior_scope.with_name(invocation), home / invocation
+    manifest = retained / "inputs.json"
+    sources[0].write_bytes(b"new selection, not the earlier invocation\n")
+    expected = [path.read_bytes() for path in sources]
+    copy_count, fault_at = 0, []
+    stream_file, write_bytes = artifact_storage.stream_artifact_file, pathlib.Path.write_bytes
+
+    def stream(path, sink=None, **kwargs):
+        nonlocal copy_count
+        if sink is not None and scope in pathlib.Path(sink.name).parents:
+            assert pathlib.Path(path).is_relative_to(retained) and manifest.is_file()
+            copy_count += 1
+            if (fault, copy_count) in {("first-file", 1), ("second-file", 2)}:
+                assert len(list((scope / "inputs" / "selected").glob("*/*"))) == copy_count - 1
+                sink.write(b"partial temporary")
+                fault_at.append(fault)
+                raise OSError(errno.ENOSPC, "test disk full during scope copy")
+        return stream_file(path, sink, **kwargs)
+
+    def write_manifest_bytes(path, body):
+        if fault == "scope-manifest" and path.parent == scope and path.name.startswith(".inputs.json.tmp."):
+            assert copy_count == len(selection) and manifest.is_file()
+            assert [row for row in json.loads(body) if "selected_path" in row]
+            write_bytes(path, body[:10])
+            fault_at.append(fault)
+            raise OSError(errno.ENOSPC, "test disk full writing scope manifest")
+        return write_bytes(path, body)
+
+    monkeypatch.setattr(custody, "new_invocation_id", lambda: invocation)
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda *_: False)
+    monkeypatch.setattr(artifact_storage, "stream_artifact_file", stream)
+    monkeypatch.setattr(pathlib.Path, "write_bytes", write_manifest_bytes)
+    refusal = _start(ctx, input_files=selection)
+
+    assert fault_at == [fault]
+    assert (refusal["status"], refusal["definitely_unrun"], refusal["inputs_unprepared"]) == ("refused", True, True)
+    assert f"read_file(path={json.dumps(str(manifest))})" in refusal["detail"], refusal
+    assert "receipt" not in refusal and "workspace_unprepared" not in refusal
+    if fault == "scope-manifest":
+        assert refusal["reason"] == "readonly_inputs_unavailable" and "input_files" not in refusal
+        assert "test disk full writing scope manifest" in refusal["detail"]
+    else:
+        assert refusal["reason"] == "input_files_unavailable"
+        statuses = (["copy_failed", "not_attempted", "not_attempted"] if fault == "first-file" else
+                    ["not_delivered", "copy_failed", "not_attempted"])
+        assert [row["status"] for row in refusal["input_files"]] == statuses
+        assert "test disk full during scope copy" in refusal["input_files"][copy_count - 1]["detail"]
+        assert all("local" not in row and "retained" not in row for row in refusal["input_files"])
+    assert engine.requests == [prior_request] and custody.invocation_record(ctx.drive_root, invocation) is None
+    assert not custody.pending_invocations(ctx.drive_root)
+    assert list(scope.parent.iterdir()) == [prior_scope] and set(home.iterdir()) == {prior_retained, retained}
+    assert (_tree(prior_scope), _tree(prior_retained)) == before
+    assert custody.invocation_record(ctx.drive_root, prior["invocation_id"]) == prior_record
+
+    rows = json.loads(manifest.read_bytes())
+    assert [row["selected_path"] for row in rows] == [entry["path"] for entry in selection]
+    registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    registry.set_context(ctx)
+    readable = registry.execute("read_file", {"path": str(manifest)})
+    for row, body in zip(rows, expected):
+        digest = hashlib.sha256(body).hexdigest()
+        assert (row["sha256"], row["size"]) == (digest, len(body))
+        assert digest in readable and (retained / row["local"]).read_bytes() == body
 
 
 @pytest.mark.parametrize("reason", ["attachment_path_unknown", "attachment_manifest_unavailable"])
@@ -1235,6 +1366,45 @@ def test_the_childs_policy_binds_even_beside_a_metadata_contract(tmp_path, monke
     assert not _retained_home(ctx).exists()
 
 
+def test_a_scheduled_selection_refuses_typed_only_on_the_work_domains_not_started_proof(tmp_path, monkeypatch):
+    """A work-domain copy of a scheduled ``input_files`` entry that meets the executor's marked
+    ``process_not_started`` ``RuntimeError`` (``execution_domain._network_none``) refuses the selection typed, with
+    the schedule-time staging removed; the same error without that proof reaches the caller as it is."""
+    from ouroboros import work_domain
+    from ouroboros.delegate_readonly_inputs import InputSelectionError, schedule_selected_inputs, start_inputs
+
+    ctx, _selected, drive = _scheduler(tmp_path, monkeypatch)
+    error = RuntimeError("requires Docker NetworkMode=none; nothing was started")
+    calls = []
+
+    def measure(origin, sink):
+        calls.append(str(origin))
+        raise error
+
+    monkeypatch.setattr(work_domain, "is_work", lambda path: path == str(drive / "brief.md"))
+    monkeypatch.setattr(work_domain, "measure", measure)
+    entry = [{"root": "task_drive", "path": "brief.md"}]
+
+    error.process_not_started = True
+    with pytest.raises(InputSelectionError) as refused:
+        schedule_selected_inputs(ctx, entry, "c1")
+    assert refused.value.code == "input_files_unavailable"
+    assert [(row["path"], row["status"]) for row in refused.value.results] == [("brief.md", "copy_failed")]
+    assert "nothing was started" in refused.value.results[0]["detail"]
+    assert not (_retained_home(ctx) / "scheduled-c1").exists()
+
+    _, refusal = start_inputs(ctx, SimpleNamespace(access="readonly", investigation=False), "d" * 32, entry, None)
+    direct = json.loads(refusal.text)
+    assert direct["cause"] == "work_domain_not_started" and direct["definitely_unrun"]
+    assert not (_retained_home(ctx) / ("d" * 32)).exists()
+
+    error = RuntimeError("The work domain did not confirm the copy; it may have run there")
+    with pytest.raises(RuntimeError) as raised:
+        schedule_selected_inputs(ctx, entry, "c2")
+    assert raised.value is error and calls == [str(drive / "brief.md")] * 3
+    assert not (_retained_home(ctx) / "scheduled-c2").exists()
+
+
 def test_an_empty_plan_continuation_restates_its_new_selection_outside_the_threads_folder(plan_setup):
     p = plan_setup
     p.snapshot["access"] = "readonly"
@@ -1344,6 +1514,144 @@ def test_a_folderless_turn_whose_thread_record_names_no_folder_is_refused_before
     assert (sorted(path.name for path in retained.iterdir()) if retained.is_dir() else []) == kept
     assert len([row for row in custody._iter_rows(custody.event_log_path(p.root))
                 if row.get("type") == custody.START_REQUESTED]) == requested and not custody.pending_invocations(p.root)
+
+
+@pytest.mark.parametrize(("kind", "fault"), [
+    ("folderless", "scan"), ("folderless", "timeout"), ("folderless", "unsettled"),
+    ("folderless", "not-started"), ("folderless", "not-started-mkdir"),
+    ("bound", "timeout"), ("bound", "unsettled"), ("bound", "not-started"), ("bound", "not-started-mkdir"),
+    ("plan", "timeout"), ("plan", "unsettled"), ("plan", "not-started"),
+])
+def test_managed_input_delivery_refusal_retains_readable_selection(tmp_path, monkeypatch, request, kind, fault):
+    import subprocess
+    import tarfile
+
+    from ouroboros import delegate_readonly_inputs as inputs, work_domain, workspace_preflight
+    from ouroboros.tools.registry import ToolRegistry
+
+    if kind == "plan":
+        p = request.getfixturevalue("plan_setup")
+        prior, _, container, _, _ = _readonly_plan_thread(p, monkeypatch)
+        ctx, calls = p.ctx, p.engine.calls
+        def start(**kwargs):
+            return p.start("", continue_from=prior.run_id, mode="plan", **kwargs)
+    else:
+        ctx, engine = _ctx(tmp_path, monkeypatch, folderless=kind == "folderless")
+        calls, container = engine.requests, _drive(ctx) / inputs.CONTAINER
+        def start(**kwargs):
+            return _start(ctx, **kwargs)
+
+    body = b"retained bytes\r\n"
+    (_drive(ctx) / "brief.txt").parent.mkdir(parents=True, exist_ok=True)
+    (_drive(ctx) / "brief.txt").write_bytes(body)
+    invocation = "c" * 32
+    manifest = _retained_home(ctx) / invocation / "inputs.json"
+    before = list(calls)
+    scope = container / invocation
+    delivery, walk = inputs._work_delivery, os.walk
+    seen = []
+
+    def refuse_before_spawn():
+        # Model the marked RuntimeError from execution_domain._network_none.
+        refused = RuntimeError("requires Docker NetworkMode=none; nothing was started")
+        refused.process_not_started = True
+        raise refused
+
+    def allocate_work_copy(*_args):
+        if fault == "not-started-mkdir":
+            seen.append("mkdir")
+            assert manifest.is_file()
+            refuse_before_spawn()
+        return tmp_path / "work-copy"
+
+    def broken_walk(path, *args, onerror=None, **kwargs):
+        if pathlib.Path(path).resolve() != scope.resolve():
+            yield from walk(path, *args, onerror=onerror, **kwargs)
+            return
+        seen.append("scan")
+        assert manifest.is_file() and (scope / "inputs.json").is_file()
+        yield str(scope), ["inputs"], ["inputs.json"]
+        # Model os.walk's default of silently omitting an unreadable directory.
+        if onerror is not None:
+            onerror(PermissionError("failed to scan staged inputs"))
+
+    def broken_transfer(argv, *, stdin, **_kwargs):
+        seen.append("transfer")
+        if fault in {"scan", "not-started-mkdir"}:
+            pytest.fail("an incomplete scope must not reach transfer")
+        assert manifest.is_file()
+        if fault == "not-started":
+            refuse_before_spawn()
+        with tarfile.open(fileobj=stdin) as archive:
+            [row] = json.load(archive.extractfile("inputs.json"))
+            assert archive.extractfile(row["local"]).read() == body
+        if fault == "timeout":
+            exc = subprocess.TimeoutExpired(argv, 12)
+            exc.tree_ended = True
+            raise exc
+        result = subprocess.CompletedProcess(argv, 1, b"", b"incomplete work-domain write")
+        result.backend_settled = False
+        return result
+
+    def managed_delivery(*args):
+        # Exercise the real staging and tar transfer caller, not the platform launcher or scratch allocator.
+        with monkeypatch.context() as m:
+            m.setattr(work_domain, "managed", lambda: True)
+            m.setattr(work_domain, "container_path", str)
+            m.setattr(work_domain, "run_in_work", broken_transfer)
+            m.setattr(workspace_preflight, "_owned_directory", lambda *_: tmp_path / "scratch-owner")
+            m.setattr(workspace_preflight, "_session_scratch", allocate_work_copy)
+            m.setattr(workspace_preflight, "_note_open_scratch", lambda *_: None)
+            if fault == "scan":
+                m.setattr(os, "walk", broken_walk)
+            return delivery(*args)
+
+    monkeypatch.setattr(custody, "new_invocation_id", lambda: invocation)
+    monkeypatch.setattr(inputs, "_work_delivery", managed_delivery)
+    result = start(input_files=[{"root": "task_drive", "path": "brief.txt"}])
+
+    assert (result["status"], result["reason"], result["definitely_unrun"]) == (
+        "refused", "readonly_inputs_unavailable", True), result
+    assert f"read_file(path={json.dumps(str(manifest))})" in result["detail"]
+    failed_folder = kind == "folderless" and fault == "not-started-mkdir"
+    flag, other = ("workspace_unprepared", "inputs_unprepared") if failed_folder else (
+        "inputs_unprepared", "workspace_unprepared")
+    assert result[flag] is True and other not in result and "input_files" not in result
+    assert result.get("cause") == {"unsettled": "work_domain_unsettled", "not-started": "work_domain_not_started",
+                                   "not-started-mkdir": "work_domain_not_started"}.get(fault)
+    assert seen == [{"scan": "scan", "not-started-mkdir": "mkdir"}.get(fault, "transfer")]
+    assert {"scan": "failed to scan", "timeout": "timed out", "unsettled": "effect may have happened",
+            "not-started": "NetworkMode=none", "not-started-mkdir": "NetworkMode=none"}[fault] in result["detail"]
+    assert calls == before and not scope.exists()
+    assert custody.invocation_record(ctx.drive_root, invocation) is None and not custody.pending_invocations(ctx.drive_root)
+    [row] = json.loads(manifest.read_bytes())
+    assert (manifest.parent / row["local"]).read_bytes() == body
+    registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    registry.set_context(ctx)
+    assert hashlib.sha256(body).hexdigest() in registry.execute("read_file", {"path": str(manifest)})
+
+
+@pytest.mark.parametrize("proof", [None, False, 1], ids=["unmarked", "marked-otherwise", "truthy-not-true"])
+def test_only_the_executors_not_started_proof_refuses_a_start(tmp_path, monkeypatch, proof):
+    """A ``RuntimeError`` refuses the start as never run only by the executor's own ``process_not_started`` proof: one
+    that says a command may have run, or carries nothing, reaches the caller as it is."""
+    from ouroboros import delegate_readonly_inputs as inputs
+
+    ctx, _ = _ctx(tmp_path, monkeypatch, folderless=True)
+    (_drive(ctx) / "brief.txt").parent.mkdir(parents=True, exist_ok=True)
+    (_drive(ctx) / "brief.txt").write_bytes(b"kept\n")
+    error = RuntimeError("The work domain did not confirm staging; it may have run there")
+    if proof is not None:
+        error.process_not_started = proof
+
+    def unconfirmed(*_args):
+        raise error
+
+    monkeypatch.setattr(inputs, "_work_delivery", unconfirmed)
+    with pytest.raises(RuntimeError) as raised:
+        inputs.start_inputs(ctx, SimpleNamespace(access="readonly", investigation=False), "c" * 32,
+                            [{"root": "task_drive", "path": "brief.txt"}], None)
+    assert raised.value is error
 
 
 @pytest.mark.parametrize("prompt", ["", "answers"])
@@ -1821,10 +2129,10 @@ def test_unattempted_range_products_keep_their_immutable_range_identity(tmp_path
     commits, _trees = _range_fixture(ctx.repo_dir / "nested")
     real = artifacts.copy_artifact_file
 
-    def flaky(source, destination, *, expected=None):
+    def flaky(source, destination, **kwargs):
         if pathlib.Path(source).name == "range.json":
             raise OSError("artifact source changed during read")
-        return real(source, destination, expected=expected)
+        return real(source, destination, **kwargs)
 
     monkeypatch.setattr(artifacts, "copy_artifact_file", flaky)
     result = _start(ctx, input_files=[{"git_range": {"repository": "nested", "base": "before", "head": "after"}}])
