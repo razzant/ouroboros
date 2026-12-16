@@ -50,39 +50,6 @@
 "view_image",
 "mcp_pinned__lookup"
 ],
-"0f259709dfbe": [
-"acceptance_claims",
-"access",
-"allowed_origins",
-"attachment_import",
-"attachment_paths",
-"computer",
-"computer_confirmation",
-"constraints",
-"context",
-"deadline_at",
-"delegation_intent",
-"effort",
-"expected_output",
-"input_files",
-"input_sources",
-"knowledge_notes",
-"max_children",
-"may_fan_out",
-"may_mutate",
-"memory_mode",
-"memory_view",
-"mode",
-"objective",
-"persistent",
-"requested_depth",
-"required_capabilities",
-"role",
-"route_options",
-"subagent_id",
-"supervisor",
-"workspace_root"
-],
 "130a9889fe93": [
 "browse_page",
 "browser_action",
@@ -2379,6 +2346,40 @@
 "memory_read",
 "read_file",
 "search_code"
+],
+"8cf588ed5b46": [
+"acceptance_claims",
+"access",
+"allowed_origins",
+"attachment_import",
+"attachment_paths",
+"computer",
+"computer_confirmation",
+"constraints",
+"context",
+"deadline_at",
+"delegation_intent",
+"effort",
+"expected_output",
+"inherited_attachment_paths",
+"input_files",
+"input_sources",
+"knowledge_notes",
+"max_children",
+"may_fan_out",
+"may_mutate",
+"memory_mode",
+"memory_view",
+"mode",
+"objective",
+"persistent",
+"requested_depth",
+"required_capabilities",
+"role",
+"route_options",
+"subagent_id",
+"supervisor",
+"workspace_root"
 ],
 "9363a55852f2": [
 "advisory_review",
@@ -5544,7 +5545,7 @@
 ]
 },
 "schedule_subagent": {
-"params": "@0f259709dfbe"
+"params": "@8cf588ed5b46"
 }
 },
 "omissions": "@1ebd517d8fdd",
@@ -6036,7 +6037,7 @@
 ]
 },
 "schedule_subagent": {
-"params": "@0f259709dfbe"
+"params": "@8cf588ed5b46"
 },
 "verify_and_record": {
 "enums": {
@@ -6218,7 +6219,7 @@
 ]
 },
 "schedule_subagent": {
-"params": "@0f259709dfbe"
+"params": "@8cf588ed5b46"
 }
 },
 "omissions": "@1ebd517d8fdd",

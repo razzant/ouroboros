@@ -36,6 +36,7 @@ from ouroboros.contracts.task_contract import (
 )
 from ouroboros.delegate_shared import refusal_host_code
 from ouroboros.headless import prepare_task_drive, task_state_dir
+from ouroboros.owner_held_state import schedule_attachment_owner_words
 from ouroboros.owner_words import governing_words_for_schedule
 from ouroboros.subagent_history import snapshot_handle
 from ouroboros.subagent_runtime import (
@@ -378,6 +379,10 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
     if emission.get("knowledge_notes") is not None:
         facts["knowledge_notes"] = {"named": emission["knowledge_notes"], "session": session}
     contract = (emission.get("owner_task") or {}).get("task_contract") or {}
+    inherited_paths = contract.get("inherited_attachment_paths")
+    if isinstance(inherited_paths, list):
+        # Scheduling verified every selected relpath before projecting the manifest.
+        facts["inherited_copies"] = len(inherited_paths)
     facts["memory_view"] = {"view": emission.get("memory_view"), "role": "nanny" if session else "child",
                             "session_leaf": session, "held": held, "floor": bool(emission.get("story_floor")), "kept": kept,
                             "declared": contract.get("input_sources") == "declared"}
@@ -653,102 +658,76 @@ def _earliest_deadline_at(requested: str, inherited: str) -> str:
 
 
 def _build_child_subagent_contract(spec: Dict[str, Any]) -> Dict[str, Any]:
-    """Build a delegated child's task contract from a single spec mapping (extracted
-    from _schedule_task to keep it under the method size gate; one dict param to stay
-    within the parameter-count discipline; pure construction)."""
+    """Normalize inherited authority with one set of child-owned overrides."""
     from ouroboros.main_context_authority import project_helper_predecessor_authority
 
     parent_contract = spec.get("parent_contract")
-    input_source_fields = {}
-    if isinstance(parent_contract, dict) and "input_sources" in parent_contract:
-        input_source_fields["input_sources"] = parent_contract["input_sources"]
-    if "input_sources" in spec:
-        input_source_fields["input_sources"] = spec["input_sources"]
-    if (isinstance(parent_contract, dict) and parent_contract.get("input_sources") == "declared"
-            and input_source_fields.get("input_sources") != "declared"):
+    has_parent = isinstance(parent_contract, dict)
+    parent_selection = parent_contract.get("input_sources") if has_parent else None
+    declared = spec.get("input_sources", parent_selection) == "declared"
+    if parent_selection == "declared" and not declared:
         raise ValueError("input_sources=shared cannot widen an inherited declared selection")
-    if input_source_fields.get("input_sources") == "declared":
-        # Prior-case notes are not declared inputs; the predecessor is projected
-        # after the parent spread below, preserving its lineage read source.
-        parent_contract = {
+    if declared:
+        # Prior-case notes and context are not declared inputs.
+        inherited = {
             key: value for key, value in (parent_contract or {}).items()
             if key not in {"notes", "review_notes"}
         }
-        input_source_fields["context"] = str(spec.get("context") or "")
-    objective = spec.get("objective", "")
-    expected_output = spec.get("expected_output", "")
-    constraints = spec.get("constraints", "")
-    delegation_budget = spec.get("child_delegation_budget")
-    narrowed_deadline_at = _earliest_deadline_at(
-        str(spec.get("deadline_at") or ""),
-        str(parent_contract.get("deadline_at") or "") if isinstance(parent_contract, dict) else "",
-    )
-    # The child's claims come from the parent's EXPLICIT acceptance_claims param —
-    # its ingress — through the one effective-claims seam; there is no plan wave at
-    # dispatch. Re-stated below even when EMPTY: omitted means the child has none,
-    # never "inherit the parent's" (the deadline_at spread lesson).
+        inherited["context"] = str(spec.get("context") or "")
+    else:
+        inherited = dict(parent_contract) if has_parent else {}
+    if "input_sources" in spec:
+        inherited["input_sources"] = spec["input_sources"]
+    # Without a parent the ordinary contract defaults to host_draft;
+    # an explicit declared selection still uses parent_delegation.
+    if has_parent or declared:
+        inherited["source"] = "parent_delegation"
+        inherited["predecessor_authority"] = project_helper_predecessor_authority(
+            inherited.get("predecessor_authority"), declared=declared,
+        )
+    # The normalizer checks legacy flat keys before the child's workspace mapping.
+    inherited.pop("workspace_root", None)
+    inherited.pop("workspace_mode", None)
+    # Use the explicit call's claims through the shared ingress seam; no plan wave at dispatch.
     child_claims, _claims_source = effective_acceptance_claims(
         {"acceptance_claims": spec.get("acceptance_claims")}
     )
     return build_task_contract({
         "id": spec.get("tid"),
         "type": "task",
-        "description": objective,
-        "objective": objective,
-        "expected_output": expected_output,
-        "constraints": constraints,
-        "workspace_root": spec.get("workspace_root", ""),
-        "workspace_mode": spec.get("workspace_mode", ""),
-        "project_id": spec.get("parent_project_id", ""),
         "allowed_resources": spec.get("allowed_resources"),
-        # A caller may bind the child to an EARLIER deadline than the parent's when the
-        # parent can only consume the child's handoff inside a narrower window (planning
-        # scouts). Never LATER: the earliest of the two wins, so a requested deadline can
-        # only tighten the inherited one.
-        "deadline_at": narrowed_deadline_at,
         "parent_task_id": spec.get("parent_task_id", ""),
         "root_task_id": spec.get("root_task_id"),
         "session_id": spec.get("session_id", ""),
         "delegation_role": "subagent",
-        "metadata": {
-            "task_contract": {
-                **parent_contract,
-                "source": "parent_delegation",
-                "objective": objective,
-                "expected_output": expected_output,
-                "constraints": constraints,
-                "workspace": {"root": spec.get("workspace_root", ""), "mode": spec.get("workspace_mode", "")},
-                "workspace_root": spec.get("workspace_root", ""),
-                "workspace_mode": spec.get("workspace_mode", ""),
-                # The spread above hands the child EVERY parent field, and this merged
-                # mapping outranks the task-level keys in build_task_contract. Any field we
-                # deliberately narrow must therefore be re-stated after it, or the parent's
-                # value silently wins back — which is exactly what used to happen to a
-                # requested child deadline whenever the parent carried one of its own.
-                "deadline_at": narrowed_deadline_at,
-                "predecessor_authority": project_helper_predecessor_authority(
-                    parent_contract.get("predecessor_authority"),
-                    declared=input_source_fields.get("input_sources") == "declared"),
-                "delegation_budget": delegation_budget,
-                "resource_policy": spec.get("resource_policy", parent_contract.get("resource_policy", {})),
-                "attachment_manifest": spec.get("attachment_manifest") or [],
-                "attachment_manifest_ref": spec.get("attachment_manifest_ref"),
-                # Same lesson for the criteria carriers, re-stated even when EMPTY:
-                # without these, the parent's claims/criteria leak into every child and
-                # child verify receipts would "support" claims the child never owned.
-                "acceptance_claims": child_claims,
-                "success_criteria": [],
-                # A direct handbook answer, true or false, is the parent's own: no child inherits it.
-                "context_requires_development": None,
-                **input_source_fields,
-            } if isinstance(parent_contract, dict) else {
-                "delegation_budget": delegation_budget,
-                "resource_policy": spec.get("resource_policy", {}),
-                "acceptance_claims": child_claims,
-                "attachment_manifest": spec.get("attachment_manifest") or [],
-                "attachment_manifest_ref": spec.get("attachment_manifest_ref"),
-                **input_source_fields,
+        "task_contract": {
+            # Override in this mapping: the normalizer reads it before task-level
+            # fields, which used to let the parent's deadline undo a child's narrowing.
+            **inherited,
+            "objective": spec.get("objective", ""),
+            "expected_output": spec.get("expected_output", ""),
+            "constraints": spec.get("constraints", ""),
+            "workspace": {
+                "root": spec.get("workspace_root", ""),
+                "mode": spec.get("workspace_mode", ""),
             },
+            # A planning scout may need to return inside a shorter handoff window.
+            # The parent's deadline still wins if it is earlier.
+            "deadline_at": _earliest_deadline_at(
+                str(spec.get("deadline_at") or ""),
+                str(inherited.get("deadline_at") or ""),
+            ),
+            "delegation_budget": spec.get("child_delegation_budget"),
+            "resource_policy": spec.get("resource_policy", inherited.get("resource_policy", {})),
+            "attachment_manifest": spec.get("attachment_manifest") or [],
+            "attachment_manifest_ref": spec.get("attachment_manifest_ref"),
+            # Each child chooses its own copies: None clears the parent's selection; [] selects none.
+            "inherited_attachment_paths": spec.get("inherited_attachment_paths"),
+            # Even omitted claims must not inherit either of the parent's criteria carriers.
+            "acceptance_claims": child_claims,
+            "success_criteria": [],
+            # A direct handbook answer, true or false, is the parent's own: no child inherits it.
+            "context_requires_development": None,
         },
     })
 
@@ -948,10 +927,10 @@ def _story_floor_intent(ctx: ToolContext, fields: Dict[str, Any], *, session: bo
     return {"story_floor": floor} if floor else {}
 
 
-def _scheduled_owner_origin(ctx: ToolContext, child_contract: Dict[str, Any], *, session: bool) -> Dict[str, Any]:
+def _scheduled_owner_origin(ctx: ToolContext, child_contract: Dict[str, Any], *, session: bool, words=None) -> Dict[str, Any]:
     """Carry the governing words and freeze visible Reply sources for a session order separately."""
     origin = {
-        **governing_words_for_schedule(ctx, session=session),
+        **(words if words is not None else governing_words_for_schedule(ctx, session=session)),
         **declared_words_fact(child_contract),
         TYPED_STAMPS_FACT: True,
         FORM_AUTHORSHIP_FACT: True,
@@ -1075,9 +1054,9 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
                 "selected write root for this surface in the inherited capability ceiling."
             )
     resource_intent = _schedule_resource_intent(ctx, metadata, workspace_root, parent_workspace, parent_project_id)
-    named = (fields, (tid, status_drive_root, resource_intent), requested_executor == "harness")
     effective_write_root, caller_profile, task_constraint = _child_constraint(
-        ctx, params, requested_surface, (workspace_root, workspace_mode), metadata, named)
+        ctx, params, requested_surface, (workspace_root, workspace_mode), metadata,
+        (fields, (tid, status_drive_root, resource_intent), requested_executor == "harness"))
     if isinstance(task_constraint, str):
         return task_constraint
     from ouroboros.tool_access import subagent_profile_satisfies
@@ -1104,18 +1083,19 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
     if _drive_err:
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ERROR", _drive_err)
     child_attachment_authority, attachment_error = ({"attachment_manifest": []}, "")
+    inherited_paths = fields.get("inherited_attachment_paths")
+    words = schedule_attachment_owner_words(ctx, session=requested_executor == "harness") if inherited_paths is not None else None
     input_error = _prepare_child_input_files(ctx, fields, tid, workspace_root, child_drive, resource_intent,
                                             parent_project_id)
-    if not input_error and (fields.get("input_sources") != "declared" or fields.get("attachment_paths")):  # selected documents are declared material
+    if not input_error and inherited_paths != [] and (fields.get("input_sources") != "declared" or fields.get("attachment_paths")):
         child_attachment_authority, attachment_error = _materialize_child_attachment_manifest(
             parent_contract, child_drive or status_drive_root, tid, owner_drive=Path(ctx.drive_root),
             owner_task_id=parent_task_id, custody_drive=canonical_data_root(ctx), selected=fields.get("attachment_paths"),
-            declared=fields.get("input_sources") == "declared")
+            declared=fields.get("input_sources") == "declared", inherited_paths=inherited_paths)
     if attachment_error or input_error:
         shutil.rmtree(task_state_dir(status_drive_root, tid), ignore_errors=True)
         return f"⚠️ SUBTASK_ATTACHMENT_ERROR: {attachment_error}" if attachment_error else input_error
 
-    # C3.1: propagate and narrow the parent's typed delegation intent.
     child_delegation_budget = child_budget_for_schedule(
         parent_contract,
         current_depth=current_depth, new_depth=new_depth, max_depth=max_depth,
@@ -1126,12 +1106,13 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
     )
     child_contract = _build_child_subagent_contract({
         "tid": tid, "objective": objective, "expected_output": expected_output, "constraints": constraints,
-        "workspace_root": workspace_root, "workspace_mode": workspace_mode, "parent_project_id": parent_project_id,
+        "workspace_root": workspace_root, "workspace_mode": workspace_mode,
         "allowed_resources": allowed_resources, "parent_contract": parent_contract,
         "parent_task_id": parent_task_id, "root_task_id": root_task_id, "session_id": session_id,
         "child_delegation_budget": child_delegation_budget, "deadline_at": str(fields["deadline_at"] or ""),
         "acceptance_claims": fields["acceptance_claims"], "resource_policy": fields["resource_policy"],
         "context": context,
+        "inherited_attachment_paths": inherited_paths,
         **({"input_sources": fields["input_sources"]} if "input_sources" in fields else {}),
         **child_attachment_authority,
     })
@@ -1163,7 +1144,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         **({ORIGINAL_INPUTS_FACT: True} if fields.get("prepared_input_files") else {}),
         "resource_intent": resource_intent,
     }
-    owner_origin = _scheduled_owner_origin(ctx, child_contract, session=requested_executor == "harness")
+    owner_origin = _scheduled_owner_origin(ctx, child_contract, session=requested_executor == "harness", words=words)
     from ouroboros.held_notes import carried_situation  # my situation names, by value, where the install records claims
 
     held_origin, held_note = carried_situation(ctx, canonical_data_root(ctx), declared=bool(declared_words_fact(child_contract)))
@@ -1414,7 +1395,7 @@ def _context_task_depth(ctx: ToolContext) -> tuple[int, str]:
 def _materialize_child_attachment_manifest(
     parent_contract: Dict[str, Any], target_root: Path, task_id: str,
     *, owner_drive: Optional[Path] = None, owner_task_id: str = "", custody_drive: Optional[Path] = None,
-    selected: Optional[list] = None, declared: bool = False,
+    selected: Optional[list] = None, declared: bool = False, inherited_paths: Optional[list] = None,
 ) -> tuple[dict, str]:
     """Copy inherited task inputs into the child's own artifact store.
 
@@ -1425,17 +1406,21 @@ def _materialize_child_attachment_manifest(
     """
 
     from ouroboros.artifacts import materialize_inherited_attachment_manifest, remove_staged_attachments
-    from ouroboros.delegate_documents import DocumentSelectionError, carry_owner_receipts, select_inputs
+    from ouroboros.delegate_documents import DocumentSelectionError, carry_owner_receipts, retained_inputs, select_inputs
 
     copied = []
     try:
         if parent_contract.get("attachment_manifest_ref") and (owner_drive is None or not owner_task_id):
             return {}, "attachment manifest source owner is unavailable"
-        inherited = resolve_attachment_manifest(owner_drive, owner_task_id, parent_contract)
-        if owner_drive is not None and owner_task_id:
-            from ouroboros.owner_mailbox import owner_attachment_manifest
+        if inherited_paths is not None:
+            inherited = select_inputs(retained_inputs(owner_drive, owner_task_id, parent_contract),
+                                      inherited_paths, allow_images=True)
+        else:
+            inherited = resolve_attachment_manifest(owner_drive, owner_task_id, parent_contract)
+            if owner_drive is not None and owner_task_id:
+                from ouroboros.owner_mailbox import owner_attachment_manifest
 
-            inherited.extend(owner_attachment_manifest(owner_drive, owner_task_id))
+                inherited.extend(owner_attachment_manifest(owner_drive, owner_task_id))
         if selected:
             chosen = {row["relpath"] for row in select_inputs(inherited, selected)}
             if declared:
@@ -1445,6 +1430,9 @@ def _materialize_child_attachment_manifest(
         copied, error = materialize_inherited_attachment_manifest(inherited, target_root, task_id)
         if error:
             return {}, error
+        required_paths = set(inherited_paths or ()) | set(selected or ())
+        if missing := required_paths - {row["relpath"] for row in copied if row.get("status") == "staged"}:
+            raise ValueError(f"selected attachment paths changed during copying: {sorted(missing)!r}")
         return attachment_manifest_projection(target_root, task_id, copied), ""
     except DocumentSelectionError as exc:
         return {}, f"{exc.code}: {exc.detail}"

@@ -226,6 +226,225 @@ def test_a_session_childs_selection_crosses_admission_snapshot_and_bootstrap_to_
     assert request["input_files"] == receipt["startup"]["input_files"]
 
 
+@pytest.mark.parametrize("edge, relay, proof", [
+    ("after-words", False, "exact"), ("after-words", True, "exact"),
+    ("after-cut", False, "exact"), ("after-cut", True, "exact"),
+    ("after-cut", False, "missing-cut"), ("after-cut", False, "bad-cut"),
+    ("after-cut", False, "missing-digest"), ("after-cut", False, "bad-digest"),
+])
+def test_first_session_start_filters_only_opening_attachments(chain, monkeypatch, edge, relay, proof):  # noqa: F811
+    """The first START gives the actual late bytes only with proof, independently of its frozen owner words."""
+    from ouroboros import dialogue_store, held_note_sources, owner_words, subagent_runtime
+    from ouroboros.artifacts import stage_task_attachments, task_artifact_dir_path
+    from ouroboros.chat_uploads import store_upload, upload_specs
+    from ouroboros.owner_held_state import ATTACHMENT_SELECTION_UPPER
+    from ouroboros.owner_mailbox import write_owner_message
+    from ouroboros.owner_relay import owner_quote, owner_row_address, owner_row_source, write_relay
+    from ouroboros.project_dialogue import owner_message_entry
+    from ouroboros.server_owner_routing import _stage_mailbox_attachments
+    from ouroboros.tools import delegate
+    from ouroboros.utils import utc_now_iso
+    from tests._delegate_documents_shared import BRIEF as DOCUMENT_BRIEF
+
+    rt, parent, engine, sid = chain
+    parent.task_metadata["resource_intent"] = {"kind": "explicit_none"}
+    clip = rt.drive.parent / "owner-files" / "opening.mp4"
+    clip.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom")
+    [video] = stage_task_attachments(rt.drive, parent.task_id, [str(clip)])
+    assert (video["status"], video["mime"]) == ("staged", "video/mp4"), video
+    parent_manifest = parent.task_metadata["task_contract"]["attachment_manifest"]
+    parent_manifest.append({**video, "ordinal": len(parent_manifest)})
+    timestamp = utc_now_iso()
+
+    def append_upload(name, data, chat):
+        _, upload = store_upload(data, name, data_dir=rt.drive)
+        return dialogue_store.append(rt.drive, "chat", {"chat_id": chat, "direction": "in",
+            "source": "web", "text": f"Read {name}.", "ts": timestamp, "client_message_id": name,
+            "attachments": [upload]})
+
+    def deliver_to_parent(row, data, *, proof="exact"):
+        source_ref, text = owner_row_source(row)
+        # The source row and staged bytes still exist: matching text, name or client id is not exact proof.
+        if proof == "missing-digest":
+            del source_ref["row_sha256"]
+        elif proof == "bad-digest":
+            source_ref["row_sha256"] = "0" * 64
+        client_id = row["client_message_id"]
+        note, [staged], _ = _stage_mailbox_attachments(rt.supervisor, rt.drive, parent.task_id, {
+            "chat_attachment_uploads": upload_specs(row, rt.drive),
+        })
+        assert staged["status"] == "staged" and staged["relpath"] == f"attachments/{row['attachments'][0]['upload']}"
+        assert write_owner_message(rt.drive, text + note, parent.task_id, msg_id=f"deliver:{client_id}",
+                                   client_message_id=client_id, origin_message_ref=source_ref,
+                                   attachment_manifest=[staged])
+        assert pathlib.Path(staged["abs_path"]).read_bytes() == data
+        return source_ref, staged
+
+    older_bytes = b"Before scheduling; delivered again afterward.\n"
+    late_bytes = b"A new file in an addressed follow-up.\n"
+    older_source = append_upload("older-note.txt", older_bytes, 1)  # Mail can reach a work from another room.
+    monkeypatch.setattr(owner_words, "_room_of", lambda *_args: parent.current_chat_id)
+    module, reader = ((owner_words, "governing_words_for_schedule") if edge == "after-words"
+                      else (held_note_sources, "chat_upper"))
+    original = getattr(module, reader)
+    ingress = []
+
+    def inject_after_read(*args, **kwargs):
+        snapshot = original(*args, **kwargs)
+        if not ingress:
+            ingress.append(append_upload("late-note.txt", late_bytes, parent.current_chat_id).row)
+        return snapshot
+
+    monkeypatch.setattr(module, reader, inject_after_read)
+    reply, event = _schedule(chain, sid, access="readonly", input_sources="shared",
+                             inherited_attachment_paths=["attachments/brief.md"])
+    assert "inherited copies: 1 file," in reply and "input_files: none selected" in reply
+    assert "inputs: none selected" not in reply
+    monkeypatch.setattr(module, reader, original)
+    [row] = ingress
+    _admit(rt, event)
+    payload = _restore(rt)
+    [opening] = payload["task_contract"]["attachment_manifest"]
+    assert opening["relpath"] == "attachments/brief.md"
+
+    # Both mailbox deliveries arrive after scheduling, with the same chat timestamp.
+    # The pre-schedule source was not held or visible to the scheduler's room read.
+    # Only its original chat coordinate can exclude it.
+    replay = dialogue_store.append(rt.drive, "chat", older_source.row)
+    assert replay.duplicate and replay.seq == older_source.seq
+    older_ref, _ = deliver_to_parent(replay.row, older_bytes)
+    late_ref, _ = owner_row_source(row)
+    _, staged = deliver_to_parent(row, late_bytes, proof=proof)
+    metadata = payload["metadata"]
+    cut = metadata[ATTACHMENT_SELECTION_UPPER]
+    assert owner_message_entry(rt.drive, older_ref).seq < cut <= owner_message_entry(rt.drive, late_ref).seq
+    assert (row["text"] in [words["text"] for words in metadata[owner_words.ROOM_FIELD]]) == (edge == "after-cut")
+    if proof == "missing-cut":
+        del metadata[ATTACHMENT_SELECTION_UPPER]
+    elif proof == "bad-cut":
+        metadata[ATTACHMENT_SELECTION_UPPER] = str(cut)
+    child_drive = pathlib.Path(payload.get("child_drive_root") or payload["drive_root"])
+    if relay:
+        address = owner_row_address(row)
+        assert write_relay(child_drive, payload["id"], relay_id=f"carry:{address}", note="",
+                           quotes=[owner_quote(rt.drive, row, address=address)], chat_id=parent.current_chat_id,
+                           teller_task_id=parent.task_id, canonical_root=rt.drive, host_carried={"went_to": ""})[1]
+    child_attachments = task_artifact_dir_path(child_drive, payload["id"]) / "attachments"
+    assert {path.name for path in child_attachments.iterdir()} == {"brief.md"}
+
+    # The worker starts the selected actor before its nanny builds or drains its view.
+    monkeypatch.setattr(delegate, "prepare_delegate_start_actor", subagent_runtime.prepare_delegate_start_actor)
+    _, wake = _session_first_start(chain, monkeypatch, payload)
+    assert json.loads(wake)["status"] == "configured_session_started", wake
+    (_, _, body), = engine.of("run")  # the real gateway's POST /v2/runs body
+    assert body["access"] == "readonly" and "READONLY INPUTS:" in body["instructions"]
+    assert (row["text"] in body["prompt"]) is (edge == "after-cut")
+    assert "attachments" not in body and not engine.of("import")
+    scope = pathlib.Path(body["scope"]["root"])
+    assert pathlib.Path(video["abs_path"]).read_bytes() == clip.read_bytes()
+    assert not (child_attachments / clip.name).exists() and not list(scope.rglob(clip.name))
+    manifest = json.loads((scope / "inputs.json").read_text(encoding="utf-8"))
+    copied = [row for row in manifest if pathlib.Path(row["source"]).parent.name == "attachments"]
+    expected = {"brief.md": DOCUMENT_BRIEF}
+    if proof == "exact":
+        expected[pathlib.PurePosixPath(staged["relpath"]).name] = late_bytes
+    assert len(copied) == len(expected)
+    assert {pathlib.Path(row["source"]).name: (scope / row["local"]).read_bytes() for row in copied} == expected
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["exact-copy", "changed-copy"])
+def test_folderless_first_start_copies_only_staged_late_direct_web_replies(chain, monkeypatch, changed):  # noqa: F811
+    """An already drained direct Reply supplies the exact parent bytes; late teller/passive or early mail does not."""
+    from ouroboros import dialogue_store, subagent_runtime, work_reply
+    from ouroboros.artifacts import _safe_attachment_name, task_artifact_dir_path
+    from ouroboros.chat_uploads import claim_refs, store_upload
+    from ouroboros.conversation_lease import open_author_intake
+    from ouroboros.owner_held_state import ATTACHMENT_SELECTION_UPPER
+    from ouroboros.owner_relay import owner_quote, owner_row_source, stage_quoted, write_relay
+    from ouroboros.project_dialogue import owner_message_entry
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import delegate
+    from tests._delegate_documents_shared import BRIEF as DOCUMENT_BRIEF
+    from tests._helper_owner_words_shared import _drain
+
+    rt, parent, engine, sid = chain
+    parent.current_chat_id = 1
+    parent.task_metadata["resource_intent"] = {"kind": "explicit_none"}
+    reply = {"address": "task:parent", "work_task_id": "parent"}
+
+    def append(name, data):
+        _, upload = store_upload(data, name, data_dir=rt.drive)
+        claim_refs([upload], rt.drive)
+        return dialogue_store.append(rt.drive, "chat", {"chat_id": 1, "direction": "in", "source": "web",
+            "ts": "2026-10-01T00:00:00Z", "text": f"Read {name}.", "client_message_id": name,
+            "reply_to": reply, "attachments": [upload]})
+
+    old = append("old.txt", b"Old source replayed after the cut.")
+    _, event = _schedule(chain, sid, access="readonly", input_sources="shared",
+                         inherited_attachment_paths=["attachments/brief.md"])
+    _admit(rt, event)
+    payload = _restore(rt)
+    parent_row = {"id": parent.task_id, "chat_id": 1, "delegation_role": "root", "root_task_id": parent.task_id}
+    write_task_result(rt.drive, parent.task_id, "running", chat_id=1, delegation_role="root", root_task_id=parent.task_id)
+    monkeypatch.setitem(rt.queue.RUNNING, parent.task_id, {"task": parent_row, "attempt": 1})
+    assert open_author_intake(rt.drive, parent.task_id, "work:parent", attempt=1)
+
+    def deliver(row):
+        received = work_reply.route_work_reply(rt.supervisor, reply, owner_row_source(row)[0], row)
+        assert (received.outcome, received.target) == ("delivered", parent.task_id), received
+
+    late_bytes = b"A post-schedule file sent in a direct Reply."
+    late = append("figures (Q4).txt", late_bytes)
+    replay = dialogue_store.append(rt.drive, "chat", old.row)
+    assert replay.duplicate and replay.seq == old.seq
+    cut = payload["metadata"][ATTACHMENT_SELECTION_UPPER]
+    assert owner_message_entry(rt.drive, owner_row_source(old.row)[0]).seq < cut <= late.seq
+    deliver(replay.row)
+    deliver(late.row)
+    passive = append("passive.txt", b"A passive copy.").row
+    teller = append("teller.txt", b"A note from another work.").row
+    for role, row in (("passive", passive), ("teller", teller)):
+        assert write_relay(rt.drive, parent.task_id, relay_id=role, note="Evidence", quotes=[owner_quote(rt.drive, row)],
+                           chat_id=1, teller_task_id="" if role == "passive" else "teller",
+                           canonical_root=rt.drive,
+                           host_carried={"went_to": "other", "context_only": True} if role == "passive" else None)[1]
+    # The same bytes have a physical parent copy; a passive relay still supplies no file to this start.
+    assert stage_quoted(parent, {"relay_canonical_root": str(rt.drive)}, passive)[0]["status"] == "staged"
+    messages, _ = _drain(parent)
+    assert any("Read figures (Q4).txt." in _text_of(message["content"])
+               and "[Host attachment delivery]" in _text_of(message["content"]) for message in messages)
+    # After the drain this accepted direct Reply has an upload but no staged copy on the parent.
+    unread = append("unread.txt", b"Accepted, not drained.").row
+    deliver(unread)
+
+    def basename(row):
+        return _safe_attachment_name(row["attachments"][0]["upload"])
+
+    base = task_artifact_dir_path(rt.drive, parent.task_id) / "attachments"
+    assert all((base / basename(row)).is_file() for row in (old.row, late.row, passive, teller))
+    assert not (base / basename(unread)).exists()
+    assert (base / basename(late.row)).read_bytes() == late_bytes
+    if changed:
+        (base / basename(late.row)).write_bytes(b"X" * len(late_bytes))  # same size, different digest
+
+    monkeypatch.setattr(delegate, "prepare_delegate_start_actor", subagent_runtime.prepare_delegate_start_actor)
+    child, wake = _session_first_start(chain, monkeypatch, payload)
+    if changed:
+        assert not engine.of("run") and not engine.of("import"), wake
+        assert child._configured_startup_refusal["reason"] == "readonly_inputs_unavailable"
+        return
+    assert json.loads(wake)["status"] == "configured_session_started", wake
+    (_, _, body), = engine.of("run")
+    assert "attachments" not in body and not engine.of("import")
+    scope = pathlib.Path(body["scope"]["root"])
+    manifest = json.loads((scope / "inputs.json").read_text(encoding="utf-8"))
+    copied = [item for item in manifest if pathlib.Path(item["source"]).parent.name == "attachments"]
+    assert len(copied) == 2
+    assert {pathlib.Path(item["source"]).name: (scope / item["local"]).read_bytes() for item in copied} == {
+        "brief.md": DOCUMENT_BRIEF, basename(late.row): late_bytes,
+    }
+
+
 @pytest.mark.parametrize("shape, readable", [("pre_update", True), ("pre_update", False),
                                              ("words_only_view", False), ("current", False),
                                              ("issued_named", True), ("issued_legacy", True)])

@@ -339,7 +339,7 @@ def snapshot_from_json(text: str) -> MemoryViewSnapshot:
 def _owner_words_block(task: Mapping[str, Any], drive_root: Any = None, marks: Any = None, sources: Any = None,
                        rendered: Any = None) -> str:
     """A helper's birth set (``owner_relay.task_words_text``): its field, then its room's rows read once here; the
-    files the rows carry are staged on the helper's own drive and named by the path it opens them with. ``marks``:
+    eligible files are staged on the helper's drive and the rows name their file paths or copy outcomes. ``marks``:
     the acting marks the view's capture holds, so the marked rows are cut from them and the chronicle is not
     entered again; None (a declared start outside a capture) lets the set read them itself. ``rendered`` receives
     the rows the block printed."""

@@ -1483,8 +1483,9 @@ def test_lineage_copies_refused_for_room_send_nothing_and_suggest_a_selection(tm
     assert (result["reason"], result["definitely_unrun"]) == ("readonly_inputs_unavailable", True), result
     assert (f"bytes short of its {1 << 30}-byte floor ({_RESERVE})" if limit == "floor" else
             "the destination rejected the copy") in result["detail"], result
-    assert ("This start copies every lineage file it may read; a nonempty input_files selection replaces that "
-            "automatic copy with the files it names") in result["detail"], result
+    assert "eligible lineage files" in result["detail"], result
+    assert "a nonempty input_files selection replaces" in result["detail"], result
+    assert "automatic copy with the files it names" in result["detail"], result
     assert engine.views == [] and not delegate_custody.pending_invocations(data)
     assert not [path for path in data.rglob("*") if CONTAINER in path.parts and path.is_file()]
 

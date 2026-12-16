@@ -197,7 +197,7 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=N
         return {}
     try:
         snapshot = core.memory_view
-        if snapshot.spec.role != "child" or not snapshot.owner_words or not snapshot.owner_words_sources.get("rows"):
+        if snapshot.spec.role not in ("child", "nanny") or not snapshot.owner_words or not snapshot.owner_words_sources.get("rows"):
             return {}
         projection = plan.projection(getattr(ctx, "active_context_mode", None) or plan.initial_mode)
         composed = projection.system_message()
