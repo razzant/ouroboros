@@ -1743,8 +1743,13 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
     url = server["url"]
     selected = (tmp_path / "Field notes").resolve()
     selected.mkdir()
+    alternate = tmp_path / "Second folder"
+    alternate.mkdir()
+    (selected / "Settings").mkdir()
+    (selected / "Orchard of Leases").mkdir()
     for index in range(12):
         (selected / f"Field survey {index + 1:02}").mkdir()
+        (tmp_path / f"Sibling {index + 1:02}").mkdir()
     frames = producer_evidence_dir(tmp_path / "frames", f"project-picker-{theme}")
     with sync_api.sync_playwright() as pw:
         browser = _browser(pw, "chromium")
@@ -1783,7 +1788,9 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
                 expect(at).to_have_text(str(path))
 
             def stage():
-                open_path(selected)
+                address.fill(f'"{selected}"')
+                address.press("Enter")
+                expect(at).to_have_text(str(selected))
                 expect(page.get_by_role("button", name="Field survey 01", exact=True)).to_be_visible()
                 expect(directory_list).to_have_attribute("data-scroll-below", "")
                 expect(directory_list).not_to_have_attribute("data-scroll-above", "")
@@ -1808,7 +1815,67 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
                 expect(page.get_by_role("button", name=selected.anchor, exact=True)).to_be_visible()
             page.screenshot(path=str(frames / "roots.png"))
             stage()
+            def use_spanish():
+                page.evaluate("""async () => {
+                    const i18n = await import('/static/modules/i18n.js');
+                    window.folderPickerMisses = [];
+                    i18n.setMissTransport(({items}) => window.folderPickerMisses.push(...items.map(({key}) => key)));
+                    i18n.applyPayload({language: 'es', entries: {
+                        Settings: {text: 'Configuración'}, 'Open folder': {text: 'Abrir carpeta'},
+                        'Details': {text: 'Detalles'}
+                    }});
+                    i18n.translateNow(document.querySelector('[role="dialog"][aria-modal="true"]'));
+                }""")
+                expect(page.get_by_role("button", name="Abrir carpeta")).to_be_visible()
+
+            def use_english():
+                page.evaluate("""async () => {
+                    const i18n = await import('/static/modules/i18n.js');
+                    i18n.applyPayload({language: 'en'});
+                }""")
+
+            def check_error(result, detail, frame):
+                expect(result.locator("[data-i18n-authored]")).to_contain_text(detail)
+                expect(result.get_by_text("Detalles", exact=True)).to_be_visible()
+                misses = page.evaluate("""async () => {
+                    const i18n = await import('/static/modules/i18n.js');
+                    i18n.translateNow(document.querySelector('[role="dialog"][aria-modal="true"]'));
+                    return [...window.folderPickerMisses, ...i18n.pendingMisses()];
+                }""")
+                assert not any(detail in key for key in misses)
+                result.scroll_into_view_if_needed()
+                page.screenshot(path=str(frames / f"{frame}.png"))
+
+            def fail_navigation(result, frame):
+                missing = selected / "Missing address"
+                address.fill(str(missing))
+                address.press("Enter")
+                check_error(result, str(missing), frame)
+                expect(at).to_have_text(str(selected))
+                expect(target).to_have_text(f"Selected folder: {selected}")
+
+            def fail_save(button, endpoint, result, detail, frame):
+                page.route(f"**{endpoint}", lambda route: route.fulfill(status=400, json={
+                    "error": f"This folder cannot be used: {detail}",
+                }), times=1)
+                button.click()
+                check_error(result, detail, frame)
+                expect(button).to_be_enabled()
+                expect(target).to_have_text(f"Selected folder: {selected}")
+
+            use_spanish()
+            settings = page.get_by_role("button", name="Settings", exact=True)
+            expect(settings).to_have_attribute("title", str(selected / "Settings"))
+            expect(at).to_have_attribute("data-i18n-authored", "")
+            assert not page.evaluate("""async (folder) => {
+                const i18n = await import('/static/modules/i18n.js');
+                return [...window.folderPickerMisses, ...i18n.pendingMisses()]
+                    .some((key) => key.includes(folder) || key.includes('Orchard of Leases'));
+            }""", str(selected))
+            use_english()
             page.screenshot(path=str(frames / "new-project-dirs.png"))
+            init_git = page.locator("[data-np-initgit]")
+            init_git.check()
             directory_list.evaluate("el => { el.scrollTop = el.scrollHeight; }")
             expect(directory_list).to_have_attribute("data-scroll-above", "")
             expect(directory_list).not_to_have_attribute("data-scroll-below", "")
@@ -1828,15 +1895,29 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
             expect(at).to_have_text(str(selected.parent))
             expect(pending).to_be_empty()
             expect(target).to_have_text(f"Selected folder: {selected}")
+            expect(directory_list).not_to_have_attribute("data-scroll-above", "")
+            expect(directory_list).to_have_attribute("data-scroll-below", "")
+            assert directory_list.evaluate("el => el.scrollTop") == 0
+            expect(init_git).to_be_checked()
+            open_path(alternate)
+            select.click()
+            expect(init_git).not_to_be_checked()
+            open_path(selected)
+            select.click()
             expect(page.locator("[data-np-trust]")).to_be_in_viewport(ratio=1)
             assert writes == []
             page.screenshot(path=str(frames / "new-project.png"))
+            use_spanish()
+            fail_navigation(page.locator("[data-np-error]"), "new-project-open-error")
+            fail_save(page.locator("[data-np-create]"), "/api/projects", page.locator("[data-np-error]"),
+                      str(selected / "New project refusal"), "new-project-save-error")
+            use_english()
             with page.expect_response(lambda resp: resp.request.method == "POST" and urlparse(resp.url).path == "/api/projects") as sent:
                 page.locator("[data-np-create]").click()
             assert sent.value.ok, sent.value.text()
             assert sent.value.json()["project"]["working_dir"] == str(selected)
             expect(page.locator(".new-project-dialog")).to_have_count(0)
-            assert writes == [{"name": "Field notes", "path": str(selected), "init_git": False}]
+            assert writes == [{"name": "Field notes", "path": str(selected), "init_git": False}] * 2
 
             page.evaluate("window.openWorkingFolder()")
             save = page.locator("[data-pf-save]")
@@ -1847,9 +1928,14 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
             expect(save).to_be_enabled()
             expect(page.locator("[data-pf-trust]")).to_be_in_viewport(ratio=1)
             page.screenshot(path=str(frames / "working-folder.png"))
+            use_spanish()
+            fail_navigation(page.locator("[data-pf-error]"), "working-folder-open-error")
+            fail_save(save, "/api/projects/repair/folder", page.locator("[data-pf-error]"),
+                      str(selected / "Working folder refusal"), "working-folder-save-error")
+            use_english()
             page.locator("[data-pf-cancel]").click()
             expect(page.locator(".project-folder-dialog")).to_have_count(0)
-            assert len(writes) == 1
+            assert len(writes) == 3
             assert not page.request.get(f"{url}/api/projects/repair/folder").json()["folder"]["folder"]
 
             page.evaluate("window.openWorkingFolder()")
@@ -1860,7 +1946,17 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
             assert sent.value.ok, sent.value.text()
             assert sent.value.json()["folder"]["folder"] == str(selected)
             expect(page.locator(".project-folder-dialog")).to_have_count(0)
-            assert len(writes) == 2 and writes[-1]["path"] == str(selected)
+            assert len(writes) == 4 and writes[-1]["path"] == str(selected)
+            expected_refusals = {("/api/fs/dirs", 404): 2, ("/api/projects", 400): 1,
+                                 ("/api/projects/repair/folder", 400): 1}
+            for path, status in failed:
+                if expected_refusals.get((path, status), 0):
+                    expected_refusals[path, status] -= 1
+                    line = f"Failed to load resource: the server responded with a status of {status} "
+                    entry = next((error for error in errors if error[1] == path and error[0].startswith(line)), None)
+                    if entry:
+                        errors.remove(entry)
+            assert not any(expected_refusals.values())
             assert not unexpected_console_errors(errors, failed)
         finally:
             browser.close()

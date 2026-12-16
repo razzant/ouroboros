@@ -740,15 +740,26 @@ def _anchor(spelling: str) -> Tuple[str, List[str]]:
 
 
 @contextlib.contextmanager
-def _confined_parent(spelling: str) -> Iterator[Tuple[Any, str]]:
-    """The held folder of a work path's parent (descended from the mapping's own root by plain names, no link
-    followed) and the final name; the root itself has no final name."""
+def _hold_directory(root: str, parts: List[str], *, pinned: bool = False):
     from ouroboros.confined_files import confined_directory
 
+    if pinned:
+        # A caller holding the policy's resolved spelling must refuse a replaced
+        # mapping or ancestor, just as it refuses links below the mapping.
+        mapped = pathlib.Path(root)
+        root, parts = mapped.anchor, [*mapped.parts[1:], *parts]
+    with confined_directory(root, parts) as directory:
+        yield directory
+
+
+@contextlib.contextmanager
+def _confined_parent(spelling: str, *, pinned: bool = False) -> Iterator[Tuple[Any, str]]:
+    """The held folder of a work path's parent (descended from the mapping's own root by plain names, no link
+    followed) and the final name; the root itself has no final name."""
     root, parts = _anchor(spelling)
     if not parts:
         raise IsADirectoryError(errno.EISDIR, "a mapping's root is a folder", spelling)
-    with confined_directory(root, parts[:-1]) as directory:
+    with _hold_directory(root, parts[:-1], pinned=pinned) as directory:
         yield directory, parts[-1]
 
 
@@ -756,20 +767,20 @@ def _final_lstat(directory: Any, name: str) -> os.stat_result:
     return os.stat(name, dir_fd=directory.handle, follow_symlinks=False)
 
 
-def lstat(path: Any) -> os.stat_result:
+def lstat(path: Any, *, pinned: bool = False) -> os.stat_result:
     """A work path's own metadata (``lstat``), its folders descended without following a link; the mapping's own
     root from the descriptor the descent holds for it (the administrator's folder, as configured); any other path's
     ``os.lstat`` as before."""
-    from ouroboros.confined_files import confined_directory
-
     spelling = work_spelling(path)
     if not spelling:
+        if pinned:
+            raise WorkDomainRefused(f"{path} is no longer mapped")
         return os.lstat(path)
     root, parts = _anchor(spelling)
     if not parts:
-        with confined_directory(root, ()) as directory:
+        with _hold_directory(root, [], pinned=pinned) as directory:
             return os.fstat(directory.handle)
-    with _confined_parent(spelling) as (directory, name):
+    with _confined_parent(spelling, pinned=pinned) as (directory, name):
         return _final_lstat(directory, name)
 
 
@@ -961,18 +972,32 @@ def kind(path: Any, *, run_work: Any = None) -> str:
     return "dir" if stat.S_ISDIR(mode) else "file" if stat.S_ISREG(mode) else "other"
 
 
-def entries(path: Any) -> List[Tuple[str, str]]:
-    """A work folder's ``(name, kind)`` entries, sorted, from its held descriptor: links named, never followed."""
-    from ouroboros.confined_files import confined_directory
+def probe_directory(path: Any, *, pinned: bool = False) -> None:
+    """Check that a work directory can be opened and searched without enumerating its entries."""
+    spelling = work_spelling(path)
+    if not spelling:
+        raise WorkDomainRefused(f"{path} is not a work-domain path")
+    root, parts = _anchor(spelling)
+    with _hold_directory(root, parts, pinned=pinned) as directory:
+        os.stat(".", dir_fd=directory.handle)
 
+
+def entries(path: Any, *, pinned: bool = False, skip_missing_children: bool = False) -> List[Tuple[str, str]]:
+    """List sorted entries from the held directory without following links.
+    The picker may skip children that vanish after enumeration."""
     spelling = work_spelling(path)
     if not spelling:
         raise WorkDomainRefused(f"{path} is not a work-domain path")
     root, parts = _anchor(spelling)
     listed: List[Tuple[str, str]] = []
-    with confined_directory(root, parts) as directory:
+    with _hold_directory(root, parts, pinned=pinned) as directory:
         for name in sorted(os.listdir(directory.handle)):
-            mode = os.stat(name, dir_fd=directory.handle, follow_symlinks=False).st_mode
+            try:
+                mode = _final_lstat(directory, name).st_mode
+            except FileNotFoundError:
+                if skip_missing_children:
+                    continue
+                raise
             listed.append((name, "link" if stat.S_ISLNK(mode) else "dir" if stat.S_ISDIR(mode)
                            else "file" if stat.S_ISREG(mode) else "other"))
     return listed

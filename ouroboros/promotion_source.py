@@ -75,7 +75,7 @@ def resolve_promote_source(
         folder, provenance, clone_url = cloned, "cloned", src
         note = f"cloned {src} -> {cloned}"
     else:
-        from ouroboros.workspace_admission import WorkspaceRootError, validate_workspace_root
+        from ouroboros.workspace_admission import WorkspaceRootError, validate_project_workspace
 
         resolved, err = validate_attach_path(
             src,
@@ -85,7 +85,7 @@ def resolve_promote_source(
         if err:
             return "", "", f"attach: {err}", pid, False
         try:
-            resolved = validate_workspace_root(
+            resolved = validate_project_workspace(
                 resolved,
                 system_repo_dir=getattr(ctx, "REPO_DIR", getattr(ctx, "repo_dir", "")),
                 drive_root=drive_root,

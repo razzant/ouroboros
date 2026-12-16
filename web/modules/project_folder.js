@@ -60,14 +60,15 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
     let request = 0;
     let disposed = false;
     function selectFolder(path) {
+        if (selectedDir === path) return;
         selectedDir = path;
         fmtInto(selectedEl, 'Selected folder: {path}', { path });
         onSelect?.(path);
     }
-    const openAddress = () => { if (address.value.trim()) open(address.value.trim()); };
+    const openAddress = () => { if (address.value) open(address.value); };
     openButton.disabled = true;
     openButton.addEventListener('click', openAddress);
-    address.addEventListener('input', () => { openButton.disabled = !address.value.trim(); });
+    address.addEventListener('input', () => { openButton.disabled = !address.value; });
     address.addEventListener('keydown', (event) => {
         if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
         event.preventDefault();
@@ -87,8 +88,10 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
             const restoreFocus = listing.contains(document.activeElement);
             pathEl.textContent = '';
             const cur = document.createElement('strong');
-            if (data.path) cur.textContent = data.path;
-            else fmtInto(cur, 'Drives');
+            if (data.path) {
+                cur.setAttribute('data-i18n-authored', '');
+                cur.textContent = data.path;
+            } else fmtInto(cur, 'Drives');
             pathEl.appendChild(cur);
             if (data.path && data.selectable !== false) {
                 const select = document.createElement('button');
@@ -115,8 +118,10 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
                 const row = document.createElement('button');
                 row.type = 'button';
                 row.className = 'new-project-dir-row';
+                row.setAttribute('data-i18n-authored', '');
                 row.textContent = `${dir.name}${dir.is_git ? '  ⎇' : ''}`;
-                row.title = dir.path + (dir.is_git ? ' (git repository)' : '');
+                row.title = dir.path;
+                if (dir.is_git) row.setAttribute('aria-label', fmt('{name} (Git repository)', { name: dir.name }));
                 row.addEventListener('click', () => open(dir.path));
                 listEl.appendChild(row);
             }
@@ -133,10 +138,11 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
                 listEl.appendChild(more);
             }
             if (restoreFocus) (pathEl.querySelector('button') || listEl.querySelector('button') || address).focus();
+            listEl.scrollTop = 0;
         } catch (e) {
             if (disposed || mine !== request) return;
             if (!loaded) listEl.textContent = '';
-            onError?.(errorWords(e));
+            onError?.(errorWords(e, { authored: true }));
         } finally {
             if (!disposed && mine === request) {
                 loading = false;
@@ -209,8 +215,8 @@ export function openProjectFolderDialog({ apiClient, project }) {
                 </div>
                 <div class="ui-modal-body">
                     <div class="new-project-field">
-                        <div class="ui-field-help" data-pf-name data-i18n-skip></div>
-                        <div class="project-folder-path" data-pf-path data-i18n-skip hidden></div>
+                        <div class="ui-field-help" data-pf-name data-i18n-authored></div>
+                        <div class="project-folder-path" data-pf-path data-i18n-authored hidden></div>
                         <div class="ui-status" data-pf-state role="status">Reading the folder…</div>
                         <div class="ui-field-help" data-pf-chosen data-i18n-skip hidden></div>
                         <details class="ui-disclosure" data-pf-reason hidden>
@@ -328,7 +334,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
             } catch (e) {
                 if (settled) return;
                 setInlineStatus(q('[data-pf-state]'), '', 'muted');
-                setError(errorWords(e));
+                setError(errorWords(e, { authored: true }));
             }
         }
 
@@ -377,7 +383,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
                         : 'Save was not confirmed and the folder could not be read. Close and reopen to check it.',
                     tone: 'warn', details: errorWords(e).details });
                 } else {
-                    setError(errorWords(e));
+                    setError(errorWords(e, { authored: true }));
                 }
             } finally {
                 saving = false;

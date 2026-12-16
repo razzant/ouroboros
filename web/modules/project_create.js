@@ -27,7 +27,7 @@ const SOURCES = [
 const failureWords = (e) => (e?.body?.error_code === 'auth_required'
     ? { text: 'This repository needs credentials. Set up Git access on this computer, then try again.', tone: 'danger',
         details: errorWords(e).details }
-    : errorWords(e));
+    : errorWords(e, { authored: true }));
 
 export function openNewProjectDialog({ apiClient, onCreated }) {
     const maxNameLength = PROJECT_NAME_MAX;
@@ -85,7 +85,7 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
         const setError = (result) => setResult(q('[data-np-error]'), typeof result === 'string' ? { text: result, tone: 'danger' } : result || {});
         const browser = mountFolderBrowser(q('[data-np-browser]'), {
             apiClient,
-            onSelect: () => { setError(''); syncSource(); },
+            onSelect: () => { q('[data-np-initgit]').checked = false; setError(''); syncSource(); },
             onError: setError,
         });
 

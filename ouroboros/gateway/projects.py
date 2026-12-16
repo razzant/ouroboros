@@ -210,9 +210,9 @@ async def _new_room_settings() -> dict | JSONResponse:
 async def api_projects_create(request: Request) -> JSONResponse:
     """POST /api/projects — create a project from one of FOUR sources (v6.59.0):
 
-    - ``path=``       attach an existing owner folder (validated on the RESOLVED
-                      realpath; optional ``init_git`` makes an attach-snapshot
-                      commit — NEVER auto-init without the flag);
+    - ``path=``       attach an existing owner folder, validated by local realpath or
+                      held descriptors for mapped paths. Explicit ``init_git``
+                      can create an attach-snapshot commit;
     - ``git_url=``    server-side clone into the durable projects root (atomic
                       tmp→rename, non-interactive, typed ``auth_required``);
     - ``with_workspace`` provision a fresh genesis folder (pre-v6.59 behavior);
@@ -273,7 +273,7 @@ async def api_projects_create(request: Request) -> JSONResponse:
             raw_id = project_id_from_display_name(name)
         if not raw_id:
             return JSONResponse({"error": "id or name is required"}, status_code=400)
-        attach_path = str(body.get("path") or "").strip()
+        attach_path = str(body.get("path") or "")
         git_url = str(body.get("git_url") or "").strip()
         with_workspace = bool(body.get("with_workspace"))
         no_folder = body.get("no_folder") is True
@@ -318,7 +318,7 @@ async def api_projects_create(request: Request) -> JSONResponse:
                 attach_snapshot_init,
                 validate_attach_path,
             )
-            from ouroboros.workspace_admission import WorkspaceRootError, validate_workspace_root
+            from ouroboros.workspace_admission import WorkspaceRootError, validate_project_workspace
 
             resolved, error = validate_attach_path(
                 attach_path, system_repo_dir=repo_dir, drive_root=drive_root, owner_picker=True
@@ -333,7 +333,7 @@ async def api_projects_create(request: Request) -> JSONResponse:
                     return JSONResponse({"error": f"init_git failed: {init_error}"}, status_code=400)
             try:
                 resolved = await asyncio.to_thread(
-                    validate_workspace_root, resolved, system_repo_dir=repo_dir, drive_root=drive_root
+                    validate_project_workspace, resolved, system_repo_dir=repo_dir, drive_root=drive_root, owner_picker=True
                 )
             except WorkspaceRootError as exc:
                 return JSONResponse({"error": str(exc)}, status_code=400)
@@ -543,89 +543,105 @@ def _broadcast_projects_changed(project_id: str, chat_id: Any) -> None:
 
 async def api_fs_dirs(request: Request) -> JSONResponse:
     """List server directories for both Project folder forms."""
-    raw = str(request.query_params.get("path") or "").strip()
+    raw = str(request.query_params.get("path") or "")
     return await run_in_threadpool(_list_project_dirs, raw)
 
 
 def _list_project_dirs(raw: str) -> JSONResponse:
+    import errno
+    import pathlib
+    import stat
+
+    from ouroboros import work_domain
+    from ouroboros.platform_drives import windows_drive_roots
+    from ouroboros.platform_layer import IS_WINDOWS
+    from ouroboros.project_sources import ProjectFolderBoundary, project_picker_path
+
     try:
-        import pathlib as _pathlib
-
-        from ouroboros.platform_drives import windows_drive_roots
-        from ouroboros.platform_layer import IS_WINDOWS
-        from ouroboros.project_sources import ProjectFolderBoundary
-
         boundary = ProjectFolderBoundary()
-        confined = boundary.jail is not None or boundary.mapped is not None
-        home = _pathlib.Path.home().resolve()
-        try:
-            start = boundary.start(home)
-        except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-        # "/" is the address of the drive list on Windows. The list has no folder of its own.
+        managed = boundary.mapped is not None
+        confined = boundary.jail is not None or managed
+        home = pathlib.Path.home()
         if IS_WINDOWS and raw == "/" and not confined:
             return JSONResponse({
-                "path": "", "parent": "", "home": str(start), "selectable": False,
+                "path": "", "parent": "", "home": str(home), "selectable": False,
                 "dirs": [{"name": drive, "path": drive, "is_git": False} for drive in windows_drive_roots()],
                 "truncated": False,
             })
+
         try:
-            if "\x00" in raw:
-                raise ValueError("embedded null character in path")
-            path = _pathlib.Path(raw).expanduser() if raw else start
-            if IS_WINDOWS and path.drive and not path.root and path == path.parent:
-                path = _pathlib.Path(path.drive + "\\")  # C: is the drive's root in the browser.
-            base = path.resolve()
-        except (OSError, RuntimeError, ValueError):
-            return JSONResponse({"error": "path is not usable"}, status_code=400)
-        # Check the resolved boundary before giving existence-dependent responses.
-        if error := boundary.refusal(base):
-            if boundary.mapped is None:
-                error = "directory browsing is confined to the configured user files root"
-            return JSONResponse({"error": error}, status_code=400)
-        if not base.exists():
+            base = home
+            base = boundary.resolve(project_picker_path(raw, pasted=True) if raw else boundary.start(home))
+            project_picker_path(str(base))
+            if error := boundary.refusal(base):
+                if not managed:
+                    error = "directory browsing is confined to the configured user files root"
+                return JSONResponse({"error": error}, status_code=400)
+            info = boundary.folder_stat(base)
+            if not stat.S_ISDIR(info.st_mode):
+                raise NotADirectoryError(f"not a directory: {base}")
+            if managed:
+                listed = work_domain.entries(base, pinned=True, skip_missing_children=True)
+                children = [base / name for name, kind in listed if kind == "dir"]
+            else:
+                children = list(base.iterdir())
+        except FileNotFoundError:
             return JSONResponse({"error": f"path does not exist: {raw or base}"}, status_code=404)
-        if not base.is_dir():
-            return JSONResponse({"error": f"not a directory: {raw or base}"}, status_code=400)
-        entries = []
-        limit = 500
-        truncated = False
-        try:
-            children = sorted(base.iterdir(), key=lambda p: p.name.casefold())
         except PermissionError:
-            return JSONResponse({"error": f"permission denied: {base}"}, status_code=403)
-        for child in children:
+            return JSONResponse({"error": f"permission denied: {raw or base}"}, status_code=403)
+        except NotADirectoryError:
+            return JSONResponse({"error": f"not a directory: {raw or base}"}, status_code=400)
+        except OSError as exc:
+            status = 400 if exc.errno in (errno.ELOOP, errno.EINVAL) else 403
+            return JSONResponse({"error": f"folder is unavailable: {raw or home}"}, status_code=status)
+        except (RuntimeError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+        entries = []
+        truncated = False
+        for child in sorted(children, key=lambda p: p.name.casefold()):
             try:
                 if child.name.startswith("."):
                     continue
-                if confined and boundary.refusal(child.resolve()):
-                    continue
-                if not child.is_dir():
-                    continue
-            except (OSError, RuntimeError):
+                project_picker_path(str(child))
+                if managed:
+                    if boundary.refusal(child):
+                        continue
+                else:
+                    resolved = child.resolve()
+                    project_picker_path(str(resolved))
+                    if boundary.refusal(resolved) or not resolved.is_dir():
+                        continue
+            except (OSError, RuntimeError, ValueError):
                 continue
-            if len(entries) == limit:
+            if len(entries) == 500:
                 truncated = True
                 break
             try:
                 marker = child / ".git"
-                is_git = (not confined or not boundary.refusal(marker.resolve())) and marker.exists()
-            except (OSError, RuntimeError):
+                if managed:
+                    is_git = False
+                    if not boundary.refusal(marker):
+                        mode = work_domain.lstat(marker, pinned=True).st_mode
+                        is_git = stat.S_ISDIR(mode) or stat.S_ISREG(mode)
+                else:
+                    is_git = (not confined or not boundary.refusal(marker.resolve())) and marker.exists()
+            except (OSError, RuntimeError, ValueError):
                 is_git = False
-            entries.append({
-                "name": child.name,
-                "path": str(child),
-                "is_git": is_git,
-            })
-        if base != base.parent and not boundary.refusal(base.parent):
-            parent = str(base.parent)
-        else:
-            parent = "/" if IS_WINDOWS and not confined else ""
+            entries.append({"name": child.name, "path": str(child), "is_git": is_git})
+
+        parent = str(base.parent) if base != base.parent and not boundary.refusal(base.parent) else ""
+        if not parent and IS_WINDOWS and not confined:
+            parent = "/"
+        try:
+            start = boundary.start(home) if raw else base
+        except ValueError:
+            start = base  # the explicit target was readable even though no start root was
         return JSONResponse({
             "path": str(base),
             "parent": parent,
             "home": str(start),
-            "selectable": base != base.parent and base != home,
+            "selectable": base != base.parent and not boundary.is_home(base, home, info),
             "dirs": entries,
             "truncated": truncated,
         })

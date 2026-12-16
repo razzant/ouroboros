@@ -98,12 +98,59 @@ def _git_root_probe_failure(result: subprocess.CompletedProcess[str]) -> str:
     return f"git rev-parse exited {result.returncode}" + (f": {detail}" if detail else "")
 
 
+def _managed_git_metadata(root: pathlib.Path) -> bool:
+    """Check mapped Git markers along the executor's directory ancestry."""
+    from ouroboros import work_domain
+    from ouroboros.workspace_executor_paths import BackendPathNoMatch
+
+    backend = pathlib.PurePosixPath(work_domain.container_path(root))
+    for parent in (backend, *backend.parents):
+        try:
+            marker = work_domain.mapped_host_path(str(parent / ".git"))
+        except (BackendPathNoMatch, work_domain.WorkDomainRefused):
+            continue
+        try:
+            work_domain.lstat(marker, pinned=True)
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
+def _check_managed_git_root(root: pathlib.Path, git_root: str,
+                            result: Optional[subprocess.CompletedProcess[str]], failure: str) -> None:
+    from ouroboros import work_domain
+
+    if git_root:
+        if git_root != work_domain.container_path(root):
+            raise WorkspaceRootError(f"workspace_root must be the git worktree root: {git_root}")
+        return
+    if result is not None and (result.stderr or "").startswith("fatal: not a git repository"):
+        try:
+            if not _managed_git_metadata(root):
+                return
+        except OSError as exc:
+            raise WorkspaceRootError(f"workspace_root Git metadata could not be examined: {exc}") from exc
+    reason = _git_root_probe_failure(result) if result is not None else failure
+    raise WorkspaceRootError(f"workspace_root Git worktree could not be resolved: {reason}")
+
+
+def validate_project_workspace(value: Any, *, system_repo_dir: Any, drive_root: Any,
+                               owner_picker: bool = False) -> Optional[pathlib.Path]:
+    """Classify a Project's mapped folder in the work domain wherever it is read."""
+    from ouroboros import work_domain
+
+    return validate_workspace_root(value, system_repo_dir=system_repo_dir, drive_root=drive_root,
+                                   project_picker=owner_picker or work_domain.is_work(value))
+
+
 def validate_workspace_root(
     value: Any,
     *,
     system_repo_dir: Any,
     drive_root: Any,
     copy_source_area: Any = None,
+    project_picker: bool = False,
 ) -> Optional[pathlib.Path]:
     """Return an existing ordinary folder or Git worktree root, ``None`` for
     empty input, or raise ``WorkspaceRootError``. Git is optional, but an
@@ -121,18 +168,38 @@ def validate_workspace_root(
     text = str(value or "").strip()
     if not text:
         return None
-    root = pathlib.Path(text).expanduser().resolve(strict=False)
+    from ouroboros import work_domain
+
+    managed_picker = project_picker and work_domain.managed()
+    root = pathlib.Path(text).expanduser()
+    if managed_picker:
+        # The picker already validated the spelling. Recheck the named folder without following work links.
+        try:
+            directory = stat.S_ISDIR(work_domain.lstat(root, pinned=True).st_mode)
+        except (OSError, work_domain.WorkDomainRefused) as exc:
+            raise WorkspaceRootError(f"workspace_root is not an available mapped directory: {text}") from exc
+    else:
+        root = root.resolve(strict=False)
+        directory = root.is_dir()
     _refuse_protected_overlap(root, system_repo_dir=system_repo_dir, drive_root=drive_root, admitted=copy_source_area)
-    if not root.exists() or not root.is_dir():
+    if not directory:
         raise WorkspaceRootError(f"workspace_root is not a directory: {text}")
-    bootstrap_process_path()
+    if not managed_picker:
+        bootstrap_process_path()
+
+    def refuse_local(*_args, **_kwargs):
+        raise WorkspaceRootError("workspace_root is no longer mapped")
+
+    failure = ""
     try:
-        res = subprocess.run(
+        run = work_domain.run if managed_picker else subprocess.run
+        res = run(
             ["git", "rev-parse", "--is-bare-repository", "--show-toplevel"],
             cwd=str(root),
             capture_output=True,
             text=True,
             timeout=5,
+            **({"local_run": refuse_local, "env": {**os.environ, "LC_ALL": "C"}} if managed_picker else {}),
         )
     except FileNotFoundError:
         res, failure = None, "could not start git: executable or working directory not found"
@@ -141,6 +208,8 @@ def validate_workspace_root(
     except OSError as exc:
         errno_info = f", errno {exc.errno}" if exc.errno is not None else ""
         res, failure = None, f"could not start git ({type(exc).__name__}{errno_info})"
+    except work_domain.WorkDomainRefused as exc:
+        raise WorkspaceRootError(str(exc)) from exc
     except (subprocess.SubprocessError, UnicodeError) as exc:
         failure = f"git rev-parse could not complete ({type(exc).__name__})"
         res = None
@@ -148,6 +217,12 @@ def validate_workspace_root(
     if output.splitlines()[:1] == ["true"]:
         raise WorkspaceRootError("workspace_root must be a Git worktree, not a bare repository")
     git_root_text = output.partition("\n")[2] if res is not None and res.returncode == 0 else ""
+    if managed_picker:
+        try:
+            _check_managed_git_root(root, git_root_text, res, failure)
+        except work_domain.WorkDomainRefused as exc:
+            raise WorkspaceRootError(str(exc)) from exc
+        return root
     git_root = pathlib.Path(git_root_text).resolve(strict=False) if git_root_text else None
     if git_root is None:
         # A failed probe must not reclassify an existing/broken Git worktree
@@ -401,8 +476,9 @@ def resolve_room_workspace(
     if not requested:
         return "", ""  # file-less project (or no working_dir): a non-workspace task
 
+    validate = validate_workspace_root if source == "explicit workspace_root" else validate_project_workspace
     try:
-        resolved = validate_workspace_root(
+        resolved = validate(
             requested, system_repo_dir=system_repo_dir, drive_root=drive_root
         )
     except WorkspaceRootError as exc:

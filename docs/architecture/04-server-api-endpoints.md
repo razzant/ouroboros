@@ -240,7 +240,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/projects/{project_id}/delete` | |
 | GET | `/api/projects/{project_id}/folder` | |
 | POST | `/api/projects/{project_id}/folder` | |
-| GET | `/api/fs/dirs` | Project folder listings from server home through filesystem roots, or within the execution mappings and optional user-files jail (CLIENT_CONTRACT §6). |
+| GET | `/api/fs/dirs` | Project folder listings from server home through filesystem roots, or within the execution mappings and optional user-files jail. Managed listings read held directories and Git markers. Address input accepts absolute paths, Explorer quotes and bare Windows drive shortcuts (CLIENT_CONTRACT §6). |
 | GET | `/api/chat/history` | |
 | GET | `/api/chat/archive` | |
 | GET | `/api/chat/search` | |

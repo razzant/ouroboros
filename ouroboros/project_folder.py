@@ -56,12 +56,12 @@ def _observed(row: dict, *, repo_dir: Any, drive_root: Any) -> tuple[str, str]:
     if not folder:
         return (NONE, "") if "no_folder" in row else (UNSET, "")
     from ouroboros.project_sources import temporary_copy_refusal
-    from ouroboros.workspace_admission import WorkspaceRootError, unavailable_workspace_address, validate_workspace_root
+    from ouroboros.workspace_admission import WorkspaceRootError, unavailable_workspace_address, validate_project_workspace
 
     try:
         temporary = temporary_copy_refusal(folder, drive_root=drive_root)
         try:
-            validate_workspace_root(folder, system_repo_dir=repo_dir, drive_root=drive_root)
+            validate_project_workspace(folder, system_repo_dir=repo_dir, drive_root=drive_root)
         except WorkspaceRootError as exc:
             absent = unavailable_workspace_address(folder, system_repo_dir=repo_dir, drive_root=drive_root)
             return (MISSING if absent else UNUSABLE), "; ".join(part for part in (str(exc), temporary) if part)
@@ -203,7 +203,7 @@ def change_folder(drive_root: Any, project_id: Any, *, action: str, expected: st
     from ouroboros.project_sources import TemporaryCopyRefused, validate_attach_path
     from ouroboros.projects_registry import update_project
     from ouroboros.utils import append_jsonl, utc_now_iso
-    from ouroboros.workspace_admission import WorkspaceRootError, validate_workspace_root
+    from ouroboros.workspace_admission import WorkspaceRootError, validate_project_workspace
 
     row = _active_row(drive_root, project_id)
     if row is None:
@@ -221,7 +221,8 @@ def change_folder(drive_root: Any, project_id: Any, *, action: str, expected: st
                 path, system_repo_dir=repo_dir, drive_root=drive_root, owner_picker=actor == "owner")
             if not error:
                 try:
-                    resolved = validate_workspace_root(resolved, system_repo_dir=repo_dir, drive_root=drive_root)
+                    resolved = validate_project_workspace(
+                        resolved, system_repo_dir=repo_dir, drive_root=drive_root, owner_picker=actor == "owner")
                 except WorkspaceRootError as exc:
                     error = str(exc)
         except (OSError, RuntimeError) as exc:  # RuntimeError: pathlib's symlink loop before Python 3.13

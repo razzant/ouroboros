@@ -37,6 +37,7 @@ import logging
 import os
 import pathlib
 import re
+import stat
 import subprocess
 import uuid
 from typing import Any, Optional
@@ -90,6 +91,25 @@ def _one_folder(left: pathlib.Path, right: pathlib.Path) -> bool:
         return os.path.samefile(left, right)
     except OSError:
         return False
+
+
+def project_picker_path(text: str, *, pasted: bool = False) -> pathlib.Path:
+    """Parse an absolute server path without changing any filesystem name."""
+    from ouroboros.confined_files import native_name
+
+    if pasted and text.startswith('"') and text.endswith('"'):
+        text = text[1:-1]  # Explorer's Copy as path
+    if pasted and os.name == "nt" and re.fullmatch(r"[a-zA-Z]:", text):
+        text += "\\"  # Open the drive root, never its process-relative current directory.
+    path = pathlib.Path(text)
+    if not path.is_absolute():
+        if path.drive and path == path.parent:
+            raise ValueError("refusing to attach a drive or filesystem root; pick a project folder")
+        raise ValueError("enter an absolute folder path on the server")
+    if (text != text.strip() or any(not native_name(part) for part in path.parts[1:] if part != "..")
+            or any(ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF for char in text)):
+        raise ValueError("this folder path cannot be used as written")
+    return path
 
 
 def temporary_copy_refusal(path: Any, *, drive_root: Any) -> str:
@@ -222,61 +242,91 @@ class ProjectFolderBoundary:
 
     def refusal(self, path: pathlib.Path) -> str:
         """Check a resolved path before probing its type or existence."""
-        if self.jail is not None and not within_project_folder_jail(path, self.jail):
+        if self.mapped is not None:
+            if not any(path.parts[:len(root.parts)] == root.parts for root in self.mapped):
+                return "path is outside the deployment's mapped work folders"
+            if self.jail is not None and path.parts[:len(self.jail.parts)] != self.jail.parts:
+                return "path is outside the configured user files root"
+        elif self.jail is not None and not within_project_folder_jail(path, self.jail):
             return "path is outside the configured user files root"
-        # Mapping roots were resolved when the policy loaded. Do not follow a replacement link at a pinned root.
-        if self.mapped is not None and not any(path.parts[:len(root.parts)] == root.parts for root in self.mapped):
-            return "path is outside the deployment's mapped work folders"
         return ""
 
     def start(self, home: pathlib.Path) -> pathlib.Path:
         if self.mapped is None:
             return self.jail if self.jail is not None else home
+        from ouroboros import work_domain
+
         # A jail inside a mapping contributes its own root. A mapping inside the jail contributes its root.
         candidates = sorted(set(self.mapped) | ({self.jail} if self.jail is not None else set()),
                             key=lambda path: (len(path.parts), str(path)))
         for root in candidates:
-            resolved = root.resolve()
-            if not self.refusal(resolved) and resolved.is_dir():
-                return resolved
+            try:
+                project_picker_path(str(root))
+                if self.refusal(root):
+                    continue
+                work_domain.probe_directory(root, pinned=True)
+            except (OSError, RuntimeError, ValueError):
+                continue
+            return root
         raise ValueError("No mapped work folder is available within the Project folder boundary")
+
+    def resolve(self, path: pathlib.Path) -> pathlib.Path:
+        """Resolve local aliases. Managed paths stay in their mapping's spelling."""
+        if self.mapped is not None:
+            if ".." in path.parts:
+                raise ValueError("use a direct path within a mapped work folder")
+            return path
+        return path.resolve()
+
+    def folder_stat(self, path: pathlib.Path) -> os.stat_result:
+        if self.mapped is not None:
+            from ouroboros import work_domain
+
+            return work_domain.lstat(path, pinned=True)
+        return path.stat()
+
+    @staticmethod
+    def is_home(path: pathlib.Path, home: pathlib.Path, info: os.stat_result) -> bool:
+        from ouroboros.workspace_admission import directory_file_id
+
+        return path.parts == home.parts or bool(info.st_ino and (info.st_dev, info.st_ino) == directory_file_id(home))
 
 
 def validate_attach_path(
     raw_path: Any, *, system_repo_dir: Any, drive_root: Any, owner_picker: bool = False
 ) -> tuple[Optional[pathlib.Path], str]:
-    """Validate an owner folder for attach. Checks run on the RESOLVED realpath
-    (symlinks followed) so a symlink cannot smuggle the home root or repo/data in:
+    """Validate an owner folder for attach. Local paths are resolved, and managed
+    picker paths are checked through the work domain's held directory descent.
+    Before the path is handed to workspace admission, it
     must exist, be a directory, stay inside a configured user-files root,
     be below a filesystem root and not be home itself, not overlap the
     Ouroboros system repo or data drive, and not be a host-managed temporary copy
     (refused here, before ``init_git`` or a registry row). Ordinary directories need no Git;
     ``init_git`` remains an explicit optional operation. Returns (resolved, error)."""
-    text = str(raw_path or "").strip()
+    text = str(raw_path or "")
     if not text:
         return None, "path is required"
     try:
-        path = pathlib.Path(text).expanduser()
+        path = project_picker_path(text) if owner_picker else pathlib.Path(text.strip()).expanduser()
         boundary = ProjectFolderBoundary(owner_picker=owner_picker)
         # Refuse outside paths before strict resolution can report whether they exist.
-        if error := boundary.refusal(path.resolve(strict=False)):
-            return None, error
-        if path.anchor and path == path.parent:
-            return None, "refusing to attach a drive or filesystem root; pick a project folder"
-        resolved = path.resolve(strict=True)
+        resolved = boundary.resolve(path)
         if error := boundary.refusal(resolved):
             return None, error
-        if resolved == resolved.parent:
+        if (path.anchor and path == path.parent) or resolved == resolved.parent:
             return None, "refusing to attach a drive or filesystem root; pick a project folder"
+        # A local alias may resolve to a name that workspace admission would rewrite.
+        project_picker_path(str(resolved))
+        info = boundary.folder_stat(resolved)
+        home = pathlib.Path.home()
+        if not stat.S_ISDIR(info.st_mode):
+            return None, f"path is not a directory: {text}"
+        if boundary.is_home(resolved, home, info):
+            return None, "refusing to attach the home directory itself; pick a project folder"
     except FileNotFoundError:
         return None, f"path does not exist: {text}"
     except (OSError, RuntimeError, ValueError) as exc:
         return None, f"path is not usable: {type(exc).__name__}: {exc}"
-    if not resolved.is_dir():
-        return None, f"path is not a directory: {text}"
-    home = pathlib.Path.home().resolve(strict=False)
-    if resolved == home:
-        return None, "refusing to attach the home directory itself; pick a project folder"
     from ouroboros.workspace_admission import protected_overlap
 
     overlap = protected_overlap(resolved, system_repo_dir=system_repo_dir, drive_root=drive_root)
@@ -288,7 +338,7 @@ def validate_attach_path(
     return resolved, ""
 
 
-def _unstage_sensitive_paths(path: pathlib.Path, *, warnings=None) -> list[str]:
+def _unstage_sensitive_paths(path: pathlib.Path, git, *, managed: bool, warnings=None) -> list[str]:
     """Unstage credential files after ``git add -A`` and keep them untracked
     via `.git/info/exclude` (local-only — the owner's folder files are never edited).
     Same two checks the workspace patch and the coop checkpoint apply: the exact
@@ -298,27 +348,28 @@ def _unstage_sensitive_paths(path: pathlib.Path, *, warnings=None) -> list[str]:
     from ouroboros.headless import _sensitive_untracked_reason
     from ouroboros.workspace_patch_capture import pem_capture_refusal
 
-    staged = subprocess.run(
-        ["git", "diff", "--cached", "--name-only", "-z"],
-        cwd=str(path), capture_output=True, text=True, timeout=60,
-        encoding="utf-8", errors="surrogateescape",  # Git's UTF-8 path bytes, whatever the locale's code page
-    )
+    staged = git("diff", "--cached", "--name-only", "-z", timeout=60, check=True)
     skipped = [
-        rel for rel in (staged.stdout or "").split("\0")
+        rel for rel in staged.stdout.decode("utf-8", "surrogateescape").split("\0")
         if rel and (_sensitive_untracked_reason(rel) or pem_capture_refusal(path, rel, warnings=warnings))
     ]
     if not skipped:
         return []
-    subprocess.run(
-        ["git", "rm", "-q", "--cached", "--"] + skipped,
-        cwd=str(path), capture_output=True, text=True, timeout=60,
-    )
+    git("--literal-pathspecs", "rm", "-q", "--cached", "--", *skipped, timeout=60, check=True)
     exclude = path / ".git" / "info" / "exclude"
-    exclude.parent.mkdir(parents=True, exist_ok=True)
-    with exclude.open("a", encoding="utf-8") as fh:
-        fh.write("\n# ouroboros attach-snapshot: credential-shaped files stay untracked\n")
-        for rel in skipped:
-            fh.write(f"/{rel}\n")
+    suffix = "\n# ouroboros attach-snapshot: credential-shaped files stay untracked\n"
+    if any("\n" in rel or "\r" in rel for rel in skipped):
+        raise ValueError("a credential-shaped path contains a newline and cannot be written to Git's exclude file")
+    escape = str.maketrans({char: "\\" + char for char in "\\*?[] "})
+    suffix += "".join(f"/{rel.translate(escape)}\n" for rel in skipped)
+    if managed:
+        from ouroboros import work_domain
+
+        work_domain.write_file(exclude, suffix.encode("utf-8", "surrogateescape"), append=True)
+    else:
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with exclude.open("ab") as fh:
+            fh.write(suffix.encode("utf-8", "surrogateescape"))
     return skipped
 
 
@@ -327,29 +378,52 @@ def attach_snapshot_init(path: pathlib.Path, *, warnings=None) -> tuple[str, lis
     attach-snapshot of the CURRENT state with a local identity (no global config
     touched). The existing credential policy governs exclusion; PEM findings
     remain advisory in effective Cyber mode and are returned through ``warnings``.
-    Idempotent for an existing repo. Returns
+    An existing repo is left alone. Its HEAD must resolve to a commit when
+    the caller explicitly requests a snapshot. Returns
     ``(error, skipped_sensitive)``: error "" on success."""
-    bootstrap_process_path()
     try:
-        if (path / ".git").exists():
+        from ouroboros import work_domain
+
+        managed = work_domain.managed()
+        if managed and not work_domain.work_spelling(path):
+            raise work_domain.WorkDomainRefused("the snapshot folder is outside the mapped work folders")
+        if not managed:
+            bootstrap_process_path()
+
+        def refuse_local(*_args, **_kwargs):
+            raise work_domain.WorkDomainRefused("the snapshot folder is no longer mapped")
+
+        def git(*args, **options):
+            return work_domain.run(["git", *args], cwd=str(path), capture_output=True,
+                                   local_run=refuse_local if managed else None, **options)
+
+        marker = path / ".git"
+        if managed:
+            try:
+                work_domain.lstat(marker, pinned=True)
+            except FileNotFoundError:
+                # This may be a missing ancestor, so prove the directory still exists before Git starts.
+                if not stat.S_ISDIR(work_domain.lstat(path, pinned=True).st_mode):
+                    raise NotADirectoryError(str(path))
+                present = False
+            else:
+                present = True
+        else:
+            present = os.path.lexists(marker)
+        if present:
+            head = git("rev-parse", "--verify", "--quiet", "HEAD^{commit}", timeout=30, check=False)
+            if head.returncode != 0:
+                return "Existing Git metadata has no confirmed HEAD commit. The snapshot was not created.", []
             return "", []
-        init = subprocess.run(["git", "init", "-q"], cwd=str(path), capture_output=True, text=True, timeout=30)
-        if init.returncode != 0:
-            return (init.stderr or init.stdout or "git init failed").strip()[:300], []
-        add = subprocess.run(["git", "add", "-A"], cwd=str(path), capture_output=True, text=True, timeout=120)
-        if add.returncode != 0:
-            return (add.stderr or add.stdout or "git add failed").strip()[:300], []
-        skipped = _unstage_sensitive_paths(path, warnings=warnings)
-        commit = subprocess.run(
-            [
-                "git", "-c", "user.name=Ouroboros", "-c", "user.email=ouroboros@local",
-                "commit", "-q", "--allow-empty", "-m", "ouroboros: attach snapshot",
-            ],
-            cwd=str(path), capture_output=True, text=True, timeout=120,
-        )
-        if commit.returncode != 0:
-            return (commit.stderr or commit.stdout or "git commit failed").strip()[:300], skipped
+        git("init", "-q", timeout=30, check=True)
+        git("add", "-A", timeout=120, check=True)
+        skipped = _unstage_sensitive_paths(path, git, managed=managed, warnings=warnings)
+        git("-c", "user.name=Ouroboros", "-c", "user.email=ouroboros@local",
+            "commit", "-q", "--allow-empty", "-m", "ouroboros: attach snapshot", timeout=120, check=True)
         return "", skipped
+    except subprocess.CalledProcessError as exc:
+        output = (exc.stderr or exc.stdout or b"").decode("utf-8", "replace").strip()
+        return (output or str(exc))[:300], []
     except Exception as exc:  # noqa: BLE001 — attach must fail typed, not raise
         return f"{type(exc).__name__}: {exc}", []
 
