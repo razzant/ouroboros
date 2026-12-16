@@ -191,9 +191,7 @@ def delete_local_skill(
                 shutil.rmtree(state_dir)
             deleted_state = had_state and not state_dir.exists()
     if places:  # a setup still running at the first look ended since: the skill stays, and is loaded again
-        from ouroboros.skill_source_install import _load_again
-
-        _load_again(drive, loaded.name)  # only now: loading may take the lock that just went
+        reconcile_after_aborted_change(drive, loaded.name)  # only now: loading may take the lock that just went
         return refuse(f"{connected_refusal(places, 'delete')} Its sign-ins were already forgotten.", 409,
                       code="still_connected")
     from ouroboros.extension_reconcile_queue import announce_extension_state_change
@@ -206,6 +204,21 @@ def delete_local_skill(
         "deleted_state": deleted_state, "extension_action": "extension_unloaded",
         "extension_reason": "deleted", **({"sign_ins_left": left} if left else {}),
     }
+
+
+def reconcile_after_aborted_change(drive_root: pathlib.Path, name: str) -> None:
+    """Reconcile an extension unloaded for a change that did not happen (a removal the last look refused, a landing
+    undone) against the owner's current choice and live calls; a failure is logged and never replaces the error.
+    It lives here, where the registry remover, Delete and the installer all reach it, so neither this module nor the
+    registry adapter imports the install orchestration (``skill_source_install``)."""
+    try:
+        from ouroboros.config import load_settings
+        from ouroboros.extension_loader import reconcile_extension
+
+        reconcile_extension(name, pathlib.Path(drive_root), load_settings)
+    except Exception:
+        log.warning("%s was unloaded for a change that did not happen and still needs reconciliation", name,
+                    exc_info=True)
 
 
 def write_uninstall_tombstone(drive_root: pathlib.Path, name: str, *, source: str,
@@ -313,8 +326,7 @@ def repository_key(source: Any) -> Optional[str]:
 
 def _starter_fact(drive_root: pathlib.Path, removed: Optional[Dict[str, Any]], bucket: str = "", *,
                   starter_scope: Optional[tuple[str, bool]] = None) -> Dict[str, Any]:
-    """The Reset this root is under, with the removed copy's item, view key and entry (or, unproven, its entry and
-    repository address) and the removed folder's bucket; ``{}`` where no Reset governs."""
+    """The removed item's view, entry and bucket for this Reset, or for an ordinary native starter."""
     from ouroboros.skill_starter import read_marker
 
     try:
@@ -325,10 +337,15 @@ def _starter_fact(drive_root: pathlib.Path, removed: Optional[Dict[str, Any]], b
     except Exception:  # noqa: BLE001 — nothing of a Reset is known: the marker's own note still applies
         return {}
     entry = str((removed or {}).get("entry") or "")  # a registry slug is not its folder
+    if not reset_id:
+        if target := (removed or {}).get("native_target"):
+            key, entry = "builtin", target
+        if bucket != "native" or key != "builtin" or not entry:
+            return {}
     return {"reset_id": reset_id, **({"item": named} if named else {}), **({"key": key} if key else {}),
             **({"repo": repo} if repo else {}), **({"entry": entry} if entry else {}),
             **({"bucket": bucket} if bucket else {}),
-            **({"before_choice": True} if before_choice else {})} if reset_id else {}
+            **({"before_choice": True} if before_choice else {})}
 
 
 def _fact_entry(fact: Dict[str, Any]) -> str:
@@ -349,8 +366,8 @@ def _predates_explicit_choice(drive_root: pathlib.Path, fact: Dict[str, Any], *,
 
 
 def starter_uninstall_recorded(drive_root: pathlib.Path, item_id: str, reset_id: str, key: Optional[str]) -> bool:
-    """Whether the uninstall mark of the folder named by the item's entry says the owner uninstalled it under this
-    Reset: the same item, or that folder from the same repository in another view. One read per target. A Hub, Git
+    """Whether the uninstall mark for this entry withdraws the starter choice. Outside Reset only a built-in's own
+    ordinary removal counts. Under Reset it is the same item or that folder from the same repository in another view. A Hub, Git
     or built-in entry is its folder; a registry slug may not be, and then this says nothing. Where the source is
     known on both sides (``key``, the mark's) only the same source's same entry matches (a registry's same slug, never
     another slug that only shares the folder name); a differing source is a namesake and says nothing. A mark or a
@@ -361,7 +378,13 @@ def starter_uninstall_recorded(drive_root: pathlib.Path, item_id: str, reset_id:
     source_id, _, entry = item_id.partition("/")
     try:
         path = skill_state_dir_path(pathlib.Path(drive_root), entry) / UNINSTALL_TOMBSTONE_FILENAME
-        fact = (json.loads(path.read_text(encoding="utf-8")) or {}).get("starter") if path.is_file() else None
+        mark = json.loads(path.read_text(encoding="utf-8"))
+        fact = mark.get("starter")
+        if not reset_id:
+            exact = (isinstance(fact, dict) and fact.get("reset_id") == "" and fact.get("bucket") == "native"
+                     and fact.get("key") == "builtin" and _fact_entry(fact) == entry)
+            return (key == "builtin" and (exact or fact is None and mark.get("source") in ("builtin", source_id))
+                    and not os.path.lexists(pathlib.Path(drive_root) / "skills" / "native" / entry))
     except Exception:  # noqa: BLE001
         return False
     if not isinstance(fact, dict) or fact.get("reset_id") != reset_id:
@@ -639,6 +662,7 @@ __all__ = [
     "connections_held",
     "delete_local_skill",
     "outside_connections_held",
+    "reconcile_after_aborted_change",
     "removal_action",
     "removed_identity",
     "removed_starter_view",

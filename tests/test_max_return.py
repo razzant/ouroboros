@@ -781,9 +781,10 @@ def _account_frame_fields(record):
 def _auto_plan(route, **changes):
     """A Low plan of the Auto route bound to ``route``'s account (``llm_substitution.plan_account``), its window
     confirmed and fresh."""
+    record = changes.get("window_record") or _account_frame(route, model=changes.get("model", AUTO_MODEL))
     return SimpleNamespace(**{"model": AUTO_MODEL, "provider": "claudexor", "account_pin": "", "model_role": "main",
                               "window_witness_bound": True, "stale": False, "status": "confirmed",
-                              "model_route": dict(route), "window_record": _account_frame(route, model=changes.get("model", AUTO_MODEL)),
+                              "model_route": dict(route), "window_record": record, "window_tokens": record.total_equivalent,
                               "route_fp": "plan-route", **changes})
 
 
@@ -865,6 +866,7 @@ def test_an_auto_max_goes_only_with_the_row_of_the_answer_i_saw_in_that_accounts
     for got, on in (((answer, ACCOUNT_B), plan), ((answer, {**ACCOUNT_A, "model": None}), plan),
                     ((answer, ACCOUNT_A), _auto_plan(ACCOUNT_B)), ((answer, ACCOUNT_A), _auto_plan(ACCOUNT_A, stale=True)),
                     ((answer, ACCOUNT_A), _auto_plan(ACCOUNT_A, status="estimated")),
+                    ((answer, ACCOUNT_A), _auto_plan(ACCOUNT_A, window_tokens=0)),
                     ((answer, ACCOUNT_A), _auto_plan({**ACCOUNT_A, "accountFingerprint": "anew"}, account_pin="account-a")),
                     ((answer, ACCOUNT_A), _auto_plan(ACCOUNT_A, model="openai::small")),
                     ((_unformed(elsewhere), elsewhere), _auto_plan(elsewhere, model="claudexor::claude=fictitious")),
@@ -1433,6 +1435,25 @@ def test_preparation_counts_the_request_as_this_conversation_sends_it():
     assert "7,000 tokens" in reason and "memory forms" in reason and "reply" in reason and "work" in reason
     assert "known window" in _room_short(measured(1, 1, None), WORK)
 
+
+
+@pytest.mark.parametrize(("estimated", "raised", "short"), [
+    (600_000, 262_144, False),  # the owner's larger reply is held where the send holds it: Max keeps its work's room
+    (600_000, 131_072, False),  # the ceiling's own reply, as before
+    (800_000, 262_144, True),  # what even the ceiling's reply does not leave stays short
+])
+def test_an_owners_larger_reply_never_costs_a_max_its_works_room(estimated, raised, short):
+    """#4392: a 1,048,576 total, 600,000 of input and the work's 262,144 leave a raised 262,144 too little room, so the
+    reply of a Max I ask back is held where that room ends (``context_budget.max_return_reply``) and Max is taken."""
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.loop_routes import _room_short
+
+    total = WindowLimit(1_048_576, "total", "provider_metadata", "2026-12-15T00:00:00+00:00")
+    record = WindowRecord("route-a", total=total, reserve=cb.MAIN_REPLY_RESERVE_TOKENS)
+    measured = SimpleNamespace(measurement=SimpleNamespace(
+        window_record=record, response_reserve_tokens=cb.MAIN_REPLY_RESERVE_TOKENS, raised_reply_tokens=raised,
+        estimated_input_tokens=estimated))
+    assert bool(_room_short(measured, 262_144)) is short
 
 def test_the_send_seam_counts_the_request_as_it_goes_and_no_size_refused_before_bounds_it(monkeypatch):
     """The send seam of a Max this call prepared admits its final candidate by that candidate alone, with the work's

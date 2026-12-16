@@ -11,10 +11,12 @@ alternate (``llm_messages.alternating_turns``), the host's own repair (``llm_att
 second refusal teaches nothing and the first error goes out as it would have, an HTTP 200 error body naming no status
 included, unless the alternating copy is past the window or its send began its answer: that send's own error then
 goes out with its receipt (``role_order_unlearned``, ``body_refusal``). The built-in model decides before sending, by
-its exact counts of both copies, made by one serving process (``llm_local``).
+its exact counts of both copies, made by one serving process (``llm_local``). An old unresolved round's ordinary
+explicit Resume (``LegacyResumeSend.prefer_alternating``) has no repair, so the two lanes that repair send it that
+copy first and it teaches nothing (#4774). Letters and timeout repeats keep their own shape rules.
 
 One small record per route remembers a success of the alternating copy, so a strict route's next calls send that
-copy first (``alternating_route``, read by the three senders alone, never by an estimate or the history): its key is
+copy first (``alternating_route``, read for wire projection and paging, never canonical history): its key is
 the handler, the address and the route's exact model; its value ``(expiry, confirmed)``, ten minutes from the
 confirmation, never renewed by use. A typed 4xx answered by the alternating copy, or the built-in model's two exact
 counts, confirm at once; a 5xx or a stream's error frame (a runner's crash answers so too) leaves a provisional record,
@@ -117,11 +119,14 @@ def _record(key: Optional[Tuple[str, str, str]]) -> Optional[bool]:
 
 def alternating_route(target: Dict[str, Any], handler: str) -> bool:
     """Whether this call's first copy is the alternating one: a confirmed record, or a provisional one where no repair
-    send can follow (``transport_custody.single_physical_send_active``)."""
-    from ouroboros.transport_custody import single_physical_send_active
+    send can follow (``transport_custody.single_physical_send_active``); on a lane that repairs after a refusal, an old
+    round's one Resume send too (``LegacyResumeSend``), whose refusal would hold its round (#4774)."""
+    from ouroboros.transport_custody import LegacyResumeSend, single_physical_send_active, single_send_claim
 
     confirmed = _record(_key(target, handler))
-    return bool(confirmed) or confirmed is not None and single_physical_send_active()
+    return (bool(confirmed) or confirmed is not None and single_physical_send_active()
+            or handler != "local" and isinstance(claim := single_send_claim(), LegacyResumeSend)
+            and claim.prefer_alternating)
 
 
 def remember_alternating(target: Dict[str, Any], handler: str, refusal: Optional[BaseException] = None) -> None:

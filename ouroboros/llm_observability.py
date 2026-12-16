@@ -30,8 +30,17 @@ from ouroboros.physical_attempt_context import attempt_fact
 NO_NEW_ANSWER = object()
 
 
+def short_error_text(value: Any, limit: int = 220) -> str:
+    """Redact and bound the public summary of a failed or empty Main call."""
+    text = " ".join(sanitize_tool_result_for_log(str(value or "")).split()).strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
+
+
 def emit_main_call_state(event_queue: Optional[queue.Queue], identity: Tuple[Any, ...],
                         phase: str, activity: Any = None, capture: Any = None, *,
+                        dispatch_evidence: Any = None,
                         processing_last: Any = NO_NEW_ANSWER) -> None:
     """Exact-call lifecycle and display observations; only terminal facts close the idle lease. Once this round's
     attempt is dispatched, its frames carry its context (``physical_attempt_context.attempt_fact`` of ``capture``),
@@ -51,6 +60,7 @@ def emit_main_call_state(event_queue: Optional[queue.Queue], identity: Tuple[Any
             "llm_call_id": str(llm_call_id or ""), "execution_id": str(execution_id or ""),
             "round_id": str(round_id or ""), "call_attempt": int(call_attempt), "phase": phase,
             **({"model_activity": activity} if phase == "observed" else {}),
+            **({"dispatch_evidence": dispatch_evidence} if phase == "observed" and dispatch_evidence else {}),
             **({"context_attempt": fact} if fact else {}),
             **({"processing_last": processing_last} if terminal and processing_last is not NO_NEW_ANSWER else {}),
         })
@@ -133,10 +143,26 @@ def emit_main_live_log(event_queue: Optional[queue.Queue], payload: Dict[str, An
 
 
 def emit_main_round_finished(
-    event_queue: Optional[queue.Queue], drive_logs: pathlib.Path, event: Dict[str, Any], live_identity: Dict[str, Any], *,
-    tool_calls: Any, content: Any, rounds: int, now: Callable[[], str],
+    event_queue: Optional[queue.Queue], drive_logs: pathlib.Path, facts: Dict[str, Any], live_identity: Dict[str, Any], *,
+    usage: Dict[str, Any], message: Dict[str, Any], context_fit_fields: Dict[str, Any], rounds: int, now: Callable[[], str],
 ) -> None:
-    """Publish the usable round's bounded live frame, then append the durable observation."""
+    """Compose the usable round's observation once; publish its bounded live projection and its durable record."""
+    from ouroboros._usage_response import finish_reason_field
+    from ouroboros.contracts.record_contract import RECORD_CONTRACT_VERSION
+    from ouroboros.event_usage import event_token_counts
+    from ouroboros.pricing import infer_model_category
+
+    tool_calls, content = message.get("tool_calls"), message.get("content")
+    ledger_ids = list(usage.get("ledger_attempt_ids") or [])  # the last one carried this response (#807)
+    event = {
+        "ts": now(), "type": "llm_round", "record_contract_version": RECORD_CONTRACT_VERSION,
+        **{key: live_identity[key] for key in ("task_id", "execution_id", "round_id", "llm_call_id", "round", "model")},
+        **facts, "source": "loop", "model_category": infer_model_category(live_identity["model"]),
+        **{key: usage[key] for key in ("effort", "effort_resolution", "request_wire", "claudexor") if key in usage},
+        **event_token_counts(usage),  # each count is reported, a reported 0, or null (#1578)
+        **context_fit_fields, "ledger_attempt_ids": ledger_ids, "physical_attempt_id": ledger_ids[-1] if ledger_ids else None,
+        **round_receipt(), **finish_reason_field(usage, message),  # preparation counted; recognised finish label (#3242)
+    }
     emit_main_live_log(event_queue, {
         "type": "llm_round_finished", **live_identity,
         **{key: event[key] for key in (
@@ -238,12 +264,15 @@ class SendRefusals:
     candidate consumes only the pairs carried by its prepared host rows and only at physical dispatch."""
 
     def __init__(self, claim: Any, drive_logs: Any, event_queue: Optional[queue.Queue], identity: Dict[str, Any],
-                 usage: Optional[Dict[str, Any]] = None):
+                 usage: Optional[Dict[str, Any]] = None, *, continuation=None):
         self.claim, self.drive_logs, self.event_queue, self.identity = claim, drive_logs, event_queue, identity
-        self.usage = usage
+        self.usage, self.continuation = usage, continuation
         self._lock = threading.Lock()
         self._returned: Dict[str, bool] = {}
         self._refused: Dict[str, Dict[str, Any]] = {}
+        self._non_delivery: Dict[str, str] = {}
+        self._unended: set[str] = set()
+        self._api_key_body = None
         self._seen: set = set()
         self._abandoned: set = set()
         self._prepared: set = set()
@@ -298,10 +327,19 @@ class SendRefusals:
         except Exception:
             logging.getLogger(__name__).warning("Could not read a refused send's counts", exc_info=True)
 
+    def all_not_delivered(self, error: Any, observed: set, prior: Any) -> bool:
+        """Require an operation-matched release for every ledger ID in this call, not just its last capture."""
+        last = getattr(getattr(error, "physical_attempt_capture", None), "attempt_id", None)
+        with self._lock:
+            proofs = self._non_delivery
+            return (last in proofs and proofs[last] == getattr(error, "operation_id", None)
+                    and prior not in proofs and proofs.keys() == observed == set(getattr(error, "ledger_attempt_ids", ()) or ())
+                    and len(set(proofs.values())) == len(proofs))
+
     def _observe(self, capture: Any, error: Any) -> None:
         from ouroboros.context_view_facts import REFUSED_SENDS_KEY
         from ouroboros.size_refusal import send_counts
-        from ouroboros.transport_custody import YieldedToOwnerTurn
+        from ouroboros.transport_custody import YieldedToOwnerTurn, attempt_end_known, quiet_stream_verdict
 
         attempt_id = capture.attempt_id
         abandoned = getattr(error, "receiver_abandoned", False)
@@ -313,10 +351,18 @@ class SendRefusals:
                 self.usage.setdefault(REFUSED_SENDS_KEY, [])[:0] = delivered
             if abandoned:
                 self._abandoned.add(attempt_id)
+                self._unended.add(attempt_id)
+                self._non_delivery.pop(attempt_id, None)
                 late = self._refused.pop(attempt_id, None)
             else:
                 if not self._closed and attempt_id not in self._abandoned and (self._bound(capture) or capture.state == "released"):
                     self._returned[attempt_id] = error is None and capture.state != "released"
+                    if not (attempt_end_known(capture, error) or quiet_stream_verdict(capture, error)):
+                        self._unended.add(attempt_id)
+                    operation = getattr(error, "non_delivery_operation", None)
+                    if (capture.state == "released" and operation and operation == getattr(error, "operation_id", None)
+                            and self.continuation is not None and self.continuation.matches(error, capture)):
+                        self._non_delivery[attempt_id] = operation
                 late = None
         if late:
             self._log(late, late=True)
@@ -330,8 +376,31 @@ class SendRefusals:
         try:
             if self._bound(capture):
                 self._record(response_counts(capture, payload))
+                if "error" not in payload:
+                    return
+                from ouroboros.route_health import ApiKeyBodyRefusal
+
+                if (refusal := ApiKeyBodyRefusal.from_received(capture, payload)) is not None:
+                    with self._lock:
+                        self._api_key_body = refusal
         except Exception:
             logging.getLogger(__name__).warning("Could not read a refused response's counts", exc_info=True)
+
+    def api_key_refusal(self, *, error=None, usage=None):
+        """Do not wait over an older unended operation, or bind an earlier returned body to a later failed send.
+        A returned body reads as its own send's target names it: the compatible lane marks a QwenCloud row's."""
+        with self._lock:
+            if self._unended:
+                return None
+            if error is not None:
+                attempt_id = getattr(getattr(error, "physical_attempt_capture", None), "attempt_id", None)
+                return error if error is self._api_key_body or self._returned.get(attempt_id) is False else None
+            refusal = self._api_key_body
+            ids = (usage or {}).get("ledger_attempt_ids") or ()
+            if refusal is not None and ids and ids[-1] == refusal.physical_attempt_capture.attempt_id:
+                refusal.ledger_attempt_ids = list(ids)
+                body_error = usage.get("provider_error")
+                return refusal.bind(isinstance(body_error, dict) and body_error.get("qwencloud") is True)
 
     def _record(self, counts: Optional[Dict[str, Any]]) -> None:
         if not counts:

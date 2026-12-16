@@ -36,6 +36,9 @@ def reader(monkeypatch):
 
 
 def test_actual_reader_reuses_bytes_and_reports_fallback(isolated_runtime, reader, caplog, monkeypatch):  # noqa: F811
+    from ouroboros.gateway.history_attribution import drain
+
+    drain()  # the process's window: this case counts only its own reads
     root = isolated_runtime
     confirm_first_use(root)
     import_all(root)
@@ -95,6 +98,12 @@ def test_actual_reader_reuses_bytes_and_reports_fallback(isolated_runtime, reade
         assert caplog.text.count("room_history_reader_fallback cause=connection_lost") == 1
 
     asyncio.run(exercise())
+    # Finished work by reader path, apart from the GET groups: five reads before the child started and
+    # two after it was lost built in the server; the eight sent to it completed, the 409 refusal included.
+    paths = drain()["read_paths"]
+    assert (paths["server"]["n"], paths["child"]["n"]) == (7, 8)
+    assert all(bucket["total_ms"] >= bucket["max_ms"] >= 0 for bucket in paths.values())
+    assert drain() == {}
 
 
 @pytest.mark.parametrize("user_site_enabled", [True, False])
@@ -195,6 +204,7 @@ def test_smart_update_retires_reader_before_checkout_without_fencing_history(
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", root)
     monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)
     monkeypatch.setattr(control, "_quiesce_repo_writers", lambda reason: [])
+    monkeypatch.setattr("supervisor.queue_snapshot.saved_queue_ready", lambda: True)  # no loop in this fixture
     plan = {"available": True, "kind": "conflicting", "base_sha": "before", "target_sha": "after"}
     monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **kwargs: plan)
     monkeypatch.setattr(update_merge, "acquire_update_lock", object)
@@ -266,7 +276,7 @@ def test_real_child_replays_project_evidence_managed_wait_and_paused_review_owne
     seed_result(root, "project-live", {**task, "root_task_id": "project-live", "status": "running", "tool_calls": 2})
 
     role = deployment_policy.CHECKER_ROLE
-    monkeypatch.setattr(deployment_policy, "managed_model_roles", lambda: frozenset({role}))
+    monkeypatch.setattr(deployment_policy, "checker", lambda: deployment_policy.Checker("fixture-model"))
     dialogue_store.append(root, "progress", {"type": "task_model_wait", "task_id": "checker-author",
                                             "chat_id": chat, "ts": stamp, "role": role, "wait_id": "checker-fixture",
                                             "revision": 1, "task_attempt": 1, "state": "waiting", "is_progress": False})
@@ -909,14 +919,20 @@ def test_cancelled_inline_history_is_counted_with_the_decoded_kind(tmp_path, rea
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            [row] = drain()["groups"]
+            window = drain()
+            [row] = window["groups"]
             assert (row["mode"], row["status"], row["n"], row["bytes"]) == ("after", "none", 1, 0)
+            assert "read_paths" not in window, "the inline build is still in progress"
         finally:
             release.set()
             if not task.done():
                 await task
 
     asyncio.run(exercise())
+    # asyncio.run joins the default executor, including the abandoned inline build.
+    window = drain()
+    assert window["read_paths"]["server"]["n"] == 1
+    assert "groups" not in window
 
 
 @pytest.mark.parametrize("where, lost", [("pending", False), ("lane", True), (None, False)])
@@ -1264,12 +1280,14 @@ def test_replace_resumes_only_its_own_confirmed_continuation(continuing_switch, 
 
 
 @pytest.mark.parametrize("outcome", ["confirmed", "not_applied", "unknown", "exit_follows"])
-def test_boot_smoke_rollback_pairs_history_with_its_actual_exit(continuing_switch, monkeypatch, outcome):
+def test_boot_smoke_rollback_pairs_history_with_its_actual_exit(continuing_switch, monkeypatch, tmp_path, outcome):
     import server
     from ouroboros import store_switch
     from supervisor import git_ops, update_merge
+    from tests._workspace_git import git_repository
 
     world = continuing_switch
+    repo = git_repository(tmp_path / "repo")
     expected = world.get()
     tx = {"pre_update_sha": "1" * 40}
     exits = []
@@ -1282,6 +1300,7 @@ def test_boot_smoke_rollback_pairs_history_with_its_actual_exit(continuing_switc
         return {"rolled_back": ok, **facts}
 
     monkeypatch.setattr(server, "DATA_DIR", world.root)
+    monkeypatch.setattr(server, "REPO_DIR", repo)
     monkeypatch.setattr(server, "_wait_for_supervisor_update_finalize", lambda: True)
     monkeypatch.setattr(server.body_adoption, "settle_on_boot", lambda *a, **kw: None)
     monkeypatch.setattr(server, "_request_restart_exit", lambda: exits.append(True))
@@ -1292,7 +1311,7 @@ def test_boot_smoke_rollback_pairs_history_with_its_actual_exit(continuing_switc
     monkeypatch.setattr(update_merge, "finalize_managed_update_on_boot", finalizer)
     monkeypatch.setattr(update_merge, "rollback_managed_update_on_boot", lambda _why: results[outcome])
     monkeypatch.setattr(update_merge._g, "DRIVE_ROOT", world.root)
-    monkeypatch.setattr(update_merge._g, "REPO_DIR", world.root)
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(git_ops, "advance_recovery_point", lambda _ready: None)
     monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda **_kw: {})
     monkeypatch.setattr(store_switch, "_hand_off_stores", lambda _root: "")

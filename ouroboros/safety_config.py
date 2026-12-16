@@ -1,7 +1,7 @@
 """Resolved Safety Supervisor settings authority and one-time upgrade persistence."""
 
 import os
-from typing import Mapping, Optional
+from typing import Mapping, Optional, Sequence
 
 OWNER_COVERAGE_KEY = "OUROBOROS_SAFETY_MODE"
 OWN_LIFE_COVERAGE_KEY = "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"
@@ -71,8 +71,9 @@ def safety_configuration_requires_owner(previous: dict, settings: dict, *, befor
     Only new provider proposals for still-unauthored slots may explain a changed
     checker. Keep every other checker input at its previous resolved value, so
     this exception never authorizes an explicit model, route, mark or rules edit.
-    The gateway supplies effective snapshots to retain operator environment input;
-    the documents still own whether a slot was authored. An unauthored slot the save
+    The gateway and the shared guard for inherited tiers supply effective
+    snapshots to retain operator environment input; the documents still own
+    whether a slot was authored. An unauthored slot the save
     leaves as it was read (an operator's variable) is effective state on both sides,
     never replaced by a proposal it did not take.
     """
@@ -85,9 +86,16 @@ def safety_configuration_requires_owner(previous: dict, settings: dict, *, befor
     if _resolved_safety_configuration(expected) == resolved_after:
         return False
     proposals = provider_slot_proposals(_proposal_input(previous, settings, proposed, before, after))
+    taken = {}
     for key in ("OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT"):
         if key not in previous and key not in settings and expected[key] != values_after[key]:
-            expected[key] = proposals[key]
+            expected[key] = taken[key] = proposals[key]
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, retained_processing_pair
+    if taken and retained_processing_pair(previous):  # a kept old tier fills a role such a proposal makes its own
+        from ouroboros import config
+        integrity = config._settings_integrity  # read as the saved routes' map is: with launch inputs, no mirror
+        with integrity.settings_read_environ(integrity.skill_environ()):
+            expected[tiers] = config.settings_of_document({**previous, **taken})[tiers]
     return _resolved_safety_configuration(expected) != resolved_after
 
 
@@ -108,18 +116,49 @@ def _proposal_input(previous: dict, settings: dict, proposed: dict, before: dict
     return base
 
 
-def _guard_safety_configuration(settings: dict, *, owner_write: bool = False) -> None:
+def _guard_safety_configuration(settings: dict, *, stored: dict | None, owner_write: bool = False,
+                                unset: Sequence[str] = ()) -> None:
     from ouroboros import config as cfg
     rules = settings.get("OUROBOROS_SAFETY_OWNER_RULES", "")
     if not isinstance(rules, str) or len(rules.encode("utf-8")) > 64_000:
         raise ValueError("Safety owner rules must be text of at most 64,000 UTF-8 bytes")
     if owner_write or cfg.runtime_mode_at_least(cfg.get_runtime_mode(), "cyber_pro"):
         return
-    previous = normalize_consciousness_safety(
-        cfg._settings_integrity.read_settings_json_verified(cfg.SETTINGS_PATH) or {})
-    from ouroboros.model_slots import migrate_retired_processing_preference
-    migrate_retired_processing_preference(previous)
-    if safety_configuration_requires_owner(previous, settings):
+    # A copy: the retirement below must not take the old tier out of the pre-image the rooms' seed reads afterwards.
+    previous = normalize_consciousness_safety(dict(stored or {}))
+    from ouroboros.model_slots import (MODEL_ACCOUNTS_KEY as accounts, MODEL_CONTEXT_WINDOWS_KEY as windows,
+                                       MODEL_PROCESSING_PREFERENCES_KEY as tiers,
+                                       migrate_retired_processing_preference, retained_processing_pair)
+    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
+    from ouroboros.settings_launch_inputs import has_role_map_layer, without_unset
+    integrity = cfg._settings_integrity
+    environ = integrity.skill_environ()
+    maps = {accounts, tiers, windows}
+    if (retained_processing_pair(previous) or retained_processing_pair(settings) or maps.intersection(unset)
+            or any(has_role_map_layer(document, key) for document in (previous, settings) for key in maps)
+            or any(environ.get(key) and (key not in previous or key not in settings) for key in maps)):
+        # An absent role map can inherit launch choices. Judge both sides with the same operator inputs
+        # (not our mirrors) and omit explicit unsets from the document that would land.
+        landed = without_unset(settings, unset)
+        with integrity.settings_read_environ(environ):
+            before = cfg.settings_of_document(stored, present=stored is not None)
+            after = cfg.settings_of_document(landed)
+            # Coverage is judged from the documents, as on the ordinary path: a level variable is no change of the
+            # write, and the creating write's saved own-life Full is the install's level, whatever the variable says.
+            # A saved level the write unsets is replaced by what the landed document reads (a launch variable or
+            # the existing-document default), as ``supervisor_levels`` reports it for new work.
+            removed = [key for key in SUPERVISOR_AXES if key in unset and key in (stored or {})]
+            levels = supervisor_levels(normalize_consciousness_safety(landed), environ=environ) if removed else {}
+            for key in SUPERVISOR_AXES:
+                before[key] = previous.get(key, SETTINGS_DEFAULTS[key])
+                after[key] = levels[key].get("next_task", before[key]) if key in removed else landed.get(key, before[key])
+            refused = safety_configuration_requires_owner(previous, landed, before=before, after=after)
+    else:
+        settings = dict(settings)
+        for document in (previous, settings):
+            migrate_retired_processing_preference(document)
+        refused = safety_configuration_requires_owner(previous, settings)
+    if refused:
         raise SupervisorOwnerRefusal("The resolved Safety Supervisor is owner-controlled; use /api/owner/safety-model, safety-mode or safety-rules.")
 
 

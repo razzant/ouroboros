@@ -9,8 +9,8 @@ import {
     completionAttemptId,
     completionFailureNotice,
     createAgentsStep,
-    followKeptFallback, keptLocalFallback, onboardingSettingsDraft,
-    postCompletion,
+    followKeptFallback, heldModelPreview, keptLocalFallback, onboardingSettingsDraft,
+    postCompletion, setupMainBinding,
     readCompletionAttempt,
 } from './onboarding_agents_step.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
@@ -18,6 +18,7 @@ import { bindLanguageSettings, saveLanguageChoice } from './settings_language.js
 import { bindScrollFade } from './scroll_fade.js';
 import { installAltMenuSuppression, installDesktopShellLinkInterceptor } from './ui_helpers.js';
 import { createModelRolesEditor, modelRolesHost, modelRoleMap, parseModelSource } from './model_roles.js';
+import { setupTiers, tierMapKey } from './model_role_values.js';
 import { ALLOW_EMPTY_REVIEW_POOL, availableSubagentsEditorHost, reviewPoolRows, reviewerTickCaption } from './subagents_settings.js';
 import { MODEL_PROCESSING_PREFERENCES_KEY,
     apiConnections, configuredApiProviders, apiProviderLabel, connectionDefaults, isLocalFilesystemSource, isSubscriptionSource, setupProviderProfile,
@@ -112,6 +113,17 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         completedRestartMode: '',
     }, INITIAL_STATE);
 
+    // The role tiers as setup read them: Start is bound to that read (`role_tiers_if_unchanged`). Beside a kept old tier
+    // the roles start from the map its reader fills after (`retainedTier.launch`); `tierChoices`: the roles the owner
+    // picked a tier for since, Default too (model_role_values.setupTiers).
+    // A Start refused for tiers changed since (`tiers_changed_elsewhere`) keeps this read: only a reload reads them anew.
+    state.tierChoices = [];
+    if (state.retainedTier) state.modelProcessingPreferences = modelRoleMap(state.retainedTier.launch);
+    const tierBase = tierMapKey(state.modelProcessingPreferences);
+    const keptTier = () => state.retainedTier && { ...state.retainedTier,
+        chosen: [...(state.retainedTier.chosen || []), ...state.tierChoices] };
+    const sentTiers = (draft) => setupTiers(draft, MODEL_SLOTS, localSlot, { token: state.role_tiers_if_unchanged,
+        base: tierBase, retained: state.retainedTier, chosen: state.tierChoices });
     let localStatusPollStarted = false;
     const savedSettings = onboardingSettingsDraft({ state: INITIAL_STATE, providerFields: PROVIDER_FIELDS, trim });
     savedSettings.LOCAL_MODEL_PORT = INITIAL_STATE.localPort;
@@ -151,7 +163,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         keyWords: (key) => keyChoices.words(key),
         reads: () => ({ api: hasApiAccess(), subscription: hasModelSubscription(), quota: quotaOnly(), local: hasLocalModel(), profile: activeProviderProfile(),
             connected: modelSources, sources: sourceRead.model_sources || [], draft: draftSettings(), catalog: catalogDraft(),
-            agents: { snapshot: agentsStep?.snapshot, catalogKnown: Boolean(agentsStep?.catalogKnown), seats: agentsStep?.seats }, mainBinding: mainBinding() }) });
+            agents: { snapshot: agentsStep?.snapshot, catalogKnown: Boolean(agentsStep?.catalogKnown), seats: agentsStep?.seats },
+            mainBinding: mainBinding(), tiers: keptTier() }) });
     const supportsScopes = () => SETUP_CONTRACT.scopedModelCatalogs === true;
     const discovery = createOnboardingCatalog({ draftSettings, providerFields: PROVIDER_FIELDS, supportsScopes,
         onSources(data) {
@@ -175,7 +188,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         responseHold: (binding, draft) => setupCapabilityHold(binding, draft, savedSettings, localHold),
         readHostCatalog: ({ sources, catalog }) => Promise.allSettled([sources && discovery.sources({ force: true }), catalog && discovery.full()]),
         onOptionsMoved: (draft) => { state.modelAccounts = modelRoleMap(draft.OUROBOROS_MODEL_ACCOUNTS); state.modelContextWindows = modelRoleMap(draft.OUROBOROS_MODEL_CONTEXT_WINDOWS); },  // empty roles left them on the old source
-        readApiCatalog: discovery.readApi, apiCatalogAllowed: discovery.allowed, onChange: (settings, { slot, route } = {}) => {
+        readApiCatalog: discovery.readApi, apiCatalogAllowed: discovery.allowed, onChange: (settings, { slot, route, tier } = {}) => {
+        if (tier && !state.tierChoices.includes(slot)) state.tierChoices.push(slot);  // picked, Default too: no old tier fills it
         delete proposedModels[MODEL_SLOTS.find((entry) => entry.slot === slot)?.stateKey];  // edited: the owner's now
         adoptModelSettings(settings); if (route && slot === 'fallback') state.localFallbackOnly = false;  // keptLocalFallback
         if (slot === 'main') followSubscriptionDefaults();  // the untouched service rows follow the new Main at once
@@ -195,19 +209,14 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         // Ask again only when the declaration will request live presets. An API/local-only read must see the held Main.
         if (state.agentsConnected.length > 0 && !state.skipSubscriptionPresets && main && (!draft[main.settingKey] || asked(main)))
             slots.filter(asked).forEach((slot) => { draft[slot.settingKey] = ''; });
-        return { ...draft, propose_models: [...slots.map((slot) => slot.settingKey), ...keptLocalFallback(state)] };
+        return sentTiers({ ...draft, propose_models: [...slots.map((slot) => slot.settingKey), ...keptLocalFallback(state)] });
     }
 
-    // The answer is made for the request with its proposals applied. Where the wizard would hold something else (a slot
-    // asked again that the catalog no longer fills keeps its last value), exactly the held values are asked once more.
-    function heldPreview(request, answer) {
-        const proposed = answer?.model_settings || {};
-        const compiled = { ...request, ...proposed };
-        const held = Object.fromEntries(MODEL_SLOTS.map((slot) => [slot.settingKey,
-            mayProposeModel(slot) && slot.settingKey in proposed ? proposed[slot.settingKey] : trim(state[slot.stateKey])]));
-        return MODEL_SLOTS.some(({ settingKey }) => held[settingKey] !== compiled[settingKey])
-            ? { ...request, ...held, propose_models: keptLocalFallback(state) } : null;
-    }
+    // The tiers go as Start sends them on the routes the proposals leave: filled anew from the map the roles editor holds.
+    const heldPreview = (request, answer) => heldModelPreview(request, answer,
+        Object.fromEntries(MODEL_SLOTS.map(({ settingKey, stateKey }) => [settingKey, trim(state[stateKey])])),
+        new Set(MODEL_SLOTS.filter(mayProposeModel).map(({ settingKey }) => settingKey)), keptLocalFallback(state),
+        (draft) => sentTiers({ ...draft, [MODEL_PROCESSING_PREFERENCES_KEY]: state.modelProcessingPreferences }));
 
     // `settings` is the roles editor's whole draft (collect()): a map it leaves out is empty, never unchanged, so an
     // override cleared to Auto, a pin removed or a tier cleared leaves this draft too.
@@ -288,7 +297,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     }
 
     function loadModelRoles() {
-        modelRoles.load({ ...draftSettings(), _meta: { main_connection_choice: mainConnectionChoice() } }, { ...SETUP_CONTRACT,
+        modelRoles.load({ ...draftSettings(), _meta: { main_connection_choice: mainConnectionChoice(),
+            ...(state.retainedTier ? { retained_tier: keptTier() } : {}) } }, { ...SETUP_CONTRACT,
             modelSlots: MODEL_SLOTS.map((slot) => ({ ...slot, settingsToggleId: '' })) });
     }
 
@@ -307,11 +317,11 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         if (modelCatalog.read_state) agentsStep?.adoptCatalog(modelCatalog);
     }
 
-    // A role's own read that answered stays when the draft's list comes back (only what it backs, and what came short, is
-    // read again); accounts that changed are read anew.
-    function refreshShownCatalogs(options = {}) {
-        agentsStep?.refreshCatalogs(options);
-        return modelRoles.refreshCatalogs({ descriptors: false, subscriptionsOnly: Boolean(options.accounts), force: options.accounts ? true : 'unanswered' });
+    // A role's or an agent row's own read that answered stays when the draft's list comes back (only what it backs, and what
+    // came short, is read again); accounts that changed are read anew. One policy for both editors (#4594).
+    function refreshShownCatalogs(options = {}, force = options.accounts ? true : 'unanswered') {
+        agentsStep?.refreshCatalogs({ ...options, force });
+        return modelRoles.refreshCatalogs({ descriptors: false, subscriptionsOnly: Boolean(options.accounts), force });
     }
 
     function trim(value) {
@@ -322,24 +332,22 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         return trim(state.localSource).length > 0;
     }
 
-    // "group" comes from the shared setup contract: "more" fields live inside
-    // the collapsed "More options" disclosure; everything else stays in the
-    // always-visible access grid. Inputs are mounted in the DOM either way.
-    function primaryProviderFields() {
-        return PROVIDER_FIELDS.filter((field) => field.group !== 'more' && !keyChoices.owns(field));
+    // "group" comes from the shared setup contract: "more" fields live in the collapsed "More options" disclosure,
+    // the rest in the always-visible access grid, the compatible servers' fields in their own card; all stay mounted.
+    function providerFields(more) {
+        return PROVIDER_FIELDS.filter((field) => (field.group === 'more') === more && !field.settingKey.startsWith('OPENAI_COMPATIBLE_') && !keyChoices.owns(field));
     }
 
-    function moreProviderFields() {
-        return PROVIDER_FIELDS.filter((field) => field.group === 'more' && !field.settingKey.startsWith('OPENAI_COMPATIBLE_') && !keyChoices.owns(field));
-    }
-
-    function hasMoreProviderValue() {
-        return moreProviderFields().some((field) => trim(state[field.stateKey]).length > 0);
+    // Any typed value holds the section open; "Configured" needs a credential that makes an enabled connection ready,
+    // which a region or plan next to no key does not.
+    function moreProvidersConfigured() {
+        const draft = draftSettings();
+        const ready = (settings) => configuredApiProviders(settings, PROVIDER_PROFILES).map(({ id }) => id).join();
+        return ready(draft) !== ready({ ...draft, ...Object.fromEntries(providerFields(true).map((field) => [field.settingKey, ''])) });
     }
 
     function activeProviderProfile() {
-        state.providerProfile = setupProviderProfile(draftSettings(), PROVIDER_PROFILES, hasLocalModel());
-        return state.providerProfile;
+        return setupProviderProfile(draftSettings(), PROVIDER_PROFILES, hasLocalModel());
     }
 
         function runtimeModeLabel(mode) {
@@ -383,6 +391,9 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         if (retry) Object.assign(retry, { hidden: access.retryHidden, disabled: false });
         const optional = root.querySelector('[data-collapse="api-access"] > summary .selection-badge');
         if (optional) Object.assign(optional, { textContent: access.badge, hidden: !access.badge });
+        for (const [id, set] of [['wizard-more-providers-badge', moreProvidersConfigured()], ['wizard-local-model-badge', hasLocalModel()]]) {
+            Object.assign(document.getElementById(id) || {}, { textContent: set ? 'Configured' : 'Optional' });
+        }
         const accessRow = document.getElementById('onboarding-access-row');
         if (accessRow) accessRow.hidden = Boolean(note?.hidden && retry?.hidden);
         const recover = document.getElementById('skip-presets-btn');
@@ -509,7 +520,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                 : apiProviderLabel(source, PROVIDER_PROFILES);
             return `Main uses ${name}, which has no configured access in this setup.`;
         }
-        return state.currentStep === 'models' ? modelRoles.validate() : '';
+        if (state.currentStep !== 'models') return '';
+        return modelRoles.validate();
     }
 
     function validateBudgetStep() {
@@ -689,9 +701,9 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         `;
     }
 
-    function localSlot(slot) {
+    function localSlot(slot, mode = state.localRoutingMode, source = state.localSource) {
         const index = ['main', 'light', 'consciousness', 'fallback'].indexOf(slot);
-        return hasLocalModel() && LOCAL_ROUTING_MODES.find((mode) => mode.value === state.localRoutingMode)?.flags?.[index] === true;
+        return Boolean(trim(source)) && LOCAL_ROUTING_MODES.find((entry) => entry.value === mode)?.flags?.[index] === true;
     }
 
     function catalogDraft() { return agentsStep?.availableSubagents || state.availableSubagents; }
@@ -702,7 +714,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             // Observations are not authority: the endpoint re-proves eligibility.
             subscriptionsConnected: state.agentsConnected.length > 0,
             skipSubscriptionPresets: state.skipSubscriptionPresets,
-            ...draftSettings(),  // the roles still our proposal stay unsaved where they follow the access
+            ...sentTiers(draftSettings()),  // the roles still our proposal stay unsaved where they follow the access
             propose_models: [...MODEL_SLOTS.filter((slot) => ours(slot.stateKey)).map((slot) => slot.settingKey), ...keptLocalFallback(state)],
             // Completion validates this visible draft and never replaces it.
             OUROBOROS_SUBAGENTS: catalogDraft(),
@@ -717,7 +729,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         return (!state.recoveryPrepared || state.recoveryMain !== mainBinding()) && (state.skipSubscriptionPresets || Boolean(state.presetFailure)
             || (state.agentsConnected.length > 0 && Boolean(agentsStep?.previewError)));
     }
-    function mainBinding() { return JSON.stringify([state.mainModel, state.modelAccounts.main || '', state.modelProcessingPreferences?.main || '']); }
+    function mainBinding() { return setupMainBinding(state); }
 
         function providerKeyField({ id, label, placeholder, stateKey, note, inputType, settingKey }) {
             const type = inputType || 'password', fixed = checkerFieldsNote(checkerReads(bootstrap.deployment, settingKey) ? [label] : []);
@@ -751,10 +763,11 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         function renderProvidersStep() {
         const localPreset = trim(state.localPreset);
         const localSourceOpen = state.localSourceOpen || hasLocalModel();
-        const moreProvidersOpen = state.moreProvidersOpen || hasMoreProviderValue();
+        const moreFields = providerFields(true);
+        const moreProvidersOpen = state.moreProvidersOpen || moreFields.some((field) => trim(state[field.stateKey]));
         return `
                 <div class="field-grid">
-                    ${primaryProviderFields().map(providerKeyField).join('')}
+                    ${providerFields(false).map(providerKeyField).join('')}
                 </div>
             <div data-settings-panel="providers">
                 ${providerSettingsCard({ ...compatibleCard, title: 'Custom OpenAI-compatible servers', presets: [KIMI_CODE],
@@ -763,18 +776,18 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             <details class="wizard-collapse" data-collapse="more-providers" ${moreProvidersOpen ? 'open' : ''}>
                 <summary>
                     <span>More options</span>
-                    <span class="selection-badge">${hasMoreProviderValue() ? 'Configured' : 'Optional'}</span>
+                    <span id="wizard-more-providers-badge" class="selection-badge">${moreProvidersConfigured() ? 'Configured' : 'Optional'}</span>
                 </summary>
                 <div class="wizard-collapse-body">
                     <div class="field-grid">
-                        ${moreProviderFields().map(providerKeyField).join('')}
+                        ${moreFields.map(providerKeyField).join('')}
                     </div>
                 </div>
             </details>
             <details class="wizard-collapse" data-collapse="local-model" ${localSourceOpen ? 'open' : ''}>
                 <summary>
                     <span>Local model settings</span>
-                    <span class="selection-badge">${hasLocalModel() ? 'Configured' : 'Optional'}</span>
+                    <span id="wizard-local-model-badge" class="selection-badge">${hasLocalModel() ? 'Configured' : 'Optional'}</span>
                 </summary>
                 <div class="wizard-collapse-body">
                     <div class="field-grid">
@@ -837,9 +850,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
 
     function renderAccountsStep() {
         return `
-            <div class="step-header"><div>
-                <h2 class="step-title">Accounts</h2>
-            </div></div>
+            ${stepHeader({ title: 'Accounts', copy: null })}
             ${agentsStepHtml({ compact: true, showRoster: false })}
             <div id="onboarding-access-row" class="wizard-access-row" hidden>
                 <div id="onboarding-access-note" class="wizard-inline-note" role="status" hidden></div>
@@ -883,7 +894,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const lines = accountRows(snapshot).filter((row) => row.enabled !== false).map((row) => {
             const facts = accountRowFacts(row, snapshot, { accountsRead: accountRead, quotaRead });
             return `<div class="subscription-quota-row"><strong>${escapeHtml(facts.name)}</strong>
-                <span>${escapeHtml(facts.quota.label)}</span></div>`;
+                <span>${escapeHtml([row.location_refusal ? facts.badge.label : '', facts.quota.label].filter(Boolean).join(' · '))}</span></div>`;
         }).join('');
         return `<div class="panel-card"><h3>Subscription quota</h3>${lines}
             <p class="field-note">Compatible accounts rotate automatically. If the pool is exhausted, ${trim(state.fallbackModel) ? 'the Fallback models go first, then ' : ''}Ouroboros waits for the reset.</p>
@@ -899,13 +910,13 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             .filter((entry) => entry.id.split('@')[0] === 'openai-compatible' && !kimiCodeSource(entry.id, connections));
     }
 
-    function renderCompatibleModelLoader() {
+    function renderCompatibleModelLoader(sources) {
         return `
             <div class="panel-card" id="compatible-model-loader">
                 <h3>Models from your server</h3>
                 <div class="compatible-model-actions">
                     <label class="ui-field">Server
-                        <select class="ui-control" id="compatible-model-source">${compatibleSources().map((entry) =>
+                        <select class="ui-control" id="compatible-model-source">${sources.map((entry) =>
                             `<option value="${escapeHtml(entry.id)}">${escapeHtml(entry.label)}</option>`).join('')}</select>
                     </label>
                     <button type="button" class="btn btn-default" id="load-compatible-models">Load models</button>
@@ -914,15 +925,18 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             </div>`;
     }
 
-        function renderModelsStep() {
-            return `
-            <div class="step-header">
-                <div>
-                    <h2 class="step-title">${escapeHtml(STEP_META.models.title)}</h2>
-                    <p class="step-copy">${escapeHtml(STEP_META.models.copy)}</p>
-                </div>
-            </div>
-                ${compatibleSources().length ? renderCompatibleModelLoader() : ''}
+    function stepHeader({ title, copy }) {
+        return `<div class="step-header"><div>
+            <h2 class="step-title">${escapeHtml(title)}</h2>
+            ${copy === null ? '' : `<p class="step-copy">${escapeHtml(copy)}</p>`}
+        </div></div>`;
+    }
+
+    function renderModelsStep() {
+        const sources = compatibleSources();
+        return `
+                ${stepHeader(STEP_META.models)}
+                ${sources.length ? renderCompatibleModelLoader(sources) : ''}
                 ${modelRolesHost('onboarding-model-roles')}
                 <details class="wizard-collapse" data-collapse="subagents" ${state.subagentsOpen ? 'open' : ''}><summary>Available subagents</summary>
                     <div class="wizard-collapse-body">${availableSubagentsEditorHost('onboarding-available-subagents')}</div>
@@ -943,12 +957,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const runtimeModeCopy = 'How far Ouroboros reaches into its own code and this computer.';
         const accessBound = deploymentNote(bootstrap.deployment, 'access');  // a constraint, kept on compact screens too
         return `
-            <div class="step-header">
-                <div>
-                    <h2 class="step-title">${escapeHtml(STEP_META.review_mode.title)}</h2>
-                    <p class="step-copy">${escapeHtml(STEP_META.review_mode.copy)}</p>
-                </div>
-                </div>
+                ${stepHeader(STEP_META.review_mode)}
                 <div class="wizard-inline-note" data-reviewers-note>${escapeHtml(reviewersNote())}</div>
             <div class="panel-card runtime-mode-card">
                 <h3>Access level</h3>
@@ -977,12 +986,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         function renderBudgetStep() {
             const budgetNote = BUDGET_FIELDS.map((field) => String(field.note || '').trim()).find(Boolean) || '';
             return `
-            <div class="step-header">
-                <div>
-                    <h2 class="step-title">${escapeHtml(STEP_META.budget.title)}</h2>
-                    <p class="step-copy">${escapeHtml(STEP_META.budget.copy)}</p>
-                </div>
-                </div>
+                ${stepHeader(STEP_META.budget)}
                 <div id="wizard-subscription-quota">${subscriptionQuotaHtml()}</div>
                 <details class="wizard-collapse" data-collapse="api-budget" ${!quotaOnly() || state.apiBudgetOpen ? 'open' : ''}>
                 <summary><span>API spending limits</span><span class="selection-badge">${!quotaOnly() ? 'Required' : hasModelSubscription() ? 'Optional with subscriptions' : 'Optional with a membership key'}</span></summary>
@@ -1010,12 +1014,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
 
     function renderRestartRequiredScreen() {
         return `
-            <div class="step-header">
-                <div>
-                    <h2 class="step-title">Setup saved — restart to apply it</h2>
-                    <p class="step-copy">Everything you entered is on disk. One choice needs a fresh start before it is live.</p>
-                </div>
-            </div>
+            ${stepHeader({ title: 'Setup saved — restart to apply it',
+                copy: 'Everything you entered is on disk. One choice needs a fresh start before it is live.' })}
             <div class="panel-card">
                 <h3>${escapeHtml(runtimeModeLabel(state.completedRestartMode))} access applies from the next start</h3>
                 <div class="wizard-inline-note">Until you restart Ouroboros, it keeps the access level it started with.</div>
@@ -1154,6 +1154,15 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         });
     }
 
+    function bindStateInput(id, key, after) {
+        const input = document.getElementById(id);
+        input?.addEventListener('input', () => {
+            state[key] = input.value;
+            after?.();
+            markStepEdited();
+        });
+    }
+
     function bindProvidersStep() {
         keyChoices.bind(root);
         const panel = root.querySelector('[data-settings-panel="providers"]');
@@ -1197,16 +1206,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         }
         const localPreset = document.getElementById('local-preset');
 
-        function bindStateInput(input, key, after = null) {
-            if (!input) return;
-            input.addEventListener('input', () => {
-                state[key] = input.value;
-                if (after) after(input);
-                markStepEdited();
-            });
-        }
-
-        PROVIDER_FIELDS.forEach((field) => bindStateInput(document.getElementById(field.id), field.stateKey));
+        PROVIDER_FIELDS.forEach(({ id, stateKey }) => bindStateInput(id, stateKey));
         if (localPreset) localPreset.addEventListener('change', () => {
             applyPresetSelection(localPreset.value);
             state.error = '';
@@ -1222,7 +1222,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                 state.localRoutingMode = 'all';
             }
         } };
-        LOCAL_FIELDS.forEach(([id, key]) => bindStateInput(document.getElementById(id), key, after[key]));
+        LOCAL_FIELDS.forEach(([id, key]) => bindStateInput(id, key, after[key]));
         bindChoices('data-local-mode', 'localRoutingMode');
         if (LOCAL_RUNTIME_CONTROLS) {
             startLocalStatusPolling();
@@ -1324,18 +1324,14 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
 
     function bindReviewModeStep() {
         bindChoices('data-runtime-mode', 'runtimeMode');
-        const skillsInput = document.getElementById('skills-repo-path');
-        if (skillsInput) skillsInput.addEventListener('input', () => { state.skillsRepoPath = skillsInput.value; markStepEdited(); });
+        bindStateInput('skills-repo-path', 'skillsRepoPath');
         syncCurrentStepActionState();
     }
 
-        function bindBudgetStep() {
-            BUDGET_FIELDS.forEach((field) => {
-                const input = document.getElementById(field.inputId);
-                if (input) input.addEventListener('input', () => { state[field.stateKey] = input.value; markStepEdited(); });
-            });
-            syncCurrentStepActionState();
-        }
+    function bindBudgetStep() {
+        BUDGET_FIELDS.forEach(({ inputId, stateKey }) => bindStateInput(inputId, stateKey));
+        syncCurrentStepActionState();
+    }
 
     // One atomic completion on every host (D-8); only shell notification differs.
     // Separate settings/runtime-mode writes could leave a half-saved installation.

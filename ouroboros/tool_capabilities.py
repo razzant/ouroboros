@@ -89,7 +89,7 @@ LOCAL_READONLY_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
     "read_file", "list_files", "search_code", "query_code", "query_data",
     "vcs_read", "github_read",
     # Memory: a child reads, writes knowledge notes and marks in its own name (the
-    # host signs both with its focus) and publishes chronicle pages and parts only as
+    # host signs both with its focus) and publishes chronicle tellings, pages and parts only as
     # drafts signed with its focus (it is not the integrating mind, so tools/chronicle.py
     # refuses its note, correction and decision); the integrating mind accepts or rejects the drafts,
     # keeps identity and scratchpad, and receives the child's result as a report.
@@ -141,7 +141,7 @@ ACTING_SUBAGENT_MODE: str = "acting_subagent"
 # update_scratchpad).
 # Knowledge notes and memory marks they may write in their own name: the host
 # signs both with the child's focus. chronicle_write publishes only their drafts of
-# pages and parts, which the integrating mind accepts or rejects; a note, correction
+# tellings, pages and parts, which the integrating mind accepts or rejects; a note, correction
 # or decision is the mind's (tools/chronicle.py refuses them). The parent
 # integrates and is the sole committer. Extension / MCP tools are denied unless
 # explicitly granted per-child via TaskConstraint.external_tool_grants.
@@ -456,20 +456,52 @@ def requested_result_view(tool_args: Any) -> Optional[tuple[Optional[int], Optio
     return None
 
 
+class DuplicateToolArgument(ValueError):
+    """A tool argument has more than one value in the same object or parameter list."""
+
+    def __init__(self, field: str):
+        super().__init__("Repeated field in tool arguments; give each field once.")
+        self.field = field
+
+
+def unique_tool_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = {}
+    for field, value in pairs:
+        if field in fields:
+            raise DuplicateToolArgument(field)
+        fields[field] = value
+    return fields
+
+
+def load_unique_tool_json(raw: str) -> Any:
+    """Check names at each depth before a later value can replace a selection with defaults."""
+    import json
+
+    return json.loads(raw, object_pairs_hook=unique_tool_fields)
+
+
+def load_tool_call_arguments(raw: Any) -> dict[str, Any]:
+    """Read the outer call object. A list of pairs must never turn into a dict at dispatch."""
+    if raw == "" or (isinstance(raw, dict) and not raw):
+        return {}
+    args = load_unique_tool_json(raw) if isinstance(raw, str) else None
+    if not isinstance(args, dict):
+        raise ValueError("Expected one JSON object for tool arguments; use {} for no arguments.")
+    return args
+
+
 def mcp_gateway_arguments(value: Any) -> Optional[dict]:
     """The one reading of the ``arguments`` a ``call_mcp_tool`` envelope passes its MCP tool: an object, or ``None``.
 
     Omitted, ``null``, ``{}``, empty or blank text and the JSON text ``null`` are a call without arguments (``{}``);
-    an object, or JSON text of one, passes as given. Anything else passes no object and is never read as a call
+    an object, or JSON text of one with unique names, passes as given. Anything else is never read as a call
     without arguments, nor corrected: text that is not JSON, an array, a number, a boolean, or JSON text of one of
     those or of a further string."""
     if isinstance(value, str):
         if not value.strip():
             return {}
-        import json
-
         try:
-            value = json.loads(value)
+            value = load_unique_tool_json(value)
         except (ValueError, RecursionError):  # nesting past the decoder's depth is no JSON this call can pass
             return None
     if value is None:

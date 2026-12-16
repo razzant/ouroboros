@@ -1165,9 +1165,8 @@ def _loan(canonical, root):
 
 
 def test_a_selection_lends_its_source_drive_until_its_duty_is_discharged(stopped_wave, monkeypatch):  # noqa: F811
-    """Reading P's review lends nothing. S's explicit selection lends P's drive: settlement retains it at the first
-    gate and, under P's custody lock, inside Phase B, while S lives and after S ends until S's after-end duty is
-    discharged; then the drive retires, its spent loan goes with it, and a later S3 finds the source unavailable."""
+    """Reading P's review lends nothing; the live family keeps P's drive. An explicit selection adds a separate
+    loan: test its in-lock recheck after the family ends, then discharge it and read the refusal from S3."""
     import contextlib
 
     from ouroboros import config, store, task_custody
@@ -1182,19 +1181,13 @@ def test_a_selection_lends_its_source_drive_until_its_duty_is_discharged(stopped
     with _scope(a, SUCCESSOR):
         a.git._commit_reviewed(a.ctx, review_reference=ref)  # a $0 collection: no choice, no loan
     assert _loan(canonical, root) is None and source_lending_hold(canonical, root) == ""
+    live = lambda tid: tid == SUCCESSOR  # noqa: E731
+    assert task_custody.settle_child_drive(canonical, predecessor, root, live=live)["reason"] == "related_work_active"
 
     _detached_continuation(a, ref, offer, "run-2", successor_root)
     assert _loan(canonical, root)["duties"] and source_lending_hold(canonical, successor_root) == ""
-    live = lambda tid: tid == SUCCESSOR  # noqa: E731
     kept = task_custody.settle_child_drive(canonical, predecessor, root, live=live)
     assert kept == {"status": "retained", "reason": "review_custody_active", "published": 0} and root.is_dir()
-    calls, real = [], source_lending_hold
-    monkeypatch.setattr("ouroboros.review_state_custody.source_lending_hold",
-                        lambda c, d, forget=False: calls.append(forget) or (real(c, d, forget=True) if forget else ""))
-    kept_b = task_custody.settle_child_drive(canonical, predecessor, root, live=live, guard=lambda: contextlib.nullcontext(True))
-    monkeypatch.setattr("ouroboros.review_state_custody.source_lending_hold", real)
-    # The first gate, the recheck after Phase A's long work (both without the lock), then Phase B under it.
-    assert calls == [False, False, True] and kept_b["reason"] == "review_custody_active" and root.is_dir()
 
     # S ended and a live S2 (no selection of its own) lands the settled review: S's owed duty still holds the drive.
     # S's room is proven (Main), so its mark is placed and its duty discharged; an unproven room keeps it owed.
@@ -1209,6 +1202,16 @@ def test_a_selection_lends_its_source_drive_until_its_duty_is_discharged(stopped
             "disposition": "accepted", "rationale": "Landing settled continuation from retained predecessor drive."})
     assert _git(a.repo, "show", "HEAD:change.py") == "value = 2", landed
     assert task_custody.settle_child_drive(canonical, predecessor, root, live=lambda tid: tid == s2)["reason"] == "review_custody_active"
+    write_task_result(canonical, s2, "failed", chat_id=7)
+    live = lambda _tid: False  # noqa: E731 -- the verified family is now over; the loan still has a reader
+    calls = []
+    with monkeypatch.context() as scoped:
+        scoped.setattr("ouroboros.review_state_custody.source_lending_hold", lambda c, d, forget=False:
+                       calls.append(forget) or (source_lending_hold(c, d, forget=True) if forget else ""))
+        kept_b = task_custody.settle_child_drive(canonical, predecessor, root, live=live,
+                                               guard=lambda: contextlib.nullcontext(True))
+    # The two off-lock gates let the fixture reach the real in-lock loan check (it must still hold).
+    assert calls == [False, False, True] and kept_b["reason"] == "review_custody_active" and root.is_dir()
     assert replay_owed_late_reviews(canonical)["settled"] >= 1
     # The spent loan is deleted under P's lock before the move: a busy store keeps the drive and its loan for the next
     # pass (the retry), which deletes the loan and releases the drive.
@@ -1221,13 +1224,12 @@ def test_a_selection_lends_its_source_drive_until_its_duty_is_discharged(stopped
         return real_delete(txn, set_name, identity)
 
     monkeypatch.setattr(store.Txn, "delete_row", busy_delete)
-    refused = task_custody.settle_child_drive(canonical, predecessor, root, live=lambda tid: tid == s2)
+    refused = task_custody.settle_child_drive(canonical, predecessor, root, live=live)
     monkeypatch.setattr(store.Txn, "delete_row", real_delete)
     assert refused["reason"] == "store_busy" and refused_deletes and root.is_dir() and _loan(canonical, root), refused
-    removed = task_custody.settle_child_drive(canonical, predecessor, root, live=lambda tid: tid == s2)
+    removed = task_custody.settle_child_drive(canonical, predecessor, root, live=live)
     assert removed["status"] == "removed" and not root.exists() and _loan(canonical, root) is None, removed
 
-    write_task_result(canonical, s2, "failed", chat_id=7)
     s3 = "synthetic-successor-3"
     _successor(a, canonical, s2, s2_root, successor=s3)
     posts_now = len(a.engine.posts)
@@ -1238,7 +1240,7 @@ def test_a_selection_lends_its_source_drive_until_its_duty_is_discharged(stopped
 
 @pytest.mark.parametrize("winner", ["selection", "retirement"])
 def test_a_selection_and_its_source_drives_retirement_are_serialised(stopped_wave, monkeypatch, winner):  # noqa: F811
-    """The selection meets the retirement of its source drive in both orders. ``selection``: S selects after
+    """After the family hold ends, the seat choice meets retirement of its source in both orders. ``selection``: S selects after
     retirement's first gate and Phase A, as Phase B's guard is entered and before its custody locks (where a read
     taken before those locks let the drive go); the move then meets the loan and keeps the drive. ``retirement``: the
     drive is moved after S located its attempt and before the choice is recorded; the selection refuses at $0,
@@ -1254,7 +1256,12 @@ def test_a_selection_and_its_source_drives_retirement_are_serialised(stopped_wav
     canonical, predecessor, root, first = _start(a, "child")
     ref, [offer] = first["review_reference"], first["continuable_seats"]
     _successor(a, canonical, predecessor, root)
-    live, box, posts = (lambda tid: tid == SUCCESSOR), {"locked": []}, len(a.engine.posts)
+    assert task_custody.settle_child_drive(canonical, predecessor, root, live=lambda tid: tid == SUCCESSOR)[
+        "reason"] == "related_work_active"
+    # Work's family gate is independent of the after-end review loan. With the family
+    # closed, race the real retained seat selection against the source's move.
+    write_task_result(canonical, SUCCESSOR, "failed", chat_id=7)
+    live, box, posts = (lambda _tid: False), {"locked": []}, len(a.engine.posts)
     lock_file = canonical / "task_results" / f"{predecessor}.custody.lock"
     real_lend, real_hold = review_state_custody.lend_source_drive, review_state_custody.source_lending_hold
 
@@ -1432,7 +1439,7 @@ def test_receptive_wait_and_ack_across_verified_chain_without_preseeded_waiting(
                 detached_text, s_receipt = call_with_receipt(
                     lambda: a.git._commit_reviewed(a.ctx, review_reference=ref, continue_seats=[_choice(offers["second"])]))
             wait_s = a.ctx._left_review_wait
-            assert "Its reviewers are still running" in detached_text
+            assert "Review outcomes are pending" in detached_text
             assert [r["reason"] for r in a.ctx._review_detached_operations] == [review_pause.REVIEW_EVENT]
             assert s_receipt and s_receipt["outcomes"]
         finally:

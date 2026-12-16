@@ -11,6 +11,7 @@
 // PER FACET and outranks the aggregate: `daemonAnswered` is the one predicate, and the status line asks the facets
 // before it repeats any runtime claim. Pure helpers up top are node-tested without a DOM.
 
+import { writeText } from './kept_rows.js';
 import { bindAccountAction, paintAccountFamilies } from './harness_account_rows.js';
 import { capabilityMarkup, createAccountResourcesController, resourcePanelId, resourceReadGap,
     resourceSummary, targetFor } from './account_resources.js';
@@ -37,15 +38,22 @@ import {
     nextUpAccount,
     quotaConstraintFact,
     readsFor,
+    refusalOutdates,
 } from './claudexor_status_store.js';
 import { createRestartController } from './claudexor_restart.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { planLabel } from './harness_presentation.js';
 import { createLoginCardController, normalizeProfileName } from './harness_login_cards.js';
+import { fmt } from './i18n.js';
 import { refreshMaintenanceCatalogs } from './settings_catalog.js';
 import { createHarnessMaintenanceController, currentMissing, maintenanceOperationPending } from './harness_maintenance.js';
 import { formatRelativeAge } from './ui_helpers.js';
 import { absoluteTime, escapeHtmlAttr as escapeHtml } from './utils.js';
+
+// The entry point in use for these names: its tests import them from here. Each is
+// defined once, where its rule lives (the store owns the payload projections and the
+// family name, harness_profile_names.js the profile-name alphabet), and re-exported.
+export { accountName, accountRows, familyLabel, normalizeProfileName };
 
 // ---------------------------------------------------------------------------
 // Pure helpers.
@@ -86,6 +94,8 @@ export function verificationBadge(profile, { known = true } = {}) {
                 label: availability === 'unknown' ? 'Login status unknown' : 'Not verified',
             };
         }
+        // Google accepted the sign-in and refuses the account where it runs (#793): no sign-in changes that.
+        if (profile?.location_refusal) return { tone: 'warn', label: 'Signed in · Unavailable in this location' };
         if (verification) {
             return { tone: 'error', label: `Verification ${verification}` };
         }
@@ -115,7 +125,7 @@ export function humanizeResetAt(resetsAt, nowMs = Date.now()) {
 }
 
 export function quotaSummary(snapshots, harnessId, subjectId = '',
-                             { quotaRead = READ_OK, nowMs = Date.now(), absences = [] } = {}) {
+                             { quotaRead = READ_OK, nowMs = Date.now(), absences = [], account = null } = {}) {
     // The exhausted window is SHOWN with its reset time, never hidden (Q2-б):
     // hiding it would make the D28 fallback to API money unexplainable. What
     // CHANGED is only the wording — the owner asked for the limit text to be
@@ -222,7 +232,13 @@ export function quotaSummary(snapshots, harnessId, subjectId = '',
     // it as text only; it never chooses reason, tone, login action, or routing.
     const absenceDetail = reason && typeof absence?.detail === 'string'
         ? absence.detail.trim() : '';
-    const gap = [absenceLabel, absenceDetail].filter(Boolean).join(' · ');
+    // Beside Google's refusal of the `account` the line is for (#793), a failed refresh quoting the sentence its row
+    // already states keeps its label alone, and a sign-in rejection asked before that refusal (`refusalOutdates`)
+    // is no sign-in claim now: the gap alone, its words dated under the account's resources.
+    const said = String(account?.location_refusal || '');
+    const repeated = reason === 'refresh_failed' && Boolean(said) && absenceDetail === said;
+    const gap = refusalOutdates(account, absence) ? 'Usage unavailable'
+        : [absenceLabel, repeated ? '' : absenceDetail].filter(Boolean).join(' · ');
     if (!base && !note) {
         return {
             label: gap || 'Usage unavailable',
@@ -239,11 +255,6 @@ export function quotaSummary(snapshots, harnessId, subjectId = '',
     };
 }
 
-// The profile-id alphabet lives with the login card now (its own "name the
-// account" face applies the same validation the Add-account dialog does);
-// re-exported so this module keeps its established import path.
-export { normalizeProfileName };
-
 export async function promptProfileName({ dialogImpl = openConfirmDialog, family = '' } = {}) {
     // pywebview's WKWebView implements no window.prompt — it answers null
     // silently, so the old prompt()-based Add-account flow was a dead button on
@@ -254,10 +265,11 @@ export async function promptProfileName({ dialogImpl = openConfirmDialog, family
     // slug-legal survives of ("Работа") re-asks with the engine's contract
     // spelled out instead of offering an illegal all-separator id.
     let initialValue = '';
-    let body = `Name for the additional ${family || 'agent'} account (e.g. work, backup).`
+    let bodyParams = { family: family || fmt('agent') };
+    let body = 'Name for the additional {family} account (e.g. work, backup).'
         + ' Lowercase letters, digits, "-" and "_" — anything else becomes "-".';
     for (;;) {
-        const answer = await dialogImpl({ title: 'Add account', body, input: true, initialValue });
+        const answer = await dialogImpl({ title: 'Add account', body, bodyParams, input: true, initialValue });
         if (!answer?.confirmed) return '';
         const raw = String(answer.value || '').trim();
         const normalized = normalizeProfileName(raw);
@@ -268,14 +280,16 @@ export async function promptProfileName({ dialogImpl = openConfirmDialog, family
             // all): re-ask with the contract spelled out instead of
             // abandoning the add or submitting a name the engine refuses.
             initialValue = '';
-            body = `"${raw}" cannot become an account name. `
+            bodyParams = { raw };
+            body = '"{raw}" cannot become an account name. '
                 + 'Enter a name that starts with a lowercase letter or digit — '
                 + 'letters, digits, "-" and "_", at most 64 characters.';
             continue;
         }
         if (normalized === raw) return normalized;
         initialValue = normalized;
-        body = `"${raw}" will be saved as "${normalized}" — edit the name or continue.`;
+        bodyParams = { raw, normalized };
+        body = '"{raw}" will be saved as "{normalized}" — edit the name or continue.';
     }
 }
 
@@ -544,16 +558,6 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
 // so Connect asks for a name. Presentation only; the flow stays harness-agnostic.
 export const BOOTSTRAP_HARNESSES = ['codex', 'claude', 'cursor', 'agy'];
 
-// The display name comes from the store, which owns the payload it reads and is
-// imported by BOTH this tab and the onboarding wizard. Re-exported so this
-// module keeps its established import path.
-export { familyLabel };
-
-// Re-exported so the accounts surface keeps ONE import path for the payload
-// projection it renders (the definition lives with the store that owns the
-// payload).
-export { accountRows };
-
 export function bareRowStatusText(accountsRead, { accountsUnsupported = false } = {}) {
     // The verdict for a family with NO row. "no account connected" is a claim
     // about the ACCOUNT STORE, and it may only be made once that store was
@@ -607,7 +611,11 @@ export function familyStatus(rows, { accountsRead = READ_OK, accountsUnsupported
     // unknown verification must not hide the stronger fact that every account
     // has been excluded from rotation.
     const allDisabled = rows.every((row) => row.enabled === false);
-    const live = rows.filter((row) => String(row?.status?.verification || '') === 'passed').length;
+    // Google refuses an account where it runs (#793) only after accepting its
+    // sign-in: it counts as signed in, and in rotation it warns.
+    const live = rows.filter((row) => row.location_refusal
+        || String(row?.status?.verification || '') === 'passed').length;
+    const away = rows.filter((row) => row.location_refusal && row.enabled !== false).length;
     if (allDisabled && !live) {
         return verdict('muted', `${rows.length} account${rows.length === 1 ? '' : 's'} · all disabled`);
     }
@@ -618,7 +626,9 @@ export function familyStatus(rows, { accountsRead = READ_OK, accountsUnsupported
     }
     const label = live < rows.length ? `${live} of ${rows.length} signed in`
         : live === 1 ? 'Signed in' : `${live} accounts signed in`;
-    return verdict(allDisabled ? 'muted' : 'ok', `${label}${allDisabled ? ' · all disabled' : ''}`);
+    const where = away ? ` · ${away} unavailable in this location` : '';
+    const tone = allDisabled ? 'muted' : away ? 'warn' : 'ok';
+    return verdict(tone, `${label}${where}${allDisabled ? ' · all disabled' : ''}`);
 }
 
 export function nextUpBadge(payload, harness, { accountsRead = READ_OK } = {}) {
@@ -641,20 +651,16 @@ export function nextUpBadge(payload, harness, { accountsRead = READ_OK } = {}) {
     return 'Next up: unknown';
 }
 
-// Re-exported on the same rule as `accountRows`: one import path for the row
-// projection this surface renders, one definition in the store that owns the
-// payload — the account pin selects name their options through it too.
-export { accountName };
-
 /** Line 2 as facts, each whole on its line: the window (in the warning's hue when it is spent), the plan in the
- *  owner's words, who it is, when it was last checked. Order is the owner's. */
+ *  owner's words, who it is, when it was last checked. Order is the owner's. Google's refusal of the account where
+ *  it runs (#793) leads, in its own words, as a statement that may take lines of its own. */
 export function accountMetaParts(row, payload, { quotaRead = READ_OK, nowMs = Date.now(), action = {} } = {}) {
-    const parts = [];
+    const parts = [{ text: row.location_refusal, statement: true }];
     // The one user-settable routing fact, stated where the rotation claim lives.
     if (row.enabled === false) parts.push({ text: 'Out of rotation' });
     const resources = resourceSummary(row, payload, { known: quotaRead === READ_OK, action });
     const quota = quotaSummary(payload?.quota || [], row.harness, row.profile_id,
-        { quotaRead, nowMs, absences: payload?.quota_absences || [] });
+        { quotaRead, nowMs, absences: payload?.quota_absences || [], account: row });
     if (resourceReadGap(action)) parts.push({ text: resources });
     else parts.push({ text: quota.label, tone: quota.exhausted ? 'warn' : '' }, { text: resources });
     const identity = row.identity || {};
@@ -733,7 +739,8 @@ export function rowActionLabel(row, payload) {
     // that work happens first whatever the row wants. Otherwise the row says
     // what it is really offering: an account that HAS a session signs in again,
     // one that does not simply signs in. ("Connect" belongs to a family with no
-    // account yet, where it is the first step rather than a repeat.)
+    // account yet, where it is the first step rather than a repeat.) Naming the
+    // offer is not making it: `rowHtml` withholds sign-in where it changes nothing.
     return rowLoginAction(row, payload).label;
 }
 
@@ -776,11 +783,6 @@ function joinSubjects(names) {
 
 const TONE_RANK = { ok: 0, muted: 0, warn: 1, error: 2 };
 
-// A note whose only content is "we did not check" yields to a service line that
-// EXPLAINS why nothing was read. A warn/error note reports a real read failure
-// and keeps its place, because the service line cannot know which read died.
-const GENERIC_FACET_NOTE_YIELDS = new Set(['muted']);
-
 function faultOutranksReassurance(service, note) {
     // A MUTED note is a reassurance: "nothing below is missing or wrong". It
     // may not be the last word while the service line has a FAULT to report.
@@ -799,10 +801,7 @@ function faultOutranksReassurance(service, note) {
     // The generic note explains nothing the service line does not; it is the
     // FALLBACK for when the service line has nothing concrete to say.
     if (!note) return service;
-    const serviceSpeaksFirst = Boolean(service) && (
-        service.tone === 'error' || service.tone === 'warn' || service.explainsUnread === true
-    );
-    if (GENERIC_FACET_NOTE_YIELDS.has(note.tone) && serviceSpeaksFirst) {
+    if (note.tone === 'muted' && (service?.tone === 'error' || service?.tone === 'warn' || service?.explainsUnread === true)) {
         return { tone: service.tone, text: service.text, ...(service.version ? { version: service.version } : {}) };
     }
     // A failed facet owns its diagnosis, not the separate lower-pin warning.
@@ -1014,9 +1013,8 @@ export function renderAgentsServiceBanner() {
 function paintServiceDiagnostics(line) {
     const version = document.getElementById('agents-service-version');
     if (version) {
-        const text = line.version || '';
-        if (version.textContent !== text) version.textContent = text;
-        version.hidden = !text;
+        writeText(version, line.version || '');
+        version.hidden = !line.version;
     }
     const toggle = document.getElementById('agents-service-diagnostics-toggle');
     const list = document.getElementById('agents-service-diagnostics');
@@ -1034,8 +1032,7 @@ function paintServiceDiagnostics(line) {
             term.textContent = label;
             row.append(term, document.createElement('dd'));
         }
-        const dd = row.lastElementChild;
-        if (dd.textContent !== value) dd.textContent = value;
+        writeText(row.lastElementChild, value);
         if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
     });
     list.hidden = !facts.length || toggle.getAttribute('aria-expanded') !== 'true';
@@ -1068,7 +1065,7 @@ export function accountRowFacts(row, payload,
         badge: verificationBadge(row, { known: accountsRead === READ_OK }),
         quota: quotaSummary(payload?.quota || [], row.harness, row.profile_id,
             { quotaRead: resourceReadGap(action) ? READ_FAILED : quotaRead,
-              nowMs, absences: payload?.quota_absences || [] }),
+              nowMs, absences: payload?.quota_absences || [], account: row }),
         name: accountName(row), meta: metaParts.map((part) => part.text).join(' · '), metaParts,
     };
 }
@@ -1091,7 +1088,9 @@ function rowHtml(row, payload, facets = {}) {
     const rare = String(row?.status?.verification || '') === 'passed';
     // The engine cannot install a program a current read finds absent: the family promises no new
     // sign-in (§7); Check status, the toggle, Remove and a job already running keep their controls.
-    const withheld = Boolean(facets.missing) && !facets.missing.installable && !loginAction.refresh;
+    // Nor does a sign-in change Google's refusal of an account where it runs (#793), even last known.
+    const withheld = (Boolean(facets.missing) && !facets.missing.installable && !loginAction.refresh)
+        || Boolean(row.location_refusal);
     const login = withheld ? '' : `<button type="button" class="btn btn-default btn-sm" data-login-command="${loginAction.refresh ? 'refresh' : 'login'}" data-harness-login${rare ? ' data-rare' : ''}>${escapeHtml(loginAction.label)}</button>`;
     return `
         <div class="ui-row harness-account-row${quota.exhausted ? ' harness-exhausted' : ''}" data-harness="${escapeHtml(row.harness)}" data-profile="${escapeHtml(row.profile_id)}" data-kind="${escapeHtml(row.kind)}"${on && badge.tone === 'error' ? ' data-tone="warn"' : ''}>
@@ -1100,7 +1099,7 @@ function rowHtml(row, payload, facets = {}) {
                 <strong>${escapeHtml(name)}</strong>
                 ${badge.tone === 'ok' ? '' : `<span class="ui-status" data-tone="${badge.tone}">${escapeHtml(badge.label)}</span>`}
             </div>
-            <div class="harness-account-meta muted">${metaParts.map((part) => `<span class="meta-fact"${part.tone ? ` data-tone="${part.tone}"` : ''}>${escapeHtml(part.text)}</span>`).join('')}${capabilityMarkup(row, payload)}</div>
+            <div class="harness-account-meta muted">${metaParts.map((part) => `<span class="meta-fact"${part.tone ? ` data-tone="${part.tone}"` : ''}${part.statement ? ' data-statement' : ''}>${escapeHtml(part.text)}</span>`).join('')}${capabilityMarkup(row, payload)}</div>
             <div class="harness-account-actions">
                 <label class="ui-switch"><input type="checkbox" role="switch" data-harness-toggle data-enabled="${on ? '1' : '0'}" aria-checked="${on}" aria-label="${escapeHtml(`Use ${name} in rotation`)}"${on ? ' checked' : ''}${pending?.busy ? ' disabled aria-busy="true"' : ''}><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>
                 <button type="button" class="settings-disclosure ui-hit-area" data-resources aria-expanded="false" aria-controls="${escapeHtml(resourcePanelId(row))}">More${DISCLOSURE_CARET}</button>
@@ -1150,7 +1149,7 @@ function paintServiceBanner() {
         wakeBusy: state.wakeBusy,
         programProblem: state.maintenance?.inspectionProblem,
     });
-    banner.textContent = line.text;
+    writeText(banner, line.text);
     banner.dataset.tone = line.tone;
     paintServiceDiagnostics(line);
 }
@@ -1191,9 +1190,9 @@ function paintRows(host, control) {
     const refreshEl = document.getElementById('btn-harness-refresh');
     if (refreshEl) {
         const resourceBusy = state.store.resourceAction?.(null).busy;
-        refreshEl.textContent = state.wakeBusy
+        writeText(refreshEl, state.wakeBusy
             ? 'Starting the agent daemon…'
-            : resourceBusy ? 'Refreshing…' : refreshActionLabel(state.store.snapshot);
+            : resourceBusy ? 'Refreshing…' : refreshActionLabel(state.store.snapshot));
         refreshEl.disabled = Boolean(state.wakeBusy || resourceBusy);
     }
     state.restart?.paint(document.getElementById('btn-claudexor-restart'), state.store.snapshot, state.wakeBusy);
@@ -1202,7 +1201,7 @@ function paintRows(host, control) {
     if (errorBox) {
         const text = state.removeError || state.removeNotice || state.restart?.note?.text || '';
         errorBox.hidden = !text;
-        errorBox.textContent = text;
+        writeText(errorBox, text);
         errorBox.dataset.tone = state.removeError ? 'error' : state.removeNotice ? 'warn' : state.restart?.note?.tone || 'warn';
     }
     const payload = state.store.snapshot || {};
@@ -1210,8 +1209,8 @@ function paintRows(host, control) {
     if (marksNote) {
         const failedAt = capabilityMarksReadFailedAt(payload);
         marksNote.hidden = !failedAt;
-        marksNote.textContent = failedAt
-            ? `Temporary model marks could not be read \u00b7 checked ${formatRelativeAge(Date.parse(failedAt), 'just now')}` : '';
+        writeText(marksNote, failedAt
+            ? `Temporary model marks could not be read \u00b7 checked ${formatRelativeAge(Date.parse(failedAt), 'just now')}` : '');
     }
     const accountsRead = state.store.facet(FACET_ACCOUNTS);
     const quotaRead = state.store.facet(FACET_QUOTA);
@@ -1396,10 +1395,10 @@ function ensureLoginCard() {
             return (paintedHost = host);
         },
         store: state.store,
-        // The Settings face is the FULL card: paste-code entry, engine detail,
-        // the collapsed Advanced terminal fallback, Close.
+        // The Settings face is the FULL card: paste-code entry, engine detail, the collapsed Advanced terminal fallback, Close.
         mode: 'full',
         preservePlace: preservePage,
+        reveal: () => state.resources?.command(),
         // The sign-in installs a program read as absent first, and each answer reads that program again;
         // the open sign-in stays as it is. A program the engine cannot install withholds the sign-in
         // outright — the rows' own decision, asked at every start and submit, a name face included.
@@ -1408,8 +1407,8 @@ function ensureLoginCard() {
             const missing = programMissing(harness);
             const name = providerName(harness);
             // An unresolved install is followed through ITS receipt, not a new sign-in that installs again: the sentence names that state, never an installer this page cannot currently see.
-            if (missing?.pending) return `An installation for ${name} is unresolved. Check its result in the program row above.`;
-            return missing && !missing.installable ? `${name} is not installed where Claudexor runs and cannot be installed here.` : '';
+            if (missing?.pending) return fmt('An installation for {family} is unresolved. Check its result in the program row above.', { family: name });
+            return missing && !missing.installable ? fmt('{family} is not installed where Claudexor runs and cannot be installed here.', { family: name }) : '';
         },
         onAnswer: (harness) => {
             const view = state.maintenance?.view(harness);  // not read installed now: the sign-in may have installed it
@@ -1427,15 +1426,9 @@ function ensureLoginCard() {
  */
 export async function startLogin(harness, profile, { add = false } = {}) {
     if (!harness || !state.initialized) return;
-    // The command shows its card, or the open sign-in that would not yield, where the owner can act on it — or the
-    // card's refusal (§7), decided by the card at every start. The create's answer and every poll after it are
-    // ordinary repaints (DESIGN §10).
-    const show = state.resources?.command();
+    // One press-time reveal for the opening card or the first later answer if the opening could not be shown.
     const card = ensureLoginCard();
-    await (add ? card.addAccount : card.start)(harness, profile, '', paint => {
-        paint();
-        show?.(loginHost(card.active?.harness));
-    });
+    await (add ? card.addAccount : card.start)(harness, profile, '', state.resources?.command());
 }
 
 /** A list head's press (settings_accounts.js) on this family's page: `install` is the program row's Install (it stays an
@@ -1507,6 +1500,9 @@ async function _init(store, restartDeps, page) {
     state.maintenance = createHarnessMaintenanceController({
         host: () => document.getElementById('harness-accounts-groups'),
         onInventory: renderRows,
+        // A local request or receipt can change retry eligibility without a new inventory. Paint only the card:
+        // renderRows calls maintenance.render(), which itself notifies onChange.
+        onChange: () => { if (state.loginCard?.active) state.loginCard.render(); },
         preservePlace: preservePage,
         onInspectionProblem: () => preservePage(paintServiceBanner),
         onSettled: refreshMaintenanceCatalogs,

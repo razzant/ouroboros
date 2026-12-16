@@ -12,7 +12,7 @@ import copy
 import pathlib
 import queue
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 from ouroboros import held_note_relay, task_pacing
 from ouroboros.context import build_incoming_user_content
@@ -420,7 +420,7 @@ def _drain_incoming_messages(
                 origin={**_arrival(held, entry.get("ts"), held=True), "client_message_id": entry.get("client_message_id"),
                         "source_task_id": living.get("source_task_id"), "quiz_id": living.get("quiz_id"),
                         "mail_kind": mailbox_mail_kind(entry, living, source=source), **copy_fields(entry)},
-                reply_to=target or (None if held else accepted_work_card(entry.get("reply_reference"))) or None,  # no row: its card
+                reply_to=target or accepted_work_card(held.get("reply_to") if held else entry.get("reply_reference")) or None,
                 attachments=living.get("attachments") or (((held or {}).get("attachments")
                             or delivery_manifest_refs(entry.get("attachment_manifest"))) if fact else None),
             )
@@ -593,8 +593,10 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
     of an applied fold counts what left (tool turns, calls, other rows) and stayed, and samples the removed turns
     (``fold_facts_view``), whose lists the stored receipt carries; unstored, the row carries those lists itself."""
     from ouroboros.context_budget import ContextReclaimRequest, authored_view_fields
-    from ouroboros.context_compaction import compact_tool_history_llm, context_reclaim_transcript_sha256
+    from ouroboros.context_compaction import context_reclaim_transcript_sha256
+    from ouroboros.review_history import complete_reads, read_refusal
     from ouroboros.tool_policy import remember_nano_selection, request_tool_schema_selection, select_tool_schemas
+    from ouroboros.tools import compact_context as compact
     from ouroboros.tools.tool_discovery import restore_text_schema_source
 
     tool_ctx = ctx.tools._ctx
@@ -628,7 +630,7 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
             getattr(tool_ctx, "context_fit_plan", None), candidate, selected,
             mode, getattr(tool_ctx, "active_effort", "medium"), str(ctx.round_idx),
             usage=getattr(tool_ctx, "_accumulated_usage", None))
-    memory_plan, memory_price = None, None
+    memory_plan, memory_price, plain_fit = None, None, fit_candidate  # plain_fit: in the memory form now held
     addresses = proposal.get("view_address") or ()
     if addresses:
         from ouroboros import memory_floor, section_floor
@@ -645,8 +647,7 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
             return messages
         memory_price = {"view_address": list(addresses), "re_read_input_tokens_estimate": memory_floor.view_tokens(json.dumps(
             messages, ensure_ascii=False)), "basis": "system prefix changes; later cached input may be re-read"}
-        original_fit = fit_candidate
-        fit_candidate = lambda candidate, selected: original_fit(memory_plan.reproject_transcript(candidate, mode), selected)
+        fit_candidate = lambda candidate, selected: plain_fit(memory_plan.reproject_transcript(candidate, mode), selected)
     if pending is None:
         # Schema-only enablement uses the same candidate fit/publication. It
         # does not fabricate an authored note or rewrite existing history.
@@ -670,14 +671,13 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
             measurement_basis="cold_estimate", measurement_density=1.0, reclaim_goal_tokens=0,
             **authored_view_fields(proposal),
         )
-        candidate, result = compact_tool_history_llm(
+        candidate, receipt = compact.materialize_authored_view(
             messages, request=request, observed_messages=observed["messages"],
             observed_tool_schemas=observed["tool_schemas"], tool_schemas=schemas,
             fit_candidate=fit_candidate, drive_root=ctx.drive_root or pathlib.Path(ctx.drive_logs).parent,
             task_id=ctx.task_id, trace_refs_by_tool_call_id=reclaim_trace_refs(tool_ctx),
             exposed_units=observed.get("exposed_units"), written_at=proposal.get("written_at"),
         )
-        receipt = asdict(result)
         from ouroboros.context_source_view import fold_note_position, retire_host_rows_after_fold
         candidate = retire_host_rows_after_fold(candidate, receipt, observed_messages=observed["messages"],
                                                 keep_unit_ids=request.keep_unit_ids)
@@ -685,49 +685,51 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
             from ouroboros.review_history_view import retain_transfer_only_checkpoint
             try:
                 receipt = retain_transfer_only_checkpoint(tool_ctx, observed["messages"], receipt)
-            except (OSError, ValueError, TypeError, KeyError) as exc:
-                receipt.update(status="selection_failed", review_selection_error=str(exc))
+            except compact.SELECTION_FAILURES as exc:
+                receipt = compact.selection_failure(receipt, exc)
         if receipt["status"] == "applied" and receipt.get("selection_fingerprint"):
             # Only an authored selection changes review presentation. Restoring
             # source rows leaves the existing selected account and indexes intact.
             from ouroboros.review_history_view import prepare_review_view, refresh_compacted_review_context
             try:
-                review_pointer, review_capsule, review_transfers, expected_selection = prepare_review_view(
-                    tool_ctx, candidate, receipt, proposal.get("review_transfers") or [], proposal.get("review_notes") or [])
-                # The mind's own review selection (review_notes/transfers) replaces the index in place; an ordinary
-                # fold changes no index before its note.
-                floor = None if proposal.get("review_notes") or proposal.get("review_transfers") else fold_note_position(
-                    candidate, receipt)
-                candidate = refresh_compacted_review_context(tool_ctx, candidate, floor=floor, **(
-                    {"selection": review_pointer} if review_pointer else {}))
-            except (OSError, ValueError, TypeError, KeyError) as exc:
-                receipt.update(status="selection_failed", review_selection_error=f"{type(exc).__name__}: {exc}")
-                candidate = messages
-                ctx.emit_progress("Context view kept unchanged: review source/selection custody could not be retained.")
+                with complete_reads():  # the selection and its projection, from reads no refusal cut short
+                    review_pointer, review_capsule, review_transfers, expected_selection = prepare_review_view(
+                        tool_ctx, candidate, receipt, proposal.get("review_transfers") or [], proposal.get("review_notes") or [])
+                    # The mind's own review selection (review_notes/transfers) replaces the index in place; an ordinary
+                    # fold changes no index before its note.
+                    floor = None if proposal.get("review_notes") or proposal.get("review_transfers") else fold_note_position(
+                        candidate, receipt)
+                    candidate = refresh_compacted_review_context(tool_ctx, candidate, floor=floor, **(
+                        {"selection": review_pointer} if review_pointer else {}))
+            except compact.SELECTION_FAILURES as exc:
+                receipt = compact.selection_failure(receipt, exc)
     if memory_plan is not None and receipt["status"] in ("applied", "no_op"):
         from ouroboros.memory_floor import owner_note_capsule
         try:
-            note = owner_note_capsule(memory_plan, addresses, proposal.get("working_note", ""), request,
-                drive_root=ctx.drive_root or pathlib.Path(ctx.drive_logs).parent, task_id=ctx.task_id, mode=mode,
-                written_at=proposal.get("written_at"))
+            with complete_reads():
+                note = owner_note_capsule(memory_plan, addresses, proposal.get("working_note", ""), request,
+                    drive_root=ctx.drive_root or pathlib.Path(ctx.drive_logs).parent, task_id=ctx.task_id, mode=mode,
+                    written_at=proposal.get("written_at"))
             candidate = memory_plan.reproject_transcript(candidate, mode) + ([note] if note else [])
             receipt.update(status="applied", memory_view=memory_price)
-        except ValueError as exc:
-            candidate, receipt = messages, {"status": "selection_failed", "reason": str(exc)}
+        except compact.SELECTION_FAILURES as exc:
+            refusal = read_refusal(exc)
+            if refusal is None and not isinstance(exc, ValueError):
+                raise
+            receipt = (compact.selection_failure(receipt, exc) if refusal is not None else
+                       {"status": "selection_failed", "reason": str(exc)})
     # A manifest row a call carries stays true; a text turn names its tools in the connections map.
     if receipt["status"] == "applied" and any(row.get('_host_context_kind') == 'tool_manifest' for row in candidate):
         from ouroboros.tools.tool_discovery import update_resident_notice
         candidate = copy.deepcopy(candidate)
         update_resident_notice(ctx.tools, schemas, candidate)
     if pending is not None:  # an applied view's facts, kept with the receipt they appear in
-        from ouroboros.tools.compact_context import fold_receipt_facts
-        receipt.update(fold_receipt_facts(proposal["observed"]["messages"], candidate, receipt))
+        receipt.update(compact.fold_receipt_facts(proposal["observed"]["messages"], candidate, receipt))
     receipt_source, retained_receipt = None, None
-    if receipt["status"] != "no_op":
+    if receipt["status"] not in ("no_op", "selection_failed"):  # a failed fold's row: ``kept_view``
         from ouroboros.artifacts import store_actor_source_bytes
         import hashlib
-        from ouroboros.tools.compact_context import receipt_head
-        head = receipt_head(receipt, proposal["observed"]["messages"] if pending is not None else None, candidate)
+        head = compact.receipt_head(receipt, proposal["observed"]["messages"] if pending is not None else None, candidate)
 
         raw = json.dumps({"stage": "candidate_materialization", "published": False,
                           "receipt": receipt}, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -749,20 +751,17 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
                               source, task_id=ctx.task_id)
                 retained_receipt = copy.deepcopy(receipt)
                 receipt_source = {**source, "task_id": ctx.task_id}
-            except (OSError, ValueError) as exc:
-                # Local model receipt remains valid; the event keeps all structures. The raise does not tell a
-                # temporary failure from a lasting one (an owed walk raises OSError, an unavailable source a
-                # ValueError, each for both), so the view names the error itself.
-                notice["receipt_retention_error"] = f"{type(exc).__name__}: {exc}"
+            except compact.RECEIPT_RETENTION_FAILURES as exc:
+                # The local receipt remains valid; the event keeps all structures.
+                notice["receipt_retention_error"] = compact.receipt_retention_error(exc)
         except (OSError, ValueError):
             notice = {**head, "receipt_source": "unavailable"}
         if memory_price:
             notice["memory_view"] = memory_price
         if receipt["status"] == "applied":  # what the fold freed and kept; the next request's count measures its re-read
-            from ouroboros.tools.compact_context import fold_facts_view, residue_by_kind
             observed = proposal["observed"]["messages"] if pending is not None else None  # what the fold counted
-            facts = fold_facts_view(receipt, observed, stored=notice["receipt_source"] != "unavailable")  # else inline
-            notice.update(reclaimed_tokens=receipt.get("reclaimed_tokens"), residue=residue_by_kind(candidate),
+            facts = compact.fold_facts_view(receipt, observed, stored=notice["receipt_source"] != "unavailable")  # else inline
+            notice.update(reclaimed_tokens=receipt.get("reclaimed_tokens"), residue=compact.residue_by_kind(candidate),
                           resulting_input_tokens=(receipt.get("fit") or {}).get("estimated_input_tokens"),
                           basis="host estimates", **{key: value for key, value in facts.items() if value})
         exceptions = receipt.get("request_exceptions") or []
@@ -770,8 +769,7 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
             notice["inherited_selections_unapplied"] = receipt["inherited_selections_unapplied"]
         if exceptions:
             notice["request_exceptions"] = exceptions
-        from ouroboros.tools.compact_context import receipt_row
-        with_receipt = [*candidate, receipt_row(notice)]
+        with_receipt = [*candidate, compact.receipt_row(notice)]
         try:
             final_fit = fit_candidate(copy.deepcopy(with_receipt), copy.deepcopy(schemas))
             for detail in ("sample", "request_exceptions", "bodies_removed", "notes_kept"):
@@ -780,7 +778,7 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
                 notice[f"{detail}_omitted"] = len(notice.pop(detail))  # an inline list (no address); notes stay in view
                 if detail == "bodies_removed":
                     notice.pop("restore_checkpoint", None)
-                with_receipt = [*candidate, receipt_row(notice)]
+                with_receipt = [*candidate, compact.receipt_row(notice)]
                 final_fit = fit_candidate(copy.deepcopy(with_receipt), copy.deepcopy(schemas))
         except Exception as exc:
             final_fit = {"accepted": False, "reason": type(exc).__name__}
@@ -797,10 +795,11 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
             publish_review_history_view(tool_ctx, review_capsule, receipt, transfers=review_transfers,
                                         pointer=review_pointer, expected_selection=expected_selection)
             receipt["selected_review_history_view"] = review_pointer
-        except (OSError, ValueError, TypeError, KeyError) as exc:
-            receipt.update(status="selection_failed", review_selection_error=f"{type(exc).__name__}: {exc}")
-            candidate = messages
-            ctx.emit_progress("Context view kept unchanged: the review selection was not durably published.")
+        except compact.SELECTION_FAILURES as exc:
+            receipt = compact.selection_failure(receipt, exc, publishing=True)
+    if receipt["status"] == "selection_failed":  # the earlier view, its arrivals and why, as the next request goes
+        candidate = compact.kept_view(messages, receipt, lambda rows: plain_fit(rows, copy.deepcopy(current_tools)))
+        ctx.emit_progress("Context view kept unchanged: this fold could not be applied.")
     if receipt["status"] == "applied":
         if memory_plan is not None:
             tool_ctx.context_fit_plan = tool_ctx._authored_memory_plan = memory_plan

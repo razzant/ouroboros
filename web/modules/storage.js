@@ -15,7 +15,7 @@ import { openConfirmDialog } from './confirm_dialog.js';
 import { fmt } from './i18n.js';
 import { showToast } from './toast.js';
 import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
-import { DOTS, durationLabel, formatBytes, isSize, largestPartsHtml, number, plural, signedBytes as signed, whenLabel } from './storage_format.js';
+import { DOTS, durationLabel, formatBytes, freePhaseWords, freeStopResult, isSize, largestPartsHtml, number, plural, signedBytes as signed, whenLabel } from './storage_format.js';
 import { DELETED_ROWS, deletedProjectsHtml } from './storage_deleted.js';
 import { removerLine } from './storage_removers.js';
 import { mountTabSettings, setDashboardAnswerText } from './dashboard.js';
@@ -251,11 +251,9 @@ export function announceSentence(response, { readFailed = false, now = new Date(
         else parts.push(fmt('Not counted yet.'));
         const free = freeOf(response);
         const state = trayState(free, tray?.dismissed);
-        parts.push(...attemptSentences(tray, free.state === 'measuring'));  // what happened to the owner's attempt, before the phase it stands beside
-        if (state === 'listing') parts.push(fmt('Checking for files to remove. Nothing is removed.'));
-        else if (free.state === 'measuring') parts.push(fmt('Counting sizes. Nothing is removed.'));
+        parts.push(...attemptSentences(tray, free.state === 'measuring'), freeStopResult(free));
+        if (['listing', 'measuring', 'running'].includes(free.state)) parts.push(freePhaseWords(free));
         else if (state === 'ready' && free.pool?.count > 0) parts.push(fmt('{items} ready to remove.', { items: plural(free.pool.count, '{n} item', '{count} items') }));
-        else if (state === 'running') parts.push(fmt('Removing. You can leave this tab.'));
         else if (state === 'done') {
             const { problems, spoken } = resultSentences(free);
             parts.push(...problems, spoken);

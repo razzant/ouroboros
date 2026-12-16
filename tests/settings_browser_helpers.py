@@ -13,9 +13,32 @@ skill sources) keep their old addresses: the opener shows them in ``#page-skills
 section is shown."""
 from __future__ import annotations
 
+from urllib.parse import urlparse
+
 SETTINGS = "#page-settings"
 HOME = f"{SETTINGS} [data-settings-home]"
 EXTENSIONS = "#page-skills"
+
+# An install in a left-to-right and in a right-to-left language: the fields the page reads of the gateway's answer
+# (gateway/ui_i18n.py memory_payload), a profile and no words of its own, so labels stay English and only the
+# direction differs.
+LANGUAGES = {direction: {"language": tag, "chosen": True, "english": False, "revision": 1, "entries": {},
+                         "profile": {"label": label, "instruction": "", "direction": direction, "lexicon_chars": 0}}
+             for direction, tag, label in (("ltr", "es", "Español"), ("rtl", "ar", "العربية"))}
+
+
+def install_language(page, language):
+    """Before the page opens: every GET /api/ui/i18n answers `language`, the boot's and the one after each socket open
+    (app.js refreshDictionary), so no later read takes the direction back. A page route answers before the fixture's
+    catch-all."""
+    page.route(lambda url: urlparse(url).path == "/api/ui/i18n", lambda route: route.fulfill(json=language))
+    page.route("**/api/ui/i18n/missing", lambda route: route.fulfill(json={"ok": True}))
+
+
+def wait_language(page, language):
+    """`language` is applied (i18n.js applyPayload): <html lang> is its tag, `dir` its profile's."""
+    page.wait_for_function("([lang, dir]) => document.documentElement.lang === lang && document.documentElement.dir === dir",
+                           arg=[language["language"], "rtl" if language["profile"]["direction"] == "rtl" else ""])
 
 
 def in_extensions(path: str) -> bool:

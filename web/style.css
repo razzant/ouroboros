@@ -1160,8 +1160,12 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .chat-question-nav-arrow.down { transform: rotate(180deg); }
 .chat-toolbar-row[data-owner-solo] .chat-question-nav { display: none; }
 @container composer (max-width: 460px) {
-    .chat-question-nav { padding: 0 10px; gap: 4px; }
+    .chat-question-nav { padding-inline: var(--space-2); gap: var(--space-1); }
     .chat-question-nav-word, .chat-question-nav-arrow { display: none; }
+}
+@media (pointer: coarse) {
+    .chat-question-nav { min-width: var(--touch-target-min); }
+    .chat-question-nav.ui-hit-area::after { inset-inline: 0; }
 }
 /* A quiz card's head ends, while it takes an answer, with one quiet × that closes it, as tall as the head's row; a
    finger's target is the shared `.ui-hit-area`. */
@@ -1275,6 +1279,18 @@ html[data-layout="stack"] .resize-handle { display: none; }
     position: relative;
 }
 .page.active { display: flex; }
+/* Widgets hidden with a frame in it (one the owner keeps running, `retain`) keeps its box, unseen and skipped: WebKit
+   draws a frame that was made, or whose zoom or theme changed, while it had no box with the zoom applied twice once it
+   is shown again. Where content-visibility is unknown it hides as any other page. */
+@supports (content-visibility: hidden) {
+    #content > #page-widgets:not(.active):not([data-leaving]):has(iframe.widgets-frame) {
+        display: flex;
+        position: absolute;
+        inset: 0;
+        visibility: hidden;
+        content-visibility: hidden;
+    }
+}
 
 /* The room is plain (DESIGN.md design bible): no wash, glow or texture behind the page. */
 .app-page-glass {
@@ -2550,11 +2566,8 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
     flex: 0 0 calc(var(--chat-input-reserve, 108px) - 8px);
 }
 
-/* Quiet transcript navigation: ↓ latest is the last control of the composer's capsule line, at the chrome height, in
-   room the line always keeps at its end (an end pad of the button and the line's gap), so it can never wrap to a line of
-   its own or push a capsule, and the capsules never reach under it while it is hidden. It arrives and leaves by
-   opacity alone on the system's fade. Where the line folds (a phone) or is narrow (a Project panel under 460 px) it
-   stands above the composer's end. */
+/* Quiet transcript navigation: ↓ latest sits in an end pad on the capsule line, or floats above the narrow line.
+   Its place does not depend on visibility; it arrives and leaves by opacity alone. */
 .chat-scroll-bottom-btn {
     position: absolute;
     inset-inline-end: var(--space-2);
@@ -2583,7 +2596,7 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
 }
 .chat-toolbar-row:has(> .chat-scroll-bottom-btn) {
     position: relative;
-    padding-inline-end: calc(var(--space-2) + var(--control-h-float) + var(--composer-row-gap));
+    padding-inline-end: calc(var(--composer-row-inset) + var(--control-h-float) + var(--composer-row-gap));
 }
 /* In the pad, centred on the line's last row of capsules. */
 .chat-toolbar-row > .chat-scroll-bottom-btn {
@@ -2592,6 +2605,11 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
 }
 @container composer (max-width: 460px) {
     .chat-toolbar-row > .chat-scroll-bottom-btn { bottom: calc(100% + var(--space-2)); }
+}
+/* In a narrow dock Latest already floats above the line. Read the width outside the pad so reclaiming the pad
+   cannot move the button back onto the line. Wider rows keep their existing stable end reserve. */
+@container composer-dock (max-width: 460px) {
+    .chat-toolbar-row:has(> .chat-scroll-bottom-btn) { padding-inline-end: var(--composer-row-inset); }
 }
 /* A phone folds the capsule line into the field's row (it has no height of its own): there ↓ keeps its place above the
    composer's end. */
@@ -2996,6 +3014,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 }
 
 .chat-live-card {
+    --live-card-inset-inline: 20px;
     align-self: flex-start;
     /* The left voice's one measure (#chat-messages --feed-measure): monotonic across the 620px column, so the card's
        internal narrow regime (<= 560px) starts only when the COLUMN itself is narrow. */
@@ -3112,8 +3131,8 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .chat-live-summary-button {
     box-sizing: border-box;
     width: 100%;
-    /* The card's inset: 20px at the sides, 16px on top; the foot below closes it. */
-    padding: 16px 20px 12px;
+    /* The card's inset; the foot below closes it. */
+    padding: var(--space-4) var(--live-card-inset-inline) var(--space-3);
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
@@ -3145,14 +3164,15 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 }
 
 .chat-live-card:not(.subagent) > .chat-live-summary-button .chat-live-title {
-    order: 3;
     flex: 1 1 100%;
     font-size: var(--type-section);
     line-height: var(--line-title);
 }
 
-/* The whole name wraps at the reading measure of the line under it (a portal keeps its own two lines). */
+/* The whole name wraps at the reading measure of the line under it (a portal keeps its own two lines), its status row's
+   8px above it: the head's 4px gap is the one before its latest line. */
 .chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-summary-button .chat-live-title {
+    margin-block-start: var(--space-1);
     font-weight: 600;
     line-height: 1.45;
 }
@@ -3201,14 +3221,14 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     color: var(--text-disabled);
 }
 
-/* The card's clock beside its chip (chat_activity.js paintHeadClock): `updated` or `started` in the meta line's ink.
-   A child's clock ends its meta line; a shell that became a child never keeps a root's clock in its identity row. */
+/* The clock yields its intrinsic width to the root's doors. It takes the line below the chip when it cannot
+   stand beside it, and only breaks its own text if even that line is too short. A child's clock is in its meta line. */
 .chat-live-when {
     color: var(--text-secondary);
     font-size: var(--type-meta);
     line-height: var(--line-meta);
     font-variant-numeric: tabular-nums;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
 }
 
 .chat-live-card.subagent > .chat-live-summary-button .chat-live-when {
@@ -3457,13 +3477,13 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
    A root card's foot is one band (owner 30.10, B, below): the meta at its left, the commands at its right end. A
    child's row leads with its docked Reviews count and a work portal's with its Project reference, each under the
    meta line (with its clock) at every width. */
-/* The work card's foot (meta line, its one action row) shares the card's 20px insets. */
+/* The work card's foot (meta line, its one action row) shares the card's inset. */
 .chat-live-foot {
     display: flex;
     flex-direction: column;
     align-items: stretch;
     gap: var(--space-2);
-    padding: var(--space-2) 20px var(--space-3);
+    padding: var(--space-2) var(--live-card-inset-inline) var(--space-3);
 }
 
 .chat-live-foot-end {
@@ -3487,9 +3507,9 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 /* The root card's band: facts left (the work's model first, then the telemetry line), the command cluster right on the
    controls' height; when the two do not fit the cluster wraps whole under the facts, so no fact is ever stranded under
-   a button. It sits 12px under the card's line and keeps the card's 16px inset below. With no receipt, fact or command
-   it closes the card on its summary (`> *`, never `:empty`, inside `:has()`: WebKit re-matches that when a late
-   Continue lands). */
+   a button (over a narrow card's open map the A2's two rows stand instead, below). It sits 12px under the card's line
+   and keeps the card's 16px inset below. With no receipt, fact or command it closes the card on its summary (`> *`,
+   never `:empty`, inside `:has()`: WebKit re-matches that when a late Continue lands). */
 .chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot {
     flex-direction: row;
     flex-wrap: wrap;
@@ -3563,6 +3583,20 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
     .chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot:has(> .chat-live-model:not([hidden])) {
         padding-top: var(--space-2);
+    }
+    /* Over an open map the band is a grid with no row gap: the lines above its model part by the two overshoots too (a
+       session's Check status, the commands'). */
+    @container livecard (min-width: 29rem) {
+        .chat-live-card:is([data-task-map="fork"], [data-task-map="team"]) > .chat-live-foot > :is(.chat-live-swarm-receipt, .remote-session-line):has(~ .chat-live-model:not([hidden])) {
+            margin-block-end: var(--space-4);
+        }
+    }
+    /* Beside a wide card's fork the band is a column: its rows part by the two overshoots too (the model's, Team's). */
+    @container livecard (min-width: 561px) {
+        .chat-live-card[data-band="beside"]:not(.subagent) > .chat-live-foot > .chat-live-foot-end { margin-block-start: var(--space-4); }
+        .chat-live-card[data-band="beside"]:not(.subagent) > .chat-live-foot > :is(.chat-live-swarm-receipt, .remote-session-line):has(~ .remote-session-line, ~ .chat-live-model:not([hidden]), ~ .chat-live-meta > *) {
+            margin-block-end: var(--space-4);
+        }
     }
 }
 
@@ -3668,6 +3702,13 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 .chat-live-phase-secondary[hidden] {
     display: none;
+}
+
+/* While its reader holds the card, a line that says less keeps the box it had, never wider than its row
+   (task_phase_chip.js keepBox). */
+.chat-live-phase-secondary[data-held] {
+    min-width: min(var(--held-inline), 100%);
+    min-height: var(--held-block);
 }
 
 /* HQ1: an applied owner hurry, never a chat bubble — the house fast-forward vector
@@ -4142,120 +4183,297 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     display: none;
 }
 
-/* The subagent map (DESIGN §5 "The subagent map", task_map.js): a root's helpers stand on a map of who delegated to whom,
-   and the one member the reader picked is read under it in its own card. The map gives each member card a place: `plate`
-   the picked one, `path` its ancestors (only their child containers stay, so the plate keeps its nesting), `off` the
-   rest. Every card stays in the DOM, so counting, hydration and completion read the whole team. */
+/* The subagent map (DESIGN §5 "The subagent map", task_map.js; A2 fork): beside a root's
+   words (under them on a narrow card) its team forks from the team's centre token in thin curves to at most four named
+   rows, and the member the reader picks is read under the card in its own card. The map gives each member card a
+   place: `plate` the picked one, `path` its ancestors (only their child containers stay, so the plate keeps its
+   nesting), `off` the rest. Every card stays in the DOM, so counting, hydration and completion read the whole team; a
+   container that shows none of them takes no room. */
 .chat-subagents[data-map] {
     display: block;
     margin: 0 var(--space-5) var(--space-3);
     padding: 0;
     border: 0;
 }
+.chat-subagents[data-map]:not(:has(> .task-map, .chat-live-card[data-map-place="plate"])) { display: none; }
 .chat-subagents[data-map] .chat-subagents,
 .chat-live-card.subagent[data-map-place="path"]:not([hidden]) { display: contents; }
 .chat-live-card.subagent[data-map-place="off"],
 .chat-subagents[data-map] .chat-live-card.subagent:not([data-map-place]),   /* a newcomer until the map places it */
 .chat-live-card.subagent[data-map-place="path"] > :not(.chat-subagents) { display: none; }
 
+/* The root's words flow around its open fork (`data-task-map="fork"`, the owner's A2). On a wide card the fork stands at
+   the end beside the status row, from the card's top inset; the head is no box there, so the root's name, origin and
+   latest line wrap beside it and take the card's width under it, its rows still as the words grow. The band closes the
+   card under both; where the fork overhangs the words by more than a command (task_map.js `data-band`), it is the
+   words' column beside the fork instead, ending the card no lower. The map stands between the status row and the name
+   there (task_map.js seats it), under the foot otherwise: a narrow card's fork, the team's list (`team`), a fold. What
+   follows (Reviews, Details, notes, the member read, earlier episodes) spans the card under both. An engine without
+   the logical sides reads the physical ones. */
+.chat-live-card[data-task-map="fork"]:not(.subagent, [hidden]) { display: flow-root; }
+.chat-live-card[data-task-map] > .task-map { padding: 0 var(--live-card-inset-inline) var(--space-4); }
+.chat-subagents[data-map] > .task-map { padding-bottom: var(--space-3); }   /* an earlier episode's, over its team */
+@container livecard (min-width: 561px) {
+    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button { display: block; }
+    /* The status row keeps the A2's start column on the small gaps between its chip and its quiet doors; a pixel's slack
+       keeps rounding from dropping the fork under it. */
+    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button > .chat-live-summary {
+        float: left;
+        float: inline-start;
+        inline-size: calc(50% - var(--space-4) - 1px);
+        margin-block-end: var(--space-2);
+        column-gap: var(--space-1);
+    }
+    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button .chat-live-doors {
+        gap: var(--space-1);
+        margin-inline-end: calc(-1 * var(--space-1));
+    }
+    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button .chat-live-doors > button {
+        padding-inline: var(--space-1);
+    }
+    /* Its gutter parts its first control (Back, the centre) from the status row's last door. */
+    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button > .task-map {
+        float: right;
+        float: inline-end;
+        inline-size: calc(50% + var(--space-1));
+        margin-inline-start: var(--space-3);
+        margin-block-end: var(--space-3);
+    }
+    .chat-live-card[data-band="beside"]:not(.subagent) > .chat-live-summary-button > .task-map { margin-block-end: var(--space-4); }
+    /* The words start under the status row, beside the fork or under it, at the head's 4px rhythm. */
+    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button > :not(.chat-live-summary, .task-map) {
+        clear: left;
+        clear: inline-start;
+        margin-block-start: var(--space-1);
+    }
+    .chat-live-card[data-task-map="fork"]:not(.subagent) > :not(.chat-live-summary-button) { clear: both; }
+}
+/* The root's band while its map is open (A2), its model shown: the facts stand as a column (the model over its telemetry
+   line) and the commands, `Team N` first while the map is the card's own (task_map.js teamDoor), at the band's end,
+   the facts keeping 12rem, for the fork under the words and the team's list alike, so no command moves sideways between
+   them. Under 29rem it stands on two rows: `Team N` ends the model's row; the telemetry line and the work's own
+   commands stand on the next, those at its end. The line keeps all but those commands' room (10rem: Turn into project
+   and Stop…), so it never stands beside the model and Team; more commands wrap under it at its end. A map under it
+   follows at the fork's rhythm; under a finger the rows keep the band's air. Beside a wide card's fork (`data-band`)
+   the commands follow the facts instead, so Team opening its list there moves them to the band's end. */
+.chat-live-foot > :is(.chat-live-model, .chat-live-meta) { grid-column: 1; }
+.chat-live-foot > .chat-live-foot-end { grid-column: 2; grid-row: span 2; }
+.chat-live-foot > :is(.chat-live-swarm-receipt, .remote-session-line) { grid-column: 1 / -1; }
+@container livecard (min-width: 29rem) {
+    .chat-live-card:is([data-task-map="fork"], [data-task-map="team"]) > .chat-live-foot:has(> .chat-live-model:not([hidden])) {
+        display: grid;
+        grid: auto-flow dense / minmax(12rem, 1fr) auto;
+        align-items: center;
+        gap: 0 var(--space-3);
+        padding-bottom: var(--space-2);
+    }
+}
+@container livecard (min-width: 561px) {
+    .chat-live-card[data-task-map="fork"] > .chat-live-foot:has(> .chat-live-model:not([hidden])) { padding-bottom: var(--space-4); }
+    .chat-live-card[data-task-map="fork"][data-band="beside"]:not(.subagent) > .chat-live-foot {
+        clear: none;
+        display: flex;
+        flex-flow: column nowrap;
+        align-items: flex-start;
+        row-gap: 0;
+        padding-inline-end: 0;
+    }
+    [data-band="beside"] > .chat-live-foot > :is(.chat-live-swarm-receipt, .remote-session-line) { align-self: stretch; }
+    /* Its model fits the column as it wraps (a long waiting choice under it), whatever its one-line width would be. */
+    [data-band="beside"] > .chat-live-foot > .chat-live-model { inline-size: auto; }
+    /* A column has no row gap (the model over its line): the band's lines and its commands keep its air. */
+    [data-band="beside"] > .chat-live-foot > :is(.chat-live-swarm-receipt, .remote-session-line):has(~ .remote-session-line, ~ .chat-live-model:not([hidden]), ~ .chat-live-meta > *) { margin-block-end: var(--space-3); }
+    [data-band="beside"] > .chat-live-foot > .chat-live-foot-end { margin-block-start: var(--space-3); }
+    .chat-live-card[data-band="beside"]:not(.subagent) > .chat-live-foot > .chat-live-foot-end,
+    .chat-live-card[data-band="beside"]:not(.subagent) > .chat-live-foot > .chat-live-foot-end > .chat-live-actions {
+        justify-content: flex-start;
+        margin-inline-start: 0;
+    }
+}
+@container livecard not (min-width: 29rem) {
+    .chat-live-card[data-task-map] > .chat-live-foot:has(> .chat-live-model:not([hidden])) {
+        justify-content: flex-end;
+        column-gap: var(--space-2);
+        padding-bottom: var(--space-2);
+    }
+    .chat-live-card[data-task-map] > .chat-live-foot > .chat-live-model:not([hidden]) ~ .chat-live-meta { flex: 1 0 calc(100% - 10rem); order: 1; }
+    /* No telemetry yet: its empty line still parts the rows, so the work's commands never join the model's. */
+    .chat-live-card[data-task-map] > .chat-live-foot > .chat-live-model:not([hidden]) ~ .chat-live-meta:empty { display: block; }
+    .chat-live-card[data-task-map] > .chat-live-foot > .chat-live-model:not([hidden]) ~ .chat-live-foot-end,
+    .chat-live-card[data-task-map] > .chat-live-foot > .chat-live-model:not([hidden]) ~ .chat-live-foot-end > .chat-live-actions { display: contents; }
+    .chat-live-card[data-task-map] > .chat-live-foot > .chat-live-model:not([hidden]) ~ .chat-live-foot-end > .chat-live-actions > .task-map-door { margin-inline-start: auto; }
+    .chat-live-card[data-task-map] > .chat-live-foot > .chat-live-model:not([hidden]) ~ .chat-live-foot-end > :not(.chat-live-actions),
+    .chat-live-card[data-task-map] > .chat-live-foot > .chat-live-model:not([hidden]) ~ .chat-live-foot-end > .chat-live-actions > :not(.task-map-door) { order: 1; }
+}
+@media (pointer: fine) {
+    @container livecard not (min-width: 29rem) {
+        .chat-live-card[data-task-map] > .chat-live-foot:has(> .chat-live-model:not([hidden])) { row-gap: var(--space-2); }
+    }
+}
+/* Beside an open map the compact Details door counts its notes (`Details 36`, task_phase_chip.js), the number its
+   accessible name already says. */
+.chat-live-notes { display: none; }
+.chat-live-card[data-task-map] > .chat-live-summary-button .chat-live-notes:not(:empty) {
+    display: inline;
+    margin-inline-start: calc(var(--space-1) * -1);
+    color: var(--text-meta);
+    font-size: var(--type-meta);   /* its door's size, never the title's */
+    line-height: var(--line-meta);
+    font-variant-numeric: tabular-nums;
+}
+
 .task-map {
     --task-map-under: var(--voice-ouroboros-card);
+    --task-map-tight-gap: calc(var(--space-1) / 2);
+    --task-map-hit: 44px;
     position: relative;
-    z-index: 1;   /* the thread's knot lies on the plate's edge */
-}
-.task-map-counts {
-    display: flex;
-    align-items: center;
-    gap: var(--space-3);
     min-width: 0;
-    min-height: var(--control-h-sm);
 }
-.task-map-lead { display: flex; flex: none; }
-span.task-map-team { font-size: var(--type-meta); font-weight: 600; line-height: 18px; color: var(--text-primary); }
-.task-map-groups {
-    display: flex;
-    flex: 1 1 auto;
-    align-items: center;
-    gap: var(--space-3);
-    min-width: 0;
-    overflow-x: auto;
-    scrollbar-width: none;
-    font-size: var(--type-meta);
-    line-height: 18px;
-    color: var(--text-meta);
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-}
-.task-map-groups::-webkit-scrollbar { display: none; }
-.task-map-state { display: inline-flex; flex: none; align-items: center; gap: 6px; }
-.task-map-n { display: none; }   /* a state's phrase stands whole as its language words it; a narrow card keeps its number */
-@container livecard (max-width: 440px) {
-    .task-map-word { display: none; }
-    .task-map-n { display: inline; }
-}
-/* The read team's list (the shared menu, task_map.js): every member by name, model and state, whatever the map draws;
-   its foot jumps to the team's last member and back. Its tokens are the map's on the menu's own backing. */
-.task-map-door { flex: none; }
-.task-map-list { --task-map-under: rgb(var(--shell-rgb)); width: min(340px, var(--ui-popup-max-width)); }
-.ui-popup .task-map-row { display: flex; align-items: center; gap: var(--space-3); padding-block: 6px; }
-.task-map-row .task-map-token { --tk: 26px; }
-.task-map-row-words { display: flex; flex-direction: column; min-width: 0; }
-.task-map-row-words > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.task-map-row-name { font-weight: 500; }
-.task-map-row-line { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); font-variant-numeric: tabular-nums; }
-.ui-popup .task-map-row[aria-checked="true"] { background: var(--accent-12); }
-.task-map-row[aria-checked="true"] .task-map-row-name { color: var(--tone-crimson-word); }
-.task-map-list-foot { flex: none; padding-top: var(--space-1); }
-.ui-popup .task-map-jump { font-weight: 600; }
+.task-map-bar { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-bottom: var(--space-3); }
+.task-map-page { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+/* The team's door, first of the root's commands: `Team N`, its count the one tonal word of the row. */
+.task-map-door > b { font-weight: 600; color: var(--tone-crimson-word); font-variant-numeric: tabular-nums; }
+/* Away from the root's own fork, the way up: Back, the root, the picked member's parent (whose name gives way first);
+   a lead picked names itself over its own fork. */
+.task-map-head { display: flex; align-items: center; gap: var(--space-1); min-width: 0; }
+.task-map-head > .shell-back { margin-inline-end: var(--space-1); }
+.task-map-up { flex: 0 1 auto; gap: var(--task-map-tight-gap); min-width: 0; max-width: 100%; }
+.task-map-up > svg { flex: none; }
+.task-map-up > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:root[dir="rtl"] .task-map-up > svg { scale: -1 1; }
+.task-map-lead { margin: 0; overflow-wrap: anywhere; font-size: var(--type-body); font-weight: 600; line-height: var(--line-title); }
 
-/* The canvas: links under the members, the lit path from the root to the pick, and the thread that runs 10px past the
-   canvas to its knot on the plate's edge. The drawing is laid out in physical coordinates (task_map_layout.js), so it
-   reads left to right in every direction; each caption keeps its own words' direction. */
-.task-map-canvas { position: relative; direction: ltr; margin-block: var(--space-2) 10px; }
-.task-map-canvas[hidden] { display: none; }
-.task-map-wires { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
-/* A rank's links lie on one stem, so the layer is muted, not each line: a stem six links share reads as one branch. */
-.task-map-links { opacity: 0.3; }
-:root[data-theme="light"] .task-map-links { opacity: 0.2; }
-.task-map-wire { fill: none; stroke: var(--text-primary); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-.task-map-wire.new { animation: task-map-in var(--motion-open) var(--ease-sheet); }
-.task-map-trace, .task-map-thread {
+/* The fork: the team's centre token, its rows, and a curve from the one to each row's token under them all. */
+.task-map-fork {
+    --task-map-curve-run: 19px;
+    --task-map-hub-narrow-shift: -7px;   /* aligns the centre's token with the words above */
+    position: relative;
+    display: grid;
+    grid-template-columns: var(--task-map-hit) minmax(0, 1fr);
+    column-gap: var(--task-map-curve-run);
+    align-items: center;
+    isolation: isolate;
+}
+.task-map-wires { position: absolute; inset: 0; z-index: -1; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.task-map-wires path {
     fill: none;
-    stroke: var(--tone-crimson-word);
+    stroke: var(--text-secondary);
+    stroke-opacity: 0.35;
+    stroke-width: 1.5;
     stroke-linecap: round;
-    stroke-linejoin: round;
-    stroke-dasharray: 1 2;
+    transition: stroke 0.12s ease, stroke-opacity 0.12s ease;
 }
-.task-map-trace { stroke-width: 2.5; }
-.task-map-thread { stroke-width: 1.5; }
-.task-map-knot { fill: var(--tone-crimson-word); }
-.task-map-knot[hidden] { display: none; }
-.task-map-els { position: absolute; inset: 0; }
-
-/* A member: its executor's token (the harness mark, its state on the badge) over its name and model. A coordinator's
-   own children sit beside its token as a cluster; the token shifts by half of it (--bud) and the caption spans both. */
-.task-map-node {
-    position: absolute;
-    left: 0;
-    top: 0;
-    z-index: 2;
+.task-map-wires path[data-lit] { stroke: var(--tone-crimson-word); stroke-opacity: 1; stroke-width: 2; }
+.task-map-hub {
+    display: grid;
+    place-items: center;
+    width: var(--task-map-hit);
+    height: var(--task-map-hit);
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: none;
+    color: var(--text-primary);
+    font: inherit;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+}
+.task-map-rows { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
+.task-map-row,
+.task-map-member {
     display: flex;
-    flex-direction: column;
+    flex: none;
     align-items: center;
+    gap: var(--space-3);
+    width: 100%;
+    min-height: var(--task-map-hit);
     padding: 0;
     border: 0;
     border-radius: var(--radius-inner);
     background: none;
     color: var(--text-primary);
     font: inherit;
-    text-align: center;
+    text-align: start;
     cursor: pointer;
+    transition: var(--motion-tone);
     -webkit-tap-highlight-color: transparent;
 }
-.task-map-node::after { content: ""; position: absolute; inset: -2px; }
-.task-map-node:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
-/* What a gesture's flight leaves behind fades where it stood: a token, a "+N" or "…" there takes no press. */
-.task-map-els > .ghost { pointer-events: none; }
+:is(.task-map-row, .task-map-member) > .task-map-token {
+    --tk: 28px;
+}
+.task-map-words { display: flex; flex: 1 1 auto; flex-direction: column; gap: var(--task-map-tight-gap); min-width: 0; }
+/* A member's name is its card's in two lines at most (its accessible name says it whole); under it its state, executor
+   and model, each part whole on a line while it fits. */
+.task-map-name {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    font-size: var(--type-body);
+    font-weight: 500;
+    line-height: var(--line-title);
+    color: var(--text-primary);
+    transition: var(--motion-tone);
+}
+.task-map-meta,
+.task-map-from {
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+.task-map-meta > span { display: inline-block; max-width: 100%; }
+/* A row's way down from the root's own team (the whole list): one line, its nearest lead last, the farther names giving
+   way first where the line is short. The step's sign stays outside its clipped name, like the steps of .shell-back-label. */
+.task-map-from { display: flex; gap: var(--space-1); min-width: 0; }
+.task-map-from > span { display: flex; flex: 0 1 auto; min-width: 2ch; }
+.task-map-from > span:not(:last-child) { flex-shrink: 100; }
+.task-map-from > span > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-map-from > span::after { content: " ›"; flex: none; white-space: pre; }
+/* The rows' lines stand on whole pixels, so a row arriving above the reader moves the feed by whole pixels, which every
+   engine's scroll keeps exactly (a WebKit scroll offset is whole). */
+@supports (line-height: round(1em, 1px)) {
+    .task-map-name { line-height: round(1em * var(--line-title), 1px); }
+    :is(.task-map-meta, .task-map-from) { line-height: round(1em * var(--line-meta), 1px); }
+}
+/* A row's buds: the first members of its own team by their marks' colours and shapes (status_mark.js paints them),
+   then how many it leads. */
+.task-map-buds {
+    --task-map-bud-size: 5px;
+    --task-map-bud-gap: 3px;
+    --task-map-bud-ring: 1px;
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-1);
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    font-weight: 500;
+    line-height: var(--line-meta);
+    font-variant-numeric: tabular-nums;
+}
+.task-map-buds > span {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--task-map-bud-gap);
+    max-width: calc(3 * var(--task-map-bud-size) + 2 * var(--task-map-bud-gap));
+}
+.task-map-bud { display: block; width: var(--task-map-bud-size); height: var(--task-map-bud-size); border-radius: 50%; background: var(--text-secondary); }
+.task-map-bud[data-shape="moving"] { background: var(--status-live-fg); }
+.task-map-bud[data-shape="still"] { opacity: 0.4; }
+.task-map-bud[data-shape="pause"] { opacity: 0.7; }
+.task-map-bud[data-hue="ok"] { background: var(--mark-ok); }
+.task-map-bud[data-hue="failed"] { background: var(--red); }
+.task-map-bud[data-hue="neutral"] { background: var(--text-meta); }
+.task-map-bud[data-hue="owner"] { background: var(--mark-owner); }
+.task-map-bud[data-hue="unread"] { background: var(--mark-unread); }
+.task-map-bud[data-shape="ring"] { background: none; box-shadow: inset 0 0 0 var(--task-map-bud-ring) var(--text-secondary); }
+.task-map-bud[data-shape="ring"][data-hue="failed"] { box-shadow: inset 0 0 0 var(--task-map-bud-ring) var(--red); }
+
+/* A member's token: its executor's mark, its state on the badge. */
 .task-map-token {
     position: relative;
     display: grid;
@@ -4263,7 +4481,6 @@ span.task-map-team { font-size: var(--type-meta); font-weight: 600; line-height:
     place-items: center;
     width: var(--tk, 30px);
     height: var(--tk, 30px);
-    margin-right: var(--bud, 0px);   /* the cluster's room, on the side the layout draws it */
     border-radius: 50%;
     background: var(--surface-capsule);
     color: var(--text-primary);
@@ -4276,13 +4493,6 @@ span.task-map-team { font-size: var(--type-meta); font-weight: 600; line-height:
 /* Only the request names this executor's model, or nothing does yet: an unlit token, its words say which. */
 .task-map-token:is([data-model="requested"], [data-model="unknown"]) { background: var(--task-map-under); color: var(--text-meta); box-shadow: none; }
 .task-map-token:is([data-model="requested"], [data-model="unknown"]) > .task-map-ring { display: block; }
-@media (hover: hover) {
-    .task-map-node:hover .task-map-token { background: var(--surface-capsule-hover); }
-}
-.task-map-node:active .task-map-token { filter: var(--press); }
-.task-map-node[aria-pressed="true"] .task-map-token { background: var(--tone-crimson); color: var(--tone-crimson-ink); box-shadow: var(--elev-rest); }
-.task-map-node[aria-pressed="true"]:active .task-map-token { filter: var(--press-solid); }
-.task-map-node[aria-pressed="true"] .task-map-name { color: var(--tone-crimson-word); }
 /* The token's state: its card's own status mark (status_mark.js, the ui.css recipe draws it) on a socket of the map's
    ground centred on the token's corner, a disc round one fact and a pill round the dots. A member at rest has none. */
 .task-map-badge {
@@ -4299,191 +4509,121 @@ span.task-map-team { font-size: var(--type-meta); font-weight: 600; line-height:
     box-sizing: border-box;
     min-width: 11px;
     min-height: 11px;
-    padding: 2px;
-    border-radius: 999px;
+    padding: var(--task-map-tight-gap);
+    border-radius: var(--pill-radius);
     background: var(--task-map-under);
     color: var(--text-meta);   /* the still marks' ink */
     transform: translate(-50%, -50%);
 }
 .task-map-badge .status-mark { min-height: 3px; }
-.task-map-badge .status-mark[data-shape="moving"] { --mark-ink: var(--status-live-fg); }   /* live work, as its bead */
+.task-map-badge .status-mark[data-shape="moving"] { --mark-ink: var(--status-live-fg); }   /* live work, as its bud */
 .task-map-badge .status-mark[data-shape="pause"] > i { height: 6px; }
-.task-map-cap {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    min-width: 0;
-    max-width: 100%;
-    margin-top: 2px;
-    transition: opacity var(--motion-fade) var(--ease-sheet);
-}
-.task-map-cap > * {
-    display: block;
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    unicode-bidi: plaintext;
-    font-size: var(--type-meta);
-    line-height: 14px;
-}
-.task-map-name { font-weight: 600; color: var(--text-primary); transition: var(--motion-tone); }
-/* No model is recorded: the name takes both lines in whole words. */
-.task-map-cap > .task-map-name.two {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    max-height: 28px;
-    white-space: normal;
-    overflow-wrap: anywhere;
-    text-overflow: clip;
-}
-/* A name with a distinguishing tail ("Pair scout… B"): the tail stays whole, the beginning gives way. */
-.task-map-cap > .task-map-name.apart { display: flex; justify-content: center; }
-.task-map-head { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.task-map-tail { flex: none; white-space: pre; }
-/* Proportional digits, as the layout measures them: an amount fits whole or the shorter form stands. */
-.task-map-model { color: var(--text-meta); }
-/* In flight a caption cannot be read and hides the token's way: it returns when the member stands. */
-.task-map-node.fly .task-map-cap { opacity: 0; transition: none; }
-.task-map-node.ghost .task-map-cap { display: none; }
-
-/* A bead: a member without a caption, its state said by the colour and shape its mark would have. Its place is its
-   transform, so a bead grows by size with a negative margin (a scale would multiply the translation). */
-.task-map-bead {
-    position: absolute;
-    left: 0;
-    top: 0;
-    z-index: 1;
-    display: block;
-    width: 8px;
-    height: 8px;
-    padding: 0;
-    border: 0;
-    border-radius: 50%;
-    background: var(--text-secondary);
-    pointer-events: none;
-    transition: width var(--motion-fade) var(--ease-sheet), height var(--motion-fade) var(--ease-sheet), margin var(--motion-fade) var(--ease-sheet);
-}
-.task-map-bead[data-shape="moving"] { background: var(--status-live-fg); }
-.task-map-bead[data-shape="still"] { opacity: 0.4; }
-.task-map-bead[data-shape="pause"] { opacity: 0.7; }
-.task-map-bead[data-hue="ok"] { background: var(--mark-ok); }
-.task-map-bead[data-hue="failed"] { background: var(--red); }
-.task-map-bead[data-hue="neutral"] { background: var(--text-meta); }
-.task-map-bead[data-hue="owner"] { background: var(--mark-owner); }
-.task-map-bead[data-hue="unread"] { background: var(--mark-unread); }
-.task-map-bead[data-shape="ring"] { background: none; box-shadow: inset 0 0 0 1.5px var(--text-secondary); }
-.task-map-bead[data-shape="ring"][data-hue="failed"] { box-shadow: inset 0 0 0 1.5px var(--red); }
-.task-map-bead[data-cur] { width: 12px; height: 12px; margin: -2px; }
-.task-map-bead.ghost { transition: none; }
-/* A member that arrived in the background: a button the size of its own cell, so it covers no neighbour. */
-button.task-map-bead.new { z-index: 4; cursor: pointer; pointer-events: auto; animation: task-map-land var(--motion-open) var(--ease-sheet) both; }
-button.task-map-bead.new::after { content: ""; position: absolute; inset: -1.5px; }
-/* A cluster is one target: a coordinator's children over its token's button, collapsed siblings under the members. */
-.task-map-hit { position: absolute; left: 0; top: 0; z-index: 0; border-radius: var(--radius-inner); cursor: pointer; transition: var(--motion-tone); }
-.task-map-hit[data-role="bud"] { z-index: 3; border-radius: 8px; }
+/* A press answers in the token's colour; the member read stands in the strong crimson, the centre where the reader
+   stands on it too, and its name in the crimson word. */
 @media (hover: hover) {
-    .task-map-hit:hover { background: var(--surface-tray); }
+    :is(.task-map-row, .task-map-member, .task-map-hub):hover > .task-map-token { background: var(--surface-capsule-hover); }
+    :is(.task-map-row[aria-pressed="true"], .task-map-member[aria-pressed="true"], .task-map-hub[data-current]):hover > .task-map-token {
+        background: var(--tone-crimson-hover);
+    }
+    .task-map-member:hover { background: var(--surface-tray); }
 }
-.task-map-hit:active { background: var(--surface-tray); }
-/* A team's "+N", and the "…" that holds a deep tree's earliest generations on a narrow map's trunk: one quiet count. */
-.task-map-more,
-.task-map-fold {
-    position: absolute;
-    left: 0;
-    top: 0;
-    z-index: 4;   /* over a cluster's hit, whose row it ends */
-    display: flex;
-    align-items: center;
-    padding: 0;
-    border: 0;
-    border-radius: 999px;
-    background: none;
-    color: var(--tone-crimson-word);
-    font: inherit;
-    font-size: var(--type-meta);
-    font-weight: 600;
-    line-height: 1;
-    font-variant-numeric: tabular-nums;
-    cursor: pointer;
-}
-:is(.task-map-more, .task-map-fold)::after { content: ""; position: absolute; inset: -8px -4px; }
-.task-map-fold { justify-content: center; background: var(--task-map-under); }   /* the lit trunk passes under it */
-.task-map-more.mid { justify-content: center; }
-.task-map-more.new::before {
-    content: "";
-    flex: none;
-    width: 5px;
-    height: 5px;
-    margin-inline-end: 3px;
-    border-radius: 50%;
-    background: var(--tone-crimson);
-    animation: task-map-pop var(--motion-open) var(--ease-sheet) both;
-}
-.task-map-tag {
-    position: absolute;
-    left: 0;
-    top: 0;
-    z-index: 6;
-    max-width: 100%;
-    padding: 3px 10px;
-    border-radius: 999px;
-    background: var(--surface-capsule);
-    box-shadow: var(--elev-float);
-    color: var(--text-primary);
-    font-size: var(--type-meta);
-    font-weight: 500;
-    line-height: 18px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    pointer-events: none;
-}
-.task-map-tag[hidden] { display: none; }
-/* Arrivals with no room in their group or its "+N": a count at their nearest drawn ancestor. */
-.task-map-pip {
-    position: absolute;
-    z-index: 5;
-    display: block;
-    min-width: 18px;
-    height: 14px;
-    padding: 0 4px;
-    border: 0;
-    border-radius: 999px;
+:is(.task-map-row, .task-map-member, .task-map-hub):active > .task-map-token { filter: var(--press); }
+:is(.task-map-row[aria-pressed="true"], .task-map-member[aria-pressed="true"], .task-map-hub[data-current]) > .task-map-token {
     background: var(--tone-crimson);
     color: var(--tone-crimson-ink);
-    box-shadow: 0 0 0 2px var(--task-map-under);
-    font: inherit;
-    font-size: var(--type-meta);
+    box-shadow: var(--elev-rest);
+}
+:is(.task-map-row[aria-pressed="true"], .task-map-member[aria-pressed="true"], .task-map-hub[data-current]):active > .task-map-token {
+    filter: var(--press-solid);
+}
+:is(.task-map-row[aria-pressed="true"], .task-map-member[aria-pressed="true"], .task-map-hub[data-current]) > .task-map-token > .task-map-ring {
+    display: none;
+}
+:is(.task-map-row, .task-map-member)[aria-pressed="true"] .task-map-name { color: var(--tone-crimson-word); }
+:is(.task-map-row, .task-map-hub):focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+.task-map-member:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
+
+/* The team's list (task_map_roster.js): the page the door and the centre open at the card's width in place of the
+   fork. It names the team (with All the root's whole tree, each member with the one place it hangs from), counts it by
+   state, finds in it above a handful, and scrolls itself, never the feed. */
+.task-map-roster {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: var(--space-2);
+    min-width: 0;
+}
+.task-map-roster > * { grid-column: 1 / -1; }
+.task-map-roster > .shell-back { grid-column: 1; grid-row: 1; }
+.task-map-roster > .task-map-jump { grid-column: 3; grid-row: 1; }
+/* The root's own team, which its card above names: its count stands beside Back in the name's place. */
+.task-map-roster > :is(.task-map-owner, .task-map-owner[hidden] ~ .task-map-tally) { grid-column: 2; grid-row: 1; }
+.task-map-owner {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--type-body);
     font-weight: 600;
-    line-height: 14px;
-    text-align: center;
+    line-height: var(--line-title);
+}
+.task-map-tally {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-3);
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
     font-variant-numeric: tabular-nums;
-    cursor: pointer;
-    animation: task-map-pop var(--motion-open) var(--ease-sheet) both;
 }
-.task-map-pip::after { content: ""; position: absolute; inset: -6px -4px; }
-:is(.task-map-pip, .task-map-more, .task-map-fold, button.task-map-bead.new):focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
-@keyframes task-map-pop { from { scale: 0.4; opacity: 0; } to { scale: 1; opacity: 1; } }
-@keyframes task-map-in { from { opacity: 0; } to { opacity: 1; } }
-@keyframes task-map-land { from { width: 2px; height: 2px; margin: 3px; opacity: 0; } to { width: 8px; height: 8px; margin: 0; opacity: 1; } }
-@media (pointer: coarse) {
-    .task-map-node::after { inset: -4px -3px; }
-    .task-map-pip::after { inset: -12px -8px; }
-    button.task-map-bead.new::after { inset: -6px; }
-    button.task-map-bead.new.ui-hit-area::after { inset: var(--ui-hit-inset); }   /* alone, the touch minimum (task_map.js reach) */
+.task-map-total { color: var(--text-secondary); font-weight: 600; }
+.task-map-owner[hidden] ~ .task-map-tally > .task-map-total { display: none; }   /* the root's own team: its door's `Team N` above says it */
+.task-map-states { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); }
+.task-map-state { display: inline-flex; align-items: center; gap: calc(var(--space-3) / 2); }
+.task-map-tally .status-mark { --mark-dot: 3px; --mark-gap: 2px; --mark-lift: 2px; }
+.task-map-all { margin-inline-start: auto; }
+.task-map-list {
+    display: flex;
+    flex-direction: column;
+    max-height: min(264px, calc(var(--vvh) * 0.35));
+    margin-inline: calc(var(--space-2) * -1);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    overflow-anchor: none;
+    scroll-padding-block: var(--space-1);
 }
-/* System colours drop fills: a bead stays drawn in the text colour, and the member read underlines its name. */
+.task-map-member { min-height: 50px; padding: var(--space-1) var(--space-2); }
+.task-map-kids {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-1);
+    color: var(--text-secondary);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    font-variant-numeric: tabular-nums;
+}
+.task-map-member > .ui-door-sign { color: var(--text-meta); }
+
+/* A narrow card: the centre heads its rows at their start edge, its token in line with the words above. */
+@container livecard (max-width: 560px) {
+    .task-map-hub { align-self: start; margin-inline-start: var(--task-map-hub-narrow-shift); }
+}
+/* System colours drop fills: the member read and the centre stand in the highlight, a bud in the text colour, and the
+   member read underlines its name. */
 @media (forced-colors: active) {
-    .task-map-bead[data-shape] { forced-color-adjust: none; background: CanvasText; }   /* over its hue's fill */
-    .task-map-bead[data-shape="ring"][data-hue] { background: none; box-shadow: inset 0 0 0 1.5px CanvasText; }
-    .task-map-node[aria-pressed="true"] .task-map-name, .task-map-row[aria-checked="true"] .task-map-row-name { text-decoration: underline; }
+    .task-map-bud[data-shape] { forced-color-adjust: none; background: CanvasText; }   /* over its hue's fill */
+    .task-map-bud[data-shape="ring"][data-hue] { background: none; box-shadow: inset 0 0 0 var(--task-map-bud-ring) CanvasText; }
+    :is(.task-map-row[aria-pressed="true"], .task-map-member[aria-pressed="true"], .task-map-hub[data-current]) > .task-map-token {
+        forced-color-adjust: none;
+        background: Highlight;
+        color: HighlightText;
+    }
+    :is(.task-map-row, .task-map-member)[aria-pressed="true"] .task-map-name { text-decoration: underline; }
 }
 @media (prefers-reduced-motion: reduce) {
-    button.task-map-bead.new, .task-map-pip, .task-map-more.new::before, .task-map-wire.new { animation: none; }
-    .task-map-bead, .task-map-token, .task-map-name, .task-map-cap { transition: none; }
+    .task-map-token, .task-map-name, .task-map-row, .task-map-member, .task-map-wires path { transition: none; }
 }
 
 /* The one narrow-column rule: any chat column of 620px or less (a phone, a
@@ -4522,7 +4662,7 @@ button.task-map-bead.new::after { content: ""; position: absolute; inset: -1.5px
         flex: 0 0 auto;
     }
 
-    .chat-live-title {
+    .chat-live-summary > .chat-live-title {
         order: 3;
         flex: 1 1 100%;
         overflow-wrap: anywhere;
@@ -4564,8 +4704,8 @@ button.task-map-bead.new::after { content: ""; position: absolute; inset: -1.5px
         padding-inline: 0;
     }
 
-    /* On a phone the map takes the card's width but for one inner step: the graph and its plate need the room more
-       than the text gutter does. */
+    /* On a phone the member read takes the card's width but for one inner step: its card needs the room more than
+       the text gutter does. */
     .chat-subagents[data-map] {
         margin-inline: var(--space-3);
     }
@@ -5576,6 +5716,15 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     gap: 4px;
     /* --composer-air (the room's, so its feed reserves the same): above the capsule row, the bottom edge clears at its end */
     padding: var(--composer-air) var(--room-gutter, var(--space-4)) max(16px, var(--inset-bottom));
+    /* At rest too it leaves under the bar's measured reserve what floats above it needs, ↓'s height and gap less its
+       air, so ↓, Back to reading and an offer kept to that band (composer_fold.js) never reach the bar: as under a
+       keyboard (below) its field gives way, to one line, while its staged files lack their floor (composer_fold.js
+       --composer-chrome), and a room short for them still scrolls them (data-short-room). The keyboard's rules
+       below set their own. */
+    max-height: calc(100% - var(--chat-top-reserve, 56px) - var(--control-h-float) - var(--space-2)
+        + var(--composer-air));
+    --message-field-max-height: clamp(calc(1.45em + 10px), calc(var(--vvh) - var(--chat-top-reserve, 56px)
+        - var(--composer-chrome, 0px) - var(--control-h-float) - var(--space-2) + var(--composer-air)), 140px);
     align-items: stretch;
     position: absolute;
     bottom: 0;
@@ -5592,6 +5741,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 
 .chat-input-wrap {
     --composer-control-font-size: 12px;
+    container: composer-dock / inline-size;
     flex: 1;
     position: relative;
     display: flex;
@@ -5599,6 +5749,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     align-items: stretch;
     gap: var(--space-2);
     min-width: 0;
+    min-height: 0;  /* under the area's cap its staged files' strip gives way */
 }
 
 /* The field (DESIGN "The composer field"): one floating object holding a staged reply's strip and the text row. Its
@@ -5636,6 +5787,17 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     min-width: 0;
     padding: var(--space-2);
 }
+/* A failed Send's line above the text row (composer.js `sendFailed`): the shared status sentence, its dot and danger
+   ink, clear of the field's corner; empty, it takes no room (ui.css). Every word wraps, a name without a space too;
+   past three lines the rest scrolls inside the line (its space kept outside, so it shows whole lines), its edge
+   fading where more waits. A tap on it, which composer.js holds over a phone's keyboard, flashes no highlight. */
+.chat-send-failure {
+    margin: var(--space-2) var(--space-4) 0;
+    max-height: calc(3 * var(--type-meta) * var(--line-meta));
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+    -webkit-tap-highlight-color: transparent;
+}
 
 /* "Chat freed" cue (P3): a brief fuchsia brighten when a task moves out to a
    project, signalling the main chat is free again. The animation owns the
@@ -5654,9 +5816,10 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     justify-content: flex-start;
     flex-wrap: wrap;
     --composer-row-gap: var(--space-2);
+    --composer-row-inset: var(--composer-fit-inset, var(--space-2));
     gap: var(--composer-row-gap);
     min-width: 0;
-    padding: 0 var(--space-2);
+    padding: 0 var(--composer-row-inset);
     /* Size containment: the row's width never depends on what it holds, so the open effort
        strip's measured fit (composer_owner_controls.js) cannot feed back into it. */
     container: composer / inline-size;
@@ -5665,11 +5828,13 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 /* A file dragged from the desktop (window_file_drop.js; DESIGN "Composer owner controls"). Only the receiving room's
    field lights, in the soft crimson of a choice (under forced colours, which drop the fill, in the highlight's
    outline), and says where the file goes: where the placeholder stands in an empty field (in two small lines there,
-   where one line does not fit), and beside a typed draft in a small line of its own, the field's first line: under a
-   staged reply and above the draft, whose box it never enters. The field grows by that line while the drag runs; the
-   draft, "+", Send and the transcript keep their places. The module measures the words and writes the ones that show whole, so they
-   are laid out at rest too, unseen: it can ask before a field lights. The words keep to the part of the field that
-   shows (--file-drop-covered: what a docked Project's panel covers of Main's) and end before Send. */
+   where one line does not fit, else on the line a typed draft gives them), ending before Send, and beside a typed
+   draft in a small line of its own, the field's first line, across its whole text row above "+" and the controls:
+   under a staged reply and above the draft, whose box it never enters. The field grows by that line while the drag
+   runs; the draft, "+", Send and the transcript keep their places. The module measures the words and writes the ones
+   that show whole, so they are laid out at rest too, unseen, where they would show: it can ask before a field lights.
+   The words keep to the part of the field that shows (--file-drop-covered: what a docked Project's panel covers of
+   Main's, at its right in either writing direction). */
 :is(#chat-input-area, .chat-input-area).drag-active .chat-field { background: var(--tone-crimson-soft); }
 @media (forced-colors: active) {
     :is(#chat-input-area, .chat-input-area).drag-active .chat-field { outline: 2px solid Highlight; outline-offset: -2px; }
@@ -5700,25 +5865,28 @@ textarea:placeholder-shown + .chat-drop-hint[data-wraps] {
     line-height: var(--line-meta);
     white-space: normal;
 }
-textarea:not(:placeholder-shown) + .chat-drop-hint {
-    font-size: var(--type-meta);
-    line-height: var(--line-meta);
-}
-.drag-active .chat-text-box { flex-wrap: wrap; }
-.drag-active textarea:not(:placeholder-shown) + .chat-drop-hint {
-    position: static;
-    order: -1;
-    flex: none;
-    width: calc(100% - 8px - var(--file-drop-covered, 0px));
+/* Beside a draft the text row holds that line, inset by its padding and the words' own: half of its upper padding is
+   the line's, and the draft's column makes room for the rest while the line shows. An empty field whose placeholder's
+   column holds none of the words (a narrow room beside the mic's Transcribing… and Cancel) gives them the same line
+   (window_file_drop.js `data-row`). */
+.chat-text-row:has(> .chat-text-box > textarea:not(:placeholder-shown)),
+.chat-text-row:has(> .chat-text-box > .chat-drop-hint[data-row]) { position: relative; }
+.chat-text-box:has(> textarea:not(:placeholder-shown)),
+.chat-text-box:has(> .chat-drop-hint[data-row]) { position: static; }
+textarea:not(:placeholder-shown) + .chat-drop-hint,
+.chat-drop-hint[data-row] {
+    inset: calc(var(--space-2) - var(--space-1)) calc(var(--space-2) + 4px) auto;
+    right: max(calc(var(--space-2) + 4px), calc(4px + var(--file-drop-covered, 0px)));
     height: var(--space-4);
-    /* Half of the text row's upper padding is the line's. What the panel covers is at the field's right in either
-       writing direction, as for the words over an empty field: the sides are physical. */
-    margin: calc(var(--space-1) - var(--space-2)) calc(4px + var(--file-drop-covered, 0px)) 0 4px;
+    font-size: var(--type-meta);
     line-height: var(--space-4);
 }
+.drag-active .chat-text-box:has(> textarea:not(:placeholder-shown)),
+.drag-active .chat-text-box:has(> .chat-drop-hint[data-row]) { padding-top: calc(var(--space-4) - var(--space-1)); }
 /* The composer rises by what that line adds to the field (its height less the padding it takes), into the air above
    its capsule row: its box keeps its height, so the room's reserve and the transcript stay where they are. */
-.drag-active .chat-input-wrap:has(textarea:not(:placeholder-shown)) {
+.drag-active .chat-input-wrap:has(textarea:not(:placeholder-shown)),
+.drag-active .chat-input-wrap:has(.chat-drop-hint[data-row]) {
     margin-top: calc(var(--space-2) - var(--space-1) - var(--space-4));
 }
 /* Meanwhile the window softens around that field (DESIGN principle 2): what the sidebar and the rooms show and the
@@ -5796,10 +5964,12 @@ textarea:not(:placeholder-shown) + .chat-drop-hint {
 .computer-mark-name { overflow: hidden; text-overflow: ellipsis; }
 /* After the model capsule's value, as its tier stands (`gpt-6.2-astra · build-box`), in the value's ink: folded to
    glyphs the row still says where, and a value cap ellipsizes its name like a value. Open, the strip takes its room. */
-.chat-capsule-computer { display: inline-flex; align-items: center; gap: 3px; min-width: 0; margin-inline: calc(-1 * var(--space-2)) var(--space-3); color: var(--text-meta); }
+.chat-capsule-computer { display: inline-flex; align-items: center; gap: 3px; min-width: 0; padding-inline-start: var(--space-1); color: var(--text-meta); }
 .chat-capsule-computer[hidden], .chat-capsule[data-open="true"] .chat-capsule-computer { display: none; }
 .chat-capsule-computer .computer-mark-glyph { color: inherit; }
-.chat-toolbar-row[data-owner-compact="values"] .chat-capsule-computer .computer-mark-name { max-width: var(--capsule-value-cap); }
+.chat-toolbar-row[data-owner-compact="values"] .chat-capsule-computer .computer-mark-name {
+    max-width: var(--capsule-computer-cap, none);
+}
 .chat-capsule-sep { margin-inline-end: var(--space-1); color: var(--text-disabled); }
 
 /* A helper session on another computer (remote_sessions.js): the card's line while something is not confirmed — the
@@ -5887,7 +6057,7 @@ textarea:not(:placeholder-shown) + .chat-drop-hint {
     bottom: calc(100% + var(--space-2));
     z-index: 7;
     box-sizing: border-box;
-    width: min(100%, 420px);
+    width: min(calc(100% - 2 * var(--staged-frame-inline, 0px)), 420px);
     padding: var(--space-3);
     border-radius: var(--radius-object);
     background: var(--surface-float);
@@ -5896,8 +6066,15 @@ textarea:not(:placeholder-shown) + .chat-drop-hint {
     -webkit-backdrop-filter: var(--glass);
     backdrop-filter: var(--glass);
 }
-.voice-offer-note { margin: 0 0 var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
-.voice-offer-text { margin: 0; max-height: 6.5em; overflow-y: auto; overflow-wrap: anywhere; white-space: pre-wrap; }
+/* Its note and its words scroll as one body: the words' 6.5em under the note's line. */
+.voice-offer-text {
+    --offer-body-max: calc(6.5em + var(--type-meta) * var(--line-meta) + var(--space-1));
+    max-height: var(--offer-body-max);
+    overflow-y: auto;
+}
+/* The room sets the sheet and action order; a fallback note or a transcription reads in its own direction. */
+.voice-offer-note { margin: 0 0 var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); unicode-bidi: plaintext; }
+.voice-offer-words { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; unicode-bidi: plaintext; }
 .voice-offer-actions { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-2); }
 .voice-offer-close {
     display: inline-flex;
@@ -6334,8 +6511,10 @@ textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
 .chat-toolbar-row[data-owner-compact="values"] .chat-capsule:not([data-open="true"]) .chat-capsule-value {
     max-width: var(--capsule-value-cap);
     /* An emptied value leaves no word spacing: 2px cancels its -2px start margin, keeping the glyph round. */
-    margin-inline-end: clamp(2px, var(--capsule-value-cap), var(--space-3));
     text-overflow: ellipsis;
+}
+.chat-toolbar-row[data-owner-compact="values"] .chat-capsule:not(.chat-model-mode):not([data-open="true"]) .chat-capsule-value {
+    margin-inline-end: clamp(2px, var(--capsule-value-cap), var(--space-3));
 }
 /* A folded ring draws no lock: it leaves the flow, never the layout, so the strip's fit still reads the room the lock
    takes once the capsule opens. */
@@ -6676,13 +6855,46 @@ textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
 .chat-model-mode .chat-capsule-glyph { color: var(--text-meta); }
 .chat-model-mode[data-own="true"] .chat-capsule-glyph { color: var(--tone-crimson-word); }
 .chat-model-mode .chat-capsule-glyph .model-source-mark { width: 15px; height: 15px; }
+.chat-model-head { padding-inline-end: var(--space-3); }
+.chat-toolbar-row[data-owner-compact] .chat-model-head { padding-inline-end: var(--space-2); }
+.chat-model-head > .chat-capsule-value { margin-inline-end: 0; }
+.chat-model-mode .chat-capsule-tier-sep { padding-inline-start: var(--space-1); }
 .chat-model-mode .chat-capsule-tier {
-    margin: 0;
-    margin-inline: calc(-1 * var(--space-2)) var(--space-3);
     color: var(--tone-crimson-word);
     font-weight: 600;
 }
-.chat-model-mode .chat-capsule-tier::before { content: "·"; margin-inline-end: var(--space-1); color: var(--text-disabled); }
+.chat-toolbar-row[data-owner-compact="values"] .chat-capsule-tier {
+    max-width: var(--capsule-tier-cap, var(--capsule-value-cap));
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+/* Last closed fit: spend spare frame spacing before cutting into a prefix. The dots are already
+   separators; keep air before the words after a mark without adding a gap to every flex child. */
+.chat-toolbar-row[data-owner-tight-words] {
+    --composer-fit-inset: 0px;
+}
+.chat-toolbar-row[data-owner-tight-words] .chat-model-head { padding-inline-end: 1px; }
+[data-owner-tight-words] .chat-capsule-computer { column-gap: 0; }
+[data-owner-tight-words] .chat-model-head > .chat-capsule-glyph { width: auto; padding-inline-start: var(--space-1); }
+[data-owner-tight-words] .chat-model-head > :is(.chat-capsule-value, .chat-capsule-tier) { margin-inline-start: 1px; }
+[data-owner-tight-words] .chat-model-head :is(.chat-capsule-sep, .chat-capsule-computer) {
+    margin-inline-end: 0;
+    padding-inline-start: 0;
+}
+/* Stack Main's last closed fit with a waiting question, for either pointer. Keep the gap between two small
+   targets; at the other joins only one touch reach extends sideways (at most 6px past a 32px body). */
+html[data-layout="stack"] .chat-toolbar-row[data-owner-tight-words]:has(> .chat-question-nav:not([hidden])) {
+    --composer-fit-join: calc(-1 * var(--composer-row-gap));
+    --composer-fit-computer-gap: 1px;
+}
+[data-owner-tight-words] > :is(.chat-model-mode, .chat-subagents-mode) { margin-inline-start: var(--composer-fit-join, 0px); }
+[data-owner-tight-words] > .chat-question-nav {
+    margin-inline-start: var(--composer-fit-join, auto);
+    min-inline-size: var(--touch-target-min);
+    padding-inline: var(--space-1);
+    justify-content: center;
+}
+[data-owner-tight-words] .chat-model-head .computer-mark { column-gap: var(--composer-fit-computer-gap, 3px); }
 .chat-model-mode[data-sheet-open="true"] { border-color: var(--focus-accent-border); }
 .model-source-mark { display: block; flex: 0 0 auto; }
 /* The Model sheet: the popups' floating material above its anchor (a composer row, a work's fact), so nothing under it
@@ -7898,6 +8110,7 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
 .storage-decision-label { display:grid; min-width:0; color:var(--text-primary); font-size:var(--type-body); line-height:var(--line-body); font-weight:500; overflow-wrap:anywhere; }
 .storage-decision-label > .storage-meta { margin:0; font-weight:400; }
 .storage-decision-size { color:var(--text-primary); font-size:var(--type-body); white-space:nowrap; font-variant-numeric:tabular-nums; }
+.storage-decision-row > .btn { grid-column:3; }
 @container dashboard (max-width:560px) {
  .storage-cleanup.has-door { display:block; }
  .storage-folders, .storage-cleanup-figures { grid-template-columns:minmax(0,1fr); }
@@ -8317,6 +8530,14 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     overflow-y: auto;
     padding: var(--space-4) var(--space-5) var(--space-5);
 }
+/* The board's width never waits on its own height: its scroll bar's room is kept whether it scrolls or not, so a new
+   width comes only from the page and is laid out before it paints (masonry.js `followWidthOf`). Where the page draws
+   that bar itself (`::-webkit-scrollbar`: 6 px on a clear track) `scroll` keeps it, as on .dashboard-body: WebKit on
+   macOS keeps no scrollbar-gutter for it, and it shows nothing where nothing scrolls. */
+.widgets-scroll { scrollbar-gutter: stable; }
+@supports selector(::-webkit-scrollbar) {
+    .widgets-scroll { overflow-y: scroll; }
+}
 
 /* Extensions keeps the sectionplace container; its skill views own only their search and scrolling content.
    The chrome row keeps the page's inline inset as the scroller does, so on a phone the filter strip's
@@ -8477,19 +8698,20 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 .toast > .toast-dismiss { --control-pad-x: 0; grid-column: 2; grid-row: 1 / span 2; width: var(--control-h); color: var(--text-meta); }
 .toast > .toast-dismiss:not(:disabled):hover { background: transparent; color: var(--text-primary); }
 .toast > .toast-dismiss > svg { width: 16px; height: 16px; }
-/* The page's stack ends 18 px above the screen's bottom, as it keeps from its right (below an open room sheet, at that
-   room's composer where it stands higher: toast.js --toast-lift), and the notices it keeps scroll there as one column:
+/* The page's stack ends 18 px above the screen's bottom, as it keeps from its right (at a composer it would cross where
+   that stands higher, a float above it too: toast.js --toast-lift), and the notices it keeps scroll there as one column:
    every word and close button is reached by wheel, touch or keyboard (toast.js names it a region once cut). A
    scrolling box clips what it holds, so its padding is the toasts' shadow room (the float shadow, 18px down and 44px
    of blur): left and below them, and the 18 px to the right edge that `right` kept before; below them never more than
-   the column's own room, since a box is never shorter than its padding and the column ends where it must (a composer
-   under an open sheet). Room notices keep their own place. */
+   the column's room less a finger's reach, since a box is never shorter than its padding and the column ends where it
+   must (above a composer): scrolled to its very end, a short column still shows a notice's words and its close, never
+   only shadow. Room notices keep their own place. */
 #toast-stack {
     inset-inline-end: 0;
     box-sizing: border-box;
     --toast-room: calc(var(--vvh) - var(--toast-top) - var(--inset-bottom) - 18px - var(--toast-lift, 0px));
     max-height: var(--toast-room);
-    padding-block: 0 min(62px, var(--toast-room));
+    padding-block: 0 clamp(0px, calc(var(--toast-room) - var(--touch-target-min)), 62px);
     padding-inline: 44px 18px;
     overflow-y: auto;
     overscroll-behavior: contain;
@@ -8507,8 +8729,12 @@ html[data-layout="docked"] #toast-stack {
    carry it into its shadow's room. */
 #toast-stack[tabindex] { pointer-events: auto; }
 #toast-stack:not([tabindex]) { overflow-y: hidden; }
-/* A notice taller than the column shows keeps its close button on screen, at the nearer edge. */
+/* A notice taller than the column shows keeps its close button on screen, at the nearer edge; under a finger as far
+   from it as the close's reach runs past it (ui.css touch reach), so the column clips none of that reach. */
 #toast-stack .toast-dismiss { position: sticky; top: 0; bottom: 0; }
+@media (pointer: coarse) {
+    #toast-stack .toast-dismiss { inset-block: max(0px, calc((var(--touch-target-min) - var(--control-h)) / 2)); }
+}
 /* The focused scroll region uses the same ring as other keyboard controls. */
 #toast-stack:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
 /* Words the column's edge cuts wear the shared edge (.scroll-fade-y, ui.css), and only they: toast.js lays it over the
@@ -8751,8 +8977,7 @@ button.skills-mark { cursor: pointer; min-height: 0; }
 .skills-category-strip { display: flex; flex-wrap: wrap; gap: 2px var(--space-1); min-width: 0; }
 /* On a phone the filters and the categories are one line that scrolls sideways ([data-scroll-x]: the drawer's swipe
    leaves it to the strip), never a lone chip wrapped onto a second row. As Logs' rail, it runs to the page's edges with
-   the column's inset inside and fades on each side that still hides chips (scroll_fade.js sets the edges); under a
-   finger its chips take the touch minimum as their own height, since the strip clips a reach. */
+   the column's inset inside and fades on each side that still hides chips (scroll_fade.js sets the edges). */
 html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip) {
     flex-wrap: nowrap;
     overflow-x: auto;
@@ -8764,8 +8989,37 @@ html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip) {
 }
 html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip)::-webkit-scrollbar { display: none; }
 @media (pointer: coarse) {
-    html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip) { --control-h: var(--touch-target-min); }
+    /* The scrolling strip clips reach, and the wrapping strip has neighbours above and below (DESIGN "Touch and containment"). */
+    :is(.skills-filter-strip, .skills-category-strip) { --control-h: var(--touch-target-min); }
+    /* A short room can scroll the search and filters together even without keyboard-open. Move some of the existing
+       air inside the scroll box so it does not clip focus rings at ordinary height. */
+    html[data-layout="docked"] .skills-search-chrome[data-chrome-pane="installed"] {
+        flex-shrink: 1;
+        min-height: calc(var(--touch-target-min) + 2 * var(--space-1));
+        margin-block: var(--space-1) var(--space-2);
+        padding-block: var(--space-1);
+        overflow: hidden auto;
+    }
+    /* Give the search and the results room for one touch row each. If even those rows don't both fit,
+       the containing view scrolls as needed; the results still keep their own scroller and end gap. */
+    html[data-layout="docked"] .extensions-views:has(> .skills-search-chrome[data-chrome-pane="installed"]:not([hidden])) {
+        overflow-y: auto;
+    }
+    html[data-layout="docked"] .skills-search-chrome[data-chrome-pane="installed"]:not([hidden]) ~ .skills-scroll {
+        min-height: calc(var(--touch-target-min) + 2 * var(--space-1));
+        padding-bottom: 0;
+    }
+    html[data-layout="docked"] #skills-pane-installed { padding-bottom: var(--space-5); }
 }
+/* With the keyboard up, keep Installed's filters on a single sideways strip. Browse's categories already scroll
+   with the results. */
+html[data-layout="docked"][data-pointer="coarse"] body.keyboard-open .skills-filter-strip {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+}
+html[data-layout="docked"][data-pointer="coarse"] body.keyboard-open .skills-filter-strip::-webkit-scrollbar { display: none; }
 .skills-filter-strip { flex-basis: 100%; }
 html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var(--page-header-padding-x)); }
 .skills-category-strip { margin-bottom: var(--space-3); }
@@ -9025,6 +9279,13 @@ dialog .confirm-dialog.is-simple {
     margin: 0;
     overflow-wrap: anywhere;
     white-space: pre-wrap;
+}
+
+/* A list whose values are long (the paths of files that go, confirm_dialog.js `stacked`): each label stands over its
+   value, which takes the dialog's whole measure at every width. */
+.confirm-dialog-detail-list.is-stacked .confirm-dialog-detail-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-1);
 }
 
 /* Widgets page. Masonry (web/modules/masonry.js) measures and packs the cards
@@ -9972,12 +10233,13 @@ html[data-layout="stack"] textarea.chat-input {
 
 html[data-layout="stack"] .chat-toolbar-row {
     --composer-row-gap: 6px;
+    --composer-row-inset: var(--composer-fit-inset, 6px);
     position: static;
     right: auto;
     bottom: auto;
     z-index: auto;
     justify-content: flex-start;
-    padding: 0 6px;
+    padding: 0 var(--composer-row-inset);
 }
 
 /* While the owner reads back through the history the row of capsules folds away (composer_fold.js; owner 19.10, 2A):
@@ -10135,17 +10397,17 @@ body.keyboard-open .chat-find {
         calc(var(--vvh) - var(--chat-header-bar, 56px) - var(--chat-composer-height, 92px) - 2 * var(--space-1)));
 }
 /* A short room's composer keeps --space-1 between its rows (a folded row takes it along) and inside the field (one
-   line there: its corner stays a capsule's, the sheet radius clamped to half its height). */
+   line there: its corner stays a capsule's, the sheet radius clamped to half its height); a failed Send's words keep
+   one line there too, like the draft's, and scroll the rest, so the field's line and staged files keep their place. */
 body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-input-wrap {
     --composer-wrap-gap: var(--space-2);
     gap: var(--composer-wrap-gap);
-    min-height: 0;
 }
 body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-text-row {
     padding-block: var(--space-2);
 }
 body.keyboard-open :is(#page-chat, .chat-instance-panel)[data-short-room] { --composer-typing-pad: var(--space-1); }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] :is(#chat-input-area, .chat-input-area) {
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] :is(#chat-input-area, .chat-input-area) {
     --message-field-max-height: calc(1.45em + 10px);
 }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap {
@@ -10154,8 +10416,12 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-text-row {
     padding-block: var(--space-1);
 }
-/* A room short only for a staged reply and staged files (composer_fold.js syncShortRoom) keeps its feed's 60px: its
-   short-room composer stops that far under the bar, so what floats above the composer stays in the clear. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-send-failure {
+    margin-top: var(--space-1);
+    max-height: calc(var(--type-meta) * var(--line-meta));
+}
+/* A room short only for its staged files, a staged reply with them or not (composer_fold.js syncShortRoom), keeps its
+   feed's 60px: its short-room composer stops that far under the bar, so what floats above the composer stays clear. */
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room="staged"] :is(#chat-input-area, .chat-input-area) {
     max-height: calc(var(--vvh) - var(--chat-top-reserve, 56px) - 60px);
 }
@@ -10167,14 +10433,14 @@ body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-attachment-prev
 }
 /* A short room's staged files lie in one row that scrolls sideways, each file whole with its ×; the strip's edge fades
    where more files wait, as a sideways strip's does, with no scrollbar of its own. */
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-attachment-preview.visible {
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-attachment-preview.visible {
     flex-wrap: nowrap;
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;
 }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-attachment-preview::-webkit-scrollbar { display: none; }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .attach-badge { flex: none; }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-attachment-preview::-webkit-scrollbar { display: none; }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .attach-badge { flex: none; }
 /* There (short by height, or for them) a staged reply and staged files have no room to lie whole together above the
    field's line: they scroll together in the composer, whose line ("+", the words, Send, and ☰ beside them) stays
    anchored at its foot on the field's own material, so the row of files and the reply each come whole into the sight
@@ -10183,7 +10449,7 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
    composer (↓, Back to reading, a dictation's offer), which the scroll then neither clips nor carries; the scroll keeps
    the field's focus ring inside its clip, its foot concentric with the field's corner. The wrap holds the one :has()
    (DEVELOPMENT "Design System"): its rows ask their siblings, and ☰ reads the place the wrap sets. */
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"])) {
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"])) {
     position: static;
     flex-direction: column-reverse;
     overflow: hidden auto;
@@ -10192,24 +10458,26 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
     padding: 0 var(--space-1) var(--space-1);
     margin: 0 calc(-1 * var(--space-1)) calc(-1 * var(--space-1));
     border-radius: 0 0 calc(var(--radius-sheet) + var(--space-1)) calc(var(--radius-sheet) + var(--space-1));
-    /* ☰ at the scroll's foot beside "+": the typing air and the line's padding below it, plus the fold's move down,
-       which the fold's own translate takes back; and what floats above the composer measured from the area: its air
-       above the wrap, its gutters beside it. */
+    /* ☰ at the scroll's foot beside "+": the typing air (at rest the area's own foot, and the line's wider padding)
+       and the line's padding below it, plus the fold's move down, which the fold's own translate takes back; and what
+       floats above the composer measured from the area: its air above the wrap, its gutters beside it. */
     --staged-frame-block: var(--composer-air);
     --staged-frame-inline: var(--room-gutter, var(--space-4));
     --staged-menu-position: absolute;
     --staged-menu-start: calc(var(--room-gutter, var(--space-4)) + 6px);
-    --staged-menu-bottom: calc(var(--composer-typing-pad) + var(--space-1) + var(--fold-menu-dy, 0px));
+    --staged-menu-bottom: calc(var(--composer-typing-pad, max(16px, var(--inset-bottom)) + var(--space-1))
+        + var(--space-1) + var(--fold-menu-dy, 0px));
 }
-/* A file drag's rise for the words' own line above a typed draft holds here too: this wrap's margins would set it back
-   and the feed would move by that line. */
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .drag-active .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"])):has(textarea:not(:placeholder-shown)) {
+/* A file drag's rise for the words' own line above a typed draft (or an empty field's, data-row) holds here too: this
+   wrap's margins would set it back and the feed would move by that line. */
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .drag-active .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"])):has(textarea:not(:placeholder-shown)),
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .drag-active .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"])):has(.chat-drop-hint[data-row]) {
     margin-top: calc(var(--space-2) - var(--space-1) - var(--space-4));
 }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"]))::-webkit-scrollbar { display: none; }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap > .chat-attachment-preview.visible:has(~ .chat-field > .chat-quote--composer:not([data-motion="shut"])) { flex-shrink: 0; order: 3; }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap > .chat-attachment-preview.visible ~ .chat-field:has(> .chat-quote--composer:not([data-motion="shut"])) { flex-shrink: 0; order: 0; }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap > .chat-attachment-preview.visible ~ .chat-field > .chat-quote--composer:not([data-motion="shut"]) ~ .chat-text-row {
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"]))::-webkit-scrollbar { display: none; }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap > .chat-attachment-preview.visible:has(~ .chat-field > .chat-quote--composer:not([data-motion="shut"])) { flex-shrink: 0; order: 3; }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap > .chat-attachment-preview.visible ~ .chat-field:has(> .chat-quote--composer:not([data-motion="shut"])) { flex-shrink: 0; order: 0; }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap > .chat-attachment-preview.visible ~ .chat-field > .chat-quote--composer:not([data-motion="shut"]) ~ .chat-text-row {
     position: sticky;
     bottom: 0;
     z-index: 2;
@@ -10219,32 +10487,55 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
     backdrop-filter: var(--glass);
 }
 /* The folded ☰ stays where the fold puts it, on the line beside "+", unless the wrap above places it. */
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap[data-folded] .chat-toolbar-row > .composer-menu {
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap[data-folded] .chat-toolbar-row > .composer-menu {
     position: var(--staged-menu-position, relative);
     inset-inline-start: var(--staged-menu-start, auto);
     bottom: var(--staged-menu-bottom, auto);
 }
 /* A short room's capsule row frames nothing, in either layout (the stack's row never does): ↓ stands against the wrap,
    or against the area where the wrap scrolls a staged reply and files, as the rules below place it. */
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-toolbar-row {
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-toolbar-row {
     position: static;
 }
-/* Where that place lies in the bar's band (composer_fold.js data-floats-in-bar: the band between the bar and the composer
-   cannot hold ↓), nothing that floats above the composer is shown, ↓, Back to reading or a dictation's offer: a press
-   there would meet the bar's controls. They come back with the band, or once the keyboard goes down. */
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room][data-floats-in-bar] .chat-input-wrap :is(.chat-scroll-bottom-btn, .rw-back, .voice-offer) {
+/* Where the band between the bar and a typing composer cannot hold ↓ (composer_fold.js data-floats-in-bar: a short room,
+   or a taller one whose staged reply takes the band), nothing that floats above the composer is shown, ↓, Back to
+   reading or a dictation's offer: a press there would meet the bar's controls. ↓ among a wide docked composer's
+   capsules ("beside") stands below the bar and stays. They come back with the band, or once the keyboard goes down. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-floats-in-bar] .chat-input-wrap :is(.rw-back, .voice-offer),
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-floats-in-bar=""] .chat-input-wrap .chat-scroll-bottom-btn {
     visibility: hidden;
 }
 /* ↓, Back to reading and a dictation's offer keep their place against the composer's top whichever box frames them, the
    wrap or the area (above): their own rules' offsets, the area's air and gutters taken off. */
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap :is(.chat-scroll-bottom-btn, .rw-back, .voice-offer) {
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap :is(.chat-scroll-bottom-btn, .rw-back, .voice-offer) {
     bottom: calc(100% + var(--space-2) - var(--staged-frame-block, 0px));
 }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .chat-scroll-bottom-btn { inset-inline-end: calc(var(--space-2) + var(--staged-frame-inline, 0px)); }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .rw-back { inset-inline-start: var(--staged-frame-inline, 0px); }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .voice-offer {
-    inset-inline-end: var(--staged-frame-inline, 0px);
-    width: min(calc(100% - 2 * var(--staged-frame-inline, 0px)), 420px);
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .chat-scroll-bottom-btn { inset-inline-end: calc(var(--space-2) + var(--staged-frame-inline, 0px)); }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .rw-back { inset-inline-start: var(--staged-frame-inline, 0px); }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .voice-offer { inset-inline-end: var(--staged-frame-inline, 0px); }
+/* A dictation's offer whose sheet would reach under the bar (a short room's band, a field at its cap, a resting
+   composer's staged files: composer_fold.js data-offer-row) keeps to the band between the bar and its place
+   (--float-band): one row, its note and words scrolling together beside Insert, Copy and Discard, ↓'s height, so the
+   row fits wherever ↓ does. It is as wide as they ask, up to the composer's width less its frame, at most 560px. */
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-offer-row] .chat-input-wrap .voice-offer {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    width: max-content;
+    max-width: min(calc(100% - 2 * var(--staged-frame-inline, 0px)), 560px);
+    padding-block: 0;
+    padding-inline: var(--space-3) var(--space-1);
+}
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-offer-row] .voice-offer > .scroll-fade-focus-frame { flex: 1 1 auto; min-width: 0; }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-offer-row] .voice-offer-text {
+    max-height: min(var(--float-band), var(--offer-body-max));
+    padding-block: var(--space-1);
+}
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-offer-row] .voice-offer-note { margin-bottom: 0; }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-offer-row] .voice-offer-actions { flex: none; margin-top: 0; }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-offer-row] .voice-offer-close {
+    width: var(--control-h-float);
+    height: var(--control-h-float);
 }
 
 /* ===========================================================================
@@ -11469,7 +11760,10 @@ html[data-layout="stack"] .project-panel {
    principle 3: the words that carry the state take the hue; the row's body stays neutral, so rows never alternate);
    the plan, who it is and "checked …" keep the meta ink. Its top stands on the line's top, as its baseline did. */
 .harness-account-meta .meta-fact { display: inline-block; max-width: 100%; overflow: hidden; overflow-wrap: normal; text-overflow: ellipsis; vertical-align: top; }
-.harness-account-meta .meta-fact:not(:last-of-type)::after { content: "\00a0·"; margin-right: 0.35em; color: var(--text-meta); }
+.harness-account-meta .meta-fact:not(:last-of-type, [data-statement])::after { content: "\00a0·"; margin-right: 0.35em; color: var(--text-meta); }
+/* Google's refusal in its own words (#793) is a statement, not one of the facts: it takes lines of its own above them,
+   so where they wrap no separator trails it. */
+.harness-account-meta .meta-fact[data-statement] { display: block; }
 .harness-account-meta .meta-fact[data-tone="warn"] { color: var(--status-warn-word, var(--text-meta)); }
 /* The light seed's half of the warning row (DESIGN seed table: light — the row's tint, its words in their own ink;
    dark — a neutral row, its words in the hue): the one warning row with a body, so the theme scopes its rule here. */
@@ -13251,8 +13545,8 @@ html[data-layout="stack"] .project-panel {
 .chat-quiz-answer,
 .chat-quiz-answer-files { animation: var(--quiz-answer-lit, none) 1.4s ease-out; }
 /* A row that takes focus only to be returned to (a quote's target, a closed row menu) shows the one keyboard ring. */
-:is(.chat-bubble, .chat-live-card, .chat-live-line, .chat-gallery-item, .chat-file-item, .chat-quiz-option, .chat-quiz-answer, .chat-quiz-answer-files)[tabindex="-1"]:focus { outline: none; }
-:is(.chat-bubble, .chat-live-card, .chat-live-line, .chat-gallery-item, .chat-file-item, .chat-quiz-option, .chat-quiz-answer, .chat-quiz-answer-files)[tabindex="-1"]:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+:is(.chat-bubble, .chat-live-card, .chat-live-line, .chat-gallery-item, .chat-file-item, .chat-quiz-option, .chat-quiz-answer, .chat-quiz-answer-files, .model-wait-row, .model-waits)[tabindex="-1"]:focus { outline: none; }
+:is(.chat-bubble, .chat-live-card, .chat-live-line, .chat-gallery-item, .chat-file-item, .chat-quiz-option, .chat-quiz-answer, .chat-quiz-answer-files, .model-wait-row, .model-waits)[tabindex="-1"]:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) {
     :is(.chat-bubble, .chat-live-card, .chat-live-line, .chat-gallery-item, .chat-file-item, .chat-quiz-option, .chat-quiz-answer, .chat-quiz-answer-files).is-quote-target { animation: none; transition: none; box-shadow: 0 0 0 3px var(--accent-25); }
     .chat-quiz-option.chosen.is-quote-target { box-shadow: var(--tone-chosen-answer-shadow), 0 0 0 3px var(--accent-25); }

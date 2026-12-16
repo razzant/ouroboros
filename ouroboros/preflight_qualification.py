@@ -10,6 +10,7 @@ the serving HEAD it adopts onto and carried every widening its commits declared.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -18,13 +19,26 @@ _HOW = ("a run that also carried uncommitted or untracked files does not count; 
         "for verifier, cutover or broad changes), then request the restart again")
 
 
-def _git(repo, *args):
-    return subprocess.run(["git", *args], cwd=str(repo), capture_output=True, text=True, timeout=60)
+def _git(repo, *args, text=True):
+    from ouroboros.git_observation import host_git_env  # read-only inspection, as test_selection's
+
+    return subprocess.run(["git", *args], cwd=str(repo), capture_output=True, text=text, timeout=60, env=host_git_env())
 
 
 def _commit_tree(repo, commit) -> str:
     tree = _git(repo, "rev-parse", "--verify", f"{commit}^{{tree}}")
     return "" if tree.returncode else tree.stdout.strip()
+
+
+def _web_tests(repo, commit):
+    """``web/tests/*.test.js`` of ``commit``, web-relative as ``preflight_node.candidate_node_tests`` lists a
+    checkout's, names whole (spaces too); ``None`` when Git cannot list the tree."""
+    listed = _git(repo, "ls-tree", "-z", commit, "--", "web/tests/", text=False)
+    if listed.returncode:
+        return None
+    entries = (entry.partition(b"\t") for entry in listed.stdout.split(b"\0") if entry)
+    return sorted(os.fsdecode(name).removeprefix("web/") for meta, _tab, name in entries
+                  if meta.split(b" ")[1:2] == [b"blob"] and name.endswith(b".test.js"))
 
 
 def _exact_proof(ctx, repo, commit, *, require_full):
@@ -78,20 +92,25 @@ def receipt_for_commit(data_dir, repo, commit, local=None, gaps=None) -> dict:
     (only for a ``local`` adoption) a selected one whose scope qualifies it; ``gaps``
     collects why the selected records found do not."""
     from ouroboros.preflight_receipts import RECEIPT_SCHEMA, RECEIPTS_DIR, SELECTED_SCHEMA, _record_problem
+    from ouroboros.test_selection import node_scope
 
     tree = _commit_tree(repo, commit)
-    if not tree:
+    web_tests = _web_tests(repo, commit) if tree else None
+    if web_tests is None:  # an unreadable tree is no proof that the commit has no web tests
         return {}
-    # The run must have carried the Node lane exactly when this commit has web tests.
-    node_ran = any(name.endswith(".test.js") for name in _git(repo, "ls-tree", "-r", "--name-only", commit, "--",
-                                                               "web/tests").stdout.split())
     selected = {}
     for path in sorted((Path(data_dir) / "state" / RECEIPTS_DIR).glob("*.json")):
         try:
             document = json.loads(path.read_text(encoding="utf-8"))
             identity = document["identity"]
-            if (identity["head"] != commit or not identity["tree"] == identity["index_tree"] == tree
-                    or _record_problem(document, identity, node_ran)):
+            if identity["head"] != commit or not identity["tree"] == identity["index_tree"] == tree:
+                continue  # another commit's record: nothing more of it is read
+            # The run must have carried every web test of this commit; a selected one, what its scope selects of
+            # them under the loaded policy (whose digest `_scope_gap` requires of the record).
+            expected = web_tests
+            if identity["schema"] == SELECTED_SCHEMA:
+                expected = node_scope(identity["scope"]["changed"], web_tests)[0] or web_tests
+            if _record_problem(document, identity, expected):
                 continue
             found = {"source": "receipt", "key": path.stem, "head": commit, "tree": tree,
                      "created_at": document["created_at"], "phase": document["phase"]}

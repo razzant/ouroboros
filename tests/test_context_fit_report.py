@@ -110,6 +110,167 @@ def test_view_counts_name_todays_forms_by_the_law_of_forms():
     assert 'F6w' not in result['emergency']  # those rows are swallowed by the count
 
 
+def test_told_reply_cost_measures_the_rendered_pair_and_preserves_other_words(tmp_path, monkeypatch):
+    from devtools import _context_fit_accounting as accounting
+    from devtools.context_fit_report import ordinary_route, start_text
+    from ouroboros import context_fit as cf
+    from ouroboros import memory_floor as mf
+    from tests import _memory_view_synthetic as syn
+
+    texts = ['TOLD `with escapes` "quoted" \\ and 日本語.\n' * 41,
+             'ALREADY ADDRESSED. ' * 19, 'EXACT OWNER.', 'EXACT UNREAD.', 'EXACT UNTOLD.']
+    remote = syn.place(8, [('ouroboros', 'Ouroboros', body, 1) for body in texts])
+    words = remote['rooms'][0]['words']
+    for i, word in enumerate(words[:2]):
+        word.update(rank=0, task_id=f'known-{i}', gist={
+            'address': word['address'], 'summary': f'Recorded telling {i}. Longer continuation.', 'ts': word['ts']})
+    words[2].update(kind='human', owner_side=True, task_id='known-0', gist=words[0]['gist'])
+    words[3].update(kind='human', rank=2, task_id='known-0', gist=words[0]['gist'])
+    hidden = syn.place(9, [('ouroboros', 'Ouroboros', 'GROUP-HIDDEN REPLY.', 0)])
+    hidden['rooms'][0]['words'][0].update(task_id='hidden', gist=words[1]['gist'])
+    snap = syn.snapshot(room_facts=syn.room('1'), conversations=[remote, hidden])
+    core = cf.ContextCore(base_prompt='SYSTEM', bible_md='BIBLE', memory_view=snap, body_map='',
+                          development_md='', semi_stable_text='', dynamic_text='',
+                          user_content_json=json.dumps('Current assignment.'))
+    schemas = scale.tools()
+
+    # Start from a real plan with two preexisting floor choices. Leave the row
+    # and group in the capture so a selector using gist alone overcounts.
+    build = cf.build_context_fit_plan
+
+    def with_prior_choices(*args, **kwargs):
+        plan = build(*args, **kwargs)
+        return mf.select_view(plan, plan.initial_mode, [f"F6w:{words[1]['id']}", f"F6g:{hidden['key']}"])
+
+    monkeypatch.setattr(cf, 'build_context_fit_plan', with_prior_choices)
+    calls = []
+    physical_fit = accounting.physical_fit
+
+    def record(plan, messages, sent, **kwargs):
+        calls.append((plan, messages, sent))
+        return physical_fit(plan, messages, sent, **kwargs)
+
+    monkeypatch.setattr(accounting, 'physical_fit', record)
+    facts, limit = ordinary_route(10_000)
+    result = measure_core(core, schemas, root=tmp_path, window=100_000, reserve=10_000, ratio=1.5,
+                          route_facts=facts, response_limit=limit, told_reply_cost=True)
+    baseline, control, alternate = calls
+    assert baseline[1:] == control[1:]
+    assert control[1][1:] == alternate[1][1:]
+    assert baseline[2] == alternate[2] == schemas
+    before, after = (start_text(frame[1]) for frame in (control, alternate))
+    assert texts[0] in before and texts[0] not in after
+    assert 'Recorded telling 0.' not in before and 'Recorded telling 0.' in after
+    assert '### Physical floor' in before and '### Physical floor' in after
+    for word in words[2:]:
+        assert word['line'] in before and word['line'] in after
+    assert texts[1] not in before and texts[1] not in after
+    assert 'GROUP-HIDDEN REPLY.' not in before and 'GROUP-HIDDEN REPLY.' not in after
+    expected = []
+    for plan, messages, sent in (control, alternate):
+        raw = cf.estimate_context_prompt_tokens(messages, sent, provider=plan.provider)
+        used = (3 * raw + 1) // 2
+        expected.append(dict(raw_input_tokens=raw, input_tokens=used, total_tokens=used + 10_000,
+                             margin_tokens=result['window'] - 10_000 - used))
+    cost = result['told_reply_cost']
+    assert cost == dict(eligible_replies=1, excluded_replies=0, control=expected[0], alternate=expected[1],
+                        alternate_verdict='fits', input_tokens_saved=expected[0]['input_tokens'] - expected[1]['input_tokens'])
+    assert cost['input_tokens_saved'] > 0
+    assert before.split('### Physical floor')[1] != after.split('### Physical floor')[1]
+    assert result['input_tokens'] == cost['control']['input_tokens']
+
+
+def test_told_reply_cost_noop_and_refusal(tmp_path):
+    from devtools.context_fit_report import Unmeasurable
+    from ouroboros.context_fit import ContextCore
+    from tests import _memory_view_synthetic as syn
+
+    remote = syn.place(8, [('ouroboros', 'Ouroboros', 'No recorded telling.', 1)])
+    snap = syn.snapshot(room_facts=syn.room('1'), conversations=[remote])
+    core = ContextCore(base_prompt='SYSTEM', bible_md='BIBLE', memory_view=snap, body_map='',
+                       development_md='', semi_stable_text='', dynamic_text='',
+                       user_content_json=json.dumps('Current assignment.'))
+    args = dict(root=tmp_path, reserve=10_000, told_reply_cost=True)
+    result = measure_core(core, [], window=100_000, **args)
+    cost = result['told_reply_cost']
+    assert cost['eligible_replies'] == cost['input_tokens_saved'] == 0
+    assert cost['control'] == cost['alternate']
+    assert cost['control']['input_tokens'] == result['input_tokens']
+    with pytest.raises(Unmeasurable, match='needs a fitting ordinary first-request candidate'):
+        measure_core(core, [], window=1000, **args)
+    with pytest.raises(Unmeasurable, match='aggregate output only'):
+        measure_core(core, [], window=100_000, dump=tmp_path / 'start.txt', **args)
+    assert not (tmp_path / 'start.txt').exists()
+
+
+def test_told_reply_cost_keeps_the_start_only_shortfall_note_when_nothing_can_fold(tmp_path):
+    from dataclasses import replace
+
+    from devtools.context_fit_report import ordinary_route
+    from ouroboros.section_floor import HostSection
+
+    base = scale.core(tmp_path)
+    extra = HostSection('additional_held_context', scale.text('Other held facts', 24_000))
+    core = replace(base, dynamic_sections=(*base.dynamic_sections, extra))
+    facts, limit = ordinary_route(10_000)
+    result = measure_core(core, scale.tools(), root=tmp_path, window=92_000, reserve=10_000,
+                          route_facts=facts, response_limit=limit, told_reply_cost=True)
+    assert result['verdict'] == 'fits' and result['work_room_deficit_tokens'] > 0
+    cost = result['told_reply_cost']
+    assert cost['eligible_replies'] == cost['input_tokens_saved'] == 0
+    assert cost['control'] == cost['alternate']
+    assert cost['control']['input_tokens'] == result['input_tokens']
+
+
+@pytest.mark.parametrize('overflow', [False, True])
+def test_told_reply_cost_keeps_negative_savings_and_refuses_a_changed_control(tmp_path, monkeypatch, overflow):
+    from dataclasses import replace
+
+    from devtools.context_fit_report import Unmeasurable
+    from ouroboros import memory_floor as mf
+    from ouroboros.context_fit import ContextCore
+    from tests import _memory_view_synthetic as syn
+
+    remote = syn.place(8, [('ouroboros', 'Ouroboros', 'Done.', 1)])
+    word = remote['rooms'][0]['words'][0]
+    # A single sentence stays whole even if the alternate outgrows the window.
+    summary = 'overflow ' * 50_000 if overflow else 'The work took longer to describe than this one short reply.'
+    word.update(rank=0, task_id='known-0', gist={'address': word['address'], 'ts': word['ts'], 'summary': summary})
+    snap = syn.snapshot(room_facts=syn.room('1'), conversations=[remote])
+    core = ContextCore(base_prompt='SYSTEM', bible_md='BIBLE', memory_view=snap, body_map='',
+                       development_md='', semi_stable_text='', dynamic_text='',
+                       user_content_json=json.dumps('Current assignment.'))
+    args = dict(root=tmp_path, reserve=10_000, told_reply_cost=True)
+    cost = measure_core(core, [], window=100_000, **args)['told_reply_cost']
+    assert cost['eligible_replies'] == 1 and cost['alternate_verdict'] == ('context_capacity' if overflow else 'fits')
+    assert (cost['alternate']['margin_tokens'] < 0) == overflow
+    assert cost['input_tokens_saved'] == cost['control']['input_tokens'] - cost['alternate']['input_tokens'] < 0
+
+    select = mf.select_view
+
+    def different_control(plan, mode, addresses):
+        redrawn = select(plan, mode, addresses)
+        projection = replace(redrawn.projection(mode), user_content_json=json.dumps('Different assignment.'))
+        return replace(redrawn, **{f'{mode}_projection': projection})
+
+    monkeypatch.setattr(mf, 'select_view', different_control)
+    with pytest.raises(Unmeasurable, match='could not reproduce the original request'):
+        measure_core(core, [], window=100_000, **args)
+
+
+def test_told_reply_cost_rejects_dump_and_session_measurement(tmp_path, capsys):
+    from devtools.context_fit_report import Unmeasurable, main
+
+    data, dump = tmp_path / 'data', tmp_path / 'start.txt'
+    for key, value in [('dump', dump), ('session_provider', 'gemini_live')]:
+        with pytest.raises(SystemExit) as exc:
+            main(['--data', str(data), '--room', '1', '--window', '92000', '--reserve', '10000',
+                  '--told-reply-cost', '--' + key.replace('_', '-'), str(value)])
+        assert exc.value.code == 2 and 'aggregate only' in capsys.readouterr().err
+        with pytest.raises(Unmeasurable, match='aggregate output only'):
+            report(data, 1, 92000, 10000, told_reply_cost=True, **{key: value})
+    assert not dump.exists()
+
 
 @pytest.mark.parametrize('stored_tail', [False, True])
 def test_real_scale_root_read_only_report(tmp_path, monkeypatch, capsys, stored_tail):
@@ -147,6 +308,7 @@ def test_real_scale_root_read_only_report(tmp_path, monkeypatch, capsys, stored_
     monkeypatch.setattr(sqlite3, 'connect', connect)
     result = report(root, 1, 92000, 10000)
     assert connected and fingerprint(root) == before
+    assert 'told_reply_cost' not in result
     assert sum(row['count'] for row in result['blocks'] if row['block'] == 'other conversations') == 228
     assert sum(row['count'] for row in result['blocks'] if row['block'] == 'this room notes') == 6
     assert any(row['count'] and row['form'] in ('line', 'aggregate') for row in result['blocks']
@@ -159,10 +321,21 @@ def test_real_scale_root_read_only_report(tmp_path, monkeypatch, capsys, stored_
         sqlite3.connect(root / 'forbidden.sqlite')
     (root / 'state/server_process.json').write_text(json.dumps({'pid': os.getpid()}))
     before_snapshot = fingerprint(root)
-    assert main(['--data', str(root), '--room', '1', '--window', '92000', '--reserve', '10000',
-                 '--snapshot', '--json']) == 0
+    args = ['--data', str(root), '--room', '1', '--window', '92000', '--reserve', '10000',
+            '--snapshot', '--told-reply-cost']
+    assert main([*args, '--json']) == 0
     copied = json.loads(capsys.readouterr().out)
     assert copied['snapshot'] and copied['verdict'] == 'fits'
+    cost = copied['told_reply_cost']
+    assert cost['control']['input_tokens'] == copied['input_tokens']
+    assert cost['input_tokens_saved'] == cost['control']['input_tokens'] - cost['alternate']['input_tokens']
+    if not stored_tail:
+        # Format the same capture twice: a fresh start can differ in clock and disk facts.
+        with monkeypatch.context() as text_run:
+            text_run.setattr('devtools.context_fit_report.report', lambda *a, **kw: copied)
+            assert main(args) == 0
+        line = capsys.readouterr().out.splitlines()[-1]
+        assert line.startswith('Told reply cost: ') and json.loads(line.split(': ', 1)[1]) == cost
     assert fingerprint(root) == before_snapshot
     print('SCALE_ROOT_REPORT ' + json.dumps(result, sort_keys=True))
     print('SCALE_ROOT_SNAPSHOT_REPORT ' + json.dumps(copied, sort_keys=True))
@@ -290,12 +463,13 @@ def test_snapshot_measures_a_held_root_and_its_wal_without_probing_liveness(tmp_
         alive, snapshot, copies, opened = readonly.server_alive, readonly.snapshot_root, [], []
 
         def copy_then_read(source, destination):
-            snapshot(source, destination)
+            pending_files = snapshot(source, destination)
             assert not (destination / 'state/dialog.sqlite-wal').exists()
             uri = dialogue_store.path(destination).as_uri() + '?mode=ro&immutable=1'
             with closing(sqlite3.connect(uri, uri=True)) as db:
                 copies.append((destination, db.execute(
                     "SELECT count(*) FROM dialogue WHERE client_message_id = 'wal-only'").fetchone()[0]))
+            return pending_files
         connect = sqlite3.connect
 
         def recorded(database, *args, **kwargs):

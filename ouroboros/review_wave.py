@@ -33,23 +33,68 @@ class ReviewWave:
         self.detached = False
         self.reason = ""
         self.operation = None
+        self.continuation_wait = None
+        self._receiving_continuations = False
         self.condition = threading.Condition(threading.RLock())
+
+    @contextmanager
+    def continuation_observation(self):
+        """Keep one continuation's author wait until the fan-out returns.
+
+        Another drain can arrive after that seat answered. It can observe the author's
+        wait without entering that seat's execution, control or clock scope.
+        """
+        self._receiving_continuations = True
+        try:
+            yield
+        finally:
+            with self.condition:
+                self._receiving_continuations = False
+                held, self.continuation_wait = self.continuation_wait, None
+            if held is not None:
+                held.drain_returned()
+
+    def keep_continuation_wait(self, operation):
+        if getattr(operation, "continuation_author", None) is not None:
+            with self.condition:
+                if self._receiving_continuations and self.continuation_wait is None and operation.enter():
+                    self.continuation_wait = operation
+
+    @contextmanager
+    def recorded_continuation_wait(self, request, custodian):
+        """Observe an exact continued seat without joining its launch or clock scope.
+
+        The collector passes its own live custodian, or None after proving a pending entered start.
+        The fan-out retains one local wait; after detach the worker can keep it through settlement.
+        """
+        from ouroboros.model_wait import current_model_wait
+        from ouroboros.review_operation import ReviewOperation
+        from ouroboros.review_pause import author_drain
+
+        parent = current_model_wait()
+        with self.condition:
+            if self._receiving_continuations and self.continuation_wait is None:
+                if custodian is not None:
+                    self.keep_continuation_wait(custodian)
+                elif parent is not None and parent.task_id == request.task_id:
+                    operation = ReviewOperation(parent=parent, request=request, task_id=parent.task_id,
+                                                result_root=parent.canonical_root, wait_only=True)
+                    self.keep_continuation_wait(operation)
+                    operation.register()
+            wait = self.continuation_wait
+        with author_drain(parent, wait):
+            yield
 
     def _inherit_detach(self, entry):
         entry.author_left_for = self.reason
         if self.reason:
             return
-        from ouroboros.owner_pause import episode_armed, launch_lock
-        from ouroboros.review_pause import _author_coordinates
+        from ouroboros.owner_pause import launch_lock
+        from ouroboros.review_pause import hold_review_launch, operation_author_coordinates
 
-        root, task, _ = _author_coordinates(self.operation.wait)
+        root, task, _ = operation_author_coordinates(self.operation)
         with launch_lock(root, task):
-            recovered = not entry.started_at and any(entry.retry_state.get(key) for key in
-                                                    ("pending_invocation_id", "delegated_run_id"))
-            if not recovered and not entry.event.is_set() and not episode_armed(entry.episode):
-                entry.pause_before_launch = True
-                if isinstance(entry.episode, dict):
-                    entry.episode["pause_before_launch"] = True
+            hold_review_launch(entry)
 
     def register(self, entry):
         with self.condition:
@@ -60,7 +105,8 @@ class ReviewWave:
 
     def observe_detach(self, operation, observer):
         with self.condition:
-            if not self.detached and observer(operation, list(self.entries.values())):
+            operation = operation or self.continuation_wait
+            if not self.detached and operation is not None and observer(operation, list(self.entries.values())):
                 self.detached, self.operation = True, operation
                 self.reason = next((getattr(entry, "author_left_for", "") for entry in self.entries.values()), "")
                 self.condition.notify_all()
@@ -110,15 +156,17 @@ class ReviewWave:
             pending.difference_update(expired)
             if not pending:
                 break
-            if operation is not None and self.observe_detach(operation, detaches):
-                return actors, True  # launched episodes finish; unsent preparation stays owned and cannot launch
+            # Launched episodes finish; unsent preparation stays owned and cannot launch. A drain no author operation
+            # owns (a recorded seat this call neither chose nor proved unsent) leaves with its wave, sending nothing new.
+            if self.observe_detach(operation, detaches):
+                return actors, True
             remaining = min(review_pause.DETACH_POLL_SEC if slot_entries[slot_id].waiting_for_capacity
                             else slot_deadlines[slot_id] - clock(slot_id) for slot_id in pending)
             if calendar_remaining is not None and pending & waiting_slots:
                 remaining = min(remaining, calendar_remaining)
             if drain_deadline is not None:
                 remaining = min(remaining, drain_deadline - time.monotonic())
-            remaining = review_pause.drain_slice(operation, remaining)  # the author's fence is re-read each slice
+            remaining = review_pause.drain_slice(remaining)  # the author's fence and the wave's detach, each slice
             try:
                 # A slot can expire between the expiry check and the clock reread.
                 actor = result_queue.get(timeout=max(0.0, remaining))
@@ -131,28 +179,56 @@ class ReviewWave:
 
 
     @staticmethod
-    def release_roster(request, slots, slot_entries, returned_ids, slot_deadlines, clock):
+    def release_roster(request, slots, slot_entries, returned, slot_deadlines, clock):
         """Register the WHOLE released roster under ONE lock hold before any released row is
         minted: a slot settling at once then finds the complete roster and cannot split the
         wave into two frames. A settled slot or one past its own window is not released."""
-        from ouroboros.review_custody import _ACTIVE_LOCK, _RELEASED_WAVES, _wave_key
+        from ouroboros.review_custody import RELEASED_UNRESOLVED, _ACTIVE_LOCK, _RELEASED_WAVES, _wave_key, released_slot_unresolved
 
         released_ids = set()
         with _ACTIVE_LOCK:
             for slot in slots:
                 slot_id = str(getattr(slot, "slot_id", "") or "")
                 entry = slot_entries.get(slot_id)
-                if (slot_id in returned_ids or entry is None or entry.event.is_set()
+                if (slot_id in returned or entry is None or entry.event.is_set()
                         or slot_deadlines.get(slot_id, 0.0) <= clock(slot_id)):
                     continue
                 entry.released_early = True
                 released_ids.add(slot_id)
-            if released_ids:
-                # A collection re-releases the wave: merging keeps the recorded outcomes.
-                roster = _RELEASED_WAVES.setdefault(_wave_key(request), {"slots": {}, "total": len(slots)})
-                for slot_id in released_ids:
-                    roster["slots"].setdefault(slot_id, "")
+            key, plan = _wave_key(request), getattr(request, "surface", "") == "plan_review"
+            roster = _RELEASED_WAVES.get(key)
+            if released_ids and roster is None:
+                roster = _RELEASED_WAVES[key] = {"slots": {}, "total": len(slots)}
+            if roster is None:
+                return released_ids
+            for sid in released_ids:
+                roster["slots"].setdefault(sid, "")
+                if plan:
+                    _bind_released_plan_slot(roster, sid, slot_entries[sid].operation_id)
+            if plan:
+                # A fast answer has no released callback; carry its evidence in the same wave, even when
+                # every seat in this continuation's own subset already returned.
+                for slot in slots:
+                    sid = slot.slot_id
+                    entry = slot_entries.get(sid)
+                    actor = returned.get(sid) or (entry.actor if entry is not None and entry.event.is_set() else None)
+                    if actor is not None and actor.operation_state not in {"pending_dispatch", "in_flight"}:
+                        if sid in released_ids:  # the registered worker, not the barrier, will publish this seat
+                            continue
+                        _bind_released_plan_slot(roster, sid, actor.operation_id)
+                        roster["slots"][sid] = RELEASED_UNRESOLVED if released_slot_unresolved(actor) else str(actor.status or "settled")
+                        roster.setdefault("actors", {})[sid] = {"actor": copy.deepcopy(actor), "slot": slot}
         return released_ids
+
+
+def _bind_released_plan_slot(roster, seat_id, operation_id):
+    """Under the release lock, a successor replaces the old operation; same-operation joins keep its outcome."""
+    operations = roster.setdefault("operations", {})
+    if operations.get(seat_id) != operation_id:
+        operations[seat_id] = operation_id
+        roster["slots"][seat_id] = ""
+        (roster.get("actors") or {}).pop(seat_id, None)
+
 
 @contextmanager
 def review_wave_scope(capacity=None):

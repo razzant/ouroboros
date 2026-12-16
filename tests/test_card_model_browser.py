@@ -748,13 +748,23 @@ def test_a_receipt_arriving_with_the_sheet_open_moves_nothing_and_a_long_ordinar
                             if abs(one[0] - two[0]) > 0.5 or abs(one[1] - two[1]) > 0.5]
                 return out
 
+            def open_before_receipt(task):
+                page.click(_fact(task))
+                # WebKit can still show the opening scale on a busy runner. Measure only
+                # the fully open sheet, before the first receipt for this observation.
+                page.wait_for_function("""() => {
+                    const sheet = document.querySelector('.ui-popup.model-sheet');
+                    return sheet?.querySelector('.chat-model-row') && sheet.getClientRects().length
+                        && sheet.querySelector('.card-model-served')?.textContent === ''
+                        && getComputedStyle(sheet).transform === 'none'
+                        && !sheet.getAnimations().some(a => a.pending || a.playState === 'running');
+                }""", timeout=10_000)
+                return page.evaluate(geometry)
+
             for task in ("t-own", "t-follow"):  # a choice of the owner's, and an inherited one: the same held line
                 _quiet(page)  # no toast sits over the next sheet when it opens
                 _show(page, task)
-                page.click(_fact(task))
-                page.wait_for_selector(".ui-popup.model-sheet .chat-model-row", timeout=10_000)
-                page.wait_for_timeout(450)  # the sheet's own opening motion ends before anything is measured
-                before = page.evaluate(geometry)
+                before = open_before_receipt(task)
                 assert before["served"][0][0] > before["head"][0][0], (task, before)  # the held line is there
                 assert page.evaluate(
                     "() => document.querySelector('.ui-popup.model-sheet .card-model-served').textContent") == ""
@@ -781,10 +791,7 @@ def test_a_receipt_arriving_with_the_sheet_open_moves_nothing_and_a_long_ordinar
                 "(sel) => document.querySelector(sel)?.getClientRects().length > 0", arg=_fact(task), timeout=15_000)
             _quiet(page)
             _show(page, task)
-            page.click(_fact(task))
-            page.wait_for_selector(".ui-popup.model-sheet .chat-model-row", timeout=10_000)
-            page.wait_for_timeout(450)
-            before = page.evaluate(geometry)
+            before = open_before_receipt(task)
             for words, last in (
                     ("asked Standard · sent Standard · served Standard",
                      {"requested": "standard", "submitted": "standard", "observed": "standard"}),

@@ -8,15 +8,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createClaudexorStatusStore } from '../modules/claudexor_status_store.js';
+import {
+    LOCATION_REFUSAL_SENTENCE,
+    accountLoginOutcome,
+    createClaudexorStatusStore,
+} from '../modules/claudexor_status_store.js';
 import {
     normalizeProfileName,
     profileNameSubmission,
     preserveCardFocus,
     JOB_POLL_GIVE_UP_FAILURES,
+    LOGIN_CARD_COMPACT,
+    LOGIN_CARD_FULL,
     LOGIN_CUSTODY_RELEASED,
     LOGIN_CUSTODY_RETAINED,
     LOGIN_CUSTODY_UNKNOWN,
+    LOCATION_UNAVAILABLE_SIGNIN_NOTE,
+    UNCONFIRMED_ROW_TEXT,
+    UNCONFIRMED_TEXT,
     cancelLoginJob,
     createLoginCardController,
     loginCardHtml,
@@ -46,11 +55,18 @@ function interactiveHost() {
             if (!marker || !this.innerHTML.includes(marker)) return null;
             return {
                 open: false,
-                addEventListener(type, callback) { listeners.set(`${selector}:${type}`, callback); },
+                addEventListener(type, callback) {
+                    listeners.set(`${selector}:${type}`, type === 'input' ? value => {
+                        this.value = value;
+                        callback({ target: this });
+                    } : callback);
+                },
             };
         },
         querySelectorAll: () => [],
         click(selector) { listeners.get(`${selector}:click`)?.({ preventDefault() {} }); },
+        input(selector, value) { listeners.get(`${selector}:input`)?.(value); },
+        key(selector, key) { listeners.get(`${selector}:keydown`)?.({ key, preventDefault() {} }); },
     };
 }
 
@@ -235,6 +251,848 @@ test('an unconfirmed re-check says unknown, never a hard failure', async (t) => 
     ctl.dispose();
     store.dispose();
     t.mock.timers.reset();
+});
+
+// Claudexor #793, synthetic: Antigravity accounts as the engine types them. Google refusing a signed-in account where
+// the engine runs is `available + failed` from `vendor` with the typed reason the gateway asks for; the engine ends
+// that account's sign-in as an unproven verification whose message quotes Google.
+const AGY_REFUSED = { availability: 'available', verification: 'failed', verification_source: 'vendor',
+    verification_reason: 'unsupported_location', detail: LOCATION_REFUSAL_SENTENCE, last_verified_at: null };
+const AGY_PASSED = { availability: 'available', verification: 'passed', verification_source: 'vendor' };
+const AGY_NOT_RUN = { availability: 'available', verification: 'not_run', verification_source: 'local_store' };
+const READS_OK = { catalog: 'ok', accounts: 'ok', quota: 'ok' };
+
+function agyPayload(statuses, reads = READS_OK) {
+    return {
+        daemon: { state: 'running', engine_version: '3.8.0', runtime: {} },
+        harnesses: [{ id: 'agy' }], quota: [], reads,
+        profiles: { profiles: Object.entries(statuses).map(([id, status]) => ({
+            profile: { harness_id: 'agy', profile_id: id, display_name: id, enabled: true },
+            status: { harness_id: 'agy', profile_id: id, ...status } })) },
+    };
+}
+
+function agyLogin(id, message = `agy profile "${id}" signed in, but the vendor refused the account: ${LOCATION_REFUSAL_SENTENCE}`) {
+    return async (url, init = {}) => {
+        if (url === '/api/claudexor/login' && init.method === 'POST') {
+            return json(200, { job_id: `job-${id}`, job: { state: 'running', profileId: id } });
+        }
+        if (url.startsWith('/api/claudexor/login/')) {
+            return json(200, { job: { state: 'failed', profileId: id, outcome: { reason: 'auth_not_ready' }, message } });
+        }
+        return json(404, {});
+    };
+}
+
+const quietDoc = { hidden: false, addEventListener() {}, removeEventListener() {} };
+
+test('a sign-in whose account Google refuses where it runs says so as its own settled outcome (#793)', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const store = createClaudexorStatusStore({ fetchImpl: async () => json(200, agyPayload({ abroad: AGY_REFUSED })),
+        doc: quietDoc });
+    store.subscribe(() => {}, { visible: () => false });
+    const host = fakeHost();
+    let settled = 0;
+    const ctl = createLoginCardController({ host, store, fetchImpl: agyLogin('abroad'), onSettled: () => { settled += 1; } });
+    await ctl.start('agy', 'abroad');
+    assert.equal(store.polling, true, 'the running sign-in holds the status poll');
+    t.mock.timers.tick(3000);
+    await flush();
+    await flush();
+    const html = host.innerHTML;
+    assert.match(html, /data-tone="warn" data-login-verdict>Signed in, but Google refused this account in this location\./);
+    assert.ok(!html.includes('Signed in.') && !html.includes('Sign-in failed') && !html.includes('Could not confirm'), html);
+    assert.ok(!html.includes('data-login-retry'), 'nothing to retry: another sign-in changes nothing');
+    assert.ok(!html.includes('data-login-detail'), 'Google\'s words are the account row\'s, not repeated here');
+    assert.equal(ctl.active.verdict.kind, 'refused');
+    assert.equal(settled, 1);
+    assert.equal(store.polling, false, 'the login hold is released');
+    ctl.dispose();
+    store.dispose();
+    t.mock.timers.reset();
+});
+
+test('a sibling\'s refusal never answers another account\'s sign-in (#793)', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const store = createClaudexorStatusStore({
+        fetchImpl: async () => json(200, agyPayload({ abroad: AGY_REFUSED, home: AGY_NOT_RUN })), doc: quietDoc });
+    const host = fakeHost();
+    const ctl = createLoginCardController({ host, store,
+        fetchImpl: agyLogin('home', 'agy profile "home" could not be verified within 120s of the login command completing.') });
+    await ctl.start('agy', 'home');
+    t.mock.timers.tick(3000);
+    await flush();
+    for (let i = 0; i < 4; i += 1) { t.mock.timers.tick(2500); await flush(); }
+    assert.ok(host.innerHTML.includes('Could not confirm the sign-in yet'), host.innerHTML);
+    assert.ok(!host.innerHTML.includes('Google refused'), 'the refusal belongs to the account it names');
+    ctl.dispose();
+    store.dispose();
+    t.mock.timers.reset();
+});
+
+test('the re-check never answers from a held, failed or discarded roster, though it said signed in before (#793)', async (t) => {
+    // The roster read before the sign-in says the account passed. Once the job settles, every read fails or the host
+    // discards it (it crossed the settled job: its held roster comes back marked not read), in the loop and after it.
+    for (const answers of [['failed', 'failed', 'failed', 'failed'], ['failed', 'discarded', 'discarded', 'discarded']]) {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        let answer = 'ok';
+        const store = createClaudexorStatusStore({ doc: quietDoc, fetchImpl: async () => (answer === 'failed'
+            ? json(503, { error: 'engine unreachable' })
+            : json(200, agyPayload({ abroad: AGY_PASSED },
+                answer === 'discarded' ? { ...READS_OK, accounts: 'not_read' } : READS_OK))) });
+        await store.refresh();
+        assert.equal(accountLoginOutcome(store.snapshot, 'agy', 'abroad'), 'passed', 'held from before the sign-in');
+        const host = fakeHost();
+        const ctl = createLoginCardController({ host, store, fetchImpl: agyLogin('abroad',
+            'agy profile "abroad" could not be verified within 120s of the login command completing.') });
+        await ctl.start('agy', 'abroad');
+        answer = answers[0];
+        t.mock.timers.tick(3000);
+        await flush();
+        for (const next of answers.slice(1)) {
+            answer = next;
+            t.mock.timers.tick(2500);
+            await flush();
+        }
+        t.mock.timers.tick(2500);
+        await flush();
+        assert.equal(accountLoginOutcome(store.snapshot, 'agy', 'abroad'), 'passed', 'the held roster still says passed');
+        assert.ok(host.innerHTML.includes('Could not confirm the sign-in yet'), `${answers}: ${host.innerHTML}`);
+        assert.ok(!host.innerHTML.includes('Signed in.'), `${answers}: never from a roster older than the settled job`);
+        ctl.dispose();
+        store.dispose();
+        t.mock.timers.reset();
+    }
+});
+
+test('a roster accepted after discarded ones answers the re-check (#793)', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    // Not signed in before; the discarded answer lists the login but is the host's held memory, not a read.
+    let answer = 'before';
+    const store = createClaudexorStatusStore({ doc: quietDoc, fetchImpl: async () => json(200,
+        agyPayload({ abroad: answer === 'before' ? AGY_NOT_RUN : AGY_PASSED },
+            answer === 'discarded' ? { ...READS_OK, accounts: 'not_read' } : READS_OK)) });
+    await store.refresh();
+    const host = fakeHost();
+    const ctl = createLoginCardController({ host, store, fetchImpl: agyLogin('abroad', 'not verified yet') });
+    await ctl.start('agy', 'abroad');
+    answer = 'discarded';
+    t.mock.timers.tick(3000);
+    await flush();
+    assert.ok(host.innerHTML.includes('Confirming the sign-in…'), host.innerHTML);
+    answer = 'ok';
+    t.mock.timers.tick(2500);
+    await flush();
+    assert.ok(host.innerHTML.includes('Signed in.'), host.innerHTML);
+    ctl.dispose();
+    store.dispose();
+    t.mock.timers.reset();
+});
+
+test('Google\'s refusal is a settled fact in either card mode: no Try again, no repeated engine sentence (#793)', () => {
+    const active = {
+        harness: 'agy', profile: 'abroad', startedAtMs: 0, error: '', confirming: false,
+        verdict: { kind: 'refused', reason: 'auth_not_ready' },
+        envelope: { job: { state: 'failed', profileId: 'abroad', outcome: { reason: 'auth_not_ready' },
+            message: `agy profile "abroad" signed in, but the vendor refused the account: ${LOCATION_REFUSAL_SENTENCE}` } },
+    };
+    for (const mode of [LOGIN_CARD_FULL, LOGIN_CARD_COMPACT]) {
+        const html = loginCardHtml(active, 999999, { mode });
+        assert.ok(html.includes('Signed in, but Google refused this account in this location.'), `${mode}: ${html}`);
+        assert.ok(!html.includes('data-login-retry'), `${mode}: nothing to retry`);
+        assert.ok(!html.includes('data-login-detail') && !html.includes('data-login-state'), `${mode}: one sentence`);
+    }
+    // The same job left unconfirmed keeps the compact retry and the engine's own sentence, as before.
+    const unconfirmed = { ...active, verdict: { kind: 'unconfirmed', reason: 'auth_not_ready' } };
+    assert.ok(loginCardHtml(unconfirmed, 999999, { mode: LOGIN_CARD_COMPACT }).includes('data-login-retry'));
+    assert.ok(loginCardHtml(unconfirmed, 999999).includes('data-login-detail'));
+});
+
+test('a later read typing Google\'s refusal leaves a failed or unconfirmed card no Try again or Refresh, claiming nothing (#793)', () => {
+    const settled = (verdict) => ({ harness: 'agy', profile: 'abroad', startedAtMs: 0, error: '', confirming: false, verdict,
+        envelope: { job: { state: 'failed', profileId: 'abroad', outcome: { reason: verdict.reason },
+            message: 'agy login exited with status 1' } } });
+    const unconfirmed = settled({ kind: 'unconfirmed', reason: 'auth_not_ready' });
+    const failed = settled({ kind: 'failure', reason: 'command_failed' });
+    const unavailable = settled({ kind: 'unavailable', reason: 'job_absent' });
+    for (const mode of [LOGIN_CARD_FULL, LOGIN_CARD_COMPACT]) {
+        for (const active of [unconfirmed, failed, unavailable]) {
+            const html = loginCardHtml(active, 999999, { mode, refused: true });
+            assert.ok(!/Refresh|Try again|data-login-retry/.test(html), `${mode} ${active.verdict.kind}: ${html}`);
+            assert.ok(!html.includes('Signed in') && !html.includes('Google refused'), `${mode} ${active.verdict.kind}: no new claim`);
+        }
+        assert.ok(loginCardHtml(unconfirmed, 999999, { mode, refused: true }).includes(UNCONFIRMED_ROW_TEXT), mode);
+        assert.ok(loginCardHtml(failed, 999999, { mode, refused: true }).includes('Sign-in failed — command failed.'), mode);
+    }
+    assert.ok(loginCardHtml(failed, 999999, { refused: true }).includes('agy login exited with status 1'), 'its own words stay');
+    // Without such a read the advice stands as before.
+    assert.ok(loginCardHtml(unconfirmed, 999999).includes(UNCONFIRMED_TEXT));
+    assert.ok(loginCardHtml(failed, 999999, { mode: LOGIN_CARD_COMPACT }).includes('data-login-retry'));
+    assert.ok(loginCardHtml(unavailable, 999999).includes('Refresh the account status before trying again.'));
+});
+
+test('beside Google\'s refusal the engine\'s whole sentence stays the job\'s record under past-tense Details, never advice (#793)', () => {
+    // Claudexor's own words for two endings of this sign-in (setup-login-completion.ts, setup-runner-outcome.ts): its
+    // verification ran out and advises a recheck, or its terminal transport failed and advises the external terminal.
+    const endings = [
+        [{ kind: 'unconfirmed', reason: 'auth_not_ready' }, {}, 'recheck Harness Doctor before retrying',
+            'agy profile "abroad" could not be verified within 120s of the login command completing. '
+            + 'The sign-in itself may still have succeeded — recheck Harness Doctor before retrying.'],
+        [{ kind: 'failure', reason: 'command_failed' }, { nativeCommand: { errorCode: 'terminal_transport_failed' } },
+            'use the external-terminal flow', 'agy terminal transport failed after the vendor command started; use the external-terminal flow.'],
+    ];
+    for (const [verdict, more, advice, message] of endings) {
+        const active = { harness: 'agy', profile: 'abroad', startedAtMs: 0, error: '', confirming: false, verdict,
+            envelope: { job: { state: 'failed', profileId: 'abroad', outcome: { reason: verdict.reason }, ...more, message } } };
+        const html = loginCardHtml(active, 999999, { refused: true });
+        const record = html.match(/<details class="harness-advanced" data-login-engine-said><summary>Earlier sign-in details<\/summary><p data-i18n-skip>([^<]*)<\/p><\/details>/);
+        assert.ok(record && record[1].includes(advice), `kept whole, collapsed: ${html}`);
+        assert.ok(!html.replace(record[0], '').includes(advice) && !html.includes('data-login-detail'), html);
+        assert.ok(!html.includes('data-login-external-terminal'), 'nor offered as an action');
+        assert.ok(!loginCardHtml(active, 999999, { mode: LOGIN_CARD_COMPACT, refused: true }).includes(advice));
+        // Without such a read the sentence is the card's visible detail, as before.
+        const before = loginCardHtml(active, 999999);
+        assert.ok(before.includes('data-login-detail') && before.includes(advice) && !before.includes('Earlier sign-in details'), before);
+    }
+    // The card's own sentence about losing contact with its job advises nothing: it stays in view.
+    const lost = { harness: 'agy', profile: 'abroad', startedAtMs: 0, error: '', confirming: false,
+        envelope: { job: { state: 'running', profileId: 'abroad' } }, verdict: { kind: 'unconfirmed',
+            reason: 'job_poll_lost_contact' } };
+    assert.match(loginCardHtml(lost, 999999, { refused: true }), /data-login-detail data-i18n-fmt>/);
+});
+
+test('beside Google\'s refusal a card no longer following its job offers none of its last instructions; Close stays (#793)', () => {
+    // Antigravity's sign-in as the engine discloses it while the job waits: a link with an optional pasted code.
+    const waiting = { job: { state: 'waiting_for_input', phase: 'awaiting_user', profileId: 'abroad' },
+        deviceCode: { flow: 'oauth_url_input', verificationUrl: 'https://accounts.google.com/o/oauth2/auth', userCode: '' } };
+    const base = { harness: 'agy', profile: 'abroad', startedAtMs: 1, error: '', confirming: false };
+    // The card lost contact with its job while holding that link, or the job behind a terminal command is gone.
+    const lost = { ...base, envelope: waiting, verdict: { kind: 'unconfirmed', reason: 'job_poll_lost_contact' } };
+    const gone = { ...base, transport: 'client_pty', attachCommand: 'claudexor setup attach job-abroad', absent: true,
+        envelope: { job: { state: 'running', profileId: 'abroad' } }, verdict: { kind: 'unavailable', reason: 'job_absent' } };
+    const offers = ['data-open-signin', 'data-copy-signin-link', 'data-code-entry', 'data-login-external-command',
+        'data-attach-command', 'data-copy-attach', 'data-login-advanced'];
+    const shown = (html) => offers.filter((bit) => html.includes(bit));
+    for (const mode of [LOGIN_CARD_FULL, LOGIN_CARD_COMPACT]) {
+        for (const active of [lost, gone]) {
+            assert.notDeepEqual(shown(loginCardHtml(active, 999999, { mode })), [], `${mode}: offered before the refusal`);
+            const html = loginCardHtml(active, 999999, { mode, refused: true });
+            assert.deepEqual(shown(html), [], `${mode} ${active.verdict.kind}: ${html}`);
+            assert.ok(html.includes(LOCATION_UNAVAILABLE_SIGNIN_NOTE), `${mode} ${active.verdict.kind}: says why`);
+            assert.ok(mode === LOGIN_CARD_COMPACT || html.includes('data-login-dismiss'), 'Close stays');
+        }
+        assert.ok(loginCardHtml(lost, 999999, { mode, refused: true }).includes(UNCONFIRMED_ROW_TEXT), mode);
+    }
+    // A Close the daemon never confirmed leaves no verdict: that job may still run, so its command stays.
+    const unclosed = { ...gone, absent: false, verdict: null,
+        error: 'Could not cancel this sign-in — it may still be running. Try dismissing again once the daemon is reachable.' };
+    assert.ok(loginCardHtml(unclosed, 999999, { refused: true }).includes('data-attach-command'));
+});
+
+test('a failed sign-in learns Google\'s refusal only from a roster read after it, and loses it again on recovery (#793)', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let answer = { reads: READS_OK, status: { availability: 'unavailable', verification: 'failed', verification_source: 'vendor',
+        detail: 'Session expired.' } };
+    const store = createClaudexorStatusStore({ doc: quietDoc,
+        fetchImpl: async () => json(200, agyPayload({ abroad: answer.status }, answer.reads)) });
+    await store.refresh();
+    const host = fakeHost();
+    const ctl = createLoginCardController({ host, store, mode: LOGIN_CARD_COMPACT, fetchImpl: async (url, init = {}) => {
+        if (url === '/api/claudexor/login' && init.method === 'POST') {
+            return json(200, { job_id: 'job-cmd', job: { state: 'running', profileId: 'abroad' } });
+        }
+        if (url.startsWith('/api/claudexor/login/')) {
+            return json(200, { job: { state: 'failed', profileId: 'abroad', outcome: { reason: 'command_failed' },
+                message: 'agy login exited with status 1' } });
+        }
+        return json(404, {});
+    } });
+    await ctl.start('agy', 'abroad');
+    t.mock.timers.tick(3000);
+    await flush();
+    assert.ok(host.innerHTML.includes('Sign-in failed — command failed.'), host.innerHTML);
+    assert.ok(host.innerHTML.includes('data-login-retry'), 'an ordinary failure keeps its retry');
+    // A discarded answer listing the refusal is the host's held memory, not a read: nothing changes.
+    answer = { reads: { ...READS_OK, accounts: 'not_read' }, status: AGY_REFUSED };
+    await store.refresh();
+    await flush();
+    assert.ok(host.innerHTML.includes('data-login-retry'), host.innerHTML);
+    answer = { reads: READS_OK, status: AGY_REFUSED };
+    await store.refresh();
+    await flush();
+    assert.ok(!host.innerHTML.includes('data-login-retry'), `a typed refusal leaves nothing to retry: ${host.innerHTML}`);
+    assert.ok(host.innerHTML.includes('Sign-in failed — command failed.') && !host.innerHTML.includes('Signed in'),
+        'the command still failed; the card claims no success');
+    answer = { reads: READS_OK, status: AGY_PASSED };
+    await store.refresh();
+    await flush();
+    assert.ok(host.innerHTML.includes('data-login-retry'), 'a recovered account is no longer said to be refused');
+    ctl.dispose();
+    store.dispose();
+    t.mock.timers.reset();
+});
+
+test('an unconfirmed sign-in stops advising Refresh once a later accepted read types Google\'s refusal (#793)', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let answer = 'before';
+    const store = createClaudexorStatusStore({ doc: quietDoc, fetchImpl: async () => (answer === 'failed'
+        ? json(503, { error: 'engine unreachable' })
+        : json(200, agyPayload({ abroad: answer === 'refused' ? AGY_REFUSED : AGY_NOT_RUN }))) });
+    await store.refresh();
+    const host = fakeHost();
+    const ctl = createLoginCardController({ host, store, fetchImpl: agyLogin('abroad',
+        'agy profile "abroad" could not be verified within 120s of the login command completing.') });
+    await ctl.start('agy', 'abroad');
+    answer = 'failed';
+    t.mock.timers.tick(3000);
+    await flush();
+    for (let i = 0; i < 4; i += 1) { t.mock.timers.tick(2500); await flush(); }
+    assert.ok(host.innerHTML.includes(UNCONFIRMED_TEXT), host.innerHTML);
+    answer = 'refused';
+    await store.refresh();
+    await flush();
+    assert.ok(host.innerHTML.includes(UNCONFIRMED_ROW_TEXT), host.innerHTML);
+    assert.ok(!host.innerHTML.includes('Refresh') && !host.innerHTML.includes('Signed in'), host.innerHTML);
+    assert.ok(host.innerHTML.includes('could not be verified within 120s'), 'the engine\'s own sentence stays');
+    ctl.dispose();
+    store.dispose();
+    t.mock.timers.reset();
+});
+
+test('a command_failed sign-in whose settle crosses an in-flight read queues a post-verdict read and drops retry on refusal (#793)', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const expired = { availability: 'unavailable', verification: 'failed', verification_source: 'vendor',
+        detail: 'Session expired.' };
+    let statusCalls = 0;
+    let creates = 0;
+    let releaseGate = () => {};
+    const gate = new Promise((resolve) => { releaseGate = resolve; });
+    const store = createClaudexorStatusStore({
+        doc: quietDoc,
+        fetchImpl: async () => {
+            statusCalls += 1;
+            if (statusCalls === 2) {
+                await gate;
+                return json(200, agyPayload({ abroad: expired }));
+            }
+            return json(200, agyPayload({ abroad: statusCalls >= 3 ? AGY_REFUSED : expired }));
+        },
+    });
+    const host = fakeHost();
+    const ctl = createLoginCardController({
+        host,
+        store,
+        mode: LOGIN_CARD_COMPACT,
+        fetchImpl: async (url, init = {}) => {
+            if (url === '/api/claudexor/login' && init.method === 'POST') {
+                creates += 1;
+                return json(200, { job_id: 'job-cmd', job: { state: 'running', profileId: 'abroad' } });
+            }
+            if (url.startsWith('/api/claudexor/login/')) {
+                return json(200, { job: { state: 'failed', profileId: 'abroad', outcome: { reason: 'command_failed' },
+                    message: 'agy login exited with status 1' } });
+            }
+            return json(404, {});
+        },
+    });
+    t.after(() => { ctl.detach(); store.dispose(); t.mock.timers.reset(); });
+    await store.refresh();
+    await ctl.start('agy', 'abroad');
+    const inflight = store.refresh();
+    await flush();
+    assert.equal(statusCalls, 2, 'the pre-verdict status read is in flight');
+    t.mock.timers.tick(3000);
+    await flush();
+    assert.ok(host.innerHTML.includes('Sign-in failed — command failed.'), host.innerHTML);
+    assert.ok(host.innerHTML.includes('data-login-retry'), 'retry stays until a post-verdict read confirms refusal');
+    assert.equal(creates, 1);
+    releaseGate();
+    await inflight;
+    await flush();
+    assert.equal(statusCalls, 3, 'announceSettled queued a follow-up read after the in-flight one');
+    assert.ok(!host.innerHTML.includes('data-login-retry') && !host.innerHTML.includes('Try again'),
+        `retry advice disappears once the post-verdict read types Google's refusal: ${host.innerHTML}`);
+    assert.ok(host.innerHTML.includes('Sign-in failed — command failed.') && !host.innerHTML.includes('Signed in'),
+        'the failed command stays failed with no false success');
+    assert.equal(creates, 1, 'no extra sign-in attempt was started');
+    await ctl.dispose();
+    store.dispose();
+    t.mock.timers.reset();
+});
+
+test('a 409 create failure drops Try again on a fresh targeted refusal via the store listener and restores it on recovery (#793)', async (t) => {
+    const expired = { availability: 'unavailable', verification: 'failed', verification_source: 'vendor',
+        detail: 'Session expired.' };
+    const proseOnly = { availability: 'unavailable', verification: 'failed', verification_source: 'vendor',
+        detail: LOCATION_REFUSAL_SENTENCE };
+    const staleRefused = { ...AGY_REFUSED, stale: true };
+    let statusMode = 'expired';
+    let releasePreError = () => {};
+    const preErrorGate = new Promise((resolve) => { releasePreError = resolve; });
+    const store = createClaudexorStatusStore({
+        doc: quietDoc,
+        fetchImpl: async () => {
+            if (statusMode === 'inflight_refused') {
+                await preErrorGate;
+                return json(200, agyPayload({ abroad: AGY_REFUSED, home: expired }));
+            }
+            if (statusMode === 'discarded') {
+                return json(200, agyPayload({ abroad: AGY_REFUSED, home: expired }, { ...READS_OK, accounts: 'not_read' }));
+            }
+            const byMode = {
+                expired: { abroad: expired, home: expired },
+                prose_only: { abroad: proseOnly, home: expired },
+                stale_refused: { abroad: staleRefused, home: expired },
+                sibling_refused: { abroad: expired, home: AGY_REFUSED },
+                refused: { abroad: AGY_REFUSED, home: expired },
+                passed: { abroad: AGY_PASSED, home: expired },
+            };
+            return json(200, agyPayload(byMode[statusMode]));
+        },
+    });
+    const host = interactiveHost();
+    let creates = 0;
+    const ctl = createLoginCardController({
+        host,
+        store,
+        fetchImpl: async (url, init = {}) => {
+            if (url === '/api/claudexor/login' && init.method === 'POST') {
+                creates += 1;
+                return json(409, { error: 'fixture error' });
+            }
+            return json(404, {});
+        },
+    });
+    t.after(() => { ctl.detach(); store.dispose(); });
+
+    await store.refresh();
+    statusMode = 'inflight_refused';
+    const inflight = store.refresh();
+    await flush();
+    await ctl.start('agy', 'abroad');
+    assert.ok(host.innerHTML.includes('fixture error'), host.innerHTML);
+    assert.ok(host.innerHTML.includes('data-login-retry') && host.innerHTML.includes('Try again'), host.innerHTML);
+    assert.ok(host.innerHTML.includes('data-login-dismiss'), 'dismissal stays available');
+
+    // A pre-error in-flight read completing afterwards with unsupported_location does not count as fresh.
+    releasePreError();
+    await inflight;
+    await flush();
+    assert.equal(accountLoginOutcome(store.snapshot, 'agy', 'abroad'), 'refused');
+    assert.ok(host.innerHTML.includes('data-login-retry'), 'pre-error in-flight read must not suppress retry');
+
+    // Discarded, prose-only, stale, and sibling-only reads keep Try again.
+    for (const next of ['discarded', 'prose_only', 'stale_refused', 'sibling_refused']) {
+        statusMode = next;
+        await store.refresh({ afterCurrent: true });
+        await flush();
+        assert.ok(host.innerHTML.includes('data-login-retry'), `${next}: retry stays`);
+        assert.ok(!host.innerHTML.includes('data-login-refusal-reason'), `${next}: no false refusal note`);
+    }
+
+    // A fresh targeted refusal suppresses Try again, explains why, and preserves the real error + Close.
+    statusMode = 'refused';
+    await store.refresh({ afterCurrent: true });
+    await flush();
+    assert.equal(accountLoginOutcome(store.snapshot, 'agy', 'abroad'), 'refused');
+    assert.ok(host.innerHTML.includes('fixture error'), 'real 409 error stays');
+    assert.ok(!host.innerHTML.includes('data-login-retry') && !host.innerHTML.includes('Try again'), host.innerHTML);
+    assert.ok(host.innerHTML.includes('data-login-refusal-reason')
+        && host.innerHTML.includes(LOCATION_UNAVAILABLE_SIGNIN_NOTE), host.innerHTML);
+    assert.ok(host.innerHTML.includes('data-login-dismiss'), 'Close stays available');
+    assert.equal(creates, 1);
+
+    // Recovery via the store listener restores Try again and clears the refusal note.
+    statusMode = 'passed';
+    await store.refresh({ afterCurrent: true });
+    await flush();
+    assert.ok(host.innerHTML.includes('data-login-retry') && host.innerHTML.includes('Try again'), host.innerHTML);
+    assert.ok(!host.innerHTML.includes('data-login-refusal-reason'), host.innerHTML);
+    assert.ok(host.innerHTML.includes('fixture error'));
+
+    statusMode = 'refused';
+    await store.refresh({ afterCurrent: true });
+    await flush();
+    assert.ok(!host.innerHTML.includes('data-login-retry'));
+    host.click('[data-login-dismiss]');
+    await flush();
+    assert.equal(host.innerHTML, '', 'Close still dismisses cleanly');
+});
+
+test('a reconciled termination_unconfirmed login keeps Check again in recovery, drops Connect again on fresh refusal, and restores it on recovery (#793)', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const expired = { availability: 'unavailable', verification: 'failed', verification_source: 'vendor',
+        detail: 'Session expired.' };
+    let answer = 'expired';
+    let creates = 0;
+    const store = createClaudexorStatusStore({
+        doc: quietDoc,
+        fetchImpl: async () => json(200, agyPayload({
+            abroad: answer === 'refused' ? AGY_REFUSED : answer === 'passed' ? AGY_PASSED : expired,
+            home: expired,
+        })),
+    });
+    const host = interactiveHost();
+    const makeCtl = () => createLoginCardController({
+        host,
+        store,
+        fetchImpl: async (url, init = {}) => {
+            if (url === '/api/claudexor/login' && init.method === 'POST') {
+                creates += 1;
+                const profileId = JSON.parse(init.body).profile_id;
+                return json(200, { job_id: `job-${creates}`, job: { state: 'running', profileId } });
+            }
+            if (url.endsWith('/reconcile')) {
+                return json(200, {
+                    job: {
+                        state: 'interrupted_unknown',
+                        outcome: { reason: 'termination_unconfirmed' },
+                        terminationReconciliation: { status: 'empty' },
+                    },
+                });
+            }
+            return json(200, {
+                job: { state: 'interrupted_unknown', outcome: { reason: 'termination_unconfirmed' } },
+            });
+        },
+    });
+    const ctl = makeCtl();
+    t.after(() => { ctl.detach(); store.dispose(); t.mock.timers.reset(); });
+
+    await store.refresh();
+    await ctl.start('agy', 'abroad');
+    t.mock.timers.tick(3000);
+    await flush();
+    assert.ok(host.innerHTML.includes('data-login-reconcile') && host.innerHTML.includes('Check again'));
+    assert.ok(host.innerHTML.includes('data-login-dismiss'));
+
+    const reconciled = await ctl.reconcile(ctl.active);
+    assert.equal(reconciled.status, LOGIN_CUSTODY_RELEASED);
+    assert.ok(host.innerHTML.includes('data-login-retry') && host.innerHTML.includes('Connect again'), host.innerHTML);
+    assert.match(host.innerHTML, /no longer blocking/);
+
+    answer = 'refused';
+    await store.refresh({ afterCurrent: true });
+    await flush();
+    assert.equal(accountLoginOutcome(store.snapshot, 'agy', 'abroad'), 'refused');
+    assert.ok(!host.innerHTML.includes('data-login-retry') && !host.innerHTML.includes('Connect again'), host.innerHTML);
+    assert.ok(host.innerHTML.includes('The previous sign-in process has stopped.'), host.innerHTML);
+    assert.ok(host.innerHTML.includes('data-login-refusal-reason')
+        && host.innerHTML.includes(LOCATION_UNAVAILABLE_SIGNIN_NOTE), host.innerHTML);
+    assert.ok(host.innerHTML.includes('data-login-dismiss'));
+    assert.equal(creates, 1);
+
+    answer = 'passed';
+    await store.refresh({ afterCurrent: true });
+    await flush();
+    assert.ok(host.innerHTML.includes('data-login-retry') && host.innerHTML.includes('Connect again'), host.innerHTML);
+    assert.match(host.innerHTML, /no longer blocking/);
+    assert.ok(!host.innerHTML.includes('data-login-refusal-reason'), host.innerHTML);
+    host.click('[data-login-dismiss]');
+    await flush();
+    assert.equal(host.innerHTML, '');
+    ctl.detach();
+
+    // Fresh refusal observed while still in recovery keeps Check again, then suppresses Connect again once released;
+    // another profile (home) on the same store retains its Connect again control.
+    const ctl2 = makeCtl();
+    t.after(() => ctl2.detach());
+    answer = 'refused';
+    await ctl2.start('agy', 'abroad');
+    t.mock.timers.tick(3000);
+    await flush();
+    await store.refresh({ afterCurrent: true });
+    await flush();
+    assert.ok(host.innerHTML.includes('data-login-reconcile') && host.innerHTML.includes('Check again'),
+        'unresolved custody keeps reconciliation control even when refused');
+    assert.ok(host.innerHTML.includes('data-login-dismiss'));
+    await ctl2.reconcile(ctl2.active);
+    assert.ok(!host.innerHTML.includes('data-login-retry') && !host.innerHTML.includes('Connect again'));
+    assert.ok(host.innerHTML.includes('data-login-refusal-reason'));
+    host.click('[data-login-dismiss]');
+    await flush();
+
+    await ctl2.start('agy', 'home');
+    t.mock.timers.tick(3000);
+    await flush();
+    await ctl2.reconcile(ctl2.active);
+    assert.ok(host.innerHTML.includes('data-login-retry') && host.innerHTML.includes('Connect again'),
+        'other profile retains Connect again');
+    ctl2.detach();
+});
+
+test('external terminal continuation is suppressed on fresh typed refusal and restored on recovery (#793)', async () => {
+    const expired = { availability: 'unavailable', verification: 'failed', verification_source: 'vendor',
+        detail: 'Session expired.' };
+    let answer = 'expired';
+    const store = createClaudexorStatusStore({
+        doc: quietDoc,
+        fetchImpl: async () => json(200, agyPayload({
+            abroad: answer === 'refused' ? AGY_REFUSED : answer === 'passed' ? AGY_PASSED : expired,
+        })),
+    });
+    const host = interactiveHost();
+    const ctl = createLoginCardController({
+        host,
+        store,
+        fetchImpl: async (url, init = {}) => {
+            if (url === '/api/claudexor/login' && init.method === 'POST') {
+                return json(409, {
+                    error: 'terminal helper unavailable',
+                    code: 'terminal_transport_unavailable',
+                    required_actions: ['use_external_terminal'],
+                });
+            }
+            return json(404, {});
+        },
+    });
+    await store.refresh();
+    await ctl.start('agy', 'abroad');
+    assert.ok(host.innerHTML.includes('data-login-external-terminal'), host.innerHTML);
+    assert.ok(host.innerHTML.includes('terminal helper unavailable'));
+
+    answer = 'refused';
+    await store.refresh({ afterCurrent: true });
+    await flush();
+    assert.ok(!host.innerHTML.includes('data-login-external-terminal')
+        && !host.innerHTML.includes('Continue in external terminal'), host.innerHTML);
+    assert.ok(host.innerHTML.includes('terminal helper unavailable'));
+    assert.ok(host.innerHTML.includes('data-login-refusal-reason'));
+    assert.ok(host.innerHTML.includes('data-login-dismiss'));
+
+    answer = 'passed';
+    await store.refresh({ afterCurrent: true });
+    await flush();
+    assert.ok(host.innerHTML.includes('data-login-external-terminal'), host.innerHTML);
+    assert.ok(!host.innerHTML.includes('data-login-refusal-reason'));
+
+    // Durable nativeCommand terminal receipt during recovery still keeps Check again while hiding external terminal.
+    const recoveryHtml = loginCardHtml({
+        harness: 'agy', profile: 'abroad', startedAtMs: 0, error: '', confirming: false,
+        verdict: { kind: 'recovery', reason: 'termination_unconfirmed' },
+        envelope: { job: { state: 'interrupted_unknown', profileId: 'abroad',
+            outcome: { reason: 'termination_unconfirmed' },
+            nativeCommand: { errorCode: 'terminal_transport_failed' } } },
+    }, 999999, { refused: true });
+    assert.ok(recoveryHtml.includes('data-login-reconcile'));
+    assert.ok(recoveryHtml.includes('data-login-dismiss'));
+    assert.ok(!recoveryHtml.includes('data-login-external-terminal'));
+    assert.ok(recoveryHtml.includes('data-login-refusal-reason'));
+
+    ctl.detach();
+    store.dispose();
+});
+
+// A running agy sign-in whose Close the daemon never confirmed, then a roster read typing Google's refusal: that read
+// is newer than the cancel-failure face it answers, and later roster reads hang until `releaseGate` (#793).
+async function cancelFailedAgyCard(t, poll) {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let status = 'not_run';
+    let releaseGate = () => {};
+    const gate = new Promise((resolve) => { releaseGate = resolve; });
+    const store = createClaudexorStatusStore({ doc: quietDoc, fetchImpl: async () => {
+        if (status === 'gated') await gate;
+        return json(200, agyPayload({ abroad: status === 'not_run' ? AGY_NOT_RUN : AGY_REFUSED }));
+    } });
+    const host = fakeHost();
+    const seen = { settled: 0, deletes: 0, poll: 'running' };
+    const ctl = createLoginCardController({ host, store, onSettled: () => { seen.settled += 1; },
+        fetchImpl: async (url, init = {}) => {
+            if (url === '/api/claudexor/login' && init.method === 'POST') {
+                return json(200, { job_id: 'job-abroad', job: { state: 'running', profileId: 'abroad' } });
+            }
+            if (init.method === 'DELETE') { seen.deletes += 1; return json(503, { error: 'daemon down' }); }
+            if (seen.poll === 'running') return json(200, { job: { state: 'running', profileId: 'abroad' } });
+            return json(seen.poll === 'gone' ? 404 : 503, { error: 'daemon down' });
+        } });
+    t.after(() => { ctl.detach(); store.dispose(); t.mock.timers.reset(); });
+    await store.refresh();
+    await ctl.start('agy', 'abroad');
+    t.mock.timers.tick(3000);
+    await flush();
+    assert.equal(await ctl.close(ctl.active), LOGIN_CUSTODY_UNKNOWN);
+    assert.ok(host.innerHTML.includes('Could not cancel this sign-in'), host.innerHTML);
+    status = 'refused';
+    await store.refresh({ afterCurrent: true });
+    await flush();
+    assert.ok(host.innerHTML.includes('data-login-refusal-reason'), `the read answers the cancel note: ${host.innerHTML}`);
+    status = 'gated';
+    seen.poll = poll;
+    return { host, ctl, seen, releaseGate };
+}
+
+test('a 404 after an unproven Close dates the unavailable face afresh: a read between them proves nothing after it (#793)', async (t) => {
+    const { host, ctl, seen, releaseGate } = await cancelFailedAgyCard(t, 'gone');
+    t.mock.timers.tick(3000);
+    await flush();
+    assert.ok(host.innerHTML.includes('no longer available. Refresh the account status before trying again.'), host.innerHTML);
+    assert.ok(!host.innerHTML.includes('Could not cancel') && !host.innerHTML.includes('data-login-refusal-reason'));
+    assert.equal(ctl.active.custodyStatus, LOGIN_CUSTODY_RELEASED);
+    assert.equal(seen.settled, 1);
+    releaseGate();
+    for (let i = 0; i < 3; i += 1) await flush();
+    assert.ok(host.innerHTML.includes('no longer available.') && !host.innerHTML.includes('Refresh'),
+        `a roster read begun after the outcome types the refusal: ${host.innerHTML}`);
+    assert.equal(seen.deletes, 1);
+});
+
+test('lost contact after an unproven Close is the unconfirmed verdict, never the cancel note\'s Try again, dated afresh (#793)', async (t) => {
+    const { host, ctl, seen, releaseGate } = await cancelFailedAgyCard(t, 'down');
+    for (let i = 0; i < 12; i += 1) { t.mock.timers.tick(30000); await flush(); }
+    assert.ok(host.innerHTML.includes(UNCONFIRMED_TEXT) && host.innerHTML.includes('Lost contact with the sign-in job'),
+        host.innerHTML);
+    assert.ok(!host.innerHTML.includes('Could not cancel') && !host.innerHTML.includes('data-login-retry'), host.innerHTML);
+    assert.equal(ctl.active.custodyStatus, LOGIN_CUSTODY_UNKNOWN, 'the unproven cancel stays unknown custody');
+    assert.equal(seen.settled, 1);
+    releaseGate();
+    for (let i = 0; i < 3; i += 1) await flush();
+    assert.ok(host.innerHTML.includes(UNCONFIRMED_ROW_TEXT) && !host.innerHTML.includes('Refresh'), host.innerHTML);
+    assert.equal(seen.deletes, 1);
+    assert.equal(ctl.detach(), LOGIN_CUSTODY_UNKNOWN, 'a later Close or detach still knows nothing proved release');
+});
+
+test('a sign-in the card lost contact with keeps its link until a later read types Google\'s refusal; Close still cancels it (#793)', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let status = AGY_NOT_RUN;
+    let accountsRead = 'ok';
+    const store = createClaudexorStatusStore({ doc: quietDoc, fetchImpl: async () =>
+        json(200, agyPayload({ abroad: status }, { ...READS_OK, accounts: accountsRead })) });
+    const host = interactiveHost();
+    const seen = { down: false, deletes: 0, inputs: 0 };
+    const ctl = createLoginCardController({ host, store, fetchImpl: async (url, init = {}) => {
+        if (url === '/api/claudexor/login' && init.method === 'POST') {
+            return json(200, { job_id: 'job-abroad', job: { state: 'running', profileId: 'abroad' } });
+        }
+        if (url.endsWith('/input')) { seen.inputs += 1; return json(200, {}); }
+        if (init.method === 'DELETE') { seen.deletes += 1; return json(200, { job: { state: 'cancelled', profileId: 'abroad' } }); }
+        if (seen.down) return json(503, { error: 'daemon down' });
+        return json(200, { job: { state: 'waiting_for_input', phase: 'awaiting_user', profileId: 'abroad' },
+            deviceCode: { flow: 'oauth_url_input', verificationUrl: 'https://accounts.google.com/o/oauth2/auth', userCode: '' } });
+    } });
+    t.after(() => { ctl.detach(); store.dispose(); t.mock.timers.reset(); });
+    await store.refresh();
+    await ctl.start('agy', 'abroad');
+    t.mock.timers.tick(3000);
+    await flush();
+    status = AGY_REFUSED;
+    await store.refresh({ afterCurrent: true }); // Earlier roster fact cannot describe this job's later loss of contact.
+    accountsRead = 'failed';
+    seen.down = true;
+    for (let i = 0; i < 12; i += 1) { t.mock.timers.tick(30000); await flush(); }
+    assert.ok(host.innerHTML.includes('Lost contact with the sign-in job'), host.innerHTML);
+    assert.equal(accountLoginOutcome(store.snapshot, 'agy', 'abroad'), 'refused', 'the roster still carries the earlier refusal');
+    assert.ok(host.innerHTML.includes('data-open-signin') && host.innerHTML.includes('data-code-entry'), 'no refusal after give-up: usable steps stay');
+    host.input('[data-login-code-input]', 'synthetic-code');
+    accountsRead = 'ok';
+    await store.refresh({ afterCurrent: true });
+    await flush();
+    assert.ok(!host.innerHTML.includes('data-open-signin') && !host.innerHTML.includes('data-code-entry'), host.innerHTML);
+    assert.ok(host.innerHTML.includes(UNCONFIRMED_ROW_TEXT) && host.innerHTML.includes(LOCATION_UNAVAILABLE_SIGNIN_NOTE), host.innerHTML);
+    host.click('[data-login-code-submit]'); // The fake keeps the old listener even after its control is gone.
+    assert.equal(seen.inputs, 0);
+    host.click('[data-login-dismiss]');
+    await flush();
+    await flush();
+    assert.equal(seen.deletes, 1, 'Close still cancels the job the card no longer follows');
+    assert.equal(host.innerHTML, '');
+});
+
+for (const code of ['', 'setup_input_already_submitted', 'setup_input_not_applicable']) {
+    test(`manual OAuth input after lost contact follows the same ordinary job (${code || 'accepted'})`,
+        t => checkOAuthInputAfterLostContact(t, code));
+}
+
+async function checkOAuthInputAfterLostContact(t, code) {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let state = 'down';
+    let reply;
+    let reads = 0;
+    let creates = 0;
+    const codePath = '/api/claudexor/login/job-oauth/input';
+    const inputs = [];
+    const host = interactiveHost();
+    const ctl = createLoginCardController({ host, store: null, fetchImpl: async (url, init = {}) => {
+        if (url === '/api/claudexor/login') {
+            creates += 1;
+            return json(200, { job_id: 'job-oauth', job: { state: 'waiting_for_input' },
+                deviceCode: { flow: 'oauth_url_input', verificationUrl: 'https://example.test/sign-in' } });
+        }
+        if (url === codePath) {
+            inputs.push([init.method, JSON.parse(init.body)]);
+            return new Promise(resolve => { reply = resolve; });
+        }
+        assert.equal(url, '/api/claudexor/login/job-oauth');
+        assert.equal(init.method, undefined);
+        reads += 1;
+        return state === 'down' ? json(503, {}) : json(200, { job: { state } });
+    } });
+    t.after(() => ctl.detach());
+    await ctl.start('claude', '');
+    const field = '[data-login-code-input]';
+    const button = '[data-login-code-submit]';
+    host.input(field, 'synthetic-code');
+    host.click(button);
+    for (let i = 0; i < 12; i += 1) { t.mock.timers.tick(30000); await flush(); }
+    assert.equal(reads, JOB_POLL_GIVE_UP_FAILURES);
+    assert.equal(ctl.active.verdict.reason, 'job_poll_lost_contact');
+    assert.match(host.innerHTML, /data-login-code-submit disabled/);
+    reply(json(503, { error: 'temporary input refusal' }));
+    await flush();
+    assert.match(host.innerHTML, /temporary input refusal/);
+    assert.match(host.innerHTML, /data-login-code-submit>/, 'settling the in-flight input re-enables Submit');
+    t.mock.timers.tick(30000);
+    await flush();
+    assert.equal(reads, JOB_POLL_GIVE_UP_FAILURES, 'a refusal does not restart polling');
+    host.key(field, 'Enter');
+    host.click(button);
+    assert.deepEqual(inputs, Array(2).fill(['POST', { value: 'synthetic-code' }]), 'one request per intentional submission to the old job');
+    state = 'succeeded';
+    reply(code ? json(409, { code }) : json(200, {}));
+    await flush();
+    assert.match(host.innerHTML, /data-login-code-submit disabled/);
+    assert.equal(ctl.active.inputBusy, false);
+    assert.equal(ctl.active.inputSent, true);
+    host.key(field, 'Enter');
+    assert.equal(inputs.length, 2, 'no new POST after an irrevocable input reply');
+    t.mock.timers.tick(0);
+    await flush();
+    assert.equal(creates, 1);
+    assert.equal(reads, JOB_POLL_GIVE_UP_FAILURES + 1);
+    assert.equal(ctl.active.verdict.kind, 'success');
+    assert.doesNotMatch(host.innerHTML, /data-login-code-submit/);
+}
+
+test('a terminal command whose job is gone is withdrawn once a later read types Google\'s refusal; another account keeps its own (#793)', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let status = AGY_NOT_RUN;
+    const store = createClaudexorStatusStore({ doc: quietDoc,
+        fetchImpl: async () => json(200, agyPayload({ abroad: status, home: AGY_NOT_RUN })) });
+    const host = interactiveHost();
+    const ctl = createLoginCardController({ host, store, fetchImpl: async (url, init = {}) => {
+        if (url === '/api/claudexor/login' && init.method === 'POST') {
+            const id = JSON.parse(init.body).profile_id;
+            return json(200, { job_id: `job-${id}`, job: { state: 'running', profileId: id },
+                attach_command: `claudexor setup attach job-${id}`, attach_shell: 'posix' });
+        }
+        if (url === '/api/claudexor/login/job-abroad') return json(404, { error: 'unknown setup job' });
+        return json(200, { job: { state: 'running', profileId: 'home' } });
+    } });
+    t.after(() => { ctl.detach(); store.dispose(); t.mock.timers.reset(); });
+    await store.refresh();
+    await ctl.start('agy', 'abroad', 'client_pty');
+    t.mock.timers.tick(3000);
+    await flush();
+    assert.ok(host.innerHTML.includes('no longer available. Refresh') && host.innerHTML.includes('job-abroad'), host.innerHTML);
+    status = AGY_REFUSED;
+    await store.refresh({ afterCurrent: true });
+    await flush();
+    assert.ok(!host.innerHTML.includes('data-attach-command') && !host.innerHTML.includes('Refresh'), host.innerHTML);
+    assert.ok(host.innerHTML.includes('no longer available.') && host.innerHTML.includes(LOCATION_UNAVAILABLE_SIGNIN_NOTE), host.innerHTML);
+    host.click('[data-login-dismiss]');
+    await flush();
+    assert.equal(host.innerHTML, '');
+    await ctl.start('agy', 'home', 'client_pty');
+    assert.ok(host.innerHTML.includes('claudexor setup attach job-home'), `another account keeps its command: ${host.innerHTML}`);
 });
 
 test('dispose CANCELS the live job before releasing custody, and clears the card', async (t) => {
@@ -610,8 +1468,9 @@ test('a repeated start shares the operation, and the latest press answers its vi
     });
     let created = 0;
     let cancels = 0;
+    const host = fakeHost();
     const ctl = createLoginCardController({
-        host: fakeHost(), store,
+        host, store,
         fetchImpl: async (url, init = {}) => {
             if (url === '/api/claudexor/login' && init.method === 'POST') {
                 created += 1;
@@ -627,20 +1486,26 @@ test('a repeated start shares the operation, and the latest press answers its vi
         },
     });
     const views = [];
-    const view = (name) => (paint) => { paint(); views.push(name); };
+    const show = (name, expected = /data-login-state\b/) => (node) => {
+        assert.equal(node, host, 'show receives the card host');
+        assert.match(node.innerHTML, expected, `${name} sees the already painted card`);
+        views.push(name);
+    };
     // The opening card already stands while the create is pending: a second press is answered at once.
-    const first = ctl.start('codex', '', '', view('first'));
+    const first = ctl.start('codex', '', '', show('first'));
     await flush();
     assert.deepEqual(views, ['first']);
-    assert.equal(ctl.start('codex', '', '', view('again')), first);
+    assert.equal(ctl.start('codex', '', '', show('again')), first);
     assert.deepEqual(views, ['first', 'again']);
     releaseCreate();
     await first;
     assert.equal(created, 1);
     // A restart waits for the open sign-in to stop; the press repeated meanwhile answers its refusal.
-    const restart = ctl.start('codex', '', '', view('restart'));
+    const restart = ctl.start('codex', '', '', show('restart'));
     await flush();
-    assert.equal(ctl.start('codex', '', '', view('latest')), restart);
+    const refusal = /Could not cancel the active sign-in/;
+    assert.equal(ctl.start('codex', '', '', show('latest', refusal)), restart);
+    assert.deepEqual(views, ['first', 'again'], 'nothing is shown while release is pending');
     releaseCancel();
     await restart;
     assert.deepEqual(views, ['first', 'again', 'latest'], 'one answer, for the latest press');
@@ -1260,9 +2125,9 @@ test('create-400 on an EMPTY family becomes the name-the-account face, and its s
     assert.equal(ctl.active.needsProfile.message, ENGINE_SAID,
         'the card holds the engine sentence untouched');
     // That refusal is the family's ordinary first step: said calmly, the engine's own sentence kept under Details.
-    assert.match(host.innerHTML, /data-login-name-lead>[^<]+ keeps each account under its own name\.</);
+    assert.match(host.innerHTML, /data-login-name-lead[^>]*>[^<]+ keeps each account under its own name\./);
     assert.doesNotMatch(host.innerHTML, /data-tone="error"/, 'an ordinary first step is not an error');
-    assert.match(host.innerHTML, /<details class="harness-advanced" data-login-engine-said><summary>Details<\/summary><p>[^<]*has no default credential store/);
+    assert.match(host.innerHTML, /<details class="ui-disclosure" data-login-engine-said>.*<p data-i18n-skip>[^<]*has no default credential store/);
     assert.match(host.innerHTML, /data-profile-name-input/);
     assert.match(host.innerHTML, /data-profile-name-submit/);
     assert.ok(!host.innerHTML.includes('data-login-retry'),
@@ -2090,4 +2955,36 @@ test('a decision that flips while the earlier sign-in is being cancelled withhol
         assert.equal(ctl.active.jobId, '', `${flip}: A's refusal is the card, owning no job`);
         assert.match(host.innerHTML, flip === 'withheld' ? /cannot be installed here/ : /no longer saved here/);
     }
+});
+
+test('a start blocked by an unproven cancel never advises Retry after a location refusal (#793)', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const expired = { availability: 'unavailable', verification: 'failed', verification_source: 'vendor', detail: 'Session expired.' };
+    let status = expired;
+    let creates = 0;
+    const store = createClaudexorStatusStore({ doc: quietDoc,
+        fetchImpl: async () => json(200, agyPayload({ abroad: status, home: expired })) });
+    const host = interactiveHost();
+    const ctl = createLoginCardController({ host, store, fetchImpl: async (url, init = {}) => {
+        if (url === '/api/claudexor/login' && init.method === 'POST') {
+            creates += 1;
+            return json(200, { job_id: 'job-abroad', job: { state: 'running', profileId: 'abroad' } });
+        }
+        if (init.method === 'DELETE') return json(503, { error: 'daemon offline' });
+        return json(200, { job: { state: 'running', profileId: 'abroad' } });
+    } });
+    t.after(() => { ctl.detach(); store.dispose(); t.mock.timers.reset(); });
+    await store.refresh();
+    await ctl.start('agy', 'abroad');
+    await ctl.start('agy', 'home');
+    assert.equal(creates, 1);
+    assert.equal(ctl.active.custodyStatus, LOGIN_CUSTODY_UNKNOWN);
+    assert.match(ctl.active.error, /Could not cancel the active sign-in/);
+    assert.ok(host.innerHTML.includes('data-login-retry'), 'before refusal, retry still belongs to the card');
+    status = AGY_REFUSED;
+    await store.refresh({ afterCurrent: true });
+    await flush();
+    assert.doesNotMatch(host.innerHTML, /data-login-retry|Try again|Retry/);
+    assert.ok(host.innerHTML.includes(LOCATION_UNAVAILABLE_SIGNIN_NOTE), host.innerHTML);
+    assert.ok(host.innerHTML.includes('data-login-dismiss'));
 });

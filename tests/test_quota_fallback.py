@@ -387,7 +387,7 @@ def test_saved_presence_quota_uses_the_real_non_waiting_path(tmp_path, monkeypat
     slot.task_metadata = task["metadata"]
     transport = SyntheticTransport()
     usage, trace, messages = {}, {"tool_calls": []}, [{"role": "user", "content": task["text"]}]
-    call = SimpleNamespace(
+    call = loop_model_call._RoundModelCallContext(
         llm=transport, messages=messages, active_model="test-model", tool_schemas=[], active_effort="low", max_retries=1,
         drive_logs=tmp_path / "logs", task_id=task_id, round_idx=1, event_queue=None, accumulated_usage=usage,
         task_type="presence", active_use_local=False, tools=tools, model_role="main", context_fit_plan=None,
@@ -494,7 +494,7 @@ def test_saved_presence_quota_uses_the_real_non_waiting_path(tmp_path, monkeypat
         next_slot = next_tools._ctx
         next_slot.task_id, next_slot.task_attempt, next_slot.current_chat_id = successor_id, attempt, successor["chat_id"]
         next_slot.task_metadata = successor["metadata"]
-        continued = SimpleNamespace(
+        continued = loop_model_call._RoundModelCallContext(
             llm=transport, messages=[{"role": "user", "content": successor["text"]}], active_model="test-model",
             tool_schemas=[], active_effort="low", max_retries=1, drive_logs=tmp_path / "logs", task_id=successor_id,
             round_idx=1, event_queue=None, accumulated_usage={}, task_type=successor["type"], active_use_local=False,

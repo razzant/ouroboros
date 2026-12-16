@@ -33,6 +33,7 @@ import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Mapping
 
 from ouroboros import places, conversation_lease
@@ -121,7 +122,7 @@ class _CallReach:
         found.routes.extend(route for route in routes if route not in found.routes)
 
 
-def _call_destinations(ctx: Any, name: str, args: Mapping[str, Any], ext_tool: Any, is_mcp: bool) -> _CallReach:
+def _call_destinations(ctx: Any, name: str, args: Mapping[str, Any], ext_tool: Any, is_mcp: bool, *, witnesses=None) -> _CallReach:
     """Resolve each recipient and each group address separately, so an Active To never hides a Silent Cc and no
     address borrows another's account, thread or route. A call declared by its connector
     as delivering words (``sends.when``) is a ``message`` here, routed by that declaration's selectors and groups."""
@@ -151,15 +152,17 @@ def _call_destinations(ctx: Any, name: str, args: Mapping[str, Any], ext_tool: A
         return call
     destinations = _target_destinations(effect, targets, pairs, args)
     call.attributable = bool(destinations)
+    lookup = places.place_for_target if witnesses is None else partial(
+        places.place_for_target, snapshot=call.siblings, witnesses=witnesses)
     for via, destination in destinations or [("target", targets)]:
-        place, known = places.place_for_target(root, connector=connector, targets=destination,
-                                             conversation=effect.conversation, thread=effect.thread, **fence)
+        place, known = lookup(root, connector=connector, targets=destination,
+                              conversation=effect.conversation, thread=effect.thread, **fence)
         call.attributable = call.attributable and known
         if place is not None:
             account = _call_account(ctx, place, *(destination if via == "account" else targets).get("account_id", [])[:1])
             answered = destination if pairs or effect.touches else targets
             call.reach(place, effect.effect, via, account, _conversation_routes(place, effect, answered, account_id=account))
-    _reach_addresses(call, root, connector, ctx, owner_bot=owner)
+    _reach_addresses(call, root, connector, ctx, owner_bot=owner, lookup=lookup)
     return call
 
 
@@ -190,7 +193,7 @@ def _target_destinations(effect: ToolEffect, targets: Mapping[str, list[str]], p
 
 
 def _reach_addresses(call: _CallReach, root: Any, connector: str, ctx: Any, provider: str = "", *,
-                     as_routed: bool = False, owner_bot: str | None = None) -> None:
+                     as_routed: bool = False, owner_bot: str | None = None, lookup=None) -> None:
     """Each group address alone, by its group's ``match``: ``scope`` meets the destination matcher (inside an
     account's places an address none of them covers stays unknown, its account named or not; one outside every
     place's account is no place's), ``exact`` only a place naming it (none: a known absence). ``as_routed`` (an
@@ -203,8 +206,8 @@ def _reach_addresses(call: _CallReach, root: Any, connector: str, ctx: Any, prov
         target = {"conversation_id": [address.conversation], **({"account_id": [address.account]} if address.account
                                                                 else {}),
                   **({"thread_id": [address.thread]} if address.thread else {})}
-        place, known = places.place_for_target(root, connector=connector, targets=target, conversation="conversation_id",
-                                             thread="thread_id", provider=provider, match=address.match, **fence)
+        place, known = (lookup or places.place_for_target)(root, connector=connector, targets=target,
+            conversation="conversation_id", thread="thread_id", provider=provider, match=address.match, **fence)
         if address.effect != EFFECT_READ:
             call.attributable = call.attributable and known
         if place is not None:
@@ -566,7 +569,7 @@ def place_evidence(ctx: Any, place: dict[str, Any], place_ids: set[str], tool: s
 
 
 def call_place_facts(ctx: Any, name: str, args: Mapping[str, Any], *, ext_tool: Any = None,
-                     is_mcp: bool = False, routes: bool = False) -> dict[str, Any]:
+                     is_mcp: bool = False, routes: bool = False, witnesses=None) -> dict[str, Any]:
     """Host facts about where a call lands, for the Supervisor's bundle.
 
     ``{"effect", "declared", "targets": {arg: [values]}, "attributable", "places": [{"place_id",
@@ -582,7 +585,7 @@ def call_place_facts(ctx: Any, name: str, args: Mapping[str, Any], *, ext_tool: 
     A place's notes are standing delegation: the bundle carries them once, beside the owner's rules.
     """
     try:
-        call = _call_destinations(ctx, name, args, ext_tool, is_mcp)
+        call = _call_destinations(ctx, name, args, ext_tool, is_mcp, witnesses=witnesses)
     except _PlacesUnreadable as exc:
         return {"effect": "", "declared": False, "targets": {}, "attributable": False, "places": [],
                 "places_unreadable": str(exc)}
@@ -975,10 +978,10 @@ def owner_dm_condition(ctx: Any) -> dict[str, Any] | None:
     return json.loads(wire) if wire else None
 
 
-def safety_place_facts(ctx: Any, name: str, args: Mapping[str, Any], *, ext_tool: Any = None) -> dict[str, Any]:
+def safety_place_facts(ctx: Any, name: str, args: Mapping[str, Any], *, ext_tool: Any = None, witnesses=None) -> dict[str, Any]:
     slot = _OWNER_DM_CALL.get()
     if slot is None or slot.ctx is not ctx or slot.descriptor is not ext_tool or slot.name != name or not slot.wire:
-        return call_place_facts(ctx, name, args, ext_tool=ext_tool)
+        return call_place_facts(ctx, name, args, ext_tool=ext_tool, **({"witnesses": witnesses} if witnesses is not None else {}))
     condition = json.loads(slot.wire)
     target = {key: condition[key] for key in _DELIVERY_TARGET_FIELDS}
     # Resolve only the Safety projection with the proved account; leave tool arguments and authority checks alone.

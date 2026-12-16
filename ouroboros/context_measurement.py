@@ -7,6 +7,7 @@ context_fit names stay available.
 from __future__ import annotations
 
 import json
+import logging
 import math
 from dataclasses import InitVar, dataclass, field, replace
 from functools import cache
@@ -28,6 +29,7 @@ MeasurementBasis = Literal["fresh_route_usage", "fresh_model_usage", "refused_in
 #: A view receipt's estimator tokens of the start note a directly required handbook brings (``context_fit``).
 BOOK_NOTE_KEY = "required_book_note_tokens"
 FIRST_CONTACT_START = {True: "first_contact", "maps": "first_contact_maps"}  # not a physical mode cause
+log = logging.getLogger(__name__)
 
 
 def _request_tail(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -57,6 +59,9 @@ def _request_tokens(system_content: List[Dict[str, Any]], user_content_json: str
 class MinimumViewUnfit(ValueError):
     """A start cannot fit this route. The offline report uses the refused frame, not a trial render."""
     physical = True  # False: the request itself fits the window, only the start work room beside it does not
+    retry_limit_tokens: Optional[int] = None  # total estimated on this route's input; not necessarily editable
+    retry_window_setting = ""  # main_window, local_context, ollama_window, or estimate only
+    other_limit: Optional[WindowLimit] = None  # the other limit, which binds first once that one is raised
 
     def __init__(self, message: str, *, fixed_tokens: int, memory_tokens: int,
                  reserve_tokens: int, window_tokens: int, ratio: float, work_room_tokens: int = 0,
@@ -291,17 +296,32 @@ def own_count(sample: Any, route_fp: Any, effort: Any) -> Any:
 
 
 def start_density(root: Any, route_fp: str, model: Any, view_kind: Any, size: Optional[int],
-                  sample: Any = None, effort: Any = "") -> Tuple[float, str]:
+                  sample: Any = None, effort: Any = "", *, witnesses=None) -> Tuple[float, str]:
     """A request's density at ``size``: the comparable witness ``capability_evidence.resolve_main_token_density``
     reads for this route and view, else its start's own private count where it is that request's (``own_count``),
     for this view at a comparable size, else that resolver's cold estimate."""
     from ouroboros.capability_evidence import resolve_main_token_density
 
-    observed = resolve_main_token_density(root, route_fp, model, estimate_tokens=size, view_kind=view_kind)
+    observed = resolve_main_token_density(root, route_fp, model, estimate_tokens=size, view_kind=view_kind,
+                                          **({"witnesses": witnesses} if witnesses is not None else {}))
     if (observed[1] == "cold_estimate" and (own := own_count(sample, route_fp, effort)) and own[1] == view_kind
             and size and size / 2 <= own[2] <= size * 2):
         return float(own[3]), "fresh_route_usage"
     return observed
+
+
+def route_calibration_ratio(drive_root, route_fp, model, estimate_tokens=None, *, view_kind="", local=None,
+                            sample=None, effort="") -> float:
+    """Fresh comparable-input exact-route/model witness. A cold owned Nano start may count its own input first."""
+    from ouroboros.capability_evidence import canonical_evidence_root
+
+    try:
+        root = drive_root if drive_root is not None else canonical_evidence_root()
+        sample = cold_start_witness(root, route_fp, model, view_kind, local, estimate_tokens) or sample
+        return start_density(root, route_fp, model, view_kind, estimate_tokens, sample, effort)[0]
+    except Exception:
+        log.debug("Fresh route token calibration unavailable", exc_info=True)
+        return 1.0
 
 
 def _count_cold_start(root, route_fp, model, view_kind, forms, usable, sendable):
@@ -354,7 +374,7 @@ def _cold_start_sample(forms, usable, sendable):
 
 
 def _instance_count(rows, schemas=None, *, effort: str = "", role: str = "main", instance: str = "",
-                    clock_policy: Any = None, calibrate: bool = True, with_window: bool = False) -> Any:
+                    clock_policy: Any = None, calibrate: bool = True, with_window: bool = False, observation=None) -> Any:
     """The serving instance's exact count of these rows, or 0. ``rows`` may instead render them (None: nothing to
     count), or ``(rows, schemas)`` where no ``schemas`` are given, once the slot is held, so nothing is rendered for a
     count that cannot open; the count goes to the port of the slot it holds (Astra r13). The helper price a count
@@ -382,6 +402,11 @@ def _instance_count(rows, schemas=None, *, effort: str = "", role: str = "main",
 
     def answer(facts, window="context_window"):  # the exact count; ``with_window``, beside the window that counted it
         counted = int(facts.get("input_tokens") or 0)
+        if observation is not None and counted:
+            counted_by = str(facts.get("counting_instance") or "")
+            pid = str(facts.get("process_id") or "") if window == "context_window" else (
+                counted_by.removeprefix("local-instance:") if counted_by.startswith("local-instance:") else "")
+            observation.update(instance=pid, window=facts.get(window), schemas=schemas)
         return (counted, int(facts.get(window) or 0) if counted else 0) if with_window else counted
 
     def count(sent, schemas):  # a planning count stamps no clock line of a Main call; a Main view's count, its own
@@ -442,10 +467,12 @@ def exact_view_count(view, schemas, start: Any, *, instance: str = "") -> int:
                 return None
             return None if messages_carry_native_images(shown[0]) else shown[0]
 
+        evidence = {} if getattr(start, "observe_exact_view", False) else None
         try:
             counted = _instance_count(rows, schemas, effort=getattr(start, "effort", ""),  # the send's effort (r15)
                                       role=getattr(start, "model_role", "main"),  # and its work's role (r31)
-                                      **({"instance": instance} if instance else {}))
+                                      **({"instance": instance} if instance else {}),
+                                      **({"observation": evidence} if evidence is not None else {}))
         except Exception:  # a count is advice: the refusal stands
             counted = 0
         if failed:
@@ -453,7 +480,7 @@ def exact_view_count(view, schemas, start: Any, *, instance: str = "") -> int:
         if not shown:
             return 0
         asked = start.exact_view = (shown[0], counted)
-        start.exact_view_instance = instance
+        start.exact_view_instance, start.exact_view_evidence = instance, evidence
     return asked[1]
 
 
@@ -689,31 +716,39 @@ def counterfactual_start_shape(plan):
     price = getattr(plan, "start_tool_price", None)
     same = price is not None and price.matches(plan)
     if price is None or price.references is not None:
-        answers = dict(price.references or ()) if same else {}
-
-        def read(names):
-            key = tuple(sorted(names))
-            if key not in answers:
-                raise UncapturedStartToolShape("the tool schema reference price was not captured")
-            return set(answers[key])
-
-        shape["schema_reference"] = lambda _tools: read
+        shape["schema_reference"] = captured_schema_reference((price.references or ()) if same else ())
 
     limit = tool_schema_limit(plan.model, use_local=plan.provider == "local")
     if (plan.start_nano_base is None and not plan.core.held_note_resume
             and ((price and price.frames) or (not same and limit is not None and len(schemas or ()) > limit))):
-        modes = dict(price.frames) if same else {}
-        by_name = {row["function"]["name"]: row for row in schemas or ()}
-
-        @cache
-        def frame(nano):
-            if nano not in modes:
-                raise UncapturedStartToolShape("the tool ceiling frame for this route and mode was not captured")
-            names, notices = modes[nano]
-            return [by_name[name] for name in names], [{"role": "user", "content": text} for text in notices]
-
-        shape["tool_frames"] = lambda mode: frame(mode == "nano")
+        shape["tool_frames"] = captured_tool_frames(schemas, dict(price.frames) if same else {})
     return shape
+
+
+def captured_schema_reference(references):
+    """Replay only the schema lookups priced by the original walk."""
+    answers = dict(references)
+
+    def read(names):
+        if (key := tuple(sorted(names))) not in answers:
+            raise UncapturedStartToolShape("the tool schema reference price was not captured")
+        return set(answers[key])
+
+    return lambda _tools: read
+
+
+def captured_tool_frames(schemas, modes):
+    """Replay capped tool lists with their own notice, without calling the live catalogue."""
+    by_name = {row["function"]["name"]: row for row in schemas or ()}
+
+    @cache
+    def frame(nano):
+        if nano not in modes:
+            raise UncapturedStartToolShape("the tool ceiling frame for this route and mode was not captured")
+        names, notices = modes[nano]
+        return [by_name[name] for name in names], [{"role": "user", "content": text} for text in notices]
+
+    return lambda mode: frame(mode == "nano")
 
 
 def _frame_choices(tool_schemas, *, resident, nano_base, low_tools, nano_tools, tool_frames,
@@ -1000,7 +1035,10 @@ def measure_main_fit(
     hinted = bool(getattr(plan, "first_contact", "") and getattr(plan, "first_contact_normal", None) is not None)
     proof = current.output.tokens if current.output is not None and current.output.source != "legacy_owner_ceiling" and (
         main_reply_may_grow(required_book_tokens=book, hinted_start=hinted, measurement_basis=basis, nano=nano)) else 0
-    raised = main_reply_ceiling(ceiling, proof, current.total is not None)
+    from ouroboros.context_budget import NATIVE_REPLY_PROVIDERS
+
+    raised = main_reply_ceiling(ceiling, proof, current.total is not None, owner=plan.provider not in NATIVE_REPLY_PROVIDERS
+                                and current.output is not None and current.output.source == "owner_ack")
     if raised > ceiling and plan.provider == "local":  # the local send keeps a quarter of its serving window
         from ouroboros.llm_local import local_context_limits
         raised = max(ceiling, local_context_limits(raised)[1])

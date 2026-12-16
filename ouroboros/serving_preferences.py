@@ -502,14 +502,20 @@ def mind_layer_shed_kwargs(
 ) -> Optional[Tuple[Dict[str, Any], Tuple[int, str]]]:
     """Return ``(owner_baseline_kwargs, (status_code, words))`` for one differential wire retry, else ``None``.
 
-    Fires ONLY pre-output on HTTP 400 / 402 (excluding ``openrouter_in_flight_budget``) /
+    Fires ONLY before work on HTTP 400 / 402 (excluding ``openrouter_in_flight_budget``) /
     403 (excluding ToS/content-policy) / 404 / 422 when a mind-authored layer was active.
     """
     if not isinstance(target, Mapping) or not target.get("_mind_routing_layer_active"):
         return None
-    from ouroboros._usage_response import provider_answer, provider_failure_payload, typed_values
+    from ouroboros._usage_response import (failed_chat_completion_shows_work, provider_answer, provider_body_error,
+                                          refusal_failure_payload, responses_body, typed_values)
+    from ouroboros.failure_classification import raised_refusal_conflicts
     from ouroboros.llm_attempt import ProviderNotDispatched, _is_provider_policy_refusal, is_processing_refusal
-    from ouroboros.route_health import _is_tos_or_content_refusal, extract_provider_words
+    from ouroboros.llm_stream import ProviderStreamError
+    from ouroboros.route_health import (_CONTENT_POLICY_CODES, _is_tos_or_content_refusal, extract_provider_words,
+                                        provider_content_refusal)
+    from ouroboros.transport_custody import returned_refusal_conflicts
+    from ouroboros.usage_accounting import last_physical_attempt_capture
 
     status: Optional[int] = None
     codes: List[str] = []
@@ -518,44 +524,42 @@ def mind_layer_shed_kwargs(
         if (_is_provider_policy_refusal(failure) or isinstance(failure, ProviderNotDispatched)
                 or is_processing_refusal(failure) or getattr(failure, "stream_rejected", False)):
             return None
-        streamed = getattr(failure, "stream_receipt", None)
-        if getattr(failure, "model_output_received", False) or (
-            getattr(failure, "stream_incomplete", False)
-            and not (isinstance(streamed, Mapping) and streamed.get("model_output_received") is False)
-        ):
+        if getattr(failure, "stream_incomplete", False) and not isinstance(failure, ProviderStreamError):
             return None
+        body = refusal_failure_payload(failure)
+        answer = provider_answer(body)
         raw_status = getattr(failure, "status_code", None) or getattr(getattr(failure, "response", None), "status_code", None)
-        if type(raw_status) is int:
-            status = raw_status
-        else:
-            body = provider_failure_payload(failure)
-            if isinstance(body, Mapping) and isinstance(body.get("error"), Mapping) and type(body["error"].get("code")) is int:
-                status = body["error"]["code"]
-        if status not in _SHED_STATUS_CODES:
+        status = raw_status if type(raw_status) is int else answer.status
+        if (status not in _SHED_STATUS_CODES or not answer.walk_complete
+                or raised_refusal_conflicts(failure, status, payload=body)):
             return None
-        codes = typed_values(failure, provider_answer(failure))
+        codes = typed_values(failure, answer)
         words = extract_provider_words(exc=failure)
     elif response is not None:
         raw_body = response if isinstance(response, Mapping) else (
             response.model_dump() if callable(getattr(response, "model_dump", None)) else None
         )
-        err = raw_body.get("error") if isinstance(raw_body, Mapping) and isinstance(raw_body.get("error"), Mapping) else None
-        if not err:
+        if (provider_body_error(raw_body) is None or failed_chat_completion_shows_work(raw_body)
+                or (responses_body(raw_body) and raw_body["status"] != "failed")):
             return None
-        raw_code = err.get("code")
+        answer = provider_answer(raw_body)
+        raw_code = raw_body["error"].get("code")
         try:
             status = int(raw_code) if raw_code is not None and not isinstance(raw_code, bool) else None
-        except (TypeError, ValueError):
-            status = None
-        if status not in _SHED_STATUS_CODES:
+        except (TypeError, ValueError, OverflowError):
+            status = None  # retain the same status encodings as the existing layer rescue
+        if (status not in _SHED_STATUS_CODES or not answer.walk_complete
+                or returned_refusal_conflicts(last_physical_attempt_capture(), raw_body, status)):
             return None
-        codes = [str(v) for v in (err.get("code"), err.get("type")) if v is not None and str(v).strip()]
+        codes = answer.own_codes()
         words = extract_provider_words(payload=raw_body)
     else:
         return None
     if status == 402 and any(c.lower() == "openrouter_in_flight_budget" for c in codes):
         return None
-    if status == 403 and _is_tos_or_content_refusal(failure, words, codes[0] if codes else ""):
+    if status == 403 and (provider_content_refusal(answer, status)
+                          or _CONTENT_POLICY_CODES.intersection(code.lower() for code in codes)
+                          or _is_tos_or_content_refusal(failure, words, "")):
         return None
     retry_payload = copy.deepcopy(dict(payload))
     baseline = copy.deepcopy(dict(target.get("_owner_baseline_routing") or {}))

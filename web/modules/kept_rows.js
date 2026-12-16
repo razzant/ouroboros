@@ -1,6 +1,7 @@
 // What a read brings again is not written again: a row keeps its nodes by its key and only its changed words are put in,
 // so a reader's selection or focus in the rest outlives the read (DESIGN "A repaint keeps the reading place"), and words
-// the translation overlay rewrote in place are not put back in English. Costs' tables, period and rooms, Activity's sections.
+// the translation overlay rewrote in place are not put back in English. Costs' tables, period and rooms, Activity's sections,
+// and the list headings on Settings › Accounts and keys and Settings › Models.
 import { restoreFocusWithoutReveal } from './scroll_fade.js';
 
 const written = new WeakMap();  // what was last written into a node
@@ -15,6 +16,8 @@ function put(node, part, value) {
 /** Write a node's words unless they are the ones it was last given; true when they changed. */
 export const writeText = (node, text) => put(node, 'textContent', text);
 export const writeHtml = (node, html) => put(node, 'innerHTML', html);
+/** `node` was just made from markup, before the overlay saw it: what it holds is what it was given. */
+export const wroteHtml = (node) => { written.set(node, node.innerHTML); };
 
 /** The one element `html` describes (a table's own rows are made as elements instead). */
 export function rowFrom(html) {
@@ -136,7 +139,7 @@ function writeParts(live, was, now, fresh) {
 }
 
 const MARKUP_ROWS = {
-    key: (item) => (rowKey(item.now) ? `row:${rowKey(item.now)}` : item.html.replaceAll(' open>', '>')),
+    key: (item) => (item.own !== undefined ? `own:${item.own}` : rowKey(item.now) ? `row:${rowKey(item.now)}` : item.html.replaceAll(' open>', '>')),
     make: (item) => remember(item.fresh(), item.now),
     write(row, { now, fresh }) {
         const was = said.get(row);
@@ -155,7 +158,8 @@ const MARKUP_ROWS = {
     },
 };
 
-/** Draw markup rows as `host`'s children, as above. */
-export function patchMarkupRows(host, htmls) {
-    patchRows(host, htmls.map((html) => ({ html, now: unfolded(html), fresh: () => rowFrom(html) })), MARKUP_ROWS);
+/** Draw markup rows as `host`'s children, as above. `own[i]`, where given, names row i in place of its `data-row-key`:
+ *  a key the page keeps in its script, never written into the document (a fallback head's entry: its route, window, tier). */
+export function patchMarkupRows(host, htmls, own = []) {
+    patchRows(host, htmls.map((html, at) => ({ html, own: own[at], now: unfolded(html), fresh: () => rowFrom(html) })), MARKUP_ROWS);
 }

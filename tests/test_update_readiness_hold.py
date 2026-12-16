@@ -140,14 +140,15 @@ def test_update_readiness_spends_its_remaining_budget_on_the_lifecycle_lock(tmp_
     assert not real_lock._is_owned() and not worker_chat_lane._PROOF_HOLD[0]
 
 
-def test_an_empty_boot_pool_does_not_refuse_recovery(tmp_path, monkeypatch):
+def test_an_empty_boot_pool_cannot_prove_resolver_readiness(tmp_path, monkeypatch):
     from supervisor import update_candidate, worker_chat_lane
 
     system = _system(tmp_path, monkeypatch)
     _assisted(system, monkeypatch)
+    monkeypatch.setattr(worker_chat_lane, "_PROOF_HOLD", [""])
     assert not system.workers.WORKERS
-    assert update_candidate._boot_resolver_ready(0.1)
-    assert worker_chat_lane.marker_window_closed()  # nothing to warm, but a later replacement still waits
+    assert not update_candidate._boot_resolver_ready(0.1)
+    assert not worker_chat_lane._PROOF_HOLD[0]
 
 
 @pytest.mark.parametrize("staged", [True, False])
@@ -171,7 +172,8 @@ def test_a_boot_resume_holds_the_window_from_its_proof_through_staging_or_its_ro
     monkeypatch.setattr(git_ops, "git_capture", lambda command, **kw: (
         (0, "", "") if command == ["git", "status", "--porcelain"] else capture(command, **kw)))
     monkeypatch.setattr(update_merge, "_assisted_head_state", lambda _tx: "in_progress")
-    monkeypatch.setattr(update_merge, "_merge_head_sha", lambda: "")
+    monkeypatch.setattr(update_merge, "_assisted_boot_merge_head", lambda: "")  # the interrupted staging has no merge marker yet
+    monkeypatch.setattr(update_merge, "live_unmerged_paths", lambda: [])
     monkeypatch.setattr(worker_chat_lane, "preload_owner_control_path", lambda: None)
     monkeypatch.setattr(git_ops, "rescue_into_tx", lambda *_args, **_kw: {})
     started, refused = len(system.processes), []
@@ -193,7 +195,7 @@ def test_a_boot_resume_holds_the_window_from_its_proof_through_staging_or_its_ro
 
     clear_intent = git_ops._clear_update_intent  # the rollback's last step before it touches the tree
     monkeypatch.setattr(git_ops, "_clear_update_intent", lambda: refused_now() or clear_intent())
-    monkeypatch.setattr(update_merge, "materialize_assisted_merge_live", lambda *_args: refused_now() or (
+    monkeypatch.setattr(update_merge, "materialize_assisted_merge_live", lambda *_args, **_kwargs: refused_now() or (
         (True, "", "m0") if staged else (False, "the merge could not be staged", "")))
     result = update_merge._recover_assisted_on_boot(tx, True)
     if staged:

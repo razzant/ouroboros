@@ -45,7 +45,7 @@ def test_a_restored_checkout_is_marked_for_the_task_sending_it(tmp_path, monkeyp
 
     owners = []
     monkeypatch.setattr(review_subject, "restore_released_subject",
-                        lambda _root, mapping: owners.append(mapping["owner_task"]) or True)
+                        lambda _root, mapping, **_kw: owners.append(mapping["owner_task"]) or True)
     invocation = SimpleNamespace(operation_id=f"{PREFIX}synthetic")
     record = {"review_subject_restore": {"root": str(tmp_path / "checkout" / "repo"), "owner_task": "ended-decider",
                                          "subject": {}, "sources": []}}
@@ -55,6 +55,36 @@ def test_a_restored_checkout_is_marked_for_the_task_sending_it(tmp_path, monkeyp
     prepare_continuation_send(invocation, tmp_path, record, "")
     assert owners == ["live-sender", "ended-decider"]
     assert record["review_subject_restore"]["owner_task"] == "ended-decider", "the recorded mapping is not rewritten"
+
+
+def test_a_legacy_unbound_checkout_start_without_a_mapping_refuses_only_the_post(tmp_path, monkeypatch):
+    """An old START is not proof of non-dispatch. An accepted lookup and an ordinary live root still work."""
+    from ouroboros import delegate_accepted
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.review_session_custody import prepare_continuation_send, rejoin_recorded_review
+
+    invocation = SimpleNamespace(operation_id=f"{PREFIX}synthetic", retry_state={"pending_invocation_id": "held"})
+    checkout = tmp_path / "state" / "review_checkouts" / "wave" / "repo.noindex"
+    checkout.mkdir(parents=True)
+    record = {"state": "pending", "request": {"scope": {"kind": "project", "root": str(checkout)}}}
+    lookup = {"held": None}
+    monkeypatch.setattr(delegate_accepted, "recover", lambda *_: (lookup["held"], {"reason": "not_found"}))
+
+    assert rejoin_recorded_review(invocation, tmp_path, None, record, "", None) == ("", None, None)
+    posted = []
+    with pytest.raises(ReviewRouteUnavailable, match="no exact restore mapping") as unavailable:
+        prepare_continuation_send(invocation, tmp_path, record, "", handoff=lambda: posted.append("checkout"))
+    assert unavailable.value.code == "review_subject_unavailable" and record["state"] == "pending" and not posted
+
+    lookup["held"] = accepted = SimpleNamespace(run_id="accepted")
+    assert rejoin_recorded_review(invocation, tmp_path, None, record, "", None) == ("accepted", accepted, None)
+    live = tmp_path / "ordinary" / "repo.noindex"
+    live.mkdir(parents=True)
+    record["request"]["scope"]["root"] = str(live)
+    lookup["held"] = None
+    assert rejoin_recorded_review(invocation, tmp_path, None, record, "", None) == ("", None, None)
+    prepare_continuation_send(invocation, tmp_path, record, "", handoff=lambda: posted.append("live"))
+    assert posted == ["live"]
 
 
 def _spend(root, scope, amount):
@@ -150,7 +180,7 @@ def test_a_continued_session_seat_rides_its_subscription_at_a_spent_budget(data_
                                  slot_id="second", retry_state={})
     with ua.usage_scope(_root_scope(data_root, "payer")):
         try:
-            _continuation_ended(invocation, None, {"prompt": "continue"}, "gpt-6.2-astra")
+            _continuation_ended(invocation, None)
             send = None
         except ReviewRouteUnavailable as refused:
             send = refused.code
@@ -662,7 +692,7 @@ def test_concurrent_first_send_handoff_is_serialized_by_actor_decision_lock(tmp_
 
     def racer():
         try:
-            continuation_send_admitted(invocation, None, {"prompt": "continue"}, "fixture", root)
+            continuation_send_admitted(invocation, None, root)
             with lock:
                 outcomes.append("admitted")
         except ReviewRouteUnavailable as exc:

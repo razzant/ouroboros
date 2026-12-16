@@ -170,8 +170,7 @@ def test_result_review_cards_say_the_authors_acceptance_in_both_themes(direct_se
             browser.close()
 
 
-RECEIPT = ("No recorded check or result review examined this result after its last change; "
-           "this does not establish whether other checks ran.")
+RECEIPT = "No confirmed check run or result review examined the latest result; other checks may have run."
 # name: (independent warning at the end, late verdict, headline after, words the collapsed line never says after)
 LATE = {
     "late-pass": ("", "PASS", "Done", BEFORE),

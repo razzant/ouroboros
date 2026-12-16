@@ -264,6 +264,22 @@ def open_held_runs(root):
     return held_runs(root, _MAYBE_OPEN)
 
 
+def _capture_open_work(root):
+    with store.open_store(root, write=False) as txn:
+        held = _capture_held(txn, root, _MAYBE_OPEN)
+        starts = txn.conn.execute("SELECT id, facts FROM obligations WHERE set_name='custody_open' "
+                                  "AND id GLOB 'invocation:*' ORDER BY id").fetchall()
+    return held, starts
+
+
+def open_held_and_pending(root):
+    """One snapshot for a reader of both sides of STARTED, including review starts; unreadable rows raise."""
+    from ouroboros.delegate_pending import current_rows
+
+    held, starts = _capture_open_work(root)
+    return _read_held(root, *held), current_rows(root, [json_loads(row["facts"]) for row in starts])
+
+
 def open_work_custody(root):
     """Activity's open runs and ordinary unbound starts at the same read boundary.
 
@@ -274,10 +290,7 @@ def open_work_custody(root):
     from ouroboros.delegate_registration_policy import review_owned_source
     from ouroboros.delegate_resume import resume_holders
 
-    with store.open_store(root, write=False) as txn:
-        held = _capture_held(txn, root, _MAYBE_OPEN)
-        rows = txn.conn.execute("SELECT id, facts FROM obligations WHERE set_name='custody_open' "
-                                "AND id GLOB 'invocation:*' ORDER BY id").fetchall()
+    held, rows = _capture_open_work(root)
     starts, unreadable = {}, False
     for row in rows:
         try:
@@ -486,7 +499,8 @@ def tree_closure(root, root_task_id: str, task_id: str = "", *, wait_sec=store.S
     """ONE transaction's answer to "is this tree's delegated work over?": ``runs``, TASK_ID's own runs in the tree;
     ``unfinished``, the tree's runs that may not be settled with a terminal state (``_MAYBE_UNFINISHED``: the settled
     majority is neither fetched nor decoded); ``pending``, every pending invocation of the tree, as
-    ``task_snapshot(root_task_id=...)`` reads them. SQL still visits every run of the tree once."""
+    ``task_snapshot(root_task_id=...)`` reads them.
+    SQL visits the runs of this tree once."""
     from ouroboros.delegate_custody import TERMINAL_STATES
     from ouroboros.delegate_pending import current_rows
     from ouroboros.store_hot_facts import tree_requests
@@ -496,13 +510,42 @@ def tree_closure(root, root_task_id: str, task_id: str = "", *, wait_sec=store.S
           else store.open_store(root, write=False, wait_sec=wait_sec)) as txn:
         where, params = _selected(txn, _TREE, _LEGACY_TREE, (root_task_id, root_task_id))
         own = txn.custody_raw_rows(f"({where}) AND task_id=?", (*params, mine)) if mine else {}
-        maybe = txn.custody_raw_rows(f"({where}) AND {_MAYBE_UNFINISHED}",
+        maybe = txn.custody_raw_rows(f"({where}) AND ({_MAYBE_UNFINISHED})",
                                      (*params, json_dumps(sorted(TERMINAL_STATES))))
         requests = [facts for _, _, facts in tree_requests(txn, root_task_id)]
     runs = _decode_all({rid: json_loads(text) for rid, text in own.items()})
     return {"runs": {rid: entry for rid, entry in runs.items() if entry.task_id == mine},
             "unfinished": _decode_all({rid: json_loads(text) for rid, text in maybe.items()}),
             "pending": current_rows(root, requests)}
+
+
+def drive_work_open(root, trees, members, *, transaction=None):
+    """An addressed family's open run, start or still-owed capture; never read request sources."""
+    from ouroboros.delegate_capture_attempt import capture_required
+    from ouroboros.store_hot_facts import tree_has_pending_request
+
+    addresses = sorted(set(trees) | set(members))
+    if not addresses:
+        return False
+    selected = " IN (SELECT value FROM json_each(?))"
+    with (nullcontext(transaction) if transaction is not None else store.open_store(root, write=False)) as txn:
+        where, params = _selected(txn, "root_task_id" + selected + " OR task_id" + selected,
+                                  "json_extract(facts, '$.root_task_id')" + selected + " OR task_id" + selected,
+                                  (json_dumps(sorted(trees)), json_dumps(sorted(members))))
+        for (raw,) in txn.conn.execute(f"SELECT facts FROM custody_runs WHERE ({where}) AND CASE "
+                                       "WHEN NOT json_valid(facts) THEN 1 WHEN json_type(facts)<>'object' THEN 1 "
+                                       "ELSE COALESCE(json_extract(facts, '$.settled'), 0)<>1 "
+                                       "OR json_extract(facts, '$.capture_job.state') IN ('pending','ready') END", params):
+            # Ready is a receipt, not a duty. A successor takes over the snapshot;
+            # the predecessor's ready receipt remains, and the successor is checked independently.
+            try:
+                facts = json_loads(raw)
+                if facts.get("settled") != 1 or capture_required(_decode(facts)):
+                    return True
+            except (ValueError, TypeError, AttributeError, KeyError):
+                return True
+        # The root index falls back to the exact task id for older requests.
+        return tree_has_pending_request(txn, addresses)
 
 
 def registration_snapshot(root, project_id, engine, *, include_runs=True):

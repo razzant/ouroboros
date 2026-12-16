@@ -11,9 +11,10 @@ them a second time:
 - A **legacy unit** is one ``legacy`` record (one block's section for one room, an
   import gap or the flat file) or a journal ``gap``. Its rows are its positional
   ``raw_range`` within its room. It is **folded** when it is a member of an acting
-  part, or when it has rows and every one of them is sealed. A unit without rows (an
+  part, when an acting telling holds it (a withdrawn telling lets go and it is open again),
+  or when it has rows and every one of them is sealed. A unit without rows (an
   unknown range, a gap, the mixed pseudo-room ``legacy``, a room with no row in its
-  block) folds only through a part: an empty set is never "all covered". A journal
+  block) folds only through a part or a telling: an empty set is never "all covered". A journal
   ``gap`` (a torn line of the chronicle itself) is not a member the store folds, so it
   stays a pointer: readable and correctable, never folded.
 - A **period** (a block of the old memory) is folded when every unit of it is.
@@ -673,7 +674,8 @@ def legacy_pointer_rows(store: ChronicleStore) -> List[Dict[str, Any]]:
                          "legacy_block": meta.get("legacy_block"), "range_text": meta.get("legacy_range_text"),
                          "messages": meta.get("room_message_count"),  # the old writer's own count for the room
                          "covers": row.get("covers"), "revision": row["revision"], "transfer": meta.get("transfer"),
-                         "folded_into": row["folded_into"], "sequence": row["sequence"]})
+                         "folded_into": row["folded_into"], "sequence": row["sequence"],
+                         **({"held_by": row["held_by"]} if row.get("held_by") else {})})  # under a telling, when it is
     return sorted(pointers, key=lambda p: (p["legacy_block"] if type(p["legacy_block"]) is int else float("inf"),
                                            bool(p["transfer"]), "" if p["transfer"] else p["room_id"], p["sequence"]))
 
@@ -724,7 +726,7 @@ def legacy_units(store: ChronicleStore, root: Any) -> List[LegacyUnit]:
                 record_id=record_id, block=block if type(block) is int else None, room_id=room,
                 raw="exact" if record_id in ranges else "unknown", rows=len(rows), uncovered=uncovered,
                 retelling_chars=chars.get(record_id, 0),
-                folded=bool(pointer.get("folded_into")) or (bool(rows) and uncovered == 0),
+                folded=bool(pointer.get("folded_into") or pointer.get("held_by")) or (bool(rows) and uncovered == 0),
                 refusal=dict(refusal) if isinstance(refusal, dict) else None, ts_span=span, first_pos=first))
     _UNITS[str(root.resolve())] = (key, triples, answers, units)
     return list(units)
@@ -873,7 +875,7 @@ class Period(NamedTuple):
 
 
 def record_period(store: ChronicleStore, record: Mapping[str, Any], units: Mapping[str, LegacyUnit], *,
-                  records: Optional[Mapping[str, Any]] = None) -> Period:
+                  records: Optional[Mapping[str, Any]] = None, memo: Optional[Dict[str, Period]] = None) -> Period:
     """The period and place of a page, part or retold record, from its room's own rows, never the journal's aggregate.
 
     A page: its own covers. A retold record: its unit's rows (``units``: the ready legacy map of one reader);
@@ -881,25 +883,87 @@ def record_period(store: ChronicleStore, record: Mapping[str, Any], units: Mappi
     members, recursively, so a room that takes the tail of a block is dated and ordered by its own rows; the
     ``covers.ts_span`` the part recorded (its members' block aggregate) is not read. An account: the union
     over its sources the same way, whatever their rooms (a missing source adds nothing and leaves it incomplete).
+    A telling: the union over the records it holds and the span its write recorded for the rows it took
+    (``over.scope``; rows without a recorded span leave it incomplete).
     A reader may supply its complete source-record snapshot to avoid reopening the index for every member.
+
+    A chain of records each standing over the one before (a continuing matter told again at every close) has no
+    maximum depth: the members are walked with an explicit stack, never the interpreter's, and each record's
+    period is computed once and kept (``memo``: the caller's own map for a listing; by default one a capture and
+    a ``units`` map, ``_period_memo``), so a start over a chain of N costs N member reads, not N squared.
     """
+    if record.get("kind") not in _COMPOSITE:
+        return _own_period(record, units)
+    known = _period_memo(store, units) if memo is None else memo
+    get = records.get if records is not None else store.get
+    top = str(record.get("id") or "")
+    if top and top in known:
+        return known[top]
+    pending: List[List[Any]] = [[top, record, None]]  # [id, record, its members once read]
+    path: set = set()
+    while pending:
+        ident, current, members = pending[-1]
+        if ident and ident in known and current is not record:
+            pending.pop()
+            continue
+        if members is None:
+            over = current.get("over") if isinstance(current.get("over"), Mapping) else {}
+            covers = current.get("covers") if isinstance(current.get("covers"), Mapping) else {}
+            ids = covers.get("member_ids") if current.get("kind") == "part" else [
+                (ref.get("id") if isinstance(ref, Mapping) else ref) for ref in over.get("tellings") or current.get("sources") or ()]
+            members = pending[-1][2] = [_member(get, units, str(member_id)) for member_id in ids or ()]
+            path.add(ident)
+            deeper = [[str(member["id"]), member, None] for member in members if member is not None
+                      and member.get("kind") in _COMPOSITE and str(member["id"]) not in known and str(member["id"]) not in path]
+            if deeper:
+                pending.extend(deeper)
+                continue
+        pending.pop()
+        path.discard(ident)
+        period = _union_period(current, [
+            known.get(str(member["id"]), _UNKNOWN) if member.get("kind") in _COMPOSITE else _own_period(member, units)
+            for member in members if member is not None], missing=None in members)
+        if ident:
+            known[ident] = period
+        if current is record:
+            return period
+    return known[top]
+
+
+_COMPOSITE = ("part", "account", "telling")  # a record whose period is the union over what stands under it
+_UNKNOWN = Period(None, -1, "rows")  # a member that cannot be dated: its holder's period is incomplete
+
+
+def _period_memo(store: ChronicleStore, units: Mapping[str, LegacyUnit]) -> Dict[str, Period]:
+    """The periods already computed in this capture for this ``units`` map (held, so its identity names it); a
+    fresh map outside a capture."""
+    held = capture_memo(store.data_root, "record_periods", dict)
+    return held.setdefault(id(units), (units, {}))[1]
+
+
+def _union_period(record: Mapping[str, Any], members: List[Period], *, missing: bool) -> Period:
+    """A part's, account's or telling's period over its members' (``missing``: a member not in this chronicle
+    leaves it incomplete) and, for a telling, the span its write recorded for the rows it took."""
+    over = record.get("over") if isinstance(record.get("over"), Mapping) else {}
+    members = list(members)
+    if missing:
+        members.append(_UNKNOWN)  # a source not in this chronicle: an incomplete period
+    if any(not str(ref).startswith("note:") for refs in (over.get("rooms") or {}).values() for ref in refs):
+        scope = over.get("scope") if isinstance(over.get("scope"), Mapping) else {}
+        members.append(_rows_period(scope.get("ts_span"), scope.get("stream_span")))  # a telling's own rows
+    spans = [period.span for period in members if period.span]
+    bases = {basis for period in members if period.span for basis in period.bases or (period.source,)}
+    span = source_time_span([span[key] for span in spans for key in ("start", "end") if span.get(key)],
+                            incomplete=any(not period.span or period.span.get("incomplete") for period in members)
+                            ) if spans else None
+    firsts = [period.first for period in members if period.first >= 0]
+    return Period(span, min(firsts) if firsts else -1, "mixed" if len(bases) > 1 else next(iter(bases), "rows"),
+                  tuple(sorted(bases)) if len(bases) > 1 else ())
+
+
+def _own_period(record: Mapping[str, Any], units: Mapping[str, LegacyUnit]) -> Period:
+    """The period of a record that stands over no other: a retold record's or a page's own."""
     covers = record.get("covers") if isinstance(record.get("covers"), Mapping) else {}
-    if record.get("kind") in ("part", "account"):
-        ids = covers.get("member_ids") if record.get("kind") == "part" else [
-            (ref.get("id") if isinstance(ref, Mapping) else ref) for ref in record.get("sources") or ()]
-        get = records.get if records is not None else store.get
-        members = [record_period(store, member, units, records=records) for member_id in ids or ()
-                   if (member := _member(get, units, str(member_id))) is not None]
-        if len(members) != len(ids or ()):
-            members.append(Period(None, -1, "rows"))  # a source not in this chronicle: an incomplete period
-        spans = [period.span for period in members if period.span]
-        bases = {basis for period in members if period.span for basis in period.bases or (period.source,)}
-        span = source_time_span([span[key] for span in spans for key in ("start", "end") if span.get(key)],
-                                incomplete=any(not period.span or period.span.get("incomplete") for period in members)
-                                ) if spans else None
-        firsts = [period.first for period in members if period.first >= 0]
-        return Period(span, min(firsts) if firsts else -1, "mixed" if len(bases) > 1 else next(iter(bases), "rows"),
-                      tuple(sorted(bases)) if len(bases) > 1 else ())
     if record.get("kind") in ("legacy", "gap"):
         unit = units.get(str(record.get("id")))
         if unit is not None and unit.ts_span:
@@ -912,7 +976,11 @@ def record_period(store: ChronicleStore, record: Mapping[str, Any], units: Mappi
         span, pos = (raw.get("ts_span"), raw.get("pos")) if raw.get("status") == "exact" else (None, None)
         return Period(dict(span) if isinstance(span, Mapping) and (span.get("start") or span.get("end")) else None,
                       pos[0] if isinstance(pos, list) and pos and type(pos[0]) is int else -1, "block")
-    span, stream = covers.get("ts_span"), covers.get("stream_span")
+    return _rows_period(covers.get("ts_span"), covers.get("stream_span"))
+
+
+def _rows_period(span: Any, stream: Any) -> Period:
+    """The period of rows by the time and stream spans their record keeps."""
     return Period(dict(span) if isinstance(span, Mapping) and (span.get("start") or span.get("end")) else None,
                   stream[0] if isinstance(stream, list) and stream and type(stream[0]) is int else -1, "rows")
 
@@ -1152,8 +1220,9 @@ def shortage_from_trace(trace: Any) -> Optional[ShortageFact]:
 # view. A mark's release is one, with who released it: any focus, a helper included, may release
 # any mark, a global one too. The import's legacy sections, gaps and activation receipt
 # are standing inventory (the view's pointers), and a mark's view only changes how much of an
-# observed mark is shown.
-CHANGE_KINDS = ("page", "part", "note", "correction", "decision", "mark", "mark_release", "account", "selection")
+# observed mark is shown. A telling is one, a helper's draft and an offer named as such: an offer is drawn in no
+# view and waits in no list, so this line is where a wake learns of one its parent never decided.
+CHANGE_KINDS = ("page", "part", "telling", "note", "correction", "decision", "mark", "mark_release", "account", "selection")
 
 
 def _read_call(record_id: Any) -> str:
@@ -1231,12 +1300,14 @@ def _change_line(record: Mapping[str, Any], released: Optional[Mapping[str, Any]
     """
     kind, author = str(record.get("kind")), record.get("author")
     covers = record.get("covers") if isinstance(record.get("covers"), Mapping) else {}
-    draft = " draft" if kind in ("page", "part") and isinstance(author, Mapping) and author.get("kind") == "helper" else ""
+    helper = isinstance(author, Mapping) and author.get("kind") == "helper"
+    offer = kind == "telling" and bool((record.get("metadata") or {}).get("candidate"))  # it takes nothing until accepted
+    draft = " offer" if offer else " draft" if kind in ("page", "part", "telling") and helper else ""
     scoped = record if kind == "mark" else released if isinstance(released, Mapping) else {}
     where = "global" if scoped.get("scope") == "global" else f"in room {record.get('room_id')}"
     rows, members = covers.get("count", len(covers.get("rows") or ())), len(covers.get("member_ids") or ())
     sources, replaced = len(record.get("sources") or ()), len(record.get("replaces") or ())
-    what = {"page": f"seals {rows} row{'' if rows == 1 else 's'}",
+    what = {"page": f"seals {rows} row{'' if rows == 1 else 's'}", "telling": _stands_over(record, offer),
             "part": f"folds {members} record{'' if members == 1 else 's'}",
             "account": f"is based on {sources} source{'' if sources == 1 else 's'} (nothing sealed or folded)",
             "selection": (f"shows the account in the common view in place of {replaced} record{'' if replaced == 1 else 's'}"
@@ -1249,6 +1320,18 @@ def _change_line(record: Mapping[str, Any], released: Optional[Mapping[str, Any]
         target = ref.get("id") if ref.get("kind") == "chronicle" else None
     return (f"- {kind}{draft} {record.get('id')} {where}, by {author_byline(author)}" + (f": {what}" if what else "")
             + f"; {_read_call(record.get('id'))}" + (f"; target {_read_call(target)}" if target else ""))
+
+
+def _stands_over(record: Mapping[str, Any], offer: bool) -> str:
+    """What a telling stands over, by the refs and records it recorded; an offer says that it takes nothing yet."""
+    over = record.get("over") if isinstance(record.get("over"), Mapping) else {}
+    rooms = over.get("rooms") if isinstance(over.get("rooms"), Mapping) else {}
+    rows = sum(not str(ref).startswith("note:") for refs in rooms.values() for ref in refs)
+    held = len(over.get("tellings") or ())
+    what = (f"{rows} row{'' if rows == 1 else 's'} of {len(rooms)} room{'' if len(rooms) == 1 else 's'} and "
+            f"{held} record{'' if held == 1 else 's'}")
+    return (f"offers to stand over {what}, and takes nothing until the integrating mind accepts it" if offer
+            else f"stands over {what}")
 
 
 def memory_changes(root: Any, boundary: Any, gaps: set) -> Tuple[List[Tuple[str, None, str]], Any, Optional[Dict[str, Any]]]:

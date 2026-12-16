@@ -62,6 +62,28 @@ _TRULY_TERMINAL_STATUSES = frozenset({
     STATUS_CANCELLED,
     STATUS_REJECTED_DUPLICATE,
 })
+
+
+def task_result_ended(row: Any) -> bool:
+    """Only a well-formed row naming a final status settles."""
+    return isinstance(row, dict) and isinstance(row.get("status"), str) and row["status"] in _TRULY_TERMINAL_STATUSES
+
+
+def terminal_source_present(current: dict, source: Any, *, root, task_id, producer=None) -> bool:
+    """A same-attempt end can settle; an already-ended row keeps foreign bytes without adopting their ending.
+
+    An ending whose capture was retired in that producer cannot settle a reopened row.
+    """
+    from ouroboros.post_task_checkpoint import replica_attempt_matches
+    from ouroboros.workspace_capture_result import replica_manifest_retired
+
+    if not task_result_ended(source):
+        return False
+    if not replica_attempt_matches(current, source):
+        return task_result_ended(current)
+    return producer is None or not replica_manifest_retired(root, task_id, current, producer, source)
+
+
 _STATUS_RANK = {
     STATUS_REQUESTED: 0,
     STATUS_SCHEDULED: 1,
@@ -379,13 +401,17 @@ def admitted_results(drive_root: Any, task_ids: Iterable[str]) -> Dict[str, Opti
     return results
 
 
+class TaskResultSetAside(ValueError):
+    """The importer reserved this identity without admitting a row."""
+
+
 def _refuse_occupied(drive_root: Any, task_id: str, *, write: bool) -> None:
     """ABI-2: an identity whose file the import refused or quarantined has no row, yet a strict
     reader or a create-only writer must not readmit it as a fresh absence."""
     from ouroboros.store_import import occupied_reason
 
     if occupied_reason(drive_root, task_id, write=write):
-        raise ValueError(f"task result authority is unreadable or invalid: task:{task_id}")
+        raise TaskResultSetAside(f"task result authority is unreadable or invalid: task:{task_id}")
 
 
 def set_aside(drive_root: Any) -> Dict[str, str]:
@@ -515,6 +541,8 @@ def write_task_result(
     _terminal_observed_at: Optional[str] = None,
     _cancel_observed: bool = False,
     _terminal_time_source: Optional[Dict[str, Any]] = None,
+    _refresh_swarm_receipt: bool = True,
+    _admitted_closure: tuple | list | None = None,
     **fields: Any,
 ) -> Dict[str, Any]:
     """Merge-write a task result inside one store write transaction.
@@ -540,7 +568,7 @@ def write_task_result(
     from ouroboros.task_store import Reprepare, prepared_write
 
     prepared: Dict[str, Any] = {}
-    transition: Dict[str, bool] = {}  # the reducer's first admission / truly terminal transition
+    transition: Dict[str, Any] = {}  # the reducer's first admission / truly terminal transition
 
     def _write(needs: set) -> Dict[str, Any]:
         # TZ-1 V10: the mailbox bytes are read BEFORE the row lock (a bounded union happens
@@ -549,6 +577,8 @@ def write_task_result(
         # (what an earlier round prepared is kept, not read again).
         if "mail" not in prepared and (status in _TRULY_TERMINAL_STATUSES or "mail" in needs):
             prepared["mail"] = (capture_unread_mail(results_drive_root, task_id), capture_owner_mail(results_drive_root, task_id))
+        if "admission_closure" in needs and "admission_closure" not in prepared:
+            prepared["admission_closure"] = _observe_admission_closure(results_drive_root, transition["project"], task_id)
         write = partial(_publication, patch_document, wait=True) if _publication else patch_document
         return write(results_drive_root, task_id, lambda existing: _merge(existing, prepared),
                      last_word=_judged if _last_word else None)
@@ -693,6 +723,18 @@ def write_task_result(
             replica=_terminal_time_source, source="executor_terminal" if _terminal_observed else SUPERVISOR_CANCEL))
         transition["admitted"] = (existing_status in {"", STATUS_REQUESTED}
                                   and projected_status in {STATUS_SCHEDULED, STATUS_RUNNING})
+        pid = projected_fields.get("project_id", existing.get("project_id"))
+        # A first RUNNING row can merely mirror an earlier binding or a queued launch whose receipt is still
+        # being published. That admission owns the reopen; this mirror must not observe a new closure for it.
+        mirrors_admission = projected_status == STATUS_RUNNING and (
+            "_project_admission" in projected_fields or "_project_admission" in existing
+            or existing.get("admitted_dispatch_mark"))
+        if transition["admitted"] and pid and _admitted_closure is None and not mirrors_admission:
+            from supervisor.queue import _queue_lock
+
+            if "admission_closure" not in prepared and not _queue_lock._is_owned():
+                transition["project"] = pid
+                raise Reprepare("admission_closure")  # standalone admission; do not reread after commit
         # ABI-3: shared deep cost normalization handles both rows/nested planes; incoming values win.
         merged_doc = {
             **normalize_task_result_cost_planes(existing),
@@ -708,18 +750,8 @@ def write_task_result(
 
     stored = prepared_write(_write)
     if transition.get("admitted") and stored.get("project_id"):
-        # The first committed admission, including a schedule receipt, opens the room once. Callers may
-        # hold Q and the captured admission stays the address, so a lock-free display read only hints
-        # closure; the registry compares and writes. Replays cannot undo a later closure.
-        try:
-            from ouroboros.project_admission import display_registry_snapshot
-            from ouroboros.projects_registry import update_project
-            pid = stored["project_id"]
-            if any(row.get("id") == pid and "closed" in row
-                   for row in display_registry_snapshot(results_drive_root).get("projects") or ()):
-                update_project(results_drive_root, pid, closed=None)
-        except Exception:
-            log.warning("Admitted task %s could not reopen its project", task_id, exc_info=True)
+        reopen_admitted_project(results_drive_root, stored["project_id"], task_id,
+                                _admitted_closure or prepared.get("admission_closure", ()))
     if transition.get("terminal"):
         # Prior safety flags are in-process retry authority, never a durable grant.
         # Child completion cannot clear its still-running root's history.
@@ -734,9 +766,50 @@ def write_task_result(
             note_task_terminal_transition(results_drive_root, task_id)
         except Exception:
             log.debug("task scope cleanup could not be started for %s; the sweep owns it", task_id, exc_info=True)
-    from ouroboros.swarm_receipt import refresh_for_task
-    refresh_for_task(results_drive_root, stored)
+    if _refresh_swarm_receipt:
+        from ouroboros.swarm_receipt import refresh_for_task
+        refresh_for_task(results_drive_root, stored)
     return stored
+
+
+def _observe_admission_closure(root: Any, pid: str, task_id: str) -> tuple:
+    """Standalone first admission: observe before the record commits, outside all writer locks."""
+    from ouroboros.project_admission import display_registry_snapshot
+    from ouroboros.project_closure import closed_identity
+
+    try:
+        room = next((row for row in display_registry_snapshot(root)["projects"] if row.get("id") == pid), {})
+        closure = closed_identity(room)
+        return ((pid, closure),) if closure is not None else ()
+    except (OSError, ValueError):
+        log.warning("Task %s could not read its project closure before admission", task_id, exc_info=True)
+        return ()
+
+
+def reopen_admitted_project(root: Any, pid: str, task_id: str, observed: tuple | list) -> None:
+    """Best effort after the exact receipt, never from a later display observation or under Q.
+
+    On a crash the receipt is not replayed to reopen its room. A newer closure/deletion wins.
+    """
+    closure = next((identity for project_id, identity in observed if project_id == pid), None)
+    if closure is None:
+        return
+    from ouroboros.projects_registry import update_project
+    from supervisor.queue import _queue_lock
+
+    def reopen() -> None:
+        try:
+            update_project(root, pid, closed=None, expected_closure=closure)
+        except Exception:
+            log.warning("Admitted task %s could not reopen its project", task_id, exc_info=True)
+
+    if _queue_lock._is_owned():
+        from ouroboros.project_placement import submit_project_write
+
+        if not submit_project_write(reopen):
+            log.warning("Admitted task %s could not submit its project reopen", task_id)
+    else:
+        reopen()
 
 
 # plan_review_state (v1/v2) is the earlier planning engine's record, read-only since the

@@ -126,7 +126,8 @@ def could_lack_project_history(root: Any, *, initializing: bool = False) -> bool
                 conn.row_factory = sqlite3.Row
                 conn.execute("BEGIN")
             if (conn.execute("PRAGMA application_id").fetchone()[0] != ds._APPLICATION_ID[tier]
-                    or conn.execute("PRAGMA user_version").fetchone()[0] not in (ds.SCHEMA_VERSION, ds.SHARED_VERSION)):
+                    or conn.execute("PRAGMA user_version").fetchone()[0] not in (
+                        ds.SCHEMA_VERSION, ds.SHARED_VERSION, ds.PACKED_VERSION)):
                 return False
             # The producers of these notices require a registered Project. Ordinary task
             # project_id metadata can instead refer to an external workspace's facts shelf.

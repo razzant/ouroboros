@@ -163,7 +163,7 @@ import {
     readCandidateRemainder,
     renderLiveCardMeta as renderCardMeta,
     ensureLiveActionsEl,
-    dockChildReviewDoor,
+    dockChildParts,
     cardRowEvidenceRef,
     createSubagentCardSummarizer,
     refitCollapsedActivity,
@@ -275,7 +275,8 @@ export function createChatInstance({
         onDomWrite: withStableViewport, enhanceMarkdown: enhanceMountedMarkdown, cards: liveCardRecords, cardShown: blockVisible });
     const mainWaiting = isMain ? createMainWaiting({ page, messagesDiv, insertMessageNode, stampNodeTimestamp,
         openSettings, refresh: refreshHeaderControlState, mutate: withStableViewport,
-        decision: () => chatDecision, revealQuestion: (...a) => revealQuestion(...a), reading: () => reading, noticeVisible: () => historyVisible() }) : null;
+        decision: () => chatDecision, revealQuestion: (...a) => revealQuestion(...a), reading: () => reading, noticeVisible: () => historyVisible(),
+        cardWaits: () => modelWaits, online: wsUp, surface: node => taskMaps.surface(node) }) : null;
     const chatDecision = createChatDecision({
         apiFetch, feed: messagesDiv,
         frameNode: chatMedia.bubbleFrameNode,
@@ -340,7 +341,7 @@ export function createChatInstance({
     // A pick on a map is the reader's own move: it takes the reading place from the live edge until ↓ follows again.
     const taskMaps = createTaskMaps({ records: liveCardRecords, write: withStableViewport, hydrate: hydrateCardReviews,
         claim: () => { reading.cancel(); reading.stick = false; }, disclose: (r) => { discloseLiveCard(r); hydrateShownDetails(r); },
-        surface: replies.surface, agentModel: r => r.isSubagent ? subagentChildParents.get(r.groupId)?.model : r.agentModel });
+        surface: replies.surface, agentModel: r => r.isSubagent ? subagentChildParents.get(r.groupId)?.model : r.agentModel, feed: messagesDiv });
     // The server's work projection (work_status.js), re-read on facts only.
     let roomWork = null, workState = emptyWorkState();
     const reread = () => void refreshHeaderControlState();
@@ -349,12 +350,11 @@ export function createChatInstance({
         row: (m, seen) => portals.rememberHeldBinding(m, seen),
         log: (m, seen) => m.data.type === 'owner_continue_admitted' ? portals.keepsContinue(m.data, seen)
             : isMain && m.data.type === 'task_outcome_updated' && isPortal(liveCardRecords.get(m.data.task_id)) || isMyLogThread(m) });
-    // A wait creates its task record; its open/closed state feeds the block predicate, so the block appears and leaves
-    // with the controls (the record and its no-reopen wait ledger stay).
     const modelWaits = createModelWaitController({
+        chatId,
         getRecord: (id, create = true) => (create ? getLiveCardRecord(id) : liveCardRecords.get(id)),
         openSettings, onDomWrite: withStableViewport, notify: showToast,
-        onChange: (id) => { ensureLiveCardVisible(liveCardRecords.get(id)); syncChatStatus(); },
+        onChange: (id) => { ensureLiveCardVisible(liveCardRecords.get(id)); syncChatStatus(); mainWaiting?.refresh(id); },
     });
     const cardRowAnchors = createPlacedCardAnchors({ repaint: record => renderLiveCardTimeline(record),
         updateCount: updateLiveCardCount, withStableViewport });
@@ -520,7 +520,7 @@ export function createChatInstance({
         append: (msg, text, opts) => appendProjectRow(addMessage, msg, text, opts), actionsOf: ensureLiveActionsEl,
         card: { get: getLiveCardRecord, show: ensureLiveCardVisible, reanchor: reanchorTaskCard, hasWork: blockHasWork,
             restore: (r, hold) => { const changed = restoreCardActivity(r, hold); return markReviewAnchor(r) || changed; },
-            meta: renderLiveCardMeta, controls: syncCancelRunButton, finish: finishLiveCardMutation, note: noteTaskDetails,
+            meta: renderLiveCardMeta, controls: r => (mainWaiting?.holdPortal(r), syncCancelRunButton(r)), finish: finishLiveCardMutation, note: noteTaskDetails,
             missing: observeMissingManagedTask, summary: appendTaskSummaryToLiveCard, admit: (...a) => episodes.admitted(...a),
             collapse: (record) => (explicitCardExpansion.delete(record.groupId), record.root.dataset.expanded === '1'
                 && setLiveCardExpanded(record, false)) } });
@@ -582,11 +582,8 @@ export function createChatInstance({
         changedOffers(liveCardRecords, before, workState).filter(r => !isPortal(r)).forEach(syncCancelRunButton);
         syncHeaderControlState(data ?? { accounting: { available: false } });
         portals.sync(data, Array.isArray(data?.works) ? workState.episodes : null);
-        mainWaiting?.snapshot(data, snapshotRequestedAt);
         hostStart.read(data);
-        const activities = Array.isArray(data?.active_chat_activities)
-            ? data.active_chat_activities
-            : data?.active_direct_turns;
+        const activities = modelWaits.roomSnapshot(data, wsUp());
         if (Array.isArray(activities)) {
             withStableViewport(() => {
                 hydrateDirectActivities(activities, snapshotRequestedAt,
@@ -595,10 +592,11 @@ export function createChatInstance({
             });
             for (const activity of activities) {
                 if (activity.required_question) chatDecision.appendActivityQuestion(activity.required_question, snapshotRequestedAt);
-                if (Number(activity.chat_id ?? 1) === chatId) modelWaits.observe(activity.activity_id, activity);
+                modelWaits.observeActivity(activity);
                 noteHandoverAttempt(liveCardRecords.get(activity.activity_id), activity, withStableViewport);
             }
         }
+        mainWaiting?.snapshot(data, snapshotRequestedAt);
         syncChatStatus();
     }
 
@@ -622,7 +620,7 @@ export function createChatInstance({
     // Text fitting changes layout a frame later; a follower lands again.
     const offRefit = onRefit((els) => { if (reading.stick && els.some((el) => messagesDiv.contains(el))) reading.reflow(); });
     const reading = createChatReadingPosition({
-        feed: messagesDiv, alive: () => !destroyed, band,
+        feed: messagesDiv, alive: () => !destroyed, band, wakeRow: node => rowSleep.wake(node),
         afterWrite: () => { rowSleep.flush(); roomWork?.update(); }, activity: () => { _hasNewActivity = true; },
         updateButton: updateScrollButton,
         visible: () => !destroyed && isInstanceVisible(),
@@ -1139,7 +1137,6 @@ export function createChatInstance({
                         <span class="chat-live-hurry" data-live-hurry role="img" hidden></span>
                         <span class="chat-live-when" data-live-when hidden></span>
                     </div>
-                    <span class="chat-live-title" data-live-title data-i18n-authored></span>
                     <div class="chat-live-doors">
                     <button type="button" class="chat-live-review-summary ui-hit-area" data-live-review-summary aria-expanded="false" hidden>${CHEVRON}</button>
                     <button type="button" class="chat-live-summary-side ui-hit-area" data-live-disclosure aria-expanded="false" aria-controls="${escapeHtmlAttr(timelineId)}">
@@ -1148,6 +1145,7 @@ export function createChatInstance({
                         ${CHEVRON}
                     </button></div>
                 </div>
+                <div class="chat-live-title" data-live-title data-i18n-authored></div>
                 <div class="chat-live-episodes" data-live-episodes hidden></div>
                 <div class="chat-live-activity" data-live-activity></div>
             </div>
@@ -1207,8 +1205,9 @@ export function createChatInstance({
             // The proactively-coined LLM name; becomes the card title when set.
             suggestedName: '',
             reviewOwnerDetailObserved: false,
-            // Its meta line for a writer outside a frame: the member state that moves a child's chip (work_status.js).
+            // For a writer outside a frame: its meta line (a member state moving a child's chip, work_status.js) and write.
             paintMeta: () => { renderLiveCardMeta(record); drawTextBubble.follow(record.groupId); },
+            write: withStableViewport,
         };
         const reviewDisclosure = reviewDisclosureByTask.get(normalizedGroupId) || {
             sectionExpanded: false,
@@ -1358,7 +1357,7 @@ export function createChatInstance({
         record.isSubagent = true;
         record.parentGroupId = parentId;
         record.subagentRole = role || record.subagentRole || '';
-        dockChildReviewDoor(record);
+        dockChildParts(record);
         if (promoted) {
             record.root.classList.add('subagent');
             record.root.dataset.subagent = '1';
@@ -2413,7 +2412,7 @@ export function createChatInstance({
         viewport: messagesDiv, header: pageHeader, composer: inputArea };
     const canRefreshRoom = () => !destroyed && isInstanceVisible() && !page.hidden;
     const sharedRead = createSharedReadTracker({ chatId, feed: messagesDiv, band,
-        shown: () => !destroyed && !leaving && !page.hidden && attended() });
+        shown: () => !destroyed && !page.hidden && attended() });
     const RECEIPT = { reason: 'read_receipt' };  // its reads and the pages its opening walks
     const readReceipt = createProjectReadReceipt({ onNote: sharedRead.sample, isConnected: wsUp, isUnopened: unopened,
         read: async (fresh, whole, why, current) => {
@@ -2547,7 +2546,7 @@ export function createChatInstance({
 
     function updateMessagesPadding(preserveStickiness = true) {
         // Off screen, keep the last nonzero reserves.
-        if (leaving || !page.getClientRects().length) return false;
+        if (leaving || !page.getClientRects().length) return;
         // Stage only changed CSS properties; then apply the measurements in one timeline transaction.
         const changes = [];
         const setProperty = (name, value, el = page) => el.style.getPropertyValue(name) !== value && (changes.push([el, name, value]), true);
@@ -2555,7 +2554,7 @@ export function createChatInstance({
         let chromeMoved = false;
         if (pageHeader) {
             // The bar's own height: what floats under it hangs there, and the transcript clears it.
-            const bar = Math.ceil(pageHeader.offsetHeight || 0);
+            const bar = pageHeader.offsetHeight;
             setProperty('--chat-header-bar', `${bar}px`);
             setProperty('--chat-header-reserve', `${Math.max(56, bar)}px`);
         }
@@ -2573,11 +2572,11 @@ export function createChatInstance({
         // give the lane back at their inline end, keeping the bar's edges (style.css "A wide room reads in one column").
         const laneMoved = setProperty('--chat-feed-lane', `${messagesDiv.offsetWidth - messagesDiv.clientWidth}px`, focusPanel || page);
         placeRoomEdges(pageHeader, inputArea);  // a room's edges end at its capsules (page_header.js)
-        if (changes.length || shortMoved) {
-            const write = () => { for (const [el, name, value] of changes) el.style.setProperty(name, value); };
-            const apply = () => preserveStickiness ? withStableViewport(write) : write();
+        if (changes.length || shortMoved && composer) {
+            const write = () => { for (const [el, name, value] of changes) el.style.setProperty(name, value); if (laneMoved) composer?.fit(); };
+            const apply = preserveStickiness ? () => withStableViewport(write) : write;
             if ((chromeMoved || shortMoved) && composer) composer.remeasureInput(apply);
-            else if (changes.length) apply();
+            else apply();
         }
         if (laneMoved && !reading.settled) requestAnimationFrame(reflowViewport);  // a box no ResizeObserver hears
         updateScrollButton();
@@ -2845,15 +2844,15 @@ export function createChatInstance({
     historyControls.olderButton.addEventListener('click', loadOlderHistory);
 
     function settleHistoryViewport() {
-        if (destroyed || reading.pending || !historyLoaded || !isInstanceVisible()) return;
+        if (destroyed || reading.pending || !historyLoaded || !isInstanceVisible()) return false;
         retryHistoricalUpserts();
         historyPager.trim();
         if (pendingLiveEvictions.size) withStableViewport(releaseLiveOverflow);
         if (pendingHistoryEvictions.size) withStableViewport(() => releaseHistoryIds([...pendingHistoryEvictions]));
+        return true;
     }
     function navigateHistoryAtEdge(direction) {
-        if (destroyed || reading.pending || !historyLoaded || !isInstanceVisible()) return;
-        settleHistoryViewport();
+        if (!settleHistoryViewport()) return;
         const snapshot = historyPager.getState();
         if (snapshot.loading || snapshot.error || !snapshot.initialized) return;
         if (direction < 0 && reading.fromStart < 80 && snapshot.canOlder) void historyPager.edge('older');
@@ -3268,6 +3267,8 @@ export function createChatInstance({
     // decided now (custody) and both are drawn on its return (`stay`).
     onWs('close', () => {
         chatDecision.look(true);
+        mainWaiting?.setConnected(false);
+        modelWaits.roomSnapshot(null);
         if (!unopened()) {
             closedSinceOpen = true; catchUp.cancel(undefined, true);
             historyReadAbort?.abort(); historyPager.cancelArrivals();
@@ -3281,7 +3282,6 @@ export function createChatInstance({
     function showOutage(doubted) {
         unconfirmed.unsettle(doubted);
         workState = reconcileWorkState(workState, null, chatId);
-        mainWaiting?.setConnected(false);
         withStableViewport(() => {
             for (const [id, activity] of activeDirectActivities) {
                 activeDirectActivities.set(id, { ...activity, _activityUnconfirmed: true });
@@ -3333,6 +3333,7 @@ export function createChatInstance({
         revealQuestion,
         revealSource: replies.reveal,
         drawsSource: replies.draws,
+        forJump: () => catchUp.forJump(reading),
         search: replies.search,
         cancelHistoryPaint: readReceipt.cancel,
         // app.js offers each room its /api/state snapshots (it polls); a room away takes none, catching up on return.
@@ -3354,6 +3355,7 @@ export function createChatInstance({
         leave: () => {
             if (leaving) return;
             sharedRead.flush();
+            modelWaits.roomSnapshot(null);
             roomProfile.left();  // copies shown on the core's word leave the feed, kept (chat_preview.js)
             catchUp.cancel();  // its return reads, and says so, anew
             // Left in an outage (down after the page's socket opened), it will not hear the reconnect that forgets a

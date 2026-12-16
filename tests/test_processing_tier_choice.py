@@ -119,6 +119,68 @@ def _booted(values: dict) -> None:
     config.load_settings(migrate=True)
 
 
+@pytest.mark.parametrize("start, target, light_source, launch, selection, project_tier, light_before, light_after", [
+    ("openrouter::vendor/main", SOL, "auto", "economy", "standard", True, True, False),
+    (SOL, "openrouter::vendor/main", "auto", "economy", "standard", True, False, True),
+    (ASTRA, SOL, "auto", "ultrafast", "", True, False, False),
+    ("openrouter::vendor/main", SOL, "saved", "economy", "standard", True, True, True),
+    ("openrouter::vendor/main", SOL, "operator", "economy", "standard", True, True, True),
+    (SOL, "openrouter::vendor/main", "auto", "economy", "standard", False, False, True),
+], ids=["api-to-subscription", "subscription-to-api", "leave-launch-ultrafast", "saved-light", "operator-light", "full-map"])
+def test_combined_main_edit_projects_retained_tier_under_the_owner_write(
+    room, monkeypatch, start, target, light_source, launch, selection, project_tier, light_before, light_after,
+):
+    from ouroboros.gateway import owner_settings
+    from ouroboros.gateway.owner_effort import MAIN_BINDING_KEYS
+
+    _, client = room
+    main, light = "OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT"
+    old = {main: start, "OPENROUTER_API_KEY": "fixture-openrouter-key", GLOBAL: "fast"}
+    if light_source == "saved":
+        old[light] = OPUS
+    elif light_source == "operator":
+        monkeypatch.setenv(light, OPUS)
+    config.SETTINGS_PATH.write_text(json.dumps(old), encoding="utf-8")
+    monkeypatch.setenv(ROLES, json.dumps({"main": launch, "vision": "economy"}))
+    assert bool(config.load_settings()[light]) == light_before
+    assert json.loads(config.load_settings()[ROLES]) == {
+        "main": launch, "vision": "economy", **({"light": "fast"} if light_before else {}),
+    }
+    tokens = owner_settings.setting_tokens(old, sorted(MAIN_BINDING_KEYS))
+    writes = []
+    writer = owner_settings.write_text_atomic
+
+    def capture(path, text):
+        if path == config.SETTINGS_PATH:
+            writes.append(json.loads(text))
+        return writer(path, text)
+
+    monkeypatch.setattr(owner_settings, "write_text_atomic", capture)
+    named = {"main": selection} if project_tier else {"main": selection, "light": "economy"}
+    request = {"settings": {main: target, ROLES: named}, "if_unchanged": tokens}
+    if project_tier:
+        request["project_retained_main_tier"] = True
+        refused = client.post(MODELS, json={**request, "if_unchanged": {**tokens, ROLES: "stale"}})
+        assert refused.status_code == 409 and refused.json()["saved"] is False
+        assert not writes and _saved() == old
+
+    reply = client.post(MODELS, json=request)
+    assert reply.status_code == 200 and reply.json()["ok"] is True, reply.text
+    saved = _saved()
+    assert writes == [saved]  # precisely one document replacement, not route followed by tiers
+    assert saved[main] == target and GLOBAL not in saved
+    assert (light in saved) == (light_source == "saved")
+    if light_source == "saved":
+        assert saved[light] == OPUS
+    effective = config.load_settings()
+    assert bool(effective[light]) == light_after
+    if light_source == "operator":
+        assert effective[light] == OPUS
+    expected = ({"main": selection, "vision": "economy", **({"light": "fast"} if light_after else {})}
+                if project_tier else named)
+    assert json.loads(saved[ROLES]) == json.loads(effective[ROLES]) == expected
+
+
 def _main_tier(client, tier: str, tokens=None):
     """Settings › Models writes Main the role's own tier (``""`` removes it), on the read tokens shown."""
     roles = json.loads(_saved().get(ROLES) or "{}")
@@ -1880,4 +1942,5 @@ def test_an_openrouter_revision_moves_with_the_routing_its_requests_apply(room):
     save_owner({**_saved(), "OUROBOROS_OR_PROVIDER": json.dumps({"only": ["synthetic-provider"]})})
     filtered = connection_revision(_saved(), "openrouter")
     assert filtered != first and "sk-or" not in filtered
-    assert connection_revisions([{"id": "openrouter"}], _saved()) == [{"id": "openrouter", "revision": filtered}]
+    [row] = connection_revisions([{"id": "openrouter"}], _saved())
+    assert (row["id"], row["revision"]) == ("openrouter", filtered)

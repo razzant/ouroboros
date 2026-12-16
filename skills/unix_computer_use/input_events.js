@@ -27,7 +27,8 @@
    20 UTF-16 units as its code points) with CGEventKeyboardSetUnicodeString, on the key that gives the character in
    the active layout when one does (an application that ignores the event's string still reads that key), else on a
    neutral key, counted as override_only. Every C function is bound here with its C signature; CGPoint (two doubles)
-   is passed as two doubles, the same call on arm64 and x86_64. The answer on stdout is one JSON object. */
+   is passed as two doubles, the same call on arm64 and x86_64. On SSH, input and layout answers prefix their JSON
+   with __INPUT_RESULT__ so the account's greeting is never read as a helper receipt. */
 ObjC.import("Foundation"); ObjC.import("AppKit"); ObjC.import("Carbon"); ObjC.import("CoreServices"); ObjC.import("CoreGraphics");
 var TAG = 0x4f55524f; /* "OURO": the skill's mark on every event (kCGEventSourceUserData) */
 var NEUTRAL_KEY = 0x5a; /* kVK_F20: gives no character, so it carries a string no key of the layout gives */
@@ -53,7 +54,8 @@ function run(argv) {
   if (!spec || !Array.isArray(spec.ops) || !spec.ops.length) {
     throw new Error("the input program takes one JSON spec with a non-empty ops list; nothing was sent");
   }
-  var started = Date.now(), budget = Math.max(500, Number(spec.budget_ms) || 8000);
+  var started = Date.now(), budget = Math.max(1, Number(spec.budget_ms) || 8000);
+  function receipt(value) { return (spec.ssh_receipt ? "__INPUT_RESULT__ " : "") + JSON.stringify(value); }
   [["TISCopyCurrentKeyboardLayoutInputSource", ["void*", []]], ["TISGetInputSourceProperty", ["void*", ["void*", "id"]]],
    ["CFDataGetBytePtr", ["void*", ["void*"]]], ["CFRelease", ["void", ["void*"]]], ["CFRetain", ["void*", ["void*"]]],
    ["LMGetKbdType", ["unsigned char", []]],
@@ -143,12 +145,12 @@ function run(argv) {
   }
   if (spec.ops.length === 1 && spec.ops[0].op === "resolve") { /* the grant first, then the layout (if it reads) */
     var r = spec.ops[0];
-    if (!$.CGPreflightPostEventAccess()) { return JSON.stringify({post_events: false}); }
+    if (!$.CGPreflightPostEventAccess()) { return receipt({post_events: false}); }
     plane(0, 0);
-    if (!layoutRead) { return JSON.stringify({post_events: true, layout_unread: true}); }
-    return JSON.stringify({layout: layoutId, post_events: true,
-                           missing: (r.chars || []).filter(function (ch) { return !keyFor(ch); }),
-                           missing_command: (r.command_chars || []).filter(function (ch) { return !commandKey(ch); })});
+    if (!layoutRead) { return receipt({post_events: true, layout_unread: true}); }
+    return receipt({layout: layoutId, post_events: true,
+                    missing: (r.chars || []).filter(function (ch) { return !keyFor(ch); }),
+                    missing_command: (r.command_chars || []).filter(function (ch) { return !commandKey(ch); })});
   }
   if (!$.CGPreflightPostEventAccess()) {
     console.log("WARNING: Accessibility privileges not enabled (no right to post input events); nothing was sent");
@@ -334,5 +336,5 @@ function run(argv) {
     made.forEach(function (event) { $.CFRelease(event); });
     if (events) { $.CFRelease(events); }
   }
-  return JSON.stringify(answer);
+  return receipt(answer);
 }

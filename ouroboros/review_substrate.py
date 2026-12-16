@@ -318,6 +318,9 @@ class ReviewCoordinator:
 
             self.drive_root = pathlib.Path(config.DATA_DIR)
         self.usage_ctx = usage_ctx
+        # This call's own ledger (``review_price.note_send``), held now with its stamp: a worker admitted later, after
+        # mail released its author or an identical reissue installed another, still notes into this call's.
+        self._continuation_sends = getattr(usage_ctx, "_review_continuation_sends", None)
         paid_stamp = getattr(usage_ctx, "_review_paid_stamp", None)
         self._review_paid_stamp = (
             paid_stamp
@@ -329,7 +332,8 @@ class ReviewCoordinator:
         )
 
     def run(self, request: ReviewRequest, slots: List[ReviewSlot], *,
-            bind_pending_invocation: Callable[[str, str, str], None] | None = None) -> ReviewRunResult:
+            bind_pending_invocation: Callable[[str, str, str], None] | None = None,
+            reserved_operations: Dict[str, str] | None = None) -> ReviewRunResult:
         from ouroboros.review_records import apply_review_model_override
         from ouroboros.model_wait import current_model_wait
 
@@ -436,14 +440,16 @@ class ReviewCoordinator:
             )
             else self.usage_ctx
         )
+        # A known attempt's ID travels with its producers, even after the caller's next invocation.
+        record_id = self._rejoined_record_id(request)
         actors = run_custodied_review_slots(
             request=request, slots=slots,
-            usage_ctx=custody_usage_ctx,
+            usage_ctx=custody_usage_ctx, reserved_operations=reserved_operations,
             task_id=task_id,
             usage_meta=usage_meta,
             review_usage_scope=review_usage_scope,
             run_slot=_run_slot_with_usage,
-            settle_actor=lambda slot, actor: self._settle_actor(request, slot, actor),
+            settle_actor=lambda slot, actor: self._settle_actor(request, slot, actor, record_id=record_id),
             error_actor=lambda slot, error, operation_id="", operation_state="settled": self._error_actor(
                 request, slot, error, operation_id=operation_id,
                 operation_state=operation_state,
@@ -455,7 +461,7 @@ class ReviewCoordinator:
         from ouroboros.review_seat_outcome import aggregate_outcomes
 
         for actor in actors:
-            self._settle_actor(request, slots_by_id[actor.slot_id], actor, producer=False)
+            self._settle_actor(request, slots_by_id[actor.slot_id], actor, producer=False, record_id=record_id)
         aggregate = aggregate_outcomes(request, slots, actors)
         return ReviewRunResult(
             request=asdict(request),
@@ -547,6 +553,12 @@ class ReviewCoordinator:
             recovery_binding=binding,
         )
 
+    def _rejoined_record_id(self, request: ReviewRequest) -> str:
+        attempt = getattr(self.usage_ctx, "_pending_review_attempt", None)
+        return getattr(attempt, "review_record_id", "") if request.reconcile_only and (
+            getattr(attempt, "task_id", None), getattr(attempt, "review_retry_key", None)
+        ) == (request.task_id, request.retry_key) else ""
+
     def _run_slot(
         self,
         request: ReviewRequest,
@@ -565,6 +577,7 @@ class ReviewCoordinator:
             request=request, slot=slot, call_id=call_id, call_type=base_call_type,
             custody_root=self._custody_drive_root(),
             dispatch_stamp=self._review_paid_stamp,
+            review_record_id=self._rejoined_record_id(request),
         )
         executor = _review_route_executor(assignment, llm=self.llm)
         from ouroboros.review_seat_outcome import answer_received
@@ -573,6 +586,7 @@ class ReviewCoordinator:
         executor.usage_observer = lambda usage: self._emit_usage(request, slot, usage, prompt_chars=executor.prompt_chars())
         executor._logical_deadline_monotonic = logical_deadline_monotonic
         executor._first_send_only = bool(getattr(self.usage_ctx, "_review_continuation_first_send_only", False))
+        executor._continuation_sends = self._continuation_sends  # this call's, held since its coordinator began
         executor._retry_cancelled = lambda: review_retry_cancelled(self.usage_ctx)  # the stop fence of any resend it makes itself
         # The physical session and the logical waiter must share this exact
         # mutable cell.  A fresh cell is normally empty, so ``state or {}``
@@ -776,7 +790,7 @@ class ReviewCoordinator:
         finalize_seat_outcome(request, slot, actor)
         emit_review_run_errors(self.usage_ctx, request, [actor], drive_root=self.drive_root)
 
-    def _settle_actor(self, request, slot, actor, *, producer=True):
+    def _settle_actor(self, request, slot, actor, *, producer=True, record_id=""):
         """Outer worker failures take the same durable path before custody advertises readiness."""
         from ouroboros.review_seat_outcome import ensure_producer_prompt, publish_seat_execution
 
@@ -796,7 +810,8 @@ class ReviewCoordinator:
             if not actor.response_ref:
                 raise OSError(f"Review producer outcome is not durable: {actor.operation_id}")
         if producer or not actor.late_result_pending:
-            publish_seat_execution(request, slot, actor, self.usage_ctx, fallback_root=self._custody_drive_root())
+            publish_seat_execution(request, slot, actor, self.usage_ctx,
+                                   fallback_root=self._custody_drive_root(), record_id=record_id)
         else:
             from ouroboros.subagent_metric_events import review_execution
             try:  # a measurement never decides a pending drain
@@ -820,12 +835,14 @@ class ReviewCoordinator:
 
     def _persist_producer_outcome(self, request, actor, call_id, call_type, payload):
         """Stamp the completed producer beside its existing full response body."""
+        from ouroboros.plan_intention_ledger import persist_plan_producer
+
         actor._producer_payload = payload
         outcome = {key: value for key, value in asdict(actor).items()
                    if key not in {"raw_text", "usage", "prompt_ref", "response_ref"}}
         try:
-            return persist_call(
-                self._custody_drive_root(), task_id=request.task_id or "review",
+            return persist_plan_producer(
+                persist_call, self._custody_drive_root(), request, actor, task_id=request.task_id or "review",
                 call_id=f"{call_id}_{'error' if actor.status == 'error' else 'response'}",
                 call_type=f"{call_type}_{'error' if actor.status == 'error' else 'response'}",
                 payload={**payload, "usage": actor.usage, "producer_outcome": outcome},
@@ -878,12 +895,14 @@ def run_review_request(
     llm: LLMClient | None = None,
     usage_ctx: Any = None,
     bind_pending_invocation: Callable[[str, str, str], None] | None = None,
+    reserved_operations: Dict[str, str] | None = None,
 ) -> ReviewRunResult:
     """Run ONE review wave on ``slots`` — the rows the caller took from the pool
     (``review_pool_slots`` / ``triad_delivery_slots``) or composed for its wave;
     the substrate never picks reviewers itself."""
     coordinator = ReviewCoordinator(llm=llm, drive_root=drive_root, usage_ctx=usage_ctx)
-    return coordinator.run(request, slots, bind_pending_invocation=bind_pending_invocation)
+    return coordinator.run(request, slots, bind_pending_invocation=bind_pending_invocation,
+                           reserved_operations=reserved_operations)
 
 
 # v7next F2.3a (D06): moved spans live in their owner leaves; re-exported

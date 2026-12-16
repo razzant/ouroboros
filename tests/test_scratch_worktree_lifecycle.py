@@ -545,6 +545,120 @@ def test_require_settled_says_whether_the_tree_it_refuses_still_ended(tmp_path, 
         assert unmeasured.value.tree_ended is False
 
 
+@pytest.mark.parametrize("tree_ended", [False, True], ids=["root_only", "measured_tree"])
+def test_require_settled_preserves_the_interruption_and_its_tree_measurement(tmp_path, monkeypatch, tree_ended):
+    from contextlib import nullcontext
+
+    from ouroboros import platform_layer
+
+    interrupted = KeyboardInterrupt("author interrupted")
+
+    class Child:
+        returncode = stdin = stdout = stderr = None
+
+        def communicate(self, **_kwargs):
+            raise interrupted
+
+        def wait(self, **_kwargs):
+            self.returncode = 1  # only the root; its tree may still run
+
+    child, killed = Child(), []
+    monkeypatch.setattr(shell_process, "contained_popen", lambda *_a, **_kw: child)
+    monkeypatch.setattr(shell_process, "tracked_start", lambda: nullcontext(lambda _proc: None))
+    monkeypatch.setattr(platform_layer, "kill_process_tree", killed.append)
+
+    def retire(proc, *, deadline):
+        assert proc is child and proc.returncode == 1 and deadline is not None
+        return tree_ended
+
+    monkeypatch.setattr(shell_process, "retire_tracked", retire)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        git_ops._run_git_process_bounded(["fixture"], cwd=tmp_path, timeout=1, require_settled=True)
+    assert caught.value is interrupted and caught.value.tree_ended is tree_ended and killed == [child]
+
+
+@pytest.mark.parametrize("exit_kind, has_job, stop_code, expected", [
+    ("natural", False, 77, 77),
+    ("stop", True, 77, 77),
+    ("request_only", True, 77, 1),
+    ("stop", True, None, 1),
+])
+def test_only_opted_in_job_stop_uses_the_reserved_exit(tmp_path, monkeypatch, exit_kind, has_job, stop_code, expected):
+    """Git's own exit 77 without a Job is ordinary, as are the legacy Job exit and the request-only termination's
+    unchanged code. Only ordinary Stop of a Job with a reserved code reaches the measured abnormal-exit branch."""
+    from contextlib import nullcontext
+
+    from ouroboros import platform_layer
+
+    class Child:
+        pid = 2**31 - 2  # no process or native handle
+        returncode = stdin = stdout = stderr = None
+
+        def communicate(self, **_kwargs):
+            if exit_kind == "stop":
+                shell_process._end_tree(self)
+            elif exit_kind == "request_only":
+                assert platform_layer.request_process_tree_kill(self)["requested"] is True
+            else:
+                self.returncode = 77
+            return "", ""
+
+    child, job, ended = Child(), object(), []
+    if has_job:
+        child._ouroboros_job = job
+
+    def terminate(handle, code):
+        assert handle is job
+        ended.append(code)
+        child.returncode = code
+        return ""
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("this fake must never reach a process killer")
+
+    monkeypatch.setattr(shell_process, "tracked_start", lambda: nullcontext(lambda _proc: None))
+    monkeypatch.setattr(shell_process, "contained_popen", lambda *_a, **_kw: child)
+    monkeypatch.setattr(shell_process, "retire_tracked",
+                        lambda proc, *, deadline: proc is child and child.returncode is not None)
+    monkeypatch.setattr(shell_process, "job_has_running_member", lambda _job: None)
+    for module in (shell_process, platform_layer):
+        monkeypatch.setattr(module, "IS_WINDOWS", has_job)
+        monkeypatch.setattr(module, "kill_process_tree", unexpected)
+    monkeypatch.setattr(platform_layer, "terminate_job", terminate)
+    monkeypatch.setattr(platform_layer, "kill_pid_tree", unexpected)
+
+    def run():
+        return git_ops._run_git_process_bounded(["fixture"], timeout=30, cwd=tmp_path,
+                                                require_settled=True, stop_code=stop_code)
+
+    if exit_kind == "stop" and stop_code is not None:
+        with pytest.raises(subprocess.SubprocessError, match=f"rc {expected}") as stopped:
+            run()
+        assert stopped.value.tree_ended is True and ended == [expected]
+    else:
+        assert run()[0] == expected and ended == ([1] if has_job else [])
+
+
+@pytest.mark.parametrize("created", [False, True])
+def test_update_git_capture_keeps_nonstart_distinct_from_an_unsettled_spawn(tmp_path, monkeypatch, created):
+    def fail(*_args, **_kwargs):
+        if not created:
+            raise shell_process.CommandAdmissionClosed("Stop closed admission")
+        error = OSError("Windows child created, then could not be resumed")
+        error.process_not_started = False
+        raise error
+
+    monkeypatch.setattr(git_ops, "current_repo_dir", lambda: tmp_path)
+    monkeypatch.setattr(shell_process, "contained_popen", fail)
+    if created:
+        with pytest.raises(subprocess.SubprocessError, match="Git launch end not proven") as unsettled:
+            git_ops.git_capture(["git", "worktree", "add"], require_settled=True)
+        assert not getattr(unsettled.value, "tree_ended", False)
+    else:
+        rc, _, error = git_ops.git_capture(["git", "worktree", "add"], require_settled=True)
+        assert rc == 127 and error == "Stop closed admission"
+
+
 def _top_level_root(tmp_path, monkeypatch, repo):
     from ouroboros import test_environment
     (tmp_path / "temp-parent").mkdir(exist_ok=True)

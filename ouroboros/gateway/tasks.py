@@ -300,19 +300,17 @@ def _enqueue_api_task_durably(
     admission_token: str,
     result_fields: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Enqueue under Q, publish outside it, then the admission's receipt under Q again (Q spans memory only).
-
-    The row is durable before the 202 (the barrier). Its receipt lands on the record as the window left it:
-    the row still queued takes the whole receipt as ``scheduled``; an assignment meanwhile wrote ``running`` and a
-    Stop its terminal, and the receipt keeps that status and every word they wrote (their result text, their
-    metadata), adding only the token and the admission facts the record lacks (the launch and the Stop write
-    under Q, so the read and the merge here see one state). Unknown persistence (a failed or uncertain barrier,
-    a receipt the readback does not show) retains the queue row, its reservation and its resources: unknown is
-    not refusal, and the next generation's restore decides the row.
+    """Enqueue under Q and confirm snapshot publication off Q before acknowledging admission.
+    Under Q again, merge and verify the exact receipt, preserving other result
+    fields and defaulting a missing status to ``scheduled``.
+    Unconfirmed persistence retains the row, reservation and resources for restore.
+    Once the receipt is verified, release the reservation and try to reopen only
+    the closure seen at enqueue, off Q and regardless of the task's current status.
     """
+    from ouroboros.task_results import reopen_admitted_project
     from supervisor import queue
 
-    with queue.prepared_root_billing(task), queue._queue_lock:  # the ledger read happens before the lock
+    with queue.capture_admitted_closure(task) as admitted_closure, queue.prepared_root_billing(task), queue._queue_lock:
         admitted = queue.enqueue_task(task)
         if isinstance(admitted, dict) and admitted.get("_admission_blocked"):
             admitted.update(_admission_never_admitted=True, _admission_owner_token=admission_token)
@@ -325,7 +323,8 @@ def _enqueue_api_task_durably(
             # Another writer's word stands (a Stop's "cancelled" text, a launch's "assigned"): the receipt adds its
             # token and the admission facts the record has not got.
             receipt = {key: value for key, value in result_fields.items() if key == "api_admission" or key not in current}
-            write_task_result(drive_root, task_id, str(current.get("status") or STATUS_SCHEDULED), **receipt)
+            write_task_result(drive_root, task_id, str(current.get("status") or STATUS_SCHEDULED),
+                              _admitted_closure=(), **receipt)
             stored = load_task_result(drive_root, task_id, strict=True) or {}
             if stored.get("api_admission") != result_fields["api_admission"]:
                 raise RuntimeError("The exact API admission receipt was not persisted")
@@ -339,6 +338,8 @@ def _enqueue_api_task_durably(
         if stored.get("api_admission") != result_fields["api_admission"]:
             return {**admitted, "_admission_uncertain": str(exc)}
     queue.release_task_admission(task_id, admission_token)
+    # The verified receipt confirms admission even between the dispatch mark and RUNNING.
+    reopen_admitted_project(drive_root, stored.get("project_id"), task_id, admitted_closure)
     return admitted
 
 
@@ -900,6 +901,15 @@ def _task_get_response(request: Request) -> JSONResponse:
     except ValueError as exc:
         return json_error(str(exc), 400)
     drive_root = request_drive_root(request)
+    if (wait := getattr(request, "query_params", {}).get("review_wait")) is not None:
+        from ouroboros.gateway.task_model_wait import review_wait_view
+
+        try:
+            wait_id = validate_task_id(wait)
+        except ValueError as exc:
+            return json_error(str(exc), 400)
+        return UTF8JSONResponse({"review_wait": review_wait_view(drive_root, task_id, wait_id)},
+                                headers={"Cache-Control": "no-store"})
     try:
         data = load_effective_task_result(drive_root, task_id)
         if not data:
@@ -1066,31 +1076,6 @@ def _record_cascade_incident(task_id: str, kind: str, detail: str = "") -> None:
         log.debug("Failed to surface cascade cancel incident for %s", task_id, exc_info=True)
 
 
-def _cascade_waits_only_on_runs(task_id: str) -> bool:
-    """Whether the cascade awaits delegated work in its tree or a witnessed inline Presence runner.
-
-    A known run's cancel is in flight (an engine confirms a cancel asynchronously), refused (a containment fault,
-    critical until a verified terminal) or not sent (the engine is unreachable: pending until it answers).
-    A witnessed live inline Presence root waits the same way: its runner observes the open intent at its
-    next stop check and writes the terminal itself (#2012). The Stop stays pending and the cancel-intent
-    watchdog settles it once custody records them settled; none of these is a cascade that cancelled
-    nothing. An unreadable answer, an unreadable author census included, proves nothing, so the incident
-    stays; only a Presence root's own row reads that census.
-    """
-    try:
-        from ouroboros.delegate_custody_current import cascade_work_open
-        from ouroboros.presence_runner import presence_execution_witness
-        from supervisor.cancel_publication import live_presence_row
-        from supervisor.queue import DRIVE_ROOT, task_subtree_is_live
-
-        waits = cascade_work_open(DRIVE_ROOT, task_id) or (live_presence_row(load_task_result(DRIVE_ROOT, task_id))
-                                                         and presence_execution_witness(task_id, drive_root=DRIVE_ROOT) is True)
-        return bool(waits) and not task_subtree_is_live(task_id, ignore_intents=True, count_runs=False)
-    except Exception:
-        log.debug("Cascade liveness read failed for %s", task_id, exc_info=True)
-        return False
-
-
 def _run_cascade_cancel(task_id: str) -> bool:
     """Subtree cancel for the Host Service ``/chat/cancel`` path, AWAITED by its caller.
 
@@ -1101,9 +1086,11 @@ def _run_cascade_cancel(task_id: str) -> bool:
     durable and owner-visible as incidents either way.
     """
     try:
+        from supervisor.cancel_publication import CascadeObservation
         from supervisor.queue import CANCEL_CANCELLED, drive_cancel_intent_scope
 
-        if drive_cancel_intent_scope(task_id) != CANCEL_CANCELLED:
+        observed = CascadeObservation()
+        if drive_cancel_intent_scope(task_id, observation=observed) != CANCEL_CANCELLED:
             # A cascade that cancelled nothing is only an incident when the subtree
             # is STILL live: the ordinary completion-wins race (the task reached
             # terminal between the pre-check and this call) is the benign case the
@@ -1112,7 +1099,7 @@ def _run_cascade_cancel(task_id: str) -> bool:
             from supervisor.queue import task_subtree_is_live
 
             if task_subtree_is_live(task_id):
-                if not _cascade_waits_only_on_runs(task_id):
+                if observed.episode is None:
                     _record_cascade_incident(task_id, "task_cancel_cascade_noop")
                 return False
         return True
@@ -1193,20 +1180,22 @@ def _drive_stop(task_id: str, intent: Dict[str, Any], *, cascade: bool) -> JSONR
     or failed teardown, an unmet cascade postcondition) answers 202
     ``cancel_state: "pending"``, which the cancel-intent watchdog settles and
     task detail shows meanwhile; closed by a concurrent settle, 404. A cascade
-    that raised or did not settle is also an owner-visible incident.
+    that raised or has no explanation from this pass is also an owner-visible incident.
     """
     from supervisor.queue import (
         CANCEL_ALREADY_SETTLED, CANCEL_CANCELLED, CANCEL_NOT_FOUND, DRIVE_ROOT,
         drive_cancel_intent_scope,
     )
+    from supervisor.cancel_publication import CascadeObservation
 
     from ouroboros.cancel_intents import SCOPE_CASCADE, active_intent, stop_policy
 
     target = str(intent.get("task_id") or task_id)
     cascade = cascade or str(intent.get("scope") or "") == SCOPE_CASCADE
     echo = {"cascade": True} if cascade else {}
+    observed = CascadeObservation()
     try:
-        outcome = drive_cancel_intent_scope(target)
+        outcome = drive_cancel_intent_scope(target, observation=observed)
     except Exception as exc:
         log.warning("Stop teardown for %s raised; its intent stays open", target, exc_info=True)
         if cascade:
@@ -1215,12 +1204,15 @@ def _drive_stop(task_id: str, intent: Dict[str, Any], *, cascade: bool) -> JSONR
     if outcome == CANCEL_CANCELLED:
         return JSONResponse({"ok": True, "task_id": task_id, **echo})
     if outcome not in (CANCEL_ALREADY_SETTLED, CANCEL_NOT_FOUND):
+        diagnosed = False
         try:
             pending = active_intent(DRIVE_ROOT, target, strict=True)
+            # The receipt uses the latest durable row; whether this pass had a diagnosed wait is its own fact.
+            diagnosed = bool(pending) and observed.accounts_for(pending)
         except Exception:
             pending = intent  # recorded; an unreadable projection proves no settle
         if pending:
-            if cascade and outcome and not _cascade_waits_only_on_runs(target):
+            if cascade and outcome and not diagnosed:
                 _record_cascade_incident(target, "task_cancel_cascade_noop")
             return JSONResponse({
                 "ok": True, "task_id": task_id, "cancel_state": "pending",

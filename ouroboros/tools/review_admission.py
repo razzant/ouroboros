@@ -108,6 +108,7 @@ def density_probe_before_size_refusal(ctx: Any, model: str, sample: str, *, surf
             call_type=DENSITY_PROBE_CALL_TYPE, source="commit_gate_cold_start_probe",
             model_role=(window_binding or {}).get("model_role", ""),
             model_account_override=(window_binding or {}).get("credential_profile_id"),
+            use_local=bool((window_binding or {}).get("use_local")),
         )
         reason = ""
     except BudgetExceeded as exc:
@@ -454,6 +455,7 @@ def triad_not_dispatched_records(
             "operation_id": "",
             "operation_state": "not_dispatched",
             "late_result_pending": False,
+            **({"withheld_before_dispatch": True} if only_api else {}),
         })
     return records
 
@@ -747,7 +749,8 @@ def change_brief_words(layer: str, *, packet: bool = True, retrieving: bool = Tr
 
 
 def seat_brief_material(row_plan: dict, *, layer: str, surface: str, shape: str, own: Sequence[str] = (),
-                        packet: Optional[Sequence[str]] = None, retrieving: Sequence[str] = ()) -> list:
+                        packet: Optional[Sequence[str]] = None, retrieving: Sequence[str] = (),
+                        packet_frames: bool = False) -> list:
     """The seats' requests as the review contract counts them: the surface's own words (``own`` every seat,
     ``packet`` / ``retrieving`` only while a seat of that delivery sits; no ``packet``: the change brief), the
     layer's governance navigation, and the wrapper of each seated delivery with the answer contract of ``shape``
@@ -770,7 +773,7 @@ def seat_brief_material(row_plan: dict, *, layer: str, surface: str, shape: str,
         own, retrieving = [*own, *every], [*retrieving, *triad_retrieving]
     contract, brief = default_output_contract(shape), list(own)
     if not all(retrieves):
-        brief += [*packet, *navigation_material(layer, PACKET_DELIVERY)]
+        brief += [*packet, *navigation_material(layer, PACKET_DELIVERY, packet_frames=packet_frames)]
     if any(retrieves):
         brief += [TRIAD_ROLE_HINT, *retrieving, *navigation_material(layer, RETRIEVING_DELIVERY)]
     if sessions:
@@ -821,19 +824,20 @@ def retrieving_brief_for_seat(*, review_root: Any, governance_root: Any, path_su
                               intent: Any, parts: Sequence[str], delegated: bool, model: str, slot_id: str,
                               session_profile: str = "", use_local: Optional[bool] = None,
                               task_evidence_section: str = "", drive_root: Any = None, task_id: str = "",
-                              source_root: str = "", review_words: Any = None, history_root: Any = None) -> Tuple[str, dict]:
+                              source_root: str = "", review_words: Any = None, history_root: Any = None,
+                              index_tree: str = "") -> Tuple[str, dict]:
     """ONE retrieving seat's two-part brief and its manifest, from the subject's
     frozen trees: the touched paths, the candidate tree identity and the
     change-relative required-source manifest are computed here, the text by
     ``review_brief_coupling.build_retrieving_brief``."""
     from ouroboros.tools.review_brief_coupling import BriefInputs, build_retrieving_brief
     from ouroboros.tools.scope_required_sources import (
-        required_sources_ref, scope_required_sources, staged_tree_identity, staged_touched_paths, touched_manifest,
+        required_sources_ref, scope_required_sources, staged_touched_paths, touched_manifest,
     )
 
     repo_dir = pathlib.Path(review_root)
     touched = staged_touched_paths(repo_dir, path_subject)
-    tree_sha = staged_tree_identity(repo_dir, path_subject)
+    tree_sha = str(getattr(path_subject, "staged_tree", "") or index_tree or "")
     rows = scope_required_sources(repo_dir, touched, staged_tree_sha=tree_sha, subject=path_subject, layer=layer)
     return build_retrieving_brief(repo_dir, BriefInputs(
         commit_message=commit_message, intent=intent,
@@ -842,7 +846,7 @@ def retrieving_brief_for_seat(*, review_root: Any, governance_root: Any, path_su
         managed_subject=managed_subject, diff_text=diff_text, review_words=review_words,
         task_evidence_section=task_evidence_section,
         required_sources=rows, required_sources_ref=required_sources_ref(rows, staged_tree_sha=tree_sha),
-        touched_manifest=touched_manifest(repo_dir, touched), touched_paths=tuple(path for _s, path in touched),
+        touched_manifest=touched_manifest(repo_dir, touched, tree_sha=tree_sha), touched_paths=tuple(path for _s, path in touched),
         layer=layer, checklist_section=checklist_section, parts=tuple(parts), delegated=delegated, model=model,
         slot_id=slot_id, session_profile=session_profile, use_local=use_local, task_id=task_id, source_root=source_root,
         history_root=history_root))
@@ -874,7 +878,8 @@ def prepare_retrieving_seats(ctx: Any, row_plan: dict, models: list, row_routes:
                              target_repo, governance_root, subject, frozen, diff_text: str, layer: str,
                              checklist_section: str, commit_message: str, goal: str, scope: str,
                              review_rebuttal: str, owner_words: str, task_evidence: dict,
-                             preflight_execution: Optional[dict] = None, diff_pulse: str = "", review_words: Any = None) -> tuple:
+                             preflight_execution: Optional[dict] = None, diff_pulse: str = "", review_words: Any = None,
+                             index_tree: str = "") -> tuple:
     """Every retrieving seat receives ITS OWN two-part brief (Part 1 the change,
     Part 2 the coupling questions; a coupling-only seat answers Part 2 alone),
     sized to the seat's own first-send bound. Returns ``(row_plan,
@@ -898,7 +903,7 @@ def prepare_retrieving_seats(ctx: Any, row_plan: dict, models: list, row_routes:
     session_tasks, session_policies, brief_shas = [""] * len(models), [None] * len(models), [""] * len(models)
     brief_texts: dict = {}
     retrieving_manifests: list = []
-    path_subject = subject if subject is not None else (frozen if frozen is not None and not frozen.is_system_index else None)
+    path_subject = subject if subject is not None else frozen
     intent = BriefIntent(goal=goal, scope=scope, review_rebuttal=review_rebuttal,
                          review_history=getattr(ctx, "_review_dispute_history", None) or list(ctx._review_history or []),
                          coupling_history=list(getattr(ctx, "_coupling_review_history_rounds", None) or []),
@@ -919,7 +924,7 @@ def prepare_retrieving_seats(ctx: Any, row_plan: dict, models: list, row_routes:
                 drive_root=getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None),
                 task_id=str(getattr(ctx, "task_id", "") or "") or "commit_review",
                 source_root=source_root_for(ctx, task_evidence), review_words=review_words,
-                history_root=frozen.spec.root if frozen is not None else target_repo)
+                history_root=frozen.spec.root if frozen is not None else target_repo, index_tree=index_tree)
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
             from ouroboros.llm_claudexor import propagate_model_error
             propagate_model_error(exc)
@@ -966,7 +971,7 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     retrieving seat), ``user`` the one user turn every seat opens with, ``sha``
     = ``{"brief", "change_prompt_sha", "coupling_brief_sha"}``.
     ``preflight_execution`` is the frozen test execution exhibit a gate wave renders; the
-    diff pulse is read from the subject's reading root exactly as the wave reads it. A retrieving seat's paged and
+    pulse uses the wave's reader; live measurements are not bound to the subject. A retrieving seat's paged and
     history sources are stored under ``source_root``, by default the canonical ``drive_root`` the gate uses.
     """
     from ouroboros.review_ledger import seat_parts
@@ -1009,11 +1014,8 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     model, slot_id = str(_field("model") or ""), str(_field("slot_id") or "")
     route = _field("route", None)
     delegated = str(getattr(route, "value", route) or "") == "agent_session"
-    # The gate's own subject (the system repository's index at HEAD) is the one
-    # subject read on its live root; every other frozen subject hands its own
-    # trees and diff to the manifest (the same rule as ``prepare_retrieving_seats``).
-    path_subject = frozen_subject.managed if frozen_subject.managed is not None else (
-        frozen_subject if not frozen_subject.is_system_index else None)
+    # Even a live reader owes the pinned sources, not whatever the index gives now.
+    path_subject = frozen_subject.managed if frozen_subject.managed is not None else frozen_subject
     intent = BriefIntent(goal=goal_text, scope=scope, review_rebuttal=review_rebuttal, review_history=review_history,
                          coupling_history=list(coupling_history or []), owner_words=owner_words,
                          preflight_execution=execution, diff_pulse=pulse)
@@ -1036,8 +1038,7 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
 
     # A managed resolution reviews its delta and its conflict anchors, as the gate does (``touched_paths``).
     touched_paths = frozen_subject.managed.touched_paths() if frozen_subject.managed is not None else [
-        path for _status, path in frozen_subject.name_status] if frozen_subject.name_status else [
-        p.strip() for p in str(_rv.run_cmd(["git", "diff", "--cached", "--name-only"], cwd=review_root) or "").splitlines() if p.strip()]
+        path for _status, path in frozen_subject.name_status]
     slot = ReviewSlot(slot_id=slot_id, model=model, session_profile=str(_field("session_profile") or ""),
                       use_local=_field("use_local", None))
     words_section = words.render(section_budget(_rv._triad_governance_usable_window([model], [slot])))
@@ -1090,8 +1091,7 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     prompt, stable_len, fit_error = fit_triad_prompt(
         [model], _assemble, files_section, frozen_subject.diff_text, changed, str(review_root), ctx=None,
         subject=managed, slots=[slot],
-        compact_diff=index_compact_diff(review_root, frozen_subject.tree_sha) if frozen_subject.is_system_index
-        else lambda: frozen_subject.render_prompt_diff(0))
+        compact_diff=lambda: frozen_subject.render_prompt_diff(0))
     if fit_error:
         raise ValueError(fit_error)
     messages, _bible = triad_api_messages(prompt, stable_len, TRIAD_USER_TURN, layer=layer)

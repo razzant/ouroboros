@@ -346,6 +346,16 @@ def test_the_contract_is_served_derived_and_self_consistent(tmp_path):
     assert by_token["GET /api/tasks/{task_id}/events"]["responses"]["200"] == {
         "content_type": "text/event-stream", "schemas": ["TaskEvent"]}
     assert by_token["POST /api/chat/upload"]["request"]["content_type"] == "multipart/form-data"
+    settings_read = by_token["GET /api/settings"]
+    assert {"role", "window", "window_from", "window_account", "websearch_preview"} <= set(settings_read["query"])
+    assert {"ResponseLimitPreview", "WebSearchRoute"} <= set(settings_read["responses"]["200"]["schemas"])
+    assert settings_read["responses"]["400"]["schemas"] == ["ErrorResponse"]
+    preview = document["schemas"]["ResponseLimitPreview"]
+    inherited, absent = preview["properties"]["window_inheritance"]["anyOf"]
+    assert "window_inheritance" in preview["required"] and absent == {"type": "null"}
+    assert inherited["type"] == "object" and inherited["properties"] == {
+        "role": {"type": "string"}, "tokens": {"type": "integer"}, "limited_by_account": {"type": "boolean"}}
+    assert set(inherited["required"]) == set(inherited["properties"])
     assert by_token["POST /api/settings"]["responses"]["503"]["schemas"] == ["SettingsWriteRefusal"]
     assert by_token["GET /api/tasks/{task_id}"]["path_params"] == ["task_id"]
     assert by_token["GET /api/extensions/{skill}/module/{entry:path}"]["path_params"] == ["skill", "entry"]
@@ -437,6 +447,8 @@ def test_contract_modules_name_typed_dicts_only():
 
 def test_the_setup_bootstrap_types_mirror_the_producer_rows():
     from ouroboros import settings_setup_contract as producer
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
+    from ouroboros.settings_launch_inputs import role_map_layer_key
 
     bootstrap = producer.build_setup_bootstrap({}, "web", fresh_install=True)
     assert set(bootstrap) == set(typing.get_type_hints(client_contracts.SetupBootstrap))
@@ -457,8 +469,23 @@ def test_the_setup_bootstrap_types_mirror_the_producer_rows():
         assert set(preset) == set(typing.get_type_hints(client_contracts.SetupLocalPreset))
     fixed = set(typing.get_type_hints(client_contracts.SetupInitialState))
     keyed = {row["stateKey"] for name in ("providerFields", "budgetFields", "modelSlots") for row in contract[name]}
-    assert set(bootstrap["initialState"]) == fixed | keyed
-    assert not validate_ingress(json.loads(json.dumps(bootstrap)), client_contracts.SetupBootstrap)
+    # A wizard with no saved document has no tier read token. A kept global tier has both facts.
+    initial = set(bootstrap["initialState"])
+    assert initial == (fixed - {"retainedTier", "role_tiers_if_unchanged"}) | keyed
+    saved = producer.build_setup_bootstrap({}, "web", document={})
+    assert set(saved["initialState"]) == initial | {"role_tiers_if_unchanged"}
+    kept = producer.build_setup_bootstrap({}, "web", document={"OUROBOROS_PROCESSING_PREFERENCE": "fast"})
+    assert set(kept["initialState"]) == fixed | keyed
+    assert set(kept["initialState"]["retainedTier"]) == {"tier", "launch"}
+    # Saving Default for one role keeps the global tier for the others.
+    edited = producer.build_setup_bootstrap({}, "web", document={
+        "OUROBOROS_PROCESSING_PREFERENCE": "fast", tiers: '{"vision":""}', role_map_layer_key(tiers): True,
+    })
+    fact = edited["initialState"]["retainedTier"]
+    assert set(fact) == set(typing.get_type_hints(client_contracts.RetainedTier))
+    assert fact["tier"] == "fast" and fact["chosen"] == ["vision"]
+    for sample in (bootstrap, saved, kept, edited):
+        assert not validate_ingress(json.loads(json.dumps(sample)), client_contracts.SetupBootstrap)
 
 
 def test_the_bootstrap_read_writes_nothing_and_equals_the_page_bootstrap(tmp_path, monkeypatch):

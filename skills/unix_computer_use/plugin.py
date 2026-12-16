@@ -50,6 +50,7 @@ from .remote import (  # noqa: F401 - re-exported names the tests and the key/ho
 
 _TIMEOUT_SEC = 10
 _NOT_LAUNCHED = -255  # _try: the OS could not start the helper, so nothing was dispatched
+_MAC_INPUT_TIMED_OUT = -256  # the helper started; the OS did not return its exit code
 # Anthropic computer-use guidance: keep screenshots at/below ~XGA/WXGA so the
 # model reasons over a stable, token-cheap coordinate space.
 _MAX_IMAGE_W = 1280
@@ -184,7 +185,7 @@ def _coerce_point(x: Any, y: Any) -> tuple[int, int]:
     raise ValueError(f"cannot parse coordinates from x={x!r}, y={y!r}")
 
 
-def _run(cmd: list[str], *, timeout: int = _TIMEOUT_SEC) -> tuple[int, str, str]:
+def _run(cmd: list[str], *, timeout: float = _TIMEOUT_SEC) -> tuple[int, str, str]:
     proc = subprocess.run(
         cmd,
         text=True,
@@ -1060,6 +1061,7 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
 
     def type_text(self, *, text: str, interval_ms: int = 0, app: str = "", via: str = "",
                   raise_policy: str = "allow") -> str:
+        began = mac_input.input_started_at()
         connection = self._connection_snapshot()
         name, conn = connection
         plat = _platform()
@@ -1068,7 +1070,7 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
         if via not in ("", "type", "paste"):
             return _json({"ok": False, "error": f"unknown via {via!r} (use '' / type / paste)"})
         if name != "local":
-            return self._remote_type_text(conn, text, interval_ms, target=app, via=via, raise_policy=raise_policy)
+            return self._remote_type_text(conn, text, interval_ms, app, via, raise_policy=raise_policy, began=began)
         if via == "paste":
             # The model's choice for long text or an application that ignores typed Unicode: write the clipboard, then paste. The clipboard is replaced, and said so; it is
             # written only after the target was verified in front, so a refusal leaves the clipboard alone. The
@@ -1087,7 +1089,7 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
             # says so (method, chars_sent, override_only). The program has its own deadline below the helper timeout.
             seconds = mac_input.type_seconds(text, interval_ms)
             cmd = mac_input.argv([{"op": "type", "text": text, "interval_ms": max(0, int(interval_ms or 0))}],
-                                 budget_ms=seconds * 1000 - 2000, until=mac_input.deadline_in(seconds))
+                                 budget_ms=seconds * 1000 - 2000, until=began + mac_input.TYPE_WINDOW_SEC)
             return self._exec_input(cmd, timeout=seconds, app=app, raise_policy=raise_policy, connection=connection)
         elif plat == "linux" and _session_type() == "wayland" and (_which("ydotool") or _which("wtype")):
             # `--` terminates option parsing so text starting with '-' is typed,
@@ -1248,25 +1250,30 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
             dispatched = last.get("dispatched")  # the failing step's helper ran (its outcome may be partial)
             if dispatched is None and not last.get("transport_failed"):
                 dispatched = False  # a refusal: nothing ran
-            outcome = "failed" if dispatched else ("not sent" if dispatched is False else "outcome unknown, the remote call did not answer")
+            outcome = "failed" if dispatched else (
+                "not sent" if dispatched is False else "outcome unknown (whether the input was sent is unconfirmed)")
             payload = {"ok": False, "error": f"step {steps[done]!r} {outcome}: {last.get('error')}",
                        "steps_done": done, "steps_total": len(steps), "keys": combo, "dispatched": dispatched}
-            for key in ("reason", "candidates", "front", "cmd", "returncode", "permission", "refusal", "untyped", "transport_failed"):
+            for key in ("reason", "candidates", "front", "front_at_dispatch", "cmd", "returncode", "permission",
+                        "refusal", "untyped", "transport_failed", "posted"):
                 if key in last:
                     payload[key] = last[key]
         # Each step's own receipt mark survives the sequence, a failed step's included; so does the switch that
         # ran before a first step that never did (an invalid combo, a refusal).
-        if any(r.get("observed_effect") is True for r in results):
+        if (ctx.get("target") or {}).get("activated"):
+            payload.update(observed_effect=True, activation_done=True)
+        elif any(r.get("observed_effect") is True for r in results):
             payload["observed_effect"] = True
-            if last.get("activation_done"):
-                payload["activation_done"] = True
-        elif (ctx.get("target") or {}).get("activated"):
-            payload["observed_effect"] = True
-            payload["activation_done"] = True
-        self._first_front(ctx, results[0], reread=looked and connection[0] == "local")  # who got (or refused) step 1
+        self._first_front(ctx, results[0], reread=(looked and connection[0] == "local") or last.get("backend") == "ssh_macos")
         stderr = "\n".join(r.get("helper_stderr") or "" for r in results).strip()
         payload = self._finish(payload, ctx, stderr, after=ctx.get("front_last"))
-        if not last.get("ok") and last.get("reason") in ("permission_denied", "untypable_characters") and last.get("note"):
+        cut_ssh = last.get("backend") == "ssh_macos" and last.get("dispatched") is None
+        if not last.get("ok") and last.get("note") and (cut_ssh or last.get("posted", 0) > 0
+                                                       or last.get("reason") == "input_helper_timeout"):
+            completed = f"{payload['steps_done']} of {len(steps)} steps completed; " if payload["steps_done"] else ""
+            later = "; later steps were not sent" if len(results) < len(steps) else ""
+            payload["note"] = completed + last["note"] + later
+        if not last.get("ok") and last.get("reason") in ("permission_denied", "untypable_characters", "layout_unread") and last.get("note"):
             # A demoted step keeps its own explanation; after completed steps it is said about the next step.
             done = len(results) - 1
             if done:
@@ -1289,10 +1296,13 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
             return None
         import shlex
         try:
-            rc, out, err = self._try(cmd) if name == "local" else self._ssh_run(conn, shlex.join(cmd), timeout=30)
-        except Exception as exc:  # noqa: BLE001 - a lost lookup is a refusal with its receipt, never a crashed tool
-            rc, out, err = 1, "", f"{type(exc).__name__}: {exc}"
-        return mac_input.resolve_refusal(rc, out, err)
+            if name != "local":
+                rc, out, err, lost = self._ssh_observe(conn, shlex.join(cmd), timeout=30)
+                return mac_input.resolve_refusal(rc, out, err, ssh=True, transport_error=lost)
+            rc, out, err = self._try(cmd)
+            return mac_input.resolve_refusal(rc, out, err, transport_error=err if rc == _MAC_INPUT_TIMED_OUT else "")
+        except Exception as exc:  # noqa: BLE001 - an unread lookup withholds the sequence, never a crashed tool
+            return mac_input.resolve_refusal(1, "", "", transport_error=f"{type(exc).__name__}: {exc}")
 
     def hold_key(self, *, keys: str, duration_ms: int = 500, app: str = "", raise_policy: str = "allow") -> str:
         connection = self._connection_snapshot()
@@ -1380,15 +1390,17 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
     # exec helpers
     # ------------------------------------------------------------------
 
-    def _try(self, cmd: list[str], *, timeout: int = _TIMEOUT_SEC) -> tuple[int, str, str]:
-        """(exit code, stdout, stderr); ``_NOT_LAUNCHED`` when the OS could not start the helper (it never ran)."""
+    def _try(self, cmd: list[str], *, timeout: float = _TIMEOUT_SEC) -> tuple[int, str, str]:
+        """(exit code, stdout, stderr); the macOS input helper's timeout and non-launch have distinct internal codes."""
         try:
             return _run(cmd, timeout=timeout)
         except OSError as exc:  # the process was never created (binary missing, not executable, exec failure)
             return _NOT_LAUNCHED, "", f"{type(exc).__name__}: {exc}"
         except subprocess.TimeoutExpired as exc:  # it ran and was cut off: outcome unknown; what it printed stays (a receipt line)
-            partial = exc.stdout or b""
-            return 1, partial.decode("utf-8", "replace") if isinstance(partial, bytes) else str(partial), f"{type(exc).__name__}: {exc}"
+            if mac_input.ops_of(cmd) is None and tuple(cmd[:4]) != PASTE_CHORD_ARGV:
+                out = exc.stdout or b""
+                return 1, out.decode("utf-8", "replace") if isinstance(out, bytes) else str(out), f"{type(exc).__name__}: {exc}"
+            return _MAC_INPUT_TIMED_OUT, mac_input.complete_lines(exc.stdout), mac_input.complete_lines(exc.stderr) + f"TimeoutExpired after {exc.timeout}s"
         except Exception as exc:  # noqa: BLE001 - it ran and did not finish well: outcome unknown
             return 1, "", f"{type(exc).__name__}: {exc}"
 
@@ -1400,8 +1412,8 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
     def _exec_input_dict(self, cmd: list[str], *, timeout: int = _TIMEOUT_SEC, extra: dict[str, Any] | None = None,
                          app: str = "", ctx: dict[str, Any] | None = None, recheck: bool = False, ask_stop: bool = False,
                          before: Any = None, raise_policy: str = "allow", connection=None) -> dict[str, Any]:
-        """One input process. Its successful exit is the receipt (``observed_effect``); a failed or timed-out
-        process has an unknown outcome and carries none. With ``app`` the target is brought forward and verified
+        """One input process. An unsuccessful exit never proves completion, but a returned posting report remains evidence.
+        With ``app`` the target is brought forward and verified
         first; nothing is sent when that fails. With ``ctx`` (a later step of one call) the earlier switch is reused
         and ``recheck`` reads the front again first. ``before`` runs after the target is verified and before the input
         (the clipboard write of via=paste); its error cancels the input. ``ask_stop``: a key chord asks the Stop last."""
@@ -1431,15 +1443,28 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
                 return self._finish(payload, step)
         if ask_stop and (stopped := self._stop_refusal(step, first=not recheck)):
             return stopped  # a key chord, the first included: the host's Stop, read last before its input
-        cmd, timeout = mac_input.fit(cmd, timeout)  # what is left of the call's time after the switch
-        rc, stdout, stderr = self._try(cmd, timeout=timeout)
+        cmd, wait, until = mac_input.fit(cmd, timeout)  # what is left of the original time after the switch
+        if not wait:
+            return self._finish(mac_input.typing_expired(step.get("target")), step, after=None)
+        rc, stdout, stderr = self._try(cmd, timeout=wait)
+        method = (extra or {}).get("method")
+        cut = rc < 0 and rc != _NOT_LAUNCHED and method in mac_input.POSTING_METHODS
+        controls = mac_input.complete_lines(stderr) if cut else stderr
         if rc != 0:
             payload = {"ok": False, "error": stderr.strip() or stdout.strip() or f"exit {rc}", "cmd": mac_input.shown(cmd),
-                       "dispatched": rc != _NOT_LAUNCHED, **mac_input.answer_fields("", stderr)}
-            if rc != _NOT_LAUNCHED:
-                payload["returncode"] = rc
-            else:
+                       "dispatched": None if cut else rc != _NOT_LAUNCHED}
+            if ops:
+                payload.update(mac_input.answer_fields(mac_input.complete_lines(stdout) if cut else stdout, controls))
+            if method:
+                payload["method"] = method
+            if cut:
+                payload["transport_failed"] = True
+            if rc == _NOT_LAUNCHED:
                 payload["reason"] = "helper_not_launched"
+            elif rc == _MAC_INPUT_TIMED_OUT:
+                payload["reason"] = "input_helper_timeout"
+            else:
+                payload["returncode"] = rc
             if activated:
                 payload["observed_effect"] = True  # the switch ran before the input failed
                 payload["activation_done"] = True
@@ -1452,10 +1477,11 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
                     payload["clipboard_done"] = True
         else:
             payload = {"ok": True, "cmd": mac_input.shown(cmd), "observed_effect": True, "dispatched": True,
-                       **mac_input.answer_fields(stdout)}
+                       **(mac_input.answer_fields(stdout) if ops else {})}
             if extra:
                 payload.update(extra)
-        payload = mac_input.posted_effect(self._finish(mac_input.posted_effect(payload), step, stderr))
+        tail = {"after": self._front_local(until=until)} if until is not None else {}
+        payload = mac_input.posted_effect(self._finish(payload, step, stderr, controls=controls, **tail), controls)
         ctx["front_last"] = step.get("front_last")  # the call's last front read, for a sequence's aggregate
         return payload
 

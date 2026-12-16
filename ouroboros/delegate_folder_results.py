@@ -415,7 +415,7 @@ def _stage(cap_dir, store, chosen, releases, known, checked, room):
     uncertain holds the publication."""
     from pathlib import PurePosixPath
 
-    from ouroboros.artifact_storage import clone_file, temporary_sibling
+    from ouroboros.artifact_storage import clone_file, sparse_file_sink, temporary_sibling
     from ouroboros.artifacts import stream_artifact_file
     from ouroboros.task_custody import fence_publication
 
@@ -443,8 +443,8 @@ def _stage(cap_dir, store, chosen, releases, known, checked, room):
                 continue
             if row["size"] > room(store):
                 raise _no_room(f"Publishing {row['source_path']}")
-            with temporary.open("xb") as sink:
-                stream_artifact_file(source, sink, expected=expected)
+            with temporary.open("xb") as sink, sparse_file_sink(sink) as output:
+                stream_artifact_file(source, output, expected=expected)
     except BaseException:
         _unstage(staged)
         raise

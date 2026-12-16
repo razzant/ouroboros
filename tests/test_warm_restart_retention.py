@@ -294,6 +294,7 @@ def test_real_stop_door_selection_and_boot(tmp_path, monkeypatch, door, reason, 
     import threading
     import server
     from ouroboros import server_restart
+    from ouroboros.delegate_restart_records import active_path
     from ouroboros.gateway import control
     from supervisor import git_ops
 
@@ -331,10 +332,11 @@ def test_real_stop_door_selection_and_boot(tmp_path, monkeypatch, door, reason, 
         monkeypatch.setattr("ouroboros.delegate_custody.reconcile_orphaned_runs", lambda *_a, **_k: None)
         monkeypatch.setattr("ouroboros.owned_shutdown.stop_owned_work", lambda *_a: None)
         server_restart._stop_owned_work(ctx)
-    active = json.loads(delegate_recovery._active_restart_transaction_path(tmp_path).read_text())
+    active = json.loads(active_path(tmp_path).read_text())
     tx = delegate_recovery._read_restart_transaction(tmp_path, active["transaction_id"])
     if ack:
-        delegate_recovery._write_restart_transaction(tmp_path, {**tx, "status": "normal_exit_acknowledged"})
+        assert delegate_recovery.acknowledge_observed_restart_exit(tmp_path,
+            supervisor_pid=tx["supervisor_pid"], exit_code=42)
     workers.PENDING.clear()
     workers.RUNNING.clear()
     monkeypatch.setattr(server_restart, "_OWNER_STOP_BEGAN", threading.Event())

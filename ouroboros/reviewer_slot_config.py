@@ -429,9 +429,8 @@ def compose_review_panel(reviewers: Sequence[str] = (), reason: str = "", *, sur
     seats = [PoolSeat(slot, tuple(seat_parts(slot))) for slot in selected]
     seats.extend(PoolSeat(slot, tuple(seat_parts(slot)), surface != "preflight")
                  for slot in named if slot.slot_id not in by_id)
-    ignored = []
-    for name in coupling_only:
-        slot = resolve(name)
+    coupling, ignored = [(name, resolve(name)) for name in coupling_only], []
+    for name, slot in coupling:
         if any(seat.slot.slot_id == slot.slot_id for seat in seats):
             ignored.append(name)
         else:
@@ -451,6 +450,7 @@ def compose_review_panel(reviewers: Sequence[str] = (), reason: str = "", *, sur
         "composition": "full_pool" if not named else "composed",
         "reason_missing": narrowed and not str(reason).strip(),
         "reviewers_requested": list(reviewers), "coupling_only": list(coupling_only), "coupling_only_ignored": ignored,
+        "requested_role_ids": {"reviewers": sorted(requested), "coupling_only": sorted({slot.slot_id for _, slot in coupling})},
         "additional": [seat.slot.slot_id for seat in seats if seat.additional], "not_reached": [],
         "assigned": [seat.slot.slot_id for seat in seats if not seat.additional],
         "seats": sum(not seat.additional for seat in seats), "additional_seats": sum(seat.additional for seat in seats),

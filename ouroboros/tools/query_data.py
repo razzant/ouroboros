@@ -553,10 +553,14 @@ def _record(ctx, root, kind, identity, child, state_file, op, where, tail, cap, 
     if kind == "storage":  # the saved counts beside each place's removers, the Free receipt and the disk, read now
         from ouroboros import maintenance_jobs
         from ouroboros.context_runtime_facts import disk_view
+        from ouroboros.storage_free_receipts import REQUEST_JOB
         from ouroboros.storage_removers import place_removers
+        from ouroboros.tool_access_roots import scoped_read_actor
 
-        value = {**json.loads(raw), "removers": place_removers(root),
-                 "storage_free": maintenance_jobs.job(root, "storage_free") or {}, "disk": disk_view(root)}
+        value = {**json.loads(raw), "removers": place_removers(root), "disk": disk_view(root)}
+        # A named, installation-wide Free receipt is not a disk count. Keep the existing count/read policy.
+        value["storage_free"] = (maintenance_jobs.job(root, REQUEST_JOB) or {}) if scoped_read_actor(ctx) == "root" else {
+            "status": "access_blocked"}
         raw = _canonical(value)
         return raw, value, True, False, len(raw), False
     value = json.loads(raw)

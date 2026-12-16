@@ -415,6 +415,8 @@ def test_bundled_telegram_reseed_delivers_the_current_version(env):
     ("telegram", "25cb4131511df8eded3d9762e23173ce9dcb8853", "1.4.18"),
     # The last seed before #5312 still needs the new routing notice code.
     ("telegram", "b39cae7705f79305efc0ceb1419a8f7d61a8c21b", "1.6.7"),
+    # The last payload before ordering recovered progress in the existing helper card.
+    ("telegram", "abcb7e8f848d3de8a82d41058f7e3f37df827e22", "1.6.9"),
 ])
 def test_reseed_from_a_real_previous_seed(tmp_path, monkeypatch, name, source, old_version):
     """Full preceding payload from history: the re-seed delivers the bundled bytes,
@@ -480,11 +482,13 @@ def test_reseed_from_a_real_previous_seed(tmp_path, monkeypatch, name, source, o
      ('live_conversation', '0ac78bdd823e8fe0b8addf2aa136db259fe9a49b', '0.1.50'),
      # The development payload preceding the responding-offer seam must reseed too.
      ('live_conversation', '08c9f3877c0e0869fbd073a90a741d0ae91f9cc1', '0.1.53'),
+     ('live_conversation', '25c82581e1891e8c6c202094567d7d7a715eb301', '0.1.59'),  # installed before End withdrew in-flight replacements
      ('unix_computer_use', 'e471e380e6de1e7f728e0fffbb4457667422ebf4', '0.6.0'),
      # v7.13.1 shipped the exact 0.9.2 payload, including the named Command helper.
      ('unix_computer_use', 'fc53674d3ba5564afe5eb4effd308151bebe0b5c', '0.9.2'),
      # The complete 0.9.3 payload for the keyboard and capture fix (#4035).
-     ('unix_computer_use', 'f94115d0f240fcdca6f945b645dbcfc7a1ac4d38', '0.9.3')])
+     ('unix_computer_use', 'f94115d0f240fcdca6f945b645dbcfc7a1ac4d38', '0.9.3'),
+     ('unix_computer_use', 'c19bb2475d858ce1e279d5f785914d0ac9071f65', '0.9.4')])
 @pytest.mark.parametrize("edited", [False, True])
 def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(env, monkeypatch, name, previous_release,
                                                                                previous_version, edited):
@@ -509,7 +513,7 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
         (state / 'grants.json').write_bytes(retained['grants.json'])
     previous_record = read_install_record(drive, name)
     # The preceding development payload changed only the driver here; older ones differ in UI files too.
-    stale = {"0.1.53": ("driver.py",), "0.1.50": ("ui/call.js",)}.get(previous_version,
+    stale = {"0.1.59": ("driver.py",), "0.1.53": ("driver.py",), "0.1.50": ("ui/call.js",)}.get(previous_version,
                                                                        ("ui/call.css", "ui/call_mark.js"))
     previous_files = {
         path: (installed / path).read_bytes() if (installed / path).exists() else None
@@ -531,8 +535,8 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
             if previous_version != '0.1.38' or path == 'ui/call.css':
                 assert payload != (repo / "skills" / name / path).read_bytes()
     else:
-        version = {'live_conversation': '0.1.59', 'grok_realtime': '0.1.25', 'gemini_live': '0.1.29', 'openai_realtime': '0.1.21',
-                   'unix_computer_use': '0.9.4'}.get(name, '0.1.1')
+        version = {'live_conversation': '0.1.60', 'grok_realtime': '0.1.25', 'gemini_live': '0.1.29', 'openai_realtime': '0.1.21',
+                   'unix_computer_use': '0.9.5'}.get(name, '0.1.1')
         assert f"version: {version}\n" in (installed / "SKILL.md").read_text(encoding="utf-8")
         assert compute_content_hash(installed) == compute_content_hash(repo / "skills" / name)
         assert compute_content_hash(installed) != previous_hash
@@ -545,7 +549,7 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
             paths += ["live.py"]
         elif name == "unix_computer_use":
             # The input program, capture mixin, and the native helpers loaded by path.
-            paths += ["input_events.js", "paste_chord.js", "remote.py", "capture.py", "macos_capture.py", "macos_native.py"]
+            paths += ["input_events.js", "mac_input.py", "paste_chord.js", "place.py", "remote.py", "capture.py", "macos_capture.py", "macos_native.py"]
         for path in paths:
             assert (installed / path).read_bytes() == (repo / "skills" / name / path).read_bytes()
     assert all((state / path).read_bytes() == value for path, value in retained.items())

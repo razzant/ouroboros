@@ -357,10 +357,9 @@ def test_task_status_stays_factual_in_main_and_project_chat(
         wait_for_phase(page, scope_selector, continuing_root, "Done")
         assert parent.get_attribute("data-finished") == "1"
         assert phase_text(parent) == "Done"
-        # The reader's pick keeps the map open through the team's end (DESIGN §5): the settled team's capsule stands
-        # open and the helper is still read under it, with no new gesture.
-        scope.locator(f'.chat-subagents[data-subagents-for="{continuing_root}"] '
-                      'button.task-map-team[aria-expanded="true"]').wait_for()
+        # The reader's pick keeps the map open through the team's end (DESIGN §5): the settled team's fork stands beside
+        # its root and the helper is still read under it, with no new gesture.
+        scope.locator(f'.chat-live-card[data-task-id="{continuing_root}"][data-task-map="fork"]').wait_for()
         assert child.is_visible()
         assert phase_text(child) == "Failed"
         assert_phase_accessibility(parent, "Task", "Done")

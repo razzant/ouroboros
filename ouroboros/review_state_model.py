@@ -3,13 +3,14 @@
 ``AdvisoryReviewState`` is the whole mutable state of one drive's review history:
 commit attempts and the stale markers, their lifecycle transitions, freshness and
 expiry rules, and the projections the review surfaces read; the retired advisory
-lane's rows and what the retired obligation layer stored ride along only as a
-verbatim archive, never read as freshness, guidance or open work. It owns no
-persistence — loading, saving, locking and repo identity stay with ``review_state``. Extracted from
+lane's rows and what the retired obligation layer stored ride along verbatim, never
+read as freshness, guidance or debt. Only ``earlier_open_obligations`` projects
+open work from these rows by replaying recorded landings under the legacy checkout rules.
+It owns no persistence — loading, saving, locking and repo identity stay with ``review_state``. Extracted from
 ouroboros/review_state.py (v7 D06 split, re-cut on the v7next tip);
-review_state.py re-exports the class at its historical binding. The class-level
-defaults and the f-string reads the call-time handle cannot carry stay
-import-bound to their ``review_state_records`` owner.
+review_state.py re-exports the class at its historical binding. The class-level and
+parameter defaults the call-time handle cannot carry, and the legacy checkout key,
+stay import-bound to their ``review_state_records`` owner.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from ouroboros.review_state_records import (
+    _LEGACY_CURRENT_REPO_KEY,
     _REVIEW_ATTEMPT_GRACE_SEC,
     _REVIEW_ATTEMPT_TTL_SEC,
     _STATE_SCHEMA_VERSION,
@@ -63,7 +65,7 @@ def attempt_expiry_epoch(item: CommitAttemptRecord, *, ttl_sec: int = _REVIEW_AT
 
 def _row_key(row: Dict[str, Any]) -> str:
     """A stored row's checkout key; an empty or missing one is the legacy key, as the retired layer read it."""
-    return str(row.get("repo_key") or "") or _rs()._LEGACY_CURRENT_REPO_KEY
+    return str(row.get("repo_key") or "") or _LEGACY_CURRENT_REPO_KEY
 
 
 def _written_before(row: Dict[str, Any], landed: Any) -> bool:
@@ -106,8 +108,9 @@ class AdvisoryReviewState:
     earlier_stale_markers: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     # What the retired obligation layer stored (``open_obligations``, ``commit_readiness_debts`` with the advisory
     # lane's debts among them, and their ``next_*_seq`` counters), under their original keys and exactly as stored:
-    # history only, never open work; written back unchanged, so an earlier body reading the file after a rollback
-    # finds them where it left them.
+    # In ``earlier_open_obligations`` a recorded landing clears older rows for its checkout,
+    # or older keyless rows if no remaining row matches that checkout.
+    # No rows are added; the stored rows are written back unchanged for rollback.
     retired_review_rows: Dict[str, Any] = field(default_factory=dict)
     # On the canonical root only: one row per paid code-review wave whose attempt row lives on a task's own drive
     # (``review_cycles.note_paid_code_wave``), so the wave stays counted after that drive is retired. Accounting
@@ -173,12 +176,12 @@ class AdvisoryReviewState:
         remaining = [row for row in (stored if isinstance(stored, list) else []) if isinstance(row, dict)]
         if not remaining:  # an install that never had Blocking reads no landing at all
             return []
-        unkeyed = {"", _rs()._LEGACY_CURRENT_REPO_KEY}
+        unkeyed = {"", _LEGACY_CURRENT_REPO_KEY}
         landings = []
         for item in self.attempts:
             landed = _rs()._parse_iso_ts(str(item.finished_ts or item.updated_ts or item.ts or ""))
             if item.status == "succeeded" and landed is not None:
-                landings.append((landed, str(item.repo_key or "") or _rs()._LEGACY_CURRENT_REPO_KEY))
+                landings.append((landed, str(item.repo_key or "") or _LEGACY_CURRENT_REPO_KEY))
         for landed, where in sorted(landings):
             scope = {where} if any(_row_key(row) == where for row in remaining) else unkeyed
             remaining = [row for row in remaining if not (_row_key(row) in scope and _written_before(row, landed))]
@@ -286,7 +289,7 @@ class AdvisoryReviewState:
         markers of its checkout (``on_successful_commit``)."""
         now = _rs()._utc_now()
         attempt.tool_name = str(attempt.tool_name or _rs()._DEFAULT_TOOL_NAME)
-        attempt.repo_key = str(attempt.repo_key or _rs()._LEGACY_CURRENT_REPO_KEY)
+        attempt.repo_key = str(attempt.repo_key or _LEGACY_CURRENT_REPO_KEY)
         attempt.blocked = bool(attempt.blocked or attempt.status == "blocked")
         if not attempt.started_ts:
             attempt.started_ts = attempt.ts or now

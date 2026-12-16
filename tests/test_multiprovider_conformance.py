@@ -42,13 +42,19 @@ from tests._delegated_transport_shared import (  # noqa: F401  (autouse fixture 
     _owned_gateway_uses_each_test_transport,
     _started_request,
 )
-from tests._cases import chosen_rows
 from tests._tariff_guard import _no_unscripted_tariff_reads  # noqa: F401  (autouse: DeepSeek sends here)
 
 
 # ===========================================================================
 # 1. LLM provider conformance
 # ===========================================================================
+
+@pytest.fixture(autouse=True)
+def _cloudru_tariff_unavailable(monkeypatch):
+    # These scripts only model the generation transport with no known tariff.
+    # The Cloud.ru golden and pricing tests exercise the catalogue GET itself.
+    monkeypatch.setattr("ouroboros.llm.fetch_cloudru_pricing", lambda **_kwargs: {})
+
 
 _MSGS = [
     {"role": "system", "content": "stable policy prefix"},
@@ -178,6 +184,8 @@ PROVIDER_DRIVERS: Dict[str, ProviderDriver] = {
         "deepseek", "deepseek::model-x", {"DEEPSEEK_API_KEY": "deepseek-conformance-key"}),
     "zai": _openai_family(
         "zai", "zai::model-x", {"ZAI_API_KEY": "zai-conformance-key"}),
+    "aimlapi": _openai_family(
+        "aimlapi", "aimlapi::vendor/model-x", {"AIMLAPI_API_KEY": "aimlapi-conformance-key"}),
     "anthropic": ProviderDriver(
         "anthropic", model="anthropic::claude-x",
         env={"ANTHROPIC_API_KEY": "anthropic-conformance-key"},
@@ -366,13 +374,18 @@ def test_model_operation_host_control_cancels_without_fabricating_result_or_rele
     assert observed["model_control"]["cancels"] == [["op-0", "host_cancelled"]]
 
 
-@pytest.mark.parametrize(
-    "name", chosen_rows([n for n in _DRIVERS if PROVIDER_DRIVERS[n].choice_shaped], 0, 1, 6))
+# Pinned by name: a position in the sorted list moves when a provider is added (``aimlapi`` sorts first), which would
+# silently swap the sample (first, second and last of the seven choice-shaped drivers before it existed).
+_NULL_FINISH_SAMPLE = ("cloudru", "deepseek", "zai")
+
+
+@pytest.mark.parametrize("name", _NULL_FINISH_SAMPLE)
 def test_null_finish_reason_is_surfaced_observably(name):
     """An incomplete response (finish_reason: null) must be visible in usage —
     the key is present with a null marker, distinguishable from an absent
     field and from a provider body error."""
     driver = PROVIDER_DRIVERS[name]
+    assert driver.choice_shaped
     observed = _observe(driver.spec([_openai_success(finish_reason=None)]))
     usage = observed["returned"]["usage"]
     assert "response_finish_reason" in usage and usage["response_finish_reason"] is None

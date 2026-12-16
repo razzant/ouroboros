@@ -357,21 +357,39 @@ class TestCurrentQwenToolCalls(unittest.TestCase):
         self.assertEqual(json.loads(parsed["tool_calls"][0]["function"]["arguments"]),
                          {"path": "notes.md", "content": "# Notes\n\nFirst line.\nSecond line.\n"})
 
-    def test_crlf_unicode_spaces_and_a_repeated_key_read_as_before(self):
+    def test_crlf_and_unicode_spaces_keep_their_existing_meaning(self):
         from ouroboros.llm import LLMClient
 
         # Only one LF leaves each side of a value, so a CR stays its text. A Unicode space between parts separates
-        # them, inside a value it is text, inside a name it refuses the reply. A repeated key keeps its last value.
+        # them, inside a value it is text, inside a name it refuses the reply.
         reply = ("<tool_call>\r\n<function=f>\r\n<parameter=a>\r\n1\r\n</parameter>\u3000"
                  "<parameter=b>x</parameter>\u2028<parameter=путь>\nфайл\u00a0📄\n</parameter>\r\n"
-                 "<parameter=b>\ny\n</parameter>\r\n</function>\r\n</tool_call>")
+                 "</function>\r\n</tool_call>")
         parsed = LLMClient._parse_tool_calls_from_content({"content": reply}, {"f"})
         self.assertEqual([(c["function"]["name"], json.loads(c["function"]["arguments"]))
-                          for c in parsed["tool_calls"]], [("f", {"a": "\r\n1\r", "b": "y", "путь": "файл\u00a0📄"})])
+                          for c in parsed["tool_calls"]], [("f", {"a": "\r\n1\r", "b": "x", "путь": "файл\u00a0📄"})])
         for reply in ("<tool_call><function=f\u3000></function></tool_call>",
                       "<tool_call><function=f><parameter=a\u00a0b>1</parameter></function></tool_call>"):
             msg = {"content": reply, "tool_calls": []}
             self.assertIs(LLMClient._parse_tool_calls_from_content(msg), msg, reply)
+
+    def test_repeated_names_leave_the_entire_qwen_reply_as_text(self):
+        from ouroboros.llm import LLMClient
+
+        valid = QWEN38_REPLY.split("\n\n", 1)[1]
+        text_value = '{"tag":"a","tag":"b"}'
+        for body in ("<parameter=path>a</parameter><parameter=path>b</parameter>",
+                     f"<parameter=options>[{text_value}]</parameter>"):
+            block = f"<tool_call><function=read_file>{body}</function></tool_call>"
+            for reply in (block, f"{valid}\n{block}", f"{block}\n{valid}"):
+                with self.subTest(reply=reply):
+                    msg = {"content": reply, "tool_calls": []}
+                    self.assertIs(LLMClient._parse_tool_calls_from_content(
+                        msg, {"get_time", "read_file"}, READ_SCHEMA), msg)
+        # A string parameter is text, not a JSON object to interpret.
+        reply = f"<tool_call><function=read_file><parameter=path>{text_value}</parameter></function></tool_call>"
+        parsed = LLMClient._parse_tool_calls_from_content({"content": reply}, {"read_file"}, READ_SCHEMA)
+        self.assertEqual(json.loads(parsed["tool_calls"][0]["function"]["arguments"]), {"path": text_value})
 
     def test_reasoning_that_only_closes_does_not_hide_a_json_call(self):
         from ouroboros.llm import LLMClient
@@ -2527,6 +2545,7 @@ _THOUGHT_SHUT = "A call looks like this:\n" + QCALL
 _XML_THINK_ARG = ("<tool_call>\n<function=write_file>\n<parameter=content>\nline one\n</think>\nline two\n</parameter>\n"
                   "</function>\n</tool_call>")
 _NOTE_THINK_ARG = "<tool_call>\n<function=note>\n<parameter=text>\n</think>\n</parameter>\n</function>\n</tool_call>"
+_BAD_XML = "<tool_call>\n<function=note>\n</think>\n</function>\n</tool_call>"
 _NOTE_JSON = '<tool_call>{"name":"note","arguments":{}}</tool_call>'
 _MARKER_WORDS = "<tool_call> is an XML tag."
 _UNFINISHED = "<tool_call>\n<function=get_time>\n<parameter=x>\nhm\n"
@@ -2561,6 +2580,14 @@ _LISTED = {"path": "a.md", "content": "1. ```sh\n   ls\n   ```"}
 _NAMED = {"path": "a.md", "content": "Use ``` to open:\n```\ncode\n```"}
 _SHOWS_OPENING = {"path": "a.md", "content": 'It starts with\n<tool_call>{"name": ...'}
 _W_FN = _xml_call("write_file", {"path": "notes.md", "content": "Close each call with </function>."})
+_CLOSES = {"path": "a.md", "content": "```xml\n<tool_call>\n  <name>x</name>\n</tool_call>\n```"}
+_ENDS = {"path": "a.md", "content": "End a call with\n</function>\n</tool_call>"}
+_JSON_PAIR = {"path": "a.md", "content": QCALL + "\n" + _json_call("read_file", path="guide.md")}
+_AMBIGUOUS_GUIDE_CALL = _xml_call("write_file", {
+    "path": "guide.md", "content": "Start like this:\n<tool_call>\n<function=read_file>\n<parameter=path>\nexample.txt"})
+_JSON_RECOVERED = ("write_file", {
+    "path": "guide.md", "content": 'Use "</parameter>", "</function>" and "</tool_call>" as literal text.'})
+_JSON_RECOVERED_CALL = _json_call(_JSON_RECOVERED[0], **_JSON_RECOVERED[1])
 # The one rule of the built-in reply reader (``local_reply_grammar.read_qwen_reply``), clause by clause. Each row:
 # the reply, then (content, reasoning, calls) as read with no count of the thought or with the thought not opened by
 # the template, then the same where the template opened the reply's thought, if that differs (_ITS_THOUGHT: the same
@@ -2855,6 +2882,11 @@ ONE_RULE = {
     "a-call-whose-arguments-are-no-object": ('<tool_call>{"name": "get_time", "arguments": []}</tool_call>',
         _AS_TEXT),
     "a-call-then-a-nameless-call": (QCALL + '\n<tool_call>{"arguments":{}}</tool_call>', _AS_TEXT),
+    "a-field-outside-arguments": ('<tool_call>{"name":"write_file","path":"a.md"}</tool_call>', _AS_TEXT),
+    "double-brace-field-outside-arguments": ('<tool_call>{{"name":"get_time","zone":"UTC"}}</tool_call>', _AS_TEXT),
+    "a-batch-with-a-field-outside-arguments": (
+        QCALL + '\n<tool_call>{"name":"write_file","arguments":{},"content":"x"}</tool_call>', _AS_TEXT),
+    "a-name-only-call": ('<tool_call>{"name":"get_time"}</tool_call>', (None, None, [("get_time", {})])),
     "a-call-then-a-broken-block": (QCALL + '\n<tool_call>{"name": "get_time"</tool_call>', _AS_TEXT),
     "a-refused-call-in-the-thought": (_NOTE_JSON + "\n" + _MARKER_WORDS + "\n</think>\n" + QCALL,
         (None, _NOTE_JSON + "\n" + _MARKER_WORDS, [_Q])),
@@ -2890,29 +2922,92 @@ ONE_RULE = {
         "Maybe\n<tool_call>\n<function=x>\n<think>\n</tool_call>\nNo.\n" + QCALL,
         _AS_TEXT,
         (None, "Maybe\n<tool_call>\n<function=x>\n<think>\n</tool_call>\nNo.", [_Q])),
-    # Nor do two closes in a row finish it: its opening stays in the thought, the closes are words.
+    # Neither a missing </function> nor an extra </tool_call> makes an internal thought tag a delimiter.
     "an-xml-block-without-its-function-close-and-two-closes-in-a-row": (
         "Plan.\n<tool_call>\n<function=get_time>\n</think>\n</tool_call></tool_call>\n" + QCALL,
-        ("</tool_call></tool_call>", "Plan.\n<tool_call>\n<function=get_time>", [_Q])),
-    # A new opening stands before its close, so it hides nothing.
+        _AS_TEXT,
+        (None, "Plan.\n<tool_call>\n<function=get_time>\n</think>\n</tool_call></tool_call>", [_Q])),
+    "a-closed-xml-block-with-a-bad-body-then-a-call": (_BAD_XML + "\n" + _XML_Q, _AS_TEXT),
+    "a-broken-xml-draft-then-a-real-thought-close-and-a-call": (
+        "<think>Maybe:\n" + _BAD_XML + "\n</think>\n" + QCALL,
+        (None, "Maybe:\n" + _BAD_XML, [_Q])),
+    # A new opening stands before the unfinished block's close. A real thought end is still visible.
     "an-unfinished-xml-block-in-the-thought": ("I might write\n" + _UNFINISHED + "</think>\n" + _REAL_XML,
         (None, "I might write\n" + _UNFINISHED.strip(), [_REAL])),
+    "an-unfinished-xml-block-before-an-independent-json-call": ("I might write\n" + _UNFINISHED + "</think>\n" + QCALL,
+        (None, "I might write\n" + _UNFINISHED.strip(), [_Q])),
+    "an-unfinished-xml-block-before-json-that-quotes-an-xml-value-close": (
+        _UNFINISHED + "</think>\n" + _JSON_RECOVERED_CALL, (None, _UNFINISHED.strip(), [_JSON_RECOVERED])),
+    "an-unfinished-xml-block-before-json-that-quotes-only-the-other-closers": (
+        _UNFINISHED + "</think>\n" + _json_call("write_file", content="</function></tool_call>"),
+        (None, _UNFINISHED.strip(), [("write_file", {"content": "</function></tool_call>"})])),
+    "an-unfinished-xml-block-before-a-json-then-xml-batch": (
+        _UNFINISHED + "</think>\n" + _JSON_RECOVERED_CALL + "\n" + _REAL_XML,
+        (None, _UNFINISHED.strip(), [_JSON_RECOVERED, _REAL])),
+    "an-unfinished-xml-block-before-json-behind-the-own-thought": (
+        "<think>Maybe\n" + _UNFINISHED + "</think>\n" + _JSON_RECOVERED_CALL,
+        (None, "Maybe\n" + _UNFINISHED.strip(), [_JSON_RECOVERED])),
+    "an-unfinished-xml-block-before-json-behind-the-own-inline-thought-close": (
+        "<think>Maybe\n" + _UNFINISHED.rstrip("\n") + "</think>" + _JSON_RECOVERED_CALL,
+        (None, "Maybe\n" + _UNFINISHED.strip(), [_JSON_RECOVERED])),
     "an-unfinished-xml-block-in-an-own-thought": ("<think>Plan.\n" + _UNFINISHED + "</think>\n" + _REAL_XML,
         (None, "Plan.\n" + _UNFINISHED.strip(), [_REAL])),
+    "two-unfinished-xml-blocks-in-the-thought": ("I might write\n" + _UNFINISHED * 2 + "</think>\n" + _REAL_XML,
+        (None, "I might write\n" + _UNFINISHED + _UNFINISHED.strip(), [_REAL])),
+    # Only recognised ends separate the drafts within their thoughts, including later pairs.
+    **{f"{kind}-after-an-xml-draft-in-the-second-thought": (
+        _P + "<think>\n" + _UNFINISHED + "</think>\n" + call,
+        (None, "p\n\n" + _UNFINISHED.strip(), [expected]))
+        for kind, call, expected in (("xml", _READ_GUIDE, _GUIDE), ("json", QCALL, _Q))},
+    **{f"{kind}-after-an-xml-draft-in-a-reasoning-pair": (
+        "Earlier words\n<reasoning>\n" + _UNFINISHED + "</reasoning>\n" + call,
+        ("Earlier words", _UNFINISHED.strip(), [expected]),
+        (None, "Earlier words\n<reasoning>\n" + _UNFINISHED + "</reasoning>", [expected]))
+        for kind, call, expected in (("xml", _READ_GUIDE, _GUIDE), ("json", QCALL, _Q))},
+    "a-quoted-later-thought-end-is-not-a-boundary": (
+        _P + "<reasoning>\n" + _UNFINISHED + "```xml\n</reasoning>\n```\n" + QCALL, _AS_TEXT),
+    "a-later-thought-does-not-clear-an-unfinished-value-outside-it": (
+        "Example: " + _OUTER + "\n<reasoning>Let's read.</reasoning>\n" + _READ_GUIDE, _AS_TEXT),
+    # Without a thought boundary, the same final closing tags could belong to the earlier value or the later block.
+    "an-unfinished-xml-draft-with-no-closing-line-before-the-call": ("I might write\n" + _UNFINISHED + _REAL_XML,
+        _AS_TEXT),
+    "an-xml-argument-and-its-example-sharing-one-end": (_AMBIGUOUS_GUIDE_CALL, _AS_TEXT),
+    "words-then-an-xml-argument-and-its-example-sharing-one-end": ("Writing.\n" + _AMBIGUOUS_GUIDE_CALL, _AS_TEXT),
+    "an-xml-example-sharing-an-end-invalidates-the-adjacent-batch": (
+        QCALL + "\n" + _AMBIGUOUS_GUIDE_CALL + "\n" + _READ_GUIDE, _AS_TEXT),
+    "an-unfinished-xml-value-may-contain-the-adjacent-json-example": (_UNFINISHED + QCALL, _AS_TEXT),
+    "an-ambiguous-draft-separated-from-the-final-batch-by-words": (
+        _AMBIGUOUS_GUIDE_CALL + "\nA simpler check.\n" + QCALL, _AS_TEXT,
+        (None, _AMBIGUOUS_GUIDE_CALL + "\nA simpler check.", [_Q])),
+    # Behind the thought too, a value never closed takes no closing tag of the call behind it, with a bare
+    # ``</tool_call>`` before that call or without (review te-r13, N4h).
+    "an-xml-value-never-closed-behind-the-thought-then-a-call": (_PLAN + _UNFINISHED + _REAL_XML, _AS_TEXT),
+    "an-xml-value-never-closed-then-a-call-close-and-a-call": (
+        _PLAN + _REAL_XML.replace("hello\n</parameter>\n</function>\n", "hello\n") + "\n" + _READ_GUIDE,
+        _AS_TEXT),
     # A known limit: a real call left among the words keeps all text.
     "limit-two-calls-with-words-between-them": (_PLAN + _WRITE_A + "\nNow the second:\n" + _READ_GUIDE, _AS_TEXT),
     # Tags inside arguments: a whole call is one token, so a closing tag of the notation, a ``</think>`` line, a
-    # marker or an example call in its arguments is its data. A JSON value ends where it balances, an XML block at the
-    # ``</function>`` before the next ``</tool_call>``.
+    # marker or an example call in its arguments is its data. A JSON value ends where it balances. An XML value ends
+    # at its own ``</parameter>``: bare ``</tool_call>`` is data, but it may not borrow a competing call's boundary.
     "an-xml-argument-holding-a-function-close": (_PLAN + "\n" + _W_FN + "\n" + QCALL,
         (None, "Plan.", [("write_file", {"path": "notes.md", "content": "Close each call with </function>."}), _Q])),
+    # Qwen 3.5 9B wrote such a file when asked to explain tool calls (#5046).
+    "an-xml-argument-holding-a-call-close": (_PLAN + _xml_call("write_file", _CLOSES),
+        (None, "Plan.", [("write_file", _CLOSES)])),
+    "an-xml-argument-holding-the-closing-tags-on-lines-of-their-own": (_PLAN + _xml_call("write_file", _ENDS),
+        (None, "Plan.", [("write_file", _ENDS)])),
+    "an-xml-argument-holding-two-json-calls": (_PLAN + _xml_call("write_file", _JSON_PAIR),
+        (None, "Plan.", [("write_file", _JSON_PAIR)])),
+    "a-call-then-an-xml-argument-holding-a-call-close": (QCALL + "\n" + _xml_call("write_file", _CLOSES),
+        (None, "", [_Q, ("write_file", _CLOSES)])),
     # Behind an escaped quote too.
     "a-json-argument-holding-the-closing-tags": (
         _PLAN + "Saving.\n" + _json_call("write_file", path="t.py",
         content='x = "</function></parameter></tool_call>"'),
         ("Saving.", "Plan.", [("write_file", {"path": "t.py",
         "content": "x = \"</function></parameter></tool_call>\""})])),
-    # Its value shows the opening of a call, so no Envelope ends the reply; the draft before it ends nothing.
+    # An incomplete JSON example without a competing delimiter is data in the whole XML value.
     "a-draft-in-the-thought-then-a-file-that-shows-an-opening": (
         "Draft:\n" + _DRAFT + "\n</think>\n" + _xml_call("write_file", _SHOWS_OPENING),
         (None, "Draft:\n" + _DRAFT, [("write_file", _SHOWS_OPENING)])),
@@ -2942,11 +3037,12 @@ ONE_RULE = {
         ("Writing it.", "", [("write_file", {"path": "notes.md", "content": "</think>\n<think></think><tool_call>"}),
         _Q]),
         _ITS_THOUGHT),
-    "an-xml-argument-ending-with-an-example-call": (
+    # A known limit: an XML call's opening in an XML value is also a call left unfinished before the next one, so
+    # neither is read.
+    "limit-an-xml-argument-ending-with-an-example-call": (
         _PLAN + "Writing.\n" + _xml_call("write_file", {"path": "d.md",
         "content": "A thought ends with\n</think>\nand a call starts with\n" + _ETC}),
-        ("Writing.", "Plan.", [("write_file", {"path": "d.md",
-        "content": "A thought ends with\n</think>\nand a call starts with\n" + _ETC})])),
+        _AS_TEXT),
     "an-example-json-call-holding-an-opening-tag-in-the-thought": (
         "Example:\n" + _json_call("note", text="<think>") + "\n</think>\n" + QCALL,
         (None, "Example:\n<tool_call>{\"name\": \"note\", \"arguments\": {\"text\": \"<think>\"}}</tool_call>",
@@ -3005,6 +3101,49 @@ ONE_RULE = {
     "a-broken-json-draft-then-words-then-the-call": ("Maybe\n" + _BROKEN + "no, simpler.\n" + QCALL,
         _AS_TEXT,
         (None, "Maybe\n" + _BROKEN.strip() + "\nno, simpler.", [_Q])),
+    "a-broken-xml-draft-then-words-then-the-call": ("Maybe\n" + _BAD_XML + "\nNo, simpler.\n" + QCALL,
+        _AS_TEXT,
+        (None, "Maybe\n" + _BAD_XML + "\nNo, simpler.", [_Q])),
+    "an-ambiguous-outer-close-and-words-do-not-end-an-unfinished-value": (
+        _UNFINISHED.rstrip() + "</tool_call>\nNow the request.\n" + QCALL, _AS_TEXT),
+    "a-documented-end-marker-does-not-end-an-unfinished-value": (
+        _UNFINISHED + "The closing marker is </tool_call>\nExample:\n" + QCALL, _AS_TEXT),
+    "a-nested-documentation-example-does-not-end-an-unfinished-value": (
+        _UNFINISHED + "<tool_call>\n  <name>example</name>\n</tool_call>\nAnother example:\n" + QCALL, _AS_TEXT),
+    **{f"an-unfinished-value-across-{kind}-before-a-{dialect}-tail{suffix}": (
+        draft + boundary + "\n" + tail, (None, draft, [expected]) if boundary else _AS_TEXT)
+        for kind, middle in (
+            ("broken-xml", "<tool_call>\n<function=read_file>\n</tool_call>"),
+            ("parameterless-xml", _XML_Q),
+            ("broken-xml-then-json", "<tool_call>\n<function=read_file>\nDraft:\n" + QCALL),
+            ("broken-xml-then-quoted-close", "<tool_call>\n<function=read_file>\nDraft:\n" + _JSON_RECOVERED_CALL),
+            ("parameterless-then-broken-xml", _XML_Q + "\n<tool_call>\n<function=read_file>\n</tool_call>"),
+            ("broken-xml-then-json-then-parameterless-xml",
+             "<tool_call>\n<function=read_file>\nDraft:\n" + QCALL + "\n" + _XML_Q),
+            ("broken-envelope-with-a-complete-parameter", _READ_GUIDE.replace("\n</function>", "")),
+        )
+        for draft in (_OUTER + "\n" + middle + "\nAnother example:",)
+        for dialect, tail, expected in (("xml", _READ_GUIDE, _GUIDE), ("json", QCALL, _Q))
+        for suffix, boundary in (("", ""), ("-after-a-thought-end", "\n</think>"))},
+    **{f"a-whole-xml-draft-can-settle-a-value-before-{kind}": (
+        draft + "\n" + QCALL, _AS_TEXT, (None, draft, [_Q]))
+        for kind, gap in (("adjacent-frames", "\n"), ("another-batch", "\nAnother draft:\n"))
+        for draft in (_AMBIGUOUS_GUIDE_CALL + gap + _XML_Q + "\n" + QCALL + "\nA simpler check.",)},
+    "a-whole-xml-frame-inside-a-later-pair-does-not-settle-an-outside-claim": (
+        _OUTER + "\n" + _XML_Q + "\n<reasoning>\n" + _READ_GUIDE + "\n</reasoning>\n" + QCALL, _AS_TEXT),
+    "an-earlier-whole-xml-frame-does-not-settle-a-newer-claim": (
+        _READ_GUIDE + "\nAnother draft:\n" + _OUTER + "\n" + _XML_Q + "\nAnother example:\n" + QCALL, _AS_TEXT),
+    "a-real-thought-end-separates-a-draft-even-with-a-documented-end-marker": (
+        _UNFINISHED + "The closing marker is </tool_call>\n</think>\n" + QCALL,
+        (None, _UNFINISHED + "The closing marker is </tool_call>", [_Q])),
+    "an-xml-value-cut-by-its-outer-close-in-the-final-batch": (
+        _UNFINISHED + "</tool_call>\n" + QCALL, _AS_TEXT),
+    "a-bare-close-and-words-do-not-give-a-competing-xml-call-its-own-end": (
+        _UNFINISHED + "</tool_call>\nNow the request.\n" + _READ_GUIDE, _AS_TEXT),
+    "a-fenced-bare-close-is-not-a-boundary-for-an-unfinished-value": (
+        _UNFINISHED + "```xml\n</tool_call>\n```\nExample:\n" + QCALL, _AS_TEXT),
+    "a-bare-close-spelled-in-a-string-is-not-a-boundary-for-an-unfinished-value": (
+        _UNFINISHED + 'The tag is "</tool_call>".\nExample:\n' + QCALL, _AS_TEXT),
     "a-refused-example-then-words-then-the-call": (
         "Consider this example:\n" + _NOTE_THINK_ARG + "\nAnother example is:\n" + QCALL,
         _AS_TEXT,
@@ -3012,28 +3151,18 @@ ONE_RULE = {
     "two-calls-with-words-between-them-and-no-closing-line": (_WRITE_A + "\nNow the second:\n" + _READ_GUIDE,
         _AS_TEXT,
         (None, _WRITE_A + "\nNow the second:", [_GUIDE])),
-    # Known limits, pinned as they are. One closing run ends an outer XML call and the example its argument ends with,
-    # so the inner one is read; ``</tool_call>`` inside an XML value ends that block, so the reply stays text; an
-    # unfinished XML draft with no closing line before the real call takes that call for its own value; a lone
-    # ``</think>`` line in the words after the thought's real end moves the words before it, an example call too, to the
-    # reasoning, as a later pair of its kind does behind a thought of the reply's own; a quote that runs across lines is
-    # not recognised; two real calls with words or fences between them keep all text; a fence the thought leaves open
-    # and a fence of the words closes hides the thought's end.
+    # Known limits. A visible closing thought line before an XML OPEN takes precedence: without escaping the same
+    # bytes could be a line of the unfinished value, or the end of the thought containing that draft. A lone
+    # ``</think>`` line after the thought's real end moves the words before it, an example call too, to the reasoning,
+    # as a later pair of its kind does behind a thought of the reply's
+    # own; a quote that runs across lines is not recognised; two real calls with words or fences between them keep all
+    # text; a fence the thought leaves open and a fence of the words closes hides the thought's end.
     "limit-an-outer-xml-call-and-its-inner-example-end-together": (
         _OUTER + "\n</think>\n" + _xml_call("read_file", {"path": "inner.txt"}),
         (None, _OUTER, [("read_file", {"path": "inner.txt"})])),
-    "limit-a-closing-line-in-a-value-of-a-broken-xml-block": (
+    "a-closing-line-in-a-value-of-a-broken-xml-block": (
         "<think>I would write\n" + _DRAFT_XML.replace("a.md", "</think>").replace("</function>\n", "") + "\nExample:\n" + QCALL,
-        ("</parameter>\n</tool_call>\nExample:", "I would write\n<tool_call>\n<function=read_file>\n<parameter=path>", [_Q])),
-    # Qwen 3.5 9B wrote such a file when asked to explain tool calls.
-    "limit-a-call-close-in-an-xml-value": (
-        _PLAN + _xml_call("write_file", {"path": "a.md", "content": "```xml\n<tool_call>\n  <name>x</name>\n</tool_call>\n```"}),
         _AS_TEXT),
-    "limit-an-unfinished-xml-draft-with-no-closing-line-before-the-call": (
-        "I might write\n" + _UNFINISHED + _REAL_XML,
-        ("I might write", "", [("get_time",
-        {"x": "hm\n<tool_call>\n<function=write_file>\n<parameter=path>\nnotes.md", "content": "hello"})]),
-        _ITS_THOUGHT),
     "limit-an-example-call-then-a-closing-line-in-the-words": (_PLAN + "Example:\n" + _DRAFT + "\n</think>\n" + QCALL,
         (None, "Plan.\n</think>\nExample:\n" + _DRAFT, [_Q])),
     "limit-a-closing-line-in-the-words-behind-an-opening-tag-inside-a-line": (
@@ -3065,10 +3194,11 @@ def test_one_rule_says_where_the_thought_ends_and_the_calls_begin(case, opened):
     blocks that END the reply. What the text before them quotes, in inline code of one line or in a fence that closes
     there, is text. Of the rest, the thought ends at the last ``</think>`` line before the calls, and a thought
     the reply opened itself also inside a line. A whole call is one token, so whatever its arguments hold is its
-    data. Nothing runs by halves: a refused name, a broken call behind the thought or a whole call left among the
-    words keeps all text. Where the template opened the thought and the reply never closed it, all before the calls
-    is that thought (the owner's decision of 07.12). Every row is read with the thought opened by the template, not
-    opened, and not counted; the ``limit-`` rows pin what the reader still misreads."""
+    data; an XML value cannot borrow a competing call's boundary. A closed broken XML block still owns its tags. A
+    refused name, a broken or overlapping batch, a broken call behind the thought, or a whole call left among the
+    words keeps all text. In the template's unclosed thought, drafts before a whole final batch are reasoning (the
+    owner's decision of 07.12). All rows cover the template opening the thought, not opening it, and an unknown
+    count; the ``limit-`` rows pin what the reader still misreads."""
     from ouroboros.llm import LLMClient
 
     reply, read, *behind_a_thought = ONE_RULE[case]
@@ -3085,6 +3215,7 @@ def test_one_rule_says_where_the_thought_ends_and_the_calls_begin(case, opened):
 
 
 _DOUBLE_BRACE = '<tool_call>{{"name": "get_time", "arguments": {}}}</tool_call>\n'
+_ALTERNATING_DRAFTS = (_UNFINISHED + _BROKEN) * 20_000
 # One class for each loop of the reader that could go quadratic: the reply, the calls read from it (0: all text).
 LINEAR_TIME = {
     "the-scan-one-long-line-of-markers-and-tags": (
@@ -3093,8 +3224,15 @@ LINEAR_TIME = {
     # balanced, so framed; the JSON decoder then raises RecursionError, which leaves the reply text
     "the-json-decoder-a-value-nested-past-its-recursion-limit": (
         '<tool_call>{"name":"get_time","arguments":{"x":' + "[" * 200_000 + "0" + "]" * 200_000 + "}}</tool_call>", 0),
+    # each value cut short by the next opening, then the real call behind the thought's end
     "the-xml-edge-openers-with-one-close": (
-        "<tool_call>\n<function=a>\n<parameter=p>\n" * 60_000 + "</parameter>\n</function>\n</tool_call>", 1),
+        "<tool_call>\n<function=a>\n<parameter=p>\n" * 60_000 + "</think>\n<tool_call>\n<function=a>\n<parameter=p>\n"
+        "</parameter>\n</function>\n</tool_call>", 1),
+    "alternating-unfinished-openers-do-not-borrow-an-end": (_ALTERNATING_DRAFTS + _REAL_XML, 0),
+    "alternating-unfinished-openers-before-a-separated-json-call": (
+        _ALTERNATING_DRAFTS + "</think>\n" + _JSON_RECOVERED_CALL, 1),
+    "many-json-examples-inside-one-whole-xml-value": (
+        _xml_call("write_file", {"content": (_DOUBLE_BRACE + QCALL + "\n") * 10_000}), 1),
     "the-closers-and-the-line-map-closing-lines": (("</think>" + " " * 50 + "\n") * 60_000 + QCALL, 1),
     "the-pairs-openers-never-closed": ("<think>ok</think>" + "<think>" * 200_000 + QCALL, 0),
     "the-pairs-on-the-words-lines": (_P + "Checked.\n<think>note</think>\n" * 50_000 + QCALL, 1),
@@ -3115,8 +3253,12 @@ LINEAR_TIME = {
         "<tool_call>\n<function=a>\n" * 30_000 + '<tool_call>{"name": "nope", "arguments": {}}</tool_call>', 0),
     "the-fence-opened-again-and-never-closed": ("```py\n" * 60_000 + "</think>\n" + QCALL, 1),
     "the-fence-left-open-before-one-file-of-many-fenced-values": (
-        "```py\nx\n</think>\n<tool_call>\n<function=write_file>\n" + "<parameter=c>\n```\nx\n```\n</parameter>\n" * 15_000
+        "```py\nx\n</think>\n<tool_call>\n<function=write_file>\n"
+        + "".join(f"<parameter=c{i:05d}>\n```\nx\n```\n</parameter>\n" for i in range(15_000))
         + "</function>\n</tool_call>", 1),
+    "the-fence-left-open-before-one-file-of-many-fenced-values-with-repeated-names": (
+        "```py\nx\n</think>\n<tool_call>\n<function=write_file>\n" + "<parameter=c>\n```\nx\n```\n</parameter>\n" * 15_000
+        + "</function>\n</tool_call>", 0),
     "the-fence-left-open-before-many-files-with-fences": (
         "```py\n" + "word " * 50_000 + "\n</think>\n" + (_WRITE_FENCES + "\n") * 8_000, 8_000),
 }
@@ -3126,11 +3268,11 @@ LINEAR_TIME = {
 @pytest.mark.parametrize("case", sorted(LINEAR_TIME))
 def test_a_qwen_reply_is_read_in_linear_time(case, opened):
     """The reader finds the calls that end the reply in one pass and scans the text before them in another, frames JSON
-    by a stack and never by a decoder's retries and pairs a line's backticks by a search in one index, so no looping
-    output of a small model makes it quadratic. Not covered: marker lines of ever other lengths that never close, which
-    no model writes; each adds one search to the end. The budget is this process's CPU time; at these sizes a reading that is
-    quadratic in any of the loops overruns it many times over (the double-brace calls took 0.67 s at 8 thousand
-    before)."""
+    by a stack and never by a decoder's retries, and walks XML values forward through JSON examples, stopping at a
+    competing boundary. The final overlap check walks the prefix once. Inline quotes use one index per line. Not
+    covered: marker lines of ever other lengths that never close; each adds one search to the end. The budget is
+    this process's CPU time; at these sizes a reading that is quadratic in any of the loops overruns it many times over
+    (the double-brace calls took 0.67 s at 8 thousand before)."""
     import time
 
     from ouroboros.llm import LLMClient
@@ -3142,6 +3284,10 @@ def test_a_qwen_reply_is_read_in_linear_time(case, opened):
     elapsed = time.process_time() - began
     assert len(parsed.get("tool_calls") or []) == calls and (calls or parsed is msg)
     assert elapsed < 2.0
+    if case == "the-fence-left-open-before-one-file-of-many-fenced-values":
+        function = parsed["tool_calls"][0]["function"]
+        assert function["name"] == "write_file"
+        assert json.loads(function["arguments"]) == {f"c{i:05d}": "```\nx\n```" for i in range(15_000)}
 
 
 def test_an_example_call_in_a_fence_the_thought_never_closed_is_read_as_llama_cpp_reads_it(tmp_path, monkeypatch):
@@ -3197,6 +3343,22 @@ def test_one_reply_reads_by_whether_its_template_left_the_thought_open(tmp_path,
                            model_role="")
     assert "extra_body" not in payload and ask.counted[-1]["messages"] == payload["messages"]
     assert _shown(message) == read
+
+
+def test_a_qwen_reply_with_an_open_thought_needs_a_whole_batch(tmp_path, monkeypatch):
+    """Through counted Qwen replies in the built-in lane, a file's example emits no call, even beside another full
+    block. A genuine boundary after a draft leaves only the separate JSON call, with its literal arguments intact."""
+    ambiguous = "Writing.\n" + _AMBIGUOUS_GUIDE_CALL + "\n" + _READ_GUIDE
+    separated = _UNFINISHED + "</think>\n" + _JSON_RECOVERED_CALL
+    ask = _local_lane(tmp_path, monkeypatch, [ambiguous, separated], template=QWEN_TEMPLATES["stand-qwen3.5-9b"])
+    messages = [{"role": "user", "content": "Write a guide."}]
+    tools = [_tool("write_file", {key: {"type": "string"} for key in ("path", "content")}),
+             _tool("read_file", {"path": {"type": "string"}})]
+    rejected, _ = ask(messages, tools)
+    recovered, payload = ask(messages, tools)
+    assert payload["extra_body"] == {"chat_template_kwargs": {"enable_thinking": True}} and len(ask.counted) == 2
+    assert _shown(rejected) == (ambiguous, "", [])
+    assert _shown(recovered) == ("", _UNFINISHED.strip(), [_JSON_RECOVERED])
 
 
 @contextlib.contextmanager
@@ -3264,6 +3426,32 @@ def test_the_first_hours_background_start_is_read_in_the_text_loop_and_its_regis
     assert "\n## start_task\n" in result.text  # the tool's schema for the corrected call (``with_gateway_schema``)
 
 
+@pytest.mark.parametrize("body, expected", [
+    ("<function=free_storage><parameter=dry_run>true</parameter><parameter=dry_run>false</parameter></function>", []),
+    ('<function=call_tool><parameter=name>free_storage</parameter>'
+     '<parameter=arguments>{"plan_id":"p","items":["direct:a"]}</parameter>'
+     '<parameter=arguments>{}</parameter></function>', []),
+    ('<function=call_tool><parameter=name>free_storage</parameter>'
+     '<parameter=arguments>{"dry_run":true,"dry_run":false}</parameter></function>', []),
+    ('{"name":"free_storage","dry_run":true}', []),
+    ('{"name":"free_storage","arguments":{},"plan_id":"p","items":["direct:a"]}', []),
+    ('{"name":"free_storage","request_id":"r"}', []),
+    ('{"name":"free_storage","arguments":{"dry_run":true},"arguments":{}}', []),
+    ('{"name":"free_storage","arguments":{"dry_run":true,"dry_run":false}}', []),
+    ('{"name":"free_storage","arguments":{"dry_run":true}}', [("free_storage", {"dry_run": True})]),
+    ('{"name":"free_storage","arguments":{"plan_id":"p","items":["direct:a"]}}',
+     [("free_storage", {"plan_id": "p", "items": ["direct:a"]})]),
+    ('{"name":"free_storage"}', [("free_storage", {})]),
+])
+def test_local_text_loop_never_drops_outer_fields_into_a_whole_pool_call(tmp_path, monkeypatch, body, expected):
+    # Inspect the calls, never dispatch them. No arguments would mean freeing the entire ordinary pool.
+    reply = f"<tool_call>{body}</tool_call>"
+    with _text_loop(tmp_path, monkeypatch) as (_registry, resident, _run):
+        message, _ = _local_lane(tmp_path, monkeypatch, [reply])(_ASK_S5, resident)
+    assert _calls(message) == expected
+    assert message["content"] == (None if expected else reply)
+
+
 def test_a_cold_calls_values_take_the_types_its_catalog_schema_declares(tmp_path, monkeypatch):
     """A call of a tool outside the request's schemas has its XML values typed by the catalog's schema for it: ``mine``
     is ``start_task``'s boolean. Without that schema the value stays the text the model wrote, which the tool refuses."""
@@ -3312,6 +3500,32 @@ def test_a_call_read_in_the_text_loop_meets_the_registrys_own_gates(tmp_path, mo
     result = run(call)
     assert (result.status, result.code) == answer[:2] and answer[2] in result.text, result.text
     assert entered == [] and not (tmp_path / "repo" / "x.txt").exists()
+
+
+_GUIDE_TEXT = ("# Tool calls\nWrap each call in `<tool_call>`:\n```xml\n<tool_call>\n  <name>read_file</name>\n"
+               "</tool_call>\n```\nNot as <tool_call>read_file(path)</tool_call>, nor as\n```xml\n<tool_call>\n"
+               "  <name>get_time</name>\n</tool_call>\n```")
+_GUIDE_FILE = {"path": "tools.md", "content": _GUIDE_TEXT, "root": "task_drive"}
+
+
+@pytest.mark.parametrize("reply,calls", [
+    ("Writing the guide.\n</think>\n" + _xml_call("write_file", _GUIDE_FILE), [("write_file", _GUIDE_FILE)]),
+    ("Writing the guide.\n</think>\n<tool_call>\n<function=write_file>\n<parameter=path>\ntools.md\n</parameter>\n"
+     "<parameter=content>\n# Tool calls\n</tool_call>\n" + _xml_call("write_file", _GUIDE_FILE), []),
+], ids=["a-guide-whose-examples-close-calls", "a-value-never-closed-before-a-call"])
+def test_a_file_whose_examples_close_calls_is_written_whole_in_the_text_loop(tmp_path, monkeypatch, reply, calls):
+    """#5046: asked to explain tool calls, Qwen 3.5 9B wrote a file whose fenced examples end with ``</tool_call>``,
+    and the reply stayed text. A value runs to its own ``</parameter>`` (``local_reply_grammar._xml_block``), so the
+    text loop reads one ``write_file`` and the registry writes the whole text into the task's drive. A value never
+    closed takes no closing tag of the call behind it: the reply stays text, and nothing is written (review te-r13,
+    N4h)."""
+    with _text_loop(tmp_path, monkeypatch) as (_registry, resident, run):
+        message, _payload = _local_lane(tmp_path, monkeypatch, [reply])(
+            [{"role": "user", "content": "Write tools.md: how a tool call looks."}], resident)
+    assert _calls(message) == calls
+    results = [run(call) for call in message.get("tool_calls") or []]
+    assert all(result.status == "ok" for result in results), [result.text for result in results]
+    assert [path.read_text(encoding="utf-8") for path in tmp_path.rglob("tools.md")] == [_GUIDE_TEXT] * len(calls)
 
 
 def test_outside_the_text_loop_or_under_a_named_choice_only_the_requests_own_tools_are_read(tmp_path, monkeypatch):

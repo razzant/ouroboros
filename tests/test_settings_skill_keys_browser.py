@@ -76,9 +76,12 @@ def test_skill_keys_save_locally_without_echo_or_changing_running_work(direct_se
                 assert saves[-1] == {"GITHUB_TOKEN": "synthetic-skill-key-proof"}
 
                 key_page = open_settings(page, "accounts/key/openrouter")
+                connections = page.request.get(url + "/api/settings").json()["_meta"]["connections"]
+                revision = next(entry["edit_revision"] for entry in connections if entry["id"] == "openrouter")
                 key_page.locator("#s-openrouter").fill(SYNTHETIC_OPENROUTER)
                 assert "Saved" in press_editor_save(page)
-                assert saves[-1] == {"OPENROUTER_API_KEY": SYNTHETIC_OPENROUTER}
+                assert saves[-1] == {"OPENROUTER_API_KEY": SYNTHETIC_OPENROUTER,
+                                     "if_unchanged": {"connection_edit": revision}}
                 assert stored()["OPENROUTER_API_KEY"] == SYNTHETIC_OPENROUTER
 
                 new_key = open_settings(page, "accounts/key/custom")

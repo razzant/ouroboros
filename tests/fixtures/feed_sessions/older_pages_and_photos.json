@@ -33,6 +33,6 @@
     {"open": "b"},
     {"quote": "on-p4"},
     {"wheel": 31},
-    {"image": "p4"}
+    {"image": "p4", "grows_up": true}
   ]
 }

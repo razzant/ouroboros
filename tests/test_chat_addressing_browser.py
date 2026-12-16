@@ -194,8 +194,9 @@ def test_reply_to_finished_launcher_reaches_only_its_live_work(tmp_path, destina
     evidence = producer_evidence_dir(tmp_path / "evidence", "reply-reader")
     with candidate_checkout(Path(__file__).resolve().parents[1], tmp_path / "clone", origin_proof=True) as clone, \
             ToolCallOnlyModel([response] * 16, gate=lambda body: (work_gate(body), neighbor_gate(body))) as stub:
-        server = start_server(clone, tmp_path / "instance", keyless_settings(stub, OUROBOROS_MAX_WORKERS=1),
-                              ready_timeout=115)
+        # Hold the work and the Main turn together. One local slot would preempt the work and replay its first call.
+        settings = keyless_settings(stub, OUROBOROS_MAX_WORKERS=1, OUROBOROS_MODEL_MAX_CONCURRENCY=2)
+        server = start_server(clone, tmp_path / "instance", settings, ready_timeout=115)
         oracle = ArtifactOracle(server.data_root)
         try:
             with sync_playwright() as pw:
@@ -465,7 +466,9 @@ def test_live_reply_to_same_turn_after_it_moves_to_project(tmp_path):
     evidence = producer_evidence_dir(tmp_path / "evidence", "moved-live-reply")
     with candidate_checkout(Path(__file__).resolve().parents[1], tmp_path / "clone", origin_proof=True) as clone, \
             ToolCallOnlyModel([response] * 16, gate=lambda body: (before_move(body), after_move(body))) as stub:
-        server = start_server(clone, tmp_path / "instance", keyless_settings(stub), ready_timeout=115)
+        # Main must answer on this local server while the moved turn still holds its call.
+        settings = keyless_settings(stub, OUROBOROS_MODEL_MAX_CONCURRENCY=2)
+        server = start_server(clone, tmp_path / "instance", settings, ready_timeout=115)
         oracle = ArtifactOracle(server.data_root)
         try:
             with sync_playwright() as pw:

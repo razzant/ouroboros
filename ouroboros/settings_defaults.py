@@ -97,6 +97,7 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "MINIMAX_REGION": "",
     "DEEPSEEK_API_KEY": "",
     "ZAI_API_KEY": "",
+    "AIMLAPI_API_KEY": "",
     "ZAI_PLAN": "",
     "OUROBOROS_CONNECTIONS": [],  # extra keys/endpoints per kind, one row each (provider_connections)
     "OUROBOROS_ENGINE_CONNECTIONS": [],  # named remote Claudexor engines over SSH, one row each (remote_engines)
@@ -291,10 +292,11 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OUROBOROS_STANDING_TOOLS": "",
     # Optional extra user-managed skills checkout; Ouroboros never clones/pulls it.
     "OUROBOROS_SKILLS_REPO_PATH": "",
+    "OUROBOROS_SKILLS_REPO_NAME": "",  # display name only; never selects or trusts a folder
     "OUROBOROS_CLAWHUB_REGISTRY_URL": "https://clawhub.ai/api/v1",
     "OUROBOROS_HUB_CATALOG_URL": "https://raw.githubusercontent.com/razzant/OuroborosHub/main/catalog.json",
     # JSON source rows: {id, name, kind, url|path, ref|commit, part, trust, confirmed}; builds may add managed: true.
-    # Blank: skill_sources.derived_sources uses the three keys above and OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS.
+    # Blank: skill_sources.derived_sources uses the keys above and OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS.
     "OUROBOROS_SKILL_SOURCES": "",
     "OUROBOROS_SKILL_SOURCE_SUGGESTIONS": "",  # a build's Add source offers: [{name, url, ref|commit, path, about}]
     # Starter catalog ids install once; absent/"" uses recommended built-in/Official (skill_starter.default_starter_ids).
@@ -459,8 +461,8 @@ RETIRED_SETTING_KEYS: tuple[str, ...] = (
     # pool-capacity WP5: delegate_wait is a sleep on runs (the body observes them); no window holds a slot.
     "OUROBOROS_DELEGATE_WAIT_SEC", "OUROBOROS_DELEGATE_WAIT_MAX_SEC",
     "OUROBOROS_MODEL_SLOT_MAX_WAIT_SEC",  # owner 13 Nov: a send waits in the install's own queue with no clock of its own
-    # Retired global processing tier (owner 8 Dec 2026): Main's tier is the root for following roles; valid values
-    # migrate on read into OUROBOROS_MODEL_PROCESSING_PREFERENCES (model_slots.migrate_retired_processing_preference).
+    # Retired global processing tier (owner 8 Dec 2026): Main's tier is the root for following roles; a valid value
+    # fills only the per-role tiers the role map leaves blank (model_slots.migrate_retired_processing_preference).
     "OUROBOROS_PROCESSING_PREFERENCE",
 )
 
@@ -614,6 +616,28 @@ SETTINGS_KEYS_NOT_EXPORTED_TO_ENV = frozenset({
 }) | ENDPOINT_AUTHORED_SETTINGS  # disk-only in BOTH directions (never read from env, never exported to it)
 
 GITHUB_LOCAL_REVISION = "_github_local_revision"  # a new decision even when automatic pushes are already off
+
+# These explicit clears differ from legacy whole-form blanks that inherit launch input.
+EXPLICIT_BLANKS_KEY = "_explicit_blank_settings"
+EXPLICIT_BLANK_KEYS = frozenset({"OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE", "OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE",
+                                 "OPENAI_BASE_URL", "OUROBOROS_WEBSEARCH_MODEL", "OUROBOROS_STANDING_TOOLS",
+                                 "OUROBOROS_EXTRA_CA_BUNDLE", "LOCAL_MODEL_CHAT_FORMAT",
+                                 "OUROBOROS_SKILLS_REPO_PATH", "OUROBOROS_SKILLS_REPO_NAME",
+                                 "OUROBOROS_SUBAGENT_WORKTREE_ROOT", "OUROBOROS_SUBAGENT_PROJECTS_ROOT"})
+
+
+def explicit_blank_choices(document: dict) -> set[str]:
+    """Ignore unknown markers and choices with no matching blank in the document."""
+    saved = document.get(EXPLICIT_BLANKS_KEY)
+    return {key for key in EXPLICIT_BLANK_KEYS if key in saved and document.get(key) == ""} if isinstance(saved, list) else set()
+
+
+def store_explicit_blanks(document: dict, choices: set[str]) -> None:
+    if choices:
+        document[EXPLICIT_BLANKS_KEY] = sorted(choices)
+    else:
+        document.pop(EXPLICIT_BLANKS_KEY, None)
+
 
 # A SAVED value of these keys, blank included, is the owner's choice and wins over the environment; an
 # ABSENT key leaves the choice to the environment (a deployment's OUROBOROS_UI_DIR=none). A merged write

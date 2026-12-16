@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import { STATUS_READ_LIFETIME_MS } from '../modules/claudexor_status_store.js';
+import { STATUS_READ_LIFETIME_MS, accountRows } from '../modules/claudexor_status_store.js';
 import { normalizeConsciousness } from '../modules/consciousness_api.js';
 import { AUTONOMY_LEVELS } from '../modules/consciousness_autonomy.js';
 import { cardWords, initConsciousnessDashboard, waitWords } from '../modules/consciousness_dashboard.js';
@@ -18,7 +18,9 @@ import { CODE_PREFIX, applyPayload, setMissTransport } from '../modules/i18n.js'
 import { campaignView, initEvolution, whenMode, whenName, whenWords } from '../modules/evolution.js';
 import { CODECS, GUARDED_WRITERS, HIDDEN_WHEN, bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, settingsReadMessage, settingsRow,
     settingsSnapshot } from '../modules/settings_controls.js';
+import { quotaSummary } from '../modules/harness_accounts.js';
 import { spendGapsWords } from '../modules/route_editor_primitives.js';
+import { quotaBars } from '../modules/settings_accounts.js';
 import { ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { initStorage } from '../modules/storage.js';
 import { initUpdateStatus } from '../modules/update_status.js';
@@ -267,17 +269,18 @@ test('Consciousness: its cards are drawn once beside the summary; a refresh leav
     assert.equal(result(card, 'OUROBOROS_CONSCIOUSNESS_MAX_TASKS'), 'Saved · applies from the next wake · was 5 · Undo');
     // A range upside down is refused in its row; nothing is sent.
     const [shortest, longest] = range.querySelectorAll('[data-setting-control]');
-    shortest.value = '120';
-    longest.value = '5';
-    await card.fire('change', { target: longest });
-    await settle();
+    const type = async (field, value) => {
+        field.value = value;
+        await card.fire('input', { target: field });
+        await card.fire('change', { target: field });
+        await settle();
+    };
+    await type(longest, '3');
     assert.equal(result(card, 'OUROBOROS_BG_WAKEUP'), 'Not saved. The shortest wait is above the longest.');
     assert.equal(server.posts.length, 1);
     // A saved range says itself anew in minutes or hours.
-    shortest.value = '10';
-    longest.value = '10';
-    await card.fire('change', { target: longest });
-    await settle();
+    await type(longest, '10');
+    await type(shortest, '10');
     assert.equal(range.querySelector('[data-row-caption]').textContent, 'It wakes every 10 minutes.');
     // The allowance door opens its row in Costs; the model door its role in Models, which leads back here; the places
     // door opens Circles.
@@ -315,7 +318,13 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
         rows.paint();
         const node = rowNode(host, range.id);
         const fields = node.querySelectorAll('[data-setting-control]');
-        const type = async (a, b) => { fields[0].value = a; fields[1].value = b; await host.fire('change', { target: fields[1] }); await settle(); };
+        const type = async (a, b) => {
+            for (const [i, value] of [a, b].entries()) if (fields[i].value !== value) {
+                fields[i].value = value;
+                await host.fire('input', { target: fields[i] });
+            }
+            await host.fire('change', { target: fields[1] }); await settle();
+        };
         return { host, rows, fields, type, seen: () => [...fields.map((input) => input.value), node.querySelector('[data-setting-unit]').textContent],
             names: () => fields.map((input) => input.getAttribute('aria-label')), line: () => result(host, range.id) };
     };
@@ -332,14 +341,14 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
     // once saved, and "was" says the old pair as it read.
     let view = await mount([300, 7200]);
     await view.type('1.5', '120');
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 90, [MAX]: 7200 });
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 90, if_unchanged: { [MIN]: `${MIN}@0`, [MAX]: `${MAX}@0` } });
     assert.deepEqual([view.seen(), view.names()], [['90', '7200', 's'], inSeconds]);
     assert.equal(view.line(), 'Saved · applies from the next wake · was 5 to 120 min · Undo');
     // Undo puts back the exact seconds, on the tokens the save installed, and they read in minutes again.
     const installed = { [MIN]: server.tokens[MIN], [MAX]: server.tokens[MAX] };
     await view.host.fire('click', { target: rowNode(view.host, range.id).querySelector('[data-setting-undo]') });
     await settle();
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 300, [MAX]: 7200, if_unchanged: installed });
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 300, if_unchanged: installed });
     assert.deepEqual([server.stored[MIN], server.stored[MAX]], [300, 7200]);
     assert.deepEqual(view.seen(), ['5', '120', 'min']);
     assert.equal(view.line(), 'Saved · applies from the next wake · was 90 to 7200 s · Undo');
@@ -355,7 +364,8 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
     assert.equal(server.posts.length, sent);
     // A decimal comma, as a phone's decimal key types it in many languages, reads as the point in minutes.
     await view.type('1,5', '120');
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 90, [MAX]: 7200 }, 'one and a half minutes, typed with a comma');
+    const patch = () => Object.fromEntries(Object.entries(server.posts.at(-1)).filter(([key]) => key !== 'if_unchanged'));
+    assert.deepEqual(patch(), { [MIN]: 90 }, 'one and a half minutes, typed with a comma');
     // In seconds the seconds go out as typed, and the bound is said in seconds.
     view = await mount([301, 3600]);
     for (const typed of [['59', '3600'], ['90,5', '3600']]) {
@@ -363,22 +373,22 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
         assert.equal(view.line(), 'Not saved. Enter a number, 60 or more.', `${typed.join(' to ')}: seconds read as before`);
     }
     await view.type('301', '7200');
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 301, [MAX]: 7200 });
+    assert.deepEqual(patch(), { [MAX]: 7200 });
     assert.equal(view.line(), 'Saved · applies from the next wake · was 301 to 3600 s · Undo');
     // A decimal minute goes out as the whole second it names: 1.01 min is 60.6 s, so 61 s.
     view = await mount([300, 3600]);
     await view.type('1.01', '60');
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 61, [MAX]: 3600 }, 'rounded to a whole second');
+    assert.deepEqual(patch(), { [MIN]: 61 }, 'rounded to a whole second');
     // Undo from a pair that was not whole minutes puts its exact seconds back, on the tokens the save installed, and the
     // pair reads in seconds again.
     view = await mount([300, 3601]);
     await view.type('300', '3600');
-    assert.deepEqual([server.posts.at(-1), view.seen(), view.names()], [{ [MIN]: 300, [MAX]: 3600 }, ['5', '60', 'min'], inMinutes]);
+    assert.deepEqual([patch(), view.seen(), view.names()], [{ [MAX]: 3600 }, ['5', '60', 'min'], inMinutes]);
     assert.equal(view.line(), 'Saved · applies from the next wake · was 300 to 3601 s · Undo');
     const fromSave = { [MIN]: server.tokens[MIN], [MAX]: server.tokens[MAX] };
     await view.host.fire('click', { target: rowNode(view.host, range.id).querySelector('[data-setting-undo]') });
     await settle();
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 300, [MAX]: 3601, if_unchanged: fromSave }, 'the exact old seconds, on the installed tokens');
+    assert.deepEqual(server.posts.at(-1), { [MAX]: 3601, if_unchanged: fromSave }, 'the exact old seconds, on the installed tokens');
     assert.deepEqual([view.seen(), view.names()], [['300', '3601', 's'], inSeconds]);
     assert.equal(view.line(), 'Saved · applies from the next wake · was 5 to 60 min · Undo');
     // The unit never changes under a field in use: from 90 to 300 s the shortest becomes 120 s (whole minutes now)
@@ -389,13 +399,13 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
     view.fields[1].focus();
     await view.host.fire('change', { target: view.fields[0] });
     await settle();
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 120, [MAX]: 300 });
+    assert.deepEqual(patch(), { [MIN]: 120 });
     view.rows.paint();
     assert.deepEqual(view.seen(), ['120', '300', 's'], 'the unit holds while a field of the range is in use');
     view.fields[1].value = '600';
     await view.host.fire('change', { target: view.fields[1] });
     await settle();
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 120, [MAX]: 600 }, 'its 600 is seconds, as it read');
+    assert.deepEqual(patch(), { [MAX]: 600 }, 'its 600 is seconds, as it read');
     // Moving between its two fields keeps the unit (while focus moves, the engine has no focused element)...
     globalThis.document.activeElement = null;
     await view.host.fire('focusout', { target: view.fields[1], relatedTarget: view.fields[0] });
@@ -454,7 +464,7 @@ test('the wake range writes its fields\' names and its unit word only when its u
     fields[0].value = '1.5';
     await host.fire('change', { target: fields[0] });
     await settle();
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 90, [MAX]: 7200 });
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 90, if_unchanged: { [MIN]: `${MIN}@0`, [MAX]: `${MAX}@0` } });
     assert.deepEqual(writes.splice(0).sort(), ['Longest wait, in seconds', 'Shortest wait, in seconds', 's'], 'a unit change writes once');
     overlay();
     writes.splice(0);
@@ -479,9 +489,16 @@ test('Undo on the wake range and the evolution choice sends the old values back 
     const press = async (id) => { await host.fire('click', { target: undo(id) }); await settle(); };
     // The range: both old numbers go back in one body, each key under the token its own save installed.
     const [shortest, longest] = rowNode(host, range.id).querySelectorAll('[data-setting-control]');
-    const type = async (a, b) => { shortest.value = a; longest.value = b; await host.fire('change', { target: longest }); await settle(); };
+    const type = async (a, b) => {
+        shortest.value = a;
+        await host.fire('input', { target: shortest });
+        longest.value = b;
+        await host.fire('input', { target: longest });
+        await host.fire('change', { target: longest }); await settle();
+    };
     await type('10', '60');
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 600, [MAX]: 3600 }, 'typed in minutes, sent in seconds');
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 600, [MAX]: 3600, if_unchanged: { [MIN]: `${MIN}@0`, [MAX]: `${MAX}@0` } },
+        'both edited bounds in seconds, each protected');
     assert.equal(result(host, range.id), 'Saved · applies from the next wake · was 5 to 120 min · Undo');
     const installed = { [MIN]: server.tokens[MIN], [MAX]: server.tokens[MAX] };
     await press(range.id);
@@ -513,6 +530,67 @@ test('Undo on the wake range and the evolution choice sends the old values back 
     await press(when.id);
     assert.deepEqual(server.stored, stored, 'a stale token on one key of the pair writes neither');
     assert.equal(result(host, when.id), 'Changed on another device. This is the current value.');
+    rows.dispose();
+});
+
+test('wake bounds keep refused and queued edits, but validate a clean bound against its new read', async (t) => {
+    const [MIN, MAX] = ['OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX'];
+    const range = rowById('OUROBOROS_BG_WAKEUP');
+    const server = settingsServer(t, { [MIN]: 300, [MAX]: 600 });
+    const host = new NodeStub();
+    server.mount.appendChild(host);
+    host.innerHTML = settingsRow(range);
+    const rows = bindSettingRows(host);
+    await readSettings();
+    const [shortest, longest] = host.querySelectorAll('[data-setting-control]');
+    const type = async (field, value) => {
+        field.value = value;
+        await host.fire('input', { target: field });
+        await host.fire('change', { target: field });
+        await settle();
+    };
+    await type(shortest, '15');
+    assert.deepEqual([shortest.value, longest.value, server.posts], ['15', '10', []]);
+    assert.match(result(host, range.id), /shortest wait is above/);
+    await type(longest, '20');
+    assert.deepEqual(server.posts, [{ [MIN]: 900, [MAX]: 1200, if_unchanged: { [MIN]: `${MIN}@0`, [MAX]: `${MAX}@0` } }]);
+    const tokens = { ...server.tokens };
+    await host.fire('click', { target: host.querySelector('[data-setting-undo]') });
+    await settle();
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 300, [MAX]: 600, if_unchanged: tokens });
+    assert.deepEqual([shortest.value, longest.value], ['5', '10']);
+
+    longest.focus();  // a field may still display its previous text while it has focus
+    server.stored[MAX] = 1200;
+    server.tokens[MAX] = 'another-device';
+    await readSettings();
+    assert.equal(longest.value, '10');
+    const before = server.tokens[MIN];
+    await type(shortest, '15');
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 900, if_unchanged: { [MIN]: before, [MAX]: 'another-device' } });
+    assert.equal(server.stored[MAX], 1200);
+    globalThis.document.activeElement = null;
+    await host.fire('focusout', { target: longest });
+    assert.equal(longest.value, '20');
+
+    const gate = deferred(), route = server.routes.get('/api/settings');
+    t.after(() => gate.resolve());
+    server.routes.set('/api/settings', async (url, init = {}) => {
+        if (init.method === 'POST') await gate.promise;
+        return route(url, init);
+    });
+    const count = server.posts.length;
+    await type(shortest, '10');
+    assert.equal(shortest.disabled || longest.disabled, false, 'the pair can still be edited');
+    await type(longest, '25');
+    await type(shortest, '15');  // as it was before the pending write, not as it will be afterwards
+    await type(longest, '30');
+    assert.deepEqual([shortest.value, longest.value], ['15', '30']);
+    gate.resolve();
+    await settle();
+    assert.deepEqual(server.posts.slice(count).map(({ if_unchanged, ...body }) => body), [{ [MIN]: 600 }, { [MIN]: 900, [MAX]: 1800 }]);
+    assert.equal(server.posts.at(-1).if_unchanged[MIN], `${MIN}@6`, 'the follow-up uses the landed first write’s token');
+    assert.deepEqual([server.stored[MIN], server.stored[MAX], shortest.value, longest.value], [900, 1800, '15', '30']);
     rows.dispose();
 });
 
@@ -983,6 +1061,33 @@ test('the Updates row says its open page; left, the newer of the page\'s and the
     assert.equal(said(), '7.13.2 → 7.13.5');
     dashboard.activateTab('updates');
     assert.equal(said(), 'Ouroboros needs a restart before updates can continue', 'open again, the page\'s own answer until it reads');
+    dashboard.destroy();
+});
+
+test('the closed Dashboard Updates row drops an offer on a fresh checkout refusal', (t) => {
+    const { mount } = setup(t);
+    const content = new NodeStub(); content.id = 'content'; mount.append(content);
+    const dashboard = initDashboard({ state: { activePage: 'dashboard', dashboardActiveSubtab: 'costs' } });
+    const row = dashboard.page.querySelector('[data-dashboard-tab="updates"]');
+    const said = () => row.querySelector('[data-dashboard-answer]').textContent;
+    const offer = { managed: true, update_channel: 'development', current_version: '7.13.2', current_sha: 'a'.repeat(40),
+        latest_version: '7.13.3', available: true, safe_to_apply: true, check_ok: true, checked_at: '2026-12-06T12:00:00Z',
+        local_changes: 'absent' };
+    const refused = { ...offer, current_sha: '', latest_version: '', available: false, safe_to_apply: false,
+        check_ok: false, checked_at: '', warnings: ['git_checkout_unverified:proof unavailable'] };
+    dashboard.noteUpdateStatus(offer, { ticket: 2 });
+    assert.equal(said(), '7.13.2 → 7.13.3');
+    dashboard.noteUpdateStatus(refused, { ticket: 1 });
+    assert.equal(said(), '7.13.2 → 7.13.3');
+    dashboard.noteUpdateStatus(refused, { ticket: 3 });
+    assert.equal(said(), 'Updates are waiting for Git');
+    dashboard.noteUpdateStatus(offer, { ticket: 2 });
+    assert.equal(said(), 'Updates are waiting for Git');
+    const checked = { ...offer, checked_at: '2026-12-06T12:10:00Z' };
+    dashboard.noteUpdateStatus(checked, { ticket: 4 });
+    dashboard.noteUpdateStatus(checked, { ticket: 6 }); // New observation even though the printed offer is unchanged.
+    dashboard.noteUpdateStatus(refused, { ticket: 5 });
+    assert.equal(said(), '7.13.2 → 7.13.3');
     dashboard.destroy();
 });
 
@@ -1755,6 +1860,64 @@ test('Subscriptions: one door per kind of account in counted facts (never an ave
     }
     assert.deepEqual(subscriptionDoors(null, { transportError: 'HTTP 502' }).map((door) => door.meta), ['The accounts could not be read now.']);
     assert.deepEqual(subscriptionDoors(passive({ profiles: { profiles: [] }, quota: [] }), { nowMs: NOW }).map((door) => door.meta), ['No subscription account yet.']);
+});
+
+test('Subscriptions: an account Google refuses where it runs takes no turn and has no room, said apart from the owner\'s switch (#793)', () => {
+    // Claudexor #793, synthetic: Google refuses "abroad" where the engine runs, typed on its own status; "home" has room.
+    const refused = { availability: 'available', verification: 'failed', verification_source: 'vendor', verification_reason: 'unsupported_location',
+        detail: 'Your current account is not eligible for Antigravity, because it is not currently available in your location.' };
+    const agy = (id, name, status = {}, enabled = true) => ({ profile: { harness_id: 'agy', profile_id: id, display_name: name, enabled },
+        status: { harness_id: 'agy', profile_id: id, ...status }, identity: {} });
+    const doors = subscriptionDoors(passive({ profiles: { profiles: [agy('home', 'Home'), agy('abroad', 'Abroad', refused),
+        agy('spare', 'Spare', refused, false)] }, quota: [windowOf('agy', 'home', 0.3, inHours(4))],
+        quota_absences: [{ subject: { harness: 'agy', subject_id: 'abroad' }, reason: 'refresh_failed', detail: refused.detail }] }), { nowMs: NOW });
+    assert.deepEqual(doors[0], { path: 'accounts/agy', name: 'Antigravity', harness: 'agy', value: 'Has room', tone: '',
+        meta: '1 in rotation · 1 unavailable in this location · 1 out of rotation' });
+    // Alone it leaves none in rotation, and its failed usage read is no measurement of room.
+    const alone = subscriptionDoors(passive({ profiles: { profiles: [agy('abroad', 'Abroad', refused)] }, quota: [] }), { nowMs: NOW });
+    assert.deepEqual([alone[0].value, alone[0].tone, alone[0].meta], ['None in rotation', '', '1 unavailable in this location']);
+});
+
+test('Subscriptions count a failed sign-in as Accounts does: waiting for its owner, never in rotation or room by its older window (#793)', () => {
+    // Synthetic Antigravity accounts: two signed in, one Google refuses where the engine runs, one whose sign-in expired.
+    const typed = { availability: 'available', verification: 'failed', verification_source: 'vendor', verification_reason: 'unsupported_location',
+        detail: 'Your current account is not eligible for Antigravity, because it is not currently available in your location.' };
+    const untyped = { availability: 'available', verification: 'failed', verification_source: 'vendor', detail: typed.detail };
+    const expired = { availability: 'unavailable', verification: 'failed', verification_source: 'vendor', detail: 'Session expired.' };
+    const passed = { availability: 'available', verification: 'passed', verification_source: 'vendor' };
+    const agy = (id, status, enabled = true) => ({ profile: { harness_id: 'agy', profile_id: id, display_name: id, enabled },
+        status: { harness_id: 'agy', profile_id: id, ...status }, identity: {} });
+    const quota = [windowOf('agy', 'home', 0.3, inHours(4)), windowOf('agy', 'work', 1, inHours(6)), windowOf('agy', 'lapsed', 0.1, inHours(3))];
+    const mixed = passive({ profiles: { profiles: [agy('home', passed), agy('work', passed), agy('abroad', typed), agy('lapsed', expired)] }, quota });
+    const [door] = subscriptionDoors(mixed, { nowMs: NOW });
+    assert.deepEqual([door.value, door.tone, door.meta], ['1 of 2 have room', '',
+        '2 in rotation · 1 at the limit · next reset in 6h · 1 unavailable in this location · 1 needs sign-in']);
+    const { words } = quotaBars(accountRows(mixed), mixed);
+    for (const fact of ['2 in rotation', '1 unavailable in this location', '1 needs sign-in']) assert.ok(words.includes(fact), words);
+    // The expired account's window stays its own reading; only this summary no longer counts it as room.
+    assert.match(quotaSummary(quota, 'agy', 'lapsed', { nowMs: NOW }).label, /^10% used/);
+    // Google's words without the type (an older engine) are an ordinary failed sign-in; an unknown login stays in rotation,
+    // not checked, and a switched-off account stays out of rotation whatever its sign-in.
+    const plain = passive({ profiles: { profiles: [agy('home', passed), agy('fresh', { availability: 'unknown', verification: 'not_run' }),
+        agy('abroad', untyped), agy('lapsed', expired), agy('spare', expired, false)] }, quota });
+    assert.deepEqual(subscriptionDoors(plain, { nowMs: NOW }).slice(0, 1).map(({ value, meta }) => [value, meta]),
+        [['1 of 2 have room', '2 in rotation · 1 not checked · 2 need sign-in · 1 out of rotation']]);
+});
+
+test('Subscriptions: a failed token or key check takes no turn and asks for no native sign-in (#793)', () => {
+    // Only config_dir_login supports native login. An older engine may name no kind at all.
+    const failed = { availability: 'unavailable', verification: 'failed', verification_source: 'vendor', detail: 'Session expired.' };
+    const passed = { availability: 'available', verification: 'passed', verification_source: 'vendor' };
+    const claude = (id, kind, status, enabled = true) => ({ profile: { harness_id: 'claude', profile_id: id, display_name: id, enabled,
+        ...(kind ? { credential_kind: kind } : {}) }, status: { harness_id: 'claude', profile_id: id, ...status }, identity: {} });
+    const quota = [windowOf('claude', 'max', 0.4, inHours(3)), windowOf('claude', 'key', 0.1, inHours(4)), windowOf('claude', 'token', 0.1, inHours(5))];
+    const mixed = passive({ profiles: { profiles: [
+        claude('max', 'config_dir_login', passed), claude('key', 'api_key', failed), claude('token', 'oauth_token', failed),
+        claude('lapsed', 'config_dir_login', failed), claude('legacy', '', failed), claude('spare', 'api_key', failed, false)] }, quota });
+    assert.deepEqual(subscriptionDoors(mixed, { nowMs: NOW }).slice(0, 1).map(({ value, meta }) => [value, meta]),
+        [['Has room', '1 in rotation · 2 need sign-in · 2 failed verification · 1 out of rotation']]);
+    // The window stays the account's own reading, even though it can no longer count as room.
+    assert.match(quotaSummary(quota, 'claude', 'key', { nowMs: NOW }).label, /^10% used/);
 });
 
 test('Costs reads subscriptions only through the passive view, on show and Refresh, and its doors open Accounts with a way back', async (t) => {

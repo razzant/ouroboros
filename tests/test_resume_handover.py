@@ -655,7 +655,7 @@ def test_exact_resume_preserves_kept_rolling_bytes(tmp_path, monkeypatch, keep, 
     monkeypatch.setattr(owner_keep, "gate", observed_gate)
     monkeypatch.setattr(budget_pause, "_publish_hold", published_hold)
     monkeypatch.setattr(budget_pause, "_HOLD_POLL_SEC", 0)
-    wc.discard(tmp_path, task_id)
+    wc.discard(tmp_path, task_id, 1)
     if contended:
         assert live.read_bytes() == prior
         assert not wc.prepare_recovery(tmp_path, task_id, from_attempt=1, cause="worker_crash")

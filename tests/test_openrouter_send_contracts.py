@@ -9,15 +9,19 @@ parameters it sends) yields for it, never the owner's layers, while every planne
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import dataclasses
+import json
+import queue
 from types import SimpleNamespace
 
 import pytest
 
 from ouroboros.pricing import PartialEndpointCatalog, PricingSchedule
-from tests._openrouter_wire import completion, rows, run_driver
+from tests._openrouter_wire import _socket_wire, completion, rows, run_driver
 from tests._openrouter_wire import isolated as isolated
+from tests._shared import saved_settings
 
 ROUTE = "openrouter::z-ai/glm-5.3"
 
@@ -164,6 +168,171 @@ def test_work_route_options_survive_x_y_x_checkpoint_legacy_and_copies():
 
     names = [f.name for f in dataclasses.fields(ToolContext)]
     assert names[-1] == "work_route_options" and not {"active_route_options", "active_route_options_route"} & set(names)
+
+
+@pytest.fixture
+def wait_card_posts(isolated, monkeypatch):
+    """An ordinary lead's card and SDK over a synthetic peer with short prompts and no backoff delays."""
+    import httpx
+
+    from ouroboros import config, loop, loop_llm_call, model_wait, provider_connections, response_limits, route_choice, task_pacing
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.gateway import task_model_wait as card
+    from ouroboros.llm import LLMClient
+    from ouroboros.observability import read_call_payload
+    from ouroboros.serving_preferences import set_work_route_choice
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.tools.registry import ToolRegistry
+    from supervisor import queue as supervisor_queue
+    from tests._context_fit_fixtures import _plan
+
+    root, task_id = isolated, "attr-task"
+    alpha, beta = "vendor/alpha", "vendor/beta"
+
+    def run(*, named, switch, starts_at_alpha, transient=None, route_options=False):
+        prefix = "openrouter@work" if named else "openrouter"
+        a, b = f"{prefix}::{alpha}", f"{prefix}::{beta}"
+        initial, replacement = (a, b) if starts_at_alpha else (b, a)
+        key = "fixture-named" if named else "fixture-default"
+        monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+        monkeypatch.setattr(config, "DATA_DIR", root)
+        for name in ("OPENROUTER_API_KEY", "OUROBOROS_CONNECTIONS", "OUROBOROS_OR_PROVIDER",
+                     "OUROBOROS_PROCESSING_PREFERENCE", "OUROBOROS_SETTINGS_SHA256", "OUROBOROS_TRANSIENT_RETRY_MAX"):
+            monkeypatch.delenv(name, raising=False)
+        path = saved_settings(
+            monkeypatch, root, OUROBOROS_MODEL=initial, OUROBOROS_MODEL_FALLBACKS="", USE_LOCAL_MAIN=False,
+            OPENROUTER_API_KEY="fixture-default", TOTAL_BUDGET=100,
+            OUROBOROS_CONNECTIONS=[{"kind": "openrouter", "name": "work", "api_key": "fixture-named"}],
+            OUROBOROS_MODEL_PROCESSING_PREFERENCES={"main": "fast"},
+        )
+        document = json.loads(path.read_text(encoding="utf-8"))
+        revisions = provider_connections.plan_connection_revisions(None, {}, document)
+        path.write_bytes(config.serialize_settings(document).encode("utf-8"))
+        provider_connections.record_connection_revisions(document, revisions["after"])
+        revision = provider_connections.live_connection_account(a)
+        assert revision.startswith(f"api:{prefix}#")
+
+        posts, presses = [], []
+        statuses = iter((401, transient, 200) if transient else (401, 200))
+
+        def provider(request):
+            if request.method != "POST":  # no vendor metadata is required to send these synthetic routes
+                return httpx.Response(404)
+            assert (request.url.host, request.url.path, request.headers["authorization"]) == (
+                "openrouter.ai", "/api/v1/chat/completions", f"Bearer {key}")
+            body = json.loads(request.content)
+            posts.append((body["model"], (body.get("provider") or {}).get("only"), body.get("service_tier"),
+                          body.get("max_tokens", body.get("max_completion_tokens"))))
+            status = next(statuses)
+            if status in (401, "raised"):
+                code = 401 if status == 401 else 500
+                return httpx.Response(code, json={"error": {"message": "Fixture refusal", "code": code}})
+            reply = completion(model=body["model"])
+            if status == "returned":
+                reply["choices"][0]["message"]["content"] = ""
+            return httpx.Response(200, json=reply)
+
+        watch = route_choice.wait_watch_change
+
+        def choose(waiter, state, **watch_options):
+            if presses:
+                return watch(waiter, state, **watch_options)
+            waiting, = (row for row in waiter.read_rows().values() if row["state"] == "waiting")
+            status, answer = asyncio.run(card.answer_model_wait_decision(root, {
+                "request_id": "wire-choice", "decision_id": f"model_wait:{task_id}:{waiting['wait_id']}",
+                "revision": waiting["revision"], "action": "switch" if switch else "retry",
+                **({"model": replacement, "use_local": False, "credential_profile_id": ""} if switch else {}),
+            }))
+            presses.append((len(posts), waiting["role"], waiting.get("refusal_code"), waiting["model"], status, answer))
+            assert status == 202, answer  # stop this wait if the decision was rejected
+            return watch(waiter, state, **watch_options)
+
+        def nonstream(model, **options):
+            return {**wire_options(model, **options), "stream": False}
+
+        def fit_plan(plan, *_a, model, model_role=None, **_k):
+            if plan is None:
+                return None, "max"
+            # Seed only the route evidence; the round still measures the prepared messages and validates the wire.
+            total = WindowLimit(plan.window_tokens, "total", "provider_metadata")
+            output = WindowLimit(131_072, "output", "provider_metadata") if model == a else None
+            evidence = WindowRecord(model, total=total, output=output, declared=(total,))
+            return dataclasses.replace(plan, model=model, model_role=model_role or plan.model_role,
+                                       route_fp=model, window_record=evidence), "max"
+
+        wire_options = task_pacing.main_loop_wire_options
+        _socket_wire(monkeypatch, provider)
+        monkeypatch.setattr(task_pacing, "main_loop_wire_options", nonstream)
+        monkeypatch.setattr(loop_llm_call, "main_loop_wire_options", nonstream)
+        monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", lambda *_a, **_k: True)
+        monkeypatch.setattr(loop, "_server_web_allowed_by_task", lambda _ctx: False)
+        monkeypatch.setattr(loop, "_rebind_context_fit_plan", fit_plan)
+        if transient:
+            # Either route can carry a larger send if asked. Only alpha has the proof in its logical fit to ask.
+            monkeypatch.setattr(response_limits, "response_limit_for_target", lambda *_a, **_k:
+                                response_limits.ResponseLimit(131_072, "confirmed", "owner_ack"))
+        monkeypatch.setattr(route_choice, "wait_watch_change", choose)
+        task = {"id": task_id, "_attempt": 1, "drive_root": str(root)}
+        monkeypatch.setattr(card, "_live_task", lambda _id: task)
+        monkeypatch.setattr(supervisor_queue, "_task_drive_for_task", lambda *_: root)
+        # The loop reads this carrier from the work record before its first send, not just from admission memory.
+        metadata = {"lead": {"source": "room", "model": initial, "use_local": False},
+                    "processing": {"source": "room", "tier": "ultrafast", "route": [a, False, ""],
+                                   "connection": revision}}
+        write_task_result(root, task_id, "running", metadata=metadata)
+        tools = ToolRegistry(repo_dir=root, drive_root=root)
+        tools._ctx.task_metadata = metadata
+        if transient:
+            # The fit plan's role takes precedence over metadata.lead in dispatch.
+            tools._ctx.context_fit_plan, _ = fit_plan(dataclasses.replace(_plan(preferred="max"), provider="openrouter"),
+                                                      model=initial, model_role="lead")
+        route_choice.bind_task_route(tools._ctx, tools._ctx.task_metadata, presence=False)
+        if route_options:
+            for route, only in ((a, "wafer/us"), (b, "baidu/fp8")):
+                set_work_route_choice(tools._ctx, route, {"only": [only]}, by="owner_words",
+                                      basis={"source": "chat", "quoted": f"Use only {only} on {route}"})
+
+        with model_wait.task_model_wait_scope(task=task, drive_root=root, event_queue=None,
+                                              worker_slot_held=False, owner_control=lambda: "") as waiter:
+            waiter.tool_context = tools._ctx
+            tools._ctx.model_wait_context = waiter
+            text, usage, _ = loop.run_llm_loop(
+                messages=[{"role": "user", "content": "Answer this task."}], tools=tools, llm=LLMClient(),
+                drive_logs=root / "logs", emit_progress=lambda *_a, **_k: None, incoming_messages=queue.Queue(),
+                task_id=task_id, drive_root=root)
+        # A fixture assertion inside the retry loop can itself be retried. Check the observation from outside it.
+        assert len(presses) == 1, (presses, posts)
+        assert presses[0][:-1] == (1, "lead", "api_key_auth", initial, 202), presses
+        resolved, = load_task_result(root, task_id, strict=True)["model_waits"].values()
+        assert (resolved.get("applied_request_id"), resolved.get("resolution")) == (
+            "wire-choice", "model_switched" if switch else "retry_requested"), (resolved, posts)
+        assert text == "done"
+        if transient:
+            sent = usage["llm_call_refs"][-1]
+            _, request, _ = read_call_payload(root, task_id=task_id, call_id=f"{sent['llm_call_id']}_request")
+            assert (request["model"], request["max_tokens"]) == (replacement, posts[-1][3])
+        return posts
+
+    return run
+
+
+@pytest.mark.parametrize(("named", "switch"), [(False, True), (True, True), (True, False)],
+                         ids=["default-switch", "named-switch", "named-retry"])
+def test_wait_card_applies_the_work_route_on_the_first_replacement_post(wait_card_posts, named, switch):
+    posts = wait_card_posts(named=named, switch=switch, starts_at_alpha=False, route_options=True)
+    assert [(model, only) for model, only, _tier, _reply in posts] == [
+        ("vendor/beta", ["baidu/fp8"]), ("vendor/alpha", ["wafer/us"]) if switch else ("vendor/beta", ["baidu/fp8"]),
+    ]
+
+
+@pytest.mark.parametrize("transient", ["raised", "returned"])
+@pytest.mark.parametrize("starts_at_alpha", [True, False], ids=["away-from-confirmed", "towards-confirmed"])
+def test_switch_keeps_the_replacement_tier_on_inline_retry(wait_card_posts, starts_at_alpha, transient):
+    posts = wait_card_posts(named=True, switch=True, starts_at_alpha=starts_at_alpha, transient=transient,
+                            route_options=True)
+    a = ("vendor/alpha", ["wafer/us"], "ultrafast", 131_072)
+    b = ("vendor/beta", ["baidu/fp8"], None, 65_536)  # lead's ordinary default, not Main's Fast
+    assert posts == ([a, b, b] if starts_at_alpha else [b, a, a])
 
 
 # --- A switch saves options only on its own applied outcome --------------------------------------------------
@@ -495,6 +664,508 @@ def test_a_mind_pool_never_cuts_the_reply_main_proves_on_the_owners_route(routed
     only, kept, target = send({"only": pin, "allow_fallbacks": False})
     assert kept == reply and only == (None if case == "mixed" else pin)
     assert target["_routing_provenance"].get("_drop_code") == ("pool_window_too_small" if case == "mixed" else None)
+
+
+def _raised_main(target, monkeypatch, maximum):
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.llm_attempt import recipient_scope
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+    from ouroboros.response_limits import ResponseLimit
+    from ouroboros.utils import utc_now_iso
+
+    at, scope = utc_now_iso(), recipient_scope(target)
+    maximum = ResponseLimit(maximum, "asserted", "owner_ack", at)
+    monkeypatch.setattr("ouroboros.response_limits.response_limit_for_target", lambda _target: maximum)
+    monkeypatch.setattr("ouroboros.response_limits.resolve_response_limit", lambda *_a, **_k: maximum)
+    total = WindowLimit(1_048_576, "total", "provider_metadata", at)
+    return PhysicalAttemptContext("owner_max", "max", "fresh_route_usage", scope, "exec:round:1", None,
+        total.tokens, False, False, measurement_density=1.0, window_observation_fp=scope,
+        window_record=WindowRecord(scope, total=total, reserve=65_536))
+
+
+@pytest.mark.parametrize("case", ["complete", "partial", "total-only", "short-prompt-unknown-output", "unknown-limits"])
+def test_binding_only_prices_input_and_required_parameters_of_the_final_send(routed, isolated, monkeypatch, case):
+    from ouroboros.context_fit import bounded_prompt_tokens_for_payload
+    from ouroboros.llm import LLMClient
+    from ouroboros.request_wire_recovery import request_wire_call_scope
+    from ouroboros.usage_accounting import bind_physical_attempt_context
+
+    maximum, supported = 393_216, ["reasoning", "max_tokens", "tools"]
+    pool = {"large": _ep("large", "Large", 262_144, out=262_144, params=supported),
+            "small": _ep("small", "Small", 262_144, out=65_536, params=supported),
+            "short_prompt": _ep("short_prompt", "Short", 1_048_576, prompt_cap=8_192, out=maximum, params=supported),
+            "text_only": _ep("text_only", "Text", 1_048_576, out=maximum, params=supported[:-1])}
+    if case == "total-only":
+        del pool["large"].source["max_completion_tokens"]
+    elif case == "short-prompt-unknown-output":
+        del pool["short_prompt"].source["max_completion_tokens"]
+    elif case == "unknown-limits":
+        for key in ("max_completion_tokens", "context_length"):
+            del pool["large"].source[key]
+
+    def cached_catalog(_model, allow_live_fetch=True, *, force_refresh=False):
+        assert not allow_live_fetch and not force_refresh
+        return PartialEndpointCatalog(rows=pool) if case == "partial" else pool
+
+    monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", cached_catalog)
+    routing = {"only": list(pool), "allow_fallbacks": True, "require_parameters": True}
+    target = {**_TARGET, "api_key": "fixture", "supports_openrouter_extensions": True, "provider_routing": routing}
+    context, sent = _raised_main(target, monkeypatch, maximum), []
+    messages = _tokens(32_000)
+    tools = [{"type": "function", "function": {"name": "inspect", "parameters": {"type": "object", "properties": {}}}}]
+    with bind_physical_attempt_context(context), request_wire_call_scope():
+        kwargs = LLMClient()._build_remote_kwargs(target, messages, "high", maximum, "auto", None, tools,
+                                                  skip_capability_fetch=True)
+        run_driver(lambda **wire: sent.append(wire) or completion(), kwargs, target)
+    wire, = sent
+    assert wire["extra_body"]["provider"] == routing and wire["messages"] == messages and wire["tools"]
+    expected = (maximum if case in {"partial", "unknown-limits"} else
+                262_144 - bounded_prompt_tokens_for_payload(wire, 0) - 32_768)
+    assert wire["max_tokens"] == expected
+
+
+@pytest.mark.parametrize("case", ["unfiltered", "soft-order", "partial", "max-return", "max-return-prompt-limit"])
+def test_raised_main_uses_the_eligible_endpoints_total_and_output_offer(routed, isolated, monkeypatch, case):
+    from ouroboros import context_fit, usage_accounting as ua
+    from ouroboros.llm import LLMClient
+    from ouroboros.request_wire_recovery import request_wire_call_scope
+
+    returning = case.startswith("max-return")
+    maximum, total, work = 393_216, 655_360, 262_144
+    need = 200_000 if returning else 32_000
+    if returning:
+        pool = {"ordinary": _ep("ordinary", "Ordinary", total, out=maximum,
+                                prompt_cap=need if case == "max-return-prompt-limit" else 0)}
+        routing = {"only": ["ordinary"]}
+        expected = total - need - work
+    else:
+        pool = {"ordinary": _ep("ordinary", "Ordinary", 1_048_576, out=131_072),
+                "short_prompt": _ep("short_prompt", "Short", 1_048_576, out=maximum, prompt_cap=8_192)}
+        routing = {"order": ["short_prompt"]} if case == "soft-order" else {}
+        expected = maximum if case == "partial" else 131_072
+
+    def cached_catalog(_model, allow_live_fetch=True, **_kw):
+        assert not allow_live_fetch
+        return PartialEndpointCatalog(rows=pool) if case == "partial" else pool
+
+    monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", cached_catalog)
+    monkeypatch.setattr(context_fit, "bounded_prompt_tokens_for_payload", lambda *_a: need)
+    target = {**_TARGET, "api_key": "fixture", "supports_openrouter_extensions": True, "provider_routing": routing}
+    context, sent = _raised_main(target, monkeypatch, maximum), []
+
+    def admitted(_request):
+        return True
+
+    admitted.start_room = lambda: work if returning else None
+    with ua.bind_physical_attempt_context(context, candidate_predicate=admitted), request_wire_call_scope():
+        kwargs = LLMClient()._build_remote_kwargs(target, _tokens(300), "high", maximum, "auto", None, None,
+                                                  skip_capability_fetch=True)
+        run_driver(lambda **wire: sent.append(wire) or completion(), kwargs, target)
+    wire, = sent
+    assert (wire["extra_body"].get("provider") or {}) == routing
+    assert wire["max_tokens"] == expected
+
+
+@pytest.mark.parametrize("pinned", [True, False], ids=["only", "tier-alone"])
+def test_standard_repair_prices_its_submitted_tier_and_keeps_the_request(routed, isolated, monkeypatch, pinned):
+    from ouroboros.llm import LLMClient
+    from ouroboros.request_wire_recovery import request_wire_call_scope
+    from ouroboros.tools.control_route_options import _active_reply_ceiling_check
+    from ouroboros.usage_accounting import bind_physical_attempt_context
+
+    maximum = 393_216
+    tiers = {"ultrafast": maximum, "standard": 131_072}
+    for tier, out in tiers.items():
+        row = _ep(tier, tier, 1_048_576, out=out)
+        row.source["processing"] = tier
+        routed.catalog[tier] = row
+    routing = {"only": list(tiers), "allow_fallbacks": False} if pinned else None
+    target = {**_TARGET, "api_key": "fixture", "supports_openrouter_extensions": True, "provider_routing": routing,
+              "processing_preference": "ultrafast"}
+    context, sent = _raised_main(target, monkeypatch, maximum), []
+    refused = RuntimeError("tier refused before processing")
+    refused.status_code, refused.body = 400, {"code": "unsupported_value", "param": "service_tier"}
+
+    def send(**wire):
+        sent.append(wire)
+        if wire.get("service_tier") == "ultrafast":
+            raise refused
+        return completion()
+
+    with bind_physical_attempt_context(context), request_wire_call_scope():
+        kwargs = LLMClient()._build_remote_kwargs(target, _tokens(300), "high", maximum, "auto", None, None,
+                                                  skip_capability_fetch=True)
+        run_driver(send, kwargs, target)
+    first, second = sent
+    assert (first["service_tier"], first["max_tokens"]) == ("ultrafast", maximum)
+    assert second == {**first, "service_tier": "default", "max_tokens": 131_072}
+    original, retried = rows(isolated)
+    assert original["settle_reason"] == "processing_not_started"
+    assert (retried["processing"]["requested"], retried["processing"]["submitted"]) == ("ultrafast", "standard")
+    if pinned:
+        # Both pools offer the same ceiling on Standard. The unfiltered pool's Ultrafast row is irrelevant.
+        assert _active_reply_ceiling_check(ROUTE, target, baseline_routing={}, proposed_routing=routing,
+                                           drive_root=routed.root, is_main_focus=True, processing_mode="standard") is None
+
+
+@pytest.mark.parametrize("case", ["known", "missing", "ordinary", "async-known"])
+def test_cold_tier_tariff_sizes_and_prices_the_first_sealed_reply(routed, monkeypatch, case):
+    from ouroboros import usage_accounting as ua
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_attempt import _finalized_physical_candidate
+    from ouroboros.request_wire_recovery import request_wire_call_scope
+
+    maximum = 393_216
+    tier = "" if case == "ordinary" else "standard"
+    target = {**_TARGET, "api_key": "fixture", "supports_openrouter_extensions": True,
+              "processing_preference": tier}
+    context = _raised_main(target, monkeypatch, maximum)
+    row = _ep("standard", "Standard", 1_048_576, out=131_072)
+    catalog = {"standard": PricingSchedule((0.0, None, None, 2.0), source={**row.source, "processing": "standard"})}
+    live, sent = [], []
+
+    def read(_model, allow_live_fetch=True, **_kwargs):
+        if allow_live_fetch:
+            assert not live, "the reservation must consume even an unsuccessful lookup, not try it twice"
+            live.append(_model)
+            return catalog if case in {"known", "async-known"} else {}
+        return {}  # no usable cache; the lookup's result is the only evidence
+
+    monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", read)
+    monkeypatch.setattr("ouroboros.request_wire_contract.canonical_wire_evidence_root", lambda: routed.root)
+    monkeypatch.setenv("TOTAL_BUDGET", "100")
+    with ua.usage_scope(ua.UsageScope(drive_root=routed.root)), ua.bind_physical_attempt_context(context):
+        preview_target = dict(target)
+        with request_wire_call_scope():
+            preview = LLMClient()._build_remote_kwargs(preview_target, _tokens(300), "high", maximum, "auto", None, None,
+                                                       skip_capability_fetch=True)
+            assert _finalized_physical_candidate(preview_target, preview, "chat.completions")["max_tokens"] == maximum
+        assert not live
+        with request_wire_call_scope():
+            kwargs = LLMClient()._build_remote_kwargs(target, _tokens(300), "high", maximum, "auto", None, None,
+                                                      skip_capability_fetch=True)
+            run_driver(lambda **wire: sent.append(wire) or completion(), kwargs, target, asynchronous=case == "async-known")
+    wire, = sent
+    record, = rows(routed.root)
+    assert live == ([] if case == "ordinary" else [_TARGET["usage_model"]])
+    if case in {"known", "async-known"}:
+        assert wire["max_tokens"] == 131_072
+        assert record["reservation_upper_bound_usd"] == pytest.approx(131_072 * 2.0 / 1_000_000)
+    else:
+        assert wire["max_tokens"] == maximum and record["reservation_upper_bound_usd"] is None
+
+
+@pytest.mark.parametrize("basis,need,total,out,expected", [
+    ("cold_estimate", 64_000, 262_144, 393_216, 123_776),
+    ("fresh_route_usage", 64_000, 262_144, 393_216, 165_376),
+    ("cold_estimate", 64_000, 262_144, 90_000, 90_000),
+    ("cold_estimate", 64_000, 524_288, 393_216, 353_152),
+], ids=["cold", "fresh", "explicit-maximum", "wider-endpoint"])
+def test_raised_reply_uses_raw_and_slack_in_the_endpoint_total(routed, isolated, monkeypatch, basis, need, total,
+                                                             out, expected):
+    from ouroboros import context_fit, usage_accounting as ua
+    from ouroboros.llm import LLMClient
+
+    maximum = 393_216
+    target = {**_TARGET, "api_key": "fixture", "supports_openrouter_extensions": True,
+              "provider_routing": {"only": ["dedicated"]}}
+    routed.catalog["dedicated"] = _ep("dedicated", "Dedicated", total, out=out)
+    context = dataclasses.replace(_raised_main(target, monkeypatch, maximum), measurement_basis=basis)
+    monkeypatch.setattr(context_fit, "bounded_prompt_tokens_for_payload", lambda *_a: need)
+    sent = []
+    with ua.bind_physical_attempt_context(context):
+        kwargs = LLMClient()._build_remote_kwargs(target, _tokens(300), "high", maximum, "auto", None, None,
+                                                  skip_capability_fetch=True)
+        run_driver(lambda **wire: sent.append(wire) or completion(), kwargs, target)
+    wire, = sent
+    assert wire["max_tokens"] == expected and wire["extra_body"]["provider"] == {"only": ["dedicated"]}
+
+
+@pytest.mark.parametrize("mode,requested,total,out,expected", [
+    ("max", 393_216, 262_144, 393_216, 65_536),
+    ("low", 65_536, 262_144, 393_216, 65_536),
+    ("max", 393_216, 262_144, 32_768, 32_768),
+    ("nano", 65_536, 262_144, 393_216, 8_192),
+    ("max", 393_216, 32_768, 0, 32_768),
+], ids=["raised-max", "caller-limited-low", "explicit-subfloor-cap", "nano-floor", "subfloor-total"])
+def test_openrouter_endpoint_estimate_does_not_cut_the_reply_to_a_sliver(
+    routed, isolated, monkeypatch, mode, requested, total, out, expected,
+):
+    from ouroboros import context_fit, usage_accounting as ua
+    from ouroboros.llm import LLMClient
+    from ouroboros.request_wire_recovery import request_wire_call_scope
+
+    target = {**_TARGET, "api_key": "fixture", "supports_openrouter_extensions": True,
+              "provider_routing": {"only": ["dedicated"]}}
+    context = dataclasses.replace(_raised_main(target, monkeypatch, 393_216), rendered_mode=mode)
+    routed.catalog.clear()
+    routed.catalog["dedicated"] = _ep("dedicated", "Dedicated", total, out=out)
+    sent = []
+    for need in (total - 1, total, total + 1):
+        monkeypatch.setattr(context_fit, "bounded_prompt_tokens_for_payload", lambda *_a, n=need: n)
+        with ua.bind_physical_attempt_context(context), request_wire_call_scope():
+            kwargs = LLMClient()._build_remote_kwargs(target, _tokens(300), "high", requested, "auto", None, None,
+                                                      skip_capability_fetch=True)
+            run_driver(lambda **wire: sent.append(wire) or completion(), kwargs, target)
+    assert [wire["max_tokens"] for wire in sent] == [expected] * 3
+    assert all(wire["extra_body"]["provider"] == {"only": ["dedicated"]} for wire in sent)
+
+
+def test_openrouter_mixed_pool_does_not_raise_the_reply_when_the_last_endpoint_stops_fitting(
+    routed, isolated, monkeypatch,
+):
+    from ouroboros import context_fit, usage_accounting as ua
+    from ouroboros.llm import LLMClient
+    from ouroboros.request_wire_recovery import request_wire_call_scope
+
+    total, requested = 262_144, 393_216
+    only = ["long-reply", "short-reply"]
+    target = {**_TARGET, "api_key": "fixture", "supports_openrouter_extensions": True,
+              "provider_routing": {"only": only}}
+    context = _raised_main(target, monkeypatch, requested)
+    routed.catalog.clear()
+    routed.catalog.update({name: _ep(name, name, total, out=out) for name, out in zip(only, (requested, 4_096))})
+    sent = []
+    for need in (196_608, 196_609, 258_048, 258_049):
+        monkeypatch.setattr(context_fit, "bounded_prompt_tokens_for_payload", lambda *_a, n=need: n)
+        with ua.bind_physical_attempt_context(context), request_wire_call_scope():
+            kwargs = LLMClient()._build_remote_kwargs(target, _tokens(300), "high", requested, "auto", None, None,
+                                                      skip_capability_fetch=True)
+            run_driver(lambda **wire: sent.append(wire) or completion(), kwargs, target)
+    # At 196,609 only the explicit 4,096 fits. At 258,049 neither fits by the estimate; keep the best-effort send small.
+    assert [wire["max_tokens"] for wire in sent] == [65_536, 4_096, 4_096, 4_096]
+    assert all(wire["extra_body"]["provider"] == {"only": only} for wire in sent)
+
+
+@pytest.mark.parametrize("long_out,owner_total,owner_out,mind_short,reply,kept", [
+    (262_144, 1_048_576, 32_768, 0, 32_768, False),
+    (393_216, 262_144, 16_384, 4_096, 16_384, False),
+    (393_216, 262_144, 4_096, 4_096, 4_096, True),
+    (393_216, 262_144, 49_152, 0, 65_536, True),
+], ids=["sole-fit-on-owner-route", "smaller-fit-on-mind-route", "same-fit", "neither-fits"])
+def test_openrouter_mind_pool_compares_only_the_reply_that_can_fit(
+    routed, isolated, monkeypatch, long_out, owner_total, owner_out, mind_short, reply, kept,
+):
+    from ouroboros import context_fit, usage_accounting as ua
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_routing import with_work_route_options
+
+    requested = 393_216
+    target = {**_TARGET, "api_key": "fixture", "supports_openrouter_extensions": True}
+    context = _raised_main(target, monkeypatch, requested)
+    routed.catalog.clear()
+    routed.catalog.update({"long-reply": _ep("long-reply", "Long", 262_144, out=long_out),
+                           "owner-fit": _ep("owner-fit", "Owner fit", owner_total, out=owner_out)})
+    only = ["long-reply"]
+    if mind_short:
+        routed.catalog["short-reply"] = _ep("short-reply", "Short", 262_144, out=mind_short)
+        only.append("short-reply")
+    monkeypatch.setattr(context_fit, "bounded_prompt_tokens_for_payload", lambda *_a: 220_000)
+    sent = []
+    with ua.bind_physical_attempt_context(context), with_work_route_options({"only": only}, route=ROUTE):
+        kwargs = LLMClient()._build_remote_kwargs(target, _tokens(300), "high", requested, "auto", None, None,
+                                                  skip_capability_fetch=True)
+        run_driver(lambda **wire: sent.append(wire) or completion(), kwargs, target)
+    wire, = sent
+    assert wire["max_tokens"] == reply
+    assert (wire["extra_body"].get("provider") or {}).get("only") == (only if kept else None)
+    assert target["_routing_provenance"].get("_drop_code") == (None if kept else "pool_window_too_small")
+
+
+@pytest.mark.parametrize("strict,owner_tools,mind_tools,drop,reply", [
+    (False, True, False, "parameter_ignored", 65_536),
+    (True, True, False, "empty_provider_pool", 65_536),
+    (False, True, True, None, 65_536),
+    (True, False, False, None, 131_072),
+], ids=["field-lost", "mind-pool-empty", "field-kept", "owner-pool-already-empty"])
+def test_openrouter_mind_pool_checks_field_support_even_without_a_fitted_reply(
+    routed, isolated, monkeypatch, strict, owner_tools, mind_tools, drop, reply,
+):
+    from ouroboros import context_fit, usage_accounting as ua
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_routing import with_work_route_options
+
+    requested, total = 393_216, 262_144
+    owner_route = {"require_parameters": True} if strict else {}
+    target = {**_TARGET, "api_key": "fixture", "supports_openrouter_extensions": True,
+              "provider_routing": owner_route}
+    context = _raised_main(target, monkeypatch, requested)
+    routed.catalog.clear()
+    for name, takes_tools in (("owner", owner_tools), ("mind", mind_tools)):
+        fields = ["max_tokens", "reasoning"] + (["tools"] if takes_tools else [])
+        routed.catalog[name] = _ep(name, name, total, out=requested, params=fields)
+    # One token past the fit boundary: the 65,536 reply floor does not fit either endpoint by this count.
+    monkeypatch.setattr(context_fit, "bounded_prompt_tokens_for_payload", lambda *_a: total - 65_536 + 1)
+    messages = _tokens(300)
+    tools = [{"type": "function", "function": {"name": "inspect", "parameters": {"type": "object"}}}]
+    sent = []
+    with ua.bind_physical_attempt_context(context), with_work_route_options({"only": ["mind"]}, route=ROUTE):
+        kwargs = LLMClient()._build_remote_kwargs(target, messages, "high", requested, "auto", None, tools,
+                                                  skip_capability_fetch=True)
+        run_driver(lambda **wire: sent.append(wire) or completion(), kwargs, target)
+    wire, = sent
+    assert wire["max_tokens"] == reply and wire["messages"] == messages
+    assert [tool["function"]["name"] for tool in wire["tools"]] == ["inspect"]
+    assert wire["extra_body"].get("provider", {}) == (owner_route if drop else {**owner_route, "only": ["mind"]})
+    assert target["_routing_provenance"].get("_drop_code") == drop
+
+
+@pytest.mark.parametrize("pool_total,out,kept", [
+    (262_144, 90_000, True), (262_144, 75_000, False), (150_000, 90_000, False),
+], ids=["fits-sized-reply", "explicit-cap-too-small", "cannot-hold-input"])
+def test_openrouter_compares_a_caller_limited_send_with_its_own_input_count(
+    routed, isolated, monkeypatch, pool_total, out, kept,
+):
+    from ouroboros import context_fit, usage_accounting as ua
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_routing import with_work_route_options
+
+    total, need, requested = 262_144, 150_000, 131_072
+    target = {**_TARGET, "api_key": "fixture", "supports_openrouter_extensions": True}
+    context = _raised_main(target, monkeypatch, 393_216)
+    window = dataclasses.replace(context.window_record, total=dataclasses.replace(context.window_record.total, tokens=total))
+    context = dataclasses.replace(context, capacity_total_tokens=total, window_record=window)
+    routed.catalog.clear()
+    routed.catalog.update({"owner": _ep("owner", "Owner", total, out=requested),
+                           "mind": _ep("mind", "Mind", pool_total, out=out)})
+    monkeypatch.setattr(context_fit, "bounded_prompt_tokens_for_payload", lambda *_a: need)
+    sent = []
+    with ua.bind_physical_attempt_context(context), with_work_route_options({"only": ["mind"]}, route=ROUTE):
+        kwargs = LLMClient()._build_remote_kwargs(target, _tokens(300), "high", requested, "auto", None, None,
+                                                  skip_capability_fetch=True)
+        run_driver(lambda **wire: sent.append(wire) or completion(), kwargs, target)
+    wire, = sent
+    assert wire["max_tokens"] == 79_376  # total - actual estimate - endpoint slack
+    assert (wire["extra_body"].get("provider") or {}).get("only") == (["mind"] if kept else None)
+    if pool_total == need:
+        assert "no reply tokens" in target["_routing_provenance"]["_drop_message"]
+
+
+@pytest.mark.parametrize("need,maximum,kept", [(200_000, 65_536, False), (200_001, 393_216, True)])
+def test_raised_flex_offer_compares_and_sends_at_the_exclusive_prompt_band(routed, isolated, monkeypatch,
+                                                                        need, maximum, kept):
+    from ouroboros import context_fit, usage_accounting as ua
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_routing import with_work_route_options
+
+    target = {**_TARGET, "api_key": "fixture", "supports_openrouter_extensions": True,
+              "processing_preference": "economy"}
+    asked = 393_216
+    context = _raised_main(target, monkeypatch, asked)
+    routed.catalog.clear()
+    for name, out, base, upper in (("economy", 65_536, (1.5, 7.5), (3.0, 15.0)),
+                                   ("standard", asked, (3.0, 15.0), (2.0, 10.0))):
+        source = _ep(name, name, 1_048_576, out=out).source
+        routed.catalog[name] = PricingSchedule((base[0], None, None, base[1]),
+            ((200_000, PricingSchedule((upper[0], None, None, upper[1]))),), source={**source, "processing": name})
+    monkeypatch.setattr(context_fit, "bounded_prompt_tokens_for_payload", lambda *_a: need)
+    sent = []
+    with ua.bind_physical_attempt_context(context), with_work_route_options({"only": ["standard"]}, route=ROUTE):
+        kwargs = LLMClient()._build_remote_kwargs(target, _tokens(300), "high", asked, "auto", None, None,
+                                                  skip_capability_fetch=True)
+        run_driver(lambda **wire: sent.append(wire) or completion(), kwargs, target)
+    wire, = sent
+    assert (wire["service_tier"], wire["max_tokens"]) == ("flex", maximum)
+    assert (wire["extra_body"].get("provider") or {}).get("only") == (["standard"] if kept else None)
+    assert target["_routing_provenance"].get("_drop_code") == (None if kept else "empty_provider_pool")
+
+
+@pytest.mark.parametrize("connection_matches", [True, False], ids=["same-revision", "replaced-revision"])
+def test_switch_route_options_compares_offers_on_the_work_tier_and_dispatch_connection(routed, monkeypatch,
+                                                                                       connection_matches):
+    from ouroboros.provider_connections import api_connection_for_model
+    from ouroboros.tools.control_route_options import apply_switch_model_route_options
+
+    saved_settings(monkeypatch, routed.root, OUROBOROS_MODEL=ROUTE,
+                   OUROBOROS_MODEL_PROCESSING_PREFERENCES={"main": "standard"})
+    maximum = 393_216
+    routed.catalog.clear()
+    for tier, out in {"standard": 131_072, "fast": 262_144, "ultrafast": maximum}.items():
+        row = _ep(tier, tier, 1_048_576, out=out)
+        row.source["processing"] = tier
+        routed.catalog[tier] = row
+    account = f"api:{api_connection_for_model(ROUTE, False)}#"
+    confirmed = account + "a" * 32
+    target = {**_TARGET, "api_key": "fixture", "dispatch_account": confirmed if connection_matches else account + "b" * 32}
+    monkeypatch.setattr("ouroboros.llm_routing.resolve_target", lambda *_a, **_k: dict(target))
+    monkeypatch.setattr("ouroboros.provider_connections.live_connection_account", lambda _model: confirmed)
+    _raised_main(target, monkeypatch, maximum)
+    ctx = _work_ctx(routed.root)
+    ctx.task_metadata["processing"] = {"source": "room", "tier": "fast"}
+
+    fast = {"only": ["fast"]}
+    receipt, err = apply_switch_model_route_options(ctx, route_options=fast, dry_run=True)
+    assert not err and receipt["effective_routing"] == fast  # Fast on this work, Standard for Main in Settings
+
+    ctx.task_metadata["processing"] = {"source": "owner", "tier": "ultrafast", "route": [ROUTE, False, ""],
+                                      "connection": confirmed}
+    standard = {"only": ["standard"]}
+    receipt, err = apply_switch_model_route_options(ctx, route_options=standard, dry_run=True)
+    if connection_matches:
+        assert receipt is None and err.startswith("⚠️ would_lower_reply_ceiling:")
+        assert "393,216" in err and "131,072" in err
+    else:
+        assert not err and receipt["effective_routing"] == standard
+
+
+@pytest.mark.parametrize(("out", "clocked", "returning"), [(200_000, False, True), (170_000, False, True),
+                         (200_000, True, True), (190_000, True, True), (262_144, True, False), (250_000, True, False)],
+                         ids=["fits", "does-not-fit", "clock-makes-it-fit", "still-too-small-with-clock",
+                              "ordinary-clock-makes-it-fit", "ordinary-still-too-small"])
+def test_mind_pool_is_compared_at_the_reply_main_can_carry(routed, isolated, monkeypatch, out, clocked, returning):
+    import datetime as dt
+
+    from ouroboros import context_fit, usage_accounting as ua
+    from ouroboros.context_measurement import estimate_context_prompt_tokens
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_routing import with_work_route_options
+    from ouroboros.request_wire_recovery import request_wire_call_scope
+    from ouroboros.send_clock import CLOCK_NOTE_PREFIX, MainSendClock, SendClockPolicy
+
+    target = {**_TARGET, "api_key": "fixture", "supports_openrouter_extensions": True}
+    maximum, work, input_tokens = 262_144, 262_144, 586_420 if clocked else 600_000
+    if not returning:
+        maximum, work, input_tokens = 393_216, None, 196_600
+    context, sent = _raised_main(target, monkeypatch, maximum), []
+    if not returning:
+        total = 524_288
+        window = dataclasses.replace(context.window_record, total=dataclasses.replace(context.window_record.total, tokens=total))
+        context = dataclasses.replace(context, capacity_total_tokens=total, window_record=window)
+    for name, cap in (("sufficient", out), ("owner", maximum)):
+        routed.catalog[name] = _ep(name, name, 1_048_576, out=cap)
+    messages = _tokens(300)
+    pre_clock = estimate_context_prompt_tokens(messages)
+
+    def measure(payload, _fallback):
+        return input_tokens + estimate_context_prompt_tokens(payload["messages"], payload.get("tools")) - pre_clock
+
+    monkeypatch.setattr(context_fit, "bounded_prompt_tokens_for_payload", measure)
+    when = dt.datetime(2026, 12, 15, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr("ouroboros.send_clock._now", lambda: when)
+
+    def admitted(_request):
+        return True
+
+    admitted.start_room = lambda: work
+    with MainSendClock(SendClockPolicy() if clocked else None).bound() as clock, \
+            ua.bind_physical_attempt_context(context, candidate_predicate=admitted), request_wire_call_scope(), \
+            with_work_route_options({"only": ["sufficient"]}, route=ROUTE, by="mind"):
+        kwargs = LLMClient()._build_remote_kwargs(target, messages, "high", maximum, "auto", None, None,
+                                                  skip_capability_fetch=True)
+        run_driver(lambda **wire: sent.append(wire) or completion(), kwargs, target)
+    wire, = sent
+    reserved = work if returning else 65_536  # ordinary slack is W/8, returning Max preserves its work reserve
+    actual = context.window_record.total.tokens - measure(wire, 0) - reserved
+    assert actual == wire["max_tokens"]
+    if clocked:
+        assert clock.notes == [wire["messages"][-1]["content"]]
+        assert clock.notes[0].startswith(CLOCK_NOTE_PREFIX + "2026-12-15T00:00:00Z")
+        assert actual <= (200_000 if returning else 262_144) < context.window_record.total.tokens - input_tokens - reserved
+    else:
+        assert clock.notes == [] and wire["messages"] == messages and actual == 186_432
+    kept = out >= actual
+    assert (wire["extra_body"].get("provider") or {}).get("only") == (["sufficient"] if kept else None)
+    assert target["_routing_provenance"].get("_drop_code") == (None if kept else "pool_window_too_small")
 
 
 def test_a_send_keeps_its_own_routing_record_through_the_reads_planned_inside_it(routed, isolated):

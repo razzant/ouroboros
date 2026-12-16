@@ -389,7 +389,11 @@ def test_the_check_lives_in_the_restart_teardown_and_the_handoff_performer_is_un
     the bridge goes down, only for a requested restart; ``_perform_supervisor_restart`` keeps its
     handoff unchanged (an on-pin daemon is never consulted there)."""
     import server
+    from ouroboros.delegate_recovery import active_restart_transaction
+    from supervisor import queue, workers, workspace_preparation
+    from tests._workspace_git import restart_checkout
 
+    repo = restart_checkout(tmp_path, monkeypatch)
     source = inspect.getsource(server.lifespan)
     kill = source.index("kill_workers(\n                force=True,\n                terminal_status=cleanup_status")
     check = source.index("_stop_owned_daemon_for_new_pin()")
@@ -401,23 +405,39 @@ def test_the_check_lives_in_the_restart_teardown_and_the_handoff_performer_is_un
 
     planned.serving("3.10.0", "a" * 40)
     monkeypatch.setattr(owned, "read_owned_gateway", lambda: pytest.fail("the performer never reads the daemon"))
-    worker_calls = []
+    pending, running, worker_calls, publications, exits = [], {}, [], [], []
+    monkeypatch.setattr(queue, "DURABLE_ADMISSIONS", {})
+    monkeypatch.setattr(queue, "_SETTLE_UNTIL", [0.0])
+    for module in (queue, workers):
+        monkeypatch.setattr(module, "PENDING", pending)
+        monkeypatch.setattr(module, "RUNNING", running)
+    monkeypatch.setattr(workers, "direct_chat_turns", lambda: [])
+    monkeypatch.setattr(workspace_preparation, "pause_admission", lambda: None)
+    monkeypatch.setattr(queue, "publish_queue_snapshot", lambda **kwargs: publications.append(kwargs) or True)
     state = {"owner_chat_id": 0}
     ctx = SimpleNamespace(
         load_state=lambda: dict(state), save_state=lambda updated: state.update(updated),
         safe_restart=lambda **_kwargs: (True, "ok"),
         kill_workers=lambda **kwargs: worker_calls.append(kwargs),
-        persist_queue_snapshot=lambda **_kwargs: None, DRIVE_ROOT=tmp_path, REPO_DIR=tmp_path, RUNNING={},
+        update_state=lambda edit: edit(state), DRIVE_ROOT=tmp_path, REPO_DIR=repo, RUNNING=running, PENDING=pending,
     )
-    def preserve_delegated(root, running, restart_transaction_id="", additional_task_ids=None):
+    def preserve_delegated(root, running, *, restart_transaction_id="", additional_task_ids=None,
+                           reserve_only=False):
         assert not additional_task_ids  # This fixture has no native owner-wait participants.
+        assert reserve_only is True
         return {"sleeping-parent"}
 
     monkeypatch.setattr("ouroboros.delegate_recovery.prepare_planned_restart_handoffs", preserve_delegated)
-    monkeypatch.setattr(server, "_request_restart_exit", lambda: None)
+    monkeypatch.setattr(server, "_planned_delegate_restart_transaction_id", "")
+    monkeypatch.setattr(server, "_request_restart_exit", lambda: exits.append(len(publications)))
     server._perform_supervisor_restart(ctx)
     assert worker_calls[0]["preserve_running_task_ids"] == {"sleeping-parent"}
     assert worker_calls[0]["preserve_pending"] is True
+    assert publications == [{"reason": "pre_restart_exit"}] and exits == [1]
+    transaction = active_restart_transaction(tmp_path)
+    assert transaction["transaction_id"] == server._planned_delegate_restart_transaction_id
+    assert transaction["status"] == "prepared" and transaction["task_ids"] == ["sleeping-parent"]
+    assert state["session_id"]
     assert planned.calls == []
 
 

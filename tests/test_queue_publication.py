@@ -174,6 +174,47 @@ def test_failed_publish_never_refreshes_liveness_and_retries(published, monkeypa
     assert task_status.task_has_live_queue_ownership(root, "missing") is False
 
 
+@pytest.mark.parametrize("format", ["legacy", "later_compatible", "later_lanes", "later_stop"])
+def test_live_ownership_needs_a_readable_queue_even_with_a_fresh_certificate(published, format):
+    root, now = published
+    body = {"generation": "same", "pending": [], "running": []}
+    if format == "later_lanes":
+        body = {"generation": "same", "_schema_version": 9, "rows": [{"id": "unread"}]}
+    elif format == "later_stop":
+        body.update(work_stop_format=3)
+    elif format == "later_compatible":
+        body.update(_schema_version=9, work_stop_format=1)
+    atomic_write_json(root / "state/queue_snapshot.json", body)
+    atomic_write_json(root / "state/queue.alive", {
+        "generation": "same", "ts": datetime.fromtimestamp(now[0], timezone.utc).isoformat()})
+    uncertain = format in {"later_lanes", "later_stop"}
+    assert task_status.task_has_live_queue_ownership(root, "missing") is uncertain
+    assert task_status.queue_snapshot_observation(queue_observation.load_queue_document(root))["fresh"] is not uncertain
+
+
+def test_passive_queue_read_uses_confirmed_absence_not_a_failing_stat(tmp_path, monkeypatch):
+    path = tmp_path / "state/queue_snapshot.json"
+    assert queue_observation.load_queue_document(tmp_path) == {"_snapshot_missing": True}
+    atomic_write_json(path, {"pending": [], "running": []})
+    read_text, stat = Path.read_text, Path.stat
+
+    def stale_read(candidate, *args, **kw):
+        if candidate == path:
+            raise FileNotFoundError("the open missed a file that is still there")
+        return read_text(candidate, *args, **kw)
+
+    monkeypatch.setattr(Path, "read_text", stale_read)
+    assert queue_observation.load_queue_document(tmp_path) == {"_snapshot_invalid": True}
+
+    def refused_stat(candidate, *args, **kw):
+        if candidate == path:
+            raise PermissionError("metadata temporarily inaccessible")
+        return stat(candidate, *args, **kw)
+
+    monkeypatch.setattr(Path, "stat", refused_stat)
+    assert queue_observation.load_queue_document(tmp_path) == {"_snapshot_invalid": True}
+
+
 @pytest.mark.parametrize("busy_attempts", [0, 1, 3])
 def test_stamp_revocation_retries_before_writing_documents(published, monkeypatch, busy_attempts):
     root, _now = published

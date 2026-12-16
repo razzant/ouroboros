@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -26,6 +27,8 @@ WORDS = "  The comparison is ready.\n"
 NOTE = {"text": WORDS, "author": {"kind": "agent", "label": "Codex (0a1b2c3d)"}}
 AUTHOR = {"author": recorded_author("Codex (0a1b2c3d)"), "row_address": "row:1@2026-12-11T00:00:00+00:00#0123456789ab"}
 BOUND = {"kind": "telegram", "conversation_id": "-10042", "bot_id": "77"}
+LINEAGE = {tid: {"delegation_role": "subagent", "parent_task_id": turn, "root_task_id": turn}
+           for tid, turn in (("note-helper", "note-turn"), ("plain-helper", "plain-turn"))}
 
 
 @pytest.fixture
@@ -322,6 +325,224 @@ def test_a_finished_helpers_card_follows_its_root_turn_running_or_parked_in_the_
         assert bool(speaking.published) is (root == "plain-turn"), (root, speaking.published)
 
 
+def _activity(tid, after):
+    """A typed delegated-activity record of ``tid``'s run, its seqs ``after`` to ``after + 2``: one message."""
+    return {"v": 1, "task_id": tid, "run_id": "run-1", "after_seq": after, "through_seq": after + 2, "gaps": [],
+            "source": {"kind": "run_events", "read_through": after + 2},
+            "parts": [{"kind": "message", "text": "Comparing."}]}
+
+
+def _saved(host, lineage):
+    """The records the host saves while each turn runs: who opened it (``admission_author``), a helper's lineage."""
+    for tid, facts in {"plain-turn": {"metadata": {"origin_suppressed": True}},
+                       "note-turn": {"admission_author": AUTHOR}, **lineage}.items():
+        write_task_result(host.root, tid, "running", chat_id=host.room, **facts)
+
+
+def _ends(host, *task_ids):
+    """These turns end (a completion, a deadline, a Stop): they leave the queue and their saved records settle, the
+    terminal write merged over what each record already kept."""
+    from supervisor import queue
+
+    for tid in task_ids:
+        queue.RUNNING.pop(tid, None)
+        write_task_result(host.root, tid, "cancelled", result="Stopped.")
+
+
+@pytest.mark.parametrize("ended", ["queued", "out_of_order"])
+@pytest.mark.parametrize("root", ["note-turn", "plain-turn"])
+def test_a_helpers_binding_retry_preserves_order_and_audience_after_stop(speaking, monkeypatch, root, ended):
+    """A Stop can remove live rows before a retry. Delegated activity reads exact saved origin; an already queued
+    ordinary progress line keeps the program opener's local-only stamp."""
+    from ouroboros import server_liveness, store, store_bindings
+    from ouroboros.agent import OuroborosAgent
+    from supervisor import events, events_chat_delivery, log_addressing, queue, workers
+    from supervisor.event_observation import ObservedEventQueue
+
+    helper, other = ("note-helper", "plain-helper") if root == "note-turn" else ("plain-helper", "note-helper")
+    queue.RUNNING.setdefault("plain-helper", {"task": {"id": "plain-helper", "chat_id": speaking.room,
+                                                       **LINEAGE["plain-helper"]}})
+    _saved(speaking, LINEAGE)
+    bus = ObservedEventQueue()
+    monkeypatch.setattr(workers, "get_event_q", lambda *_a, **_k: bus)
+    monkeypatch.setattr(events_chat_delivery, "_bound_project_chat_id", lambda *_: 0)
+    monkeypatch.setattr(server_liveness, "SUPERVISOR_EVENT_BATCH_MAX_SEC", 10)
+    monkeypatch.setattr(log_addressing, "_TASK_ENDPOINTS", {})
+    monkeypatch.setitem(events.EVENT_HANDLERS, "task_done", lambda evt, _ctx: _ends(speaking, evt["task_id"]))
+    for tid, after in ((helper, 0), (helper, 2), (other, 0)):
+        bus.put({"type": "send_message", "chat_id": speaking.room, "task_id": tid, "text": "Comparing.",
+                 "is_progress": True, "role": "system", "system_type": "host_progress",
+                 "progress_meta": {"delegated_activity": _activity(tid, after), "narration": False, **LINEAGE[tid]}})
+    for tid in ("note-turn", "plain-turn"):
+        sender = log_addressing.task_event_queue(bus, queue.RUNNING[tid]["task"])
+        agent = SimpleNamespace(_event_queue=sender, _current_task_id=tid, _current_chat_id=speaking.room,
+                                _subagent_progress_meta=lambda _event: {})
+        assert OuroborosAgent._emit_progress(agent, f"🔍 Searching: {tid}")
+        if ended == "queued":
+            OuroborosAgent._emit_typing_start(agent)
+    for tid in (helper, root) if ended == "queued" else ():
+        bus.put({"type": "task_done", "task_id": tid})
+    real, waits = store_bindings._current, []
+
+    def current(*args, **kwargs):
+        waits.append(store.bounded_wait(1))
+        if len(waits) == 1:
+            raise store.StoreBusy("database is locked", reason="contention")
+        if ended == "out_of_order":
+            assert not speaking.frames and not speaking.published, "retry precedes every delivery effect"
+            _ends(speaking, helper, "note-turn", "plain-turn")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store_bindings, "_current", current)
+    ctx = SimpleNamespace(DRIVE_ROOT=speaking.root, RUNNING=queue.RUNNING, bridge=speaking.bridge,
+                          send_with_budget=message_bus.send_with_budget,
+                          append_jsonl=lambda *_a, **_k: pytest.fail("delivery raised"))
+    speaking.frames.clear()
+    speaking.published.clear()
+    server_liveness.drain_worker_events(bus, ctx, [time.monotonic(), {}, time.thread_time(), None],
+                                        on_restart=lambda *_: pytest.fail("no restart here"))
+    assert bus.qsize() == 0 and waits == [0, 0.25] and not {helper, root} & set(queue.RUNNING)
+    assert [frame["delegated_activity"]["task_id"] for frame in speaking.frames if frame.get("delegated_activity")] == [
+        helper, helper, other], "each shown in the app once, in order"
+    ordinary = [(f["task_id"], f["role"], f["system_type"], f["chat_id"]) for f in speaking.frames
+                if "Searching:" in f.get("content", "")]
+    assert ordinary == [(tid, "system", "host_progress", speaking.room) for tid in ("note-turn", "plain-turn")]
+    typing = ended == "queued"
+    assert [f["activity_id"] for f in speaking.frames if f["type"] == "typing"] == (
+        ["note-turn", "plain-turn"] if typing else [])
+    shown = [(topic, event.get("task_id") or event.get("activity_id")) for topic, event in speaking.published]
+    assert shown == [(event_bus.CHAT_OUTBOUND, "plain-helper")] * (1 if root == "note-turn" else 2) + [
+        (event_bus.CHAT_OUTBOUND, "plain-turn")] + ([(event_bus.CHAT_TYPING, "plain-turn")] if typing else [])
+    assert all(event["transport"] == BOUND for _, event in speaking.published)
+
+
+@pytest.mark.parametrize("source", ["body", "worker"])
+@pytest.mark.parametrize("first", ["its_own", "another_trees"])
+def test_a_helpers_frames_from_the_body_or_its_worker_keep_their_audience_after_stop(speaking, monkeypatch, first, source):
+    """Both producers and a retained replay go through the strict late-audience seam, in order."""
+    from functools import partial
+
+    from ouroboros import delegate_feed, delegate_progress, server_liveness
+    from ouroboros.agent import OuroborosAgent
+    from ouroboros.subagent_messages import subagent_message_meta
+    from supervisor import events_chat_delivery, log_addressing, queue, workers
+    from supervisor.event_observation import ObservedEventQueue
+
+    queue.RUNNING["plain-helper"] = {"task": {"id": "plain-helper", "chat_id": speaking.room,
+                                              **LINEAGE["plain-helper"]}}
+    _saved(speaking, LINEAGE)
+    bus = ObservedEventQueue()
+    monkeypatch.setattr(workers, "get_event_q", lambda *_a, **_k: bus)
+    monkeypatch.setattr(delegate_feed, "_bus", lambda: bus)
+    monkeypatch.setattr(events_chat_delivery, "_bound_project_chat_id", lambda *_: 0)
+    monkeypatch.setattr(log_addressing, "_TASK_ENDPOINTS", {})
+
+    def worker(tid):
+        """The helper's progress channel as its worker binds it, on its task endpoint over the bus."""
+        row = queue.RUNNING[tid]["task"]
+        agent = SimpleNamespace(_last_progress_ts=None, _event_queue=log_addressing.task_event_queue(bus, row),
+                                _current_chat_id=speaking.room, _current_task_id=tid,
+                                tools=SimpleNamespace(_ctx=SimpleNamespace()))
+        agent._emit_progress = partial(OuroborosAgent._emit_progress, agent)
+        return OuroborosAgent._bind_task_progress(agent, tid, speaking.room,
+                                                  subagent_message_meta(row, task_id=tid, event="progress"), 0)
+
+    targets = delegate_feed.live_tasks(list(LINEAGE))
+    channels = {tid: delegate_feed.publisher(tid, target) if source == "body" else worker(tid)
+                for tid, target in targets.items()}
+    replays = {tid: worker(tid) for tid in LINEAGE}  # bound while their turns live, used once those have ended
+    order = ([("note-helper", 0), ("note-helper", 2), ("plain-helper", 0)] if first == "its_own"
+             else [("plain-helper", 0), ("note-helper", 0), ("note-helper", 2)])
+    for tid, after in order:
+        channels[tid]("Comparing.", delegated_activity=_activity(tid, after))
+    _ends(speaking, *LINEAGE, "note-turn", "plain-turn")
+    for tid, replay in replays.items():
+        assert delegate_progress._hand_over(SimpleNamespace(emit_progress_fn=replay),
+                                            [(_activity(tid, 4), lambda: None)], "retained")
+    ctx = SimpleNamespace(DRIVE_ROOT=speaking.root, RUNNING=queue.RUNNING, send_with_budget=message_bus.send_with_budget,
+                          append_jsonl=lambda *_a, **_k: pytest.fail("delivery raised"))
+    speaking.published.clear()
+    server_liveness.drain_worker_events(bus, ctx, [time.monotonic(), {}, time.thread_time(), None],
+                                        on_restart=lambda *_: pytest.fail("no restart here"))
+    assert bus.qsize() == 0
+    shown = [(frame["delegated_activity"]["task_id"], frame["delegated_activity"]["after_seq"])
+             for frame in speaking.frames if frame.get("delegated_activity")]
+    assert shown == [*order, ("note-helper", 4), ("plain-helper", 4)], "each shown in the app once, in order"
+    assert [event["task_id"] for topic, event in speaking.published if topic == event_bus.CHAT_OUTBOUND] == [
+        "plain-helper", "plain-helper"]
+    assert not [event for _topic, event in speaking.published
+                if {event.get("task_id"), event.get("activity_id")} & {"note-helper", "note-turn"}]
+
+
+@pytest.mark.parametrize("record", ["saved", "missing", "busy", "another_root", "incomplete"])
+def test_a_late_typed_frame_reaches_the_connector_only_from_my_humans_saved_turn(speaking, monkeypatch, record):
+    """Read exact saved lineage, not the frame's root hint. Missing, incomplete, busy and program stay in the app."""
+    from ouroboros import store, task_results
+    from supervisor import queue
+
+    tid = "note-helper" if record == "another_root" else "plain-helper"
+    if record in ("missing", "incomplete"):
+        for ended in ("note-helper", "note-turn", "plain-turn"):
+            queue.RUNNING.pop(ended)
+        if record == "incomplete":
+            write_task_result(speaking.root, "plain-turn", "cancelled", chat_id=speaking.room, result="Stopped.")
+            write_task_result(speaking.root, tid, "cancelled", chat_id=speaking.room, **LINEAGE[tid])
+    else:
+        _saved(speaking, LINEAGE)
+        _ends(speaking, *LINEAGE, "note-turn", "plain-turn")
+        settled = {turn: task_results.load_task_result(speaking.root, turn, strict=True)
+                   for turn in ("note-turn", "plain-turn", tid)}
+        assert [(settled[turn]["status"], settled[turn].get("admission_author")) for turn in ("note-turn", "plain-turn")
+                ] == [("cancelled", AUTHOR), ("cancelled", None)], "each terminal write merged over who opened it"
+        assert settled[tid]["root_task_id"] == LINEAGE[tid]["root_task_id"]
+    if record == "busy":
+        def busy(*_a, **_k):
+            raise store.StoreBusy("database is locked", reason="contention")
+
+        monkeypatch.setattr(task_results, "read_document", busy)
+    speaking.published.clear()
+    message_bus.send_with_budget(
+        speaking.room, "Comparing.", is_progress=True, task_id=tid, role="system", system_type="host_progress",
+        progress_meta={"delegated_activity": _activity(tid, 0), "narration": False, **LINEAGE["plain-helper"]})
+    assert [frame["task_id"] for frame in speaking.frames if frame.get("delegated_activity")] == [tid]
+    assert [topic for topic, _ in speaking.published] == ([event_bus.CHAT_OUTBOUND] if record == "saved" else [])
+
+
+def test_live_progress_and_typing_need_no_saved_turn_read(speaking, monkeypatch):
+    from ouroboros import task_results, task_status
+
+    def unexpected(*_a, **_kw):
+        pytest.fail("live progress should not read a saved task body")
+
+    monkeypatch.setattr(task_results, "load_task_result", unexpected)
+    monkeypatch.setattr(task_status, "load_effective_task_result", unexpected)
+    for tid in ("plain-turn", "note-helper"):
+        message_bus.send_with_budget(speaking.room, "Reading.", is_progress=True, task_id=tid, role="system")
+        speaking.bridge.send_chat_action(speaking.room, "typing", activity_id=tid)
+    assert [(topic, e.get("task_id") or e.get("activity_id")) for topic, e in speaking.published] == [
+        (event_bus.CHAT_OUTBOUND, "plain-turn"), (event_bus.CHAT_TYPING, "plain-turn")]
+
+
+def test_skill_lifecycle_synthetic_card_is_not_a_delegated_turn(speaking, monkeypatch):
+    from ouroboros import skill_lifecycle_queue as lifecycle
+    from supervisor import worker_chat_lane
+
+    monkeypatch.setattr(worker_chat_lane, "_WORKER_BUS", None)
+    for key, value in (("_events", lifecycle._events.copy()), ("_dedupe_jobs", {}), ("_lock", None), ("_active", None)):
+        monkeypatch.setattr(lifecycle, key, value)
+
+    async def review():
+        return "reviewed"
+
+    assert asyncio.run(lifecycle.run_lifecycle_job(kind="review", target="weather", chat_id=speaking.room,
+                                                    runner=review)) == "reviewed"
+    cards = [event for topic, event in speaking.published
+             if topic == event_bus.CHAT_OUTBOUND and event.get("system_type") == "skill_lifecycle"]
+    assert cards and cards[-1]["lifecycle"]["status"] == "succeeded"
+    assert all(event["task_id"].startswith("skill_lifecycle_review_weather_") and event["transport"] == BOUND
+               for event in cards)
+
+
 def test_settling_a_turn_preserves_who_opened_it_for_late_quiz_updates(speaking):
     from supervisor import queue
 
@@ -458,6 +679,7 @@ def _torn_after_the_object(monkeypatch, mailbox_name):
     def append(path, entry, **kw):
         if path.name != mailbox_name:
             return real(path, entry, **kw)
+        path.parent.mkdir(parents=True, exist_ok=True)  # append_jsonl owns the first write's directory
         torn = path.exists() and path.stat().st_size and not path.read_bytes().endswith(b"\n")
         with path.open("ab") as handle:
             handle.write((b"\n" if torn else b"") + machine_json(entry).encode("utf-8"))

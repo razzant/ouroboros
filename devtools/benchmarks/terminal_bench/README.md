@@ -385,6 +385,8 @@ Hard-won facts (verified against harbor 0.18.0 + leaderboard CI source):
 - **Every REWARDED trial MUST have a trajectory** (ATIF, schema `ATIF-v1.7`):
   The converter reads narration and answers from `ouroboros-data/state/dialog.sqlite`
   in read-only mode, addressed to the run's task/tree when the summary names it.
+  It reads a store at version 2 only: one at 3 or 4 (shared threads, packed or
+  unpacked progress rows) is refused.
   Old JSONL-only trials need an explicit `dialogue_import.run_dialogue_import(data_dir)`
   in an Ouroboros environment before conversion. Pending, failed or invalid import
   ranges refuse conversion; an incomplete history is never certified as a trajectory.
@@ -410,7 +412,14 @@ Hard-won facts (verified against harbor 0.18.0 + leaderboard CI source):
   `config.json`/`lock.json`/`result.json` under the job dir (verbatim when the
   NAME does not look sensitive, otherwise as a partial `abcd****xyz` form), and
   they are in no `--secrets-from` source. An unsweepable value aborts the scrub
-  instead of yielding a maybe-scrubbed tree.
+  instead of yielding a maybe-scrubbed tree. For `dialog.sqlite`, the scrubber
+  checks a private copy with its journals (scratch: one store's database, WAL
+  and journal at a time) and never writes the database or its sidecars. It
+  refuses versions other than 2 and 3, a dialogue body that is not text, a store
+  `ouroboros.dialogue_unpack` rewrote (its free space and journals may still hold
+  compressed rows) and unreadable members; omit such a store's raw files. It
+  vouches for what the copy reports, not for compressed residue another writer
+  left in free space or journals.
 - Auth is GitHub-OAuth on Harbor Hub; headless options: `HARBOR_API_KEY`
   env (API key from the Hub UI, cleanest for servers) or
   `harbor auth login --no-browser` + `--callback-url`.

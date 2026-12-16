@@ -120,12 +120,11 @@ def _retain_received_answer(content, limit_ctx, tools, repair_step=None, *, chos
     return retained and getattr(tools._ctx, "_delivery_candidate", None) is not None
 
 
-def _first_display(content, limit_ctx, tools, emit_progress, *, chosen=False, step=None, author=None):
+def _first_display(content, limit_ctx, tools, emit_progress, *, chosen=False, author=None):
     """New visible words as first shown (#4927): their optional diagram repair is bought only once they are kept and
-    saved (``_retain_received_answer``; ``chosen``: a finish answer its consumer selected; ``step``: the call that
-    wrote them when not this one, a chosen draft's), else they go as written. Words an earlier call wrote (``author``:
-    its recorded send, ``mermaid_repair.authoring_route``; {} unknown) are checked as any, with the same controls, and
-    repaired only on that send as it went, never on this call's.
+    saved (``_retain_received_answer``; ``chosen``: a finish answer its consumer selected), else they go as written.
+    An answer with a recorded author (``mermaid_repair.authoring_route``) can be repaired only on that send as it
+    went. An earlier selection without that proof (``author={}``) is checked without guessing a send or replay row.
     A control or refusal met meanwhile takes its own rail with the answer kept as the repair's row left it; the answer
     is kept first, saved naming that row (``mermaid_repair.pending_locator``), so a row that cannot be read then never
     loses it nor displaces what was met first: its resume reads the row (a returned Pause at once, an error the loop's
@@ -135,10 +134,11 @@ def _first_display(content, limit_ctx, tools, emit_progress, *, chosen=False, st
     go on (``kept``: the candidate already holds these words, with the evidence binding of their receipt; None: they
     stay unspoken, unchecked), or ``(False, result, False)``: that rail's result (None: the next round asks)."""
     from ouroboros.delivery_facts import answer_quiet, noted, show_repaired, show_replaced_answer, unposted_record
-    from ouroboros.mermaid_repair import authoring_step, delivered_text
+    from ouroboros.mermaid_repair import authoring_step, delivered_text, written_by
     if answer_quiet(tools, explicit=chosen):
         return True, content, None  # words that stay unspoken: no diagram work at all
-    ctx, step, kept = tools._ctx, authoring_step(tools._ctx) if step is None else step, []
+    ctx, kept = tools._ctx, []
+    step = authoring_step(ctx) if author is None else author["step"] if written_by(author) else None
     prior = getattr(ctx, "_delivery_candidate", None)
     was_noted = noted(prior)
 
@@ -158,7 +158,7 @@ def _first_display(content, limit_ctx, tools, emit_progress, *, chosen=False, st
 
         def show():  # these words as that row left them; unreadable: the store's error
             show_repaired(tools, limit_ctx.llm_trace, delivered_text(ctx, content, field="answer", step=step,
-                                                                      replay=True))
+                                                                      replay=True, author=author))
         unread = False
         if retained:
             limit_ctx.resume_candidate = True  # its control's park resumes it as the kept candidate
@@ -297,12 +297,11 @@ def _finalize_loop_candidate(content, limit_ctx, tools, emit_progress, *, after_
             return None
         content = ctx._delivery_candidate.full_text
         chosen, shown = ctx._completion_selected, content if offer_checked(ctx, ctx._delivery_candidate) else None
-        drafted = chosen.get("_drafted_by")  # earlier words: checked as any, repaired on their writer's send alone
+        author = chosen.get("_drafted_by", chosen.get("_answer_route"))
         if (not resume_candidate and chosen.get("action") == "finish" and not chosen.get("wake_silent")
                 and shown is None):  # words a finish chose that this offering never showed checked: new ones (a
             # literal, a reply_later's prose), an offered draft, words kept unspoken; its own checked offer goes again
-            go_on, content, picked = _first_display(content, limit_ctx, tools, emit_progress, chosen=True,
-                                                    step=(drafted or {}).get("step") or None, author=drafted)
+            go_on, content, picked = _first_display(content, limit_ctx, tools, emit_progress, chosen=True, author=author)
             if not go_on:
                 return content
             shown = None if picked is None else content
@@ -360,7 +359,7 @@ def _dispatch_tool_batch(limit: _RoundLimitContext, tools: ToolRegistry, tool_ca
         handle_tool_calls(
             tool_calls, tools, limit.drive_logs, limit.task_id, executor,
             limit.messages, limit.llm_trace, limit.emit_progress, tool_schemas=limit.tool_schemas,
-            fit_candidate=functools.partial(_measure_tool_result_batch, tools._ctx,
+            fit_candidate=functools.partial(_measure_tool_result_batch, tools._ctx, next_send=limit, trial_money={},
                 round_id=f"{limit.accumulated_usage.setdefault('execution_id', new_execution_id())}:round:{limit.round_idx}"),
             **({"ended_by": ended_by} if ended_by is not None else {}))  # an ordinary batch's call stays as it was
     except ModelWaitInterrupted as error:
@@ -495,8 +494,12 @@ def _provider_unavailable_result(
         usage.pop(ROUND_REFUSALS_KEY, None)  # the round ended: its record of content refusals goes with it
         return text, usage, trace
 
+    from ouroboros.failure_classification import PRIMARY_ACCESS_WAIT_REASONS
+
     no_call, wall = provider_no_call_source(ctx.accumulated_usage, is_deadline_exhausted,
                                            compare_output_limit=not is_deadline_exhausted)
+    if not no_call and kind in PRIMARY_ACCESS_WAIT_REASONS and getattr(getattr(ctx.tools, "_ctx", None), "route_wait_on_primary", False):
+        no_call = "same_route_refusal_no_resend"  # keeping the primary does not grant a recap of its failed request
     quota_terminal = (no_call == "resource_refusal_no_resend"
                       and ctx.accumulated_usage["resource_refusal"].get("transport_reason") == "quota"
                       and not (is_transport_wait and not record or is_deadline_exhausted or control_reason))
@@ -711,12 +714,56 @@ def _record_transcript_prefix(ctx, messages, round_idx, accumulated_usage,
     count_history_change(accumulated_usage, fact, drive_root=canonical_data_root(ctx), task_id=task_id)
 
 
-def _measure_tool_result_batch(ctx, messages, schemas, *, round_id):
-    """Measure on the adopted route, including a same-round fallback or rebind."""
-    return _measure_main_context_view(
-        getattr(ctx, "context_fit_plan", None), messages, schemas,
-        getattr(ctx, "active_context_mode", "max"),
+def _measure_tool_result_batch(ctx, messages, schemas, *, round_id, next_send=None, trial_money=None):
+    """Measure on the adopted route, including a same-round fallback or rebind. For Main's own batch (``next_send``:
+    its round) ``send_tail`` prices, when asked, the rows that round's next send adds after ``messages``; not on
+    GigaChat, whose adapter re-encodes each result's text (``llm_gigachat._gigachat_function_result``) where this
+    canonical count does not follow it."""
+    plan = getattr(ctx, "context_fit_plan", None)
+    fit = _measure_main_context_view(
+        plan, messages, schemas, getattr(ctx, "active_context_mode", "max"),
         getattr(ctx, "active_effort", "medium"), round_id, usage=getattr(ctx, "_accumulated_usage", None))
+    if next_send is not None and getattr(plan, "provider", "") != "gigachat":
+        fit["send_tail"] = functools.partial(_next_send_tail, next_send, messages, fit["estimated_input_tokens"], trial_money)
+    return fit
+
+
+def _next_send_tail(limit: _RoundLimitContext, messages: list, measured: int, trial_money=None,
+                    pending_calls: int = 0) -> Optional[tuple[int, float]]:
+    """Tokens the next round's send adds after ``messages`` (``measured`` here): their seal and that round's facts row
+    from its one producer, measured as that round measures (``loop_round_limits._measure_trial_candidate``), and the
+    clock line the send stamps. An anchor already includes that line in its accepted input; without one the send
+    prices the entire stamped candidate at its density. None when these rows cannot be priced: unknown is not zero.
+    Return the increment and the density used to price the batch beside it. The final send check still decides."""
+    import math
+    from types import SimpleNamespace
+
+    from ouroboros.loop_round_limits import _measure_trial_candidate
+    from ouroboros.send_clock import pending_clock_row_tokens
+
+    try:
+        slot = limit.tools._ctx
+        plan = getattr(slot, "context_fit_plan", None)
+        if plan is None:
+            return None
+        trial = SimpleNamespace(**{**vars(limit), "context_fit_plan": plan, "active_model": getattr(plan, "model", ""),
+                                   "active_context_mode": getattr(slot, "active_context_mode", "max"),
+                                   "round_idx": limit.round_idx + 1, "refused_density": None,
+                                   "fallback_trial": None, "unsent_max": None, "_pending_trace_calls": pending_calls,
+                                   "_batch_money_usage": trial_money if trial_money is not None else {}})
+        sent = _measure_trial_candidate(trial, messages)
+        if sent is None:
+            return None
+        cost = sent.measurement
+        if cost.reprojection_anchor is not None:
+            added = cost.estimated_input_tokens - measured
+        else:
+            clock = pending_clock_row_tokens(getattr(slot, "task_metadata", None), task_type=limit.task_type)
+            added = math.ceil((cost.raw_input_tokens + clock) * cost.measurement_density) - measured
+    except Exception:  # an unpriced send grows no page; the batch is delivered all the same
+        log.debug("the next send's rows are not priced for this batch", exc_info=True)
+        return None
+    return added, cost.measurement_density
 
 
 def _reset_turn_state(ctx: Any) -> None:
@@ -791,6 +838,11 @@ def _resume_continuation(tools: Any, carriers: tuple, messages: list, trace: dic
         revalidate_restored(tools._ctx, messages)  # before any send: held-note source rows no accepted request carried
         if saved or saved_pause or saved_working:  # a transcript saved before its opening's Reply source rode in it
             append_opening_reply(messages, tools._ctx)
+            for name in ("_completion_request", "_completion_selected"):
+                request = getattr(tools._ctx, name, None)
+                if isinstance(request, dict) and "answer" in request and not request.get("_answer_route"):
+                    # A recovered legacy literal is not this process's fresh emission.
+                    setattr(tools._ctx, name, {**request, "_answer_route": {}})
         from ouroboros.subagent_bootstrap import append_startup_receipt
         append_startup_receipt(tools._ctx, messages, getattr(tools._ctx, "_configured_startup_wake", ""), seen)
         from ouroboros.headless import reopen_capture_at_entry  # entered: an earlier capture becomes history
@@ -837,6 +889,14 @@ def _note_low_start(ctx: Any, plan: Any, mode: str, task_id: str, event_queue: A
                 event_queue=event_queue) != ENQUEUE_UNAVAILABLE)
     except Exception:
         log.warning("The Low-start line of task %s was not queued", task_id, exc_info=True)
+
+
+def _transport_wait_after_yield(episode: Any, error: Any, ctx: _RoundLimitContext) -> Any:
+    """A binding move ends only the released continuation, not an unknown operation's custody."""
+    if episode is not None and episode is getattr(error, "released_continuation_episode", None):
+        _end_episode_budget(episode, ctx.drive_logs, ctx.task_id, ctx.active_model, detail="continuation_route_moved")
+        return None  # Its old route cannot own the next probe or repeat.
+    return episode
 
 
 @avoid_profiles_scoped
@@ -1020,7 +1080,7 @@ def run_llm_loop(
                         event_queue=event_queue, accumulated_usage=accumulated_usage, task_type=task_type,
                         active_use_local=active_use_local, active_context_mode=active_context_mode,
                         drive_root=drive_root, emit_progress=emit_progress)
-                    stamp_transport_wait_redial_flags(accumulated_usage, transport_wait, PRIMARY_REFUSAL_KINDS)
+                    model_call.transport_continuation = stamp_transport_wait_redial_flags(accumulated_usage, transport_wait, PRIMARY_REFUSAL_KINDS)
                     with round_window(ctx), receiver_abandonable(), working_checkpoint.model_call_scope(limit_ctx):
                         msg, cost, active_context_mode = _call_round_model(model_call)
                     active_model, active_use_local = model_call.active_model, model_call.active_use_local
@@ -1050,7 +1110,7 @@ def run_llm_loop(
                 if model_call is not None:  # the redial starts from what the yielded call applied (wait card, view, low)
                     active_model, active_use_local = model_call.active_model, model_call.active_use_local
                     context_fit_plan, active_context_mode = model_call.context_fit_plan, model_call.active_context_mode
-                free_redial = True
+                transport_wait, free_redial = _transport_wait_after_yield(transport_wait, error, limit_ctx), True
                 continue
             # A wait-card switch can change the route within this very call.
             # Delivery/finalization in the same round must use that applied route.

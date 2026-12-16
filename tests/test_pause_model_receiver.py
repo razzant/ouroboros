@@ -80,8 +80,14 @@ def _until(predicate, timeout=5.0):
 
 
 def test_pause_abandons_the_sent_wait_at_once_and_the_sender_settles_and_retains_the_late_answer(tmp_path, scope):
+    """The real handover of a NON-streaming send, no HTTP stream: the paused receiver's frame has closed before the
+    provider answers, and the sender still settles that attempt and keeps the whole reply under it, unused."""
     sent, release = threading.Event(), threading.Event()
-    answer = {"choices": [{"message": {"content": "late", "tool_calls": [{"id": "never"}]}}]}
+    answer = {"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": "", "tool_calls": [{
+            "id": "call_late_inventory", "type": "function",
+            "function": {"name": "list_available_tools", "arguments": "{}"}}]}}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}}
 
     def send():
         sent.set()
@@ -106,21 +112,25 @@ def test_pause_abandons_the_sent_wait_at_once_and_the_sender_settles_and_retains
         # The exact receiver is retired at once: the in-flight attempt is no writer any more.
         retired = load_task_result(tmp_path, "root")["retired_model_consumers"]
         assert retired[consumer]["task_attempt"] == 1 and owner.answer_consumer_id != consumer
+        owner.close()  # the paused task's frame ends before the provider answers, as on a worker
+        assert owner.closed
     finally:
         release.set()
         thread.join(5)
     # The sender still owned its reservation: it settles the late answer exactly once.
     assert _until(lambda: attempt_rows_in_start_order(tmp_path)[0]["state"] == "settled")
     settled = attempt_rows_in_start_order(tmp_path)[0]
-    assert settled["cost_usd"] == pytest.approx(.1)
-    import json
+    assert settled["attempt_id"] == row["attempt_id"] and settled["cost_usd"] == pytest.approx(.1)
+    assert (settled["prompt_tokens"], settled["completion_tokens"]) == (3, 2)
+    from ouroboros.observability import call_manifest_path, read_call_payload
 
-    from ouroboros.observability import call_manifest_path
-
-    path = call_manifest_path(tmp_path, "root", f"physical_{settled['attempt_id']}_response")
-    assert _until(path.exists)  # retention follows the accounting settlement on the sender thread
-    manifest = json.loads(path.read_text(encoding="utf-8"))
-    assert manifest["control_reason"] == "owner_pause_abandoned", "the late paid answer is retained as evidence"
+    call_id = f"physical_{row['attempt_id']}_response"
+    assert _until(call_manifest_path(tmp_path, "root", call_id).exists)  # retention follows the settlement
+    manifest, payload, _ref = read_call_payload(tmp_path, task_id="root", call_id=call_id)
+    assert (manifest["call_type"], manifest["attempt_id"], manifest["state"], manifest["control_reason"]) == (
+        "physical_response", row["attempt_id"], "settled", "owner_pause_abandoned"), "the late paid answer is kept"
+    assert payload["physical_attempt_capture"]["attempt_id"] == row["attempt_id"]
+    assert payload["response"] == answer, "the provider's own reply is kept: its tool call with its id, and usage"
     assert "result" not in outcome, "the late answer never reached the caller"
 
 

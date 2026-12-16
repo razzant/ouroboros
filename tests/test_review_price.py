@@ -392,6 +392,19 @@ def test_skill_price_excludes_legacy_retries_with_one_billing_key(root):  # noqa
     assert review_price(root, "critic", MODEL) is None
 
 
+def test_commit_price_excludes_legacy_change_retries_with_one_billing_key(root):  # noqa: F811
+    """A change wave once billed its round's retry key, which joins every repeat of that round (a new purchase after no
+    verdict among them) into one sample; a purchase id and the commit gate's own key each still price one review."""
+    attempts = []
+    for i, (wave, cost) in enumerate([("review:repo:change:abc:index", .10), ("review:repo:change:abc:index", .20),
+                                      ("rl-20261213T101500-2eab9120cdef", .07), ("commit_review:gate", .05)]):
+        attempts += _attempt(i, wave=wave, row="critic", model=MODEL, cost=cost)
+    write_journal(root, attempts)
+    ledger_rows(root)
+    price = review_price(root, "critic", MODEL)
+    assert price.reviews == 2 and (round(price.low, 2), round(price.high, 2)) == (.05, .07)
+
+
 def test_settled_verdict_keeps_bill_partial_until_adviser_finishes(root):  # noqa: F811
     from ouroboros import review_ledger, usage_accounting as ua
     from ouroboros.review_price import skill_result_usage
@@ -641,7 +654,8 @@ def _entry(usd=9.0, reviews=1, low=9.0, high=9.0):
 @pytest.mark.parametrize("spoil", [
     lambda table: "{",
     lambda table: "[]",
-    lambda table: {**table, SCHEMA_VERSION_KEY: 2},
+    lambda table: {**table, SCHEMA_VERSION_KEY: 1},  # an older selection's, which merged a round's purchases
+    lambda table: {**table, SCHEMA_VERSION_KEY: 3},
     lambda table: {**table, "category": PLAN_USAGE_CATEGORY},
     lambda table: {key: value for key, value in table.items() if key != "prices"} | {"rows": []},
     lambda table: {**table, "prices": {}},
@@ -667,7 +681,7 @@ def test_a_broken_foreign_or_future_publication_is_replaced_from_the_ledger(root
     _another_process()
     assert review_price(root, "critic", MODEL) == good
     landed = json.loads(path.read_text(encoding="utf-8"))
-    assert (landed[SCHEMA_VERSION_KEY], landed["category"]) == (1, REVIEW_USAGE_CATEGORY) and landed["prices"]
+    assert (landed[SCHEMA_VERSION_KEY], landed["category"]) == (2, REVIEW_USAGE_CATEGORY) and landed["prices"]
     assert landed["published_at"] <= time.time()
 
 
@@ -744,7 +758,7 @@ def test_the_pool_get_prices_from_the_ledger_without_writing_the_publication(roo
     _seed(root)
     path = _published(root)
     if stored == "empty":  # a well-formed but long expired empty table
-        stored = json.dumps({SCHEMA_VERSION_KEY: 1, "category": REVIEW_USAGE_CATEGORY, "published_at": 0.0, "prices": []})
+        stored = json.dumps({SCHEMA_VERSION_KEY: rp._TABLE_SCHEMA, "category": REVIEW_USAGE_CATEGORY, "published_at": 0.0, "prices": []})
     if stored is not None:
         path.write_text(stored, encoding="utf-8")
 
@@ -784,7 +798,7 @@ def test_a_passive_sample_publishes_once_at_its_own_clock_and_a_fresh_file_stand
     assert len(ledger_reads) == len(shared_reads) == POOL_CATEGORIES and not path.exists()
     now[0] += 30
     if shared_first:  # a different process published after this one computed its passive sample
-        path.write_text(json.dumps({SCHEMA_VERSION_KEY: 1, "category": REVIEW_USAGE_CATEGORY,
+        path.write_text(json.dumps({SCHEMA_VERSION_KEY: rp._TABLE_SCHEMA, "category": REVIEW_USAGE_CATEGORY,
                                     "published_at": now[0], "prices": [_entry()]}), encoding="utf-8")
         existing = path.read_bytes()
     active = review_price(root, "critic", MODEL)
@@ -808,7 +822,7 @@ def test_a_passive_read_takes_a_fresh_file_over_its_pending_sample(root, monkeyp
     assert len(reads) == POOL_CATEGORIES and not path.exists()
     assert _pool_get(monkeypatch, root, *PAID_ROWS) == costs and len(reads) == POOL_CATEGORIES and not path.exists()
     now[0] += 60
-    path.write_text(json.dumps({SCHEMA_VERSION_KEY: 1, "category": REVIEW_USAGE_CATEGORY,
+    path.write_text(json.dumps({SCHEMA_VERSION_KEY: rp._TABLE_SCHEMA, "category": REVIEW_USAGE_CATEGORY,
                                 "published_at": now[0], "prices": [_entry()]}), encoding="utf-8")
     worker = path.read_bytes()
     taken = _pool_get(monkeypatch, root, *PAID_ROWS)

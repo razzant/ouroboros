@@ -73,10 +73,16 @@ def _tier(value: Any) -> str:
 def normalize_legacy_effort_settings(settings: Mapping[str, Any], *, legacy_order: bool = False) -> dict[str, Any]:
     """Materialize the old effective bounds BEFORE defaults erase their absence.
 
-    Partial choices widened their bounds around Main. Canonical complete triples
-    are independent; the document reader alone opts into the old ordering.
+    Legacy partial choices widened their bounds around Main. A marked document
+    keeps independent bounds even when a partial save leaves one inherited.
     """
     result = dict(settings)
+    if settings.get(EFFORT_FORMAT_KEY) == 1:
+        # The room projection carries the values without the disk marker.
+        for key in EFFORT_RANGE_KEYS:
+            if key in result:
+                result[key] = _tier(result[key]) or SETTINGS_DEFAULTS[key]
+        return result
     if legacy_order or (any(key in settings for key in EFFORT_RANGE_KEYS) and not all(
             _tier(settings.get(key)) for key in (EFFORT_RANGE_KEYS[0], EFFORT_RANGE_KEYS[2]))):
         low, primary, high = (_tier(settings.get(key)) or str(SETTINGS_DEFAULTS[key]) for key in EFFORT_RANGE_KEYS)
@@ -125,7 +131,9 @@ def choose_effort(
     default_top: bool = False, binds: Optional[bool] = None,
     rng: Optional[Mapping[str, str]] = None, primary: Any = "",
 ) -> tuple[str, str]:
-    """THE effort decision for any actor: ``(level, source)``, ``source`` in EFFORT_SOURCES.
+    """Ranked effort decision: ``(level, source)``, ``source`` in EFFORT_SOURCES.
+
+    Persistent session reasoning has no rank; its dispatch decision belongs to ``persistent_reasoning``.
 
     A level encoded in the model name wins in every mode. An owner pin — a row's ``effort``,
     an explicit root effort — wins over ``requested`` while the range binds; in Cyber Pro an

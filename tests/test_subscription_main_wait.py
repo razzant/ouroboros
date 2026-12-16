@@ -171,7 +171,7 @@ def test_main_authored_checkpoint_after_a_real_projected_image_wait(main_call, m
     from ouroboros import vision_routing
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.tools.registry import ToolRegistry
-    from tests.test_main_authored_context import call
+    from tests._main_loop import call
 
     ctx, gateway, controller, events, _decide, _observations = main_call
     monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", "max")
@@ -345,7 +345,12 @@ def test_processing_repair_does_not_authorize_native_source_reset(main_call, mon
 def test_manual_switch_updates_only_waiting_role_and_continues_current_main_call(
     main_call, monkeypatch, destination, use_local, pin,
 ):
+    from supervisor.active_activity import TurnExecution, dispatch_basis
+    from supervisor.log_addressing import TurnEventQueue
+
     ctx, gateway, controller, events, decide, _observations = main_call
+    execution = TurnExecution(chat_id=1, task_id="task-one", owner_turn=True)
+    ctx.event_queue = TurnEventQueue(events, "task-one", 1, on_frame=execution.observe)
     saved_settings(monkeypatch, ctx.drive_root, OUROBOROS_MODEL_FALLBACKS="")  # the wait is in place
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "light": "light-account"}))
     gateway.results = [_failed("subscription_window_exhausted"), result(route=ROUTE_B), result(route=ROUTE_B)]
@@ -356,6 +361,7 @@ def test_manual_switch_updates_only_waiting_role_and_continues_current_main_call
     decisions = []
 
     def catalog(*_args, **_kwargs):
+        assert not any("direct_turn" in event for event in events.queue), "the quota refusal or prepare frame proves no send"
         wait = next(event for event in reversed(list(events.queue)) if event.get("type") == "task_model_wait")
         response = decide({"request_id": "switch-once", "decision_id": f"model_wait:task-one:{wait['wait_id']}",
                            "revision": wait["revision"], "action": "switch", "model": destination,
@@ -386,6 +392,12 @@ def test_manual_switch_updates_only_waiting_role_and_continues_current_main_call
     monkeypatch.setattr(ctx.llm, "_chat_remote", remote_call)
     monkeypatch.setattr(ctx.llm, "_chat_local", lambda messages, tools, *_args, **_kwargs: direct(messages, destination, tools))
     answer, cost, _mode = _dispatch(ctx)
+    [first_answer] = [event for event in events.queue if "direct_turn" in event]
+    assert first_answer["phase"] == ("observed" if destination == MODEL else "finished")
+    receipt = first_answer["direct_turn"]
+    assert receipt["dispatch"] == dispatch_basis(first_answer["phase"], first_answer) == "response_only"
+    assert receipt["execution_id"] == execution.execution_id and "observed_at" in receipt
+    assert not {"dispatched_at", "handler_wait_sec", "owner_wait_sec"}.intersection(receipt)
     assert answer and len(decisions) == 1 and decisions[0]["saved"] is False
     assert ctx.active_model == destination and ctx.active_use_local is use_local
     assert controller.overrides == {"main": {"model": destination, "use_local": use_local, "model_account_override": pin}}
@@ -446,7 +458,7 @@ def test_native_repair_without_main_callback_refuses_stale_physical_fit(setup):
 def test_reading_child_finishes_at_round_limit_without_redialing_an_unprepared_send(main_call, monkeypatch, tmp_path, dispatch):
     """Wrap-up binds a physical fit, outside the ordinary round's reprepare scope."""
     from ouroboros.tools.registry import ToolRegistry
-    from tests.test_main_authored_context import call
+    from tests._main_loop import call
 
     ctx, gateway, controller, events, _, _ = main_call
     monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "1")

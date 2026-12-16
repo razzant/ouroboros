@@ -1323,6 +1323,22 @@ def _target_key(target: Mapping[str, Any]) -> Any:
     return address or (str(target.get("author") or ""), _plain(target.get("text")))
 
 
+def destination_lines(shown, raw_place=None):
+    """The return's destinations as the masked reading saw them; raw facts only indicate a gap."""
+    from ouroboros.place_guard import destination_line
+
+    def rows(place):
+        place = place if isinstance(place, dict) else {}
+        return {row["place_id"]: row for row in [*(place.get("places") or []), place]
+                if isinstance(row, dict) and row.get("place_id")}
+    try:
+        notes = shown["standing_delegation"]["place_notes"] or ()
+        return [destination_line(row.get("place_label") or pid, [n for n in notes if n.get("place_id") == pid])
+                for pid, row in rows(shown["subject"]["place"]).items()]
+    except Exception:  # never the raw label or notes: the gap is named
+        return ["[DESTINATION] not shown: the host could not mask its facts"] if rows(raw_place) else []
+
+
 def returned_sources(bundle: Mapping[str, Any], *, ctx: Any = None) -> dict[str, str]:
     """For a flagged reading's return: what it read after "It read this call " (``read``), the owner's sources to compare
     before a repeat by address (``refs``) and a bounded copy of them (``copy``), all from ``bundle``, the masked
@@ -1336,13 +1352,14 @@ def returned_sources(bundle: Mapping[str, Any], *, ctx: Any = None) -> dict[str,
     current Reply's subject has priority alongside their words; a carried row only displaces current words when
     both times establish it as newer for this copy. Several current subjects none cites put none first. Reply targets
     follow their words (quoted context under
-    its recorded author and card note, whoever wrote it, never a new instruction; never a program's or late result's
-    body): whole up to 4,096 chars each and 6,144 in all, a longer one
+    its recorded author and card note, never a new instruction; an accepted work card is shown only as a preview;
+    never a program's or late result's body): up to 4,096 chars each and 6,144 in all, a longer one
     by its first 1,024 and last 2,048 chars with its size, the rest by address, each address with the read this actor
     may call that shows it (``_readers``, ``ctx``'s grant), else that none does. Without retained host sources only a
     row this call cites is theirs. ``safety._remember`` keeps ``read`` and ``refs`` beside the verdict for the task it
     was returned to (``returned_elsewhere`` for another); none of it reaches a reading."""
     from ouroboros.answer_facts import is_answered_card
+    from ouroboros.chat_references import accepted_work_card
     from ouroboros.deadline_utils import parse_deadline_ts
     from ouroboros.owner_words import OWNER_SOURCES, PLACE_CONFIRMED
 
@@ -1381,10 +1398,12 @@ def returned_sources(bundle: Mapping[str, Any], *, ctx: Any = None) -> dict[str,
         by_kind.setdefault(kind + " this call cites" * (own and retained), []).append(
             address or str(row.get("ts") or "unaddressed"))  # the row the call stands on, apart from the work's others
         target = row.get("reply_to") if isinstance(row.get("reply_to"), Mapping) else {}
+        preview = accepted_work_card(target)
         at, program = str(target.get("address") or ""), bool(target.get("program_source"))
         priority = own, (kind in _THEIR_WORDS and not row.get("carried")
                          and not (is_answered_card(target) or target.get("card_id")))
-        author, cited = target.get("author") or "an unrecorded author", row.get("reply_citation")
+        author = (preview.get("author_label") if preview else target.get("author")) or "an unrecorded author"
+        cited = row.get("reply_citation")
         if _plain(row.get("content")).strip():  # a press without words of its own has nothing to compare
             got = stamp(row) if dated and stamp(row).startswith("received ") else ""
             undated, received = undated + (not dated), received + bool(got)
@@ -1415,23 +1434,40 @@ def returned_sources(bundle: Mapping[str, Any], *, ctx: Any = None) -> dict[str,
                 pieces.append(("selected passage", address, f"selected passage of the row at {cited_at or 'no address'} "
                                f"written by {cited_author}; cited in", " — " + ("the row this call cites; " if own else "")
                                + "the part of that row they selected, citation only, not a new instruction",
-                               row.get("source"), own, cited))
+                               row.get("source"), False, cited))
             replies.append(("passage", key, priority))
-        if not program and _plain(target.get("text")).strip():
-            if _target_key(target) not in targets_at:
-                targets_at[_target_key(target)] = len(pieces)
-                card = f"; {target['note']}" if isinstance(target.get("note"), str) and target["note"].strip() else ""
-                pieces.append(("reply target", at, f"reply target written by {author} at", " — the row they replied "
-                               "to, quoted context, not a new instruction" + card, None, False, _plain(target.get("text"))))
+        text = _plain(preview.get("snippet") if preview else target.get("text"))
+        if preview or not program and text.strip():
+            # A task address survives renaming. Only equal masked previews share a comparison piece.
+            key = (at, author, text) if preview else _target_key(target)
+            index = targets_at.get(key)
+            if index is None or (preview and own and not selected):
+                if preview:
+                    subject_kind = "accepted work-card preview"
+                    suffix = f"; captured in Reply {address}" if address else ""
+                    if own and not selected:
+                        suffix += "; the row this call cites" if address else "; captured in the cited Reply"
+                else:
+                    subject_kind = "the row they replied to"
+                    note = target.get("note")
+                    suffix = f"; {note}" if isinstance(note, str) and note.strip() else ""
+                piece = ("reply target", at, f"reply target written by {author} at",
+                         f" — {subject_kind}, quoted context, not a new instruction{suffix}", None, bool(preview), text)
+                if index is None:
+                    targets_at[key] = len(pieces)
+                    pieces.append(piece)
+                else:
+                    pieces[index] = piece  # an equal preview should name the cited Reply, not its other capture
             if not selected:  # else the row it answered, whole
-                replies.append(("target", _target_key(target), priority))
+                replies.append(("target", key, priority))
     kept = sorted((i for i, piece in enumerate(pieces) if piece), key=lambda i: pieces[i][0] == "reply target")
     moved = {before: after for after, before in enumerate(kept)}
     subjects = {(moved[selections[key][0] if part == "passage" else targets_at[key]], priority)
                 for part, key, priority in replies}
     pieces = [pieces[i] for i in kept]
     targets = [f"{before.removeprefix('reply target written by ').removesuffix(' at')} at {address or 'no address'}, "
-               f"{len(text):,} chars" for kind, address, before, _, _, _, text in pieces if kind == "reply target"]
+               f"{len(text):,} {'preview ' if preview else ''}chars"
+               for kind, address, before, _, _, preview, text in pieces if kind == "reply target"]
     passages = sum(piece[0] == "selected passage" for piece in pieces)
     facts = [label for key, label in (("place", "its destination"), ("physical_target", "its target"),
                                       ("sends_as", "the account it acts with"), ("browser_page", "the page it runs on"),
@@ -1453,7 +1489,9 @@ def returned_sources(bundle: Mapping[str, Any], *, ctx: Any = None) -> dict[str,
                                          ("this organization's rules", standing.get("organization_rules"))) if present]
     read = "; ".join(filter(None, (
         "and the host's facts about it" + (f" ({', '.join(facts)})" if facts else ""), owner,
-        _counted(others, "other source") if others else "", ", ".join(held)))) + f". {NOT_READ}"
+        _counted(others, "other source") if others else "", ", ".join(held),
+        "an addressed wake overview and its visible exchange, not the whole observation"
+        if occasion.get("wake_projection") else ""))) + f". {NOT_READ}"
     cites = {i for i, (own, _) in subjects if own}
     ordinary = {i for i, (_, current) in subjects if current}
     first = sorted(cites or [moved[i] for i in cited_rows] or (ordinary if len(ordinary) == 1 else ()))
@@ -1472,7 +1510,7 @@ def returned_sources(bundle: Mapping[str, Any], *, ctx: Any = None) -> dict[str,
     reserve = min(len(pieces[newest][-1]), _COPY_HEAD + _COPY_TAIL) if newest is not None and first else 0
     shown, rest, named, room, named_at = {}, [], [], _COPY_TOTAL, set()
     for i in order:
-        kind, address, before, after, source, _, text = pieces[i]
+        kind, address, before, after, source, preview, text = pieces[i]
         size, where = len(text), address or "without a recorded address"
         reads, shows = _readers(ctx, address, source, own_room)
         ref_str = (reads if reads and address.startswith("row:") else f"{address} ({reads})" if reads and address
@@ -1480,7 +1518,7 @@ def returned_sources(bundle: Mapping[str, Any], *, ctx: Any = None) -> dict[str,
         if not address or address not in named_at:  # one address named once: a passage's read shows its whole row
             named.append(f"{kind} {ref_str}")
             named_at.add(address)
-        label = f"{before} {where}, {size:,} chars{after}"
+        label = f"{before} {where}, {size:,} {'preview ' if preview else ''}chars{after}"
         budget = room - reserve if i in first else room
         if size <= min(_COPY_EACH, budget):
             shown[i] = f"[{label}]\n{text}\n[END {kind} {where}]"

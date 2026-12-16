@@ -228,6 +228,65 @@ def test_technical_refusal_text_does_not_override_the_native_source_kind(restart
     _assert_original_dispatch(env)
 
 
+def test_late_result_gap_keeps_explicit_resume_after_next_apply_retires_receipt(restart_case, monkeypatch):
+    import time
+
+    from ouroboros.delegate_state_sweep import sweep_settled_delegate_state
+    from supervisor import queue_snapshot
+    from supervisor.events_budget import live_root_resume_grant
+    from supervisor.restart_retention import name_late_returns, prepare_restart_returns
+
+    env = _held(restart_case, monkeypatch, stage="late")
+    case = env.case
+    first = case.transaction_id
+    assert delegate_recovery._read_restart_transaction(case.root, first)["returns_restored_at"]
+    nxt = "apply-after-late-result-gap"
+    source_reader = owner_wait.read_actor_source_bytes
+
+    def unreadable_source(root, task_id, ref):
+        if task_id == case.task_id and ref == env.carrier["source_ref"]:
+            raise PermissionError("fixture: the exact native checkpoint cannot be read")
+        return source_reader(root, task_id, ref)
+
+    with monkeypatch.context() as gap:
+        gap.setattr(owner_wait, "read_actor_source_bytes", unreadable_source)
+        prepare_restart_returns(case.root, {}, queue.name_queue_returns(), transaction_id=nxt)
+        name_late_returns(case.root, nxt)
+    outgoing = delegate_recovery.active_restart_transaction(case.root)
+    assert case.task_id not in set(outgoing["task_ids"]) | set(outgoing["queue_ids"])
+    assert delegate_recovery.records.pending_name(first, case.task_id) not in outgoing.get("pending_handoffs", ())
+    assert queue.publish_queue_snapshot(reason="pre_restart_exit") is True
+    acknowledge(case, monkeypatch, "launcher")
+
+    workers.PENDING.clear()
+    queue_snapshot._RESTORED.clear()
+    queue_snapshot._RESTORE_FAILED.clear()
+    monkeypatch.setattr(delegate_recovery, "_PROCESS_GENERATION", "later-apply-receiver")
+    delegate_recovery.receive_restart_return(case.root)
+    queue.init(case.root, restore_owed=True)
+    assert queue.restore_pending_from_snapshot() == 1
+    assert delegate_recovery._read_restart_transaction(case.root, nxt)["returns_restored_at"]
+    [held] = workers.PENDING
+    report = sweep_settled_delegate_state(case.root, retention_days=1, now=time.time() + 2 * 86400)
+    assert f"delegate_recovery_transactions/{first}.json" in report["removed"], report
+    workers.assign_tasks()
+    assert not env.sent and continuation_refusal(held)["reason"] == LATE
+    with monkeypatch.context() as gap:
+        gap.setattr(owner_wait, "read_actor_source_bytes", unreadable_source)
+        assert not queue.resume_budget_paused_task(case.task_id)["ok"]
+    resumed = queue.resume_budget_paused_task(case.task_id)
+    assert resumed["ok"] and resumed["same_generation"], resumed
+    assert not env.sent and not live_root_resume_grant(queue, case.task_id, case.root)
+    workers.assign_tasks()
+    workers.assign_tasks()
+    [issued] = env.sent
+    assert (issued["id"], issued["_attempt"]) == (case.task_id, case.attempt)
+    carrier = issued["_owner_wait_resume"]
+    assert carrier["without_delegates"] is True
+    assert carrier["wait_id"] == env.carrier["wait_id"] and carrier["source_ref"] == env.carrier["source_ref"]
+    assert owner_wait.load_owner_wait(case.ctx, carrier) == json.loads(env.exact)
+
+
 @pytest.mark.parametrize("stage", ["early", "late"])
 def test_technical_resume_rejoins_native_work_without_monetary_selection(restart_case, monkeypatch, stage):
     from ouroboros import usage_accounting as accounting

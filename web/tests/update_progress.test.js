@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { UPDATE_TOAST_SEEN_KEY } from '../modules/update_announcement.js';
-import { announceableTarget, announcementUnread, arrivalReading, assistedUpdatePhase, checkFailureReason, checkOutcome, dismissUpdateAttempt, initUpdateStatus, RECOVERY_RETRY, shareLocalRestart, unfinishedRecovery, updateAttemptView, updatePillWord, updateReadTicket } from '../modules/update_status.js';
+import { announceableTarget, announcementUnread, arrivalReading, assistedUpdatePhase, bindUpdateRefreshEvents, checkFailureReason, checkOutcome, dismissUpdateAttempt, initUpdateStatus, RECOVERY_RETRY, shareLocalRestart, unfinishedRecovery, UP_TO_DATE_MS, updateAttemptView, updatePillWord, updateReadTicket } from '../modules/update_status.js';
 import { appendHtml, installDomDouble } from './dom_double.js';
 import { fluentIcon } from '../modules/page_icons.js';
 import { renderNavRail, renderNavRows } from '../modules/pages.js';
@@ -16,8 +16,8 @@ const CAVEAT_GLYPH = fluentIcon('warning', 16, 'filled');
 const STAGE_GLYPH = fluentIcon('arrow-sync', 16, 'filled');
 const RESTART_GLYPH = fluentIcon('arrow-clockwise', 16, 'regular');
 const UNRESOLVED_GLYPH = fluentIcon('alert', 16, 'filled');
-import { bindUpdateRefreshEvents } from '../modules/update_status.js';
-import { updateVerdict } from '../modules/updates.js';
+import { lastObservedAttempt, restartStatusCanSettle, updateVerdict } from '../modules/updates.js';
+import { afterChannelSave, heldStatusOutranks, UPDATE_QUEUE_WAIT } from '../modules/update_status.js';
 import { checkFailure } from '../modules/update_letter_view.js';
 import { apiClient } from '../modules/api_client.js';
 
@@ -133,7 +133,7 @@ test('progress invalidation refreshes an apply but cannot certify boot completio
     let phase = 'updating';
     const reads = [], restart = [];
     const binding = bindUpdateRefreshEvents({ ws, getPhase: () => phase,
-        loadStatus: (value) => reads.push(value), reconcileRestart: (value) => restart.push(value) });
+        loadStatus: (value) => reads.push(value), reconcileRestart: () => restart.push(binding.restartEvidence(updateReadTicket())) });
     listeners.get('update_progress_changed')();
     assert.deepEqual(reads, [{ fetchRemote: false, preservePhase: true }]);
     phase = 'restarting';
@@ -287,7 +287,10 @@ test('a restart need belongs to the server that had it', () => {
 // One indicator on the DOM double: its listeners, storage and a window whose events reach their listeners, in the
 // sidebar as the page orders it (mountSidebar: the rail, then Main's head and the Projects, the version row as the
 // column's own foot after them), so the version's own check, its answer and every focus landing are exercised by the
-// same world the capsule is.
+// same world the capsule is. Up to date lives the product's own UP_TO_DATE_MS: a test that reads that answer while it
+// stands, or its end, first puts setTimeout on its own clock (t.mock.timers, once per test), so a loaded machine never
+// ends the answer before the assertion and the test says when it ends. setImmediate stays real (settle(), the record
+// store's double), and the toast tests keep real time.
 // The arrival record's IndexedDB on a double over a Map: the record is kept there as its JSON (a test seeds and reads the
 // shared record as a peer window would), each read a fresh parse. Transactions run whole and one at a time, in order,
 // as the engine serializes readwrite transactions on one store; `held` queues them for the test to `step` (a peer's
@@ -350,6 +353,9 @@ async function withIndicator(run, { stored = new Map() } = {}) {
     Object.defineProperty(globalThis, 'indexedDB', { configurable: true, writable: true, value: idb.factory });
     globalThis.window.dispatchEvent = (event) => globalThis.window.emit(event.type);
     let controller;
+    // The test is handed this, not the raw controller: a test that disposes the row itself calls it, and the finally
+    // then disposes nothing a second time.
+    const dispose = () => { const owned = controller; controller = undefined; owned?.dispose(); };
     try {
         const { row, settings, main } = mountSidebar(env);
         const listeners = new Map();
@@ -357,7 +363,6 @@ async function withIndicator(run, { stored = new Map() } = {}) {
         const opened = [];
         const world = { status: null, reads: 0, checks: [] };
         controller = initUpdateStatus({ ws, showPage: (page) => opened.push(page), openDashboardTab: (tab) => opened.push(tab),
-            upToDateMs: 20,
             readStatus: async () => { world.reads += 1; if (!world.status) throw new Error('offline'); return structuredClone(world.status); },
             // Each press's check, answered when the test says so; the selection the press believed is recorded.
             checkNow: (selection) => new Promise((resolve, reject) => world.checks.push({ selection, resolve, reject })) });
@@ -371,9 +376,10 @@ async function withIndicator(run, { stored = new Map() } = {}) {
         const $ = (id) => env.doc.getElementById(id);
         const parts = () => ({ check: $('nav-version-check'), version: $('nav-version'), pill: pill(),
             note: row.querySelector('.nav-check-note'), said: $('nav-check-said') });
-        await run({ env, row, settings, main, show, pill, close, opened, world, stored, idb, listeners, parts, controller });
+        await run({ env, row, settings, main, show, pill, close, opened, world, stored, idb, listeners, parts,
+            dispose });
     } finally {
-        controller?.dispose();
+        dispose();
         globalThis.window.dispatchEvent = priorDispatch;
         if (priorIdb) Object.defineProperty(globalThis, 'indexedDB', priorIdb); else Reflect.deleteProperty(globalThis, 'indexedDB');
         globalThis.localStorage = priorStorage;
@@ -610,6 +616,196 @@ test('one reading of the bound transaction serves the panel verdict and the atte
             }
         }
     }
+});
+
+test('a restarted update waiting for the queue offers no second Restart on the panel or attempt', () => {
+    const boot_waiting = 'saved_queue';
+    for (const result of ['assisted_started', 'restart_required', 'restart_requested']) {
+        const tx = checkedTx('passed');
+        const progress = { ...resolverStart, result, restart_required: result === 'restart_required', current_generation: false };
+        const status = { managed: true, update_tx: tx, update_progress: progress, boot_waiting, boot_deferred: true };
+        assert.equal(restartStatusCanSettle(status), true, 'a reconnected page releases synthetic Restarting');
+        for (const phase of ['', 'restarting', 'restart_required']) {
+            const verdict = updateVerdict(status, phase);
+            assert.equal(verdict.headline, UPDATE_QUEUE_WAIT);
+            assert.notEqual(verdict.action?.id, 'restart');
+        }
+        const attempt = updateAttemptView(progress, tx, { bootWaiting: boot_waiting });
+        assert.deepEqual([attempt.says, attempt.headline, attempt.terminal], ['stage', UPDATE_QUEUE_WAIT, false]);
+        assert.equal(lastObservedAttempt(status).view.headline, UPDATE_QUEUE_WAIT);
+        assert.equal(updateVerdict(afterChannelSave(status)).headline, UPDATE_QUEUE_WAIT);
+        assert.notEqual(updateAttemptView(progress, { ...tx, attempt_id: 'different' }, { bootWaiting: boot_waiting }).headline,
+            UPDATE_QUEUE_WAIT, 'the retained attempt is not bound to this wait');
+        const failed = { ...status, update_progress: unfinished };
+        assert.equal(updateVerdict(failed).tone, 'error');
+        assert.equal(lastObservedAttempt(failed).view.terminal, true, 'unfinished recovery still shows');
+        assert.equal(updateVerdict({ ...status, update_tx: { ...tx, local_work_recovery: true } }).recoveryInstruction, true);
+    }
+});
+
+test('assisted recovery names Settings without a Restart action or a running glyph', async () => {
+    const progress = { ...resolverStart, current_generation: false };
+    const tx = { active: true, phase: 'assisted_resolution', attempt_id: progress.tx_attempt_id };
+    const status = { managed: true, update_tx: tx, update_progress: progress, boot_deferred: true,
+        boot_waiting: 'assisted_provider' };
+    const wait = updateVerdict(status, 'restarting');
+    assert.match(wait.hint, /Set up a model provider in Settings/);
+    assert.doesNotMatch(wait.headline, /being resolved under review/);
+    assert.equal(wait.action, null);
+    assert.equal(restartStatusCanSettle(status), true);
+    assert.equal(updateVerdict({ ...status, update_progress: {} }).headline, wait.headline,
+        'a legacy transaction can report the wait without a retained attempt');
+    assert.notEqual(updateAttemptView(progress, { ...tx, attempt_id: 'different' },
+        { bootWaiting: status.boot_waiting }).headline, wait.headline);
+    await withIndicator(async ({ show, pill }) => {
+        await show(status);
+        assert.match(pill().title, /Set up a model provider in Settings/);
+        assert.equal(pillGlyph(pill()), UNRESOLVED_GLYPH);
+        await show({ ...status, boot_waiting: 'assisted_dispatch' });
+        assert.doesNotMatch(pill().title, /Settings/);
+        assert.match(pill().title, /ready to start tasks/);
+        const active = { ...status, boot_deferred: undefined, boot_waiting: undefined };
+        await show(active);
+        assert.equal(updateVerdict(active).headline, 'A conflicting update is being resolved under review.');
+        assert.equal(pillGlyph(pill()), STAGE_GLYPH);
+    });
+});
+
+test('a held assisted recovery retains the hold but gives the current boot instruction once', async () => {
+    const progress = { ...resolverStart, current_generation: false };
+    const held = { active: true, phase: 'assisted_resolution', attempt_id: progress.tx_attempt_id, assisted_recovery_held: true };
+    const status = { managed: true, update_tx: held, update_progress: progress };
+    assert.equal(updateVerdict(status, 'restarting').hint, RECOVERY_RETRY);
+    assert.equal(updateAttemptView(progress, held, { bootWaiting: 'saved_queue' }).text, '');
+    await withIndicator(async ({ show, pill }) => {
+        for (const [kind, need] of [['assisted_provider', /Set up a model provider in Settings/],
+            ['assisted_dispatch', /ready to start tasks/]]) {
+            const live = { ...status, boot_deferred: true, boot_waiting: kind };
+            const verdict = updateVerdict(live, 'restarting');
+            assert.equal(verdict.headline, 'Update recovery is on hold.');
+            assert.match(verdict.hint, need);
+            assert.doesNotMatch(verdict.hint, /reopen|restart/i);
+            assert.deepEqual([verdict.state, verdict.tone, verdict.action],
+                ['resolving', 'warn', { id: 'check', label: 'Check again' }]);
+            assert.equal(restartStatusCanSettle(live), true);
+            const instruction = `${verdict.headline} ${verdict.hint}`;
+            const seen = lastObservedAttempt(live);
+            assert.equal(seen.guidance, instruction);
+            assert.equal(seen.view.text, '', 'the panel already gives the instruction');
+            assert.match(lastObservedAttempt({ ...live, update_progress: { ...progress, retention_unconfirmed: true } }).view.text,
+                /could not be saved/);
+            await show(live);
+            assert.deepEqual([pill().hidden, pill().textContent, pill().title, pillGlyph(pill())],
+                [false, 'Unfinished', instruction, UNRESOLVED_GLYPH]);
+            const foreign = { ...held, attempt_id: 'other' };
+            const attempt = updateAttemptView(progress, foreign, { bootWaiting: kind });
+            assert.deepEqual([attempt.pill, attempt.headline, attempt.text],
+                ['Update not concluded', 'This update has not concluded yet.', '']);
+            await show({ ...live, update_tx: foreign });
+            assert.equal(pill().title, attempt.headline);
+            const local = { ...live, update_tx: { ...held, local_work_recovery: true } };
+            assert.match(updateVerdict(local).hint, /^Quit and reopen/);
+            const refused = { ...live, warnings: ['git_checkout_unverified:proof unavailable'] };
+            assert.equal(updateVerdict(refused).headline, 'Updates are waiting for Git.');
+            assert.equal(updateAttemptView(progress, held, { bootWaiting: kind, checkoutUnverified: true }).text, '');
+        }
+    });
+});
+
+test('a failed rollback keeps its outcome and the bound assisted boot instruction (#5136)', async () => {
+    const tx = boundTx('assisted_resolution');
+    const status = { managed: true, update_tx: tx, update_progress: unfinished };
+    const headline = updateAttemptView(unfinished, tx).headline;
+    await withIndicator(async ({ show, pill, close }) => {
+        globalThis.window.dispatchEvent = (event) => globalThis.window.emit(event.type, { detail: event.detail });
+        await show(status);
+        shareLocalRestart({ state: 'restarting', headline: 'Restarting…' }, 'restarting');
+        await settle();
+        assert.equal(pill().textContent, 'Updating…');
+        for (const update_tx of [tx, { ...tx, assisted_recovery_held: true }]) {
+            for (const [boot_waiting, need] of [['assisted_provider', /model provider in Settings/],
+                ['assisted_dispatch', /ready to start tasks/]]) {
+                const live = { ...status, update_tx, boot_deferred: true, boot_waiting };
+                const { hint } = updateVerdict(live, 'restarting');
+                assert.match(hint, need);
+                assert.equal(lastObservedAttempt(live).view.text, '', 'the panel already gives the instruction');
+                await show(live);
+                assert.deepEqual([pill().textContent, pill().title, pill().dataset.tone, pillGlyph(pill()), close().hidden],
+                    ['Failed', `${headline} ${hint}`, 'error', CAVEAT_GLYPH, false]);
+                for (const [record, options] of [[{ ...update_tx, local_work_recovery: true }, {}],
+                    [update_tx, { checkoutUnverified: true }]]) {
+                    assert.equal(updateAttemptView(unfinished, record, { bootWaiting: boot_waiting, ...options }).text, RECOVERY_RETRY);
+                }
+            }
+        }
+        await show({ ...status, update_tx: boundTx('assisted_resolution', 'other'),
+            boot_deferred: true, boot_waiting: 'assisted_provider' });
+        assert.equal(pill().textContent, 'Updating…', 'a foreign wait does not displace the local restart');
+        shareLocalRestart(null, '');
+        await settle();
+        assert.equal(pill().title, headline, 'a foreign wait adds no instruction to the failed attempt');
+    });
+});
+
+// R4-13: a check the page asked for while the update waits keeps the wait's words and says Checking…, never a second press.
+test('a check asked for while the update waits for the queue says Checking… until it settles (#5136)', () => {
+    const tx = checkedTx('passed');
+    const status = { update_tx: tx, boot_waiting: 'saved_queue', boot_deferred: true,
+        update_progress: { ...resolverStart, result: 'restart_requested', current_generation: false } };
+    const checking = updateVerdict(status, 'checking');
+    assert.equal(checking.headline, UPDATE_QUEUE_WAIT, 'the wait keeps its words while the check is out');
+    assert.deepEqual(checking.action, { id: 'check', label: 'Checking…', disabled: true });
+    assert.deepEqual(updateVerdict(status, '').action, { id: 'check', label: 'Check again' }, 'settled: pressable again');
+    const recovering = updateVerdict({ ...status, update_tx: { ...tx, local_work_recovery: true } }, 'checking');
+    assert.equal(recovering.recoveryInstruction, true);
+    assert.deepEqual(recovering.action, { id: 'check', label: 'Checking…', disabled: true });
+});
+
+test('an unsaved Check carries live boot facts; an older check stamp cannot hold their passive replacement', async () => {
+    const stable = { managed: true, available: false, update_channel: 'stable', checked_at: 't9' };
+    const attempt = { update_tx: checkedTx('passed'), update_progress: { ...resolverStart, current_generation: false } };
+    const holding = { ...stable, ...attempt, boot_waiting: 'saved_queue', boot_deferred: true };
+    const older = { ...stable, ...attempt, checked_at: 't2' };
+    assert.equal(heldStatusOutranks(holding, 1, { ...older, boot_waiting: 'saved_queue' }, 2), false,
+        'omitting only boot_deferred is a live change as well');
+    await withIndicator(async ({ parts, pill, show, world }) => {
+        await show(stable);
+        parts().check.click();
+        world.checks[0].resolve({ ...holding, check_ok: true, check_saved: false });
+        await settle();
+        assert.match(pill().title, /waiting for the saved task queue/);
+        await show(older);
+        assert.equal(pill().textContent, 'Restart', 'the same attempt stopped reporting a wait');
+        assert.match(pill().title, /waiting for a restart to finish/);
+        await show({ ...older, boot_waiting: 'saved_queue', boot_deferred: true });
+        assert.match(pill().title, /waiting for the saved task queue/, 'the same attempt can start reporting a wait');
+    });
+});
+
+test('a current checkout refusal outranks the queue wait without reviving a prior Restart', async () => {
+    const tx = checkedTx('passed');
+    const waiting = { managed: true, available: false, update_channel: 'stable', checked_at: 't1',
+        update_tx: tx, update_progress: { ...resolverStart, current_generation: false }, boot_waiting: 'saved_queue', boot_deferred: true };
+    const refusal = { ...waiting, check_ok: false, warnings: ['git_checkout_unverified:proof unavailable'] };
+    await withIndicator(async ({ show, pill, parts }) => {
+        await show(waiting);
+        assert.match(pill().title, /waiting for the saved task queue/);
+        const late = updateReadTicket();
+        await show(refusal);
+        assert.equal(pill().hidden, true);
+        assert.equal(parts().check.hidden, false);
+        globalThis.window.emit('ouro:update-status-read', { detail: { status: waiting, ticket: late, source: 'page' } });
+        assert.equal(pill().hidden, true, 'a stale wait cannot replace the refusal');
+        await show(waiting);
+        assert.match(pill().title, /waiting for the saved task queue/, 'fresh proof restores the wait, not Restart');
+    });
+    const verdict = updateVerdict(refusal, 'checking');
+    assert.equal(verdict.headline, 'Updates are waiting for Git.');
+    assert.deepEqual(verdict.action, { id: 'check', label: 'Checking…', disabled: true });
+    assert.notEqual(lastObservedAttempt(refusal).view.says, 'restart');
+    const assisted = { ...waiting, update_tx: { ...tx, phase: 'assisted_resolution', assisted_recovery_held: true } };
+    assert.equal(updateVerdict(assisted, 'restart_required').headline, 'Update recovery is on hold.');
+    assert.equal(lastObservedAttempt(assisted).view.says, 'unresolved');
 });
 
 // R4 (Astra, rl-20261125T100917-7711b6c1fd40): a reviewed merge records pending_boot_smoke BEFORE its dependency and
@@ -880,7 +1076,8 @@ test('one press is one check: a press while it runs starts nothing, and the vers
     });
 });
 
-test('up to date says so in place and aloud, then the row is at rest again by itself', async () => {
+test('up to date says so in place and aloud, then the row is at rest again by itself', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     await withIndicator(async ({ parts, show, world }) => {
         await show({ managed: true, available: false, checked_at: 't0' });
         parts().check.click();
@@ -892,9 +1089,30 @@ test('up to date says so in place and aloud, then the row is at rest again by it
         assert.equal(check.hidden, false);
         assert.equal(check.title, 'Check for updates', 'the tick needs no reason: the check keeps its name');
         assert.equal(pill.hidden, true);
-        await new Promise((resolve) => setTimeout(resolve, 40));
+        // Its whole life is the product's own (4 s): seen and said to its last millisecond, gone at its end.
+        t.mock.timers.tick(UP_TO_DATE_MS - 1);
+        assert.deepEqual([parts().note.hidden, parts().said.textContent], [false, 'Up to date']);
+        t.mock.timers.tick(1);
         assert.equal(parts().note.hidden, true);
         assert.equal(parts().said.textContent, '');
+        assert.equal(parts().check.hidden, false, 'the version is the check again');
+    });
+});
+
+test('a row disposed while Up to date stands keeps its plain version when that answer\'s life ends', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    await withIndicator(async ({ env, row, parts, show, world, dispose }) => {
+        await show({ managed: true, available: false, checked_at: 't0' });
+        parts().check.click();
+        world.checks[0].resolve({ managed: true, available: false, check_ok: true, checked_at: 't1' });
+        await settle();
+        assert.equal(parts().note.hidden, false);
+        dispose();
+        const $ = (id) => env.doc.getElementById(id);
+        const left = () => [$('nav-version')?.parentElement, $('nav-version-check'), $('nav-check-said'), $('update-pill')];
+        assert.deepEqual(left(), [row, null, null, null], 'disposed, only the plain version stays');
+        t.mock.timers.tick(UP_TO_DATE_MS);
+        assert.deepEqual(left(), [row, null, null, null], 'the answer\'s end paints nothing on a disposed row');
     });
 });
 
@@ -1147,7 +1365,8 @@ test('checks coalesce per channel selection: another selection never shares an o
     } finally { globalThis.fetch = prior; }
 });
 
-test('a passive read that began while the check ran never paints over the check\'s answer', async () => {
+test('a passive read that began while the check ran never paints over the check\'s answer', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const env = installDomDouble();
     try {
         const settings = env.el('button', { className: 'nav-row', dataset: { navPage: 'settings' } });
@@ -1328,20 +1547,32 @@ test('a failure of one channel\'s selection does not stand on another\'s row', a
     });
 });
 
-test('a rapid retry replaces the standing answer, and the first result\'s timer never clears the new one', async () => {
+test('a rapid retry replaces the standing answer, and the first result\'s timer never clears the new one', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     await withIndicator(async ({ parts, show, world }) => {
+        const answer = async (status) => {
+            parts().check.click();
+            world.checks.at(-1).resolve({ managed: true, available: false, ...status });
+            await settle();
+        };
         await show({ managed: true, available: false, checked_at: 't0' });
-        parts().check.click();
-        world.checks[0].resolve({ managed: true, available: false, check_ok: true, checked_at: 't1' });
-        await settle();
-        assert.equal(parts().note.textContent, 'Up to date');
-        parts().check.click();
-        world.checks[1].resolve({ managed: true, available: false, check_ok: false, warnings: ['fetch_error:x'], checked_at: 't1' });
-        await settle();
+        await answer({ check_ok: true, checked_at: 't1' });
+        assert.deepEqual([parts().note.hidden, parts().note.textContent], [false, 'Up to date']);
+        await answer({ check_ok: false, warnings: ['fetch_error:x'], checked_at: 't1' });
         assert.deepEqual([parts().note.textContent, parts().note.dataset.tone], ['Check failed', 'error']);
-        await new Promise((resolve) => setTimeout(resolve, 40));
+        t.mock.timers.tick(UP_TO_DATE_MS);
         assert.equal(parts().note.hidden, false, 'the first result\'s timer cleared only its own');
         assert.equal(parts().note.textContent, 'Check failed');
+        // An Up to date that replaces another in its last millisecond lives its own whole life, past the old one's end.
+        await answer({ check_ok: true, checked_at: 't2' });
+        t.mock.timers.tick(UP_TO_DATE_MS - 1);
+        await answer({ check_ok: true, checked_at: 't3' });
+        t.mock.timers.tick(1);
+        assert.deepEqual([parts().note.hidden, parts().said.textContent], [false, 'Up to date'], 'the old answer\'s end is not the new one\'s');
+        t.mock.timers.tick(UP_TO_DATE_MS - 2);
+        assert.equal(parts().note.hidden, false);
+        t.mock.timers.tick(1);
+        assert.deepEqual([parts().note.hidden, parts().said.textContent], [true, ''], 'the new answer ends at its own end');
     });
 });
 
@@ -1519,7 +1750,8 @@ test('a late check answer never revives an offer the row already read consumed a
     });
 });
 
-test('a transient Up to date retires with the selection its press answered for', async () => {
+test('a transient Up to date retires with the selection its press answered for', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     await withIndicator(async ({ parts, show, world }) => {
         await show({ managed: true, available: false, check_ok: null, checked_at: 't1', update_channel: 'stable' });
         parts().check.click();
@@ -1557,7 +1789,8 @@ test('a passive read that names another channel carries nothing of the one befor
     });
 });
 
-test('a resolved POST that names another channel is not the pressing selection\'s answer', async () => {
+test('a resolved POST that names another channel is not the pressing selection\'s answer', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     await withIndicator(async ({ parts, show, world }) => {
         await show({ managed: true, available: false, check_ok: null, checked_at: 't1', update_channel: 'stable' });
         parts().check.click();
@@ -1588,7 +1821,8 @@ test('a resolved POST that names another channel is not the pressing selection\'
     });
 });
 
-test('a saved channel selection invalidates the old selection\'s outcomes and in-flight answers', async () => {
+test('a saved channel selection invalidates the old selection\'s outcomes and in-flight answers', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const channelSaved = () => globalThis.window.emit('ouro:settings-updated',
         { detail: { reason: 'setting saved', source: 'settings-row', row: 'OUROBOROS_UPDATE_CHANNEL',
             page: 'updates', keys: ['OUROBOROS_UPDATE_CHANNEL'] } });
@@ -1709,7 +1943,8 @@ test('an old delayed failed POST never reverts the checkout a later passive read
     });
 });
 
-test('after an accepted channel save the version is plain until the row\'s own read names the selection', async () => {
+test('after an accepted channel save the version is plain until the row\'s own read names the selection', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const env = installDomDouble();
     try {
         const { row, settings } = mountSidebar(env);
@@ -1746,7 +1981,7 @@ test('after an accepted channel save the version is plain until the row\'s own r
         assert.equal(checks[0].selection, 'development', 'the press names the read\'s selection');
         checks[0].resolve({ managed: true, available: false, check_ok: true, checked_at: 't2', update_channel: 'development' });
         await settle();
-        assert.equal(note().textContent, 'Up to date');
+        assert.deepEqual([note().hidden, note().textContent], [false, 'Up to date']);
         // A save whose read fails proves nothing: the version stays plain, and a later read re-arms the row.
         saved({ keys: ['OUROBOROS_UPDATE_CHANNEL'] });
         assert.equal(check().hidden, true);
@@ -1764,14 +1999,15 @@ test('after an accepted channel save the version is plain until the row\'s own r
         assert.equal(checks[1].selection, 'beta');
         checks[1].resolve({ managed: true, available: false, check_ok: true, checked_at: 't3', update_channel: 'beta' });
         await settle();
-        assert.equal(note().textContent, 'Up to date');
+        assert.deepEqual([note().hidden, note().textContent], [false, 'Up to date']);
         controller.dispose();
     } finally {
         env.restore();
     }
 });
 
-test('a press the save overtakes completes with no outcome, and the next press is the new selection\'s own', async () => {
+test('a press the save overtakes completes with no outcome, and the next press is the new selection\'s own', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     await withIndicator(async ({ parts, show, world }) => {
         await show({ managed: true, available: false, checked_at: 't1', update_channel: 'stable' });
         parts().check.click();
@@ -1801,7 +2037,8 @@ test('a press the save overtakes completes with no outcome, and the next press i
     });
 });
 
-test('the old selection\'s unanswered check neither blocks nor clears the new selection\'s press', async () => {
+test('the old selection\'s unanswered check neither blocks nor clears the new selection\'s press', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     // After an accepted save and the read that names the new selection, the version is the check again even though
     // the old press has not replied. That press belongs to the epoch the row left: its busy state is not this
     // selection's, and its late response or rejection writes no outcome and clears nothing of the newer press.
@@ -1923,7 +2160,8 @@ test('a focused check or capsule that goes with nothing left in the row hands fo
     });
 });
 
-test('the live region dedupes by the authored source: a translation in place survives later visits', async () => {
+test('the live region dedupes by the authored source: a translation in place survives later visits', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     await withIndicator(async ({ parts, show, world }) => {
         await show({ managed: true, available: false, checked_at: 't0' });
         parts().check.click();
@@ -2078,7 +2316,7 @@ test('an arrival toast keeps one live update notice per window, replaces only on
     });
 
     // 3. Active install removes the live update toast, and dispose() cleans up on teardown without touching foreign toasts.
-    await withIndicator(async ({ env, show, controller }) => {
+    await withIndicator(async ({ env, show, dispose }) => {
         const toasts = () => [...env.doc.body.querySelectorAll('.toast')];
         const updateToasts = () => updateToastsIn(env.doc);
         const foreign = showToast('Still here', 'info', { ttl: 0, haptic: false });
@@ -2094,7 +2332,7 @@ test('an arrival toast keeps one live update notice per window, replaces only on
         // A newer offer announces, then component teardown (dispose) removes it while keeping foreign toasts.
         await show(verifiedOffer('e'.repeat(40), { checked_at: 't2' }));
         assert.equal(updateToasts().length, 1);
-        controller.dispose();
+        dispose();
         assert.equal(updateToasts().length, 0, 'dispose() removes the live update toast');
         assert.ok(toasts().includes(foreign), 'dispose() never removes foreign toasts');
         foreign.dispose();
@@ -2334,7 +2572,7 @@ test('a hidden page defers its announcement and claims it when it becomes visibl
 
 test('the claim is one transaction that reads the shared record, so the window that claimed first wins', async () => {
     const shaA = 'a'.repeat(40), shaB = 'b'.repeat(40);
-    await withIndicator(async ({ env, show, stored, idb, controller }) => {
+    await withIndicator(async ({ env, show, stored, idb, dispose }) => {
         idb.held = true;  // each transaction waits for the test: the order the engine itself would serialize
         // Two paints of the same build start one claim; a visible peer's transaction committed first wins.
         await show(verifiedOffer(shaA, { checked_at: 't1' }));
@@ -2360,7 +2598,7 @@ test('the claim is one transaction that reads the shared record, so the window t
         assert.deepEqual(seenList(stored), [shaA, shaB]);
         // Disposed while its claim waits: nothing further is claimed, shown or written.
         await show(verifiedOffer('c'.repeat(40), { checked_at: 't3' }));
-        controller.dispose();
+        dispose();
         await idb.step();
         assert.equal(updateToastsIn(env.doc).length, 0, 'a disposed page never claims or keeps its toast');
         assert.ok(!String(stored.get(UPDATE_TOAST_SEEN_KEY) || '').includes('c'.repeat(40)));
@@ -2634,8 +2872,53 @@ test('an after-ready unread GET keeps the verified offer on the row and in its b
     });
 });
 
-// A check that failed over a standing offer says so where it is shown and replaces nothing the row already verified;
-// the offer's facts stand together through the failed answer (Neon 1: the Dashboard\u2019s failed Check).
+test('a Git checkout refusal withdraws the sidebar offer and is shared from both GET and Check', async () => {
+    const sha = 'b'.repeat(40);
+    const offer = verifiedOffer(sha, { current_version: '7.13.4-alpha.0', checked_at: 't1' });
+    const refusal = { ...offer, available: false, safe_to_apply: false, current_sha: '', latest_sha: '',
+        checked_at: '', checked_target_sha: '', check_ok: false, from_cache: false, warnings: ['git_checkout_unverified:proof unavailable'] };
+    const restored = { ...offer, checked_at: 't4' };
+    for (const fromCheck of [false, true]) await withIndicator(async ({ env, show, pill, parts, world }) => {
+        const shared = [], dispatch = globalThis.window.dispatchEvent;
+        globalThis.window.dispatchEvent = (event) => {
+            if (event.type === 'ouro:update-status-read') shared.push(event.detail);
+            return dispatch(event);
+        };
+        await show(offer);
+        assert.equal(pill().hidden, false);
+        assert.equal(updateToastsIn(env.doc).length, 1);
+        const late = updateReadTicket();
+        if (fromCheck) {
+            // Check is reachable from the plain version, not the green Update capsule. An older GET can disclose
+            // another offer while this Check is out, but the Check's own answer must still withdraw it.
+            await show({ ...offer, available: false, checked_at: 't2' });
+            const earlierGet = updateReadTicket();
+            assert.equal(parts().check.hidden, false);
+            parts().check.click();
+            assert.equal(world.checks.length, 1);
+            assert.equal(world.checks[0].selection, 'development');
+            globalThis.window.emit('ouro:update-status-read', { detail: { status: { ...offer, checked_at: 't3' }, ticket: earlierGet, source: 'page' } });
+            assert.equal(pill().hidden, false, 'the earlier GET disclosed an offer while the Check was pending');
+            world.checks[0].resolve(refusal);
+            await settle();
+        } else await show(refusal);
+        const received = shared.at(-1)?.status;
+        assert.deepEqual([received?.available, received?.checked_at, received?.check_ok], [false, '', false]);
+        assert.equal(pill().hidden, true);
+        assert.equal(updateToastsIn(env.doc).length, 0);
+        assert.equal(parts().check.hidden, false, 'the install can check again');
+        world.status = restored;
+        globalThis.window.emit('ouro:update-status-read', { detail: { status: offer, ticket: late, source: 'page' } });
+        assert.equal(pill().hidden, true, 'an older read cannot resurrect the offer');
+        await show(restored);
+        assert.equal(pill().hidden, false, 'a new verified read can restore the offer');
+        assert.equal(parts().note.hidden, true);
+        globalThis.window.emit('ouro:update-status-read', { detail: { status: refusal, ticket: late, source: 'page' } });
+        assert.equal(pill().hidden, false, 'an older refusal cannot invalidate newer evidence');
+    });
+});
+
+// An ordinary failed check leaves the offer; it does not disprove the checkout that was used to find it.
 test('a failed Check answer shared by the Updates page never erases the standing verified offer from the row', async () => {
     const shaB = 'b'.repeat(40);
     await withIndicator(async ({ env, show, pill }) => {
@@ -2836,7 +3119,7 @@ test('losing the claim race to a visible peer retires this window\'s older toast
 
 test('a channel association is written only inside the record\'s transaction, on its own read, and never for a target or channel left behind (Astra 2)', async () => {
     const shaA = 'a'.repeat(40), shaB = 'b'.repeat(40), shaC = 'c'.repeat(40);
-    await withIndicator(async ({ env, show, stored, idb, controller }) => {
+    await withIndicator(async ({ env, show, stored, idb, dispose }) => {
         idb.held = true;
         const queued = idb.queue, step = idb.step;
         await show(verifiedOffer(shaA, { checked_at: 't1' }));
@@ -2880,7 +3163,7 @@ test('a channel association is written only inside the record\'s transaction, on
         await show(verifiedOffer(shaC, { update_channel: 'qa', checked_at: 't5' }));
         assert.equal(queued.length, 1);
         const settled = stored.get(UPDATE_TOAST_SEEN_KEY);
-        controller.dispose();
+        dispose();
         await step();
         assert.equal(stored.get(UPDATE_TOAST_SEEN_KEY), settled, 'a disposed window writes nothing');
     });
@@ -3226,7 +3509,7 @@ test('the menu button\'s dot: a failure keeps its red, an old uncertain attempt\
 
 test('an earlier pending claim checks live wantedTarget and disposal before yielding or clearing a newer claim', async () => {
     const shaA = 'a'.repeat(40), shaB = 'b'.repeat(40), shaC = 'c'.repeat(40), shaD = 'd'.repeat(40), shaE = 'e'.repeat(40);
-    await withIndicator(async ({ env, show, stored, idb, controller, settings }) => {
+    await withIndicator(async ({ env, show, stored, idb, dispose, settings }) => {
         idb.held = true;
         // 1. A's transaction waits while wantedTarget advances to B: A's late decision never clears claimingTarget for B.
         await show(verifiedOffer(shaA, { checked_at: 't1' }));
@@ -3257,7 +3540,7 @@ test('an earlier pending claim checks live wantedTarget and disposal before yiel
         await show(verifiedOffer(shaE, { checked_at: 't5' }));
         stored.set(UPDATE_TOAST_SEEN_KEY, seenRecord([shaA, shaB, shaC, shaD, shaE], { development: shaE }));
         settings.focus();
-        controller.dispose();
+        dispose();
         assert.equal(env.doc.getElementById('update-pill'), null);
         await idb.step();
         assert.equal(env.doc.getElementById('update-pill'), null, 'disposed announcement never remounts #update-pill');
@@ -3267,7 +3550,7 @@ test('an earlier pending claim checks live wantedTarget and disposal before yiel
 
 test('an ordinary page notice survives deferred update holds, peer yield, replacement, clearance, and disposal', async () => {
     const shaA = 'a'.repeat(40), shaB = 'b'.repeat(40), shaC = 'c'.repeat(40), shaD = 'd'.repeat(40);
-    await withIndicator(async ({ env, show, stored, controller }) => {
+    await withIndicator(async ({ env, show, stored, dispose }) => {
         const ordinary = showToast('Saved.', 'ok', { ttl: 0, haptic: false });
         const allToasts = () => [...env.doc.querySelectorAll('#toast-stack .toast:not(.is-hiding)')];
         appendHtml(env.doc.body, '<div aria-modal="true" id="hold-sheet"></div>');
@@ -3295,7 +3578,7 @@ test('an ordinary page notice survives deferred update holds, peer yield, replac
 
         await show(verifiedOffer('f'.repeat(40), { checked_at: 't6' }));
         assert.equal(updateToastsIn(env.doc).length, 1);
-        controller.dispose();
+        dispose();
         assert.deepEqual([updateToastsIn(env.doc).length, allToasts()], [0, [ordinary]], 'controller disposal keeps ordinary notice');
         ordinary.dispose();
     });

@@ -71,11 +71,27 @@ def test_get_masks_row_secrets_and_describes_every_connection(settings_client):
     # ``connection_revisions`` adds ``<id>#<24 hex>`` per row (``owner_settings.connection_revision``): the row's own id
     # plus a process-salted digest, never a bare token.
     assert re.fullmatch(r"openrouter@byok#[0-9a-f]{24}", byok.pop("revision"))
+    assert re.fullmatch(r"openrouter@byok#[0-9a-f]{24}", byok.pop("edit_revision"))
     assert byok == {
         "kind": "openrouter", "name": "byok", "label": "Claude credits", "builtin": False, "enabled": True,
         "configured": True, "source": "settings", "id": "openrouter@byok", "display": "OpenRouter · Claude credits"}
     assert meta["openrouter"]["display"] == "OpenRouter" and meta["openrouter"]["source"] == "settings"
     assert [row["id"] for row in body["_meta"]["connections"]][:2] == ["openrouter", "openrouter@byok"]
+
+
+def test_settings_get_masks_built_in_and_named_aimlapi_secrets(settings_client):
+    client, on_disk, _ = settings_client
+    flat = "flat-fixture-5240"
+    named = {"kind": "aimlapi", "name": "team", "api_key": "named-fixture-5240"}
+    on_disk.update(AIMLAPI_API_KEY=flat, OUROBOROS_CONNECTIONS=[named])
+
+    response = client.get("/api/settings")
+    assert response.status_code == 200
+    assert flat not in response.text and named["api_key"] not in response.text
+    body = response.json()
+    assert body["AIMLAPI_API_KEY"] == "flat-fix..."
+    assert body[CONNECTIONS_KEY] == [{**named, "api_key": "named-fi..."}]
+    assert {"aimlapi", "aimlapi@team"} <= {row["id"] for row in body["_meta"]["connections"]}
 
 
 def test_a_consent_is_saved_as_the_id_of_its_endpoint_and_read_back_as_the_admission(settings_client, monkeypatch, tmp_path):
@@ -454,31 +470,39 @@ def _post_ok(client, body):
 
 
 def test_a_new_openai_key_is_saved_on_responses_and_then_keeps_its_api(settings_client):
-    client, _on_disk, saved = settings_client
-    for body, surface in (({"OPENAI_API_KEY": "sk-proj-new-0123456789"}, "responses"),
-                          ({"OPENAI_API_KEY": "sk-proj-next-0123456789"}, "responses"),  # no longer new
-                          ({"OPENAI_API_SURFACE": " Chat_Completions "}, "chat_completions"),
-                          ({"OPENAI_API_KEY": "sk-proj-third-0123456789"}, "chat_completions")):
+    client, on_disk, saved = settings_client
+    key, surface_key = "OPENAI_API_KEY", "OPENAI_API_SURFACE"
+    first = _post_ok(client, {key: "sk-proj-new-0123456789"})
+    assert first[surface_key] == saved[surface_key] == on_disk[surface_key] == "responses"
+    for body, surface in (({key: "sk-proj-next-0123456789"}, "responses"),
+                          ({surface_key: " Chat_Completions "}, "chat_completions"),
+                          ({key: "sk-proj-third-0123456789"}, "chat_completions")):
         shown = _post_ok(client, body)
-        assert saved["OPENAI_API_SURFACE"] == surface and shown["OPENAI_API_SURFACE"] == surface
+        assert (surface_key in saved) == (surface_key in body)
+        assert shown[surface_key] == on_disk[surface_key] == surface
 
 
 @pytest.mark.parametrize("in_document", [True, False], ids=["saved", "environment"])
 def test_an_openai_key_already_read_stays_on_chat_completions(settings_client, monkeypatch, in_document):
     import server as srv
+    from ouroboros.provider_models import openai_api_surface
 
     client, on_disk, saved = settings_client
-    document = copy.deepcopy(on_disk)
-    view = {**document, "OPENAI_API_KEY": "sk-proj-old-0123456789"}  # what load_settings reads
+    key, surface_key = "OPENAI_API_KEY", "OPENAI_API_SURFACE"
+    launch = {} if in_document else {key: "sk-proj-old-0123456789"}
     if in_document:
-        document = copy.deepcopy(view)
+        on_disk.update({key: "sk-proj-old-0123456789", surface_key: ""})
+    def load():
+        return {surface_key: "", **launch, **copy.deepcopy(on_disk)}
+
     gateway = srv._gateway_settings
-    monkeypatch.setattr(srv, "load_settings", lambda: copy.deepcopy(view))
-    monkeypatch.setattr(gateway, "_owner_read_settings_raw", lambda: copy.deepcopy(document))
-    monkeypatch.setattr(gateway, "settings_read_view", lambda **_: (copy.deepcopy(view), copy.deepcopy(document)))
-    response = client.post("/api/settings", json={"OPENAI_API_KEY": "sk-proj-typed-0123456789"})
-    assert response.status_code == 200, response.text
-    assert saved["OPENAI_API_KEY"] == "sk-proj-typed-0123456789" and saved["OPENAI_API_SURFACE"] == ""
+    monkeypatch.setattr(srv, "load_settings", load)
+    monkeypatch.setattr(gateway, "_owner_read_settings_raw", lambda: copy.deepcopy(on_disk))
+    monkeypatch.setattr(gateway, "settings_read_view", lambda **_: (load(), copy.deepcopy(on_disk)))
+    shown = _post_ok(client, {key: "sk-proj-typed-0123456789"})
+    assert saved[key] == "sk-proj-typed-0123456789" and surface_key not in saved
+    assert (surface_key in on_disk) is in_document  # no change to the source that selected the API
+    assert openai_api_surface(shown[surface_key]) == "chat_completions"
 
 
 def test_a_new_named_openai_row_is_saved_on_responses_and_a_kept_row_keeps_its_api(settings_client):

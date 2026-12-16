@@ -147,7 +147,10 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
         "supervisor.events_runtime_controls", "ouroboros/tools/control_runtime.py"),
     "free_storage": _handled(
         "supervisor.events_runtime_controls", "ouroboros/tools/control_storage.py",
-        note="the mind's Storage -> Free (owner Q3 = A): the server's one Free owner runs it with the supervisor's probes"),
+        note="the mind's whole-pool preview or run through the server's Free owner"),
+    "free_storage_plan": _handled(
+        "supervisor.events_runtime_controls", "ouroboros/tools/control_storage.py",
+        note="one ordinary-pool page or exact removal, never the legacy whole-pool action"),
     "review_late_result": _handled(
         "supervisor.cognitive_operations", "ouroboros/review_custody.py"),
     "schedule_subagent": _handled(

@@ -115,10 +115,11 @@ class ObservingGateway:
         pytest.fail(f"pure collection called gateway.{name}")
 
 
-def _started(root, *, operation_id="op-session", slot_id="s", run_id="", wire_schema=None):
+def _started(root, *, operation_id="op-session", slot_id="s", run_id="", wire_schema=None, requested_access=""):
     custody.emit(root, custody.START_REQUESTED, {
         "invocation_id": f"inv-{operation_id}", "task_id": TASK, "operation_id": operation_id, "slot_id": slot_id,
         "surface": SURFACE, "root_task_id": TASK, "request": {"prompt": "review", "harnesses": ["codex"],
+            **({"access": requested_access} if requested_access else {}),
             **({"outputSchema": wire_schema} if wire_schema is not None else {})}})
     if run_id:
         custody.emit(root, custody.STARTED, {"run_id": run_id, "invocation_id": f"inv-{operation_id}",
@@ -227,7 +228,7 @@ def test_a_stopped_run_with_unreadable_output_keeps_that_named_gap_through_its_c
     assert receipt(again) == message and calls == observed  # nothing generated, nothing read from the engine again
 
 
-@pytest.mark.parametrize('telemetry', ['observed', 'missing', 'duplicate_attempt'])
+@pytest.mark.parametrize('telemetry', ['observed', 'access_missing', 'missing', 'duplicate_attempt'])
 def test_cold_collection_preserves_only_final_attempt_identity(tmp_path, forbid_effects, monkeypatch, telemetry):
     from ouroboros.review_projection import compact_review_projection
 
@@ -243,14 +244,17 @@ def test_cold_collection_preserves_only_final_attempt_identity(tmp_path, forbid_
         (final / 'telemetry.yaml').write_text(json.dumps(record), encoding='utf-8')
     detail = {'summary': {'state': 'succeeded', 'runDir': str(final.parent), 'model': 'request-echo'},
               'primaryOutput': {'text': PASS, 'truncated': False}}
+    if telemetry == 'observed':
+        detail['summary']['effectiveAccess'] = 'workspace_write'
     calls = _observe(monkeypatch, detail)
-    _started(tmp_path, run_id='run-live')
+    _started(tmp_path, run_id='run-live', requested_access='readonly')
     run = _session_run()
     run['slot_roster'][0].update(model='codex=requested-model', session_target='codex=requested-model')
     actor, _fact = _collect(run, tmp_path, _ctx(tmp_path))
     usage = actor['usage']
     assert _verdict(actor) == 'PASS'
-    expected = telemetry == 'observed'
+    expected = telemetry in {'observed', 'access_missing'}
+    assert usage['applied_access'] == ('workspace_write' if telemetry == 'observed' else '')
     assert usage['resolved_model'] == ('actual-model' if expected else '')
     assert usage['applied_profile'] == ('actual-profile' if expected else '')
     assert usage['delegated_route'] == ('actual-harness' if expected else '')

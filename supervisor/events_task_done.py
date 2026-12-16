@@ -238,7 +238,7 @@ def _authoritative_terminal_cost(
 
 
 def _terminal_cost_probe(
-    drive_root: pathlib.Path, task_id: str, current: dict,
+    drive_root: pathlib.Path, task_id: str, current: dict, *, store_failures: list | None = None,
 ) -> tuple[str, dict, tuple[bool, str] | None]:
     """Compare one owner's addressed task/root summaries with its stored cost."""
     from ouroboros.task_status import SETTLED_STATUSES
@@ -255,7 +255,8 @@ def _terminal_cost_probe(
     authority = pathlib.Path(current.get("budget_drive_root") or drive_root).resolve()
     from ouroboros.delegate_custody_usage import cost_coverage, cost_snapshot, with_cost_coverage
     custody = cost_snapshot(authority, task_id="" if scopes[0] else task_id,
-                            root_task_id=scopes[1] if scopes[0] else "", custody_root=drive_root)
+                            root_task_id=scopes[1] if scopes[0] else "", custody_root=drive_root,
+                            store_failures=store_failures)
     degraded = usage_store.integrity_degraded(authority)
     with usage_store.read(authority) as txn:
         joined = cost_coverage(custody, txn, authority)
@@ -276,7 +277,7 @@ def _terminal_cost_probe(
 
 
 def _refresh_terminal_task_cost(
-    drive_root: pathlib.Path, task_id: str, *, current: dict | None = None,
+    drive_root: pathlib.Path, task_id: str, *, current: dict | None = None, store_failures: list | None = None,
 ) -> bool:
     """True once available coverage and money agree with the stored projection.
 
@@ -290,7 +291,8 @@ def _refresh_terminal_task_cost(
 
     if current is None:
         current = load_task_result(drive_root, task_id, strict=True) or {}
-    outcome, fields, _ = _terminal_cost_probe(pathlib.Path(drive_root), task_id, current)
+    diagnostics = {} if store_failures is None else {"store_failures": store_failures}
+    outcome, fields, _ = _terminal_cost_probe(pathlib.Path(drive_root), task_id, current, **diagnostics)
     coverage_available = (fields.get("cost_custody") or {}).get("status", "available") == "available"
     if outcome == "equal":
         return coverage_available

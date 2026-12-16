@@ -60,6 +60,7 @@ function jobPhrase(fact, now) {
     if (fact.last_error) {
         return fmt('{job}: stopped by an error ({error}, {when})', { job, error: fact.last_error.class, when: whenLabel(fact.last_error.at, now) });
     }
+    const errors = fact.errors > 0 ? plural(fact.errors, '{n} error', '{count} errors') : '';
     const compressing = fact.id === 'record_compression' && fact.state !== 'unsupported' && fact.compressed > 0;
     if (Array.isArray(fact.holds) || isSize(fact.released)) {  // a pass's report: what it released, what it holds and why
         // A count only from a pass that keeps one: a job that holds without counting what it released says none, never 0.
@@ -69,11 +70,12 @@ function jobPhrase(fact, now) {
                 : fact.at ? fmt('{job}: last change {when}', { job, when: whenLabel(fact.at, now) }) : job;
         const parts = [head,
             isSize(fact.released) ? plural(fact.released, '{n} released', '{count} released') : '',
-            holdsPhrase(fact, now), fact.errors > 0 ? plural(fact.errors, '{n} error', '{count} errors') : ''];
+            holdsPhrase(fact, now), errors];
         return parts.filter(Boolean).join(' · ');
     }
     if (compressing) return compressionLine(fact, job);
-    return fmt(JOB_STATES[fact.state] || '{job}: {state}', { job, state: String(fact.state || '') });
+    const status = fmt(JOB_STATES[fact.state] || '{job}: {state}', { job, state: String(fact.state || '') });
+    return fact.id === 'runtime_retirement' && fact.state === 'pending' && errors ? `${status} · ${errors}` : status;
 }
 
 /** One place's removers as one line ('' when nothing removes it). */

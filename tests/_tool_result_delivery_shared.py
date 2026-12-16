@@ -14,9 +14,10 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 
-def measured_fit(*, window: Optional[int] = None, target: Optional[int] = None,
-                 reserve: int = 0, density: float = 1.0, calls: Optional[List[Dict[str, Any]]] = None):
-    """``fit_candidate(messages, schemas)`` bound to a route window / owner target."""
+def measured_fit(*, window: Optional[int] = None, target: Optional[int] = None, reserve: int = 0,
+                 density: float = 1.0, calls: Optional[List[Dict[str, Any]]] = None, tail: Optional[int] = None):
+    """``fit_candidate(messages, schemas)`` bound to a route window / owner target. ``tail``: the tokens the caller's
+    next send adds after each candidate, priced as Main's own batch prices them (``send_tail``); None prices none."""
     from ouroboros.context_fit import estimate_context_prompt_tokens
 
     def fit(messages: list, schemas: list) -> Dict[str, Any]:
@@ -34,6 +35,8 @@ def measured_fit(*, window: Optional[int] = None, target: Optional[int] = None,
             "accepted": True,
             "strict_bound_proven": False,
         }
+        if tail is not None:
+            measurement["send_tail"] = lambda pending: (tail, density)
         if calls is not None:
             calls.append(measurement)
         return measurement
@@ -84,6 +87,11 @@ def read_menu_json(ctx, source, *, multipage=False):
     assert hashlib.sha256(raw.encode()).hexdigest() == source["sha256"]
     assert len(raw.encode()) == source["size"] and raw.splitlines() == [raw]
     return json.loads(raw)
+
+
+def review_menu_entries(ctx, menu):
+    """Read the complete decision menu from either of its actual delivery forms."""
+    return (read_menu_json(ctx, menu['source']) if 'remaining_entries' in menu else menu)['entries']
 
 
 def delivery_ctx(tmp_path: pathlib.Path, task_id: str = "delivery-task"):

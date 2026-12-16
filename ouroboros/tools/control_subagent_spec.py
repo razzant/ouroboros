@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+from ouroboros.persistent_reasoning import persistent_parameter, scheduled_intent
 
 VALID_SUBTASK_MEMORY_MODES = frozenset({"forked", "empty"})
 # The fields a parent may widen a child's memory view by: the ones its description offers, no other ViewSpec field.
@@ -42,18 +43,15 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "subagent_id": {
             "type": "string",
             "description": (
-                "Exact Available subagents actor id. The child snapshots that row; later Settings "
-                "edits cannot retarget it."
+                "Exact actor id from Available subagents. The child freezes that row against later Settings edits."
             ),
         },
         **computer_request_parameters(),
         "supervisor": {
             "type": "string",
             "description": (
-                "Optional enabled API-model row id from Available subagents for an Agent-session "
-                "child's supervisor, including subscription-backed models. Captures its model, "
-                "effort, account and processing preference. Omit to inherit my actual current "
-                "send binding. Agent-session rows cannot supervise; API children have no separate supervisor."
+                "Session-only supervisor: enabled API-model id from Available subagents (subscriptions too). "
+                "Captures model, effort, account and processing preference; omit for my current send binding."
             ),
         },
         "access": {"type": "string", "enum": ["inherit", *SESSION_ACCESS_LOWERING], "default": "inherit", "description":
@@ -64,30 +62,28 @@ def schedule_subagent_properties() -> Dict[str, Any]:
                 'private checking copy owes no apply: do not call integrate_delegated_patch to apply or reject its '
                 'changes.'
             )},
-        "objective": {"type": "string", "description": "Focused OUTCOME and scope, not a step-by-step script. A harness-dispatched child forwards work to its delegated run; a scripted objective can read as orders to execute natively."},
+        "objective": {"type": "string", "description": "Focused OUTCOME and scope, not steps. A session child forwards it to its run; a script can read as native orders."},
         "expected_output": {"type": "string", "description": "Child's concrete handoff."},
-        "role": {"type": "string", "description": "Optional freeform lineage/UI role, e.g. architecture-reviewer; omission assigns no role."},
-        "context": {"type": "string", "description": "Optional reference context, not instructions: give the purpose, prior decisions and material paths. For a harness-dispatched child this goes in the work order. See input_sources for what the host adds; it does not attach the whole conversation. Put recipes and details here, not in objective."},
+        "role": {"type": "string", "description": "Freeform lineage/UI role, e.g. architecture-reviewer; omit for none."},
+        "context": {"type": "string", "description": "Optional reference context, not instructions: purpose, prior decisions, material paths, recipes and details. For sessions it goes in the work order. See input_sources for what the host adds; it does not attach the whole conversation."},
         "input_sources": {
             "type": "string", "enum": ["shared", "declared"],
             "description": (
                 (
                     "Every child starts with my human's words for the work verbatim and dated, the marks in force and "
-                    'the knowledge outline, plus task authority. Native children/nannies also receive full SYSTEM/BIBLE '
-                    'and the body map. Omit or shared: normal research, implementation and review. Native adds '
+                    'the knowledge outline and task authority. Native children/nannies get full SYSTEM/BIBLE '
+                    'and the body map. Omit or shared: normal work. Native adds '
                     "room-claiming and linked note heads, my identity, life's top-level account (except nannies), room "
-                    'page, full assignment and attachments. Session leaves get the work order and those heads. Each '
-                    "fresh start or Continue may repeat eligible linked sources' complete rows from recorded link "
-                    "positions, including other people's words. See delegate_start for fit/refusals. declared: only for "
-                    'an independent first position or judge kept deliberately blind. Supply '
+                    'page, full assignment and eligible attachments. Sessions get the order and those heads. '
+                    "Starts and Continues may repeat eligible linked sources' complete rows from recorded link "
+                    "positions, including others' words (fit: delegate_start). declared: only for "
+                    'an independent first position or blind judge. Supply '
                     'objective/context/constraints without automatically loaded note heads or other shared memory '
-                    '(identity, life account, room page), dialogue, inherited parent context or attachments. Give the '
-                    "question and common raw material without my answer or peers' conclusions. Either choice can select "
-                    'knowledge_notes: whole notes for the first session start, addresses only for API children. Other '
-                    'knowledge stays one read away. A declared parent passes declared by omission and refuses shared. '
-                    'Selection lasts this task. The assignment defines retention/collaboration; results/messages may '
-                    'broaden input. It prescribes no exchange sequence or transport, provides no access isolation and '
-                    'implies nothing about provider context or priors.'
+                    '(identity, life account, room page), dialogue, inherited parent context or attachments in the brief. '
+                    "Give the question and common sources without my or peers' answers. Either choice can select "
+                    'knowledge_notes. Other knowledge stays one read away. A declared parent passes declared and refuses shared. '
+                    'Selection lasts this task. The assignment defines retention/collaboration; results/mail may broaden input. '
+                    'Selection prescribes no exchange sequence or transport, isolates no access and implies no provider context or priors.'
                 )
             ),
         },
@@ -100,25 +96,23 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "memory_view": {
             "type": "object",
             "description": (
-                "Optional widening of the child's memory view by field, e.g. {\"knowledge\": true} starts it with the whole "
-                "knowledge base instead of the outline. Fields: story, room_page, room_lanes, origin_words, "
-                "other_conversations, marks (all|room_and_global), knowledge, owner_words. An API child starts with my "
-                "story at the level my memory fits at now, whole where I hold none, each shortened record by its address: "
-                "story true starts it whole, false leaves it out. Otherwise it only widens: my human's words and the marks "
-                "in force can be turned on, never off (owner_words false and marks none are refused), and any other "
-                "field is refused here. Omitted: the role's default view. A value the view does not know is refused "
-                "at the child's start with the role default and one event."),
+                "Omit for the role default. Widen by field: {\"knowledge\": true} gives the whole knowledge base, "
+                "not its outline. Fields: story, room_page, room_lanes, origin_words, other_conversations, "
+                "marks (all|room_and_global), knowledge, owner_words. An API child gets my story at the level my memory "
+                "fits at now, whole if I hold none, shortened records by address. story true sends it whole, false "
+                "omits it. Otherwise widen only: my human's words and active marks can be turned on, never off. "
+                "Other fields, owner_words false and marks none are refused here. Unknown values at child start: "
+                "refusal, role default, one event."),
         },
         "memory_mode": {
             "type": "string",
             "enum": sorted(VALID_SUBTASK_MEMORY_MODES),
             "description": (
                 (
-                    'Execution-drive seed. forked (default) copies stable identity/WORLD/registry/knowledge, except '
-                    'knowledge for Project children. empty seeds that drive with nothing, not a blank context: ordinary '
-                    'context retains canonical governance (BIBLE/SYSTEM/reference books) and shared data-root memory. '
-                    'shared is disabled for live local subagents. input_sources=declared selects automatic inputs '
-                    'independently.'
+                    'Execution-drive seed. forked (default) copies stable identity/WORLD/registry/knowledge; Project '
+                    'children skip copying knowledge. empty seeds that drive with nothing, not a blank context: canonical '
+                    'governance (BIBLE/SYSTEM/reference books) and shared data-root memory remain. shared is disabled for live local '
+                    'subagents. input_sources=declared is independent.'
                 )),
         },
         "workspace_root": {"type": "string", "description": "Parent-readable existing start folder (default parent's), including Git subdirectories for native readers. self_worktree copies a Git worktree root. external_workspace accepts either root or both equal. For genesis, omit workspace_root. No access grant."},
@@ -132,33 +126,41 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             # self_worktree (the trap behind the read-only-audit cancel-storm). It is NOT
             # an acting VALID_WRITE_SURFACES member — it normalizes to the omit path.
             "enum": ["read_only", "self_worktree", "external_workspace", "genesis"],
-            "description": "read_only (default/omitted) keeps the native child/nanny read-only. Acting surfaces self_worktree, external_workspace (native children write shared files directly) and genesis are defined with their integration in the tool description; they require mutative subagents enabled (default ON in advanced/pro).",
+            "description": "read_only (default) keeps native child/nanny read-only. Acting surfaces above require mutative subagents enabled (default ON in advanced/pro). With external_workspace native children write shared files directly.",
         },
         "write_root": {"type": "string", "description": "external_workspace project directory, with or without Git; never runtime data, including installed skills. Omit for a new cooperative shared Git tree. Ignored for self_worktree (source: workspace_root), read_only and genesis (own empty root)."},
         "directory_strategy": {
             "type": "string", "enum": ["direct", "copy"],
-            "description": "Agent-session ordinary folders: direct (default/omitted) works there; copy uses a separate scope_paths copy and returns changes for application. Choose for the task/owner preference. Acting children only; non-acting children omit this and scope_paths (direct without scope also means omitted). Native/API children use shared files, never copy.",
+            "description": "Acting Agent sessions on ordinary folders: direct (default) edits the source; copy stages scope_paths and returns changes for apply. Omit both for read-only, Ask or Plan (direct without scope equals omission). Native/API children use shared files.",
         },
         "workspace": {
             "type": "string", "enum": ["copy", "in_place"],
-            "description": "Agent-session Git writers (an acting write_surface): copy (default) gives the harness a private copy whose diff the parent applies or rejects; in_place lets it work directly in the child's own write root, for example a self_worktree copy that is already private: its edits land at once, nothing is captured for apply or reject, undo is through git, and two in-place writers in one folder mix their edits.",
+            "description": "Acting Agent sessions on Git: copy (default) returns a private diff; in_place writes in the child's own root with no capture. Undo through Git; writers can mix edits. Omit for Ask or Plan.",
         },
         "scope_paths": {
             "type": "array", "items": {"type": "string"},
             "description": "Agent-session ordinary folders: relative inputs for copy (nonempty required), or direct capture footprint including future outputs. ['.'] selects the whole folder. Native children declare outputs on file/process tools.",
         },
         **attachment_parameters(
-            "Your retained inputs, for an agent_session child only (API children refuse both): the first start of "
-            "the child's work order attaches them; its later starts, continuations and replacements select their own. "
-            "With input_sources=declared only these inputs are copied to the child."),
+            "Session children only (API children refuse both). First work-order start imports selected retained "
+            "inputs (parent manifest or owner_text mail, listed in the work order). Later starts, continuations and "
+            "replacements reselect. With declared inputs only these enter the scheduled manifest. Automatic folderless "
+            "lineage copies can include other files unless replaced by nonempty input_files. Read rights stay."),
+        "inherited_attachment_paths": {
+            "type": "array", "items": {"type": "string"},
+            "description": "Shared only: omit for default initial copies, [] for none, or list up to 32 distinct staged "
+            "attachments/<name> paths (images allowed) from initial inputs or owner_text mail (routed late answers "
+            "included, live quiz_answer excluded). The cutoff is at scheduling, even for unread mail. "
+            "Read rights and later addressed files stay. "
+            "attachment_paths imports within this set.",
+        },
         **input_files_parameter(
-            "Omit write_surface or use read_only. Checked for caller and child before queueing; [] reports an empty "
-            "receipt. API children read each copy with read_file. The first session start verifies retained bytes "
-            "unless it explicitly replaces the selection."),
+            "Omit write_surface or use read_only. Checks caller and child before queueing. [] gives an empty receipt. "
+            "API children use read_file. The first session start verifies retained bytes unless it replaces the selection."),
         **knowledge_notes_parameter(
-            "Checked before queueing. The first session start uses these whole current notes unless it explicitly "
-            "selects its own. Continuations and replacements do not inherit the selection. An API child receives "
-            "only the addresses. Explicit selections work with declared input. Omit or pass [] to name none."),
+            "Checked before queueing. The first session start uses these whole current notes unless it selects its own. "
+            "Continuations and replacements reselect. An API child receives only the addresses. "
+            "Explicit selections work with declared input. Omit or [] for none."),
         "protected_paths_grant": {"type": "boolean", "default": False, "description": "Allow the child to modify protected paths in its self_worktree, directly or by applying its own children's patches. Pro runtime mode needs it, Cyber Pro does not, lower modes refuse either way; you still re-check at integration."},
         "external_tool_grants": {"type": "array", "items": {"type": "string"}, "description": "Optional extension/MCP tool names to grant this mutative child. Denied by default."},
         "allowed_origins": {
@@ -171,23 +173,23 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "max_children": {"type": "integer", "default": 0, "description": "Optional cap on how many direct children this child may have admitted in its whole lifetime, finished ones included; a start past it is refused (0 = inherit your cap; never above it)."},
         "requested_depth": {
             "type": "integer", "default": 0,
-            "description": "Intended absolute nesting depth from root=0 (children=1, grandchildren=2, great-grandchildren=3). Recorded as your request and reported as requested/permitted/achieved on the root result; never changes configured caps. 0/omitted means no request.",
+            "description": "Intended absolute nesting depth from root=0 (child=1, grandchild=2, great-grandchild=3). Recorded as your request; never changes configured caps. Root reports requested/permitted/achieved. 0/omitted: no request.",
         },
         "required_capabilities": {
             "type": "array",
             "items": {"type": "string", "enum": list(SUBAGENT_CAPABILITIES)},
-            "description": "Required capabilities (e.g. shell/vcs/write/service), reconciled with the selected profile before spawning. Use this enum, not prose.",
+            "description": "Required capabilities (e.g. shell/write); select by enum, not prose. Checked against the selected profile before spawning.",
         },
         "effort": {
             "type": "string", "enum": ["auto", *EFFORT_SCALE], "default": "auto",
             # `auto` is the provider-safe spelling of omission (a strict schema may fill it).
             "description": (
-                "This child's reasoning effort: auto/omitted = the level I work at, clamped into its "
-                "helper bounds. A level in the model name always holds; otherwise in Cyber Pro my request is applied "
-                "as asked; otherwise a row my human pinned keeps its level; otherwise a request beyond the bounds "
-                "runs at the nearest bound. The result says so. For a session row this is the delegated run's level."
+                "Model-named effort wins. Otherwise Cyber Pro applies an explicit request as asked; other modes honor the "
+                "owner pin or clamp to helper bounds. auto/omitted keeps the pin or inherits my working level within bounds. "
+                "The receipt says so; for sessions this is the delegated run's effort."
             ),
         },
+        "persistent": persistent_parameter(),
         "deadline_at": {
             "type": "string",
             "description": "ISO-8601 UTC instant after which this child's work is no longer useful. NARROWING ONLY: the earlier of this and the parent's deadline wins; omission inherits the parent's.",
@@ -196,10 +198,10 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "Concrete, checkable 'done' claims for this child as plain strings. Become contract "
-                "acceptance_claims, ids claim_1..N in list order; verify_and_record links receipts by "
-                "criterion_id for per-claim support at absorption. Parent claims are NEVER inherited. "
-                "Omit unless you can state real checks; omitted/empty/blank means no claims."
+                "Checkable done claims as strings; omit unless you can name real checks. "
+                "Contract acceptance_claims assigns IDs claim_1..N in order. "
+                "verify_and_record links receipts by criterion_id for per-claim support at absorption. Parent claims are NEVER inherited. "
+                "Omitted, empty or blank means no claims."
             ),
         },
         "route_options": {
@@ -335,6 +337,16 @@ def _relative_paths(paths: Any) -> bool:
         or PureWindowsPath(path).root or ".." in PurePosixPath(path).parts for path in paths)
 
 
+def readonly_placement_refusal(options: Dict[str, Any], selection: str) -> str:
+    """A read-only session cannot honor a writer's placement. Reject it before queuing the child."""
+    from ouroboros.delegate_directory import default_shaped_directory_options
+
+    if options.get("workspace") == "in_place" or not default_shaped_directory_options(
+            options.get("directory_strategy"), options.get("scope_paths")):
+        return one_refusal([f"{selection} is read-only: omit directory_strategy and scope_paths; do not use workspace='in_place'"])
+    return ""
+
+
 def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
                                unsupported: Any = ()) -> tuple[Dict[str, Any], str]:
     """Normalize and validate the public schedule_subagent fields.
@@ -357,14 +369,23 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
         item.strip() for item in (params.get("acceptance_claims") or []) if isinstance(item, str) and item.strip()
     ]
     requested_effort = requested_child_effort(params.get("effort"), "schedule_subagent")[0]
+    persistent, refusal = scheduled_intent(ctx, params.get("persistent"), requested_effort, params.get("mode"))
+    if refusal:
+        return {}, refusal
     directory_options = {}  # the folder fields' own values passed the shape pass
     if "directory_strategy" in params:
         directory_options["directory_strategy"] = params["directory_strategy"]
     if "scope_paths" in params:
         directory_options["scope_paths"] = list(params["scope_paths"])
+    from ouroboros.delegate_directory import DIRECTORY_OPTIONS_NEED_WRITE, default_shaped_directory_options
+
+    has_geometry = not default_shaped_directory_options(
+        directory_options.get("directory_strategy"), directory_options.get("scope_paths"))
+    mode, workspace = params.get("mode"), params.get("workspace")
+    if mode in ("ask", "plan") and (error := readonly_placement_refusal(params, f"mode={mode!r}")):
+        return {}, error
     if directory_options.get("directory_strategy") == "copy" and not directory_options.get("scope_paths"):
         return {}, "⚠️ TOOL_ARG_ERROR (schedule_subagent): copy requires scope_paths; use ['.'] to select the whole folder."
-    from ouroboros.delegate_directory import DIRECTORY_OPTIONS_NEED_WRITE, default_shaped_directory_options
 
     if "attachment_paths" in params or "attachment_import" in params:  # membership is checked while copying
         from ouroboros.delegate_documents import DocumentSelectionError, selection_options
@@ -385,12 +406,11 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
         if directory_options["input_files"] and str(params.get("write_surface") or "").strip().lower() not in {"", "read_only"}:
             return {}, ("⚠️ TOOL_ARG_ERROR (schedule_subagent): input_files_readonly_only: input_files prepares inputs "
                         "for a read-only child; omit it or write_surface.")
-    if params.get("workspace") == "in_place":  # the documented default geometry is no folder request, as at delegate_start
+    if workspace == "in_place":  # the documented default geometry is no folder request, as at delegate_start
         surface = str(params.get("write_surface") or "").strip().lower()
         in_the_way = [] if surface in {"self_worktree", "external_workspace", "genesis"} else [
             f"write_surface={params['write_surface']!r}" if params.get("write_surface") else "no write_surface"]
-        if not default_shaped_directory_options(directory_options.get("directory_strategy"),
-                                                directory_options.get("scope_paths")):
+        if has_geometry:
             in_the_way += ["directory_strategy='copy'"] * (directory_options.get("directory_strategy") == "copy") + [
                 "scope_paths"] * bool(directory_options.get("scope_paths"))
         if in_the_way:
@@ -405,10 +425,7 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
     # costs the parent one argument fix instead. `read_only` is the provider-safe
     # alias for omitting the surface, so both spellings take the read-only path the
     # scheduler's own constraint selector takes.
-    if str(params.get("write_surface") or "").strip().lower() in {"", "read_only"} and (
-        not default_shaped_directory_options(
-            directory_options.get("directory_strategy"), directory_options.get("scope_paths"))
-    ):
+    if has_geometry and str(params.get("write_surface") or "").strip().lower() in {"", "read_only"}:
         return {}, "⚠️ TOOL_ARG_ERROR (schedule_subagent): " + DIRECTORY_OPTIONS_NEED_WRITE
     from ouroboros.contracts.task_contract import normalize_resource_policy
     from ouroboros.presence_authority import presence_ceiling_from_context
@@ -437,6 +454,19 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
             input_source_fields["input_sources"] = selected
     except ValueError as exc:
         return {"reason": "INPUT_SOURCE_SELECTION_INVALID"}, f"⚠️ TOOL_ARG_ERROR (schedule_subagent): {exc}."
+    if "inherited_attachment_paths" in params:
+        from ouroboros.delegate_documents import DocumentSelectionError, validate_attachment_paths
+
+        paths = params["inherited_attachment_paths"]
+        try:
+            validate_attachment_paths(paths, "inherited_attachment_paths")
+        except DocumentSelectionError as exc:
+            return {}, SCHEDULE_REFUSAL + exc.detail
+        if input_source_fields.get("input_sources") == "declared":
+            return {}, SCHEDULE_REFUSAL + "inherited_attachment_paths requires shared input_sources."
+        if not set(directory_options.get("attachment_paths", ())).issubset(paths):
+            return {}, SCHEDULE_REFUSAL + "attachment_paths must be a subset of inherited_attachment_paths."
+        input_source_fields["inherited_attachment_paths"] = list(paths)
     resource_policy = normalize_resource_policy(parent.get("resource_policy") or metadata.get("resource_policy"))
     if "allowed_origins" in selections:
         origins = selections["allowed_origins"]
@@ -463,7 +493,7 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
         **({"named_note_selection": selections["named_note_selection"]} if "named_note_selection" in selections else {}),
         **({"route_options": selections["route_options"]} if "route_options" in selections else {}),
         **input_source_fields,
-        **directory_options,
+        **directory_options, **persistent,
     }, ""
 
 

@@ -9,10 +9,14 @@ belong to ``openrouter_cost`` and the accounting writer, never normalization.
 
 from __future__ import annotations
 
+import hmac
 import logging
 import re
+import secrets
+from dataclasses import dataclass
+from decimal import Decimal, DecimalException
 from math import isfinite
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Tuple
 
 from ouroboros.provider_models import normalize_model_identity
 from ouroboros.config import runtime_setting
@@ -563,87 +567,141 @@ def fetch_openrouter_endpoint_pricing(model: str, *, timeout_sec: float = 5.0) -
         return {}
 
 
-def fetch_cloudru_pricing(*, timeout_sec: float = 5.0) -> Dict[str, Tuple[Optional[float], ...]]:
-    """Fetch cloud.ru Foundation Models pricing as ``cloudru/<id>`` -> per-1M USD.
+_CLOUDRU_CACHE_SALT = secrets.token_bytes(32)
 
-    cloud.ru's ``GET /v1/models`` returns per-model ``metadata`` with token costs
-    (``prompt_tokens_cost``, ``generated_tokens_cost``, ``cache_read_tokens_cost``,
-    ``cache_write_tokens_cost``) in RUB per 1M tokens — i.e. the real resale price
-    the owner pays. We convert to USD via ``OUROBOROS_RUB_USD_RATE`` so the catalog
-    is the SSOT for ALL cloud.ru models (no hardcoded per-model table). Models with
-    ``is_billable=false`` is an exact free row; missing billability or an absent
-    explicit ``OUROBOROS_RUB_USD_RATE`` stays unknown. Returns {} when the catalog
-    cannot be queried. Tuples are ``(input, cached_read, cache_write, output)``.
-    The one ``cloudru`` catalog every connection reads is the public endpoint's: a built-in
-    connection moved to another base (reported cost only) fills it with nothing (#5062)."""
-    import logging
-    log = logging.getLogger("ouroboros.llm")
 
-    from ouroboros.llm_routing import provider_reported_cost_only, resolve_target
+@dataclass(frozen=True)
+class CloudruCatalog:
+    """Secret-free attempt binding. The process-local key tag is not a credential or a ledger field."""
 
+    connection: Tuple[str, str, str, str]
+    credential_tag: str
+    rate: Optional[Decimal]
+
+    @property
+    def cache_key(self) -> tuple:
+        return ("cloudru", self.connection, self.credential_tag, self.rate)
+
+
+def _decimal(value: Any) -> Optional[Decimal]:
     try:
-        target = resolve_target("cloudru::")  # the built-in connection's key and endpoint, as dispatch reads them
-    except Exception:
-        return {}  # a switched-off built-in connection prices nothing
-    api_key, base_url = str(target.get("api_key") or "").strip(), str(target.get("base_url") or "")
-    if not api_key or provider_reported_cost_only(target):
+        number = Decimal(str(value))
+        return number if number.is_finite() else None
+    except DecimalException:
+        return None
+
+
+def cloudru_catalog(model: str = "", *, target: Optional[Mapping[str, Any]] = None,
+                    settings: Optional[Mapping[str, Any]] = None) -> Optional[CloudruCatalog]:
+    """Select the exact public target; an unqualified usage name never selects another provider."""
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_routing import provider_reported_cost_only, resolve_target, target_connection_identity
+
+    if target is None:
+        try:
+            route = model if "::" in model else f"cloudru::{model.removeprefix('cloudru/')}"
+            target = resolve_target(route, None if settings is None else dict(settings))
+        except ConnectionUnavailable:
+            return None
+    key = str(target.get("api_key") or "")
+    if target.get("provider") != "cloudru" or not key.strip() or provider_reported_cost_only(target):
+        return None
+    read = runtime_setting if settings is None else settings.get
+    rate = _decimal(read("OUROBOROS_RUB_USD_RATE", ""))
+    return CloudruCatalog(target_connection_identity(target), hmac.digest(_CLOUDRU_CACHE_SALT, key.encode(), "sha256").hex(),
+                          rate if rate is not None and rate > 0 else None)
+
+
+def saved_cloudru_catalog(model: str, settings: Mapping[str, Any], *,
+                          target: Optional[Mapping[str, Any]] = None) -> Optional[CloudruCatalog]:
+    """Match Settings' route view to a runtime quote key, without fetching a tariff.
+
+    Test supplies its already resolved draft target. Use the live resolver's
+    revision for price lookup only, after matching route, endpoint, credential and FX.
+    """
+    shown = cloudru_catalog(model, target=target, settings=settings)
+    if shown is None or (live := cloudru_catalog(model)) is None:
+        return None
+    if (shown.connection[:3], shown.credential_tag, shown.rate) == (live.connection[:3], live.credential_tag, live.rate):
+        return live
+    return None
+
+
+def cloudru_attempt_catalog(target: Mapping[str, Any]) -> Optional[CloudruCatalog]:
+    """Select a catalog binding for the candidate; a Test needs a matching saved binding."""
+    if (draft := target.get("_cloudru_test_price_settings")) is not None:
+        return saved_cloudru_catalog(target["capability_route"]["model"], draft, target=target)
+    return cloudru_catalog(target=target)
+
+
+def _cloudru_row(meta: Mapping[str, Any], rate: Optional[Decimal]) -> Optional[tuple]:
+    if meta.get("is_billable") is False:
+        return (0.0,) * 4
+    if rate is None or meta.get("is_billable") is not True:
+        return None
+    row = []
+    for name in ("prompt", "cache_read", "cache_write", "generated"):
+        raw = meta.get(f"{name}_tokens_cost")
+        rub = _decimal(raw)
+        if raw is None or rub == -1:  # missing / provider's explicit N/A cache meter
+            row.append(None)
+            continue
+        try:
+            usd = float(rub / rate) if rub is not None and rub >= 0 else float("nan")
+        except (DecimalException, OverflowError):
+            return None
+        if not isfinite(usd) or (usd == 0 and rub != 0):
+            return None
+        row.append(usd)
+    return tuple(row) if None not in (row[0], row[3]) and any(row) else None
+
+
+def fetch_cloudru_pricing(*, timeout_sec: float = 5.0, catalog: Optional[CloudruCatalog] = None) -> PriceRows:
+    """Read the public target's /models: USD per million (input, cache read/write, output).
+
+    An explicit bound read may ask for free rows without FX. The legacy default call without a rate makes no GET.
+    The currency setting is RUB per USD; literal nonbillability alone proves a free model.
+    """
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_routing import resolve_target
+
+    name = catalog.connection[1] if catalog else ""
+    try:
+        target = resolve_target(f"cloudru@{name}::" if name else "cloudru::")
+    except ConnectionUnavailable:
         return {}
+    current = cloudru_catalog(target=target)
+    if current is None:
+        return {}
+    if catalog is None:
+        if current.rate is None:
+            return {}
+        catalog = current
+    elif (current.connection, current.credential_tag) != (catalog.connection, catalog.credential_tag):
+        return {}  # no longer the captured public recipient/revision; FX stays as captured
     try:
         import requests
-    except ImportError:
-        return {}
 
-    try:
-        rate = float(runtime_setting("OUROBOROS_RUB_USD_RATE", ""))
-    except (TypeError, ValueError):
-        return {}
-    if rate <= 0:
-        return {}
-
-    try:
-        resp = requests.get(
-            f"{base_url.rstrip('/')}/models",
-            headers={"Authorization": f"Bearer {api_key}"},
-            timeout=max(0.1, min(5.0, float(timeout_sec))),
-            **requests_verify_kwargs(),
-        )
+        resp = requests.get(f"{catalog.connection[2].rstrip('/')}/models",
+                            headers={"Authorization": f"Bearer {target['api_key']}"}, allow_redirects=False,
+                            timeout=max(0.1, min(5.0, float(timeout_sec))), **requests_verify_kwargs())
         resp.raise_for_status()
-        models = resp.json().get("data", []) or []
-
-        def _rub_per_1m_to_usd(value: Any) -> Optional[float]:
-            try:
-                num = float(value)
-            except (TypeError, ValueError):
-                return None
-            if num < 0:  # cloud.ru uses -1 for "n/a" (e.g. embedding output)
-                return None
-            return round(num / rate, 6)
-
-        pricing_dict: Dict[str, Tuple[Optional[float], ...]] = {}
-        for model in models:
-            model_id = str(model.get("id") or "").strip()
-            meta = model.get("metadata") if isinstance(model.get("metadata"), dict) else {}
-            if not model_id or not meta or meta.get("is_billable") is None:
-                continue
-            if meta.get("is_billable") is False:
-                pricing_dict[normalize_model_identity(f"cloudru::{model_id}")] = (0.0, 0.0, 0.0, 0.0)
-                continue
-            prompt_price = _rub_per_1m_to_usd(meta.get("prompt_tokens_cost"))
-            output_price = _rub_per_1m_to_usd(meta.get("generated_tokens_cost"))
-            if prompt_price is None or output_price is None:
-                continue
-            cached_price = _rub_per_1m_to_usd(meta.get("cache_read_tokens_cost"))
-            cache_write_price = _rub_per_1m_to_usd(meta.get("cache_write_tokens_cost"))
-            row = (
-                prompt_price,
-                cached_price,
-                cache_write_price,
-                output_price,
-            )
-            pricing_dict[normalize_model_identity(f"cloudru::{model_id}")] = row
-
-        log.info(f"Fetched pricing for {len(pricing_dict)} models from cloud.ru")
-        return pricing_dict
-    except (requests.RequestException, ValueError, KeyError) as e:
-        log.warning(f"Failed to fetch cloud.ru pricing: {e}")
+        if resp.status_code != 200:
+            return {}  # a catalogue at a different recipient cannot qualify this connection
+        body = resp.json()
+    except (ImportError, OSError, ValueError, TypeError) as error:
+        log.warning("Cloud.ru pricing catalog unavailable (%s)", type(error).__name__)
         return {}
+    models = body.get("data") if isinstance(body, dict) else None
+    rows, seen = {}, set()
+    for model in models if isinstance(models, list) else ():
+        if not isinstance(model, dict) or not isinstance(model.get("id"), str) or not model["id"].strip():
+            continue
+        name = f"cloudru/{model['id'].strip()}"
+        meta = model.get("metadata")
+        if name in seen:  # duplicate rows cannot certify absence of spend
+            rows.pop(name, None)
+        elif isinstance(meta, dict) and (row := _cloudru_row(meta, catalog.rate)) is not None:
+            rows[name] = row
+        seen.add(name)
+    return rows

@@ -601,14 +601,20 @@ def _git_sources(directory: Path, pin_path: Path) -> list[dict]:
     return records
 
 
+def _linux_native_source(directory: Path, version: str) -> dict:
+    """Bind the Linux builder's exact source bundle to its capture_linux_sources.py checksum."""
+    path = directory / f"native-sources-linux-{version}.tar.gz"
+    checksum = directory / f"{path.name}.sha256"
+    if not path.is_file() or not path.stat().st_size or not checksum.is_file():
+        raise ValueError(f"missing or empty {path.name} or its build checksum")
+    digest = sha256_file(path)
+    if checksum.read_text(encoding="utf-8").splitlines() != [f"{digest}  {path.name}"]:
+        raise ValueError(f"Linux build checksum mismatch for {path.name}")
+    return {"name": path.name, "size": path.stat().st_size, "sha256": digest}
+
+
 def _checksum_targets(directory: Path, records: Iterable[dict]) -> list[Path]:
-    paths: list[Path] = []
-    for record in records:
-        paths.extend(
-            directory / name
-            for name in (record["name"], record["smokeReceipt"], record["sbom"])
-        )
-    return sorted(paths, key=lambda path: path.name)
+    return [directory / record[field] for record in records for field in ("name", "smokeReceipt", "sbom")]
 
 
 def _verdict_lines(verdict: dict[str, list[dict]], repository: str) -> list[str]:
@@ -642,6 +648,7 @@ def _release_notes(
     run_url: str,
     verdict: dict[str, list[dict]],
     git_sources: list[dict],
+    linux_source: str,
 ) -> str:
     short_commit = commit[:12]
     verify_base = (
@@ -733,6 +740,8 @@ def _release_notes(
         "",
         "Files named `SHA256SUMS`, `release-evidence.json`, `release-smoke-*.json`, "
         "and `sbom-*.cdx.json` are verification evidence, not additional installers.",
+        f"[Linux native sources](https://github.com/{repository}/releases/download/{tag}/{linux_source}) "
+        "include the GTK and WebKit sources, patches and build inputs for these Linux packages.",
         *(f"`{row['name']}` is the corresponding source (GNU GPL version 2) of the Git {row['gitVersion']} "
           f"that the {row['label']} builds carry for computers without a working Git of their own."
           for row in git_sources),
@@ -750,8 +759,8 @@ def _release_notes(
         "smoke tests before publication.",
         *_verdict_lines(verdict, repository),
         "",
-        "- `SHA256SUMS` covers every installable platform artifact, its SBOM, and its smoke receipt"
-        + (f", and the Git source archive{'s' * (len(git_sources) > 1)}." if git_sources else "."),
+        "- `SHA256SUMS` covers the Linux native source archive and each installer, SBOM and smoke receipt."
+        + (" It also covers the bundled Git sources." if git_sources else ""),
         "- `release-evidence.json` binds the tag, commit, workflow run, each release job's actual conclusion, artifact hashes, SBOMs, and smoke receipts.",
         "- Each installable platform artifact has GitHub build provenance and a CycloneDX SBOM attestation.",
         f"- Verify build provenance with `{verify_base}`.",
@@ -797,10 +806,11 @@ def command_assemble(args: argparse.Namespace) -> None:
         windows_signer_thumbprint=args.windows_signer_thumbprint,
     )
     git_sources = _git_sources(args.directory, args.git_pin)
-    checksum_targets = sorted([*_checksum_targets(args.directory, records),
-                               *(args.directory / row["name"] for row in git_sources)], key=lambda path: path.name)
+    linux_source = _linux_native_source(args.directory, version)
+    sources = {args.directory / row["name"]: row["sha256"] for row in [*git_sources, linux_source]}
+    checksum_targets = sorted([*_checksum_targets(args.directory, records), *sources], key=lambda path: path.name)
     checksums = "".join(
-        f"{sha256_file(path)}  {path.name}\n" for path in checksum_targets
+        f"{sources.get(path) or sha256_file(path)}  {path.name}\n" for path in checksum_targets
     )
     (args.directory / "SHA256SUMS").write_text(checksums, encoding="utf-8")
 
@@ -808,7 +818,8 @@ def command_assemble(args: argparse.Namespace) -> None:
     evidence = {
         # 3: gates carry actual job conclusions; the run's FLAKY and ACCEPTED tests are recorded.
         # 4: the Git source archives the release carries.
-        "schemaVersion": 4,
+        # 5: the native Linux source archive produced by this build.
+        "schemaVersion": 5,
         "kind": "build_time_release_proof",
         "product": "Ouroboros",
         "version": version,
@@ -832,6 +843,7 @@ def command_assemble(args: argparse.Namespace) -> None:
         "generatedAt": generated_at,
         "artifacts": records,
         "gitSources": git_sources,
+        "linuxNativeSource": linux_source,
         "verification": {
             "checksums": "SHA256SUMS",
             "attestationCommands": [
@@ -863,6 +875,7 @@ def command_assemble(args: argparse.Namespace) -> None:
             run_url=args.run_url,
             verdict=verdict,
             git_sources=git_sources,
+            linux_source=linux_source["name"],
         ),
         encoding="utf-8",
     )
@@ -889,6 +902,10 @@ def command_verify_uploaded(args: argparse.Namespace) -> None:
         raise ValueError("release evidence has no proof-accepted artifact list")
     local_names = {path.name for path in _checksum_targets(args.directory, records)}
     local_names.update(row["name"] for row in evidence.get("gitSources") or [])
+    native = evidence.get("linuxNativeSource")
+    if not isinstance(native, dict) or native.get("name") != f"native-sources-linux-{evidence['version']}.tar.gz":
+        raise ValueError("release evidence lacks the matching native Linux source archive")
+    local_names.add(native["name"])
     local_names.update({"SHA256SUMS", "release-evidence.json"})
     if set(remote) != local_names:
         raise ValueError(
@@ -902,6 +919,10 @@ def command_verify_uploaded(args: argparse.Namespace) -> None:
             raise ValueError(f"uploaded size mismatch for {name}")
         if row.get("digest") != f"sha256:{sha256_file(path)}":
             raise ValueError(f"uploaded digest mismatch for {name}")
+        if name == native["name"] and (
+            native.get("size") != row["size"] or f"sha256:{native.get('sha256')}" != row["digest"]
+        ):
+            raise ValueError(f"release evidence mismatch for {name}")
 
 
 def build_parser() -> argparse.ArgumentParser:

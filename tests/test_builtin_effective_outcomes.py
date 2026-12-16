@@ -1,6 +1,6 @@
 """#1657: real producers through the registry, plus the downstream trace contract.
 
-External effects are replaced at their boundary. No provider, git mutation, real
+External effects are replaced at their boundary. No provider, product commit, real
 service process, skill process or owner message is submitted by this module.
 """
 from __future__ import annotations
@@ -361,28 +361,41 @@ def test_cherry_pick_conflict_keeps_earlier_effects(invoke, monkeypatch, earlier
 
 @pytest.mark.parametrize("paths", [None, ["changed.txt"]])
 def test_restore_partial_keeps_checkout_effect_and_target_receipt(invoke, tmp_path, monkeypatch, paths):
-    from ouroboros.tools import git, git_vcs_ops
-    # repository_path is ResolvedResourceBinding's default: no nested repository was selected.
+    from ouroboros.tools import git_vcs_ops
     repo = tmp_path / "selected"
     repo.mkdir()
-    binding = SimpleNamespace(root="active_workspace", base_path=repo, repository_path=None)
+    (repo / "loose.txt").write_bytes(b"keep after failed cleanup")
+    binding = SimpleNamespace(root="active_workspace", profile="workspace_task", base_path=repo, repository_path=None)
     monkeypatch.setattr(git_vcs_ops, "_vcs_binding", lambda *a, **k: binding)
-    monkeypatch.setattr(git, "binding_targets_system_repo", lambda *a: False)
+    monkeypatch.setattr(git_vcs_ops, "_restore_target", lambda folder: (folder, folder))
+    monkeypatch.setattr(git_vcs_ops, "_working_entry_matcher", lambda _top: (str, lambda a, b: a == b))
+    monkeypatch.setattr("ouroboros.workspace_preflight.git_head_basis", lambda _repo: ("a" * 40, "known"))
     monkeypatch.setattr(git_vcs_ops, "_scope_changes", lambda *a, **k: [(" M", "changed.txt"), ("??", "loose.txt")])
     calls = []
 
-    def command(args, **kwargs):
-        assert kwargs["cwd"] == repo
-        calls.append(args)
-        if args[1] == "clean":
+    def command(cwd, args, **kwargs):
+        assert cwd == repo
+        if args[0] == "ls-tree":
+            return b"100644 blob abc\tchanged.txt\0"
+        if args[0] == "ls-files":
+            if "-v" in args:
+                return b"H 100644 abc 0\tchanged.txt\0"
+            return b"changed.txt\0"
+        if args[0] == "config":
+            return b"false\n"
+        calls.append(args[0])
+        if args[0] == "clean":
             raise RuntimeError("cleanup failed")
-        assert args[1] in {"rev-parse", "checkout"}
-        return ""
+        assert args[0] == "checkout" and args[-1] == ":(literal)changed.txt"
+        return b""
 
-    monkeypatch.setattr(git, "run_cmd", command)
-    result = invoke(git_vcs_ops._restore_to_head, confirm=True, paths=paths, root="active_workspace")
-    assert result.code == "TOOL_ERROR" and [args[1] for args in calls] == ["rev-parse", "checkout", "clean"]
+    monkeypatch.setattr(git_vcs_ops, "_restore_git", command)
+    result = invoke(git_vcs_ops._restore_to_head, confirm=True, root="active_workspace",
+                    **({"paths": paths} if paths is not None else {}))
+    assert result.code == "TOOL_ERROR" and calls == ["checkout", "clean"]
     assert "RESTORE_PARTIAL" in result.text and result.text.endswith(f"VCS target: root=active_workspace; repo={repo}")
+    assert "early checkout: changed.txt" in result.text
+    assert "Stopped at file cleanup (effect unconfirmed): loose.txt" in result.text
     assert "operation_outcome" not in result.meta
 
 
@@ -627,32 +640,46 @@ def test_multi_review_validation_and_execution_fault_consumers(invoke, monkeypat
 @pytest.mark.parametrize("case", ["unavailable", "disposition"])
 def test_skill_author_finish_branch_outcomes_preserve_review_state(invoke, monkeypatch, case):
     from ouroboros.tools import skill_exec
-    review_state = SimpleNamespace(status="pending" if case == "reference" else "failed", review_profile="",
-                                  findings=[] if case == "reference" else ["retained finding"], raw_actor_records=[],
-                                  raw_result="", reviewed_content_hash="reviewed", content_hash="current")
+    # Earlier feedback stands (a failed review with a finding), so the disposition itself is what is refused. The real
+    # payload hash is read: a replaced skill_loader.compute_content_hash reached only modules first imported under it
+    # (skill_review_runner kept it for the rest of the process, #4489).
+    review_state = SimpleNamespace(status="failed", review_profile="", findings=["retained finding"],
+                                  raw_actor_records=[], raw_result="", reviewed_content_hash="reviewed",
+                                  content_hash="current")
     loaded = SimpleNamespace(skill_dir=invoke.ctx.repo_dir, manifest=SimpleNamespace(entry="", scripts=[], type="skill"))
     binding = SimpleNamespace(state_drive_root=invoke.ctx.drive_root)
+
+    def read_state(*_a, **_k):
+        if case == "unavailable":
+            pytest.fail("an unavailable skill's reviewer state was read before its refusal")
+        return review_state
+
     monkeypatch.setattr("ouroboros.tools.review_helpers.cyber_review_authority", lambda: False)
     monkeypatch.setattr(skill_exec, "load_bound_skill", lambda *a: None if case == "unavailable" else loaded)
-    monkeypatch.setattr("ouroboros.skill_loader.compute_content_hash", lambda *a, **k: "current")
-    monkeypatch.setattr("ouroboros.skill_loader.load_review_state", lambda *a, **k: review_state)
+    monkeypatch.setattr("ouroboros.skill_loader.load_review_state", read_state)
     monkeypatch.setattr("ouroboros.skill_loader.save_review_state", lambda *a, **k: pytest.fail("refusal rewrote reviewer state"))
-    monkeypatch.setattr("ouroboros.skill_review_runner._read_review_job", lambda *a: {})
-    monkeypatch.setattr("ouroboros.skill_review_history.load_history", lambda *a, **k: [])
-    monkeypatch.setattr("ouroboros.skill_review._run_deterministic_preflight", lambda *a, **k: SimpleNamespace(status="failed"))
     def handler(ctx):
         return skill_exec._author_finish_existing_skill_review(ctx, binding, "fixture",
             disposition="invalid" if case == "disposition" else "accepted", rationale="considered feedback")["error"]
     result = invoke(handler)
-    _assert_consumers(result, {"unavailable": "LEGACY_UNAVAILABLE",
-                              "reference": "TOOL_ARG_ERROR", "disposition": "TOOL_ARG_ERROR", "preflight": "TOOL_ERROR"}[case])
+    _assert_consumers(result, {"unavailable": "LEGACY_UNAVAILABLE", "disposition": "TOOL_ARG_ERROR"}[case])
     assert result.text.startswith("SKILL_REVIEW_ERROR:")
-    assert review_state.reviewed_content_hash == "reviewed"
+    assert {"unavailable": "selected skill is unavailable for author finish",
+            "disposition": "AUTHOR_DISPOSITION_INVALID: unknown disposition"}[case] in result.text
+    assert review_state.reviewed_content_hash == "reviewed" and not hasattr(review_state, "author_disposition")
 
 
 @pytest.mark.parametrize("case", ["advisory", "stopped", "stopped_refused"])
 def test_review_gate_return_boundaries_reach_consumers(invoke, monkeypatch, case):
     from ouroboros.tools import git, git_review_cycle
+    from tests._workspace_git import git as run_git, git_repository
+
+    # A stopped wave still freezes a real candidate before returning the stop to the author.
+    repo = invoke.ctx.repo_dir = git_repository(invoke.ctx.repo_dir / "candidate")
+    (repo / "x.py").write_bytes(b"value = 1\n")
+    run_git(repo, "add", "x.py")
+    fingerprint = git._fingerprint_staged_diff(repo)
+    assert fingerprint["ok"], fingerprint
     monkeypatch.setattr(git, "cyber_review_authority", lambda: False)
     monkeypatch.setattr(git_review_cycle, "cyber_review_authority", lambda: False)
     monkeypatch.setattr(git, "commit_review_contract_fingerprint", lambda: "contract")
@@ -667,7 +694,6 @@ def test_review_gate_return_boundaries_reach_consumers(invoke, monkeypatch, case
     monkeypatch.setattr(git, "_stage_candidate_for_review", lambda *a, **k: (["x.py"], ["x.py"], None))
     monkeypatch.setattr(git, "protected_paths_in", lambda *a: [])
     monkeypatch.setattr(git, "_current_runtime_mode", lambda: "advanced")
-    fingerprint = {"ok": True, "fingerprint": "same", "binding": {}}
     monkeypatch.setattr(git, "_fingerprint_staged_diff", lambda *a: fingerprint)
     monkeypatch.setattr(git, "_record_commit_attempt", lambda *a, **k: None)
     custody = SimpleNamespace(review_retry_key="original-key", review_contract_fingerprint="contract")
@@ -676,11 +702,9 @@ def test_review_gate_return_boundaries_reach_consumers(invoke, monkeypatch, case
     invoke.ctx._review_advisory = []
     finalized = {}
     if case in {"stopped", "stopped_refused", "advisory"}:
-        monkeypatch.setattr(git, "_review_binding_precondition_error", lambda *a, **k: "")
         monkeypatch.setattr(git, "_preflight_and_tests_gate", lambda *a, **k: None)
         monkeypatch.setattr("ouroboros.review_state.compute_snapshot_hash", lambda *a, **k: "same")
         monkeypatch.setattr("ouroboros.review_evidence.capture_commit_review_evidence", lambda *a: {})
-        monkeypatch.setattr(git_review_cycle, "_revalidation_outcome", lambda *a, **k: None)
         monkeypatch.setattr(git_review_cycle, "_release_review_evidence_if_settled", lambda *a: None)
         monkeypatch.setattr(git_review_cycle, "settle_commit_review_ledger", lambda *a, **k: None)
         monkeypatch.setattr("ouroboros.tools.commit_gate.disclose_commit_review_replay", lambda *a: None)

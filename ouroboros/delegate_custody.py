@@ -124,6 +124,7 @@ CANCEL_REQUESTED = "requested"
 CANCEL_CONFIRMED = "confirmed"
 CANCEL_FAILED = "failed"
 CANCEL_CONTAINMENT_FAULT = "containment_fault_run_may_still_be_live"
+CANCEL_REJECTED_RUN_STILL_LIVE = "cancel_rejected_run_still_live"
 
 @dataclass
 class RunCustody:
@@ -1453,8 +1454,11 @@ def cancel_and_verify(drive_root: Any, gateway: Any, custody: RunCustody, reason
                        detail=control_error, control_owed=unsent)
     if accepted:
         return outcome(CANCEL_REQUESTED, state)
-    return outcome(CANCEL_FAILED, state, fault_reason="cancel_rejected_run_still_live",
-                   detail=f"daemon refused the cancel; run state is {state or 'unknown'}")
+    if row.get("accepted") is False:
+        return outcome(CANCEL_FAILED, state, fault_reason=CANCEL_REJECTED_RUN_STILL_LIVE,
+                       detail=f"daemon refused the cancel; run state is {state or 'unknown'}")
+    return outcome(CANCEL_FAILED, state, fault_reason="cancel_unverified",
+                   detail=f"cancel was not confirmed; run state is {state or 'unknown'}")
 
 
 def _cancel_result(drive_root: Any, custody: RunCustody, outcome: str, *, accepted: bool, control_status: str,

@@ -11,7 +11,6 @@ never grants the second by granting the first.
 from __future__ import annotations
 
 import asyncio
-import copy
 import hashlib
 import json
 import os
@@ -461,12 +460,18 @@ def test_a_wait_switch_for_a_catalog_role_confirms_its_new_recipient(composer):
     assert not _admitted(CIRRUS, role, waiter=waiter, in_check=True)
 
 
-def test_main_move_leaves_followers_old_account_and_window_on_the_old_engine(composer):
+@pytest.mark.parametrize("launch", [False, True], ids=["whole-maps", "launch-maps"])
+def test_main_move_leaves_followers_old_account_and_window_on_the_old_engine(composer, monkeypatch, launch):
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, model_role_option
+    from ouroboros.settings_launch_inputs import role_map_layer_key
 
     _root, client = composer
-    _write(_settings(**{MODEL_ACCOUNTS_KEY: json.dumps({"light": "mac-light", "safety": "mac-safety"}),
-                        MODEL_CONTEXT_WINDOWS_KEY: json.dumps({"light": 8192, "consciousness": 16384})}))
+    maps = {MODEL_ACCOUNTS_KEY: json.dumps({"light": "mac-light", "safety": "mac-safety"}),
+            MODEL_CONTEXT_WINDOWS_KEY: json.dumps({"light": 8192, "consciousness": 16384, "vision": 32000})}
+    if launch:
+        for key, value in maps.items():
+            monkeypatch.setenv(key, value)
+    _write(_settings(**({} if launch else maps)))
     view = _main(client, answer={"preview": True}).json()["recipients"]
     assert "Light: account and manual window" in view["options_note"]
     kept = _main(client, answer={"fingerprint": view["fingerprint"], "checker": "keep"})
@@ -476,6 +481,14 @@ def test_main_move_leaves_followers_old_account_and_window_on_the_old_engine(com
     assert model_role_option(MODEL_CONTEXT_WINDOWS_KEY, "light", settings=saved, model=THERE) == 0
     assert model_role_option(MODEL_CONTEXT_WINDOWS_KEY, "consciousness", settings=saved, model=THERE) == 0
     assert model_role_option(MODEL_ACCOUNTS_KEY, "safety", settings=saved, model=HERE) == "mac-safety"
+    if launch:
+        assert all(saved[role_map_layer_key(key)] is True for key in maps)
+        monkeypatch.setenv(MODEL_CONTEXT_WINDOWS_KEY, '{"light":10000,"consciousness":17000,"vision":96000}')
+        served = config.load_settings()
+        assert model_role_option(MODEL_CONTEXT_WINDOWS_KEY, "vision", settings=served) == 96000
+        assert model_role_option(MODEL_CONTEXT_WINDOWS_KEY, "safety", settings=served) == 8192
+        assert all(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, role, settings=served) == 0
+                   for role in ("light", "consciousness"))
 
 
 @pytest.mark.parametrize("configured", [False, True], ids=["legacy", "configured"])
@@ -510,6 +523,29 @@ def test_main_moves_only_with_the_answer_to_that_exact_preview_and_keeping_the_c
     assert not _admitted(THERE, "safety", in_check=True), "Safety's checks were not sent there"
     assert not _admitted(CIRRUS, "main"), "another provider on the same engine and store is another recipient"
     assert not _admitted(MEADOW, "main"), "another engine received nothing"
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_the_checker_preview_offers_keep_only_when_the_retained_tier_preserves_it(composer, monkeypatch, keep):
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY as legacy
+
+    _root, client = composer
+    monkeypatch.setenv(tiers, json.dumps({"main": "standard", **({"safety": "standard"} if keep else {})}))
+    _write(_settings(**{legacy: "fast"}))
+    before = _disk()
+    shown = _main(client, answer={"preview": True})
+    assert shown.status_code == 409 and _disk() == before
+    view = shown.json()["recipients"]
+    assert view["checker"]["keep"] is keep and view["checker"]["send"] is True
+    if not keep:
+        assert "processing tier" in view["checker"]["keep_reason"]
+        refused = _main(client, answer={"fingerprint": view["fingerprint"], "checker": "keep"})
+        assert refused.status_code == 409 and refused.json()["recipients"] == view and _disk() == before
+    done = _main(client, answer={"fingerprint": view["fingerprint"], "checker": "keep" if keep else "send"})
+    assert done.status_code == 200, done.text
+    assert following_route("safety", read=_disk().get) == (HERE if keep else THERE, False)
+    assert _disk()[legacy] == "fast" and tiers not in _disk()
+    assert _admitted(THERE, "safety", in_check=True) is not keep
 
 
 def _audited(root, action):
@@ -1197,41 +1233,93 @@ def _answer(view, checker=""):
     return {"preview": False, "fingerprint": view["fingerprint"], "checker": checker, "engine": ""}
 
 
-def test_the_wait_card_judges_a_switch_of_this_work_before_anything_is_claimed(isolated_runtime, monkeypatch):  # noqa: F811
-    from ouroboros import owner_mailbox, post_task_checkpoint, review_operation
+@pytest.mark.parametrize("role,change", [
+    pytest.param("main", None, id="main-first-delivery"),
+    pytest.param("safety", "new-standing-grant", id="new-standing-grant"),
+    pytest.param("safety", "different-store", id="different-store"),
+    pytest.param("safety", "withdrawn-standing-grant", id="withdrawn-standing-grant"),
+])
+def test_the_wait_card_judges_a_switch_of_this_work_before_anything_is_claimed(isolated_runtime, monkeypatch, role, change):  # noqa: F811
+    from ouroboros import model_wait, owner_mailbox, post_task_checkpoint, review_operation
     from ouroboros.gateway import task_model_wait as card
+    from ouroboros.task_results import write_task_result
     from supervisor import queue
 
     save_owner(_settings())
-    rows = {"wait-1": {"wait_id": "wait-1", "task_attempt": 1, "state": "waiting", "revision": 1, "role": "main"}}
-    claims, mail = [], []
-
-    def mutate(_root, _task_id, wait_id, transform):
-        current = copy.deepcopy(rows.get(wait_id))
-        changed = transform(current)
-        claims.append(changed is not None)
-        if changed is not None:
-            rows[wait_id] = changed
-        return copy.deepcopy(rows[wait_id])
-
-    monkeypatch.setattr(card, "mutate_wait", mutate)
-    monkeypatch.setattr(card, "_live_task", lambda task_id: {"id": task_id, "_attempt": 1})
+    task = {"id": "task-a", "_attempt": 1, "drive_root": str(isolated_runtime)}
+    monkeypatch.setattr(queue, "DRIVE_ROOT", isolated_runtime)
+    monkeypatch.setattr(queue, "RUNNING", {"task-a": {"task": task, "attempt": 1}})
     monkeypatch.setattr(post_task_checkpoint, "post_task_model_wait", lambda *_a: None)
     monkeypatch.setattr(review_operation, "names_review_operation", lambda *_a: False)
-    monkeypatch.setattr(queue, "_task_drive_for_task", lambda *_a: isolated_runtime)
-    monkeypatch.setattr(owner_mailbox, "write_owner_message", lambda *a, **kw: mail.append(json.loads(a[1])) or True)
+    write_task_result(isolated_runtime, "task-a", "running")
+    owner = model_wait.TaskModelWait(task=task, drive_root=isolated_runtime, event_queue=None, worker_slot_held=True)
+    row = {"wait_id": "wait-1", "task_attempt": 1, "state": "waiting", "role": role, "reason": "auth"}
+    owner.waits["wait-1"] = row
+    owner._publish(row)
+    mail = owner_mailbox._mailbox_path(isolated_runtime, "task-a")
     body = {"request_id": "r1", "decision_id": "model_wait:task-a:wait-1", "revision": 1, "action": "switch",
             "model": THERE, "credential_profile_id": "", "use_local": False, "persist_role": False}
 
-    status, refused = asyncio.run(card.answer_model_wait_decision(isolated_runtime, dict(body)))
+    def post(action):
+        return asyncio.run(card.answer_model_wait_decision(isolated_runtime, action))
+
+    status, refused = post(body)
     assert status == 409 and refused["reason_code"] == recipients.UNCONFIRMED and refused["applied"] is False
-    assert "pending_action" not in rows["wait-1"] and not any(claims) and mail == [], "refused: nothing claimed"
-    answer = {"fingerprint": refused["recipients"]["fingerprint"]}
-    status, accepted = asyncio.run(card.answer_model_wait_decision(
-        isolated_runtime, {**body, recipients.CONFIRMATION_FIELD: answer}))
-    assert status == 202, accepted
-    claimed = {**_who(), "purpose": "work"}
-    assert rows["wait-1"]["pending_action"]["recipient"] == claimed and mail[0]["recipient"] == claimed
+    assert "pending_action" not in owner.read_rows()["wait-1"] and not mail.exists()
+    original_answer = {"fingerprint": refused["recipients"]["fingerprint"]}
+    confirmed = {**body, recipients.CONFIRMATION_FIELD: original_answer}
+    if change is None:
+        assert _scopes(refused["recipients"]) == {"work"}
+        status, accepted = post(confirmed)
+        assert status == 202 and accepted["applied"] is False and accepted["saved"] is False, accepted
+        expected = {**_who(), "purpose": "work"}
+        action = owner.read_rows()["wait-1"]["pending_action"]
+        [letter] = owner_mailbox.iter_mail_records(mail)
+        assert action["recipient"] == expected == json.loads(letter["text"])["recipient"]
+        owner._drain_controls()
+        assert row["_action"] == action
+        return
+
+    assert _scopes(refused["recipients"]) == {"work_safety"}
+    standing = _settings(grants=[_grant("safety")], OUROBOROS_MODEL_SAFETY=THERE)
+    if change == "withdrawn-standing-grant":
+        _write(standing)
+        confirmed = body
+    with monkeypatch.context() as fault:
+        fault.setattr(owner_mailbox, "append_jsonl", lambda *_a, **_kw: False)
+        status, accepted = post(confirmed)
+    assert status == 503 and accepted["reason_code"] == "mailbox_write_failed"
+    action = accepted["wait"]["pending_action"]
+    expected_recipient = {**_who(), "purpose": "safety"} if confirmed is not body else None
+    assert action["request_id"] == body["request_id"] and action.get("recipient") == expected_recipient
+    assert not mail.exists()
+
+    if change == "new-standing-grant":
+        _write(standing)
+        assert recipients.judge_work_switch("safety", THERE, False, root=isolated_runtime, task_id="task-a") is None
+        status, replay = post(body)  # a reloaded tab does not have the original preview answer
+        assert status == 200 and replay["duplicate"] is True and replay["applied"] is False
+        owner._drain_controls()
+        assert owner.waits["wait-1"]["_action"] == action, "the accepted bytes, including recipient, reached the waiter"
+        assert [entry["msg_id"] for entry in owner_mailbox.iter_mail_records(mail)] == ["model_wait:wait-1:r1"]
+        return
+
+    _write(_settings(trust=STORE_AGAIN if change == "different-store" else STORE))
+    status, released = post(confirmed)
+    assert status == 409 and released["reason_code"] == "model_wait_recipient_changed"
+    assert not released["applied"] and not mail.exists()
+    assert released["wait"]["state"] == "waiting" and "pending_action" not in released["wait"]
+    status, stale = post(body)
+    assert status == 409 and stale["reason_code"] == "stale_model_wait" and not mail.exists()
+    choice = {**body, "request_id": "r2", "revision": released["wait"]["revision"]}
+    status, preview = post(choice)
+    assert status == 409 and preview["reason_code"] == recipients.UNCONFIRMED
+    other_answer = {"fingerprint": preview["recipients"]["fingerprint"]}
+    status, ready = post({**choice, recipients.CONFIRMATION_FIELD: other_answer})
+    assert status == 202 and ready["applied"] is False
+    owner._drain_controls()
+    assert row["_action"]["request_id"] == "r2"
+    assert row["_action"]["recipient"]["store"] == (STORE_AGAIN if change == "different-store" else STORE)
 
 
 @pytest.fixture

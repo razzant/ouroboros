@@ -135,6 +135,9 @@ test('the live region carries one sentence per phase, never the progress figures
     assert.equal(stopped({ removed: 1, deleting: 2 }), 'Not counted yet. Removal stopped; some items are still being deleted. 4 were not started and stay as they were.');
     assert.equal(stopped({ removed: 2, deleting: 1 }), stopped({ removed: 1, deleting: 2 }), 'a deletion that ends changes nothing heard until the last');
     assert.equal(stopped({ removed: 3, deleting: 0 }), 'Not counted yet. Removed 3 items, then stopped. 4 were not started and stay as they were.');
+    const unconfirmed = { ...free, state: 'stopped', plan: 'p', stop: { operation: 'o', phase: 'running', state: 'exit_unconfirmed' }, run: { stopped: true, removed: 3, not_started: 4, kept: [] } };
+    assert.equal(announceSentence(response({ free: unconfirmed }), { now: NOW, tray }),
+        'Not counted yet. A cleanup command may still be running after Stop. Check what was removed before trying again. Removed 3 items before Stop. 4 were not started and stay as they were.', 'the run\'s unconfirmed exit is heard once, never "Nothing was removed"');
     const ready = { ...free, state: 'ready', plan: 'p', pool: { count: 9, bytes: 1, bytes_complete: true, kinds: {}, excluded: [] } };
     assert.equal(announceSentence(response({ free: ready }), { now: NOW, tray }), 'Not counted yet. 9 items ready to remove.');
     const failedRun = { ...free, state: 'failed', plan: 'p', run: { removed: 2, failed: 1, error: 'OSError', kept: [] } };
@@ -496,6 +499,21 @@ test('each place says who removes it and how its last pass or change ended, unkn
     assert.match(placeLine('task_results'), /storage-place-remover[^>]*>Compression: 1,204 files compressed, 2\.1 GB saved, in progress</);
     assert.match(placeLine('app_state'), /storage-place-remover[^>]*>Compression: 3 files compressed, in progress</);
     assert.doesNotMatch(placeLine('app_state'), /1,204/, 'each place its own plane, never one total under two places');
+});
+
+test('Storage keeps a retirement error visible while retrying until the job reports recovery', () => {
+    const pending = { id: 'runtime_retirement', state: 'pending', errors: 1, first_error: 'call_wire' };
+    const line = (fact) => renderStorage(response({ count: count(), removers: { app_state: [fact] } }), { now: NOW })
+        .places.split('data-storage-place="app_state"')[1].split('</li>')[0];
+    assert.match(line(pending), /storage-place-remover[^>]*>Retirement: in progress · 1 error</);
+    assert.match(line({ ...pending, errors: 2 }), /Retirement: in progress · 2 errors</);
+    assert.equal((line({ ...pending, released: 2 }).match(/1 error/g) || []).length, 1);
+    const stopped = line({ ...pending, last_error: { class: 'OSError', at: NOW.toISOString() } });
+    assert.match(stopped, /Retirement: stopped by an error \(OSError/);
+    assert.doesNotMatch(stopped, /in progress|1 error/);
+    const recovered = line({ id: pending.id, state: 'done' });
+    assert.match(recovered, /Retirement: done</);
+    assert.doesNotMatch(recovered, /error/);
 });
 
 test('a retirer pass says what it released and what it holds, by typed reason since when; a place of scratch has words', () => {

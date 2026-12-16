@@ -234,11 +234,16 @@ test('closed, the capsule names the tier its new work takes beside the model, on
         ['', 'standard'], 'on a model of its own it takes the default tier, not Main\'s');
     // Read live, and said to a screen reader with the model.
     const r = room({ tiers: { main: 'fast', default: 'standard' } });
+    const sep = r.el.querySelector('.chat-capsule-tier-sep');
+    assert.match(r.el.innerHTML, /class="chat-capsule-sep chat-capsule-tier-sep"[^>]*><\/span>/, 'no fixed inventory label');
+    assert.deepEqual([sep.textContent, sep.hidden], ['·', false]);
     assert.equal(r.modelHead.getAttribute('aria-label'), 'Model for new work here: gpt-6-astra, Fast, Codex. Set in Settings › Models.');
     r.controls.syncState(r.state({ processing_tiers: STANDARD }));
     assert.deepEqual([r.tierWord(), r.el.querySelector('.chat-capsule-tier').hidden], ['', true]);
+    assert.deepEqual([sep.textContent, sep.hidden], ['', true]);
     r.controls.syncState(r.state({ projects: [{ id: 'p7', cognition: COGNITION, model_choice: { kind: 'main' }, processing_choice: 'fast' }] }));
     assert.equal(r.tierWord(), 'Fast', 'the room\'s own tier from its project row');
+    assert.deepEqual([sep.textContent, sep.hidden], ['·', false]);
     r.controls.destroy();
     const main = room({ projectId: '', chatId: 1, tiers: { main: 'economy', default: 'standard' } });
     assert.equal(main.modelHead.getAttribute('aria-label'), 'Model for new work here and in new rooms: gpt-6-astra, Flex, Codex. Set in Settings › Models.');

@@ -162,6 +162,8 @@ def test_the_foreground_receipt_follows_the_invocation_not_the_task_scope(tmp_pa
 
 @pytest.mark.parametrize("kind", ["shell", "executor", "skill"])
 def test_an_error_after_popen_is_not_relabelled_as_no_process(tmp_path, monkeypatch, kind):
+    from ouroboros import platform_layer
+
     error = OSError("failure after child creation")
 
     def fail(*args, **kwargs):
@@ -176,14 +178,17 @@ def test_an_error_after_popen_is_not_relabelled_as_no_process(tmp_path, monkeypa
     child.__dict__.update(proc.__dict__)
     from tests.test_tracked_tree_containment import fake_tree_read
     fake_tree_read(monkeypatch, child, remains=False)
+    shell_kills = []
+    monkeypatch.setattr(platform_layer, "kill_process_tree", shell_kills.append)
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: child)
     monkeypatch.setattr(skill_exec, "Popen", lambda *args, **kwargs: child)
-    monkeypatch.setattr(skill_exec, "_kill_process_group", lambda proc: None)
+    monkeypatch.setattr(skill_exec, "_kill_process_group", lambda proc, **_kw: None)
     monkeypatch.setattr(we, "_register_process", lambda *args, **kwargs: None)
     with _bound(tmp_path, "after-spawn"), pytest.raises(OSError) as caught:
         _launch(kind, tmp_path, on_spawn=fail)
     assert caught.value is error
     assert not getattr(error, "process_not_started", False)
+    assert shell_kills == ([child] if kind == "shell" else [])
 
 
 @pytest.mark.skipif(os.name == "nt", reason="scope marker discovery is POSIX-only; Windows retains its existing tree controls")
@@ -557,7 +562,12 @@ def test_the_ungated_fallback_carries_the_absolute_deadline(tmp_path, monkeypatc
     monkeypatch.setattr(command_memory, "begin", lambda *_: time.sleep(0.4))  # returns None: the old path
     waited = []
     real = shell_process.communicate_or_stop
-    monkeypatch.setattr(shell_process, "communicate_or_stop", lambda proc, timeout, *a: waited.append(timeout) or real(proc, timeout, *a))
+
+    def observe(proc, timeout, *args, **kwargs):
+        waited.append(timeout)
+        return real(proc, timeout, *args, **kwargs)
+
+    monkeypatch.setattr(shell_process, "communicate_or_stop", observe)
     ref = we.ExecutorRef(kind="local", executor_id="local", network="host", mappings=())
 
     def run(timeout):
@@ -661,18 +671,24 @@ def test_the_gate_shell_starts_without_the_commands_selected_environment(tmp_pat
     shim that waits in the service's group: the shim's own environment is its markers and a default PATH."""
     from ouroboros import command_memory
 
-    captured = []
-    real_popen = subprocess.Popen
+    helpers, owners = [], []
+    # Observed at Popen.__init__ (the conftest's child isolation stands there), so subprocess.Popen stays the genuine
+    # class: a tracked start keeps its containment and its measured end, and leaves no entry behind (#3846).
+    init = subprocess.Popen.__init__
 
-    class Spy(real_popen):
-        def __init__(self, argv, *args, **kwargs):
-            if command_memory._ENV_HELPER in list(argv):  # only the gate helper: other helpers start under their own envs
-                captured.append(dict(kwargs.get("env") or {}))
-            super().__init__(argv, *args, **kwargs)
+    def observed(popen, *args, **kwargs):
+        argv = args[0] if args else kwargs.get("args")
+        if isinstance(argv, (list, tuple)) and command_memory._ENV_HELPER in argv:  # only the gate helper: other
+            helpers.append((popen, dict(kwargs.get("env") or {})))                 # helpers start under their own envs
+        init(popen, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "Popen", Spy)
+    def placed(pid):  # the leaf places the helper its owner already published
+        helper = next((popen for popen, _env in helpers if popen.pid == pid), None)
+        owners.append((helper is not None, helper in shell_process._active_subprocesses, helper in we._FOREGROUND))
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", observed)
     monkeypatch.setenv("SELECTED_PROFILER_LIB", "/nonexistent/lib.so")
-    lease = _FakeLease()
+    lease = _FakeLease(on_place=placed)
     _gated(monkeypatch, lease)
     with _bound(tmp_path, "t-env"):
         if entry == "tracked":
@@ -682,10 +698,13 @@ def test_the_gate_shell_starts_without_the_commands_selected_environment(tmp_pat
         else:
             res = _entry(entry, tmp_path, ["/bin/sh", "-c", 'printf %s "$SELECTED_PROFILER_LIB"'])
     assert res.stdout == "/nonexistent/lib.so"  # the target has it
-    assert len(captured) == 1
-    markers = {key for key in captured[0] if key != "PATH"}
+    [(helper, captured)] = helpers
+    # Placed while its own owner held it: the tracked registry, or the local executor's foreground map.
+    assert lease.placed == [helper.pid] and owners == [(True, entry == "tracked", entry == "local_executor")]
+    assert helper not in shell_process._active_subprocesses and helper not in we._FOREGROUND  # then retired by it
+    markers = {key for key in captured if key != "PATH"}
     assert markers and all(key.endswith("_SCOPE_" + key.rsplit("_", 1)[1]) for key in markers)  # scope markers only
-    assert "SELECTED_PROFILER_LIB" not in captured[0] and captured[0]["PATH"] == os.defpath
+    assert "SELECTED_PROFILER_LIB" not in captured and captured["PATH"] == os.defpath
 
 
 @pytest.mark.skipif(os.name == "nt", reason="uses sh")

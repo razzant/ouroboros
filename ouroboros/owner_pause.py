@@ -82,8 +82,8 @@ NOT_STARTED_TEXT = ("⚠️ OWNER_PAUSE_NOT_STARTED: NOT STARTED — a Pause of 
 
 
 class OwnerPauseRefused(Exception):
-    """Pause authority refused fence installation or a new launch. ``held``: the owner's positively read, closed
-    Pause fence held this launch and nothing was submitted; an unreadable fence or another refusal is not held."""
+    """Pause authority refused fence installation or a new launch. ``held``: a recorded Pause fenced this launch
+    and nothing was submitted; an unreadable fence or another refusal is not held."""
 
     def __init__(self, *args: Any, held: bool = False) -> None:
         super().__init__(*args)
@@ -837,6 +837,20 @@ def episode_armed(marker: Any) -> bool:
     return isinstance(marker, dict) and marker.get("armed_generation") is not None
 
 
+def remember_review_launch_fence(source: Any) -> None:
+    """Fence slow review preparation across Pause/Resume when no author wait pinned a generation.
+
+    Remember the generation of the deciding member only. The short admission reads controls but does not
+    arm the episode or hold any lock while the reader prepares its subject.
+    """
+    marker = _REVIEW_EPISODE.get()
+    if not isinstance(marker, dict) or episode_armed(marker) or marker.get("author_launch_fence"):
+        return
+    with launch_admission(source):
+        if (admitted := _REVIEW_ADMISSION.get()) is not None:
+            marker["author_launch_fence"] = (_member_coordinates(source), admitted["generation"], False)
+
+
 def _episode_dispatched_before(fence: Dict[str, Any], root_task_id: str) -> bool:
     marker = _REVIEW_EPISODE.get()
     if (not episode_armed(marker) or marker.get("root_task_id") != str(root_task_id or "")
@@ -902,6 +916,8 @@ def _validate_launch(source: Any, root_resume=None):
     root_drive, root_id, task_id = _member_coordinates(source)
     observations = {}
     fence = member_fence(source, _observations=observations)
+    marker = _REVIEW_EPISODE.get()
+    unarmed = isinstance(marker, dict) and marker.get("root_task_id") == root_id and not episode_armed(marker)
     def controls(member_id):
         if member_id not in observations:
             observations[member_id] = _control_projection(root_drive, member_id)
@@ -925,6 +941,9 @@ def _validate_launch(source: Any, root_resume=None):
                 and grant.get("authority") == "explicit_resume"
                 and not grant.get("revoked_at") and not grant.get("consumed_at"))
         if not allowed:  # only a positively read Pause holds; an unreadable fence stays a plain refusal
+            if unarmed and fence_closed(fence):
+                marker["pause_before_launch"] = True
+                raise OwnerPauseRefused("owner_pause_before_review_launch", held=True)
             raise OwnerPauseRefused(str(fence.get("reason") or "owner_pause"), held=fence_closed(fence))
     from ouroboros.budget_pause import STATE_PAUSING, STATE_PAUSED, STATE_RESUME_GRANTED
 
@@ -945,7 +964,19 @@ def _validate_launch(source: Any, root_resume=None):
                          and not grant.get("revoked_at") and not grant.get("consumed_at"))):
             raise OwnerPauseRefused("model_sleep")
 
-    return observations.get(root_id, {})
+    current = observations.get(root_id, {})
+    if unarmed:
+        bound_source, generation, held = marker.get("author_launch_fence") or (None, 0, False)
+        if bound_source == (root_drive, root_id, task_id):
+            current_generation = int((current.get("owner_pause") or {}).get("generation") or 0)
+            # A successful read of generation zero cannot hide an intervening Pause. A released
+            # newer fence cannot tell when it advanced if the original read failed.
+            if generation is None and current_generation:
+                raise OwnerPauseRefused("owner_pause_generation_unreadable")
+            if held or (generation is not None and current_generation > generation):
+                marker["pause_before_launch"] = True
+                raise OwnerPauseRefused("owner_pause_before_review_launch", held=True)
+    return current
 
 
 @contextmanager
@@ -1060,21 +1091,41 @@ def tree_member_results(root_drive: Any, root_task_id: str, *, linked: Iterable[
     return TreeCensus(members, dict(sorted(unresolved.items())))
 
 
-def tree_model_requests(root_drive: Any, root_task_id: str) -> list:
-    """The root's open model attempts (the usage store's open-set index): a census reads them
-    first so their task ids tie damaged rows to this tree. Raises when unreadable: unknown, never none."""
+def tree_model_requests(root_drive: Any, root_task_id: str, *, attempt_ids: Optional[Iterable[str]] = None) -> list:
+    """Full open model rows, including abandoned claims for an addressed owner decision."""
+    from json import dumps
+
     from ouroboros import usage_store
 
-    with usage_store.read(root_drive) as txn:  # captured in one step, decoded after the read closed
-        captured = txn.open_attempt_rows(root_task_id=str(root_task_id))
+    with usage_store.read(root_drive) as txn:
+        root_id = str(root_task_id)
+        captured = (txn.open_attempt_rows(root_task_id=root_id) if attempt_ids is None else
+                    txn.attempt_rows(f"{usage_store._OPEN_PREDICATE} AND root_task_id=? "
+                                     "AND attempt_id IN (SELECT value FROM json_each(?))",
+                                     (root_id, dumps(sorted(attempt_ids)))))
     return usage_store.decode_attempts(captured)
+
+
+def tree_model_custody(root_drive: Any, root_task_id: str, *, include_handoffs: bool = True) -> tuple[set[str], list]:
+    """One money snapshot: all open member links, with full rows only for possible answer handoffs.
+
+    Reserved and abandoned rows can tie damaged task records to the tree even when
+    they are not answer handoffs. Sleep needs only the links, not the send payloads.
+    """
+    from ouroboros import _usage_open_sets, usage_store
+
+    root_id = str(root_task_id)
+    with usage_store.read(root_drive) as txn:
+        links = _usage_open_sets.linked_tasks(txn.conn, root_id)
+        requests = txn.handoff_attempt_rows((root_id,)) if include_handoffs else None
+    members = {_usage_open_sets.task_key(task_id, extra) for task_id, extra in links.tuples()} - {""}
+    return members, usage_store.decode_attempts(requests) if requests is not None else []
 
 
 def trees_model_requests(root_drive: Any, root_task_ids: Iterable[str]) -> Dict[str, list]:
     """The model requests still awaiting an answer (dispatched, unresolved) of many roots in ONE read: the
-    handoffs a display names over every paused tree, one transaction, not one per tree. Admission's
-    ``tree_model_requests`` keeps the whole open set, whose reserved rows tie damaged members to their
-    tree. Raises when unreadable: unknown, never none."""
+    handoffs a display names over every paused tree, one transaction, not one per tree. Admission adds
+    the links in ``tree_model_custody``. Raises when unreadable: unknown, never none."""
     from ouroboros import usage_store
 
     roots = sorted({str(root) for root in root_task_ids})

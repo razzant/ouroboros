@@ -143,18 +143,20 @@ class _LocalRoute:
 def _chosen_cap() -> int | None:
     """The owner's number of requests at once per model, ``None`` while none is chosen."""
     from ouroboros.config import SETTINGS_PATH
-    from ouroboros.settings_integrity import read_settings_json_verified
+    from ouroboros.settings_integrity import (
+        SettingsDocumentUnknown, entry_setting, process_launch_value, read_settings_json_strict,
+    )
     from ouroboros.settings_scales import MODEL_CAP_KEY, model_cap_value, unchosen_saved_document
 
-    # Capacity belongs to the install, not an older task's frozen settings.
-    # Every process observes an owner cap change through the same document (read as the settings seam reads it:
-    # a 3 saved before the choice became optional is not a choice); an unreadable document falls back to the
-    # process's own value, never refuses a call.
+    # Capacity belongs to the install. A missing file or key exposes the launch choice; an unreadable file proves
+    # no removal, so keep the process's last applied value. The strict snapshot pin still applies.
     try:
-        saved = unchosen_saved_document(read_settings_json_verified(SETTINGS_PATH))
-    except (OSError, ValueError):
-        saved = None
-    return model_cap_value((saved or {}).get(MODEL_CAP_KEY, runtime_setting(MODEL_CAP_KEY, "")))
+        saved = unchosen_saved_document(read_settings_json_strict(SETTINGS_PATH) or {})
+    except (SettingsDocumentUnknown, OSError, ValueError):
+        return model_cap_value(runtime_setting(MODEL_CAP_KEY, ""))
+    if MODEL_CAP_KEY in saved:
+        return model_cap_value(saved[MODEL_CAP_KEY])
+    return model_cap_value(entry_setting(MODEL_CAP_KEY, "", environ={MODEL_CAP_KEY: process_launch_value(MODEL_CAP_KEY, "")}))
 
 
 def _cap(engine: bool = False) -> int:
@@ -197,8 +199,7 @@ def stated_local_engine(target, *, include_capacity: bool = True) -> bool:
         if not isinstance(record, dict):
             record = (ce._read(ce.canonical_evidence_root()).get("native_protocols") or {}).get(native_target_key(target))
         if isinstance(record, dict) and record.get("protocol") == "ollama":
-            fresh = target.get("ollama_local_model")
-            return (record.get("local_model") if fresh is None else fresh) is True
+            return target.get("ollama_local_model", record.get("local_model")) is True
         if checked_program(target) in {name for name, _path, _shaped in PROGRAM_DOCUMENTS}:
             return True
         if not include_capacity:

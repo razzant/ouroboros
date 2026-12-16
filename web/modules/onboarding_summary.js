@@ -21,7 +21,10 @@ const lower = (text) => text.charAt(0).toLowerCase() + text.slice(1);
 const rowsHtml = (rows) => rows.map(([label, value]) => `<div class="summary-kv"><strong>${escapeHtml(label)}</strong><span>${escapeHtml(value)}</span></div>`).join('');
 // The keys a draft can hold, in Accounts' words; a value beside the label replaces «configured».
 const KEY_ROWS = [['anthropicKey', 'Anthropic'], ['zaiKey', 'Z.ai (GLM)'], ['deepseekKey', 'DeepSeek'], ['minimaxKey', 'MiniMax'],
-    ['cloudruKey', 'Cloud.ru'], ['openaiKey', 'OpenAI'], ['openrouterKey', 'OpenRouter']];
+    ['aimlapiKey', 'AI/ML API'], ['cloudruKey', 'Cloud.ru'], ['openaiKey', 'OpenAI'], ['openrouterKey', 'OpenRouter']];
+// A kind whose key's own note (the setup contract's field) says who routes its requests. Its field may stand folded in
+// More options or stay empty beside a key added under Accounts: Summary says it once before Start while a key can send.
+const ROUTING_NOTES = { aimlapi: 'AIMLAPI_API_KEY' };
 
 function localArtifact(draft) {
     // The direct file wins even if the draft still holds a filename from a Hub repository.
@@ -39,7 +42,8 @@ const noteHtml = (attr, text) => `<div class="wizard-inline-note" ${attr}${text 
  * Summary's lead where a first state is still to come); `localSlot(slot)`: the local runtime serves the role;
  * `accessLabel(mode)`: an Access level in words; `keyWords(key)`: a built-in key's choices in words; `reads()`: what the
  * wizard has read of this draft, `{ api, subscription, local, profile, connected, sources, draft, catalog, agents:
- * { snapshot, catalogKnown, seats }, mainBinding }`; `seats` maps an agent's id to its review seat (`reviewSeat`).
+ * { snapshot, catalogKnown, seats }, mainBinding, tiers }`; `seats` maps an agent's id to its review seat (`reviewSeat`);
+ * `tiers`: the kept old tier and the roles picked since (`{ tier, chosen }`), which Start fills as it shows (setupTiers).
  */
 export function createSummaryStep({ contract = {}, state, consciousness, localSlot, accessLabel, keyWords, reads }) {
     const slots = contract.modelSlots || [];
@@ -53,7 +57,7 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
     // Kimi Code key by its name and how it is paid, as the Main composer says it (chat_model_routes.js).
     // `compact` keeps the source, the model and a pinned account: Main's row among the choices.
     function assignment(role, read, localName, compact = false) {
-        const { slot, local, source, model, account, inherits, context, processing, inheritedProcessing } = role;
+        const { slot, local, source, model, account, inherits, context, contextFrom, processing, inheritedProcessing } = role;
         const remote = source.startsWith('remote:'), subscription = !local && isSubscriptionSource(source);
         const [, engine, ...name] = remote ? source.split(':') : [];
         const connections = subscription ? [] : apiConnections(read.draft, profiles);
@@ -65,7 +69,8 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
         if (subscription && (account || !compact)) facets.push(account ? `Account: ${account}` : 'Auto rotation');
         if (compact) return facets.join(' · ');
         facets.push(`Processing: ${processingIntentLabel(processing, inheritedProcessing, { helper: slot === 'fallback' })}`);
-        if (context > 0) facets.push(`${context.toLocaleString('en-US')} tokens, set by you`);
+        if (context > 0) facets.push(`${context.toLocaleString('en-US')} tokens, ${contextFrom && subscription
+            ? `window setting from ${contextFrom === 'main' ? 'Main' : 'Light'}` : 'set by you'}`);
         const from = slots.find((entry) => entry.slot === inherits)?.label.replace(/ Model$/, '') || 'Main';
         return `${inherits ? `Uses ${from} · ` : ''}${facets.join(' · ')}`;
     }
@@ -99,7 +104,7 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
             openaiKey: legacyAddress ? `configured for the legacy address ${legacyAddress}` : '' };
         const keys = KEY_ROWS.filter(([key]) => trim(state[key]))
             .map(([key, label]) => [label, [special[key] || 'configured', ...keyWords(key)].join(' · ')]);
-        const roles = resolveModelRoleAssignments(read.draft, slots, localSlot).filter((role) => role.local || role.model);
+        const roles = resolveModelRoleAssignments(read.draft, slots, localSlot, read.tiers).filter((role) => role.local || role.model);
         const main = roles.find((role) => role.slot === 'main');
         const usesSubscription = roles.some(({ local, source }) => !local && isSubscriptionSource(source));
         const connections = apiConnections(read.draft, profiles);
@@ -137,6 +142,12 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
         return { 'data-review-pool-warning': packetOnlyReviewPool(read.catalog) ? PACKET_ONLY_POOL_WARNING : '', 'data-recovery-note': recovery };
     }
 
+    // The routing words of every kind an enabled, configured key of this draft serves, each once.
+    const routingNotice = (read) => [...new Set(apiConnections(read.draft, profiles)
+        .filter((entry) => entry.enabled && entry.configured && ROUTING_NOTES[entry.kind])
+        .map((entry) => trim((contract.providerFields || []).find((field) => field.settingKey === ROUTING_NOTES[entry.kind])?.note)))]
+        .filter(Boolean).join(' ');
+
     function rememberNotes(notes) {
         const startsAsking = Object.entries(notes).some(([attr, text]) => text && !shownNotes[attr]);
         shownNotes = notes;
@@ -170,6 +181,7 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
             </div>
             ${noteHtml('data-tone="warn" data-review-pool-warning', notes['data-review-pool-warning'])}
             ${noteHtml('data-recovery-note', notes['data-recovery-note'])}
+            ${noteHtml('data-routing-notice', routingNotice(read))}
             ${languageBlockHtml({ onboarding: true })}`;
         },
         /** The owner's open or close of the assignments is kept across renders. */
@@ -192,6 +204,8 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
                 if (host && text !== shownNotes[attr]) Object.assign(host, { textContent: text, hidden: !text });
             }
             if (rememberNotes(notes)) details.open = true;
+            const routing = root.querySelector('[data-routing-notice]'), said = routingNotice(read);
+            if (routing && routing.textContent !== said) Object.assign(routing, { textContent: said, hidden: !said });
         },
     };
 }

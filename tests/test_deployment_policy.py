@@ -414,7 +414,7 @@ def test_a_managed_change_is_refused_before_any_effect_and_free_without_a_policy
     before = install.path.read_bytes()
 
     def write():  # an owner writer that may lower Safety: the policy binds it all the same
-        _owner_write_settings({**document, key: value}, allow_safety_lowering=True)
+        _owner_write_settings({**document, key: value}, authored_keys=(key,), allow_safety_lowering=True)
 
     if managed:
         with pytest.raises(DeploymentPolicyRefusal, match="deployment's policy file"):
@@ -704,6 +704,65 @@ def _settings_app(install, monkeypatch):
     app = _owner_app(install)
     app.router.routes.insert(0, Route("/api/settings", settings_gateway.api_settings_get, methods=["GET"]))
     return app
+
+
+@pytest.mark.parametrize("managed", [True, False])
+@pytest.mark.parametrize("key", ["OUROBOROS_UPDATE_CHANNEL", "OPENAI_COMPATIBLE_BASE_URL", "OUROBOROS_CONNECTIONS"])
+def test_unset_judges_the_document_that_lands(install, monkeypatch, booted, managed, key):
+    from ouroboros import composer_cognition, config, review_pool_receipts
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.settings_launch_inputs import list_layer_key
+
+    list_marker = list_layer_key("OUROBOROS_CONNECTIONS")
+    if key == "OUROBOROS_UPDATE_CHANNEL":
+        document, launch, route = {key: "qa"}, None, None
+    elif key == "OPENAI_COMPATIBLE_BASE_URL":
+        document, launch, route = {**DEDICATED_PAIR, "OPENAI_BASE_URL": "https://legacy.invalid/v1"}, None, COMPATIBLE
+    else:
+        row = {"kind": "openai", "name": "safety", "api_key": "fixture-saved-key"}
+        document, launch, route = {key: [row], list_marker: False}, [dict(row, api_key="fixture-launch-key")], FALLBACK
+    if launch is not None:
+        monkeypatch.setenv(key, json.dumps(launch))
+    if route:
+        document["OUROBOROS_MODEL_SAFETY"] = route
+    use_undo_receipt = not managed and not route
+    if use_undo_receipt:
+        document.pop(key)  # make a real scalar choice over omission, then Undo with its receipt
+    write_document(install, {**document, "TOTAL_BUDGET": 50})
+    if managed:
+        manage(install, monkeypatch, {"version": 1, **({"safety": {"checker": {"model": route}}} if route else {})})
+    booted()
+    effects = []
+    monkeypatch.setattr(review_pool_receipts, "persist_write_receipts", lambda *_a: effects.append("receipt"))
+    monkeypatch.setattr(composer_cognition, "preserve_project_cognition", lambda *_a, **_k: effects.append("cognition"))
+    with TestClient(_settings_app(install, monkeypatch)) as client:
+        if use_undo_receipt:
+            saved = client.post("/api/settings", json={key: "qa"})
+            assert saved.status_code == 200, saved.text
+            change = saved.json()["changes"][key]
+            assert change["old_absent"] and config.load_settings()[key] == "qa"
+            token = change["token"]
+            effects.clear()
+        else:
+            token = client.get("/api/settings").json()["_meta"]["tokens"][key]
+        before = install.path.read_bytes()
+        answer = client.post("/api/settings", json={"unset": [key], "if_unchanged": {key: token}})
+    if managed:
+        assert answer.status_code == 403 and answer.json()["code"] == "managed_by_deployment", answer.text
+        assert answer.json()["saved"] is False and install.path.read_bytes() == before
+        assert effects == []
+    else:
+        assert answer.status_code == 200, answer.text
+        assert key not in stored(install) and list_marker not in stored(install)
+        assert effects == ["receipt", "cognition"]
+    if not route:
+        assert config.load_settings()[key] == ("qa" if managed else "stable")
+    else:
+        target = resolve_target(route)
+        if route == COMPATIBLE:
+            assert target["base_url"] == ("https://organization.invalid/v1" if managed else "https://legacy.invalid/v1")
+        else:
+            assert target["api_key"] == ("fixture-saved-key" if managed else "fixture-launch-key")
 
 
 @pytest.mark.parametrize("managed", [True, False])
@@ -1055,7 +1114,8 @@ def test_a_wait_card_cannot_switch_the_managed_supervisor(install, monkeypatch, 
     monkeypatch.setattr(task_queue, "DRIVE_ROOT", root)
     write_task_result(root, "task-one", "running")
     mutate_wait(root, "task-one", "wait-one",
-                lambda _previous: {"state": "waiting", "revision": 1, "task_attempt": 1, "role": "safety"})
+                lambda _previous: {"wait_id": "wait-one", "state": "waiting", "revision": 1,
+                                   "task_attempt": 1, "role": "safety"})
     response = gateway._decide(root, {"request_id": "r1", "decision_id": "model_wait:task-one:wait-one", "revision": 1,
                                       "action": "switch", "model": "openai::switched", "credential_profile_id": "",
                                       "use_local": False})
@@ -1071,16 +1131,20 @@ def test_a_wait_card_cannot_switch_the_managed_supervisor(install, monkeypatch, 
 def test_a_wait_row_from_another_generation_is_served_as_the_door_now_answers(install, monkeypatch, managed):
     """Rows an earlier generation wrote (history, the task's stored rows, Main's list, a carried wait's live event)
     carry ``managed`` exactly when the switch door now refuses that role; no other role ever carries it."""
-    from ouroboros.gateway import main_decisions, task_model_wait as gateway
+    from ouroboros import dialogue_store
+    from ouroboros.gateway import main_decisions
+    from ouroboros.gateway.history import _assemble_history_response
     from ouroboros.gateway.state import _task_activity_facts
     from ouroboros.model_wait import mutate_wait
-    from ouroboros.task_results import write_task_result
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.utils import utc_now_iso
     from supervisor.task_model_wait import handle_task_model_wait
 
     if managed:
         manage(install, monkeypatch, {"version": 1, "safety": {"checker": {"model": CHECKER}}})
     base = {"state": "waiting", "revision": 2, "task_attempt": 1, "reason": "quota", "requires_owner_action": True}
-    rows = {"before": {**base, "wait_id": "before", "role": "safety"},  # written before the policy
+    rows = {"before": {**base, "wait_id": "before", "role": "safety",
+                       "_settings_unwritten_request_id": "private"},  # written before the policy
             "stamped": {**base, "wait_id": "stamped", "role": "safety", "managed": True},  # by a managed generation
             "main": {**base, "wait_id": "main", "role": "main"}}
     expected = {"before": True if managed else None, "stamped": True if managed else None, "main": None}
@@ -1088,12 +1152,18 @@ def test_a_wait_row_from_another_generation_is_served_as_the_door_now_answers(in
     def marks(served):
         return {key: served[key].get("managed") for key in rows}
 
-    _other, owners, _cut = gateway.history_wait_overlay(
-        [{"system_type": "task_model_wait", "task_id": "t", "ts": "1", "model_waits": rows}], 5)
-    assert marks(owners[0]["model_waits"]) == expected
     write_task_result(install.data, "t", "running")
     for key, row in rows.items():
         mutate_wait(install.data, "t", key, lambda _previous, row=row: dict(row))
+        older = {key: value for key, value in row.items() if not key.startswith("_")}
+        dialogue_store.append(install.data, "progress", {**older, "revision": 1, "type": "task_model_wait",
+                              "task_id": "t", "chat_id": 1, "ts": utc_now_iso(), "is_progress": False})
+    history = json.loads(_assemble_history_response(install.data, 1, 0, 5))
+    [replayed] = [row["model_waits"] for row in history["messages"] if row.get("system_type") == "task_model_wait"]
+    assert all(row["revision"] == 2 for row in replayed.values()), "the result overlays the older event rows"
+    assert marks(replayed) == expected
+    assert not any(key.startswith("_") for row in replayed.values() for key in row)
+    assert load_task_result(install.data, "t")["model_waits"] == rows
     assert marks(_task_activity_facts(install.data, "t")["display"]["model_waits"]) == expected
     waits, _resume = main_decisions.owner_actions({"phase": "running", "task_attempt": 1, "model_waits": rows})
     assert marks(waits) == expected

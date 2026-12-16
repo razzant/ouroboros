@@ -7,7 +7,7 @@ not) unless MERGE_HEAD shows the marker may cover a live merge."""
 
 import pytest
 
-from supervisor import update_candidate, update_merge
+from supervisor import update_merge
 
 from tests.test_update_merge_assisted import _init_repo, _point_at
 
@@ -36,17 +36,15 @@ def test_corrupt_marker_is_quarantined_on_boot_and_reopens_admission(tmp_path, m
     assert workers.repo_writer_admission_closed() == ""
 
 
-def test_corrupt_marker_over_inflight_merge_stays_fail_closed(tmp_path, monkeypatch):
-    """MERGE_HEAD is the one sign a corrupt marker may still cover a genuinely
-    active transaction: boot must NOT quarantine it and admission stays closed."""
+@pytest.mark.parametrize("merge_head", ["a" * 40, " unreadable as an object id "])
+def test_corrupt_marker_over_inflight_merge_stays_fail_closed(tmp_path, monkeypatch, merge_head):
+    """A present MERGE_HEAD, valid or not, does not grant permission to quarantine."""
     import supervisor.workers as workers
 
     repo, head = _init_repo(tmp_path)
     _point_at(monkeypatch, tmp_path, repo, head)
     monkeypatch.setattr(workers, "_repo_writer_gate_reason", "")
-    # The quarantine helper lives in update_candidate and calls ITS module-level
-    # _merge_head_sha — patch the callee's module, not update_merge's re-export.
-    monkeypatch.setattr(update_candidate, "_merge_head_sha", lambda: "deadbeef")
+    (repo / ".git" / "MERGE_HEAD").write_text(merge_head + "\n", encoding="utf-8")
     marker = update_merge._update_tx_marker_path()
     marker.write_text("{ not json", encoding="utf-8")
     corrupt_bytes = marker.read_bytes()

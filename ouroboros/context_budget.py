@@ -169,9 +169,13 @@ def with_gloss(carried: Optional[Dict[str, str]], delta_state: Optional[Dict[str
     return f"{text}{gloss}"
 
 
+PLANNED_REPLY_CAP_PREFIX = "planned reply cap "
+FIT_RESERVE_PREFIX = "fit reserve "
+_REPLY_FACT_PREFIXES = (PLANNED_REPLY_CAP_PREFIX, "reply reservation ")
+_FIT_RESERVE_PREFIXES = (FIT_RESERVE_PREFIX, "reply floor ")
 _FACTS_SEG_PREFIXES = (
     "round ", "mode ", "model ", "window evidence: ", "window ", "memory: ", "memory ", "Max room ",
-    "my other conversations ", "target ", "target room ", "input ", "reply reservation ", "predicted free ",
+    "my other conversations ", "target ", "target room ", "input ", *_REPLY_FACT_PREFIXES, "predicted free ",
     "free unknown", "over target ", "largest by kind ", "own notes ", "foldable tool turns ",
     "previous usable input cache ", "cache ",
     "last response ", "history changes ", "images in view ", "before this round's size pass", "own ", "cumulative ",
@@ -246,7 +250,7 @@ def facts_delta_baseline(messages: Any) -> Tuple[Dict[str, str], bool, str]:
                     carried["window_evidence"] = seg[len("window evidence: "):]
                 elif seg.startswith("window "):
                     carried["window"] = seg
-                elif seg.startswith("reply reservation "):
+                elif seg.startswith(_REPLY_FACT_PREFIXES):
                     carried["reserve"] = seg
                 elif seg.startswith("target ") and not seg.startswith("target room "):
                     carried["target"] = seg
@@ -257,10 +261,9 @@ def facts_delta_baseline(messages: Any) -> Tuple[Dict[str, str], bool, str]:
                     open_idx = seg.find(" (")
                     if open_idx != -1 and seg.endswith(")"):
                         clause = seg[open_idx + 2:-1]
-                        if not clause.startswith("reply floor "):
-                            if ") (reply floor " in clause:
-                                clause = clause.split(") (reply floor ", 1)[0]
-                            cue_shown = clause
+                        if not clause.startswith(_FIT_RESERVE_PREFIXES):
+                            cue, _, suffix = clause.rpartition(") (")
+                            cue_shown = cue if suffix.startswith(_FIT_RESERVE_PREFIXES) else clause
                 elif seg.startswith("target room "):
                     over_active, cue_shown = False, ""
         if rest.startswith("Subagents: "):
@@ -302,13 +305,15 @@ def nano_work_reserve_tokens(window_tokens: Optional[int]) -> int:
 
 # Main's reply has two numbers (#4392). MAIN_REPLY_RESERVE_TOKENS is what Low and Max keep free for the reply when they
 # size the input (the owner's full Low reserve of 2026-10-03) and the most a Main reply asks for without proof of more.
-# MAIN_REPLY_CEILING_TOKENS is the most it ever asks for: a reply grows past the reserve only on a route whose maximum
-# output is stated and fresh and only into room its known total window leaves (``main_reply_ceiling``,
-# ``reply_allowance_tokens``), so the input keeps today's room on every window. Reasoning that consumed 65,536 tokens
-# left whole tasks without an answer (FrontierHarness, 28.11.2026); the ceiling is that benchmark's per-request
-# maximum and keeps route maxima of up to 943,718 from being reserved whole.
+# MAIN_REPLY_CEILING_TOKENS is the most it asks for on a maximum metadata states: a reply grows past the reserve only
+# on a route whose maximum output is stated and fresh, up to the owner's own maximum for that route where the owner
+# stated it, and only into room its known total window leaves (``main_reply_ceiling``, ``reply_allowance_tokens``),
+# so the input keeps today's room on every window. Reasoning that consumed 65,536 tokens left whole tasks without an
+# answer (FrontierHarness, 28.11.2026); the ceiling is that benchmark's per-request maximum and keeps catalogue
+# maxima of up to 943,718 from being reserved whole.
 MAIN_REPLY_RESERVE_TOKENS = 65_536
 MAIN_REPLY_CEILING_TOKENS = 131_072
+NATIVE_REPLY_PROVIDERS = frozenset({"local", "claudexor"})  # their serving engines have separate reply contracts
 
 # The owner's return-after-fold slack (L33 2=A): a recovery pass after a size refusal
 # sheds the measured excess plus ceil(boundary / RECLAIM_LOW_WATER_DIVISOR), so the
@@ -427,14 +432,22 @@ def wire_frame_room(raw: int, complete: int, *, mode: str, preferred: str, reser
     return (window - max(reserve, reply) if room is None else room) - math.ceil(complete * ratio)
 
 
-def main_reply_ceiling(reserve: int, proven_maximum: int, total_known: bool) -> int:
+def main_reply_ceiling(reserve: int, proven_maximum: int, total_known: bool, *, owner: bool = False) -> int:
     """The most a Main request asks for (#4392): its route's ``reserve`` (``MAIN_REPLY_RESERVE_TOKENS`` or less), or up
-    to a proven route maximum (a fresh stated one: metadata or the owner's acknowledgement), never above
-    ``MAIN_REPLY_CEILING_TOKENS``, and only inside a known total window, where ``reply_allowance_tokens`` follows the
-    room the input left. A caller withholds the proof where its own facts say the reserve's room must stay as it was."""
+    to a proven route maximum (a fresh stated one: metadata or the owner's acknowledgement), above
+    ``MAIN_REPLY_CEILING_TOKENS`` only where ``owner`` stated it for this route, and only inside a known total window,
+    where ``reply_allowance_tokens`` follows the room the input left. A caller withholds the proof where its own facts
+    say the reserve's room must stay as it was."""
     if int(proven_maximum or 0) > 0 and total_known:
-        return max(int(reserve), min(MAIN_REPLY_CEILING_TOKENS, int(proven_maximum)))
+        return max(int(reserve), int(proven_maximum) if owner else min(MAIN_REPLY_CEILING_TOKENS, int(proven_maximum)))
     return int(reserve)
+
+
+def max_return_reply(reply: int, total: Optional[int], need: int) -> int:
+    """The reply of a request carrying a Max I asked back (``loop_routes.take_max``): past ``MAIN_REPLY_CEILING_TOKENS``
+    only as far as the known ``total`` leaves beside ``need`` (that request's input and the work's room), so a larger
+    reply never costs the Max; what that ceiling gave stays."""
+    return int(reply) if total is None else min(int(reply), max(MAIN_REPLY_CEILING_TOKENS, int(total) - int(need)))
 
 
 def main_reply_may_grow(*, required_book_tokens: int, hinted_start: bool, measurement_basis: str = "",

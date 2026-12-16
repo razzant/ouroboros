@@ -1,4 +1,4 @@
-"""Emergency Stop's remote gate (``delegate_recovery.remote_engines_named``) after the owner removes the last remote
+"""Emergency Stop's remote gate (``remote_stops.remote_configured``) after the owner removes the last remote
 engine connection: work already recorded on that engine keeps its owed stop (a run, a start whose answer is unknown, an
 open model operation), on its recorded engine only, never retargeted or run locally instead, and stays in view; an
 installation with neither a connection nor recorded remote work stays on the cheap path, and one that never reached a
@@ -12,7 +12,6 @@ import pytest
 from ouroboros import delegate_custody as custody
 from ouroboros import delegate_custody_current as current
 from ouroboros import remote_stops
-from ouroboros.delegate_recovery import remote_engines_named
 from ouroboros.server_control import _remote_panic_step
 
 _REF = {"kind": "remote", "connection": "removed", "ssh_host": "unreachable.invalid", "engine_home": "/engine",
@@ -46,7 +45,7 @@ def test_a_removed_last_connection_keeps_its_recorded_runs_owed_stop(removed):
                              route_id="codex", model="m", access="full", mode="agent", ledger_root=str(removed),
                              engine_ref=dict(_REF), daemon_store_id="s")
     assert custody.record_started(removed, row)
-    assert remote_engines_named(removed) and not remote_engines_named()  # custody decides once no row names one
+    assert remote_stops.remote_configured(removed) and not remote_stops.remote_configured()  # custody decides once no row names one
     _remote_panic_step(removed)
     actual = current.run(removed, "run-existing")
     assert actual.containment_fault.get("reason") == remote_stops.PANIC_STOP_UNCONFIRMED
@@ -63,27 +62,33 @@ def test_a_sent_start_whose_answer_is_unknown_keeps_its_owed_stop(removed):
                                                                 "phase": "staging", "connection": "removed"})
     assert custody.emit(removed, custody.REMOTE_START_PHASE, {"run_id": "", "invocation_id": "inv-sent",
                                                                 "phase": "posting", "connection": "removed"})
-    assert remote_engines_named(removed)
+    assert remote_stops.remote_configured(removed)
     _remote_panic_step(removed)
     [record] = [row for row in custody.pending_invocations(removed) if row["invocation_id"] == "inv-sent"]
     assert remote_stops.owed(record) and record["engine_ref"] == _REF
 
 
-def test_an_open_remote_model_operation_keeps_the_gate_open(removed):
+@pytest.mark.parametrize("abandoned", [False, True])
+def test_an_open_remote_model_operation_keeps_the_gate_open(removed, abandoned):
     """An open model operation recorded on the removed engine holds the gate open too, so the boot after a Panic still
     asks its own engine to cancel it (here unreachable: nothing is sent elsewhere)."""
-    from ouroboros import usage_accounting as usage
+    from ouroboros import usage_accounting as usage, usage_store
     from ouroboros.observability import persist_call
 
     reservation = usage.reserve_attempt(usage.AttemptRequest(
         model="claudexor@removed::codex=m", provider="claudexor", drive_root=removed, task_id="t-op",
         root_task_id="t-op", parent_task_id="", reservation_usd=1.0, global_limit_usd=100.0))
     usage.mark_dispatched(reservation)
+    if abandoned:
+        usage.terminalize_abandoned_attempt(reservation, reason="fixture")
+        with usage_store.hold(removed) as txn:
+            attempt = txn.attempt(reservation.attempt_id)
+            assert txn.record_recovery(reservation.attempt_id, {"outcome": "terminal"}, expected_revision=attempt["revision"])
     persist_call(removed, task_id="t-op", call_id=f"{reservation.attempt_id}_model_request",
                  call_type="llm_claudexor_request", payload={}, keep_raw=True,
                  manifest={"invocation_id": reservation.attempt_id, "engine_ref": dict(_REF),
                            "operation_id": "op-removed"})
-    assert remote_engines_named(removed)
+    assert remote_stops.remote_configured(removed)
     outcome = remote_stops.cancel_open_model_operations(removed)
     assert list(outcome) == ["op-removed"] and outcome["op-removed"] != "requested"  # its engine is gone: unconfirmed
 
@@ -105,7 +110,7 @@ def test_a_local_only_installation_stays_on_the_cheap_path(local_only, reached):
     local = custody.RunCustody(run_id="run-local", task_id="test-owner", invocation_id="inv-local", route_id="codex",
                                model="m", access="full", mode="agent", ledger_root=str(local_only))
     assert custody.record_started(local_only, local)
-    assert not remote_engines_named(local_only)
+    assert not remote_stops.remote_configured(local_only)
     assert _remote_panic_step(local_only) == _remote_panic_step(local_only, settle=True) == {
         "requested": True, "remote_engines": 0}
     assert not current.run(local_only, "run-local").containment_fault
@@ -116,13 +121,16 @@ def test_unreadable_custody_is_unknown_once_a_remote_engine_was_reached_and_neve
     """The gate's one cheap fact: without the tunnel home no remote engine was ever reached here, so custody is not
     read at all (a store that cannot be read holds nothing remote); once one was, a read that fails keeps the gate
     open (unknown is never none)."""
-    def unreadable(*_args, **_kwargs):
+    reads = []
+
+    def unreadable(root):
+        reads.append(root)
         raise OSError("custody store unreadable")
 
-    monkeypatch.setattr(current, "open_held_runs", unreadable)
-    assert not remote_engines_named(local_only)
+    monkeypatch.setattr(current, "open_held_and_pending", unreadable)
+    assert not remote_stops.remote_configured(local_only) and not reads
     local_only.joinpath(*remote_stops.TUNNEL_HOME, "removed").mkdir(parents=True)
-    assert remote_engines_named(local_only)
+    assert remote_stops.remote_configured(local_only) and reads == [local_only]
 
 
 def test_the_remote_engines_view_keeps_a_removed_connections_owed_stop_in_sight(removed, monkeypatch):

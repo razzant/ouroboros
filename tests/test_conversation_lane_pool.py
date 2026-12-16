@@ -84,6 +84,26 @@ def test_lane_spare_never_spawns_in_a_marker_window(pool, monkeypatch):
     assert not pool.created
 
 
+def test_a_preparing_placement_retries_without_charging_demand_for_a_carrier(pool, monkeypatch):
+    from ouroboros import project_placement
+
+    spare = add_slot(1, lane=LANE_CONVERSATION)
+    prepare = task("moving-turn", chat_id=1)
+    with queue._queue_lock:
+        meta = conversation_lane.admit_turn(prepare, chat_id=1, standalone_host=True)
+        meta["_placement_retry"] = "awaiting-validated-folder"
+    retries = []
+    monkeypatch.setattr(project_placement, "submit_preparing_placement_retry",
+                        lambda root, running, row: retries.append((root, running, row)))
+
+    lifecycle.reconcile_worker_capacity(lambda: 0)
+
+    assert retries == [(workers.DRIVE_ROOT, workers.RUNNING, meta)]
+    assert not pool.created and spare.in_q.empty() and meta["worker_id"] is None
+    with queue._queue_lock:
+        assert conversation_lane.take_awaiting_turn(prepare["id"]) is meta  # Stop still owns that Preparing turn
+
+
 def test_lane_spare_is_not_doubled_beside_a_parked_unready_carrier(pool):
     parked = add_slot(1, lane=LANE_CONVERSATION)
     parked.readiness_exhausted, parked.reaping, parked.booting = True, True, False

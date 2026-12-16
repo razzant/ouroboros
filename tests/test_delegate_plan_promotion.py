@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import delegate_continuation as continuation, delegate_custody as custody, delegate_custody_current as current
+from ouroboros.delegate_evidence import START_BLOCKED
 from tests import _delegate_plan_shared
 from tests._private_scratch import _synthetic_temp_parent, scratch_allocations  # noqa: F401 -- autouse fixture
 
@@ -72,6 +73,104 @@ def test_unready_requires_explicit_recorded_override(plan_setup, readiness):
     assert implemented["status"] == "started", implemented
     assert implemented["promotion"]["override_plan_readiness"] is True
     assert p.engine.calls[-1][1]["overridePlanReadiness"] is True
+
+
+def _configured_start(p, assigned_mode="agent", **placement):
+    from ouroboros.tools import delegate
+
+    work_order = "Inspect README.md and implement the agreed change."
+    p.ctx._configured_actor_bootstrap = {
+        "selected_subagent_id": p.snapshot["selected_subagent_id"], "snapshot": p.snapshot, "delegated_mode": assigned_mode,
+        "canonical_work_order": work_order, "work_order_fingerprint": hashlib.sha256(work_order.encode()).hexdigest(),
+        **placement,
+    }
+    handler = next(tool.handler for tool in delegate.get_tools() if tool.name == "delegate_start")
+    return lambda prompt, **options: json.loads(handler(p.ctx, prompt=prompt, **options))
+
+
+def test_configured_agent_clarifies_its_plan_by_default_but_explicit_agent_checks_readiness(plan_setup):
+    p = plan_setup
+    start = _configured_start(p)
+    plan = start("Plan the work first.", mode="plan")
+    assert plan["status"] == "started", plan
+    prior, _ = p.finish(plan["run_id"])
+
+    reply = start("Clarify the first step.", continue_from=prior.run_id)
+    assert reply["status"] == "started" and reply["mode"] == "plan", reply
+    path, body, _ = p.engine.calls[-1]
+    assert path == f"/v2/threads/{prior.thread_id}/turns"
+    assert (body["mode"], body["access"]) == ("plan", "readonly") and "Clarify the first step." in body["prompt"]
+    next_plan, _ = p.finish(reply["run_id"])
+    calls = list(p.engine.calls)
+
+    refused = start("Implement it.", continue_from=next_plan.run_id, mode="agent")
+    assert refused["reason"] == "plan_readiness_required" and refused["definitely_unrun"] is True, refused
+    assert p.engine.calls == calls
+
+
+def test_configured_git_plan_refuses_scope_instead_of_ignoring_it_on_adoption(plan_setup):
+    p = plan_setup
+    start = _configured_start(p)
+    plan = start("Plan the work first.", mode="plan")
+    assert plan["status"] == "started", plan
+    prior, _ = p.finish(plan["run_id"])
+    assert prior.snapshot_id
+    calls = list(p.engine.calls)
+    events = custody.event_log_path(p.root)
+
+    for geometry, name in (({"scope_paths": ["docs"]}, "scope_paths"), ({"directory_strategy": "copy"}, "directory_strategy")):
+        before = len(list(custody._iter_rows(events)))
+        refused = start("Clarify the first step.", continue_from=prior.run_id, **geometry)
+        assert (refused["status"], refused.get("reason")) == ("refused", "directory_execution_unavailable"), refused
+        assert refused["definitely_unrun"] is True
+        assert refused["detail"].endswith(f"Omit {name} for this Git workspace.") and p.engine.calls == calls
+        rows = list(custody._iter_rows(events))[before:]
+        blocked = [(row["task_id"], row["reason"]) for row in rows if row["type"] == START_BLOCKED]
+        assert blocked == [(p.ctx.task_id, refused["reason"])]
+        assert not any(row["type"] in (custody.START_REQUESTED, custody.STARTED) for row in rows)
+
+    allowed = start("Clarify the first step.", continue_from=prior.run_id, directory_strategy="direct", scope_paths=[])
+    assert (allowed["status"], allowed["mode"]) == ("started", "plan"), allowed
+    path, body, _ = p.engine.calls[-1]
+    assert path == f"/v2/threads/{prior.thread_id}/turns" and body["access"] == "readonly"
+    continued, _ = p.finish(allowed["run_id"])
+    assert continued.snapshot_id == prior.snapshot_id
+
+
+def test_assigned_in_place_git_writer_cannot_promote_its_private_plan_in_place(plan_setup):
+    p = plan_setup
+    p.engine.questions = {"parse": "found", "questions": []}
+    start = _configured_start(p, workspace="in_place")
+    plan = start("Plan the work first.", mode="plan")
+    assert (plan["status"], plan["mode"], plan["workspace"]) == ("started", "plan", "copy"), plan
+    prior, _ = p.finish(plan["run_id"])
+    assert prior.snapshot_id
+    calls = list(p.engine.calls)
+
+    refused = start("Implement it.", continue_from=prior.run_id, mode="agent")
+    assert refused["reason"] == "workspace_in_place_unavailable" and refused["definitely_unrun"] is True, refused
+    assert "start a fresh executor with the retained plan" in refused["detail"]
+    assert "if in-place placement is assigned" in refused["detail"] and p.engine.calls == calls
+
+
+def test_configured_plan_continues_a_promoted_agent_as_agent(plan_setup, monkeypatch):
+    p = plan_setup
+    p.engine.questions = {"parse": "found", "questions": []}
+    capabilities = p.engine.agent_capabilities
+    monkeypatch.setattr(p.engine, "agent_capabilities", lambda: {**capabilities(), "runControlKeys": ["continueFrom"]})
+    start = _configured_start(p, assigned_mode="plan")
+    plan = start("Plan the work first.")
+    assert (plan["status"], plan["mode"]) == ("started", "plan"), plan
+    p.finish(plan["run_id"])
+    promoted = start("Implement it.", continue_from=plan["run_id"], mode="agent")
+    assert (promoted["status"], promoted["mode"]) == ("started", "agent"), promoted
+    p.finish(promoted["run_id"])
+
+    result = start("Finish the implementation.", continue_from=promoted["run_id"])
+    assert (result["status"], result["mode"]) == ("started", "agent"), result
+    path, body, _ = p.engine.calls[-1]
+    assert path == "/v2/runs" and (body["mode"], body["access"]) == ("agent", "workspace_write")
+    assert body["continueFrom"] == promoted["run_id"]
 
 
 @pytest.mark.parametrize("blocked", ["leaf", "beyond_ceiling", "changed_target"])

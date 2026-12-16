@@ -193,6 +193,14 @@ async def _fetch_openai_compatible_model_catalog(
         model_id = str(item.get("id", "") or "").strip()
         if not model_id:
             continue
+        # AI/ML API lists every surface in one /models, each row typed. Checked 2026-12-12 (public GET, no key; both
+        # /v1/models and /v1/models?include=all): 1504 rows, all typed, 357 ``openai/chat-completions``, among them
+        # the default ids. Re-check with those two reads. The chat lane sends to /chat/completions, so the picker
+        # recommends only rows typed for it, judged per row (a same-id row of another type changes nothing). A row
+        # with no ``type`` proves nothing either way: it is left out of the picker, not called non-chat, and its
+        # exact id typed by hand still goes wherever that surface accepts it.
+        if provider_id == "aimlapi" and item.get("type") != "openai/chat-completions":
+            continue
         models.append(
             _build_model_catalog_entry(
                 provider_id,
@@ -294,7 +302,7 @@ async def _fetch_gigachat_model_catalog(
 
 # The catalog label of each kind's built-in items (OpenRouter items carry their vendor).
 _CATALOG_LABELS = {"openai": "OpenAI", "minimax": "MiniMax", "deepseek": "DeepSeek", "zai": "Z.ai (GLM)",
-                   "openai-compatible": "OpenAI Compatible", "cloudru": "Cloud.ru"}
+                   "aimlapi": "AI/ML API", "openai-compatible": "OpenAI Compatible", "cloudru": "Cloud.ru"}
 
 
 async def _no_listed_models(_client) -> list[dict]:
@@ -1195,21 +1203,40 @@ def _run_provider_test_with_settings(provider_id: str, settings: dict, connectio
     return public
 
 
-def _run_provider_test(provider_id: str, overrides: dict[str, str], connection: str = "", key_setting: str = "") -> dict:
+def _run_provider_test(provider_id: str, overrides: dict[str, str], connection: str = "", key_setting: str = "",
+                       *, connection_edit: str = "", draft_only: bool = False) -> dict:
     """Load and merge the request-local draft inside the worker thread.
 
     Test is the owner's explicit request, so a switched-off connection is tested too.
-    A named connection's draft fields override its saved row (a row not saved yet is
-    tested from the draft alone, on the OpenAI API its save would seed:
-    ``provider_connections.seed_new_api_surfaces``); an unchanged secret's placeholder keeps the saved one,
-    on the built-in connection too. ``key_setting`` names the built-in compatible pair
+    A named edit overlays its saved row; an Add draft cannot use an occupied name.
+    A new row tests the API a save would seed. A placeholder keeps the saved secret
+    on existing rows, including built-ins. ``key_setting`` names the built-in compatible pair
     under test (``_pair_test_settings``). A kept secret reaches only its saved endpoint
     (``_saved_secret_moved``): before discovery and the probe, so nothing is sent."""
     from ouroboros.secret_masking import looks_masked_settings_secret
 
-    settings = skill_settings(load_settings)  # bootstrap's and Finish's read: operator variables, never our mirrors
+    if connection_edit or draft_only:
+        from ouroboros.gateway.owner_settings import SettingsDocumentUnreadable, connection_edit_revision, settings_read_view
+        from ouroboros.settings_integrity import settings_read_environ, skill_environ
+
+        # Judge the shown binding on the same unmasked read that supplies the request-local draft.
+        with settings_read_environ(skill_environ()):
+            try:
+                settings, document = settings_read_view(strict=True)
+            except SettingsDocumentUnreadable:
+                return {"error": "The current key could not be read. Read Settings again before testing.",
+                        "code": "settings_unreadable", "_http_status": 409}
+        if connection_edit and connection_edit != connection_edit_revision(document, connection_id(provider_id, connection), effective=settings):
+            return {"error": "The key changed on another device. Read Settings again before testing.",
+                    "code": "settings_changed_elsewhere", "_http_status": 409}
+    else:
+        settings = skill_settings(load_settings)  # Setup and earlier API clients use the current saved values
     before = dict(settings)  # the read a save of this draft would start from
     saved_rows = connection_rows(settings.get(CONNECTIONS_KEY))
+    saved_row = find_row(saved_rows, provider_id, connection) if connection else None
+    if draft_only and saved_row is not None:
+        return {"error": "This test name is now in use. Enter a different name or reopen Add key.",
+                "code": "draft_connection_occupied", "_http_status": 409}
     under_test = (provider_id, connection or BUILTIN_CONNECTION)
     rows = [row for row in saved_rows if not find_row((row,), *under_test)]  # the identity the readers match
     secrets = {field if connection else flat: flat for field, flat, secret in PROVIDER_KINDS[provider_id].fields if secret}
@@ -1219,7 +1246,6 @@ def _run_provider_test(provider_id: str, overrides: dict[str, str], connection: 
              and not looks_masked_settings_secret(secrets[key], value)}
     draft = {key: value.strip() for key, value in overrides.items()
              if not (key in secrets and looks_masked_settings_secret(secrets[key], value))}
-    saved_row = find_row(saved_rows, provider_id, connection) if connection else None
     saved = {**settings, CONNECTIONS_KEY: [*rows, *([{**saved_row, "enabled": True}] if saved_row else [])]}
     if connection:
         row = {**(saved_row or {"kind": provider_id, "name": connection}), **draft, "enabled": True}
@@ -1386,6 +1412,15 @@ async def api_provider_test(request: Request) -> JSONResponse:
     connection = "" if connection == BUILTIN_CONNECTION else connection
     if connection and not parse_model_route(f"{provider_id}@{connection}::").valid:
         return json_error("connection must be a name of 1-32 lowercase letters, digits, '-' or '_'", 400)
+    revision = body.get("connection_edit", "")
+    draft_only = body.get("draft_only", False)
+    if draft_only and (not connection or "connection_edit" in body):
+        return json_error("draft_only needs an unsaved named connection, without connection_edit", 400)
+    if "connection_edit" in body:
+        from ouroboros.gateway.owner_settings import connection_condition_valid
+
+        if not connection_condition_valid(revision) or revision.partition("#")[0] != connection_id(provider_id, connection):
+            return json_error("connection_edit must name the connection being tested", 400)
 
     # The built-in compatible pair a draft reaches, named by its key setting; absent = the historical resolution.
     key_setting = str(body.get("api_key_setting") or "")
@@ -1417,6 +1452,8 @@ async def api_provider_test(request: Request) -> JSONResponse:
         provider_id,
         {str(key): value for key, value in overrides.items()},
         *((connection,) if connection else ("", key_setting) if key_setting else ()),
+        **({"connection_edit": revision} if revision else {}),
+        **({"draft_only": True} if draft_only else {}),
     )
     status_code = int(result.pop("_http_status", 200))
     return JSONResponse(result, status_code=status_code)

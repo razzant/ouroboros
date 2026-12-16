@@ -68,7 +68,7 @@ TOP_LEVEL = frozenset({
     "state", "logs", "memory", "skills", "task_results", "observability",
     "locks", "archive", "settings.json", "uploads", "services", "artifacts",
     "task_drives", "tmp_scripts", "playwright-browsers", "cache", "tmp",
-    "projects", "task_trees",
+    "projects", "task_trees", "secrets",
 })
 
 # Chains whose sub-root the AST cannot reach even through constants, returned
@@ -683,6 +683,13 @@ class _PathResolver:
                         rel, ok = self.resolve(node, consts, local)
                         if ok and _is_named(rel):
                             found.update(self._aliased(rel))
+                    elif (isinstance(node, ast.Call) and _call_name(node) == "checkout_path" and node.args
+                          and path == self.root / "ouroboros/tools/review_subject.py"):
+                        # The review writer chooses its own legacy path through the work domain.
+                        # Resolve the real parent here and pin its new leaf against the helper below.
+                        parent, ok = self.resolve(node.args[0], consts, local)
+                        if ok and _is_named(parent):
+                            found.update(self._aliased(f"{parent}/repo{UNINDEXED_SUFFIX}"))
                     elif isinstance(node, ast.Call) and _call_name(node) == "store_continuation_source" and len(node.args) >= 3:
                         name = node.args[2]
                         if isinstance(name, ast.BinOp) and isinstance(name.op, ast.Add) and isinstance(name.left, ast.Constant):
@@ -920,8 +927,11 @@ def _undocumented(paths, text: str) -> set[str]:
 # --- tests -----------------------------------------------------------------
 
 
-def test_scan_is_populated_and_pinned():
+def test_scan_is_populated_and_pinned(tmp_path):
+    from ouroboros.tools.review_checkout import checkout_path
+
     paths = scan_data_paths()
+    assert f"state/review_checkouts/*/{checkout_path(tmp_path).name}" in paths
     assert "uploads/views/*_*" in paths, "the shared original-retention writer must remain scanned"
     missing_sentinels = sorted(SENTINELS - paths)
     assert not missing_sentinels, (

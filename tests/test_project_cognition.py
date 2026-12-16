@@ -232,6 +232,10 @@ def test_a_low_main_never_chose_does_not_reach_a_new_room(room_settings, monkeyp
 ])
 def test_legacy_effort_migration_follows_authored_disk_and_environment_precedence(room_settings, monkeypatch, disk, env, expected):
     root, _client = room_settings
+    from ouroboros.settings_integrity import successor_settings_environ
+
+    # Simulate a fresh launch. The fixture has already projected its own ultra into this process.
+    monkeypatch.setattr(os, "environ", successor_settings_environ())
     for key in EFFORT_RANGE_KEYS:
         monkeypatch.delenv(key, raising=False)
     for key, value in env.items():

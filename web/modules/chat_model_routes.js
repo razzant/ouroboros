@@ -86,7 +86,13 @@ export function modelContextNote(preview) {
     const usable = Number.isFinite(window.usable) ? window.usable : window.tokens - (window.reserve || 0);
     const other = window.contradiction;
     const retired = Number(window.retired_ack?.window_tokens) || 0;
-    return `Window ${tokenWords(window.tokens)} tokens (${sourceWords(window)}) · ${tokenWords(usable)} usable for input`
+    const inheritance = preview.window_inheritance;
+    const role = inheritance?.role === 'main' ? 'Main' : inheritance?.role === 'light' ? 'Light' : '';
+    const source = role && window.source === 'user_setting' ? fmt('inherited from {role}', { role }) : sourceWords(window);
+    return `Window ${tokenWords(window.tokens)} tokens (${source}) · ${tokenWords(usable)} usable for input`
+        + (role && inheritance.limited_by_account ? ` · ${fmt(window.source === 'provider_metadata'
+            ? '{role} is set to {window}; this account has a smaller confirmed window'
+            : '{role} is set to {window}; this account uses a smaller window', { role, window: tokenWords(inheritance.tokens) })}` : '')
         + (other ? ` · ${WINDOW_SOURCES[other.source]?.[1] || `${other.source} says`} ${tokenWords(other.tokens)}` : '')
         + (retired ? ` · old confirmation ${tokenWords(retired)} not used` : '');
 }
@@ -494,7 +500,11 @@ export function describeRoute(index, raw, { tier } = {}) {
     // published entry prices it under, nor its cache write.
     const tierPriced = tier === 'fast' || tier === 'economy' || tier === 'ultrafast';
     const showCatalogRate = lane !== 'local' && !tierPriced;
-    const listedPrice = showCatalogRate ? modelPriceWords(listed) : '';
+    // On Standard a kind whose replies price its calls says so, listed or not, for a key known to send: the settings'
+    // connections once read, else the current catalog's own source; a saved route's name alone promises nothing.
+    const sends = Array.isArray(index?.connections) ? !cannotSend : Boolean(own?.leads);
+    const priceKind = lane === 'api' && showCatalogRate && sends ? connectionParts(id).kind : '';
+    const listedPrice = showCatalogRate ? modelPriceWords(listed, { kind: priceKind }) : '';
     const omitted = tier === '' && connectionParts(id).kind === 'openrouter';
     const price = omitted && listedPrice ? fmt('Catalog rate · {price}', { price: listedPrice }) : listedPrice;
     return {

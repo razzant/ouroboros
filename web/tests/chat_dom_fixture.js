@@ -100,9 +100,9 @@ export class ElementStub {
             }
             stack.at(-1).appendChild(node);
             if (node.id) this.ownerDocument.byId.set(node.id, node);
-            // Card templates stay flat in this stub. A media figure needs its
-            // real descendants: its actions are bound to that item, not the bubble.
-            if ((stack.length > 1 || node.tagName === 'FIGURE') && !/\/\s*$/.test(attrs)
+            // Keep figures and labels intact: actions belong to the media item,
+            // and hiding a checkbox label must not hide the whole wait row.
+            if ((stack.length > 1 || ['FIGURE', 'LABEL'].includes(node.tagName)) && !/\/\s*$/.test(attrs)
                 && !['AREA', 'BASE', 'BR', 'COL', 'EMBED', 'HR', 'IMG', 'INPUT', 'LINK', 'META',
                     'PARAM', 'SOURCE', 'TRACK', 'WBR'].includes(node.tagName)) stack.push(node);
         }
@@ -117,6 +117,7 @@ export class ElementStub {
     getAttribute(name) { return this.attributes.get(name) || ''; }
     removeAttribute(name) { this.attributes.delete(name); }
     hasAttribute(name) { return this.attributes.has(name); }
+    toggleAttribute(name, force = !this.hasAttribute(name)) { if (force) this.setAttribute(name, ''); else this.removeAttribute(name); return Boolean(force); }
     scrollBy(x, y) { this.scrollTop += (typeof x === 'object' ? x?.top : y) || 0; }
     appendChild(node) { return this.insertBefore(node, null); }
     // As in a browser, each string becomes one text node, mounted in the given order.
@@ -179,14 +180,16 @@ export class ElementStub {
         if (id) return descendants.filter((child) => child.id === id);
         const data = selector.match(/\[data-([a-z0-9-]+)(?:="([^"]*)")?\]/i);
         const classes = selector.startsWith('.') ? selector.slice(1).split(/[ :>\[]/)[0].split('.') : [];
-        const tag = /^[a-z][a-z0-9-]*$/i.test(selector) ? selector.toUpperCase() : '';
+        // Match simple tag lists (e.g. the waiting card's controls) in document order.
+        const tags = /^[a-z][a-z0-9-]*(?:,\s*[a-z][a-z0-9-]*)*$/i.test(selector)
+            ? selector.toUpperCase().split(/,\s*/) : [];
         return descendants.filter((child) => {
             if (classes.some((name) => !child.classList.contains(name))) return false;
             if (data) {
                 const key = data[1].replace(/-([a-z])/g, (_all, char) => char.toUpperCase());
                 if (!Object.hasOwn(child.dataset, key) || (data[2] !== undefined && child.dataset[key] !== data[2])) return false;
             }
-            return classes.length > 0 || Boolean(data) || (tag && child.tagName === tag);
+            return classes.length > 0 || Boolean(data) || tags.includes(child.tagName);
         });
     }
     matches(selector) { return selector.split(',').some((part) => part.trim().startsWith('.')

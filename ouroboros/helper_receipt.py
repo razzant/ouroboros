@@ -14,6 +14,7 @@ terminal ``delegate_wait`` payload). No call rebuilds the full receipt later, so
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any, Dict, List, Mapping, NamedTuple, Optional
 
 REQUESTED, PREPARED, OBSERVED = "requested", "prepared", "observed"
@@ -38,7 +39,7 @@ def _outside(count: int, past: bool = False, when: str = "") -> str:
             f"{when}; reading {'it' if count == 1 else 'them'} is not confirmed [{PREPARED}]")
 
 
-def _range_changes(rows: List[Mapping[str, Any]], spec: Mapping[str, Any]) -> str:
+def _range_changes(rows: List[Mapping[str, Any]], patch: Mapping[str, Any]) -> str:
     """The changed-file count of a frozen range, from the host's retained ``range.json`` only when its bytes still
     match the size and sha256 its preparer recorded (one ``changes`` record per line, as ``delegate_git_range``
     writes it, counted while the digest is taken); otherwise unknown, never zero."""
@@ -46,7 +47,8 @@ def _range_changes(rows: List[Mapping[str, Any]], spec: Mapping[str, Any]) -> st
 
     for row in rows:
         copy = row.get("retained") or row.get("local")
-        if row.get("git_range") == spec and row.get("path") == "range.json" and copy:
+        if (row.get("path") == "range.json" and copy
+                and all(row.get(key) == patch.get(key) for key in ("root", "source", "git_range"))):
             digest, size, count = hashlib.sha256(), 0, 0
             try:
                 with open(copy, "rb") as manifest:
@@ -62,16 +64,24 @@ def _range_changes(rows: List[Mapping[str, Any]], spec: Mapping[str, Any]) -> st
     return "changed files unknown"
 
 
+def inline_path(path: str) -> str:
+    """Quote unusual names in a single-line receipt; the structured receipt keeps exact paths."""
+    return path if path.splitlines() == [path] else repr(path)
+
+
 def inputs_text(rows: List[Mapping[str, Any]]) -> str:
     """Count and bytes of selected copies; each frozen range by base, head, changed files and patch size."""
+    from ouroboros.delegate_git_range import range_span
+
     plain = [row for row in rows if not row.get("git_range")]
     parts = [f"{_plural(len(plain), 'file')}, {sum(int(row.get('size') or 0) for row in plain)} bytes"] if plain else []
     for row in rows:
         spec = row.get("git_range")
         if spec and row.get("path") == "range.patch":
-            scope = f" {spec['path']}" if spec.get("path") else ""
-            parts.append(f"range {str(spec.get('base'))[:12]}..{str(spec.get('head'))[:12]}{scope}: "
-                         f"{_range_changes(rows, spec)}, patch {int(row.get('size') or 0)} bytes")
+            scope = f" {inline_path(spec['path'])}" if spec.get("path") else ""
+            source = f"{row['root']}:{inline_path(row['source'])} " if spec.get("kinds") else ""
+            parts.append(f"range {source}{range_span(spec, abbreviated=True)}{scope}: "
+                         f"{_range_changes(rows, row)}, patch {int(row.get('size') or 0)} bytes")
     return ", ".join(parts) or "none selected ([])"
 
 
@@ -169,13 +179,28 @@ def service_gap_fact(recorded: Any) -> Dict[str, str]:
     return {"service_gap": gap} if gap else {}
 
 
+def _ordinary_replacement(row: Mapping[str, Any]) -> Dict[str, Any]:
+    return {"persistent_replacement": True} if row.get("persistent_replacement") is True else {}
+
+
+def recorded_start_metadata(row: Any) -> Dict[str, Any]:
+    """Compact facts for local handles and saved receipts, without the request body or a claim of execution."""
+    if not isinstance(row, Mapping):
+        return {}
+    mode = row.get("persistent")
+    reasoning = ({"persistent": deepcopy(dict(mode))} if isinstance(mode, Mapping) and mode.get("submitted") == "persistent"
+                 else _ordinary_replacement(row))
+    return {**service_gap_fact(row), **reasoning}
+
+
 def recorded_beside(row: Any) -> Dict[str, Any]:
     """What a start records beside its request for every receipt of it, read from ROW, its own facts or its start record:
-    ``named_notes`` (the knowledge notes it sent or could not read) and ``service_gap`` (the bare code of its failed
-    preparation, never the detail, which may name paths). A row that holds neither, an older one included, adds nothing."""
+    named notes sent or unread, the bare code of a failed preparation (no paths), and the ordinary replacement
+    of a scheduled Persistent start. Older rows that hold none add nothing."""
     row = row if isinstance(row, Mapping) else {}
     named = row.get("named_notes")
-    return {**({"named_notes": named} if isinstance(named, Mapping) and named else {}), **service_gap_fact(row)}
+    return {**({"named_notes": named} if isinstance(named, Mapping) and named else {}),
+            **service_gap_fact(row), **_ordinary_replacement(row)}
 
 
 def _notes_text(named: Mapping[str, Any]) -> tuple:
@@ -200,7 +225,8 @@ def build(facts: Mapping[str, Any]) -> Receipt:
     ``folder``, ``write_root``, ``knowledge_notes`` (``{named, session}`` at scheduling, a start's sent facts and
     gaps), ``service_gap`` (``service_gaps``), ``access`` (``(subject, text, applied)`` grants; ``applied`` None is not
     known yet, False says nothing about it), ``inputs`` (prepared rows; None: nothing selected), ``inputs_outside``
-    (how many of them lie outside a session's folder), ``inputs_when``, ``inputs_note``, ``lineage`` (automatic
+    (how many of them lie outside a session's folder), ``inputs_when``, ``inputs_note``, ``inherited_copies``
+    (opening attachments retained under an explicit selection), ``lineage`` (automatic
     copies: ``(count, bytes)``), ``memory_view`` (``view``, ``role``, ``session_leaf``; at scheduling also ``held``,
     ``floor``, ``kept`` and ``declared``, which its story names: ``story_text``), ``owner_words`` (the record's fields, or a measured line)
     and ``assignment`` (``(text, stage)``: what was measured)."""
@@ -228,12 +254,18 @@ def build(facts: Mapping[str, Any]) -> Receipt:
         summary.append((REQUESTED, f"{subject}: {text}{shown}"))
     if rows == [] and isinstance(facts.get("lineage"), tuple):
         differences.append(f"input_files [] selected nothing; automatic lineage was copied instead [{PREPARED}]")
+    inherited = facts.get("inherited_copies")
+    input_label = "inputs: " if inherited is None else "input_files: "
     if rows is not None:
         where = f", map {facts['inputs_map']}" if facts.get("inputs_map") else ""
         when = facts.get("inputs_when", "retained before queueing")
-        summary.append((PREPARED, f"inputs: {inputs_text(rows)}, {when} (prepared is not read){where}"))
+        summary.append((PREPARED, f"{input_label}{inputs_text(rows)}, {when} (prepared is not read){where}"))
     if facts.get("inputs_note"):
-        summary.append((REQUESTED, "inputs: " + ("" if rows is not None else "none selected. ") + facts["inputs_note"]))
+        summary.append((REQUESTED, input_label + ("" if rows is not None else "none selected. ") + facts["inputs_note"]))
+    if inherited is not None:
+        count = _plural(inherited, "file") if inherited else "none selected ([])"
+        summary.append((PREPARED, f"inherited copies: {count}, separate from input_files and engine imports. "
+                        "Selection covers files already received at scheduling, even unread ones."))
     if lineage := facts.get("lineage"):
         counted = NO_RECORD if isinstance(lineage, str) else f"{_plural(lineage[0], 'file')}, {lineage[1]} bytes"
         summary.append((PREPARED, "inputs: automatic lineage, " + counted))
@@ -274,7 +306,8 @@ def start_facts(request: Mapping[str, Any], lineage: Any = None,
                                             PREPARED, "sent")}
     if lineage:
         facts["lineage"] = lineage
-    for fact, key in (("knowledge_notes", "named_notes"), ("service_gap", "service_gap")):
+    for fact, key in (("knowledge_notes", "named_notes"), ("service_gap", "service_gap"),
+                      ("persistent_replacement", "persistent_replacement")):
         if (beside or {}).get(key):
             facts[fact] = beside[key]
     return facts
@@ -318,8 +351,8 @@ def task_result_line(data: Mapping[str, Any]) -> str:
 def run_result_line(ctx: Any, entry: Any, access_evidence: Optional[Mapping[str, Any]], *,
                     looked_up: bool = True) -> str:
     """The repeat on a finished run's terminal ``delegate_wait`` payload, from that run's custody rows: the applied
-    access against what THIS run's own recorded request asked, copies outside its folder, what its start recorded
-    beside its request as missing (``recorded_beside``), and my human's later words whose last outcome is not
+    access against what THIS run's own recorded request asked, copies outside its folder, preparation gaps and
+    ordinary replacement (``recorded_beside``), and my human's later words whose last outcome is not
     ``delivered`` (``accepted`` is taken by the engine, not read): a row's last frame, the one that completes it with
     the source its words reply to included, so a source that followed only ``accepted``, or not at all
     (``_frame_outcome``), is not read as delivered.
@@ -347,6 +380,10 @@ def run_result_line(ctx: Any, entry: Any, access_evidence: Optional[Mapping[str,
         differences.append(_outside(outside, past=True))
     beside = recorded_beside(getattr(entry, "request_event", None))
     differences += service_gaps(beside.get("service_gap")) + note_gaps(beside.get("named_notes"))
+    if beside.get("persistent_replacement"):
+        from ouroboros.persistent_reasoning import replacement_note
+
+        differences.append(f"{replacement_note({'applied': getattr(entry, 'effort', '')})} [{PREPARED}]")
     try:
         from ouroboros.delegate_message_store import placed_words
 

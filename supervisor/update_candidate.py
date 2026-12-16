@@ -15,13 +15,16 @@ Depends on ``git_ops`` via the module object (``_g.X``) so monkeypatched
 from __future__ import annotations
 
 import os
+import subprocess
 import time
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
+from ouroboros.git_observation import local_git_objects
 from supervisor import git_ops as _g
+from supervisor.update_recovery import carrier_projection_inventory
 
 _MERGE_NEUTRAL_FLAGS = ("-c", "rerere.enabled=false")
 """Every mechanical merge in the update flow disables rerere explicitly: the live
@@ -49,11 +52,9 @@ def _git_run(
     timeout: float = _GIT_RUN_TIMEOUT_SEC, require_settled: bool = False,
     text: bool = True, input_data: bytes | None = None,
 ) -> Tuple[int, str | bytes, str]:
-    """Run a git command with an optional cwd / extra env (e.g. GIT_INDEX_FILE), WITHOUT
-    the REPO_DIR pin and index-repair retry of ``git_capture``. For merge-planning in a
-    temp index / temp worktree only — never the live-repo control path. BOUNDED: reuses
-    ``git_ops._run_git_process_bounded`` (timeout + process-group kill), so a hung git
-    can never wedge the update lock. ``text=False`` preserves raw path bytes on stdin/stdout."""
+    """Bounded Git for private planner indexes/worktrees and byte-exact live reads; no index repair.
+    Defaults to the current repo; callers supply a separate cwd or index for planner writes.
+    Uses the tracked runner's timeout/cleanup and ``text=False`` preserves raw paths."""
     env = _g.host_git_env({**os.environ, **(extra_env or {})})
     rc, out, err = _g._run_git_process_bounded(
         cmd, timeout=timeout, cwd=cwd or _g.REPO_DIR, env=env, text=text, input_data=input_data,
@@ -71,7 +72,6 @@ def _rev_parse(ref: str) -> str:
 
 def capture_update_step(cmd: List[str], *, first: bool = False) -> Tuple[int, str, str]:
     """One physical tree step; retain Git's refusal and its proven effect boundary."""
-    import subprocess
     from supervisor import update_merge
     from supervisor.git_ops_reset import _index_lock_refused
 
@@ -94,35 +94,20 @@ def _merge_head_sha() -> str:
 
 
 def quarantine_corrupt_update_tx_marker() -> Dict[str, Any]:
-    """Move an unparseable update-tx marker aside byte-intact.
-
-    A corrupt marker used to be LEFT in place, which latched
-    ``repo_writer_admission_closed`` ("managed_update_tx:corrupt") for the whole
-    install with no recovery path (#447). Renaming it to ``*.corrupt-<ts>``
-    keeps the corruption evidence for the owner while releasing the admission
-    latch. A visible in-flight merge (MERGE_HEAD) is the one sign the marker may
-    still cover a genuinely active transaction — that case stays fail-closed."""
-    import time
-
+    """Rename a tx proved malformed by the locked boot reread; preserve bytes and any live merge (#447)."""
     from supervisor import update_merge as _m
 
-    if _merge_head_sha():
+    try:
+        merge_in_progress = bool(_m._assisted_boot_merge_head())
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        _m._log_supervisor({"type": "managed_update_tx_corrupt_on_boot", "merge_head_error": str(exc)})
+        return {"finalized": False, "reason": "could not confirm MERGE_HEAD is absent — left for owner"}
+    if merge_in_progress:
         _m._log_supervisor({"type": "managed_update_tx_corrupt_on_boot",
                             "merge_in_progress": True})
         return {"finalized": False,
                 "reason": "corrupt tx marker over an in-flight merge — left for owner"}
     marker = _m._update_tx_marker_path()
-    try:
-        # "corrupt" conflates unreadable with unparseable (read_update_tx_strict:
-        # callers MUST fail closed). Only a marker we can actually READ is proven
-        # garbage; an unreadable one (permissions, transient I/O) may still be a
-        # valid live transaction — leave it in place, admission stays closed.
-        marker.read_bytes()
-    except OSError:
-        _m._log_supervisor({"type": "managed_update_tx_corrupt_on_boot",
-                            "unreadable": True})
-        return {"finalized": False,
-                "reason": "unreadable tx marker — left for owner (fail closed)"}
     quarantine = marker.with_name(f"{marker.name}.corrupt-{int(time.time())}")
     # POSIX rename REPLACES an existing destination and the timestamp has
     # one-second resolution: two quarantines in the same second would silently
@@ -176,15 +161,16 @@ def worktree_snapshot_tree(base_ref: str, *, cwd: Optional[str] = None) -> Tuple
             os.unlink(tmp_index_path)
 
 
+@local_git_objects()
 def live_unmerged_paths() -> Optional[List[str]]:
     """The live repo's unmerged (conflicted) paths; ``None`` when Git itself
     failed (an unreadable inventory must never masquerade as "no conflicts" —
     callers keep their previous list or fail safe)."""
-    rc_u, unmerged_out, _ue = _g._run_git_process_bounded(
-        ["git", "diff", "--name-only", "--diff-filter=U", "-z"],
-        timeout=_GIT_RUN_TIMEOUT_SEC, cwd=_g.REPO_DIR, text=False,
-    )
-    if rc_u != 0 or not isinstance(unmerged_out, bytes):
+    try:
+        rc_u, unmerged_out, _ue = _git_run(["git", "diff", "--name-only", "--diff-filter=U", "-z"], text=False)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if rc_u or not isinstance(unmerged_out, bytes) or unmerged_out and not unmerged_out.endswith(b"\0"):
         return None
     return [os.fsdecode(path) for path in unmerged_out.split(b"\0") if path]
 
@@ -754,7 +740,8 @@ def destructive_apply_guard(branch: str, pre_update_sha: str) -> str:
     return ""
 
 
-def project_version_carriers(target_sha: str, *, cwd: Optional[str] = None, write_git=None) -> Tuple[bool, str, str]:
+def project_version_carriers(target_sha: str, *, cwd: Optional[str] = None, write_git=None,
+                             recovering: bool = False) -> Tuple[bool, str, str]:
     """Mandatory Q8 projection, shared by BOTH lanes: VERSION := the target's
     blob (conflicted or fork-only-drifted alike), then every purely mechanical
     carrier token is rewritten by the release-sync SSOT and staged — only for
@@ -780,9 +767,7 @@ def project_version_carriers(target_sha: str, *, cwd: Optional[str] = None, writ
         if rc_co != 0:
             return False, "", f"VERSION checkout failed: {co_error}"
         note = ", VERSION projected to the target's version"
-    rc_u, unmerged_out, u_error = _git_run(
-        ["git", "diff", "--name-only", "--diff-filter=U"], cwd=workdir
-    )
+    rc_u, unmerged_out, u_error = carrier_projection_inventory(_git_run, workdir, recovering=recovering)
     if rc_u != 0:
         return False, note, f"conflict inventory unreadable: {u_error}"
     unmerged = {ln.strip() for ln in unmerged_out.splitlines() if ln.strip()}
@@ -950,9 +935,10 @@ def ensure_assisted_resolver_ready(expected_sha: str, timeout_sec: float = 90.0)
 
 
 def _boot_resolver_ready(timeout_sec: float) -> bool:
-    """Prove the boot's live children ready; an empty boot pool keeps its unproven enqueue path."""
+    """Prove the boot's live children ready, including a project resolver."""
     from supervisor import workers
     from supervisor.queue import _queue_lock
+    from supervisor.update_merge import _assisted_boot_stopping
     from supervisor.worker_chat_lane import hold_marker_window
     from supervisor.worker_pool_lifecycle import _WORKER_LIFECYCLE_LOCK, is_project_slot, is_worker_slot, worker_ready
 
@@ -964,10 +950,10 @@ def _boot_resolver_ready(timeout_sec: float) -> bool:
             children = [slot for slot in workers.WORKERS.values() if is_worker_slot(slot)]
             importing = any(slot.proc.is_alive() and not worker_ready(slot) for slot in children)
             resolver = any(is_project_slot(slot) and worker_ready(slot) for slot in children)
-            if time.monotonic() >= deadline:
+            if _assisted_boot_stopping() or time.monotonic() >= deadline:
                 return False
-            if not importing and (resolver or not children):
-                return hold_marker_window() or not children
+            if not importing and resolver:
+                return hold_marker_window()
         time.sleep(max(0, min(0.05, deadline - time.monotonic())))
     return False
 
@@ -987,11 +973,15 @@ def refuse_unready_boot_resolver(timeout_sec: float = 0.0) -> Dict[str, Any]:
     if _boot_resolver_ready(wait):
         return {}
     from supervisor import workers
-    from supervisor.update_merge import _log_supervisor, rollback_managed_update_on_boot
+    from supervisor.update_merge import _assisted_boot_stopping, _log_supervisor, rollback_managed_update_on_boot
 
+    if _assisted_boot_stopping():
+        return {"finalized": False, "reason": "assisted_boot_stopped"}
     blockers = workers.kill_workers_for_update(
         result_reason="Assisted update resolver did not become ready after the restart.",
         terminal_status="interrupted")
+    if _assisted_boot_stopping():
+        return {"finalized": False, "reason": "assisted_boot_stopped"}
     ok, msg = rollback_managed_update_on_boot("assisted_resolver_unready")
     _log_supervisor({"type": "managed_update_assisted_resolver_unready", "ok": ok, "msg": msg, "wait_sec": wait,
                      **({"blockers": blockers} if blockers else {})})

@@ -17,12 +17,15 @@ import pathlib
 import shlex
 import subprocess
 import time
-from typing import Any, List
+from typing import Any, List, NamedTuple
 
 from ouroboros._outcome_receipts import (
     CHECK_RENDERING_DECLARED_TEXT,
     CHECK_RENDERING_SHLEX_JOIN,
+    ComparisonCause,
+    receipt_inconclusive_facts,
 )
+from ouroboros.config import VERIFICATION_CMP_TIMEOUT_SEC
 from ouroboros.outcome_receipt_store import ZERO_RUN_WRITE_DECISIONS
 from ouroboros.outcomes import append_verification_receipt
 from ouroboros.platform_layer import bootstrap_process_path
@@ -46,7 +49,7 @@ from ouroboros.tools.process_facts import (
     masked_process_or_withheld, process_environment_tool, publish_process_facts,
     receipt_line_safe, redact_process_data, record_runtime_selection, selected_process_environment,
 )
-from ouroboros.tools.shell_process import CommandStopped, _oom_note, command_start_refusal, command_timeout_for_call, start_refused_result, turn_stop_reader
+from ouroboros.tools.shell_process import CommandAdmissionClosed, CommandStopped, _oom_note, command_start_refusal, command_timeout_for_call, start_refused_result, turn_stop_reader
 from ouroboros.utils import path_for_prose, utc_now_iso
 
 # The typed process facts a run-kind receipt DISCLOSES (D6/R4). `duration_ms` —
@@ -57,11 +60,13 @@ from ouroboros.utils import path_for_prose, utc_now_iso
 # see process_facts.signal_name_for_returncode). `resolved_runtime` — present
 # ONLY when execution ran something other than the literal recorded check
 # (Stream-A resolver seam); its absence means the recorded argv is exactly what
-# executed. The channel publishes MORE than this (the kill facts belong to the
-# call's result_meta, not to the receipt's stored shape), so the receipt keeps
-# these five keys — `duration_ms`, `signal`, `resolved_runtime`, `runtime_provenance`,
+# executed. `timed_out` — true on `TimeoutExpired` (never Stop now): the wait expired
+# and no comparison ran. The flag does not confirm process exit.
+# The channel publishes MORE than this (`killed_by_host` and `exit_code` stay in the
+# call's result_meta; the receipt records `returncode` itself), so the receipt keeps
+# these six keys — `duration_ms`, `signal`, `timed_out`, `resolved_runtime`, `runtime_provenance`,
 # `memory_oom` (the memory leaf's OOM facts) — copied from the one publication, on timeout/Stop as on completion.
-_RECEIPT_PROCESS_KEYS = ("duration_ms", "signal", "resolved_runtime", "runtime_provenance", "memory_oom")
+_RECEIPT_PROCESS_KEYS = ("duration_ms", "signal", "timed_out", "resolved_runtime", "runtime_provenance", "memory_oom")
 # The `no_visible_machine_contract` receipt carries the agent's OWN stated proxy and
 # residual risk — decision-shaping cognitive evidence a reviewer reads, so it goes
 # through the same disclosed bound as every other durable receipt field.
@@ -93,8 +98,9 @@ def _interrupted_check(ended: BaseException, timeout: Any, *, started_ts: float,
                 for b in (getattr(ended, "stdout", None), getattr(ended, "stderr", None))])
     out, err = (str(s or "") for s in streams)
     output = None if not stopped and streams == [None, None] else (out, err)  # each stream masked on its own
-    facts = publish_process_facts(started_ts=started_ts, resolved_runtime=resolved_runtime,
-                                  timed_out=not stopped, killed_by_host=not stopped or ended.exit_observed, memory_oom=getattr(ended, "memory_oom", None))  # kernel OOM count beside the host kill
+    killed = (not stopped or ended.exit_observed) and getattr(ended, "kill_requested", None) is not False
+    facts = publish_process_facts(started_ts=started_ts, resolved_runtime=resolved_runtime, timed_out=not stopped,
+                                  killed_by_host=killed, memory_oom=getattr(ended, "memory_oom", None))
     return why, output, facts
 
 
@@ -105,16 +111,17 @@ def _criterion_source_note(receipt: dict) -> str:
             if c_src == "agent_defined" else (f"; criterion_source={c_src}" if c_src else ""))
 
 
-def _publish_verification(ctx: ToolContext, text: str, receipt: dict, *, compared: bool, detail: str = "") -> str:
+def _publish_verification(ctx: ToolContext, text: str, receipt: dict, *, compared: bool,
+                          detail: str = "", operation_unknown: bool = False) -> str:
     """Publish the recorded criterion verdict beside the call's own outcome (#1585).
 
-    Only after the receipt is durable. ``status`` is its pass/fail for a run or a file
-    observation; exit, signal and timeout stay on the process-facts channel.
+    The verification fact requires a durable receipt. Its ``status`` is pass/fail for
+    a run or a file observation; exit, signal and timeout stay on the process-facts channel.
     ``matched`` is published only where a comparison was evaluated (``compared``): never
     for a timeout, a check with no ``expected``, or bytes_equal without a byte verdict.
     New receipts store null in these cases; historical records stay unchanged. The
-    ``detail`` then names the refused operand, missing file or cmp failure. The call's generic
-    classification is the legacy adapter's, so a handled FAIL is still a completed call.
+    ``detail`` then names the refused operand, missing file or cmp failure. A handled
+    FAIL keeps the legacy call status, separately from the executor's completion fact.
     """
     from ouroboros.tools.tool_result import LegacyTextResultAdapter, _publish_tool_result, _replace_tool_result
 
@@ -125,20 +132,41 @@ def _publish_verification(ctx: ToolContext, text: str, receipt: dict, *, compare
         fact["paths_named"] = bool(receipt["paths"])
     if compared:
         fact["matched"] = bool(receipt["matched"])
+    else:
+        fact.update(receipt_inconclusive_facts(receipt))
     if detail:
         fact["detail"] = _bounded(detail, 300)
+    meta = {"verification": fact}
+    if operation_unknown:
+        meta["operation_outcome"] = "unknown"
     typed = LegacyTextResultAdapter.from_text("verify_and_record", text)
-    return _publish_tool_result(ctx, _replace_tool_result(typed, meta_updates={"verification": fact}))
+    return _publish_tool_result(ctx, _replace_tool_result(typed, meta_updates=meta))
 
 
-def _receipt_custody_failure(kind: str, detail: str = "") -> str:
+def _receipt_custody_failure(kind: str, detail: str = "", *, operation_unknown: bool = False) -> str:
     suffix = f" Observed result: {detail}" if detail else ""
+    next_step = ("inspect the executor's state before considering another attempt" if operation_unknown
+                 else "retry after receipt custody recovers")
     return (
         f"⚠️ TOOL_ERROR (verify_and_record): receipt_custody_failed for {kind}; "
         "the check/observation may have run, but no durable receipt was recorded. "
-        "Do not treat this verification as attested; retry after receipt custody "
-        f"recovers.{suffix}"
+        f"Do not treat this verification as attested; {next_step}.{suffix}"
     )
+
+
+def _record_run_check(ctx, receipt, reply, *, compared, detail, observed, shown) -> str:
+    """Settle the invocation separately from the verdict, even when receipt custody fails."""
+    operation_unknown = (receipt.get("check_unconfirmed") is True
+                         or receipt.get("comparison_cause") in ("timeout", "unconfirmed"))
+    if append_verification_receipt(getattr(ctx, "drive_root", None), str(getattr(ctx, "task_id", "") or ""),
+                                   redact_process_data(receipt)):
+        return _publish_verification(ctx, reply, receipt, compared=compared, detail=detail,
+                                     operation_unknown=operation_unknown)
+    text = _receipt_custody_failure(receipt["contract_kind"], observed, operation_unknown=operation_unknown) + f"\n\n{shown}"
+    from ouroboros.tools.tool_result import _publish_process_result
+
+    return _publish_process_result(ctx, "TOOL_ERROR", text, meta={"operation_outcome": "unknown"} if operation_unknown else None)
+
 
 _RUN_KINDS = VERIFY_RUN_KINDS
 _CONTRACT_KINDS = (*_RUN_KINDS, "artifact_observation", "no_visible_machine_contract", "delegation_zero_run")
@@ -445,9 +473,15 @@ def _bytes_equal_confinement_block(
     return ""
 
 
+class _ByteComparison(NamedTuple):
+    matched: bool | None
+    detail: str
+    cause: ComparisonCause | None = None
+
+
 def _compare_files_bytes_equal(
     ctx: ToolContext, artifact_paths: List[str], work_dir: pathlib.Path, *, use_executor: bool
-) -> tuple[bool | None, str]:
+) -> _ByteComparison:
     """v6.60.0 expected_match="bytes_equal": byte-for-byte comparison of exactly TWO
     files (artifact_paths[0] vs [1]) — the golden-file/migration-parity shape a weaker
     substring check silently under-verifies. Runs on the SAME surface as the check
@@ -455,42 +489,55 @@ def _compare_files_bytes_equal(
     otherwise). Both operands are CONFINED first (see _bytes_equal_confinement_block) and reach both
     surfaces exactly as declared — a name's edge whitespace belongs to it, so no trimmed sibling is
     ever compared behind it (the receipt attests the name that was asked for).
-    Returns (equal, detail); detail carries a BOUNDED hexdump around the first
-    divergence so the receipt shows WHERE the bytes differ, never whole files.
-    ``equal`` is None when no byte verdict was reached (a refused operand, a missing
-    file, cmp without an exit status or outside its 0/1 verdicts): still a FAIL, never
-    a claim that the bytes differ (#1585)."""
+    The detail can carry a bounded first-divergence hexdump. ``matched=None`` is
+    no byte verdict: neither equality nor divergence. Where the executor attests
+    why (start refusal, cmp timeout or unconfirmed backend completion), ``cause``
+    records that separately from the primary command's process facts."""
     a_raw, b_raw = artifact_paths
     a_name, b_name = path_for_prose(a_raw), path_for_prose(b_raw)
     refusal = _bytes_equal_confinement_block(ctx, a_raw, b_raw, use_executor=use_executor)
     if refusal:
-        return None, refusal
+        return _ByteComparison(None, refusal)
     if use_executor:
         from ouroboros.workspace_executor import execute as _executor_execute
 
-        res = _executor_execute(ctx, ["cmp", "--", a_raw, b_raw], pathlib.Path(work_dir), 60)
+        try:
+            res = _executor_execute(ctx, ["cmp", "--", a_raw, b_raw], pathlib.Path(work_dir), VERIFICATION_CMP_TIMEOUT_SEC)
+        except subprocess.TimeoutExpired:  # the check itself ended; only its comparison ran out of time
+            return _ByteComparison(None, f"bytes_equal: executor cmp did not finish within {VERIFICATION_CMP_TIMEOUT_SEC}s", "timeout")
+        except Exception as refused:  # only a typed start refusal is no verdict; Stop or Panic, Pause, the store propagate
+            from ouroboros.owner_pause import OwnerPauseRefused
+            from ouroboros.store import StoreError
+
+            if (getattr(refused, "process_not_started", False) is not True
+                    or isinstance(refused, (CommandAdmissionClosed, OwnerPauseRefused, StoreError))):
+                raise
+            return _ByteComparison(None, "bytes_equal: executor cmp was not started", "not_started")
+        # Docker may have only its CLI's exit code, not completion of backend cmp.
+        if getattr(res, "operation_outcome", None) == "unknown":
+            return _ByteComparison(None, "bytes_equal: executor cmp completion was not confirmed", "unconfirmed")
         # No `or` coercion on an exit code: `None or 0` would read an unknown
         # outcome as cmp's success and report the two files byte-equal. Absent or
         # non-numeric is unknown, which is not equality.
-        rc_raw = getattr(res, "returncode", None)
         try:
-            rc = int(rc_raw)
+            rc = int(getattr(res, "returncode", None))
         except (TypeError, ValueError):
-            return None, f"bytes_equal: executor cmp returned no exit status for {a_name} vs {b_name}"
+            return _ByteComparison(None, f"bytes_equal: executor cmp returned no exit status for {a_name} vs {b_name}")
         # only this diagnostic note can be lost to a mask that cannot complete; the cmp exit and verdict below cannot
         out = masked_process_or_withheld((res.stdout or "", res.stderr or "")).strip()  # each stream masked on its own
         if rc == 0:
-            return True, f"bytes_equal: {a_name} == {b_name} (executor cmp)"
+            return _ByteComparison(True, f"bytes_equal: {a_name} == {b_name} (executor cmp)")
         if rc != 1:
             # cmp semantics: 0=equal, 1=differ, >1=trouble (missing file, missing cmp
             # binary =127; a signal-killed cmp is no verdict either). Still a FAIL, but the
             # receipt names the INFRA cause instead of misattributing a tooling absence as
             # byte divergence (triad r3).
-            return None, (
+            return _ByteComparison(
+                None,
                 f"bytes_equal infra error (cmp exit {rc}, not a byte verdict) "
-                f"({a_name} vs {b_name}): {out[:400] or 'no output'}"
+                f"({a_name} vs {b_name}): {out[:400] or 'no output'}",
             )
-        return False, f"bytes differ ({a_name} vs {b_name}): {out[:400] or 'cmp exit ' + str(rc)}"
+        return _ByteComparison(False, f"bytes differ ({a_name} vs {b_name}): {out[:400] or 'cmp exit ' + str(rc)}")
 
     def _resolve(text: str) -> pathlib.Path:
         p = pathlib.Path(text)
@@ -499,7 +546,7 @@ def _compare_files_bytes_equal(
     a_path, b_path = _resolve(a_raw), _resolve(b_raw)
     for label, path in ((a_name, a_path), (b_name, b_path)):
         if not path.is_file():
-            return None, f"bytes_equal: file not found: {label}"
+            return _ByteComparison(None, f"bytes_equal: file not found: {label}")
     a_size, b_size = a_path.stat().st_size, b_path.stat().st_size
     offset = 0
     first_diff = -1
@@ -519,7 +566,7 @@ def _compare_files_bytes_equal(
                 break
             offset += len(ca)
     if first_diff < 0 and a_size == b_size:
-        return True, f"bytes_equal: {a_name} == {b_name} ({a_size} bytes)"
+        return _ByteComparison(True, f"bytes_equal: {a_name} == {b_name} ({a_size} bytes)")
     if first_diff < 0:
         first_diff = min(a_size, b_size)
     window_start = max(0, first_diff - 16)
@@ -532,10 +579,11 @@ def _compare_files_bytes_equal(
         except OSError:
             return "(unreadable)"
 
-    return False, (
+    return _ByteComparison(
+        False,
         f"bytes differ at offset {first_diff} (sizes {a_size} vs {b_size}).\n"
         f"{a_name} @{window_start}: {_hexwin(a_path)}\n"
-        f"{b_name} @{window_start}: {_hexwin(b_path)}"
+        f"{b_name} @{window_start}: {_hexwin(b_path)}",
     )
 
 
@@ -547,10 +595,13 @@ def _probe_artifact_lifecycle(
     is executor-mapped, else host). FLAG-ONLY structural fact: catches a check that built then
     DELETED the deliverable it just attested (e.g. compile+import+rm a `.so` → green self-check,
     red grade). HOST-INITIATED probe only (not the agent's declared check; never re-enters the
-    safety gate, not itself attestable). Returns (artifact_lifecycle, artifacts_missing_after)."""
+    safety gate, not itself attestable). Stop now skips the remaining executor probes without replacing
+    the primary check or comparison outcome. Returns (artifact_lifecycle, artifacts_missing_after)."""
     lifecycle: list[dict] = []
     missing_after: list[str] = []
     surface = "executor" if use_executor else "host"
+    stop = turn_stop_reader(ctx) if use_executor else None
+    stopped = False
     for text in artifact_paths[:20]:
         exists: bool | None = None
         check_surface = surface
@@ -561,15 +612,18 @@ def _probe_artifact_lifecycle(
                 # An absolute or traversing path is NOT probed — else the flag could detect hidden
                 # grader files (e.g. /hidden/tests), weakening the public-info-only anti-cheat boundary.
                 _ep = pathlib.PurePosixPath(text.replace("\\", "/"))
-                if _ep.is_absolute() or ".." in _ep.parts:
+                if stopped or _ep.is_absolute() or ".." in _ep.parts:
                     check_surface = "unavailable"
+                elif stop is not None and stop() is True:
+                    stopped, check_surface = True, "unavailable"
                 else:
                     from ouroboros.workspace_executor import execute as _executor_execute
-                    res = _executor_execute(ctx, ["sh", "-c", 'test -e "$1"', "_", text], pathlib.Path(work_dir), 30)
-                    # No `or 1` coercion: returncode 0 is falsy, so it inverted every
-                    # healthy probe into exists_after=false (a None returncode now
-                    # raises into the advisory "unavailable" arm instead of lying).
-                    exists = int(getattr(res, "returncode", 1)) == 0
+                    res = _executor_execute(ctx, ["sh", "-c", 'test -e "$1"', "_", text], pathlib.Path(work_dir), 30, stop=stop)
+                    rc = res.returncode
+                    if res.operation_outcome == "completed" and type(rc) is int and rc in (0, 1):
+                        exists = rc == 0
+                    else:  # a Docker CLI exit or a failed probe is not an observation of the file
+                        check_surface = "unavailable"
             else:
                 # HOST branch: resolve a RELATIVE path against the CHECK's cwd (work_dir) — the
                 # check ran there, so its relative deliverable lives there. A relative path MUST
@@ -594,6 +648,8 @@ def _probe_artifact_lifecycle(
                         exists = bool(candidate.exists())
                     else:
                         check_surface = "unavailable"
+        except CommandStopped:
+            stopped, check_surface = True, "unavailable"
         except Exception:  # noqa: BLE001 — probe is advisory; never break the receipt
             exists, check_surface = None, "unavailable"
         lifecycle.append({"path": text, "exists_after": exists, "check_surface": check_surface})
@@ -756,6 +812,19 @@ def _format_run_reply(
             f"root={binding.root}, cwd={binding.target_path}{src_note}{missing_note}. Receipt recorded."
         )
     return f"{header}\n\n{shown}{mask_note}"
+
+
+def _record_inconclusive_check(ctx, receipt, argv, binding, why, output, facts) -> str:
+    """One receipt for a primary check without a verdict, with the same argv identity as a confirmed run."""
+    summary, shown, retention = check_output_views(ctx, output, captured=True)
+    receipt.update(status="fail", returncode=None, matched=None, check=shlex.join(argv),
+                   check_rendering=CHECK_RENDERING_SHLEX_JOIN, summary=f"{why}\n{summary}", **retention)
+    receipt.update({k: v for k, v in facts.items() if k in _RECEIPT_PROCESS_KEYS})
+    kind = receipt["contract_kind"]
+    header = (f"verify_and_record [{kind}] FAIL: {why}. "
+              f"root={binding.root}, cwd={binding.target_path}{_criterion_source_note(receipt)}. Receipt recorded.")
+    return _record_run_check(ctx, receipt, f"{header}\n\n{shown}", compared=False,
+                             detail=receipt["summary"], observed=why, shown=shown)
 
 
 @process_environment_tool
@@ -931,26 +1000,22 @@ def _verify_and_record(
                     **({"env": run_env} if run_env is not None else {}),
                 )
         except (subprocess.TimeoutExpired, CommandStopped) as ended:
-            # The check is a child of THIS call, so its death is published on the
-            # typed process-facts channel exactly like run_command's, and the
+            # The check is a child of THIS call, so its interruption is published
+            # on the typed process-facts channel exactly like run_command's, and the
             # receipt discloses the SAME published facts (one derivation).
-            why, out, _facts = _interrupted_check(ended, timeout, started_ts=_check_started_ts,
-                                                  resolved_runtime=_resolved_runtime)
-            # Same renderer as the completed-run receipt below, so it carries the same
-            # stamp: a timeout red must be reconcilable by the later green of that argv.
-            shown_summary, shown, retention = check_output_views(ctx, out, captured=True)
-            receipt.update({"status": "fail", "returncode": None, "matched": None, "check": shlex.join(argv), "check_rendering": CHECK_RENDERING_SHLEX_JOIN,
-                            "summary": f"{why}\n{shown_summary}", **retention})
-            receipt.update({k: v for k, v in _facts.items() if k in _RECEIPT_PROCESS_KEYS})
-            if not append_verification_receipt(drive_root, task_id, redact_process_data(receipt)):
-                return _receipt_custody_failure(kind, why) + f"\n\n{shown}"  # the source may already be durable: keep its address
-            src_note = _criterion_source_note(receipt)
-            return _publish_verification(ctx, (
-                f"verify_and_record [{kind}] FAIL: {why}. "
-                f"root={binding.root}, cwd={binding.target_path}{src_note}. Receipt recorded."
-            ) + f"\n\n{shown}", receipt, compared=False, detail=receipt["summary"])
+            why, out, facts = _interrupted_check(ended, timeout, started_ts=_check_started_ts,
+                                                 resolved_runtime=_resolved_runtime)
+            return _record_inconclusive_check(ctx, receipt, argv, binding, why, out, facts)
         except Exception as refused:  # refused before any argv ran: no verdict, no receipt; anything else propagates
             return start_refused_result(ctx, refused, tool="verify_and_record", where=f"root={binding.root}, cwd={binding.target_path}", started_ts=_check_started_ts)
+        if use_executor and res.operation_outcome == "unknown":
+            # The launcher returned, but the executor did not confirm the check's exit.
+            # Neither output matching nor post-check file observations can attest this run.
+            receipt["check_unconfirmed"] = True
+            why = "the executor did not confirm that the check finished; nothing was compared"
+            facts = publish_process_facts(started_ts=_check_started_ts, resolved_runtime=_resolved_runtime,
+                                          memory_oom=getattr(res, "memory_oom", None))
+            return _record_inconclusive_check(ctx, receipt, argv, binding, why, (res.stdout, res.stderr), facts)
         # Full output captured in-handler BEFORE any transport truncation.
         out = (res.stdout or "") + (("\n" + res.stderr) if res.stderr else "")
         rc = res.returncode
@@ -963,9 +1028,11 @@ def _verify_and_record(
         if match_mode == "bytes_equal":
             # v6.60.0: after the check, the VERDICT is the byte-parity of the two
             # declared files (golden-file shape); the check's own exit still gates.
-            matched, _cmp_detail = _compare_files_bytes_equal(
+            matched, _cmp_detail, _cmp_cause = _compare_files_bytes_equal(
                 ctx, artifact_paths, pathlib.Path(work_dir), use_executor=use_executor
             )
+            if _cmp_cause is not None:
+                receipt["comparison_cause"] = _cmp_cause
             _cmp_detail = masked_process_or_withheld(_cmp_detail, stream=False)  # one masked text for the metadata detail and the shown note
         else:
             matched = (not expected_s) or _expected_matches(out, expected_s, match_mode)
@@ -1006,17 +1073,14 @@ def _verify_and_record(
         if _masked:
             receipt["check_exit_masking"] = True
             receipt["check_exit_masking_reasons"] = _mask_reasons
-        if not append_verification_receipt(drive_root, task_id, redact_process_data(receipt)):
-            return _receipt_custody_failure(
-                kind, f"verdict={'PASS' if passed else 'FAIL'}, exit={rc}",
-            ) + f"\n\n{shown}"
         reply = _format_run_reply(
             kind=kind, passed=passed, rc=rc, match_mode=match_mode, expected_s=expected_s,
             binding=binding, receipt=receipt, missing_after=_missing_after,
             masked=_masked, mask_reasons=_mask_reasons, shown=shown,
         )
-        return _publish_verification(ctx, reply, receipt,
-                                     compared=compared, detail=_cmp_detail if match_mode == "bytes_equal" else "")
+        return _record_run_check(ctx, receipt, reply, compared=compared,
+                                 detail=_cmp_detail if match_mode == "bytes_equal" else "",
+                                 observed=f"verdict={'PASS' if passed else 'FAIL'}, exit={rc}", shown=shown)
 
     if kind == "artifact_observation":
         obs_status, detail = _observe_artifacts(ctx, artifact_paths)

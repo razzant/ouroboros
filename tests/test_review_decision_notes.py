@@ -15,6 +15,8 @@ from ouroboros.artifacts import read_actor_source_bytes
 from ouroboros.task_store import read_document
 from ouroboros.tools.compact_context import _compact_context, record_context_view
 from tests import _legacy_plan_shared as legacy
+from tests._plan_tool_calls import plan_with_open_and_withdrawn_objections
+from tests._tool_result_delivery_shared import review_menu_entries
 from tests.test_plan_dispute_history import _state
 from tests.test_review_view_integration import _apply, _capture, _index, harness as _harness, staged_body as _staged_body
 from tests.test_review_history_view import record_view
@@ -40,12 +42,6 @@ def text_paths(value, needle, path=()):
                 return text_paths(parsed, needle, (*path, 'json'))
         return [path]
     return []
-
-
-def _inspection_entries(ctx, menu):
-    from tests._tool_result_delivery_shared import read_menu_json
-
-    return (read_menu_json(ctx, menu['source']) if 'remaining_entries' in menu else menu)['entries']
 
 
 def notes_for(ctx, *, kind=None, reason='The tested route already covers the requirement.'):
@@ -219,7 +215,7 @@ def test_structured_critic_answer_shrinks_known_mirrors_but_keeps_typed_ids(stag
             assert shown['addresses'][row['source']]['what'].startswith(f"answer of seat {old['seat_id']}")
     record_context_view(ctx, after, [])
     inspected = json.loads(_compact_context(ctx, inspect=True))
-    assert all(e['representation'] == 'actor_review_note' for e in _inspection_entries(ctx, inspected['review_decisions']))
+    assert all(e['representation'] == 'actor_review_note' for e in review_menu_entries(ctx, inspected['review_decisions']))
 
 
 def test_two_decisions_partial_selection_stale_entry_and_new_finding_stay_local(harness):
@@ -318,7 +314,7 @@ def test_ordinary_note_discloses_full_decisions_and_lost_selection_restores_them
 def test_actual_inspect_pair_remains_in_newer_tail_without_echoing_original_reason(harness):
     from types import SimpleNamespace
     from ouroboros.loop_tool_execution import process_tool_results
-    from tests.test_main_authored_context import call
+    from tests._main_loop import call
     ctx = first_plan(harness)
     messages = _capture(ctx)
     ctx.messages, ctx.active_context_mode = messages, 'max'
@@ -337,7 +333,7 @@ def test_actual_inspect_pair_remains_in_newer_tail_without_echoing_original_reas
     assert inspect_pair[1]['tool_call_id'] == 'inspect'
     notes = [{'bound_decision': e['decision_ref'], 'remark': 'The source route remains.',
               'reason': 'The original concern is already covered.'}
-             for e in _inspection_entries(ctx, inspection['review_decisions']) if e['decision_ref']]
+             for e in review_menu_entries(ctx, inspection['review_decisions']) if e['decision_ref']]
     after, receipt, _ = _apply(ctx, messages, review_notes=notes,
                               expected_view_revision=inspection['view_revision'])
     assert receipt['status'] == 'applied', receipt
@@ -378,28 +374,16 @@ def test_discarded_answer_uses_exact_producer_mirror_unknown_renderer_stays_full
         assert any(e['reason'] == 'unbound_verdict_mirror' for e in view.preserved_review_fields(history))
 
 
-def _two_objections(harness):
-    from tests._plan_tool_calls import _call, _reply, _write
-
-    ctx = harness.make_ctx()
-    sub = harness.install({'s1': _reply('Two gaps.', objections=[('o1', 'no export path'), ('o2', 'no title slide')]),
-                           's2': _reply('Fine.'), 's3': _reply('Fine.')})
-    _write(ctx, ask='council')
-    sub.answers['s1'] = _reply('The title is there now.', withdrawn=[('o2', 'revision 2 added a title slide')])
-    _call(ctx, plan='Outline first, add a title slide, then draft each slide.', ask=['s1'], message='title added')
-    return ctx
-
-
 def test_the_organs_objections_take_an_actor_note_and_withdrawn_ones_group_in_the_actual_view(harness):
     """Through the real compaction tool, on a plan the organ recorded: an open objection takes
     the actor's note (the resident index shows the account), a withdrawn one folds into the
     actor's group, an open one is never grouped, and the plan record does not change."""
     from ouroboros import plan_record
-    ctx = _two_objections(harness)
+    ctx = plan_with_open_and_withdrawn_objections(harness)
     record = deepcopy(plan_record.load_plan_record(harness.drive, ctx.task_id))
     observed = _capture(ctx)
     record_context_view(ctx, observed, [])
-    entries = _inspection_entries(ctx, json.loads(_compact_context(ctx, inspect=True))['review_decisions'])
+    entries = review_menu_entries(ctx, json.loads(_compact_context(ctx, inspect=True))['review_decisions'])
     objections = {e['objection_id']: e for e in entries if e['decision_kind'] == 'plan_objection'}
     assert set(objections) == {'o1', 'o2'} and all(e['bound_decision'] for e in objections.values())
     assert objections['o1']['groupable'] is False and objections['o2']['groupable'] is True
@@ -429,7 +413,7 @@ def test_the_inspector_counts_decisions_by_the_producer_role_not_by_the_author_n
 
     from ouroboros.review_history import review_dispute_history
     from ouroboros.context_review_menu import bounded_review_menu, review_menu_preview
-    ctx = _two_objections(harness)
+    ctx = plan_with_open_and_withdrawn_objections(harness)
 
     plan_history, _ = view.current_plan_history(ctx)
     root = getattr(ctx, 'budget_drive_root', None) or ctx.drive_root
@@ -502,3 +486,114 @@ def test_review_menu_reader_must_cover_the_json_after_argument_binding(tmp_path,
     else:
         assert menu["source_status"] == "reader_unavailable" and "source" not in menu
         assert "[Current review decisions]" in menu["rule"]
+
+
+@pytest.mark.parametrize('failed_read', [1, 2], ids=['continue-ancestry', 'concluded-records'])
+def test_review_dispute_stops_on_one_refused_result_read(tmp_path, monkeypatch, failed_read):
+    from ouroboros import task_results
+    from ouroboros.review_history import complete_reads, review_dispute_history
+    from ouroboros.store_connections import StoreBusy
+
+    busy = StoreBusy('synthetic one-shot task result contention', reason='contention')
+    reads = []
+
+    def read_document(root, task_id):
+        reads.append(task_id)
+        if len(reads) == failed_read:
+            raise busy
+        return {'task_id': task_id, 'status': 'running'}
+
+    def dispute():
+        return review_dispute_history(drive_root=tmp_path, repo_root=None, task_id='synthetic')
+
+    monkeypatch.setattr(task_results, 'read_document', read_document)
+    # No callbacks supplied by the test. Both production readers turn this fault
+    # into a shorter answer when read alone, and only the selected read fails.
+    with pytest.raises(StoreBusy) as refused, complete_reads():
+        dispute()
+        pytest.fail('the failed dispute returned before the authored selection could stop')
+    assert refused.value is busy and reads == ['synthetic'] * failed_read
+    reads.clear()
+    dispute()  # a fresh, ordinary read keeps its best-effort contract
+    assert reads == ['synthetic', 'synthetic']
+
+
+def test_review_selection_does_not_read_the_next_seat_after_a_storage_gap(tmp_path, monkeypatch):
+    from ouroboros import review_ledger
+    from ouroboros.evidence_packs import EvidenceUnavailable
+    from ouroboros.review_history import complete_reads, review_dispute_history
+
+    record = {'record_id': 'round', 'task_id': 'synthetic', 'surface': 'change', 'rows': [
+        {'seat_id': seat, 'source_refs': [dict(role='response', status='retained', seat_id=seat,
+                                             ref={'sha256': c * 64})]}
+        for seat, c in [('first', 'a'), ('later', 'b')]]}
+    monkeypatch.setattr(review_ledger, 'load_record', lambda *_: record)
+    busy = EvidenceUnavailable('synthetic seat source still busy after its fallbacks', reason='busy')
+    calls = []
+
+    def read_source(root, task, ref):
+        calls.append(ref['seat_id'])
+        if ref['seat_id'] == 'first':
+            raise busy
+        return b'later review'
+
+    def dispute():
+        return review_dispute_history(drive_root=tmp_path, repo_root=None, task_id='synthetic', include_records=['round'])
+
+    monkeypatch.setattr(review_ledger, 'read_source', read_source)
+    with pytest.raises(EvidenceUnavailable) as refused, complete_reads():
+        dispute()
+    assert refused.value is busy and calls == ['first']
+    assert dispute()['rounds'][0]['reviewers'][1]['response']['text'] == 'later review'
+    assert calls == ['first', 'first', 'later']
+
+
+def test_review_selection_stops_the_plan_walk_before_the_next_wave(harness, monkeypatch):
+    from ouroboros.evidence_packs import EvidenceUnavailable
+    from ouroboros.review_history import complete_reads
+    from ouroboros.tools import plan_review_artifacts as artifacts
+
+    ctx = harness.make_ctx()
+    state = {'waves': [{'wave_artifact': {'path': path}} for path in ('first', 'later')]}
+    calls = []
+    busy = EvidenceUnavailable('synthetic unresolved plan wave contention', reason='busy')
+
+    def read_wave(root, task, ref):
+        calls.append(ref['path'])
+        if ref['path'] == 'first':
+            raise busy
+        raise FileNotFoundError(ref['path'])
+
+    monkeypatch.setattr(artifacts, 'read_wave', read_wave)
+    with pytest.raises(EvidenceUnavailable) as refused, complete_reads():
+        view.current_plan_history(ctx, state=state)
+    assert refused.value is busy and calls == ['first']
+    history = artifacts.plan_review_dispute_history(ctx.drive_root, ctx.task_id, state)
+    assert history['status'] == 'source_unavailable' and calls == ['first', 'first', 'later']
+
+
+def test_busy_container_does_not_mask_hard_exact_pack_read_refusal(tmp_path, monkeypatch):
+    from ouroboros import evidence_packs as packs, store, task_source_store as tss
+    from ouroboros.review_history import complete_reads, read_refusal, read_review_input
+
+    hard = store.StoreBusy('synthetic uninspectable evidence index', reason='uninspectable')
+    pack_wait = []
+
+    def refuse_container(*args, **kwargs):
+        raise tss.ContainerLockBusy('synthetic busy checkpoint container')
+
+    def refuse_index(*args, **kwargs):
+        pack_wait.append(store.bounded_wait(10))
+        raise hard
+
+    packs.packs_dir(tmp_path).mkdir(parents=True)
+    monkeypatch.setattr(tss, '_ro_conn', refuse_container)
+    monkeypatch.setattr(packs, '_own_placements', lambda *a, **kw: ([], [packs.SidecarCorrupt('no verified sidecar')]))
+    monkeypatch.setattr(packs, 'open_index', refuse_index)
+    path = f'source_handles/context_checkpoints/test-{"0" * 64}.json'
+    with pytest.raises(packs.EvidenceUnavailable) as wrapped:
+        packs.handle_bytes(tmp_path, 'synthetic', path)
+    assert wrapped.value.reason == 'busy' and read_refusal(wrapped.value) is hard
+    with pytest.raises(store.StoreBusy) as refused, complete_reads():
+        read_review_input(packs.handle_bytes, tmp_path, 'synthetic', path)
+    assert refused.value is hard and pack_wait == [0, 0]

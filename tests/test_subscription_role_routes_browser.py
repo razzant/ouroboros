@@ -5,6 +5,8 @@ Reviewers are catalog rows marked Reviewer, so every reviewer is edited on its a
 from __future__ import annotations
 
 import json
+import os
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 from tests import test_subscription_setup_browser as setup_browser
@@ -30,19 +32,57 @@ def api_lane(ui, provider="openrouter"):
 
 @pytest.fixture
 def role_ui(subscription_ui):
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ROLE_OPTION_KEYS
+
     ui = subscription_ui
+    settings = ui["settings"]
+    meta = settings["_meta"]
+    # This fixture serves saved maps except for the retained tier's launch inputs.
+    tiers = MODEL_PROCESSING_PREFERENCES_KEY
+    settings.update(USE_LOCAL_LIGHT=False, USE_LOCAL_FALLBACK=False)
+    for key in ("OUROBOROS_MODEL_LIGHT", "USE_LOCAL_LIGHT", "OUROBOROS_MODEL_FALLBACKS", "USE_LOCAL_FALLBACK"):
+        meta["tokens"][key] = f"fixture-{key.lower()}"
 
     def settings_route(route):
         if route.request.method == "POST":
             payload = route.request.post_data_json
-            ui["posts"].append(("/api/settings", payload))
-            ui["settings"].update(payload)
-            result = {"status": "saved", "saved": True, "restart_required": False}
+            path = urlparse(route.request.url).path
+            role = payload.get("role_options")
+            if path == "/api/owner/safety-model" and not role:
+                return route.fallback()
+            ui["posts"].append((path, payload))
+            fields = dict(payload["settings"]) if path == "/api/owner/safety-model" else {
+                key: value for key, value in payload.items() if key not in ("if_unchanged", "role_options")}
+            result = {"ok": True, "status": "saved", "saved": True, "restart_required": False}
+            search = ('OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL')
+            if any(key in fields for key in search):
+                tokens = ui['settings']['_meta']['tokens']
+                if payload.get('if_unchanged') != {key: tokens[key] for key in search}:
+                    route.fulfill(status=409, json={'saved': False, 'code': 'settings_changed_elsewhere'})
+                    return
+                result['changes'] = {}
+                for key in fields.keys() & set(search):
+                    tokens[key] += '-next'
+                    result['changes'][key] = {'old': ui['settings'].get(key), 'new': fields[key], 'token': tokens[key]}
+            if role:
+                for key in fields.keys() & set(MODEL_ROLE_OPTION_KEYS):
+                    assert list(fields[key]) == [role]
+                    fields[key] = {**settings.get(key, {}), **fields[key]}
+                    if key == tiers and (retained := meta.get("retained_tier")):
+                        retained.update(launch=fields[key], chosen=sorted({*retained.get("chosen", []), role}))
+                    meta["tokens"][key] += "-next"
+                    result.setdefault("changes", {})[key] = {"withheld": "structure", "token": meta["tokens"][key]}
+            settings.update(fields)
         else:
-            result = ui["settings"]
+            saved = {key: list(settings[key]) for key in MODEL_ROLE_OPTION_KEYS if key in settings}
+            if retained := meta.get("retained_tier"):
+                saved[tiers] = retained.get("chosen", [])
+            meta["role_options_saved"] = saved
+            result = settings
         route.fulfill(content_type="application/json", body=json.dumps(result))
 
     ui["page"].route("**/api/settings", settings_route)
+    ui["page"].route("**/api/owner/safety-model", settings_route)
     ui["page"].route("**/api/owner/runtime-mode", lambda route: route.fulfill(
         content_type="application/json", body=json.dumps({"ok": True, "saved": True,
             "runtime_mode": "advanced", "restart_required": False})))
@@ -75,6 +115,116 @@ def open_models(ui, slot='main'):
     open_settings(page, 'models/role/' + slot)
     page.locator('[data-model-role-model]').wait_for(state='visible')
     return page
+
+
+def test_settings_light_shows_the_smaller_window_without_saving_a_light_override(role_ui, monkeypatch, tmp_path):
+    from playwright.sync_api import expect
+    from ouroboros import capability_evidence as ce
+    from ouroboros.gateway.settings import _active_main_route
+    from ouroboros.llm import LLMClient
+    from ouroboros.response_limits import response_limit_preview
+
+    ui = role_ui
+    model = 'claudexor::codex=gpt-test'
+    ui['settings'].update(OUROBOROS_MODEL=model, OUROBOROS_MODEL_LIGHT='',
+                          OUROBOROS_MODEL_ACCOUNTS={'main': 'personal', 'light': 'work'},
+                          OUROBOROS_MODEL_CONTEXT_WINDOWS={'main': 1_200_000})
+
+    def catalog(source, profile=None, **_kw):
+        profile = profile or 'personal'
+        return {'source': source, 'credentialProfileId': profile, 'accountFingerprint': f'identity-{profile}',
+                'observedAt': ce.utc_now_iso(), 'provenance': 'fixture', 'models': [
+                    {'id': 'gpt-test', 'maxContextWindow': 500_000 if profile == 'work' else 872_000}]}
+
+    def preview(query):
+        def value(key, default=''):
+            return query.get(key, [default])[0]
+        settings = ui['settings']
+        route = _active_main_route(settings, model_override=value('model'), use_local_override=value('local') == 'true')
+        return response_limit_preview(tmp_path, route, account=value('account'), settings=settings, role=value('role'),
+            window=int(value('window')), window_from=value('window_from'), window_account=value('window_account'))
+
+    monkeypatch.setattr(LLMClient, 'claudexor_model_catalog', staticmethod(catalog))
+    ui['backend']['response_preview'] = preview
+    page = open_models(ui, slot='light')
+    row = page.locator('[data-model-role="light"]')
+    row.locator('.model-role-details > summary').click()
+    note = row.locator('[data-model-context-note]')
+    field = row.locator('[data-model-role-context]')
+    expect(note).to_contain_text('Window 500k tokens (from the server)')
+    expect(note).to_contain_text('Main is set to 1.2M; this account has a smaller confirmed window')
+    expect(field).to_have_value('')
+    expect(row.locator('[data-model-role-status]')).to_contain_text('500K window')
+    capture(page, f"settings-light-account-window-{os.environ.get('OUROBOROS_UI_BROWSER_ENGINE', 'chromium')}")
+    setup_browser.capture_window_themes(page, 'settings-light-inherited-window', note)
+
+    field.fill('700000')
+    expect(note).to_contain_text('Window 700k tokens (set in Settings)')
+    setup_browser.capture_window_themes(page, 'settings-light-own-window', note)
+    field.fill('0')
+    expect(note).to_contain_text('Window 500k tokens (from the server)')
+    draft = field.input_value()
+    account = row.locator('[data-model-role-account]')
+    pattern = '**/api/settings?*account=personal&role=light&*'
+    held = []
+    page.route(pattern, lambda route: held.append(route))
+    with page.expect_request(pattern) as pending:
+        account.select_option('personal')
+    query = parse_qs(urlparse(pending.value.url).query)
+    assert (query['model'], query['window_from'], query['window']) == ([model], ['main'], ['1200000'])
+    expect(note).to_have_text('Context limit not known for this route.')
+    expect(row.locator('[data-response-note]')).to_have_text('Reading…')
+    expect(account).to_have_value('personal')
+    expect(field).to_have_value(draft)
+    setup_browser.capture_window_themes(page, 'settings-light-window-reading', row)
+    assert held
+    for response in held:
+        response.fulfill(status=503, json={'error': 'The window preview could not be read.'})
+    expect(row.locator('[data-response-note]')).to_contain_text('The window preview could not be read.')
+    expect(note).to_have_text('Context limit not known for this route.')
+    expect(account).to_have_value('personal')
+    expect(field).to_have_value(draft)
+    setup_browser.capture_window_themes(page, 'settings-light-window-unavailable', row)
+    page.unroute(pattern)
+    account.select_option('work')
+    expect(note).to_contain_text('Window 500k tokens (from the server)')
+    account.select_option('personal')
+    expect(note).to_contain_text('Window 1.2M tokens (inherited from Main)')
+    assert not settings_saves(ui)
+
+
+def test_settings_api_light_uses_main_but_shows_its_own_window(role_ui, tmp_path):
+    from playwright.sync_api import expect
+    from ouroboros.gateway.settings import _active_main_route
+    from ouroboros.response_limits import response_limit_preview
+
+    ui = role_ui
+    api_lane(ui, 'openai')
+    ui['settings'].update(OUROBOROS_MODEL='openai::gpt-api', OUROBOROS_MODEL_LIGHT='',
+                          OUROBOROS_MODEL_CONTEXT_WINDOWS={'main': 1_200_000, 'light': 700_000})
+    ui['fixture']['catalog']['items'].append({'value': 'openai::gpt-api', 'id': 'gpt-api', 'provider_id': 'openai'})
+
+    def preview(query):
+        settings = ui['settings']
+        route = _active_main_route(settings, model_override=query['model'][0], use_local_override=False)
+        return response_limit_preview(tmp_path, route, settings=settings, role=query['role'][0], window=int(query['window'][0]),
+                                      window_from=query.get('window_from', [''])[0])
+
+    ui['backend']['response_preview'] = preview
+    page = open_models(ui, slot='light')
+    row = page.locator('[data-model-role="light"]')
+    expect(row.locator('[data-model-role-source]')).to_have_value('inherit')
+    status = row.locator('[data-model-role-status]')
+    expect(status).to_contain_text('Uses Main')
+    expect(status).to_contain_text('700K window')
+    expect(status).not_to_contain_text('1.2M')
+    row.locator('.model-role-details > summary').click()
+    expect(row.locator('[data-model-role-context]')).to_have_value('700000')
+    note = row.locator('[data-model-context-note]')
+    expect(note).to_contain_text('Window 700k tokens (set in Settings)')
+    expect(note).not_to_contain_text('1.2M')
+    setup_browser.capture_window_themes(page, 'settings-api-light-own-window', row)
+    assert not settings_saves(ui)
 
 
 @pytest.mark.parametrize('stock_public', [False, True])
@@ -153,7 +303,8 @@ def test_model_picker_roundtrips_openrouter_native_model_and_connection(role_ui,
             row = page.locator('[data-model-role="main"]')
             source = row.locator('[data-model-role-source]')
             field = row.locator('[data-model-role-model]')
-        if source.input_value() != 'api:' + lane:
+        source_changed = source.input_value() != 'api:' + lane
+        if source_changed:
             source.select_option('api:' + lane)
         elif agent != 'legacy':
             field.fill('')  # keep the desired suggestion within the editable field's search
@@ -161,9 +312,22 @@ def test_model_picker_roundtrips_openrouter_native_model_and_connection(role_ui,
         popup = page.locator('[role="listbox"]:visible')
         popup.locator(f'[data-model-value="{ident}"]').click(timeout=5000)
         assert field.input_value() == ident
+        before = len(ui['posts'])
         result = press_editor_save(page)
         if surface == 'main' and agent == 'legacy':
             assert result == 'Nothing to save.'
+            assert ui['posts'][before:] == []
+        elif surface == 'main':
+            writes = ui['posts'][before:]
+            assert len(writes) == 1 and writes[0][0] == '/api/owner/safety-model', (lane, result, writes)
+            body = writes[0][1]
+            guards = {'OUROBOROS_MODEL', 'USE_LOCAL_MAIN', 'OUROBOROS_MODEL_ACCOUNTS',
+                      'OUROBOROS_MODEL_PROCESSING_PREFERENCES'}
+            if source_changed:
+                guards.add('OUROBOROS_MODEL_CONTEXT_WINDOWS')
+            assert body == {'settings': {'OUROBOROS_MODEL': setting},
+                            'if_unchanged': {key: settings['_meta']['tokens'][key] for key in guards}}
+            assert settings['OUROBOROS_MODEL'] == setting and result.startswith('Saved')
         else:
             assert result.startswith('Saved')
         if surface == 'agents':
@@ -591,6 +755,7 @@ def test_image_generation_has_no_settings_default(role_ui):
     """Real Settings render/save keeps generation separate from chat model roles."""
     ui = role_ui
     configure_mixed(ui)
+    ui['settings']['_meta']['tokens']['OUROBOROS_MODEL_VISION'] = 'fixture-vision'
     lane = api_lane(ui)
     page = open_models(ui, 'vision')
     assert page.locator('[data-model-role="image"]').count() == 0
@@ -602,9 +767,11 @@ def test_image_generation_has_no_settings_default(role_ui):
     page.locator('[data-model-role-source]').select_option(lane)
     page.locator('[data-model-role-model]').fill('owner-vision')
     page.locator('[data-model-role-model]').press('Escape')
-    press_editor_save(page)
+    actual = press_editor_save(page)
+    assert actual.startswith('Saved'), actual
     saved = settings_saves(ui)[-1]
     assert saved['OUROBOROS_MODEL_VISION'] == 'owner-vision'
+    assert saved['if_unchanged']['OUROBOROS_MODEL_VISION'] == 'fixture-vision'
     assert 'OUROBOROS_MODEL_IMAGE' not in saved
 
 

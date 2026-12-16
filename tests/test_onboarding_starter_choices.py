@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from tests.test_onboarding_complete_endpoint import WIZARD_PAYLOAD, onboarding  # noqa: F401  (fixture)
+from tests.test_onboarding_complete_endpoint import WIZARD_PAYLOAD, _stub_setup_read, onboarding  # noqa: F401  (fixture)
 from tests.test_onboarding_consciousness_offer import _client, _tree
 
 
@@ -114,7 +114,14 @@ def test_start_uses_current_endpoint_metadata_like_the_bootstrap(onboarding, mon
     finished = onboarding.client.post("/api/onboarding/complete", json=draft)
     assert finished.status_code == 200
     assert finished.json()["preset"]["reason"] == ("applied" if source == "projection-only" else "not_install_time")
-    assert {key: onboarding.saved().get(key, "") for key in fields} == (fields if operator else dict.fromkeys(fields, ""))
+    # The form chose the dedicated address. The unedited legacy address keeps following its launch source.
+    saved = onboarding.saved()
+    assert saved["OPENAI_COMPATIBLE_BASE_URL"] == state["compatibleBaseUrl"]
+    assert {key: config.load_settings()[key] for key in fields} == (fields if operator else dict.fromkeys(fields, ""))
+    if operator:
+        assert "OPENAI_BASE_URL" not in saved
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://moved.example.invalid/v1")
+        assert config.load_settings()["OPENAI_BASE_URL"] == "https://moved.example.invalid/v1"
     assert [ids for _drive, ids in onboarding.calls["starter"]] == [None]
     assert onboarding.calls["snapshot"] == 0
 
@@ -221,10 +228,9 @@ def test_malformed_starter_choices_save_nothing_and_start_nothing(onboarding, ch
 def test_the_skills_step_is_offered_only_where_completion_honors_the_ticks(monkeypatch, tmp_path, state, offered):
     """A returning install (its starter list ran, or it upgraded) sees no Skills step, so no tick is shown that Finish
     would ignore; a new data root sees it between Consciousness and Review limits. Serving the page writes nothing."""
-    from ouroboros.gateway import onboarding_host
     from ouroboros.skill_starter import marker_path
 
-    monkeypatch.setattr(onboarding_host, "load_settings", lambda: {})
+    _stub_setup_read(monkeypatch, {})
     if state:
         marker_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
         marker_path(tmp_path).write_text(json.dumps({"state": state}), encoding="utf-8")

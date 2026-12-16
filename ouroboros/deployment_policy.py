@@ -472,7 +472,7 @@ def served_wait(row: Any, roles: Optional[frozenset] = None) -> Any:
     one from before it (history, a carried or restored wait) never offers the switch the decision door refuses."""
     if not isinstance(row, dict):
         return row
-    served = {key: value for key, value in row.items() if key != "managed"}
+    served = {key: value for key, value in row.items() if key != "managed" and not key.startswith("_")}
     return {**served, "managed": True} if row.get("role") in (managed_model_roles() if roles is None else roles) else served
 
 
@@ -794,7 +794,8 @@ def _second_checkers(settings: Mapping) -> frozenset:
     return frozenset(row.subagent_id for row in catalog.items if row.rechecks_flags) if catalog else frozenset()
 
 
-def prepare_write(proposed: dict, read_document: Callable[[], Mapping], environ: Optional[Mapping] = None) -> dict:
+def prepare_write(proposed: dict, read_document: Callable[[], Mapping], environ: Optional[Mapping] = None, *,
+                  finalize: Optional[Callable[[dict], dict]] = None) -> dict:
     """The deployment's step of every persisting write, before any receipt or byte; returns what may be written.
 
     ``read_document`` answers the normalized settings document on disk ({} when absent); an unmanaged process
@@ -804,14 +805,16 @@ def prepare_write(proposed: dict, read_document: Callable[[], Mapping], environ:
     as before and no new row may take the second check: otherwise the whole write is refused with
     ``DeploymentPolicyRefusal``. A flat field a checker route reads, carried back as shown, blank over nothing
     saved or not at all, keeps the document's raw value too (``_keep_raw_field``), as does an extension's fixed
-    setting carried back unchanged or masked (``_keep_raw_fixed``). Every write validates the global processing tier."""
+    setting carried back unchanged or masked (``_keep_raw_fixed``). The writer's side-effect-free ``finalize`` makes
+    the actual document after raw echo handling, so the deciding read includes any intentional removals. Every write
+    validates the global processing tier."""
     from ouroboros.model_slots import PROCESSING_PREFERENCE_KEY, normalize_processing_preference
 
     if PROCESSING_PREFERENCE_KEY in proposed:
         normalize_processing_preference(proposed.get(PROCESSING_PREFERENCE_KEY))
     policy = current()
     if policy is None:
-        return proposed
+        return finalize(proposed) if finalize is not None else proposed
     document, environ = read_document(), os.environ if environ is None else environ
     written = dict(proposed)
     for key in sorted(policy.managed - set(ROLE_OPTION_KEYS)):
@@ -826,6 +829,8 @@ def prepare_write(proposed: dict, read_document: Callable[[], Mapping], environ:
     if policy.checker is not None:
         for key in _checker_reads(policy, before):
             _keep_raw_field(written, document, before[0], key)
+    if finalize is not None:
+        written = finalize(written)
     after = _served(written)
     if before[0].get(UPDATE_CHANNEL_KEY) != after[0].get(UPDATE_CHANNEL_KEY):  # the feed only its administrator updates from
         raise DeploymentPolicyRefusal(f"{UPDATE_CHANNEL_KEY} is managed by this deployment's policy file. {BODY_REFUSAL}")

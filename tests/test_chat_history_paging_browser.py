@@ -19,6 +19,7 @@ import pytest
 
 from ouroboros import dialogue_store
 from tests import _dialogue as dialogue_test
+from tests._landing_marks import record_marks, start_landing
 from tests._shared import producer_evidence_dir
 from tests._room_archive_world import lost_registry
 from tests._store_shared import seed_result
@@ -521,20 +522,30 @@ def _seed_late_delivery_pending(root):
 @pytest.mark.parametrize("direct_server_with_data", [_seed_project_terminal_history], indirect=True, ids=["1050x679"])
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_project_history_distinguishes_late_delivery_from_quota(direct_server_with_data, tmp_path, engine):
-    """Open the real room from history; read the three actions without pressing any of them."""
+    """Open each real room from history and read the three actions without pressing any of them; in Main, press only
+    the late answer's copy, before and after a reload, and land on that answer's own row in its Project."""
     from playwright.sync_api import expect, sync_playwright
+    from ouroboros.chat_chain import format_address, row_address
     from ouroboros.projects_registry import get_project
+    from supervisor.terminal_delivery import delivery_id_for
     from tests.test_chat_history_recovery_browser import _click_project
     from tests.ui_console_errors import PageErrors
 
     root, url = direct_server_with_data["data_dir"], direct_server_with_data["url"]
     evidence = _evidence_dir(tmp_path)
     projects = {tid: get_project(root, tid, strict=True) for tid, *_ in _TERMINAL_CASES}
+    # Main's copy of the late answer opens that answer's own row in its Project: the one saved row carrying the
+    # answer's delivery id (DESIGN "Project completion mirror"), found here by that id, never by its words.
+    [delivered] = [row for row in dialogue_test.chat_rows(root)
+                   if row.get("delivery_id") == delivery_id_for(_LATE_ANSWER, _LATE_TEXT)]
+    assert (str(delivered["chat_id"]), delivered["text"]) == (str(projects[_LATE_ANSWER]["chat_id"]), _LATE_TEXT)
+    answer_address = format_address(row_address(delivered))
     with sync_playwright() as pw:
         browser = getattr(pw, engine).launch()
         try:
             page = browser.new_page(viewport={"width": 1050, "height": 679}, reduced_motion="reduce")
             errors = PageErrors(page, engine)
+            record_marks(page)
             page.goto(url, wait_until="domcontentloaded", timeout=30_000)
 
             def check_card(scope, tid, phase, reason, stage):
@@ -573,6 +584,30 @@ def test_project_history_distinguishes_late_delivery_from_quota(direct_server_wi
                 expect(messages.filter(has_text=_OWED_TEXT)).to_have_count(0)
                 return late
 
+            def land_on_answer(door):
+                """A real press of the copy's door opens its Project with that exact row marked (chat_reply.js
+                `markTarget`), never merely the room. The mark stands 1.6 s, so every mark from this press on is
+                recorded as it is set (``tests/_landing_marks.py``) and read from that record, however late. Once
+                this press's marks have ended, the record holds that one row in that one feed and nothing else, so
+                a wrong landing in any other feed fails beside the right one."""
+                feed = f'#pchat-{projects[_LATE_ANSWER]["id"]}-messages'
+                answer = f"{feed} .chat-bubble.assistant[data-row-address={json.dumps(answer_address)}]"
+                start_landing(page)
+                door.click()
+                expect(page.locator(feed)).to_be_visible()
+                page.wait_for_function("""(landed) => {
+                    const row = document.querySelector(landed);
+                    return Boolean(row && window.__quoteMarks.includes(row));
+                }""", arg=answer, timeout=15_000)
+                expect(page.locator(answer)).to_be_in_viewport()
+                expect(page.locator(f"{answer} .message")).to_have_text(_LATE_TEXT)
+                ended = "() => window.__quoteMarks.every(node => !node.classList.contains('is-quote-target'))"
+                page.wait_for_function(ended, timeout=15_000)  # each mark of this press stands 1.6 s
+                marks = page.evaluate("""(feed) => window.__quoteMarks.map(
+                    node => [Boolean(node.closest(feed)), node.dataset.rowAddress || node.className])""", feed)
+                assert marks == [[True, answer_address]], marks  # the answer's own row, and no other row in any feed
+                return feed
+
             for tid, phase, reason, refusal in _TERMINAL_CASES:
                 project = projects[tid]
                 chat_id = str(project["chat_id"])
@@ -610,7 +645,8 @@ def test_project_history_distinguishes_late_delivery_from_quota(direct_server_wi
                 project_name = projects[_LATE_ANSWER]["name"]
                 reference = mirror.locator('button.chat-live-project-card-btn[data-intent="open-project"]')
                 expect(reference).to_be_visible()
-                expect(reference).to_have_attribute("aria-label", f"Open project {project_name}")
+                # The copy's door says what it opens, this answer, its row known (a work portal's door names the Project).
+                expect(reference).to_have_attribute("aria-label", f"Open this answer in {project_name}")
                 expect(reference.locator(".chat-live-project-name")).to_have_text(project_name)
                 endings = page.locator(f"{MAIN} .chat-bubble.system .project-ending")
                 for tid, phase, reason, _ in _TERMINAL_CASES:
@@ -629,12 +665,13 @@ def test_project_history_distinguishes_late_delivery_from_quota(direct_server_wi
                     expect(cause).to_be_visible()
                     expect(cause).to_have_text(reason)
                     entry.screenshot(path=evidence / f"history-{tid}-{stage}-{engine}.png", animations="disabled")
+                if stage == "main-portal":
+                    land_on_answer(reference)  # its room already drawn; after the reload, below, it is read again
+                    page.locator("#project-panel-close").click()
 
             for tid, phase, reason, _ in _TERMINAL_CASES:
                 if tid == _LATE_ANSWER:
-                    reference.click()
-                    feed = f'#pchat-{projects[tid]["id"]}-messages'
-                    expect(page.locator(feed)).to_be_visible()
+                    feed = land_on_answer(reference)
                 else:
                     feed = _click_project(page, projects[tid])
                 check_card(feed, tid, phase, reason, "project-reopen")
@@ -1314,7 +1351,7 @@ def test_history_details_selection_replay_and_project_reopen(direct_server_with_
                     child = page.locator(f'{feed} .chat-live-card[data-task-id="linked-child"]')
                     assert child.get_attribute("data-finished") == "1"
                     # A finished helper is read under its root's map once picked there: a settled team under a finished,
-                    # collapsed root waits behind its capsule (DESIGN §5, the subagent map).
+                    # collapsed root waits behind its Team door (DESIGN §5, the subagent map).
                     pick_on_map(page, "linked-child", within=feed)
                     child.wait_for(state="visible")
                     if child.get_attribute("data-expanded") != "1":
@@ -1807,4 +1844,113 @@ def test_main_shows_the_restored_list_after_a_cold_start(direct_server_with_data
             assert "Blue pencil sketch" in [row.get("text") for row in messages]
             _screenshot(page, tmp_path, "exact-list-restored-webkit")
         finally:
+            browser.close()
+
+
+_GATE_WORK = "gate-5228-work"
+_GATE_TICK, _GATE_BACK = "2026-11-15T10:03:00+00:00", "2026-11-15T10:02:00+00:00"
+
+
+def _gate_note(again, reason, door, at):
+    return {"count": 1, "again": again, "seen": ["weather"],
+            "latest": {"skill": "weather", "reason": reason, "door": door, "task_id": _GATE_WORK, "at": at}}
+
+
+_GATE_OUTCOME = {"count": 1, "latest": {"reason": "critical_findings", "task_id": _GATE_WORK, "text": "finding",
+                                        "at": _GATE_TICK}}
+_GATE_NOTE = _gate_note(0, "review_problems", "after_review", _GATE_TICK)
+_GATE_DOOR = _gate_note(1, "review_problems", "turned_on", _GATE_TICK)
+_GATE_NEWEST = {**_GATE_OUTCOME, "skills": _gate_note(2, "no_review_verdict", "turned_on", _GATE_BACK)}
+_GATE_FAILED = "Review: FAIL or no verdict 1× (latest: critical findings) · "
+_GATE_FIRST = 'Review: skill "weather" left on over review problems'
+_GATE_BOTH = _GATE_FAILED + 'skill "weather" left on over review problems'
+_GATE_NONE = _GATE_FAILED + 'skill "weather" left on with no review verdict'
+_GATE_AFTER = 'Skill "weather" was left on although its review found problems.'
+_GATE_TURNED = 'Ouroboros turned on skill "weather" although its review found problems.'
+_GATE_UNREVIEWED = 'Ouroboros turned on skill "weather" although no review passed its current files.'
+# (the read, the fact it carries, the card's line after it, the end of its Details item after it)
+_GATE_STEPS = [
+    ("the first note", {"skills": _GATE_NOTE}, _GATE_FIRST, _GATE_AFTER),
+    ("an outcome in the same tick", {**_GATE_OUTCOME, "skills": _GATE_NOTE}, _GATE_BOTH, _GATE_AFTER),
+    ("only the door, same tick", {**_GATE_OUTCOME, "skills": _GATE_DOOR}, _GATE_BOTH, _GATE_TURNED),
+    ("only the reason, clock stepped back", _GATE_NEWEST, _GATE_NONE, _GATE_UNREVIEWED),
+    ("the same read twice", _GATE_NEWEST, _GATE_NONE, _GATE_UNREVIEWED),
+    ("an older read arriving late", {**_GATE_OUTCOME, "skills": _GATE_DOOR}, _GATE_NONE, _GATE_UNREVIEWED),
+]
+_GATE_SEEN = """key => {
+    const card = document.querySelector(`#chat-messages .chat-live-card[data-task-id="${key.work}"]`);
+    const meta = card?.querySelector('[data-live-meta]');
+    const items = card ? [...card.querySelectorAll(`[data-live-timeline] [data-live-line-key="${key.line}"]`)] : [];
+    window.__gateMeta ||= meta;
+    if (items.length) window.__gateItem ||= items[0];
+    return {meta: meta?.innerText || '', item: items[0]?.innerText || '', items: items.length,
+            sameMeta: meta === window.__gateMeta, sameItem: !items.length || items[0] === window.__gateItem,
+            rows: document.querySelectorAll('#chat-messages > .chat-bubble:not(.typing-bubble)').length};
+}"""
+
+
+@pytest.mark.parametrize("engine,theme", [("webkit", "light"), ("chromium", "dark")])
+def test_a_skill_left_on_again_redraws_the_open_card_by_its_counts(direct_server_with_data, tmp_path, engine, theme):
+    """#5228: a skill left on again redraws an open work card's line and Details item in a real browser.
+
+    One real SPA page shows a running work's card in Main and receives the work's fact in an order a coarse clock
+    and a late read can give: one tick for every write, then a clock stepped back, the same fact twice and an older
+    fact after a newer one. Each arrives as the live event an outcome count sends. A skill's part travels only with a
+    later outcome's event or the card's next history or detail read, and the page hands those to the same consumer
+    (``noteTaskDetails``): this test drives that consumer, not a read. The history endpoint's own read of the fact is
+    ``test_review_overrides.py::test_a_page_load_shows_a_works_field_from_the_history_endpoint``. Fixture words and
+    times are synthetic; no owner runtime or model is used. ``web/tests/review_gate_card.test.js`` owns the ordering
+    rule; this checks that the served page redraws the same nodes by it in each engine."""
+    from playwright.sync_api import sync_playwright
+    from ouroboros.task_results import write_task_result
+    from tests.ui_console_errors import PageErrors
+
+    server = direct_server_with_data
+    write_task_result(server["data_dir"], _GATE_WORK, "running", chat_id=1, root_task_id=_GATE_WORK,
+                      delegation_role="root")
+    evidence = producer_evidence_dir(tmp_path / "review-gate", "review-gate")
+    facts = {"candidate_identity": server["candidate_identity"], "steps": []}
+    key = {"work": _GATE_WORK, "line": f"review-gate-{_GATE_WORK}"}
+    with sync_playwright() as pw:
+        browser = getattr(pw, engine).launch(headless=True)
+        page = browser.new_page(viewport={"width": 1100, "height": 750}, device_scale_factor=2,
+                                color_scheme=theme, reduced_motion="reduce", timezone_id="UTC")
+        errors = PageErrors(page, engine)
+        facts["browser"] = {"engine": engine, "version": browser.version, "theme": theme, "viewport": "1100x750"}
+        try:
+            _open(page, server["url"])
+            served = page.request.get(server["url"] + "/static/modules/review_gate_card.js")
+            assert served.ok and served.body() == (server["repo_dir"] / "web/modules/review_gate_card.js").read_bytes()
+            facts["served_review_gate_card_sha256"] = hashlib.sha256(served.body()).hexdigest()
+            _emit_ws_frame(page, {"type": "log", "chat_id": 1, "data": {
+                "type": "tool_call_started", "task_id": _GATE_WORK, "chat_id": 1, "ts": "2026-11-15T10:00:00Z",
+                "tool": "read_file", "invocation_id": f"{_GATE_WORK}-read", "tool_call_id": "call_5228",
+                "args": {"path": "skills/weather/SKILL.md"}}})
+            card = page.locator(f'{MAIN} .chat-live-card[data-task-id="{_GATE_WORK}"]')
+            card.wait_for(state="visible")
+            card.evaluate("el => el.scrollIntoView({block: 'center'})")  # clear of the floating header and composer
+            if card.get_attribute("data-expanded") != "1":
+                card.locator(":scope > [data-live-summary-button] [data-live-disclosure]").click()
+            facts["opened"] = page.evaluate(_GATE_SEEN, key)  # the open card before any read of the fact: frame 0
+            card.screenshot(path=str(evidence / f"{engine}-{theme}-0.png"), animations="disabled")
+            assert facts["opened"]["items"] == 0, "no review item before the first read"
+            rows = facts["opened"]["rows"]
+            for number, (name, fact, line, item) in enumerate(_GATE_STEPS, 1):
+                _emit_ws_frame(page, {"type": "log", "chat_id": 1, "data": {
+                    "type": "review_advisory_override", "task_id": _GATE_WORK, "work_task_id": _GATE_WORK,
+                    "chat_id": 1, "ts": f"2026-11-15T10:1{number}:00Z", "review_overrides": fact}})
+                page.evaluate(_FRAMES)
+                seen = {"step": name, **page.evaluate(_GATE_SEEN, key)}
+                facts["steps"].append(seen)
+                card.screenshot(path=str(evidence / f"{engine}-{theme}-{number}.png"), animations="disabled")
+                assert line in seen["meta"], seen
+                assert seen["item"].rstrip().endswith(item), seen
+                assert seen["items"] == 1 and seen["sameMeta"] and seen["sameItem"], "redrawn in place, never added"
+                assert seen["rows"] == rows, "a read of the fact never adds a row to the feed"
+            page.screenshot(path=str(evidence / f"{engine}-{theme}-page.png"), animations="disabled")
+            assert not errors.unexpected(), errors
+        finally:  # the test's own verdict: WebKit's own-origin fetch artifact (#1468) only counted, never shown
+            facts["page_errors"] = errors.unexpected()
+            facts["page_errors_set_aside"] = len(errors) - len(facts["page_errors"])
+            (evidence / f"{engine}-{theme}.json").write_text(json.dumps(facts, indent=2), encoding="utf-8")
             browser.close()

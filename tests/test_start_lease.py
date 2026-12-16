@@ -281,10 +281,14 @@ def test_a_kept_start_credits_no_record_the_mind_was_not_shown(main_call, monkey
 
     work = Sleeper(main_call, monkeypatch, tmp_path)
     work.sleeps()
-    drawn = set(record_of(work.world.tools._ctx)["nodes"])
+    drawn, was = set(record_of(work.world.tools._ctx)["nodes"]), record_of(work.world.tools._ctx)["story_view"]
     slot = work.wakes(pages_extra=3)
     assert work.returned()[0]["start_lease"] == "kept"
     assert "page-010" in drawn and set(record_of(slot)["nodes"]) == drawn
+    # The capture behind the kept start is the one a read made from here on is later than: the record names it and
+    # holds nothing of it as settled, so its first real form is read as a view, and such a read is not undone by it.
+    kept = record_of(slot)
+    assert kept["story_view"] == slot.context_fit_plan.core_sha256 != was and kept["story_shown"] == []
 
 
 def test_a_place_arrival_a_kept_start_answered_is_read(main_call, monkeypatch, tmp_path):

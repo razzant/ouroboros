@@ -1919,7 +1919,7 @@ function observersFor(defaultView) {
 // scrollBy; `observers`: the window has ResizeObserver and MutationObserver, delivered by the test (observersFor);
 // `measured`: the bookmark is handed the reading owner's measure, as chat.js hands it.
 function growthRoom(t, { anchoring = 'none', scrollTop = 1000, afterScroll = () => {}, observers = false,
-    measured = true, band = undefined, alive = () => true } = {}) {
+    measured = true, band = undefined, wakeRow, alive = () => true } = {}) {
     let shown = true;
     const previous = globalThis.requestAnimationFrame, frames = [];
     globalThis.requestAnimationFrame = fn => frames.push(fn);
@@ -1938,7 +1938,7 @@ function growthRoom(t, { anchoring = 'none', scrollTop = 1000, afterScroll = () 
     const row = addRow({ historyId: 'chat:read', y: scrollTop + 390, height: 100 });
     const writes = [], by = feed.scrollBy, searched = { count: 0 };
     feed.scrollBy = (x, y) => { writes.push(y); by(x, y); };
-    const reading = createChatReadingPosition({ feed, visible: () => shown, alive, ready: () => true,
+    const reading = createChatReadingPosition({ feed, visible: () => shown, alive, wakeRow, ready: () => true,
         anchors: { serialize: () => null, restore: anchors.restoreVisibleTimelineAnchor,
             capture: (...args) => { searched.count++; return anchors.captureVisibleTimelineAnchor(...args); } },
         changed() {}, afterWrite() {}, activity() {}, updateButton() {}, afterScroll, ...(band ? { band } : {}) });
@@ -2457,6 +2457,49 @@ function tallRoom(t, room = growthRoom(t, { observers: true })) {
     feed.scrollTop += 800;  // the band's top (0) 80 px into `line`, the row's top 280 px above it
     reading.remember(true); frame();
     return { ...room, tall, above, line, below };
+}
+
+for (const kind of ['plain', 'inline', 'visible', 'empty range', 'scroller', 'picture']) {
+    test(`a wrap holds the next line only when the words above it ended behind the header: ${kind}`, t => {
+        let sleeping;
+        const room = growthRoom(t, { observers: true,
+            wakeRow: node => { if (node === sleeping || node.parentElement === sleeping) sleeping = null; } });
+        const { feed, reading, frame, tall, line, below } = tallRoom(t, room);
+        sleeping = tall;
+        const doc = feed.ownerDocument;
+        // The line ends 2 px inside the band. Its words end just above it, except in the visible case.
+        line.height = 82;
+        below.dy = 300;
+        const text = { nodeType: 3, parentElement: line, data: 'Words' };
+        Object.assign(line, { ownerDocument: doc, textContent: text.data, firstChild: text, childNodes: [text] });
+        if (kind === 'inline' || kind === 'picture') {
+            const part = { parentElement: line, getBoundingClientRect: () => ({ top: -19, bottom: -1, height: 18 }) };
+            line.children = [part];
+            line.firstElementChild = part;
+            line.childNodes = kind === 'picture' ? [part] : [text, part];
+            if (kind === 'picture') { line.firstChild = part; line.textContent = ''; }
+            doc.defaultView.getComputedStyle = node => ({ display: node === part ? 'inline' : 'block' });
+        }
+        if (kind === 'scroller') {
+            line.scrollHeight = 200; line.clientHeight = line.height;
+            doc.defaultView.getComputedStyle = node => ({ overflowY: node === line ? 'auto' : 'visible' });
+        }
+        doc.createRange = () => ({
+            selectNodeContents(node) {
+                assert.equal(node, line);
+                assert.ok(!['scroller', 'picture'].includes(kind), kind);
+                assert.equal(sleeping, null, 'the row is awake before its words are measured');
+            },
+            getBoundingClientRect: () => kind === 'empty range' ? { width: 0, height: 0, bottom: 0 }
+                : { width: 80, height: 18, bottom: kind === 'visible' ? 1 : -1 },
+        });
+        reading.remember(true); frame();
+        const at = below.getBoundingClientRect().top;
+        feed.clientWidth = feed.offsetWidth = 360;
+        line.height += 24; below.dy += 24;
+        reading.reflow(); frame();
+        assert.equal(below.getBoundingClientRect().top - at, ['plain', 'inline'].includes(kind) ? 0 : 24, kind);
+    });
 }
 
 test('a block inside the tall row read grows above the line read while one below shrinks: the line keeps its place', t => {
@@ -4435,8 +4478,8 @@ test('a line the feed\'s end holds below its place keeps that line and that hold
 // top, in a bubble whose last line ends with an inline link (`display`: or a block in its place, a quote or a code
 // block after the words); the engine's caret finds the first word of the line at a point, and a range's box is the
 // line its word lies on.
-function paragraphRoom(t, { bottom, display = 'inline' }) {
-    const room = growthRoom(t, { observers: true, band: () => ({ top: 0, bottom }) });
+function paragraphRoom(t, { bottom, display = 'inline', wakeRow }) {
+    const room = growthRoom(t, { observers: true, band: () => ({ top: 0, bottom }), wakeRow });
     const { feed, addRow } = room;
     room.row.height = 0; room.row.y = -5000;
     const doc = feed.ownerDocument, WORDS = 200;
@@ -4463,6 +4506,19 @@ function paragraphRoom(t, { bottom, display = 'inline' }) {
     doc.defaultView.getComputedStyle = node => ({ overflowAnchor: 'none', display: node === link ? display : 'block' });
     return { ...room, bubble, wordTop: index => top() + Math.floor(index / perLine()) * 20 };
 }
+
+test('a jump reaches a sleeping paragraph before its observer and still keeps the word through a wrap', t => {
+    let sleeping;
+    const { feed, reading, frame, bubble, wordTop } = paragraphRoom(t, { bottom: 300,
+        wakeRow: node => { if (node === sleeping || node.parentElement === sleeping) sleeping = null; } });
+    const doc = feed.ownerDocument, caret = doc.caretPositionFromPoint;
+    sleeping = bubble;
+    doc.caretPositionFromPoint = (x, y) => sleeping ? { offsetNode: bubble, offset: 0 } : caret(x, y);
+    reading.remember(true); frame();
+    feed.clientWidth = feed.offsetWidth = 300; feed.scrollHeight += 220;
+    reading.reflow(); frame();
+    assert.equal(wordTop(45), 0, 'the caret found the word inside the row before it wrapped');
+});
 
 test('a narrower width that wraps a long paragraph anew keeps the words read at the band\'s top, not a part below them', t => {
     for (const [display, bottom] of [['inline', 300], ['inline', 500], ['block', 300]]) {

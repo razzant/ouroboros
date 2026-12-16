@@ -23,7 +23,6 @@ const renderSettingsPage = () => PROVIDER_CARDS.map(providerSettingsCard).join('
 import {
     cacheHintsNote, connectionNameFor, connectionRowFacts, connectionRows, connectionUsage,
 } from '../modules/settings_connections.js';
-import { serverNote } from '../modules/connection_server_check.js';
 import { renderLiveCardMeta } from '../modules/chat_activity.js';
 import { buttonsIn } from './helpers/button_html.js';
 
@@ -268,35 +267,6 @@ test('a row says what is true of its key now: status, use, and who provides it',
     assert.equal(cacheHintsNote({ cache_hints: { refused: false } }), '');
 });
 
-test('a private compatible key says what was read at its address, the risk, and its admission or the consent it needs', () => {
-    const unidentifiedNote = (entry, options) => serverNote(entry, options).text;
-    assert.equal(unidentifiedNote({ id: 'openai-compatible@cloud' }), '', 'a key the check does not concern says nothing');
-    const risk = 'A server that does not show which program it runs may shorten a long conversation without saying so.';
-    // Two local days beside midnight, each named as the viewer's device names it: a wrong day never reads as the right one.
-    const checked = { type: 'unknown', observed_at: new Date(2026, 10, 19, 23, 30).toISOString() };
-    const [checkedDay, seenDay] = [19, 18].map((day) => new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' })
-        .format(Date.UTC(2026, 10, day)));
-    // Never checked: the risk and what the box below is for.
-    assert.equal(unidentifiedNote({ unidentified: { admission: '' } }), `${risk} A request goes to one only with your consent.`);
-    const needs = unidentifiedNote({ unidentified: { admission: '', checked } });
-    assert.equal(needs, `Server type not confirmed at the last check on ${checkedDay}. ${risk} A request goes to one only with your consent.`);
-    assert.ok(unidentifiedNote({ unidentified: { admission: 'prior', checked } }).endsWith(`${risk} This key may send to one: its server is on record answering a request before this check existed.`));
-    assert.ok(unidentifiedNote({ unidentified: { admission: 'consent', checked } }).endsWith(risk), 'the ticked box says the rest');
-    // Identified: no risk to state and no consent to ask.
-    assert.equal(unidentifiedNote({ unidentified: { admission: '', checked: { type: 'llama.cpp' } } }), 'Identified as llama.cpp at the last check.');
-    const ollama = { type: 'ollama', version: '0.40.16', observed_at: new Date(2026, 10, 18, 0, 30).toISOString() };
-    assert.equal(unidentifiedNote({ unidentified: { admission: 'consent', ollama, checked: { type: 'ollama' } } }), 'Identified as Ollama at the last check.');
-    assert.equal(unidentifiedNote({ unidentified: { admission: '', ollama, checked: { type: 'LM Studio' } } }),
-        `Ollama 0.40.16 was seen at this address on ${seenDay}. Identified as LM Studio at the last check.`);
-    // Held: Ollama was seen there and this key's server is not identified. A consent changes nothing, so none is asked.
-    for (const admission of ['', 'consent', 'prior']) {
-        const held = unidentifiedNote({ unidentified: { admission, ollama, checked } });
-        assert.equal(held, `Ollama 0.40.16 was seen at this address on ${seenDay}. Server type not confirmed at the last check on ${checkedDay}. Nothing is sent there until this key's server identifies itself: let its metadata be read (GET /api/version) or use another key.`);
-        assert.doesNotMatch(held, /consent|is Ollama|Ollama server|may shorten/, 'what was seen there, never what this server is');
-    }
-    assert.ok(unidentifiedNote({ unidentified: { admission: 'consent', ollama } }).startsWith(`Ollama 0.40.16 was seen at this address on ${seenDay}. Nothing is sent there until`));
-});
-
 test('a new key takes a stored name from its label once; the setting reads safely', () => {
     assert.equal(connectionNameFor('Claude credits'), 'claude-credits');
     assert.equal(connectionNameFor('  Crédits — équipe 2 '), 'credits-equipe-2');
@@ -388,6 +358,9 @@ test('Kimi Code readiness and subscription defaults require the exact draft conn
     assert.equal(configured({ ...kimi, base_url: kimi.base_url + '/' }), 0);
     assert.equal(configured({ ...kimi, profile: '', api_key: '' }), 1, 'ordinary compatible server can still be keyless');
     assert.equal(setupProviderProfile(settings([kimi, { kind: 'deepseek', name: 'own', api_key: 'key' }])), 'deepseek');
+    // AI/ML API beside it, named or flat, decides as it does in the setup bootstrap (derive_provider_profile).
+    assert.equal(setupProviderProfile(settings([kimi, { kind: 'aimlapi', name: 'own', api_key: 'key' }])), 'aimlapi');
+    assert.equal(setupProviderProfile({ ...settings([kimi]), AIMLAPI_API_KEY: 'key' }), 'aimlapi');
     const options = { connections: apiConnections(settings([kimi])) };
     const main = 'openai-compatible@readable-name::k3.1-pro';
     assert.deepEqual(subscriptionSlotDefaults(main, 'openrouter::test/light', options), { light: '', fallback: '' });

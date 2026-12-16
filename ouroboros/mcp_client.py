@@ -399,7 +399,8 @@ def setting_flag(value: Any) -> bool:
     return value if isinstance(value, bool) else str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _coerce_str_list(value: Any) -> List[str]:
+def allowed_tool_names(value: Any) -> List[str]:
+    """Read the tool names shared by the runtime and Settings' list editor."""
     if value in (None, "", [], ()):
         return []
     if isinstance(value, str):
@@ -480,7 +481,7 @@ def normalize_server_config(
 
     name = str(raw.get("name") or raw.get("label") or server_slug).strip() or server_slug
     enabled = flag("enabled")
-    allowed_tools = _coerce_str_list(raw.get("allowed_tools"))
+    allowed_tools = allowed_tool_names(raw.get("allowed_tools"))
 
     return MCPServerConfig(
         id=server_slug,
@@ -1541,6 +1542,13 @@ def get_manager() -> MCPManager:
         if _manager is None:
             _manager = MCPManager()
         return _manager
+
+
+def adopted_server_records() -> Optional[Dict[str, Any]]:
+    """Read the current manager's records without creating or reconfiguring it."""
+    with _manager_lock:
+        manager = _manager
+    return manager.server_records() if manager is not None else None
 
 
 def reset_manager_for_tests() -> None:

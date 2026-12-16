@@ -285,9 +285,9 @@ def scheduled_origin(ctx: Any, *, strict: bool = False) -> str:
     ``strict``: an unreadable receipt raises instead, for a reader that would otherwise take
     the origin's absence for a completed answer.
     Disclosed default cost: each folderless readonly start without a nonempty ``input_files``
-    selection stages every permitted lineage file (``delegate_readonly_inputs``), the origin's
-    whole ``task_drive``/``artifact_store`` included: a clone where the volume shares blocks,
-    else a full stream; one unreadable origin file, or a receipt unreadable now (``strict``),
+    selection stages eligible lineage files, including the origin's (``delegate_readonly_inputs``).
+    The attachment selector excludes ancestor attachment copies. Staging clones where the volume
+    shares blocks, else streams the bytes; one unreadable eligible file or receipt (``strict``)
     refuses it. A nonempty selection replaces this automatic walk.
     """
     meta = getattr(ctx, "task_metadata", None)

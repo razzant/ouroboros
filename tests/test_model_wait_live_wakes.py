@@ -90,8 +90,8 @@ def test_helper_slot_role_wakes_and_rebinds_in_place_on_settings_change(tmp_path
     assert "safety" not in waiter.overrides  # keeps following future Settings edits
 
 
-def test_helper_rebind_drops_response_format_when_moving_to_claudexor(tmp_path, monkeypatch):
-    """Moving from an OpenAI/OpenRouter JSON-mode route to Claudexor strips unsupported response_format."""
+def test_passive_helper_rebind_preserves_an_explicit_response_format(tmp_path, monkeypatch):
+    """A move of the Settings slot is not permission to drop the caller's requested format."""
     monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.02)
     monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "openai/gpt-6.1-terra")
     monkeypatch.delenv("OUROBOROS_MODEL_SAFETY", raising=False)
@@ -118,7 +118,7 @@ def test_helper_rebind_drops_response_format_when_moving_to_claudexor(tmp_path, 
     t.join(timeout=2.0)
     assert not t.is_alive()
     assert out["result"]["model"] == "claudexor::claude=claude-opus-5-5"
-    assert out["result"]["response_format"] is None
+    assert out["result"]["response_format"] == {"type": "json_object"}
 
 
 def test_resource_deferral_ask_owner_preserves_owner_model_wake_and_wakes_on_fallback_edit(tmp_path, monkeypatch):

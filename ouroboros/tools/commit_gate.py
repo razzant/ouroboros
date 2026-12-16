@@ -11,7 +11,7 @@ import logging
 import pathlib
 from typing import Any, Dict, List, Optional, Sequence
 
-from ouroboros.preflight_receipts import exhibit_handback
+from ouroboros.preflight_receipts import commit_test_run, exhibit_handback, passed_test_fact, staged_test_subject
 from ouroboros.review_cycles import (REASON_REVIEW_CYCLES_EXHAUSTED, allowance_field, allowance_words,
                                      code_review_allowance, paid_review_pool, review_max_cycles)
 from ouroboros.review_owner_custody import stamp_paid_review_owner
@@ -21,6 +21,7 @@ from ouroboros.review_state import (
     infer_review_phase,
 )
 from ouroboros.tools.registry import ToolContext
+from ouroboros.tools.review_change_custody import readers_frozen as _readers_frozen
 from ouroboros.tools.review_helpers import cyber_review_authority
 
 log = logging.getLogger(__name__)
@@ -180,7 +181,8 @@ def resolve_root_task_id(ctx: ToolContext) -> str:
 
 def commit_review_contract_fingerprint(own: Sequence[str] = (), *, packet: Optional[Sequence[str]] = None,
                                        retrieving: Sequence[str] = (), layer: str = "body",
-                                       surface: str = "multi_model_review", shape: str = "two_part") -> str:
+                                       surface: str = "multi_model_review", shape: str = "two_part",
+                                       packet_frames: bool = False) -> str:
     """Identity of the commit gate's live review contract (Q22): the digest of
     ``commit_review_contract_material``. A changed fingerprint lapses
     free-refusal/replay authority (a new paid review is allowed and refusals
@@ -188,7 +190,7 @@ def commit_review_contract_fingerprint(own: Sequence[str] = (), *, packet: Optio
     matches, so nothing is refused on it."""
     try:
         material = commit_review_contract_material(own, packet=packet, retrieving=retrieving, layer=layer,
-                                                   surface=surface, shape=shape)
+                                                   surface=surface, shape=shape, packet_frames=packet_frames)
         return hashlib.sha256(json.dumps(material, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
     except Exception:
         log.debug("commit review contract fingerprint unavailable (fail-open)", exc_info=True)
@@ -197,7 +199,8 @@ def commit_review_contract_fingerprint(own: Sequence[str] = (), *, packet: Optio
 
 def commit_review_contract_material(own: Sequence[str] = (), *, packet: Optional[Sequence[str]] = None,
                                     retrieving: Sequence[str] = (), layer: str = "body",
-                                    surface: str = "multi_model_review", shape: str = "two_part") -> dict:
+                                    surface: str = "multi_model_review", shape: str = "two_part",
+                                    packet_frames: bool = False) -> dict:
     """What the review contract is: the one wave's seat roster + routes, the
     ``parts`` each seat is asked (one brief, two parts), the recorded authority, the shipped
     prompt contract (contract A, contract B, the required-source policy version)
@@ -275,7 +278,7 @@ def commit_review_contract_material(own: Sequence[str] = (), *, packet: Optional
             "prompt_contract": [REVIEW_PREAMBLE, CRITICAL_FINDING_CALIBRATION, REVIEW_JSON_ARRAY_CONTRACT,
                                 REVIEW_TWO_PART_OBJECT_CONTRACT, SCOPE_REQUIRED_SOURCES_POLICY],
             "brief": seat_brief_material(row_plan, layer=layer, surface=surface, shape=shape, own=own, packet=packet,
-                                         retrieving=retrieving)}
+                                         retrieving=retrieving, packet_frames=packet_frames)}
 
 
 def count_paid_review_cycles(ctx: ToolContext, *, root_task_id: str) -> int:
@@ -754,29 +757,16 @@ def _check_overlapping_review_attempt(ctx: ToolContext) -> Optional[str]:
     )
 
 
-def _readers_frozen(ctx: ToolContext, attempts: Sequence[Any]) -> bool:
-    """Every open attempt's reviewers read its round's retained isolated checkout (a wave
-    whose author could leave it); a live-index reader, or an unverifiable one, keeps the
-    index as part of its wave's identity. A preparation left unfinished there is no such
-    checkout (``round_checkout_ready``): its wave read the live index."""
-    from ouroboros.tools.review_subject import round_checkout_ready
-
-    try:
-        return bool(attempts) and all(item.review_retry_key and round_checkout_ready(
-            ctx, item.review_retry_key, item.task_id) for item in attempts)
-    except Exception:
-        return False
-
-
 def exact_open_peer(ctx: ToolContext, commit_message: str, *, goal: str, scope: str, review_rebuttal: str,
-                    fingerprint: str, fresh_retry_key: str = "") -> Any:
+                    fingerprint: str, fresh_retry_key: str = "", staged: Optional[dict] = None) -> Any:
     """Collect real custody under its historical contract. An untouched preparation can only
     defer an exact fresh request, and only if no collectable peer comes first."""
     from ouroboros.review_state_model import attempt_sent_nothing
     from ouroboros.tools.parallel_review import commit_round_keys
+    from ouroboros.tools.review_collection import matching_commit_fingerprint
 
     current = getattr(ctx, "_current_review_contract_fingerprint", "")
-    unsent = None
+    unsent = ctx._review_legacy_binding_gap = None
     try:
         for peer in getattr(ctx, "_review_open_peers", None) or []:
             if attempt_sent_nothing(peer):
@@ -787,6 +777,15 @@ def exact_open_peer(ctx: ToolContext, commit_message: str, *, goal: str, scope: 
             if peer.review_retry_key in commit_round_keys(ctx, commit_message, goal=goal, scope=scope,
                                                           review_rebuttal=review_rebuttal, binding_fingerprint=fingerprint):
                 return peer
+            prior = peer.pre_review_fingerprint
+            if staged is None or not prior or prior == fingerprint or peer.review_retry_key not in commit_round_keys(ctx, commit_message, goal=goal, scope=scope,
+                    review_rebuttal=review_rebuttal, binding_fingerprint=prior):
+                continue
+            proof = matching_commit_fingerprint(ctx, staged, peer)
+            if proof:
+                return peer
+            if proof is None:
+                ctx._review_legacy_binding_gap = peer
     finally:
         ctx._current_review_contract_fingerprint = current
     return unsent
@@ -1045,15 +1044,16 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
     gap = selection_disclosure(getattr(ctx, "_commit_attribution", None))  # the reviewed composition's attribution gap
     note = (gap + " " if gap else "") + "".join(  # this call's named look: its start's failed host preparation
         f"Preflight look: {said} " for said in service_gaps(_review_preflight_facts(ctx).get("service_gap"))) + note
-    if not pending:  # a settled wave: no custody stays open behind its handback, in Cyber Pro too
+    if not pending:  # the counted outcome is ready; an additional adviser can still hold custody
         git_mod._record_commit_attempt(ctx, message, "reviewed", phase="review_only", block_reason=reason,
-            late_result_pending=False, duration_sec=time.time() - started, pre_review_fingerprint=before["fingerprint"],
+            late_result_pending=git_mod._review_custody_pending(ctx), duration_sec=time.time() - started, pre_review_fingerprint=before["fingerprint"],
             post_review_fingerprint=after.get("fingerprint", ""), fingerprint_status="matched",
             critical_findings=findings if findings is not None else getattr(ctx, "_last_review_critical_findings", []),
             advisory_findings=getattr(ctx, "_review_advisory", []),
             triad_raw_results=getattr(ctx, "_last_triad_raw_results", []), scope_raw_result=getattr(ctx, "_last_scope_raw_result", {}),
             degraded_reasons=getattr(ctx, "_review_degraded_reasons", []))
-    from ouroboros.review_continuation import record_with_continuation_candidates
+    from ouroboros.review_continuation import PREFIX, record_with_continuation_candidates
+    from ouroboros.review_pause import commit_collection_terms
     from ouroboros.tools.review_collection import offered_now, shown_field
 
     root = pathlib.Path(ctx.drive_root)
@@ -1067,7 +1067,6 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
         continuable = True
     except ValueError:
         continuable = False
-    collect = "Re-issue the same unchanged commit call to collect this paid wave at $0 (no second dispatch), "
     choice = ("Inspect it, then revise and review again, stop, or explicitly continue with the same commit tool "
               "passing review_reference and author_disposition {disposition: accepted|rejected|partial|deferred, "
               "rationale: ..., subagent_check optional}; continuation re-checks the current bytes, buys no reviewer "
@@ -1075,32 +1074,33 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
               "it is not a seat and does not create PASS. ")
     if row is None:
         choice = "The attempt row is unreadable, so no continuation reference exists; retry or stop. "
-    elif pending:
-        choice = collect + ("or explicitly continue now with review_reference and author_disposition "
-                            "(subagent_check optional, not a seat, not a PASS); the pending "
-                            "review stays recorded and is no PASS. " if continuable
-                            else "or stop; informed continuation needs received feedback. ")
-        left = getattr(ctx, "_left_review_wait", None) or {}
-        if left.get("surface") == "commit" and left.get("retry_key") == getattr(ctx, "_current_review_retry_key", ""):
-            from ouroboros.review_waiting import left_wake_message
-            from ouroboros.tools.review_change import left_wave_terms
-            if event := left_wake_message(ctx, left.get("retry_key")):
-                note = (event + " while the reviewers ran: this call returned and their paid work continues separately; "
-                        + left_wave_terms(commit=True) + " " + note)
+    elif pending:  # the re-issue may first send an unsent start or pay a Light reading: no $0 promise for the call
+        choice = commit_collection_terms("the same unchanged commit call") + (
+            " Or explicitly continue now with review_reference and author_disposition (subagent_check optional, "
+            "not a seat, not a PASS); the pending review stays recorded and is no PASS. " if continuable
+            else " Or stop; informed continuation needs received feedback. ")
+    left = (getattr(ctx, "_left_review_wait", None) or {}) if pending or watch_left_commit_review(ctx) else {}
+    if left.get("surface") == "commit" and left.get("retry_key") == getattr(ctx, "_current_review_retry_key", ""):
+        from ouroboros.review_waiting import left_wake_message
+        from ouroboros.tools.review_change import left_wave_terms
+        if event := left_wake_message(ctx, left.get("retry_key")):
+            note = (event + ": this call returned; outstanding reviewers can finish separately. "
+                    + left_wave_terms(commit=True) + " " + note)
     if unstaged := unstaged_edits_sentence(ctx, settled=not pending):  # #5180: read before the undo spends its record
         note += unstaged + " "
     if not pending:  # what was not undone rides the returned outcome (``_reporting_unsettled_staging``)
         try:
             ctx._staging_left = git_mod._settle_own_staging(ctx, retain=False, collected_wave=True)
         except StagingHandbackUnavailable as exc:
-            return {"status": "blocked", "message": (f"⚠️ {exc}. No index entry was undone. The saved review is "
-                    "unchanged; retry the collection at $0 once the attempt is writable.\n"
-                    + json.dumps({"review_reference": reference}, default=str))}
+            return {"status": "blocked", "message": (f"⚠️ {exc}. No index entry was undone. The saved review is unchanged; "
+                    "once the attempt is writable: " + commit_collection_terms("commit_reviewed with the review_reference below")
+                    + "\n" + json.dumps({"review_reference": reference}, default=str))}
     record = record_with_continuation_candidates(ctx, reference.get("review_record_id"))
     offers = offered_now(ctx, root, row, record) if record else {}
-    if offers.get("continuable_seats"):
-        choice += COMMIT_SEAT_CHOICE + " "
-    text = ("Review outcome returned before commit" + (": reviewers are still running. " if pending else ". ") + note + choice +
+    choice += COMMIT_SEAT_CHOICE + " " if offers.get("continuable_seats") else ""
+    continued = row and any(str(seat.get("operation_id") or "").startswith(PREFIX) for seat in row.triad_raw_results)
+    waiting = (": review is still pending. " if continued else ": reviewers are still running. ") if pending else ". "
+    text = ("Review outcome returned before commit" + waiting + note + choice +
             "Current files are preserved; no commit, tag or push occurred.\n" + json.dumps({"review_reference": reference,
             **_recorded_review(ctx, reference.get("review_record_id")),
             "review_outcome": asdict(row) if row is not None else {}, **offers,
@@ -1282,8 +1282,8 @@ def commit_readback_text(ctx, attempt, record, staged, result, lead):
         **reference_for(record, attempt), SHOWN_OUTCOMES: shown_outcomes(record, result.get("rows") or [])},
         **allowance_field(ctx, resolve_root_task_id(ctx), attempt.tool_name, checkout=attempt.repo_key)}
     gap = str(result.get("collection_gap") or "")
-    running = not gap and (payload.get("state") != "settled" or open_additional_seats(record))
-    sent = ("the continuation choice concerns only the original wave over its frozen subject"
+    pending = payload.get("state") != "settled" or open_additional_seats(record)
+    sent = ("the continuation choice concerns only the original wave over its recorded subject"
             if payload.get("continuation") else "no new reviewer was sent")
     try:  # what a continuation with paths omitted selects: only those staged entries are its to note
         scope = reviewed_subject(ctx, attempt)
@@ -1292,7 +1292,7 @@ def commit_readback_text(ctx, attempt, record, staged, result, lead):
         note = ""
     text = (f"{lead}: {_read_only_why(ctx, attempt, record, staged)}, so nothing was staged, committed, tagged or "
             f"pushed, {sent}, and the files and index are unchanged. "
-            + (f"{gap} " if gap else "Its reviewers are still running: the same review_reference collects them again at $0. " if running else "")
+            + (f"{gap} " if gap else "Review outcomes are pending on the same wave; keep this review_reference. " if pending else "")
             + _landing_advice(note) + "\n" + json.dumps(payload, ensure_ascii=False, indent=2, default=str))
     return publish_delivery(ctx, text, record, rendered_rows=payload["rows"])
 
@@ -1309,15 +1309,15 @@ def _landing_advice(note: str) -> str:
 
 def unavailable_commit_source(ctx, exc, *, possibly_sent=False):
     """Storage failure, not a reference mismatch; only the collection's transport phase can have sent."""
+    from ouroboros.review_pause import commit_collection_terms
     from ouroboros.review_state_records import ReviewStateLockError
     from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
-
     code = "REVIEW_STATE_BUSY" if isinstance(exc, ReviewStateLockError) else "REVIEW_SOURCE_UNAVAILABLE"
     dispatch = ("A selected continuation may already have been sent under its recorded key."
                 if possibly_sent else "This call submitted no reviewer request.")
     return _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text=(
-        f"⚠️ {code}: {exc}. Nothing was staged or committed. {dispatch} "
-        "Retry collection with the same review_reference, without author_disposition or continue_seats, at $0.")))
+        f"⚠️ {code}: {exc}. Nothing was staged or committed. {dispatch} " + commit_collection_terms(
+            "the commit call with the same review_reference, without author_disposition or continue_seats,"))))
 
 
 def prepare_author_commit_request(ctx: ToolContext, review_reference: Any, author_disposition: Any, review_rebuttal: str,
@@ -1404,7 +1404,7 @@ def _review_ledger_facts(ctx: ToolContext, commit_message: str, *, goal: str, sc
         mode = str(git_mod._current_runtime_mode() or "")
     except Exception:
         mode = ""
-    tests_passed = getattr(ctx, "_preflight_tests_passed", None)
+    structured = dict(getattr(ctx, "_last_review_structured", {}) or {})
     panel = commit_panel_facts(ctx)
     return {
         **_review_body_facts(ctx),
@@ -1424,14 +1424,15 @@ def _review_ledger_facts(ctx: ToolContext, commit_message: str, *, goal: str, sc
         "review_contract_fingerprint": str(getattr(ctx, "_current_review_contract_fingerprint", "") or ""),
         "rebuttal_sha256": str(getattr(ctx, "_current_review_rebuttal_sha256", "") or ""),
         "enforcement": RECORDED_REVIEW_AUTHORITY, "mode": mode,
-        "structured": dict(getattr(ctx, "_last_review_structured", {}) or {}), "slot_executions": executions,
+        "structured": structured, "slot_executions": executions,
         "triad_raw": list(getattr(ctx, "_last_triad_raw_results", []) or []),
         "blocked": bool(blocked), "block_reason": str(block_reason or ""),
         "dispatch_refusal": dispatch_refusal, "pending": bool(pending),
         "degraded_reasons": list(getattr(ctx, "_review_degraded_reasons", []) or []),
         "critical_findings": list(combined_findings or getattr(ctx, "_last_review_critical_findings", []) or []),
         "advisory_findings": list(getattr(ctx, "_last_review_advisory_findings", []) or []),
-        "tests": _review_tests_facts(ctx, tests_passed),
+        "tests": _review_tests_facts(ctx, getattr(ctx, "_preflight_tests_passed", None),
+                                     subject=staged_test_subject(pre_fingerprint)),
         "test_request": dict(getattr(ctx, "_commit_test_request", None) or {}),
         "preflight": _review_preflight_facts(ctx),
         # The exhibit frozen before this attempt's dispatch, never re-derived at settle.
@@ -1459,7 +1460,7 @@ def name_review_record(ctx: ToolContext, result: Any) -> Any:
     return append_published_text(ctx, result, suffix)
 
 
-def _review_tests_facts(ctx: ToolContext, tests_passed: Any) -> Dict[str, Any]:
+def _review_tests_facts(ctx: ToolContext, tests_passed: Any, *, subject: Optional[tuple] = None) -> Dict[str, Any]:
     """What THIS call's tests gate established (``_tests_gate_outcome``), for a dispatching wave and a settling one
     alike: a suite this runner executed red is a failed run (Cyber Pro dispatches past it), a runner that could not
     execute one is unknown, never failed. Passed requires a proof covering this tree/index/workload, not merely a
@@ -1467,10 +1468,10 @@ def _review_tests_facts(ctx: ToolContext, tests_passed: Any) -> Dict[str, Any]:
     refusal means tests never started, even when an older proof still covers the tree.
     """
     gate = getattr(ctx, "_tests_gate_outcome", None)
-    if gate == "failed":
-        return {"policy": "run", "result": "failed", "reason": "tests_preflight_blocked"}
-    if gate == "interrupted":
-        return {"policy": "run", "result": "unknown", "reason": "tests_interrupted"}
+    if gate in ("failed", "interrupted"):
+        return {"policy": "run", "result": "failed" if gate == "failed" else "unknown",
+                "reason": "tests_preflight_blocked" if gate == "failed" else "tests_interrupted",
+                **{key: value for key, value in commit_test_run(ctx).items() if key != "outcome"}}
     if gate in ("not_started", "unavailable"):
         return {"policy": "NOT_RUN", "result": "unknown", "reason": (
             "tests_not_started" if gate == "not_started" else "tests_execution_unavailable")}
@@ -1486,21 +1487,22 @@ def _review_tests_facts(ctx: ToolContext, tests_passed: Any) -> Dict[str, Any]:
     if bound and isinstance(exhibit, dict) and exhibit.get("status") == "not_run":
         return {"policy": "NOT_RUN", "result": "unknown", "reason": "tests_not_started"}
     if bound:
-        return {"policy": "run", "result": "passed", "proof": "candidate_bound"}
+        return passed_test_fact(ctx, subject)
     return {"policy": "NOT_RUN", "result": "unknown", "reason": "tests_proof_not_for_this_candidate"}
 
 
 def settle_commit_review_ledger(ctx: ToolContext, commit_message: str, *, goal: str = "", scope: str = "",
                                 pre_fingerprint: Optional[dict] = None,
                                 blocked: bool = False, block_reason: str = "", combined_findings: Optional[list] = None,
-                                author_source: Any = None, advisory_replay: Optional[dict] = None) -> str:
+                                author_source: Any = None, advisory_replay: Optional[dict] = None,
+                                dispatch_refusal: Optional[dict] = None) -> str:
     """Write THIS attempt's review ledger record once the gate has aggregated its verdict
     and bind the id to the attempt row and the tool result (``_current_review_record_id``).
 
     A dispatched wave is a ``settled`` record, or ``pending`` while custody is still
     open; settling that same attempt later raises the record's ``revision``. A free
-    replay (exhausted cycles, pending custody) and a wave the budget
-    fence declined are ``NOT_DISPATCHED`` records naming their cause. An explicit author
+    replay (exhausted cycles, pending custody) and a pre-send refusal are
+    ``NOT_DISPATCHED`` records naming their cause. An explicit author
     continuation buys no record: it notes the author's decision on the record it answered.
     Ledger failure never changes the gate's decision; it is logged and the id stays ""."""
     from ouroboros import review_ledger as ledger
@@ -1518,15 +1520,15 @@ def settle_commit_review_ledger(ctx: ToolContext, commit_message: str, *, goal: 
             note_author_continuation(ctx, getattr(ctx, "_author_commit_record", None))  # over a FAIL or no verdict
             return ctx._current_review_record_id
         structured = dict(getattr(ctx, "_last_review_structured", {}) or {})
-        refusal = None
+        refusal = dispatch_refusal
         if advisory_replay is not None:
             refusal = {"kind": str(advisory_replay.get("replay_reason") or "free_replay"),
                        "message": str(advisory_replay.get("advisory_replay") or "")}
-        elif (block_kind := str(getattr(ctx, "_last_review_block_reason", "") or "")) in {
+        elif refusal is None and (block_kind := str(getattr(ctx, "_last_review_block_reason", "") or "")) in {
             "review_wave_budget_insufficient", "review_wave_billing_authority_unavailable",
         }:
             refusal = {"kind": block_kind, "message": str(structured.get("wave_refusal") or "")}
-        pending = advisory_replay is None and bool(git_mod._review_custody_pending(ctx))
+        pending = dispatch_refusal is None and advisory_replay is None and bool(git_mod._review_custody_pending(ctx))
         facts = _review_ledger_facts(
             ctx, commit_message, goal=goal, scope=scope, pre_fingerprint=pre_fingerprint or {},
             blocked=blocked, block_reason=block_reason,
@@ -1534,7 +1536,8 @@ def settle_commit_review_ledger(ctx: ToolContext, commit_message: str, *, goal: 
         # The exact retry of a pending attempt (same retry key, overlap check bound it)
         # settles THAT attempt's record; the roster release already cleared the
         # reconcile flag by the time the verdict is aggregated.
-        attempt, retry_key = getattr(ctx, "_pending_review_attempt", None), str(getattr(ctx, "_current_review_retry_key", "") or "")
+        attempt = getattr(ctx, "_pending_review_attempt", None) if dispatch_refusal is None else None
+        retry_key = str(getattr(ctx, "_current_review_retry_key", "") or "")
         rejoined = attempt is not None and bool(retry_key) and str(getattr(attempt, "review_retry_key", "") or "") == retry_key
         prior = str(getattr(attempt, "review_record_id", "") or "") if rejoined else ""
         existing = ledger.load_record(root, prior) if prior else None
@@ -1558,10 +1561,6 @@ def settle_commit_review_ledger(ctx: ToolContext, commit_message: str, *, goal: 
             returned = sorted(set(getattr(getattr(ctx, "_staged_selection", None), "over_staged", None) or ()) & forced)
             if returned:
                 record.subject["returned_staging"] = returned
-            # The composition facts the panel was built with (requested rows, added critics,
-            # the reason) ride the record's panel block as on ``review_change`` (its
-            # ``reason_missing`` is the composer's: a panel that names the whole pool owes none).
-            record.panel = {**commit_panel_facts(ctx), **dict(record.panel or {})}
             if rejoined and existing is None:
                 # Late answers to a wave whose dispatching attempt left no record: the
                 # rules and brief the seats saw are not this attempt's — say so.

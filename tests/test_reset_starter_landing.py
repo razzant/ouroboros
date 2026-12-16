@@ -1233,15 +1233,18 @@ def test_a_recorded_registry_withdraws_only_its_own_slug_not_one_sharing_the_fol
 
 def test_a_withdrawal_that_breaks_off_while_deciding_removes_nothing(tmp_path, monkeypatch):
     """A failure while the withdrawal is being decided is no proof that nothing is owed: the uninstall removes nothing
-    and writes no mark. A root no Reset ever touched never reaches that decision and uninstalls as before. Inert:
-    synthetic folders; the failing decision is a stub."""
+    and writes no mark. A registry copy outside Reset has no pending choice to withdraw and uninstalls as before.
+    Only the decision about which choices to withdraw is made to fail."""
     from ouroboros.skill_uninstall_state import UNINSTALL_TOMBSTONE_FILENAME
 
-    def failing(*_a, **_k):
+    attempted = []
+
+    def failing(marker, *_a, **_k):
+        attempted.append(marker.get("reset_id"))
         raise RuntimeError("fixture: the decision breaks off")
 
     governed, plain = tmp_path / "governed", tmp_path / "plain"
-    _finish_reset(governed)
+    reset_id = _finish_reset(governed)
     rows = [{"id": "catalog", "kind": "registry", "name": "catalog", "url": "http://127.0.0.1/first",
              "trust": "review"}]
     copies = {drive: _clawhub_copy(drive, "old-folder", "owner/slug", registry_url=rows[0]["url"])
@@ -1249,11 +1252,12 @@ def test_a_withdrawal_that_breaks_off_while_deciding_removes_nothing(tmp_path, m
     monkeypatch.setattr(skill_starter, "_current_settings", lambda: {"OUROBOROS_SKILL_SOURCES": json.dumps(rows)})
     skill_starter.update_marker(governed, lambda m: {"state": "pending", "results": {}, "resolve_default": False,
                                                      "requested": ["catalog/owner/slug"]})
-    monkeypatch.setattr(skill_starter, "_withdrawal", failing)
+    monkeypatch.setattr(skill_starter, "_choices_removed", failing)
     assert not registry.uninstall_skill(governed, sanitized_name="old-folder").ok
     assert copies[governed].is_dir() and not skill_starter.read_marker(governed).get("withdrawn")
     assert not (governed / "state" / "skills" / "old-folder" / UNINSTALL_TOMBSTONE_FILENAME).exists()
     assert registry.uninstall_skill(plain, sanitized_name="old-folder").ok and not copies[plain].exists()
+    assert attempted == [reset_id]
 
 
 @pytest.mark.parametrize("state", ["unreadable_marker", "unreadable_choice", "unreadable_defaults", "malformed_choice",

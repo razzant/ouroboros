@@ -22,7 +22,7 @@ from posixpath import normpath
 import subprocess
 
 from ouroboros import delegate_custody as custody, task_source_store as tss
-from ouroboros.artifact_storage import temporary_sibling
+from ouroboros.artifact_storage import sparse_file_sink, temporary_sibling
 from ouroboros.configured_subagents import SESSION_ACCESS_PROFILES
 from ouroboros.artifacts import stream_artifact_file, task_artifact_dir_path
 from ouroboros.delegate_folder_delivery import (  # noqa: F401 - the folder-copy apply and discard, named here too
@@ -109,7 +109,8 @@ def in_place_start(adopted_copy, target_root, service=None):
     from ouroboros.delegate_start_instructions import in_place_binding_instruction
 
     if adopted_copy is not None or not work_domain.exists(Path(target_root) / ".git"):
-        detail = ("this continuation resumes an undisposed private copy; continue it there (omit workspace)"
+        detail = ("this continuation resumes an undisposed private copy; omit workspace if you selected it for "
+                  "this call, or start a fresh executor with the retained plan or result if in-place placement is assigned"
                   if adopted_copy is not None else "the write root is not a Git working tree; ordinary folders "
                   "use directory_strategy='direct'")
         return None, _fail("delegate_start", "workspace_in_place_unavailable",
@@ -167,16 +168,17 @@ def started_receipt(payload, resource_ref, target_root, *, durable, investigatio
                            + ("" if asked else " Use delegate_wait for its result.") + "\n" + receipt)
         return
     direct = resource_ref.get("strategy") == "direct"
+    source = "scoped staged inputs, not the live task drive" if resource_ref.get("source_root") else "selected inputs"
     payload.update(authority_target_root=target_root,
                    execution_root=target_root if direct else None,
                    directory_strategy=resource_ref["strategy"], scope_paths=resource_ref["scopePaths"])
     payload["note"] = (
         lead
         + (("This request chose direct work in the selected folder, where effects land on site, without a full "
-            "rollback promise. " if direct else "This request chose a separate copy of the selected inputs. ") if asked
+            "rollback promise. " if direct else f"This request chose a separate copy of {source}. ") if asked
            else ("This run writes directly in the selected folder; effects are already on site, without a full "
-                 "rollback promise. " if direct else "The engine prepares a separate copy of the selected inputs; its "
-                 "actual execution directory is not yet observed. ") + "Use delegate_wait for its complete file "
+                 "rollback promise. " if direct else f"The engine copies {source}; its execution directory is not "
+                 "yet observed. ") + "Use delegate_wait for its complete file "
            "manifest and result. ")
         + ("This evidence-only investigation's results are kept as evidence, never applied "
            "(integrate_delegated_patch refuses); never let it commit." if investigation
@@ -203,11 +205,26 @@ def git_directory_options_refusal(target_root, strategy, scope_paths, *, git_wor
     from ouroboros import work_domain
 
     if (git_workspace or work_domain.exists(Path(target_root) / ".git")) and not default_shaped_directory_options(strategy, scope_paths):
-        named = " and ".join(name for name, off in (("directory_strategy", strategy not in (None, "direct")),
-                                                     ("scope_paths", bool(scope_paths))) if off)
         return ("Directory options apply to ordinary folders; Git workspaces keep their snapshot contract. "
-                f"Omit {named} for this Git workspace.")
+                f"Omit {_named_directory_options(strategy, scope_paths)} for this Git workspace.")
     return ""
+
+
+def _named_directory_options(strategy, scope_paths):
+    return " and ".join(name for name, selected in (("directory_strategy", strategy not in (None, "direct")),
+                                                   ("scope_paths", bool(scope_paths))) if selected)
+
+
+def git_start_geometry_refusal(ctx, target, strategy, scope_paths, *, git_workspace=False):
+    """Type and record the same pre-POST refusal for a new checkout and a retained Git snapshot."""
+    from ouroboros.delegate_evidence import record_start_blocked
+    from ouroboros.delegate_shared import _fail
+
+    if detail := git_directory_options_refusal(target, strategy, scope_paths, git_workspace=git_workspace):
+        reason = "directory_execution_unavailable"
+        record_start_blocked(ctx, str(getattr(ctx, "task_id", "") or ""), reason)
+        return _fail("delegate_start", reason, detail, definitely_unrun=True)
+    return None
 
 
 def snapshot_checkout(ctx, target_root, authority) -> str:
@@ -241,12 +258,17 @@ def snapshot_checkout(ctx, target_root, authority) -> str:
     return str(top)
 
 
-def blocked_geometry_refusal(ctx, authority, selector_root, strategy, scope_paths):
+_PLAN_EXECUTOR_GEOMETRY = "Plan turns read the selected folder; choose directory geometry when starting an executor."
+
+
+def blocked_geometry_refusal(ctx, authority, selector_root, strategy, scope_paths, *, mode=None, continuing=False, workspace=None):
     """Typed pre-POST refusal for geometry this shape can never serve, else ``None``.
 
-    A read-only child and a payload selector never open the ordinary-folder session,
-    so a real geometry request is refused before the daemon call — the parent repairs
-    it in one move at $0, and the refusal names that repair instead of recommending a
+    Read-only access, explicit ask (even with writable access) and payload selectors
+    never open the ordinary-folder session, so real geometry is refused before the daemon
+    call. A fresh Plan likewise cannot use copy geometry; a continued Plan keeps its
+    binding checks and workspace diagnostics. The parent repairs an argument refusal
+    in one move at $0, and the refusal names that repair instead of recommending a
     mutating session for an audit. ``definitely_unrun`` is the producer's own verdict
     (nothing was started), so the host ends the child on the zero-spend terminal path
     rather than waking the model with a startup fault it cannot act on.
@@ -260,27 +282,44 @@ def blocked_geometry_refusal(ctx, authority, selector_root, strategy, scope_path
     ``directory_execution``'s geometry validation and because ``_delegate_start`` sits
     at the 300-line function cap on a shrink-only band path.
     """
-    if not (selector_root or getattr(authority, "access", "") not in SESSION_ACCESS_PROFILES):
-        return None
     if default_shaped_directory_options(strategy, scope_paths):
         return None
+    readonly_or_payload = selector_root or getattr(authority, "access", "") not in SESSION_ACCESS_PROFILES
+    fresh_plan = mode == "plan" and not continuing and not readonly_or_payload
+    if not (mode == "ask" or readonly_or_payload or fresh_plan):
+        return None
     from ouroboros.delegate_evidence import record_start_blocked
-    from ouroboros.delegate_shared import _fail
+    from ouroboros.delegate_shared import AGENT_FAULT_CODE, _fail
 
-    record_start_blocked(ctx, str(getattr(ctx, "task_id", "") or ""), "directory_execution_unavailable")
-    return _fail("delegate_start", "directory_execution_unavailable",
-                 DIRECTORY_OPTIONS_NEED_WRITE, definitely_unrun=True)
+    if fresh_plan and (refusal := in_place_refusal(authority, selector_root, workspace, mode, strategy, scope_paths)):
+        record_start_blocked(ctx, str(getattr(ctx, "task_id", "") or ""), "workspace_in_place_unavailable")
+        return refusal  # preserve the in-place diagnostic if that option was also invalid
+    reason = "directory_execution_unavailable"
+    record_start_blocked(ctx, str(getattr(ctx, "task_id", "") or ""), reason)
+    if mode == "ask":
+        return _fail("delegate_start", reason,
+                     "mode='ask' is read-only: omit directory_strategy and scope_paths; use input_files to select regular files.",
+                     definitely_unrun=True, host_code=AGENT_FAULT_CODE)
+    if fresh_plan:
+        return _fail("delegate_start", reason, f"{_PLAN_EXECUTOR_GEOMETRY} Omit "
+                     f"{_named_directory_options(strategy, scope_paths)} from this Plan call.",
+                     definitely_unrun=True, host_code=AGENT_FAULT_CODE)
+    return _fail("delegate_start", reason, DIRECTORY_OPTIONS_NEED_WRITE, definitely_unrun=True)
 
 
-def directory_execution_refusal(exc):
+def directory_execution_refusal(exc, *, ctx=None):
     """The typed pre-POST refusal of a folder start ``prepare_directory_execution`` refused. Only a folder its
     validation refused (``WorkspaceRootError``: missing, overlapping, or not its Git root) adds that the working
     folder was not prepared (``workspace_unprepared``); an engine without folder work, or options it cannot serve,
-    are refused as before, without that word."""
+    are refused as before, without that word. A start supplies its context to record one blocked attempt."""
+    from ouroboros.delegate_evidence import record_start_blocked
     from ouroboros.delegate_shared import _fail
     from ouroboros.workspace_admission import WorkspaceRootError
 
-    return _fail("delegate_start", "directory_execution_unavailable", str(exc), definitely_unrun=True,
+    reason = "directory_execution_unavailable"
+    if ctx is not None:
+        record_start_blocked(ctx, str(getattr(ctx, "task_id", "") or ""), reason)
+    return _fail("delegate_start", reason, str(exc), definitely_unrun=True,
                  **({"workspace_unprepared": True} if isinstance(exc, WorkspaceRootError) else {}))
 
 
@@ -303,13 +342,71 @@ def _plain(path):
         part not in ("", ".", "..") for part in path.split("/"))
 
 
-def directory_execution(gateway, strategy=None, scope_paths=None):
+def conflicts_with_assigned_placement(field, requested, assigned) -> bool:
+    """Compare the specified writer choices by the names that reach the engine, not their spelling."""
+    if field == "scope_paths" and isinstance(requested, list) and all(isinstance(path, str) for path in requested):
+        return [engine_scope_path(path) for path in requested] != [engine_scope_path(path) for path in assigned]
+    return requested != assigned
+
+
+def folderless_scope_refusal(ctx, scope_paths):
+    """Refuse once before staging: report confirmed collisions and failed checks in this task's scratch.
+
+    Either blocks the start; only a confirmed collision makes the refusal a caller error.
+    """
+    from ouroboros.confined_files import confined_directory, relative_parts
+    from ouroboros.delegate_evidence import record_start_blocked
+    from ouroboros.delegate_shared import AGENT_FAULT_CODE, SUBSTRATE_REFUSAL_CODE, _fail
+    from ouroboros.tool_access import folderless_scratch_dir
+
+    if not isinstance(scope_paths, list) or not scope_paths or not all(isinstance(path, str) for path in scope_paths):
+        return None
+    paths = dict.fromkeys(engine_scope_path(path) for path in scope_paths)
+    if any(path != "." and not _plain(path) for path in paths):
+        return None  # leave malformed scopes to their normal diagnostics
+    if not (scratch := folderless_scratch_dir(ctx, create=False)):
+        return None
+    blocked, has_collision = [], False
+    for path in paths:
+        if path == ".":
+            continue
+        collision = bool(parts := relative_parts(path))
+        if collision:  # a name this host cannot address is unverified, not absent
+            try:
+                with confined_directory(scratch, parts[:-1]) as parent:
+                    parent.identity(parts[-1])
+            except FileNotFoundError:
+                continue
+            except IsADirectoryError:  # Windows' metadata open accepts only regular files
+                pass
+            except (OSError, UnicodeError):  # includes links in the descent; ENOTDIR is not absence
+                collision = False
+        has_collision |= collision
+        observed = ("names an existing task-drive entry" if collision else
+                    "could not be verified as absent from this task's drive")
+        blocked.append(f"scope_paths entry {path!r} {observed}.")
+    if not blocked:
+        return None
+    reason = "directory_execution_unavailable"
+    record_start_blocked(ctx, str(getattr(ctx, "task_id", "") or ""), reason)
+    repair = "Remove this selector" if len(blocked) == 1 else "Remove the named selectors"
+    return _fail("delegate_start", reason, " ".join(blocked) + " In a folderless copy, scope_paths selects staged paths, "
+                 f"not live task files. {repair} and list each needed "
+                 "regular file in input_files; inputs.json maps the copies without preserving layout. "
+                 "For a new output, choose a fresh path. "
+                 "Only if you intend to send all eligible lineage files, pass input_files=[] and omit directory options "
+                 "to preserve their layout under inputs/task_drive/<n>/ and inputs/artifact_store/<n>/. "
+                 "Nothing was started.", definitely_unrun=True, engine_discovery_completed=True,
+                 host_code=AGENT_FAULT_CODE if has_collision else SUBSTRATE_REFUSAL_CODE)
+
+
+def directory_execution(gateway, strategy=None, scope_paths=None, *, investigation=False, staged_selection=False):
     """Compile the already-authorized folder strategy against engine capability. A new start's request and its
     custody record carry each scope path as ``engine_scope_path`` spells it; a retry replays its recorded request."""
     kinds = gateway.agent_capabilities().get("mutability", {}).get("workspaceKinds", [])
     if "directory" not in kinds:
         raise ValueError("the serving engine does not support directory work products")
-    strategy = strategy or "direct"
+    strategy = "copy" if investigation else strategy or "direct"
     if strategy not in {"direct", "copy"}:
         raise ValueError("directory_strategy must be direct or copy")
     if scope_paths is not None and (not isinstance(scope_paths, list) or any(
@@ -317,6 +414,12 @@ def directory_execution(gateway, strategy=None, scope_paths=None):
         or ".." in Path(path).parts for path in scope_paths
     )):
         raise ValueError("scope_paths must contain relative paths within the selected folder")
+    if investigation:
+        scope_paths = scope_paths or ["."]
+        if staged_selection and "." not in {engine_scope_path(path) for path in scope_paths}:
+            from ouroboros.delegate_readonly_inputs import SELECTED_DIR
+
+            scope_paths = [*scope_paths, *(path for path in ("inputs.json", SELECTED_DIR) if path not in scope_paths)]
     if strategy == "copy" and not scope_paths:
         raise ValueError("choose scope_paths for a copy; use '.' for the complete folder")
     scope_paths = None if scope_paths is None else [engine_scope_path(path) for path in scope_paths]
@@ -333,20 +436,19 @@ def prepare_directory_execution(ctx, gateway, target_root, authority, strategy, 
 
     ``inputs`` (``delegate_readonly_inputs.ReadonlyInputs``) holds a folderless Project investigation's
     per-invocation input copy, its ``scope_root``, made from the live scratch by the input owner: the engine
-    copies THAT host-prepared folder, recorded as ``source_root``, so the scratch itself is never the engine's
-    source or a workspace. A scope narrower than that copy still holds the copy's explicit selection, every entry
-    mandatory and named inside it: ``inputs.json`` and ``inputs/selected`` join the scope's own selectors, and
-    nothing else of the copy does. A folder no private copy can serve tells an investigation its one repair, the
-    explicit readonly lowering.
+    copies that folder (``source_root``), not the scratch, even if scratch itself contains Git metadata.
+    ``folderless_scope_refusal`` checked the caller's selectors. A narrower scope still holds the explicit selection,
+    every entry mandatory and named inside it: ``inputs.json`` and ``inputs/selected`` join the scope's selectors,
+    and nothing else of the copy does. A folder no private copy can serve tells an investigation its one repair,
+    the explicit readonly lowering.
     """
     from dataclasses import replace
-    from ouroboros.delegate_readonly_inputs import SELECTED_DIR
     from ouroboros.workspace_admission import WorkspaceRootError, child_source_hint, validate_workspace_root
 
     staged = getattr(inputs, "scope_root", "") or ""
     if authority.mode == "plan":
         if not default_shaped_directory_options(strategy, scope_paths):
-            raise ValueError("Plan turns read the selected folder; choose directory geometry when starting an executor.")
+            raise ValueError(_PLAN_EXECUTOR_GEOMETRY)
         return authority, {}, {"plan_workspace_kind": "directory"}
     investigation = getattr(authority, "investigation", False)
     if not staged:
@@ -359,16 +461,11 @@ def prepare_directory_execution(ctx, gateway, target_root, authority, strategy, 
                 raise
             raise WorkspaceRootError(f"{exc}; an evidence-only investigation has no private copy for this folder, "
                                      "so lower this call with access='readonly' to read it in place") from exc
-    if investigation:
-        # An evidence-only investigation (#1609) never writes the folder itself: it
-        # works in the engine's private copy of the whole folder unless it names a scope.
-        if strategy == "direct":
-            raise ValueError("an investigation without write authority works in a private copy; "
-                             "omit directory_strategy or choose copy")
-        strategy, scope_paths = "copy", scope_paths or ["."]
-        if staged and inputs.selected and "." not in {engine_scope_path(path) for path in scope_paths}:
-            scope_paths = [*scope_paths, *(path for path in ("inputs.json", SELECTED_DIR) if path not in scope_paths)]
-    options, reference = directory_execution(gateway, strategy, scope_paths)
+    if investigation and strategy == "direct":
+        raise ValueError("an investigation without write authority works in a private copy; "
+                         "omit directory_strategy or choose copy")
+    options, reference = directory_execution(gateway, strategy, scope_paths, investigation=investigation,
+                                             staged_selection=bool(staged and inputs.selected))
     if staged:
         reference["source_root"] = str(staged)
     return replace(authority, isolation=options["isolation"]), options, reference
@@ -385,8 +482,8 @@ def _download(gateway, run_id, source, destination, expected=None, *, secrets=()
     temporary = temporary_sibling(destination)  # the atomic signature: no deliverable, and reaped after a hard kill
     try:
         from ouroboros.secret_masking import SecretScan
-        with temporary.open("xb") as sink:
-            scan = SecretScan(secrets, sink)
+        with temporary.open("xb") as sink, sparse_file_sink(sink) as output:
+            scan = SecretScan(secrets, output)
             stream = scan
             if budget is not None:
                 from ouroboros.remote_returns import ArtifactSink

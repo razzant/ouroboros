@@ -797,7 +797,9 @@ def test_the_planned_restart_names_its_queue_after_closing_automatic_admission(q
     import server
     from supervisor import restart_retention
     from types import SimpleNamespace
+    from tests._workspace_git import restart_checkout
 
+    repo = restart_checkout(q.root, monkeypatch)
     _row(q, "s1", intent={"kind": "system_repo"})
     named = []
     monkeypatch.setattr(restart_retention, "prepare_restart_returns",
@@ -809,7 +811,7 @@ def test_the_planned_restart_names_its_queue_after_closing_automatic_admission(q
     monkeypatch.setattr(server, "_managed_update_pending_kwargs", lambda: {})
     ctx = SimpleNamespace(load_state=lambda: {}, safe_restart=lambda **_kw: (True, "ok"),
                           kill_workers=lambda **_kw: None, persist_queue_snapshot=lambda **_kw: True,
-                          update_state=lambda _fn: None, DRIVE_ROOT=q.root, REPO_DIR=q.root,
+                          update_state=lambda _fn: None, DRIVE_ROOT=q.root, REPO_DIR=repo,
                           RUNNING={}, PENDING=q.queue.PENDING)
     server._perform_supervisor_restart(ctx)
     assert named == [({"door": "planned_restart"}, [])]
@@ -823,7 +825,9 @@ def test_a_planned_restart_that_raises_before_its_exit_reopens_admission(q, monk
     import server
     from supervisor import restart_retention
     from types import SimpleNamespace
+    from tests._workspace_git import restart_checkout
 
+    repo = restart_checkout(q.root, monkeypatch)
     _row(q, "s1", intent={"kind": "system_repo"})
     monkeypatch.setattr(restart_retention, "prepare_restart_returns", lambda *_a, **_k: set())
     monkeypatch.setattr("ouroboros.owner_wait.prepare_owner_wait_handoffs", lambda *_a, **_k: set())
@@ -838,9 +842,9 @@ def test_a_planned_restart_that_raises_before_its_exit_reopens_admission(q, monk
 
     ctx = SimpleNamespace(load_state=lambda: {}, safe_restart=lambda **_kw: (True, "ok"),
                           kill_workers=kill_workers, persist_queue_snapshot=lambda **_kw: True,
-                          update_state=lambda _fn: None, DRIVE_ROOT=q.root, REPO_DIR=q.root,
+                          update_state=lambda _fn: None, DRIVE_ROOT=q.root, REPO_DIR=repo,
                           RUNNING={}, PENDING=q.queue.PENDING)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="worker shutdown raised"):
         server._perform_supervisor_restart(ctx)
     assert exits == [] and q.queue.RETURNS_NAMED == {}
     automatic_pass()

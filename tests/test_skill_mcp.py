@@ -38,6 +38,7 @@ def world(tmp_path, monkeypatch):
     (skill_dir / "scripts" / "setup.mjs").write_text("// setup\n", encoding="utf-8")
     monkeypatch.setattr(config, "DATA_DIR", data)
     monkeypatch.setattr(config, "SETTINGS_PATH", data / "settings.json")
+    monkeypatch.delenv("MCP_SERVERS", raising=False)
     state = types.SimpleNamespace(blockers=[], finds=0, readiness=skill_mcp._not_ready)
 
     def find(_root, name):
@@ -245,6 +246,132 @@ def test_turning_mcp_on_discloses_and_requires_consent_for_other_servers(world):
     assert done["saved"] and after["MCP_ENABLED"] is True and after["MCP_SERVERS"][:2] == [OTHER, {**OTHER, "id": "off", "enabled": False}]
 
 
+def test_connect_previews_and_keeps_the_operator_servers_without_persisting_their_credentials(world, monkeypatch):
+    monkeypatch.setenv("MCP_SERVERS", json.dumps([OTHER]))
+    config.load_settings(migrate=True)  # boot prepares the private comparison before the passive preview
+    path = _write_settings(world, {"MCP_ENABLED": False})
+    preview, refused = _connect(world)
+    assert preview["other_servers"] == [{"id": "github", "name": "GitHub"}]
+    assert refused["code"] == "other_servers_unconfirmed" and not refused["saved"]
+    assert json.loads(path.read_text()) == {"MCP_ENABLED": False}
+    _, done = _connect(world, confirm=True)
+    assert done["saved"] and done["changed_keys"] == ["MCP_ENABLED", "MCP_SERVERS"]
+    assert json.loads(path.read_text())["MCP_SERVERS"] == [_bound_row()]
+    for payload in (preview, done, json.loads(path.read_text())):
+        assert OTHER["auth_token"] not in json.dumps(payload)
+    rotated = {**OTHER, "auth_token": "rotated-synthetic-value"}
+    monkeypatch.setenv("MCP_SERVERS", json.dumps([rotated]))
+    effective = config.load_settings()
+    assert effective["MCP_ENABLED"] is True
+    assert effective["MCP_SERVERS"] == [rotated, _bound_row()]
+
+
+def test_connect_preserves_a_launch_servers_existing_tool_choices(world, monkeypatch):
+    from ouroboros.gateway.secret_rows import authored_list
+
+    startup = {**OTHER, "allowed_tools": ["list"]}
+    monkeypatch.setenv("MCP_SERVERS", json.dumps([startup]))
+    config.load_settings(migrate=True)
+    before = {"MCP_ENABLED": False}
+    wanted = {**startup, "allowed_tools": [], "schemas_at_start": True}
+    saved = authored_list("MCP_SERVERS", before, [startup], [wanted])
+    path = _write_settings(world, {**before, **saved})
+    read = config.load_settings()["MCP_SERVERS"]
+    assert read == [wanted]
+    _, done = _connect(world, confirm=True)
+    assert done["saved"]
+    document = json.loads(path.read_text())
+    assert document["MCP_SERVERS"] == [_bound_row()] and OTHER["auth_token"] not in json.dumps(document)
+    assert config.load_settings()["MCP_SERVERS"] == [wanted, _bound_row()]
+
+
+@pytest.mark.parametrize("launch_tools", [["other"], ["other", "list"]])
+def test_connect_only_succeeds_when_its_launch_enable_keeps_the_tool_ceiling(world, monkeypatch, launch_tools):
+    from ouroboros.gateway.secret_rows import authored_list
+
+    key = "MCP_SERVERS"
+    first = _bound_row(env={"FIXTURE_MODE": "first"})
+    monkeypatch.setenv(key, json.dumps([first]))
+    config.load_settings(migrate=True)
+    held = authored_list(key, {}, [first], [{**first, "allowed_tools": ["list"]}])
+    path = _write_settings(world, {"MCP_ENABLED": False, **held})
+    before = path.read_bytes()
+    moved = {**first, "enabled": False, "env": {"FIXTURE_MODE": "next"}, "allowed_tools": launch_tools}
+    monkeypatch.setenv(key, json.dumps([moved]))
+    preview, result = _connect(world)
+    assert preview["ready"] and preview["servers"][0]["change"] == "enable"
+    if "list" not in launch_tools:
+        assert result["code"] == "launch_rows_changed" and not result["saved"]
+        assert path.read_bytes() == before and not config.load_settings()[key][0]["enabled"]
+    else:
+        assert result["saved"] and result["servers"][0]["row"]["enabled"]
+        assert json.loads(path.read_text())[key] == []  # not a materialized stdio declaration
+        assert config.load_settings()[key] == [{**moved, "enabled": True, "allowed_tools": ["list"]}]
+
+
+def test_connect_refuses_an_operator_change_after_preview_or_under_the_writer_lock(world, monkeypatch):
+    from ouroboros.gateway import owner_settings as owner
+
+    monkeypatch.setenv("MCP_SERVERS", json.dumps([OTHER]))
+    config.load_settings(migrate=True)
+    path = _write_settings(world, {"MCP_ENABLED": False})
+
+    def submit(preview):
+        return skill_mcp.connect(world.data, "chrome_browser", expected_content_hash=preview["content_hash"],
+                                 settings_digest=preview["settings_digest"], confirm_other_servers=True)
+
+    monkeypatch.setenv("MCP_SERVERS", "[]")
+    first = skill_mcp.preview_connect(world.data, "chrome_browser")
+    monkeypatch.setenv("MCP_SERVERS", json.dumps([OTHER]))
+    assert submit(first)["code"] == "settings_precondition_failed"
+    second = skill_mcp.preview_connect(world.data, "chrome_browser")
+    write = owner._owner_write_settings
+
+    def change_before_lock(*args, **kwargs):
+        # The card would still list the same name and ID; it didn't choose this other destination.
+        monkeypatch.setenv("MCP_SERVERS", json.dumps([{**OTHER, "url": "https://tools-2.example.invalid/mcp"}]))
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(owner, "_owner_write_settings", change_before_lock)
+    refused = submit(second)
+    assert refused["code"] == "settings_precondition_failed" and not refused["saved"]
+    assert json.loads(path.read_text()) == {"MCP_ENABLED": False}
+
+
+@pytest.mark.parametrize("rows", [[], [OTHER]])
+def test_connect_confirmation_survives_another_process_settings_salt(world, monkeypatch, rows):
+    from ouroboros.gateway import owner_settings as owner
+
+    monkeypatch.setenv("MCP_SERVERS", json.dumps(rows))
+    config.load_settings(migrate=True)
+    path = _write_settings(world, {"MCP_ENABLED": False})
+    preview = skill_mcp.preview_connect(world.data, "chrome_browser")
+    assert preview["ok"] and preview["ready"]
+    # Preserve the tool's actual preview→confirm entry path, replacing only the process-local secret.
+    monkeypatch.setattr(owner, "_CONNECTION_SALT", b"x" * 32)
+    result = skill_mcp.connect(world.data, "chrome_browser", expected_content_hash=preview["content_hash"],
+                               settings_digest=preview["settings_digest"], confirm_other_servers=bool(rows))
+    assert result["saved"] and json.loads(path.read_text())["MCP_SERVERS"] == [_bound_row()]
+
+
+def test_connect_does_not_create_a_key_or_authorize_an_unreadable_launch_binding(world, monkeypatch):
+    from ouroboros.settings_launch_inputs import launch_binding_key_path
+
+    key = launch_binding_key_path(config.SETTINGS_PATH)
+    monkeypatch.setenv("MCP_SERVERS", json.dumps([OTHER]))
+    path = _write_settings(world, {"MCP_ENABLED": False})
+    before = skill_mcp.preview_connect(world.data, "chrome_browser")
+    assert before["code"] == "settings_precondition_failed" and not key.exists()
+    config.load_settings(migrate=True)
+    preview = skill_mcp.preview_connect(world.data, "chrome_browser")
+    key.unlink()
+    original = path.read_bytes()
+    refused = skill_mcp.connect(world.data, "chrome_browser", expected_content_hash=preview["content_hash"],
+                                settings_digest=preview["settings_digest"], confirm_other_servers=True)
+    assert refused["code"] == "launch_rows_changed" and not refused["saved"]
+    assert path.read_bytes() == original and not key.exists()
+
+
 def test_connect_refuses_stale_previews_conflicts_and_not_ready_skills_without_writing(world):
     path = _write_settings(world, {"MCP_ENABLED": True, "MCP_SERVERS": []})
     preview = skill_mcp.preview_connect(world.data, "chrome_browser")
@@ -274,14 +401,15 @@ def test_connect_refuses_stale_previews_conflicts_and_not_ready_skills_without_w
     assert json.loads(path.read_text())["MCP_SERVERS"] == []
 
 
-def test_a_deployment_policy_refusal_of_the_write_is_typed_and_writes_nothing(world, monkeypatch):
+@pytest.mark.parametrize("key", ["MCP_ENABLED", "MCP_SERVERS"])
+def test_a_deployment_policy_refusal_of_the_write_is_typed_and_writes_nothing(world, monkeypatch, key):
     """The writer's own refusal of a managed choice (``fields_on_saved_document``) reaches the caller as a typed 403."""
     from ouroboros import deployment_policy
 
     path = _write_settings(world, {"MCP_SERVERS": [OTHER]})
     before = path.read_bytes()
-    managed = "MCP_ENABLED is managed by this deployment's policy file; nothing was saved."
-    monkeypatch.setattr(deployment_policy, "choice_refusal", lambda key, _value: managed if key == "MCP_ENABLED" else "")
+    managed = f"{key} is managed by this deployment's policy file; nothing was saved."
+    monkeypatch.setattr(deployment_policy, "choice_refusal", lambda name, _value: managed if name == key else "")
     preview, result = _connect(world, confirm=True)
     assert preview["ready"] and preview["changed"]
     assert {key: result[key] for key in ("ok", "saved", "code", "status_code", "error")} == {
@@ -1129,10 +1257,13 @@ def test_an_async_connect_answers_a_published_shape_and_pending_never_claims_sav
     monkeypatch.setattr(skill_mcp, "connect", held_connect)
     if not queued:
         release.set()
-    preview = skill_mcp.preview_connect(world.data, "chrome_browser")
-    app = Starlette(routes=[Route("/api/skills/{skill}/mcp-connect", extensions.api_skill_mcp_connect, methods=["POST"])])
+    app = Starlette(routes=[Route("/api/skills/{skill}/mcp-connect", extensions.api_skill_mcp_connect, methods=["GET", "POST"])])
     app.state.drive_root = app.state.repo_dir = world.data
     with TestClient(app) as client:
+        from ouroboros.gateway import owner_settings as owner
+
+        preview = client.get("/api/skills/chrome_browser/mcp-connect").json()
+        monkeypatch.setattr(owner, "_CONNECTION_SALT", b"q" * 32)
         try:
             response = client.post("/api/skills/chrome_browser/mcp-connect", headers={"Prefer": "respond-async"},
                                    json={"expected_content_hash": preview["content_hash"],
@@ -1223,10 +1354,11 @@ def test_agent_connect_waits_for_an_unprepared_pin_even_with_an_answered_quiz(ag
     assert json.loads(path.read_text()) == {"MCP_SERVERS": [OTHER], "OUROBOROS_STARTER_SKILLS_TURN_ON": False}
 
 
-def test_agent_connect_carries_an_answered_quiz_through_real_owner_source_validation(agent_world, pinned_path_node):
+def test_agent_connect_carries_an_answered_quiz_through_real_owner_source_validation(agent_world, pinned_path_node, monkeypatch):
     """With the pin's Node prepared (``pinned_path_node``: an isolated pin whose exact bundle is the PATH Node), the
     answered quiz carries the Connect through owner provenance, confirmation, the settings write and the audit."""
     from ouroboros import platform_layer
+    from ouroboros.gateway import owner_settings as owner
     from ouroboros.owner_quiz import record_answered, record_asked
 
     source = {"kind": "quiz", "task_id": "connect-task", "quiz_id": "connect-chrome"}
@@ -1237,6 +1369,7 @@ def test_agent_connect_carries_an_answered_quiz_through_real_owner_source_valida
     record_answered(agent_world.drive, "connect-task", quiz_id="connect-chrome", option_index=0, request_id="answer-1")
     preview, blocked = _agent_call(agent_world, owner_source=source, preview=True)
     assert not blocked and preview["ready"] and preview["other_servers"] == [{"id": "github", "name": "GitHub"}]
+    monkeypatch.setattr(owner, "_CONNECTION_SALT", b"v" * 32)
     entry = agent_world.drive / "skills" / "external" / "chrome_browser" / "scripts" / "server.mjs"
     assert preview["servers"][0]["executable"]["args"] == [str(entry.resolve())]
     prepared = platform_layer.embedded_node_candidates(agent_world.drive.parent / "pinned-path-node")[0]

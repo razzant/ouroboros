@@ -24,6 +24,11 @@ from tests._shared import saved_settings
 isolated = evidence_fixtures.isolated
 
 
+def _priced_usage(cost):
+    # A zero alongside output needs a provider count for that output. A positive bill can stand alone.
+    return {"cost": cost, "completion_tokens": 1} if cost == 0 else {"cost": cost}
+
+
 class StreamConsumer:
     """Only the SDK socket is replaced; retries use real physical sends and receipts."""
 
@@ -37,7 +42,7 @@ class StreamConsumer:
     def chat(self, **kwargs):
         self.calls += 1
         complete = self.recover and self.calls > 1
-        wire = Wire([frame(generation=f"gen-priced-{self.calls}", usage={"cost": self.cost},
+        wire = Wire([frame(generation=f"gen-priced-{self.calls}", usage=_priced_usage(self.cost),
                            finish="stop" if complete else None)],
                     read_error=None if complete else self.failure("socket response incomplete"))
         try:
@@ -128,7 +133,7 @@ def test_priced_revoked_finalize_control_retains_actual_no_resend_rail(isolated,
 
     failure = httpx.ReadError("response lost after priced usage")
     with pytest.raises(httpx.ReadError):
-        run_driver(Wire([frame(usage={"cost": cost})], read_error=failure))
+        run_driver(Wire([frame(usage=_priced_usage(cost))], read_error=failure))
     error = ModelWaitInterrupted("finalize_requested", cause=failure)
     assert error.physical_attempt_capture.state == "settled"
     assert owner_mailbox.write_owner_message(isolated, "Wrap up", "money-task",
@@ -153,6 +158,13 @@ def test_search_unknown_response_guard_is_independent_of_received_price(isolated
     with pytest.raises(httpx.ReadError):
         run_driver(Wire([frame(usage={"cost": cost})], read_error=failure))
     assert _provider_outcome_is_unknown(failure)
+    if cost == 0:
+        # Same partial answer without an output count: the initial zero cannot release the hold.
+        from ouroboros.usage_accounting import usage_projection
+
+        row, = ledger_rows(isolated)
+        assert row["state"] == "unresolved" and row.get("cost_usd") is None and not row.get("cost_final")
+        assert usage_projection(isolated)["unresolved_upper_bound_usd"] == 2
 
 
 @pytest.mark.parametrize("provider,loopback,error_type", [
@@ -187,7 +199,7 @@ def test_review_preserves_response_custody_after_actual_price_settlement(isolate
 
     failure = httpx.ReadError("response lost after priced usage")
     with pytest.raises(httpx.ReadError):
-        run_driver(Wire([frame(usage={"cost": cost})], read_error=failure))
+        run_driver(Wire([frame(usage=_priced_usage(cost))], read_error=failure))
     history = _ReviewAttemptHistory()
     history.observe(failure)
     custody, state, status, operation, code = _review_exception_projection(failure, {}, history, {})

@@ -132,3 +132,16 @@ test('a row of markup that names its key keeps each part it still says where it 
     patchMarkupRows(host, ['<div><b>Ledger</b><i>En file</i></div>']);
     assert.notEqual(host.children[0], unnamed, 'a row naming no key is the same row only while all of it is');
 });
+
+test('rows the page names by keys of its own go with those keys, though their words are alike, and no key enters the document', (t) => {
+    setup(t);
+    const host = new NodeStub();
+    const head = '<div class="settings-head"><b>gpt-b</b><button>Remove</button></div>';
+    patchMarkupRows(host, [head, head], ['gpt-b · 128000 #0', 'gpt-b · 0 #0']);
+    const [wide, narrow] = host.children;
+    patchMarkupRows(host, [head, head], ['gpt-b · 0 #0', 'gpt-b · 128000 #0']);
+    assert.ok(host.children[0] === narrow && host.children[1] === wide, 'each row goes with its key');
+    assert.deepEqual(wide.getAttributeNames(), ['class']);
+    patchMarkupRows(host, [head], ['gpt-b · 32000 #0']);
+    assert.ok(![wide, narrow].includes(host.children[0]), 'another key takes none of them');
+});

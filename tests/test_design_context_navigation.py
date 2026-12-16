@@ -767,7 +767,8 @@ def test_the_guard_asks_again_where_only_the_window_took_the_bible_to_its_map_un
     from ouroboros import context_budget, context_fit as fit
 
     design, fitted = _fitting(tmp_path, monkeypatch, authored=True, others=False, required_words=30)
-    monkeypatch.setattr(fit, "_context_route", lambda _task: ({"provider": "claudexor", "model": "fixture"}, {}))
+    monkeypatch.setattr(fit, "_context_route", lambda _task: (
+        {"provider": "claudexor", "model": "claudexor::fixture=model", "model_role": "main", "use_local": False}, {}))
     walked, walk = [], fit._view_projections
     monkeypatch.setattr(fit, "_view_projections", lambda *a, **kw: walked.append(kw["window_tokens"]) or walk(*a, **kw))
 

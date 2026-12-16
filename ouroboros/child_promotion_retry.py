@@ -91,12 +91,14 @@ def _unavailable_basis(parent, child, task_id, result):
     """
     import re
 
+    from ouroboros.observability import call_manifest_directory, call_manifest_path
+
     parent, child = pathlib.Path(parent), pathlib.Path(child)
     promotion = result.get("child_ref_promotion") or {}
     unavailable, pending = promotion.get("unavailable_refs") or [], promotion.get("pending_refs") or []
     if not pending:
         return None
-    watched = {child / "observability" / "calls" / task_id}
+    watched = {call_manifest_directory(child, task_id)}
     for row in pending:
         if not isinstance(row, dict):
             return None
@@ -115,8 +117,12 @@ def _unavailable_basis(parent, child, task_id, result):
             paths = [row.get("path"), *(row.get("watched_paths") or [])]
             if not all(isinstance(path, str) and pathlib.Path(path).is_absolute() for path in paths):
                 return None
+            if row.get("failed_stamp") and (row.get("failed_path") not in paths or
+                    _path_fact(pathlib.Path(row["failed_path"]))[:5] != tuple(row["failed_stamp"])):
+                return None  # The disputed slot was repaired before memoization.
             watched.update(pathlib.Path(path) for path in paths)
-        elif row.get("kind") == "history_retention_deferred" and row.get("reason") == "call_inventory_pending":
+        elif row.get("kind") == "history_retention_deferred" and row.get("reason") in {
+                "call_inventory_pending", "call_inventory_unreadable"}:
             if not any(isinstance(other, dict) and other.get("failure_kind") == "invalid_source" for other in pending):
                 return None  # Pending only behind a remembered deterministic failure.
         else:
@@ -146,7 +152,7 @@ def _unavailable_basis(parent, child, task_id, result):
                 watched.update((root / "observability" / "blobs" / f"{digest}.{kind}.gz",
                                 root / "observability" / "call_containers" / f"{owner}.sqlite"))
         elif ref.get("call_id") and re.fullmatch(r"[A-Za-z0-9_.-]+", str(ref["call_id"])):
-            watched.update(root / "observability" / "calls" / owner / f"{ref['call_id']}.json" for root in (parent, child))
+            watched.update(call_manifest_path(root, owner, ref["call_id"]) for root in (parent, child))
             if re.fullmatch(r"[0-9a-f]{64}", digest):
                 watched.update(pathlib.Path(retention.manifest_version_ref(root, digest)["path"])
                                for root in (parent, child))
@@ -159,9 +165,10 @@ def _unavailable_basis(parent, child, task_id, result):
     # Reuse file observations, never the directory timestamp as proof of its contents.
     try:
         for root in (parent, child):
-            directory = root / "observability" / "calls" / task_id
+            directory = call_manifest_directory(root, task_id)
             watched.add(directory)
-            watched.update(directory.glob("*.json"))
+            if directory.resolve() == call_manifest_directory(root.resolve(), task_id):
+                watched.update(directory.glob("*.json"))
         facts = tuple((str(path), _path_fact(path)) for path in sorted(watched)) + _result_facts(parent, child, task_id)
     except OSError:
         return None
@@ -270,8 +277,8 @@ def _retry_pending_child_ref_promotion(parent: pathlib.Path, child: pathlib.Path
 def retry_pending_child_ref_promotions(parent_drive_root: pathlib.Path, *, stop: Any = None) -> Dict[str, Any]:
     """Retry only newly ledgered pending refs, never the stale child result. A member whose
     deterministic refusal was observed with unchanged inputs is left without reading its result
-    (``child_promotion_retry.RetentionMemo``, durable in the ``child_ref_promotion`` job row: a
-    restart neither forgets nor rewalks it, so a run cut short resumes where it stopped). ``stop()``
+    (``RetentionMemo`` in the ``child_ref_promotion`` job row). Completed work and unchanged refusals
+    survive Stop; an in-flight walk starts afresh and can verify placements already written. ``stop()``
     closes the run, asked before every item and again at each publication's commit: a closed run
     leaves the rest ``deferred``."""
     from ouroboros.obligations import members

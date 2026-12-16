@@ -332,7 +332,7 @@ test('without observers the module is inert, and a write may still ask it to set
     s.run(40);
     assert.deepEqual(s.laid(), [false], 'without an IntersectionObserver no row is known to be far');
     assert.equal(s.observers.changes, null, 'and nothing is observed');
-    assert.doesNotThrow(() => { blind.flush(); blind.destroy(); });
+    assert.doesNotThrow(() => { blind.wake(s.feed.children[0]); blind.flush(); blind.destroy(); });
 });
 
 test('a restyle wakes every row and asks the reading owner to place the passage again', () => {
@@ -368,12 +368,14 @@ test('a row holding a part sized by the window\'s height never sleeps; its neigh
     const s = stand();
     createRowSleep({ feed: s.feed, win: s.win });
     s.show(390);
-    const chart = s.element(), plain = s.element();
-    chart.querySelector = (selector) => (selector.split(',').some((part) => part.trim() === '.widget-chart-canvas') ? {} : null);
+    const chart = s.element(), team = s.element(), plain = s.element();
+    const holding = (part) => (selector) => (selector.split(',').some((each) => each.trim() === part) ? {} : null);
+    chart.querySelector = holding('.widget-chart-canvas');
+    team.querySelector = holding('.task-map-roster:not([hidden]) > .task-map-list');  // an open team list (task_map_roster.js)
     plain.querySelector = () => null;
-    s.added(chart, plain);
+    s.added(chart, team, plain);
     s.run(40);
-    assert.deepEqual(s.laid(), [false, true], 'only the window\'s height changes the chart: a size kept asleep would go stale');
+    assert.deepEqual(s.laid(), [false, false, true], 'only the window\'s height changes the chart and the list: a size kept asleep would go stale');
 });
 
 test('a video sleeps only once its metadata has given it its size', () => {
@@ -407,4 +409,66 @@ test('a row without a box (a deck\'s tucked note) is never marked laid; drawn ag
     s.run(40);
     assert.equal(tucked.hasAttribute('data-laid'), true, 'once it has a box it sleeps');
     sleep.destroy();
+});
+
+test('a selection keeps just its rows awake and releases them when it moves or clears', () => {
+    const s = stand();
+    const [first, middle, last, other] = [s.element(), s.element(), s.element(), s.element()];
+    s.feed.append(first, middle, last, other);
+    first.nextElementSibling = middle;
+    middle.nextElementSibling = last;
+    last.nextElementSibling = other;
+    s.feed.firstElementChild = first;
+    // The room opens with an existing selection that began outside its feed.
+    let change, range = { startContainer: s.element(), endContainer: middle,
+        intersectsNode: node => [s.feed, first, middle].includes(node) };
+    s.doc.addEventListener = (name, fn) => { if (name === 'selectionchange') change = fn; };
+    s.doc.removeEventListener = (name, fn) => { if (name === 'selectionchange' && fn === change) change = null; };
+    s.doc.getSelection = () => ({ isCollapsed: !range, rangeCount: range ? 1 : 0, getRangeAt: () => range });
+    const sleep = createRowSleep({ feed: s.feed, win: s.win });
+    s.show(400);
+    s.run(4);
+    assert.deepEqual(s.laid(), [false, false, true, true]);
+    range = null;
+    change();
+    s.run(3);
+    assert.deepEqual(s.laid(), [true, true, true, true]);
+    range = { startContainer: first, endContainer: last, intersectsNode: node => node !== other };
+    change?.();
+    assert.deepEqual(s.laid(), [false, false, false, true]);
+    s.changed(middle);
+    s.run(35);
+    assert.deepEqual(s.laid(), [false, false, false, true]);
+    range = { startContainer: other, endContainer: other, intersectsNode: node => node === other || node === s.feed };
+    change();
+    s.run(3);
+    assert.deepEqual(s.laid(), [true, true, true, false]);
+    range = null;
+    change();
+    s.run(3);
+    assert.deepEqual(s.laid(), [true, true, true, true]);
+    sleep.destroy();
+    assert.equal(change, null);
+});
+
+test('a caret read wakes its own row, which can sleep again even without another intersection report', () => {
+    const s = stand();
+    const row = s.element(), line = s.element();
+    row.append(line);
+    s.feed.append(row);
+    const sleep = createRowSleep({ feed: s.feed, win: s.win });
+    s.show(390);
+    s.run(4);
+    const other = stand(), elsewhere = createRowSleep({ feed: other.feed, win: other.win });
+    elsewhere.wake(line);
+    assert.deepEqual(s.laid(), [true], 'another feed cannot wake this row');
+    elsewhere.destroy();
+    sleep.wake(line);
+    assert.deepEqual(s.laid(), [false]);
+    s.run(3);
+    assert.deepEqual(s.laid(), [true], 'the jump went past this row before the observer saw it near');
+    sleep.destroy();
+    sleep.wake(line);
+    assert.deepEqual(s.laid(), [true], 'an owner that left cannot change the row');
+    assert.equal(s.frames.length, 0);
 });

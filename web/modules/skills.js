@@ -13,7 +13,7 @@ import { apiClient, apiFetch, readStateJson, skillSourcesApi, withinRequestLifet
 import {
     continuableReview, fillFindingsOnOpen, foldInstalledPurposes, installedSkillCardElement, installedSkillModel, installedSkillRowKey, installedSourceLabel, isMadeHere,
     observePurposeFolds, paintPageModuleCases, patchInstalledSkillEnrichment, renderInstalledSkillCard, skillReviewRequestKey,
-    renderRequirementNotice, revealPublishReason,
+    paintRequirementNotice, revealPublishReason,
 } from './skill_card_renderer.js';
 import { createSkillBrowse, installedHere, offeredUpdate } from './skill_browse.js';
 import { createSkillSources, unconfirmedHubRows } from './skill_sources_view.js';
@@ -666,9 +666,7 @@ export function initSkills(ctx = {}) {
             }
         }
         emptyEl.hidden = skills.length > 0;
-        const notice = renderRequirementNotice(snapshot.deployment);  // a missing required package has no card
-        if (requirementsEl.innerHTML !== notice) requirementsEl.innerHTML = notice;
-        requirementsEl.hidden = !notice;
+        paintRequirementNotice(requirementsEl, snapshot.deployment);  // a missing required package has no card
         paintChrome();
         applyInstalledFilter();
         if (replacementFocus && !replacementFocus.hidden) {

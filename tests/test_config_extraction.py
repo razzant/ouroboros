@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import pathlib
 
+import pytest
+
 from ouroboros import (
     config,
     model_slots,
@@ -51,6 +53,8 @@ _ADDED_OWNERS = {
     "_owner_rules": safety_config,
     # The Supervisor's model with its lane, one reader for a document and a live send.
     "safety_route": model_slots,
+    "MODEL_ROLE_OPTION_KEYS": model_slots,
+    "_whole_tier_map": model_slots,
     "WORKER_READY_CEILING_SEC": runtime_limits,
     # A spawned direct-Restart successor's bounded wait for its exiting parent's data-root admission.
     "SERVER_ADMISSION_WAIT_SEC": runtime_limits,
@@ -68,6 +72,7 @@ _ADDED_OWNERS = {
     "USAGE_DISPLAY_LOCK_TIMEOUT_SEC": runtime_limits,
     # The kill-and-reap bound of one captured local Git read (vcs_read history and identity).
     "GIT_READ_CAPTURE_TIMEOUT_SEC": runtime_limits,
+    "VERIFICATION_CMP_TIMEOUT_SEC": runtime_limits,
     "IMMEDIATE_SETTINGS": settings_scales,
     "RESTART_REQUIRED_SETTINGS": settings_scales,
     # When a saved choice is consumed (the Settings row's timing): one label over the sets above, the route
@@ -132,6 +137,11 @@ _ADDED_OWNERS = {
     # apart (config read and persist seams, the GitHub origin endpoint).
     "GITHUB_LOCAL_REVISION": settings_defaults,
     "legacy_github_blank": settings_defaults,
+    # A saved clear can override launch input unlike a legacy whole-form blank.
+    "EXPLICIT_BLANKS_KEY": settings_defaults,
+    "EXPLICIT_BLANK_KEYS": settings_defaults,
+    "explicit_blank_choices": settings_defaults,
+    "store_explicit_blanks": settings_defaults,
     "get_finalization_grace_sec": runtime_limits,
     "CHILD_RESUME_CONFIRM_WAIT_SEC": runtime_limits,
     "PROMOTE_CONFIRM_WAIT_SEC": runtime_limits,
@@ -170,12 +180,17 @@ _ADDED_OWNERS = {
     "_same_physical_route": model_slots,
     "_authored_role_option_with_owner": model_slots,
     "_effective_slot_view": model_slots,
+    "_fill_retired_processing": model_slots,
+    "retained_processing_pair": model_slots,
+    "chat_takes_retired_processing": model_slots,
     "migrate_retired_processing_preference": model_slots,
+    "fill_retained_processing": model_slots,
     "apply_retired_processing_for_env_slots": model_slots,
     "carry_env_slot_processing_migration": model_slots,
     "_legacy_env_processing_preference": model_slots,
     "normalize_model_role_options": model_slots,
     "model_role_option": model_slots,
+    "model_role_option_with_owner": model_slots,
     # A role's pin and window are its configured route's engine's own (the Remote switch places routes elsewhere).
     "_authored_role_option": model_slots,
     "_configured_engine": model_slots,
@@ -185,8 +200,15 @@ _ADDED_OWNERS = {
     "acting_model_role": model_slots,
     "task_model_binding": model_slots,
     "route_binding": model_slots,
+    "send_binding_options": model_slots,
+    "SafetySlotWatch": model_slots,
+    "SAFETY_SLOT_WATCH": model_slots,
+    "safety_slot_watch": model_slots,
+    "apply_wait_rebind": model_slots,
     "apply_model_role_override": model_slots,
     "_persisted_role": model_slots,
+    "model_role_local_key": model_slots,
+    "saved_model_role_binding": model_slots,
     "model_role_setting_keys": model_slots,
     # A model as shown, and as a place without a local box saves it.
     "local_lane_label": model_slots,
@@ -212,6 +234,9 @@ _ADDED_OWNERS = {
     "get_consciousness_max_tasks": runtime_limits,
     "get_bg_wakeup_min_sec": runtime_limits,
     "get_bg_wakeup_max_sec": runtime_limits,
+    # The host-only free-space floor of a helper's local input copies, with its environment key.
+    "HELPER_INPUT_RESERVE_KEY": runtime_limits,
+    "helper_input_reserve_bytes": runtime_limits,
     # Governance tiers: the share of a reviewer's usable window tier-2 documents may take inline.
     "REVIEW_GOVERNANCE_INLINE_SHARE": runtime_limits,
     # The pooled worker's short acceptance-fence ack wait (one wait, one re-send, then a typed unknown).
@@ -480,3 +505,21 @@ def test_settings_extraction_owner_inventory_is_exact():
             seen[name] = module.__name__
             assert owners.get(name) is module, f"{module.__name__} owns an unmapped name: {name}"
     assert set(seen) == set(owners)
+
+
+@pytest.mark.parametrize("value", [None, "0", " 0 "])
+def test_the_helper_input_reserve_is_off_only_when_unset_or_zero(monkeypatch, value):
+    monkeypatch.delenv(runtime_limits.HELPER_INPUT_RESERVE_KEY, raising=False)
+    if value is not None:
+        monkeypatch.setenv(runtime_limits.HELPER_INPUT_RESERVE_KEY, value)
+    assert runtime_limits.helper_input_reserve_bytes() == 0
+
+
+@pytest.mark.parametrize("value", ["", " ", "\t\n ", "-1", "1MB", "1.5"])
+def test_a_blank_or_malformed_helper_input_reserve_is_refused_by_name_and_never_echoed(monkeypatch, value):
+    """A supplied blank would otherwise turn a chosen floor off without a word."""
+    monkeypatch.setenv(runtime_limits.HELPER_INPUT_RESERVE_KEY, value)
+    with pytest.raises(ValueError, match=runtime_limits.HELPER_INPUT_RESERVE_KEY) as caught:
+        runtime_limits.helper_input_reserve_bytes()
+    if value.strip():
+        assert value not in str(caught.value)

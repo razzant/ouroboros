@@ -1,113 +1,71 @@
 /**
- * The subagent map (docs/DESIGN.md §5 "The subagent map"): the owner's chosen design 6.2 "Loupe+" drawn inside a root
- * work's card over its real helper cards. Who delegated to whom stands on the map (task_map_layout.js places it); the
- * member the reader picks is read under it in its own card, the one record with its Details, Reviews, Reply and controls.
+ * The subagent map (docs/DESIGN.md §5 "The subagent map"): the A2 fork, drawn in a
+ * root work's card over its real helper cards. Beside the root's words, which flow around it (under its foot on a
+ * narrow card), its team forks from the team's centre token in thin curves to at most four named rows; the member the
+ * reader picks is read under the card in its own card, the one record with its Details, Reviews, Reply and controls,
+ * while the root and its controls stay.
+ * A lead picked heads its own fork, a leaf is read among its siblings, and Back, Root and its parent lead up again. The
+ * team's door, `Team N` first among the root's commands, opens its list in place of the fork at the card's whole width
+ * (task_map_roster.js); the way back keeps the list's field, scroll and keyboard.
  *
- * The map owns places and drawing only; what a token says is read from the member's own record (task_map_facts.js). Every
- * card stays in the DOM where chat.js keeps it, so counting, hydration and completion read every member whatever is in
- * view. A member card's place (`data-map-place`): `plate` the selected one, read under the map; `path` its ancestors
- * below the root, which give their place to it (style.css); `off` everyone else. The map draws what fits; the read
- * team's list (its "Team" capsule, its "+N", a finger on a row of beads) names every member, its foot jumping to the
- * last one and back, and the trunk's tokens lead back up.
+ * The map owns places and drawing only: what a token says is read from the member's own record (task_map_facts.js),
+ * which members stand and how a curve runs from the pure parts (task_map_layout.js). Every card stays in the DOM where
+ * chat.js keeps it, so counting, hydration and completion read every member whatever is in view. A member card's place
+ * (`data-map-place`): `plate` the selected one; `path` its ancestors below the root, which give their place to it
+ * (style.css); `off` everyone else.
  *
- * A press on a member's token picks it and offers nothing else: the row menu and the swipe to Reply (chat_row_menu.js
- * `MAP_PICK`) never take it for its root's card, and its own card under the map is its door. A pick is the reader's own
- * move: the reading owner keeps the map where it was pressed, even at the live edge (`claim`), until ↓ follows again.
+ * A press on a member picks it and offers nothing else: the row menu and the swipe to Reply (chat_row_menu.js
+ * `MAP_PICK`) take neither it nor the way back for its root's card. A pick is the reader's own move: the reading owner
+ * keeps the map where it was pressed, even at the live edge (`claim`), until ↓ follows again.
  *
- * Motion answers a gesture only: a pick, the team's capsule, "+N", a quote or a search row landing on a member. The map's
- * height lands at once inside the reading owner's write (`write`, the one scroll owner) while its tokens glide by position
- * and opacity on --ease-sheet. A background change rewrites in place. Once the reader has picked on the map, or
- * while it lies above what they read, a new member takes a free cell of its group, adds to its "+N" or marks its
- * nearest drawn ancestor, never growing the map above them; on the untouched overview in view it lays the map out again
- * without motion. A fully settled tree whose root is closed waits behind its team capsule; the reader's own opening
- * holds until their next gesture.
+ * Motion answers a gesture only: a member's token travels to where it stands next and a fork's newcomers enter beside
+ * their curves, by position, opacity and a small scale on --ease-sheet (element animations, never a style write); a
+ * height lands at once inside the reading owner's write (`write`). A background change rewrites in place: the fork keeps
+ * the team it draws and its rows their places while their reader can see them, and states change on them. A settled
+ * tree whose root is closed waits behind its Team door; the reader's own opening holds until their next gesture.
  */
-import { CELL, LOUPE, caption, captionTeam, mapTree, layoutMap, wirePath, tracePath, threadPath } from './task_map_layout.js';
-import { factsOf, memberLine, teamCounts, tokenHtml } from './task_map_facts.js';
+import { front, frontChanged, forkPath, mapTree, teamOwner } from './task_map_layout.js';
+import { factsOf, memberLine, metaHtml, stateOf, teamCounts, tokenHtml } from './task_map_facts.js';
+import { createRoster } from './task_map_roster.js';
+import { ensureLiveActionsEl } from './chat_activity.js';
+import { afterHold, holdPress, repaintMappedLine } from './task_phase_chip.js';
+import { paintConvertDoor } from './work_portal.js';
 import { paintStatusMark, statusMarkHtml } from './status_mark.js';
 import { hydrateOpenSettledChild } from './settled_card.js';
 import { keepSelection, restoreSelection } from './chat_render_batch.js';
-import { bindScrollFade } from './scroll_fade.js';
-import { bindMenu } from './ui_interactions.js';
 import { measure } from './layout_batch.js';
 import { motionMs, reducedMotion } from './motion.js';
+import { restoreFocusWithoutReveal } from './scroll_fade.js';
+import { renderBackControl } from './page_header.js';
+import { SHELL_ICONS } from './page_icons.js';
 import { fmt, tr } from './i18n.js';
 import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
 
-const SVGNS = 'http://www.w3.org/2000/svg';
-const THREAD_AT = 0.6;   // the thread grows back once the picked token is that far on its way
 const WATCHED = ['data-finished', 'data-expanded', 'data-subagent', 'data-subagent-role', 'data-phase', 'data-shape', 'data-hue', 'hidden',
-    'aria-label'];   // a chip's accessible words (task_phase_chip.js): the owner's move is said there
+    'aria-label',   // a chip's accessible words (task_phase_chip.js): the owner's move is said there
+    'aria-expanded'];   // a popup's trigger: its popup closing lets go of the card (pressed)
 // The parts of a card a token says: its chip, its name, its line and its model's own row (card_model.js).
 const SAID = '.chat-live-phase, .chat-live-title, .chat-live-meta, .chat-live-model';
+const ENTER = 260, STAGGER = 14;   // a fork's newcomer enters beside its curve, one after another (the owner's A2)
 // A host without frames or observers (a test's DOM) still renders and closes the chat; the map then simply holds still.
 const cancelFrame = (id) => { if (id && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id); };
-// The width the map lays out in, and the one its resize watch compares: its own box, untransformed, to the whole pixel
-// below (never past its room). One reader for both, so a change of the map's own height is never taken for a new width.
-const widthOf = (el) => Math.max(0, Math.floor(parseFloat(el ? getComputedStyle(el).width : '') || 0));
-// Whether the drawn map lies wholly above what its reader sees in the scroller it is read in (the nearest ancestor that
-// scrolls): a newcomer then must not change its height (DESIGN §5).
+// The scroller the map is read in (the nearest ancestor that scrolls).
 function scrollerOf(el) {
     for (let p = el?.parentElement; p; p = p.parentElement) {
         if (/^(auto|scroll)$/.test(getComputedStyle(p).overflowY)) return p;
     }
     return null;
 }
-
 // The one sheet curve and its durations are the stylesheet's (--ease-sheet, --motion-open, --motion-fade; motion.js):
-// script keeps their values only for a page whose stylesheet does not answer.
-const SHEET = 'cubic-bezier(0.32, 0.72, 0, 1)';
-/** A CSS cubic-bezier as a function of a motion's time fraction: Newton's steps find the curve's parameter for that
- *  x, bisection where they stall. */
-export function bezierEase(spec = SHEET) {
-    const v = (/cubic-bezier\(([^)]*)\)/.exec(String(spec))?.[1] || '').split(',').map(Number);
-    const [x1, y1, x2, y2] = v.length === 4 && v.every(Number.isFinite) ? v : [0.32, 0.72, 0, 1];
-    const cx = 3 * x1, bx = 3 * (x2 - x1) - cx, ax = 1 - cx - bx, cy = 3 * y1, by = 3 * (y2 - y1) - cy, ay = 1 - cy - by;
-    const X = (t) => ((ax * t + bx) * t + cx) * t, Y = (t) => ((ay * t + by) * t + cy) * t, dX = (t) => (3 * ax * t + 2 * bx) * t + cx;
-    return (x) => {
-        if (x <= 0) return 0;
-        if (x >= 1) return 1;
-        let t = x;
-        for (let i = 0; i < 8; i += 1) {
-            const e = X(t) - x, d = dX(t);
-            if (Math.abs(e) < 1e-6) return Y(t);
-            if (Math.abs(d) < 1e-6) break;
-            t -= e / d;
-        }
-        let lo = 0, hi = 1;
-        for (let i = 0; i < 40; i += 1) { t = (lo + hi) / 2; if (X(t) < x) lo = t; else hi = t; }
-        return Y((lo + hi) / 2);
-    };
-}
-let sheetSpec = '', sheetEase = null;
-function sheetTiming() {
+// script keeps the curve only for a page whose stylesheet does not answer.
+function sheet() {
     let spec = '';
     try { spec = getComputedStyle(document.documentElement).getPropertyValue('--ease-sheet').trim(); } catch { spec = ''; }
-    spec = spec || SHEET;
-    if (spec !== sheetSpec || !sheetEase) { sheetSpec = spec; sheetEase = bezierEase(spec); }
-    return { ease: sheetEase, spec, open: motionMs('--motion-open') || 340, fade: motionMs('--motion-fade') || 180 };
+    return { spec: spec || 'cubic-bezier(0.32, 0.72, 0, 1)', open: motionMs('--motion-open') || 340, fade: motionMs('--motion-fade') || 180 };
 }
-
-// A 12px caption's width in the map's own face (canvas text: no layout read).
-let pen = null;
-const widths = new Map();
-function measurer(family) {
-    return (text, weight) => {
-        const key = `${weight}|${family}|${text}`;
-        let w = widths.get(key);
-        if (w != null) return w;
-        try {
-            pen = pen || document.createElement('canvas').getContext('2d');
-            pen.font = `${weight} 12px ${family}`;
-            w = pen.measureText(String(text)).width;
-        } catch { w = String(text).length * 7; }
-        if (widths.size > 4000) widths.clear();
-        widths.set(key, w);
-        return w;
-    };
-}
-
 const focusOn = (el) => { try { el?.focus?.({ preventScroll: true }); } catch { /* focus is a courtesy */ } };
+// A roster landing restores its own scroll. Don't reveal the focused row a second time through scroll_fade.
+const focusLanding = (I, el) => (I.view === 'team' ? restoreFocusWithoutReveal : focusOn)(el);
 // Where the reader is: the keyboard, else the words they selected (a pointer's selection leaves the keyboard on the page).
 function readerAt() {
     const a = document.activeElement;
@@ -115,17 +73,28 @@ function readerAt() {
     const s = document.getSelection?.(), n = s && !s.isCollapsed ? s.focusNode : null;
     return n?.nodeType === 1 ? n : n?.parentElement || null;
 }
+const wordsAt = () => {
+    const s = document.getSelection?.();
+    return s && !s.isCollapsed && s.rangeCount ? [s.anchorNode, s.anchorOffset, s.focusNode, s.focusOffset] : null;
+};
+const say = (el, attr, text) => { if (el.getAttribute(attr) !== text) el.setAttribute(attr, text); };
+const put = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+const setHidden = (el, hidden) => { if (el.hidden !== hidden) el.hidden = hidden; };
+const nameOf = (T, n) => (n === T.root ? n.title || n.name : n.name);
+// What a map standing beside its root's words or going changes on the root's face: its telemetry line (its record's
+// writer), its chip's line (task_phase_chip.js) and its Turn into project door (work_portal.js).
+const faceOf = (root) => { root.paintMeta?.(); repaintMappedLine(root); paintConvertDoor(root); };
 
 /**
  * One chat instance's maps. `records` are its live card records; `write(fn, options)` its reading owner's write and
  * `claim()` its way to take the reading place for the reader's own move; `hydrate` the settled card reader a member shown
  * again may need (settled_card.js); `surface(node)` what else a navigation landing on `node` opens (a tucked deck);
  * `disclose(record)` the reader's own opening of a folded card (a member a landing lies inside, or the successor whose
- * history holds an earlier episode's team);
- * `agentModel(record)` the model its card's line reads.
+ * history holds an earlier episode's team); `agentModel(record)` the model its card's line reads; `feed` its own feed,
+ * where a press on a card is taken.
  */
 export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}, hydrate = () => {}, surface: deck = () => null,
-    disclose = () => {}, agentModel = (r) => r?.agentModel || '' }) {
+    disclose = () => {}, agentModel = (r) => r?.agentModel || '', feed = null }) {
     const instances = new Map();   // root container → its map
     const waiting = new Map();     // a released map's pick by its root's id, until a map takes that card in (release)
     let destroyed = false, picks = 0;   // picks: the order of the reader's picks, so a map taken in keeps the newest
@@ -154,48 +123,52 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         if (I.el) return;
         const el = document.createElement('div');
         el.className = 'task-map';
-        el.innerHTML = '<div class="task-map-counts"><span class="task-map-lead"></span><span class="task-map-groups scroll-fade-x" aria-hidden="true"></span>'
-            + '<button type="button" class="btn btn-default btn-sm task-map-door" aria-haspopup="menu" aria-expanded="false" hidden>'
-            + `<span>${escapeHtmlText(tr('task.map.team', 'Team'))}</span><span class="ui-caret" aria-hidden="true"></span></button></div>`
-            + `<div class="task-map-canvas" role="group" aria-label="${escapeHtmlAttr(tr('task.map.label', 'Subagent map'))}" hidden>`
-            + '<svg class="task-map-wires" aria-hidden="true" focusable="false"><g class="task-map-links"></g>'
-            + '<path class="task-map-trace" pathLength="1"></path><path class="task-map-thread" pathLength="1"></path>'
-            + '<circle class="task-map-knot" r="3.5"></circle></svg><div class="task-map-els"></div><span class="task-map-tag" hidden></span></div>';
+        el.dataset.mapFor = I.rootId;
+        el.innerHTML = '<div class="task-map-bar" hidden></div><div class="task-map-page">'
+            + `<div class="task-map-head" hidden>${renderBackControl({ attrs: 'data-back data-kind="back"' })}`
+            + '<button type="button" class="btn btn-ghost btn-sm task-map-up" data-root data-kind="nav" hidden></button>'
+            + `<button type="button" class="btn btn-ghost btn-sm task-map-up" data-parent data-kind="nav" hidden>${SHELL_ICONS.chevron}<span></span></button></div>`
+            + '<p class="task-map-lead" hidden></p><div class="task-map-fork" role="group">'
+            + '<svg class="task-map-wires" aria-hidden="true" focusable="false"></svg>'
+            + '<button type="button" class="task-map-hub"></button><div class="task-map-rows"></div></div></div>';
         const q = (s) => el.querySelector(s);
-        Object.assign(I, { el, lead: q('.task-map-lead'), groups: q('.task-map-groups'), door: q('.task-map-door'), canvas: q('.task-map-canvas'), links: q('.task-map-links'),
-            trace: q('.task-map-trace'), thread: q('.task-map-thread'), knot: q('.task-map-knot'), layer: q('.task-map-els'), tag: q('.task-map-tag'),
-            measure: measurer(getComputedStyle(I.box).fontFamily || 'system-ui'), countsHtml: '', leadHtml: '' });
-        I.box.prepend(el);
-        I.box.dataset.map = '1';
-        I.unfade = bindScrollFade(I.groups, { axis: 'x' });
+        const roster = createRoster({ act: (kind, value, from) => onRoster(I, kind, value, from), reveal: (row) => bringUp(I, row) });
+        el.append(roster.el);
+        Object.assign(I, { el, bar: q('.task-map-bar'), page: q('.task-map-page'), head: q('.task-map-head'), back: q('.task-map-head > [data-back]'),
+            up: q('[data-root]'), parent: q('[data-parent]'), lead: q('.task-map-lead'), fork: q('.task-map-fork'), wires: q('.task-map-wires'),
+            hub: q('.task-map-hub'), rows: q('.task-map-rows'), roster, rowEls: new Map(), lit: '' });
         el.addEventListener('click', (e) => onClick(I, e));
         el.addEventListener('keydown', (e) => onKeys(I, e));
-        I.layer.addEventListener('pointermove', (e) => { const h = e.target.closest?.('.task-map-hit'); if (h) showTag(I, nearBead(I, h, e)); else if (I.hoverId) hideTag(I); });
-        I.layer.addEventListener('pointerdown', (e) => { I.touch = e.pointerType === 'touch'; });
-        I.layer.addEventListener('pointerleave', () => hideTag(I));
+        // A pointer over a row (not a finger) and the keyboard on one light its curve, as the pressed row's is lit.
+        el.addEventListener('pointerover', (e) => { if (e.pointerType !== 'touch') light(I, e.target.closest?.('.task-map-row')?.dataset.member); });
+        el.addEventListener('pointerleave', () => light(I, I.rows.contains(document.activeElement) ? document.activeElement.dataset.member : ''));
+        el.addEventListener('focusin', (e) => light(I, e.target.closest?.('.task-map-row')?.dataset.member));
+        el.addEventListener('focusout', (e) => { if (!I.rows.contains(e.relatedTarget)) light(I, ''); });
         if (globalThis.ResizeObserver) {
-            // A width that changes in flight (a classic scrollbar's lane, chat.js --chat-feed-lane, catching up with
-            // the feed's new height) is read again where the motion lands, never cutting it.
-            I.ro = new ResizeObserver(() => { if (I.motion) I.resized = true; else resized(I); });
-            I.ro.observe(el);
+            // The curves follow the fork's own size (a card that grows, a wrap of a row's words); a motion draws its own. A
+            // card that crossed the width where its words flow around the fork takes the map's other seat on its next frame,
+            // words or a fork whose heights cross where the band stands beside it its other form: a write inside this
+            // delivery would resize what other observers watch, and a held press holds it (schedule).
+            I.ro = new ResizeObserver((seen) => {
+                const root = records.get(I.rootId), flows = flowing(I, root);
+                if (flows !== I.beside || (flows && banded(I, root) !== I.band)) { I.beside = flows; schedule(I, 'live'); }
+                else if (!I.flying && seen.some((e) => e.target === I.fork)) drawWires(I, wiresOf(I));
+            });
+            for (const part of [I.fork, I.observed?.summaryButtonEl]) if (part) I.ro.observe(part);
         }
     }
 
-    // A map whose last paint found no room (a closed disclosure, a hidden page) or no longer shows its selection lays
-    // itself out again once it has its width.
-    function resized(I) {
-        I.resized = false;
-        if (I.el && !I.canvas.hidden && (Math.max(200, widthOf(I.el)) !== I.W || I.G?.sel !== I.sel)) schedule(I, 'still');
-    }
-
-    function unmount(I) {
-        I.list?.binding?.close({ reason: 'gone' });
+    function unmount(I, root = records.get(I.rootId)) {
         stopMotion(I);
         I.ro?.disconnect(); I.ro = null;
-        I.unfade?.(); I.unfade = null;
+        if (root?.root) delete root.root.dataset.band;
+        I.roster?.dispose();
         I.el?.remove();
-        I.el = null; I.G = null; I.els = new Map(); I.wires = new Map(); I.extra = []; I.pips = new Map(); I.arrived = new Map();
+        I.team?.remove();
+        // What the gone nodes held goes with them: a map mounted again draws its list and curves anew.
+        Object.assign(I, { el: null, team: null, rowEls: new Map(), held: null, listed: '', wiresHtml: '', band: false });
         delete I.box.dataset.map;
+        if (root?.root?.dataset.taskMap) { delete root.root.dataset.taskMap; faceOf(root); }
     }
 
     function unplace(I, card) {
@@ -205,11 +178,19 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         delete card.dataset.mapPlace;
     }
     function adopt(J, held) {
-        const took = held.pickedAt > (J.pickedAt || 0) && records.has(held.sel);
-        if (took) Object.assign(J, { sel: held.sel, mode: 'open', pickedAt: held.pickedAt });
+        if (!(held.pickedAt > J.pickedAt) || !records.has(held.sel)) return false;
+        Object.assign(J, { sel: held.sel, view: 'fork', trail: [], mode: 'open', pickedAt: held.pickedAt });
+        if (held.fork) Object.assign(J, { forkOf: held.fork.owner, held: held.fork });
+        // The Team list its reader had open goes on there with its words, its place and the control the keyboard was on: a
+        // lead's own team as that team, the whole tree as the whole tree that holds it now, every row it found still there.
+        const list = held.list;
+        if (list) Object.assign(J, { view: 'team', owner: list.whole ? J.rootId : list.owner, whole: list.whole, query: list.query,
+            at: list.at, listed: '' });
         if (held.focus) J.focusTo = held.focus;
-        return took || Boolean(held.focus);
+        return true;
     }
+    // A map's open Team list as its reader left it: its owner's team, or every member under its root.
+    const listOf = (I) => (I.view === 'team' && I.el ? { owner: I.owner, whole: I.whole, ...I.roster.state() } : null);
     const holderOf = (box) => {
         for (let b = box?.parentElement?.closest('.chat-subagents'); b; b = b.parentElement?.closest('.chat-subagents')) {
             const J = instances.get(b);
@@ -220,17 +201,19 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
 
     // A map ends with its root: gone, a portal, or a card a late parent took in. The map that took it in then reads the
     // member its reader picked here, if no later pick of theirs speaks there, and places it before this one lets go; a
-    // parent's card that stands nowhere yet hands it to the map that takes that card in. `focus`: the member whose token
-    // had the keyboard, which its token there takes; `held`, what the reader holds there instead (moved).
+    // parent's card that stands nowhere yet hands it to the map that takes that card in. `held` carries the reader's
+    // place (moved), including the key of the control that had the keyboard in the moving map. That map paints at once,
+    // a hold or not (it holds helpers' paint alone), so the focus and words its reader held in the moving cards stand
+    // again in their places (moved).
     const takeIn = (J, held) => { if (adopt(J, held)) write(() => render(J, { kind: 'live' })); };
-    function release(I, focus = '', held = { sel: I.sel, pickedAt: I.pickedAt, focus }) {
+    function release(I, held = { sel: I.sel, pickedAt: I.pickedAt }) {
         if (I.disposed) return;
         I.disposed = true;
         cancelFrame(I.tick);
         I.mo?.disconnect();
         const J = destroyed ? null : holderOf(I.box);
         if (J) takeIn(J, held);
-        else if (!destroyed && (held.pickedAt || focus) && I.box.closest('.chat-live-card.subagent')) {
+        else if (!destroyed && held.pickedAt && I.box.closest('.chat-live-card.subagent')) {
             waiting.set(I.rootId, held);
         }
         unmount(I);
@@ -240,21 +223,28 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
 
     function relevant(I, m) {
         const t = m.target, el = t.nodeType === 1 ? t : t.parentElement;
-        if (!el || (I.el && I.el.contains(el))) return false;
+        if (!el || (I.el && I.el.contains(el)) || (I.team && I.team.contains(el))) return false;
+        // A paint a hold keeps asks again at every change here: its popup may have gone with the control it opened from.
+        if (owed.has(I)) return true;
+        // Another command taking the first place in the row (Turn into project) gives it back to the team's door.
+        if (m.type === 'childList' && el.classList?.contains('chat-live-actions')) return el === I.team?.parentElement && el.firstElementChild !== I.team;
         if (m.type === 'childList') return Boolean(el.classList?.contains('chat-subagents') || el.closest?.(SAID));
         if (m.type === 'characterData') return Boolean(el.closest?.(SAID));
+        if (m.attributeName === 'aria-expanded') return el.hasAttribute('aria-haspopup') && opener(I, el);
         return Boolean(el.classList?.contains('chat-live-card') || el.closest?.('.chat-live-phase'));
     }
 
     function observe(I, root) {
         I.mo?.disconnect();
+        if (I.observed?.summaryButtonEl) I.ro?.unobserve(I.observed.summaryButtonEl);
         I.observed = root;
+        if (root?.summaryButtonEl) I.ro?.observe(root.summaryButtonEl);
         if (typeof MutationObserver !== 'function') return;
         I.mo = new MutationObserver((list) => { if (list.some((m) => relevant(I, m))) schedule(I, 'live'); });
         I.mo.observe(I.box, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: WATCHED });
-        if (root?.root) I.mo.observe(root.root, { attributes: true, attributeFilter: ['data-finished', 'data-expanded', 'data-subagent', 'data-portal'] });
-        // Its chip, its name and its foot, where its line and its model fact stand (card_model.js): the token follows
-        // a model that changes alone.
+        if (root?.root) I.mo.observe(root.root, { attributes: true, attributeFilter: ['data-finished', 'data-expanded', 'data-subagent', 'data-portal', 'hidden'] });
+        // Its chip, its name and its foot, where its line, its model fact and its commands stand (card_model.js): the
+        // centre token follows a model that changes alone, the team's door its row.
         for (const part of [root?.phaseEl, root?.footEl, root?.titleEl]) {
             if (part) I.mo.observe(part, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: WATCHED });
         }
@@ -264,8 +254,8 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         const box = record.subagentsEl;
         let I = instances.get(box);
         if (!I) {
-            I = { box, rootId: record.groupId, sel: record.groupId, mode: 'auto', pickedAt: 0, W: 0, els: new Map(), wires: new Map(), G: null, el: null,
-                placed: new Set(), parents: new Map(), arrived: new Map(), pips: new Map(), extra: [], tick: 0, frame: 0, guard: 0, want: null };
+            I = { box, rootId: record.groupId, sel: record.groupId, view: 'fork', whole: false, owner: '', query: '', at: 0, trail: [],
+                mode: 'auto', pickedAt: 0, held: null, el: null, placed: new Set(), tick: 0, want: null, beside: false };
             instances.set(box, I);
         }
         if (I.observed !== record) observe(I, record);
@@ -278,700 +268,614 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
 
     function schedule(I, kind) {
         if (I.disposed || destroyed) return;
-        I.want = I.want === 'still' || kind === 'still' ? 'still' : 'live';
+        I.want = kind;
         if (I.tick) return;
+        if (holds(I)) { owed.add(I); return; }
         I.tick = requestAnimationFrame(() => {
             I.tick = 0;
-            const kind2 = I.want;
-            I.want = null;
-            if (!I.disposed && !destroyed) write(() => render(I, { kind: kind2 }));
+            if (holds(I)) owed.add(I); else paint(I);   // held, its press's end paints it (letGo)
         });
     }
+    const paint = (I) => {
+        if (owed.delete(I)) afterHold();   // however its hold ended: what the cards kept first, as at a press's end (letGo)
+        const how = I.want;
+        I.want = null;
+        if (how && !I.disposed && !destroyed) write(() => render(I, { kind: how }));
+    };
+
+    // A card its reader holds holds its helpers' paint on its map (a late parent's take-in paints at once: takeIn), its
+    // root's line keeps its form, and the root and its members their opened notes' height (task_phase_chip.js): a fork or
+    // a line that grows moves the band under the words that flow around the fork (style.css), and notes a first child
+    // shortens move a card kept at the feed's end, so a control would leave its pointer, or a popup its control. It is
+    // held while a physical press stands on one of its controls (its Team, Stop…, Model, a member's own, the map's own),
+    // and while a popup opened from one is open, as its trigger says (aria-expanded, however it closes: a choice, Escape,
+    // a deliberate scroll or resize). A map that ended (its root gone, a portal) is never held: its paint releases it.
+    // A press is taken in this chat's own feed, before any map exists (the first helper's), and holds to its click's
+    // capture: a tap's click (a finger's, a pen's) is hit-tested after its release, so the paint comes at once before the
+    // click opens what the control opens where it then stands, a followed end kept in that write (the feed's press let go
+    // on its release, chat_reading_position.js). It also ends with no click: a release none follows (a mouse's in its own
+    // task, a tap's within a tap's time, whatever a pen hovering then does), a cancel, a drag or a context menu taking it
+    // over (WebKit then sends no release; a context menu's pointer is no pointer's), the pointer off the control while it
+    // presses, another press, the window's blur or the room left. A press on the map's own control lets go after its click,
+    // whose target a paint of the map would take from under it (its centre's token redrawn). Its listeners stand only
+    // while it does; the map's observer sees a popup close, or its control withdrawn with it (relevant).
+    let press = null;   // { at: the control pressed, id: its pointer, top: its work card, timer }
+    const owed = new Set();   // the maps whose paint a hold kept, wherever its control has gone since
+    const OPEN = '[aria-haspopup][aria-expanded="true"]';
+    // A popup's own controls: its root's commands (its foot) and its members' (its box), never other furniture of the card.
+    const opener = (I, el) => Boolean(records.get(I.rootId)?.footEl?.contains(el) || I.box.contains(el));
+    const pressed = (I) => (Boolean(press) && holder(I).contains(press.at))
+        || [records.get(I.rootId)?.footEl, I.box].some((part) => part?.querySelector(OPEN));
+    const holds = (I) => !ended(I) && pressed(I);
+    const ENDS = ['pointerdown', 'pointermove', 'pointercancel', 'contextmenu', 'dragstart', 'blur', 'click'];
+    const listen = (on) => {
+        const how = on ? 'addEventListener' : 'removeEventListener';
+        ENDS.forEach((t) => window[how](t, pressing, true));
+        window[how]('pointerup', pressing);   // bubbling: after the feed's own press let go
+    };
+    function letGo() {
+        if (!press) return;
+        const { top, timer } = press, held = [...owed];
+        clearTimeout(timer);
+        press = null;
+        listen(false);
+        owed.clear();
+        holdPress(top, false);
+        afterHold();   // what the cards kept first, each in its own write: the maps measure under them
+        // A map another card's open popup still holds stays owed: that popup's close paints it (its observer).
+        for (const I of held) if (holds(I)) owed.add(I); else if (I.want) { cancelFrame(I.tick); I.tick = 0; paint(I); }
+    }
+    function pressing(e) {
+        if (e.type === 'pointerdown' && e.currentTarget === feed) {
+            letGo();
+            const at = e.isTrusted && e.isPrimary && e.button === 0 ? e.target.closest?.('button, a[href], [role="button"]') : null;
+            const card = at?.closest('.chat-live-card'), top = card?.closest('.chat-live-card:not(.subagent)') || card;
+            if (!card || destroyed) return;
+            press = { at, id: e.pointerId, top, timer: 0 };
+            holdPress(top, true);
+            listen(true);
+            return;
+        }
+        if (!press || (e.type === 'blur' && e.target !== window)) return;
+        // A pointer's own event names its pointer; a context menu's and a drag's take the press over whatever they name.
+        if (/^pointer(move|up|cancel)$/.test(e.type) && e.pointerId !== press.id) return;
+        // Still over the control by the page's own hit test (its reach under a finger included), whatever holds the
+        // pointer's capture; once released, its click or its time ends it, never a pen's hover after it.
+        if (e.type === 'pointermove' && (press.timer
+            || (e.buttons && press.at.contains(press.at.ownerDocument.elementFromPoint(e.clientX, e.clientY))))) return;
+        if (e.type === 'pointerup') { clearTimeout(press.timer); press.timer = setTimeout(letGo, e.pointerType === 'mouse' ? 0 : 600); return; }
+        if (e.type === 'click' && press.at.closest('.task-map')) { clearTimeout(press.timer); press.timer = setTimeout(letGo); return; }
+        letGo();
+    }
+    feed?.addEventListener?.('pointerdown', pressing, true);
 
     // A map's root is gone, a member or a portal now; its release waits for the next frame (its observer's paint).
     const ended = (I, root = records.get(I.rootId)) => !root || root.subagentsEl !== I.box || root.isSubagent
         || root.root?.dataset.portal === '1';
 
-    // ---- one paint: places, counts and the map ------------------------------------------------------------------------
+    // ---- one paint: places, the root's layout, the door, the fork or the list -------------------------------------------
     function render(I, how) {
         const root = records.get(I.rootId);
         if (ended(I, root)) { release(I); return true; }
         const found = collect(I);
         for (const m of found) { const held = waiting.get(m.id); if (held) { waiting.delete(m.id); adopt(I, held); } }
+        if (!found.length) {
+            for (const card of [...I.placed]) unplace(I, card);
+            const had = Boolean(I.el);
+            if (had) unmount(I, root);
+            return had;
+        }
         const ids = new Set(found.map((m) => m.id));
-        for (const card of [...I.placed]) if (!I.box.contains(card) || !ids.has(card.dataset.taskId)) unplace(I, card);
-        if (!found.length) { const had = Boolean(I.el); if (had) unmount(I); return had; }
-        mount(I);
         const rootFacts = factsOf(root, agentModel, tr('task.map.root', 'Root'));
         const list = [{ id: I.rootId, parent: null, ...rootFacts }];
         for (const m of found) list.push({ id: m.id, parent: m.parentId, ...factsOf(m.record, agentModel) });
-        const T = mapTree(list, rootFacts.name);
+        const previous = I.T, T = (I.T = mapTree(list, rootFacts.name));
+        // A namesake reads apart by its number wherever the map names it, the first keeping its name (mapTree twin).
+        for (const n of T.nodes) { const k = T.twin(n.id); if (k) n.name = fmt('{name} ({n})', { name: n.name, n: k }); }
+        // A member gone takes the reader to the nearest one still standing above it; a list's owner gone, to the root's.
         if (!T.size.has(I.sel)) I.sel = I.selParent && T.size.has(I.selParent) ? I.selParent : I.rootId;
-        I.T = T;
-        const members = list.slice(1);
-        I.settled = !rootFacts.live && !members.some((n) => n.live);
-        // A list its reader holds open keeps the tree's own fold until it closes (openList).
-        I.compact = I.settled && (I.mode === 'fold' || (I.mode === 'auto' && !I.list && root.root?.dataset.expanded !== '1'));
-        const selNode = T.by.get(I.sel);
-        I.selParent = T.up(selNode)?.id || null;
-        const path = new Set(selNode && selNode !== T.root ? T.path(selNode).slice(1, -1).map((n) => n.id) : []);
+        const lostTeam = I.view === 'team' && !I.whole && !T.kids(I.owner).length;
+        const widenList = lostTeam && I.listed === `${I.owner}|0`;
+        if (lostTeam) Object.assign(I, { owner: I.rootId, whole: true });
+        const sel = T.by.get(I.sel);
+        I.selParent = T.up(sel)?.id || null;
+        // The team the fork draws: the one the reader's last move drew while it still holds the member read (a member
+        // read that comes to lead a team in the background says so in its buds; a press on it opens that team), else
+        // the member's own team when it leads one, else its parent's.
+        const kept = T.by.get(how.fork || (how.kind === 'live' ? I.forkOf : ''));
+        const fork = kept && T.kids(kept.id).length && (kept === sel || T.up(sel) === kept) ? kept : teamOwner(T, sel);
+        I.forkOf = fork.id;
+        I.settled = !rootFacts.live && !list.some((n) => n.live);
+        I.compact = I.settled && I.mode === 'auto' && I.view !== 'team' && root.root?.dataset.expanded !== '1';
+        const shown = !I.compact && I.view === 'fork' ? forkRows(I, fork, how, previous) : null;
+        for (const card of [...I.placed]) if (!I.box.contains(card) || !ids.has(card.dataset.taskId)) unplace(I, card);
+        mount(I);
+        const path = new Set(sel !== T.root ? T.path(sel).slice(1, -1).map((n) => n.id) : []);
         for (const m of found) {
-            const want = I.compact ? 'off' : m.id === I.sel ? 'plate' : path.has(m.id) ? 'path' : 'off';
+            const want = I.compact || I.view === 'team' ? 'off' : m.id === I.sel ? 'plate' : path.has(m.id) ? 'path' : 'off';
             I.placed.add(m.card);
             if (m.card.dataset.mapPlace === want) continue;
             m.card.dataset.mapPlace = want;
             if (want === 'plate') hydrateOpenSettledChild(m.record, hydrate);
         }
-        paintCounts(I, members);
-        if (I.compact) {
-            // The keyboard on what the fold hides (a token, the door) goes to its capsule, the way back, not the page.
-            const hides = I.el.contains(document.activeElement) && !I.lead.contains(document.activeElement);
-            if (!I.canvas.hidden) { stopMotion(I); clearLive(I); I.canvas.hidden = true; I.G = null; I.W = 0; }
-            teamDoor(I);
-            if (hides) focusOn(I.lead.querySelector('.task-map-team'));
-            return true;
+        const own = seat(I, root), state = I.compact ? 'fold' : I.view === 'team' ? 'team' : 'fork';
+        // The root's card (style.css): `fork` its words flowing around the fork on a wide card; `team` its own composition,
+        // the list under it at its width; `fold` a settled tree behind its door. Its money says itself in its Details
+        // meanwhile, its team's tails on the map (task_phase_chip.js recordPhase).
+        const was = root.root.dataset.taskMap || '', is = own ? state : '';
+        if (was !== is) {
+            if (is) root.root.dataset.taskMap = is; else delete root.root.dataset.taskMap;
+            if (/^(fork|team)$/.test(was) !== /^(fork|team)$/.test(is)) faceOf(root);
         }
-        const wasHidden = I.canvas.hidden;
-        if (wasHidden) I.canvas.hidden = false;
-        measure(() => {
+        // Its chip's line keeps the server's count of helpers until it holds them all, and a hold's form until it ends.
+        repaintMappedLine(root);
+        teamDoor(I, root, own);
+        // The keyboard on what the fold hides goes to the door, the way back, never to the page.
+        const hides = I.compact && I.el.contains(document.activeElement);
+        setHidden(I.el, own && I.compact);
+        setHidden(I.page, I.compact || I.view === 'team');
+        // At home the map's empty place is its root card's; away from home it is the reader's way, no row (MAP_PICK).
+        const kind = I.view === 'fork' && I.sel === I.rootId ? 'root' : 'nav';
+        if (I.el.dataset.kind !== kind) I.el.dataset.kind = kind;
+        if (I.view === 'team') {
+            const key = `${I.owner}|${I.whole ? 1 : 0}`, bare = own && (I.whole || I.owner === I.rootId);
+            const view = { owner: I.owner, whole: I.whole, sel: I.sel, bare };
+            if (I.listed !== key && !widenList) I.roster.show(T, { ...view, query: I.query, at: I.at });
+            else I.roster.update(T, view);
+            I.listed = key;
+        } else { I.roster.hide(); I.listed = ''; }
+        if (shown) paintFork(I, sel, fork, shown);
+        if (hides) focusOn(I.team);
+        const before = how.before;
+        const lay = (reseat) => measure(() => {
             if (!I.feed?.contains(I.el)) I.feed = scrollerOf(I.el);
-            const above = !wasHidden && Boolean(I.feed)
-                && I.canvas.getBoundingClientRect().bottom <= I.feed.getBoundingClientRect().top + 0.5;
-            return { width: widthOf(I.el), above };
-        }, ({ width, above }) => {
+            const flows = flowing(I, root);
+            return { flows, band: flows && banded(I, root), wires: wiresOf(I), list: I.roster.extent(), after: before ? rectsOf(I) : null };
+        }, ({ flows, band, wires, list, after }) => {
             if (!I.el || I.disposed) return;
-            // No room to lay out in (a closed disclosure, a hidden page): its width comes back through resized().
-            if (width < 120) { I.W = 0; return; }
-            paintMap(I, { ...how, width, wasHidden, above });
+            // The stylesheet flows the root's words around the fork, or no longer does: the map takes that seat once and
+            // this write reads its layout again (layout_batch.js, the next round), before anything is drawn from the first.
+            // A seat that moved the card across that width itself (a feed's scrollbar come or gone) waits for the observer.
+            if (reseat && flows !== I.beside) { I.beside = flows; seat(I, root); lay(false); return; }
+            I.band = Boolean(flows === I.beside && band);
+            if (I.band !== (root.root.dataset.band === 'beside')) {
+                if (I.band) root.root.dataset.band = 'beside'; else delete root.root.dataset.band;
+            }
+            drawWires(I, wires);
+            I.roster.settle(list);
+            if (how.kind === 'gesture') { land(I, how, after); return; }
+            // The keyboard on a control a background paint took away (a row gone, a map taken in) goes on at its
+            // member's or the one read, unless the reader has gone on meanwhile (to a control, or over words they
+            // selected); in a gesture's flight its landing does that (arrive).
+            if (I.flying) return;
+            const to = I.focusTo ? control(I, I.focusTo) : null;
+            I.focusTo = '';
+            if (to && !readerAt()) focusLanding(I, to);
         });
+        lay(true);
         return true;
     }
 
-    // The team's count and its states. A fully settled tree folds behind its capsule (DESIGN §5), which says the fold's
-    // state; while anything works the map stays open and the count is words beside the states.
-    function paintCounts(I, members) {
-        const total = members.length, counts = teamCounts(members);
-        const team = fmt(total === 1 ? '{n} subagent' : '{n} subagents', { n: total });
-        const words = [team, ...counts.map((c) => c.words)].join(', ');
-        const lead = I.settled
-            ? `<button type="button" class="btn btn-default btn-sm task-map-team" aria-expanded="${!I.compact}" aria-label="${escapeHtmlAttr(words)}">`
-                + `<span>${escapeHtmlText(team)}</span><span class="ui-caret" aria-hidden="true"></span></button>`
-            : `<span class="task-map-team" role="img" aria-label="${escapeHtmlAttr(words)}">${escapeHtmlText(team)}</span>`;
-        // Each state's phrase whole, its number where its language puts it; a narrow card keeps only the number.
-        const body = counts.map((c) => `<span class="task-map-state">${statusMarkHtml('', c.view)}<span class="task-map-n">${c.n}</span>`
-            + `<span class="task-map-word">${escapeHtmlText(c.words)}</span></span>`).join('');
-        if (I.countsHtml === lead + body) return;
-        const focused = I.lead.contains(document.activeElement);
-        if (I.leadHtml !== lead) { I.lead.innerHTML = lead; I.leadHtml = lead; }
-        if (I.groups.innerHTML !== body) I.groups.innerHTML = body;
-        I.countsHtml = lead + body;
-        if (focused) focusOn(I.lead.querySelector('.task-map-team'));
+    // Where the map stands: in its own root's card, its open fork between the root's status row and its name while the
+    // stylesheet flows the root's words around it (`beside`, a wide card: style.css), else right under the card's foot (a
+    // narrow card's fork, the team's list, a fold); an earlier episode's map, whose card its successor folded away, heads
+    // its own container. Its DOM order is the order it is seen in, so the keyboard walks it so.
+    const owns = (I, root) => Boolean(root?.root) && I.box.parentElement === root.root && !root.root.hidden
+        && root.footEl?.parentElement === root.root;
+    // Whether the stylesheet flows the root's words around its open fork: its head flows around floats then. Only a laid
+    // out card's open fork says; otherwise the map keeps the seat it had (a room not shown keeps its last width).
+    const flowing = (I, root) => (owns(I, root) && I.view === 'fork' && !I.compact && root.summaryButtonEl?.getClientRects?.().length
+        ? getComputedStyle(root.summaryButtonEl).display === 'block' : I.beside);
+    // Whether the root's band stands beside its fork as its words' column (style.css `data-band`): where the fork overhangs
+    // the words by more than a command's height, the column ends the card no lower than a band under the fork would; else
+    // the band closes the card under both, so the card never grows for it and the commands keep their row as words come.
+    // A column stands while the fork overhangs the words at all, a command's height (more than a line) apart, so a latest
+    // line that wraps and unwraps near the edge does not move the commands each time. Only an open fork in its own card's
+    // head has a form; a card not laid out keeps its own. The words end where the head's flow does, or under the status
+    // row, itself a float, on a card with no words yet.
+    const bottom = (el) => (el?.getClientRects().length ? el.getBoundingClientRect().bottom : -Infinity);
+    const banded = (I, root) => (!owns(I, root) || I.view !== 'fork' || I.compact || I.el?.parentElement !== root.summaryButtonEl ? false
+        : I.el.getClientRects().length && root.summaryButtonEl.getClientRects().length
+            ? bottom(I.el) - Math.max(bottom(root.summaryButtonEl), bottom(root.phaseEl?.closest('.chat-live-summary')))
+                > (I.band || !I.team?.getClientRects().length ? 0 : I.team.getBoundingClientRect().height)
+            : Boolean(I.band));
+    function seat(I, root) {
+        const own = owns(I, root), el = I.el, flows = own && I.beside && I.view === 'fork' && !I.compact;
+        const placed = !own ? I.box.firstElementChild === el : flows ? el.nextElementSibling === root.titleEl
+            : el.previousElementSibling === root.footEl;
+        if (placed) return own;
+        // A shown map that moves keeps the keyboard and the words its reader holds in it (chat_render_batch.js).
+        const saved = el.isConnected ? keepSelection(document) : null;
+        if (!own) I.box.prepend(el); else if (flows) root.titleEl.before(el); else root.footEl.after(el);
+        if (saved) restoreSelection(document, el, saved);
+        return own;
     }
 
-    // ---- drawing --------------------------------------------------------------------------------------------------------
-    function makeEl(e) {
-        const el = document.createElement(e.kind === 'bead' ? 'i' : e.kind === 'hit' ? 'span' : 'button');
-        if (el.tagName === 'BUTTON') { el.type = 'button'; el.tabIndex = -1; }
-        el.dataset.k = e.k; el.dataset.kind = e.kind; el.dataset.id = e.id;   // by `kind` the row menu tells the root (`MAP_PICK`)
-        el.className = { bead: 'task-map-bead', hit: 'task-map-hit', more: 'task-map-more', fold: 'task-map-fold' }[e.kind] || 'task-map-node';
-        if (e.kind === 'bead' || e.kind === 'hit') el.setAttribute('aria-hidden', 'true');
-        return el;
-    }
-    const sigOf = (I, e) => [e.kind, e.n?.sig || '', e.w, e.h, e.name || '', e.sub || '', e.two ? 2 : 1, e.apart ? 1 : 0, e.count || 0, e.fresh || 0,
-        e.id === I.sel ? 1 : 0].join('~');
-    function nameHtml(e) {
-        // A distinguishing tail ("Pair scout… B") never shrinks: when the line is tight its beginning gives way.
-        const cut = e.apart && !e.two ? e.name.lastIndexOf('… ') : -1;
-        return cut > 0 ? `<span class="task-map-head">${escapeHtmlText(e.name.slice(0, cut + 1))}</span><span class="task-map-tail">${escapeHtmlText(e.name.slice(cut + 1))}</span>`
-            : escapeHtmlText(e.name);
-    }
-    function fill(I, el, e) {
-        const n = e.n;
-        if (e.kind === 'bead') {
-            // A bead is a member in its mark's shape and hue, painted by the marks' one painter; it stands at rest too.
-            paintStatusMark(el, n.view, { stands: true });
-            el.classList.toggle('new', Boolean(e.fresh));
-            if (e.fresh) el.setAttribute('aria-label', fmt('New: {name}', { name: n.name }));
-            return;
+    // The team's door, first of the root's commands (`Team N`, its caret turned while the list stands open); a card
+    // whose row is gone (a Project took it) or an earlier episode's map keeps it in the map's own bar. It counts the
+    // team the list would open: the whole tree from the root's fork, a lead's own team from its own. Who there needs
+    // attention, folded too, stands beside the count: the owner's move, else a failure, by its mark; the team's states
+    // are the door's description (its list says them again).
+    function teamDoor(I, root, own) {
+        const T = I.T, f = T.by.get(I.view === 'team' ? I.owner : I.forkOf) || T.root;
+        const whole = I.view === 'team' ? I.whole : f === T.root, n = whole ? T.nodes.length - 1 : T.kids(f.id).length;
+        const counts = teamCounts(whole ? T.below(T.root.id) : T.kids(f.id));
+        const urgent = counts.find((c) => c.key === 'owner' || c.key === 'failed');
+        const host = (own && ensureLiveActionsEl(root)) || I.bar;
+        if (!I.team) {
+            I.team = document.createElement('button');
+            I.team.type = 'button';
+            I.team.className = 'btn btn-default btn-sm ui-hit-area task-map-door';
+            I.team.dataset.team = I.rootId;
+            I.team.innerHTML = `<span></span><b></b>${statusMarkHtml()}<span class="ui-caret" aria-hidden="true"></span>`;
+            I.team.addEventListener('click', (e) => { e.stopPropagation(); onTeam(I); });
+            I.team.addEventListener('keydown', (e) => { if (e.key === 'Escape' && I.view === 'team') { e.preventDefault(); e.stopPropagation(); unwind(I); } });
         }
-        if (e.kind === 'hit') { el.dataset.role = e.role; el.dataset.owner = e.owner; return; }
-        if (e.kind === 'more') {
-            el.classList.toggle('mid', Boolean(e.mid)); el.classList.toggle('new', Boolean(e.fresh));
-            el.textContent = `+${e.count}`;
-            el.dataset.owner = e.owner; el.dataset.next = e.next || '';
-            if (e.fresh) el.removeAttribute('aria-haspopup'); else el.setAttribute('aria-haspopup', 'menu');
-            el.setAttribute('aria-label', e.fresh ? fmt('{n} more, {m} new', { n: e.count, m: e.fresh }) : fmt('{n} more', { n: e.count }));
-            return;
+        if (I.team.parentElement !== host || host.firstElementChild !== I.team) {
+            const had = document.activeElement === I.team;
+            host.prepend(I.team);
+            if (had) focusOn(I.team);
         }
-        if (e.kind === 'fold') {   // the earliest generations, named in its list
-            el.textContent = '…';
-            el.setAttribute('aria-haspopup', 'menu'); el.setAttribute('aria-expanded', 'false');
-            el.setAttribute('aria-label', fmt(e.count === 1 ? '{n} earlier generation' : '{n} earlier generations', { n: e.count }));
-            return;
-        }
-        const root = n === I.T.root;
-        el.setAttribute('aria-pressed', String(e.id === I.sel));
-        const who = [n.heard, n.harnessWords, n.modelWords].filter(Boolean).join(', ');
-        el.setAttribute('aria-label', `${root ? fmt('Root: {name}', { name: n.title || n.name }) : n.name}${who ? ` — ${who}` : ''}`);
-        const cap = e.kind === 'mark' ? '' : `<span class="task-map-cap"><span class="task-map-name${e.two ? ' two' : ''}${e.apart && !e.two && e.name.includes('… ') ? ' apart' : ''}">${nameHtml(e)}</span>`
-            + `${e.sub ? `<span class="task-map-model">${escapeHtmlText(e.sub)}</span>` : ''}</span>`;
-        el.innerHTML = tokenHtml(n) + cap;
+        setHidden(I.bar, host !== I.bar);
+        put(I.team.firstElementChild, tr('task.map.team', 'Team'));
+        put(I.team.children[1], String(n));
+        say(I.team, 'aria-label', fmt(n === 1 ? 'Team, {n} subagent' : 'Team, {n} subagents', { n }));
+        paintStatusMark(I.team.children[2], urgent?.view);
+        const states = counts.map((c) => c.words).join(', ');
+        if (states) say(I.team, 'title', states); else I.team.removeAttribute('title');
+        say(I.team, 'aria-expanded', String(I.view === 'team'));
+        // The root's own team's door is a row of its card (Reply there is about the root); a lead's is a pick (MAP_PICK).
+        if (I.team.dataset.kind !== (whole ? 'root' : 'team')) I.team.dataset.kind = whole ? 'root' : 'team';
     }
-    function sizeEl(el, e) {
-        if (e.kind !== 'bead') { el.style.width = `${e.w}px`; el.style.height = `${e.h}px`; }
-        if (e.kind === 'mark') el.style.setProperty('--tk', `${e.w}px`); else el.style.removeProperty('--tk');
-        if (e.bud) el.style.setProperty('--bud', `${e.bud}px`); else el.style.removeProperty('--bud');
-    }
-    const setAt = (el, x, y, s, op) => {
-        el.style.transform = `translate(${x.toFixed(1)}px,${y.toFixed(1)}px)${Math.abs(s - 1) > 0.002 ? ` scale(${s.toFixed(3)})` : ''}`;
-        el.style.opacity = op >= 0.999 ? '' : op.toFixed(3);
-    };
-    const atOf = (G, cur) => (k) => {
-        const c = (cur && cur.get(k)) || G.box.get(k), t = G.tok.get(k), s = c.s == null ? 1 : c.s;
-        return { x: c.x + t.ax, y: c.y + t.ay, r: t.r * s, out: t.out };
-    };
-    function drawWires(I, G, cur, knotX) {
-        const A = atOf(G, cur);
-        G.links.forEach((l) => { const p = I.wires.get(l.k); if (p) p.setAttribute('d', wirePath(l, A)); });
-        I.trace.setAttribute('d', tracePath(G, A));
-        I.thread.setAttribute('d', threadPath(G, A, G.h));
-        const th = G.thread;
-        if (I.knot.hasAttribute('hidden') === Boolean(th)) I.knot.toggleAttribute('hidden', !th);
-        if (th) { I.knot.setAttribute('cx', (knotX ?? th.x).toFixed(1)); I.knot.setAttribute('cy', String(G.h + 10)); }
-    }
-    const dash = (v) => (v > 0.999 ? '1.05' : v > 0.001 ? String(v) : '0');
 
+    // ---- the fork -----------------------------------------------------------------------------------------------------
+    // A row's line under its name: a live member's state word and model, a settled one's model with its outcome said
+    // first unless it is a plain Done (its chip's typed phase: Done with warnings says itself); the executor before the
+    // model where two rows would read alike.
+    function lineOf(n, twin) {
+        const model = n.model || (n.live && n.harnessWords) || n.modelWords;
+        const plain = !n.live && stateOf(n.view) === 'done' && n.phase === 'done';
+        return [plain ? '' : n.word, twin && n.model && n.harnessName ? `${n.harnessName} · ${model}` : model].filter(Boolean);
+    }
+    function budsHtml(T, n) {
+        const kids = T.kids(n.id);
+        return kids.length ? `<span class="task-map-buds" aria-hidden="true"><span>${'<i class="task-map-bud"></i>'.repeat(Math.min(4, kids.length))}</span>${kids.length}</span>` : '';
+    }
+    // Read visibility only when ranking changed, before this paint writes. Scrolling itself is no reason to reorder.
+    function forkAway(I) {
+        if (!I.el || I.el.hidden || I.page.hidden || I.flying || I.focusTo) return false;
+        const reader = readerAt();
+        if (reader && (I.el.contains(reader) || I.team?.contains(reader))) return false;
+        const feed = I.feed?.contains(I.el) ? I.feed : scrollerOf(I.el);
+        if (!feed) return false;
+        const box = I.el.getBoundingClientRect(), view = feed.getBoundingClientRect();
+        return box.bottom > box.top && view.bottom > view.top && (box.bottom <= view.top || box.top >= view.bottom);
+    }
+    function forkRows(I, fork, how, previous) {
+        const T = I.T, group = T.kids(fork.id);
+        const kept = I.held?.owner === fork.id ? I.held : null;
+        const rerank = kept && how.kind === 'live' && frontChanged(previous, T, fork.id, I.sel) && forkAway(I);
+        const shown = front(T, group, I.sel, rerank ? null : kept?.ids);
+        I.held = { owner: fork.id, ids: shown.map((n) => n.id) };
+        return shown;
+    }
+    function paintFork(I, sel, f, shown) {
+        const T = I.T, home = sel === T.root, par = T.up(sel);
+        // The way up: Back, the root where the reader is two steps from it, the parent where it is not the root.
+        setHidden(I.head, home);
+        if (!home) {
+            const deep = Boolean(par && par !== T.root);
+            say(I.back, 'aria-label', tr('task.map.back', 'Back')); say(I.back, 'title', tr('task.map.back', 'Back'));
+            setHidden(I.up, !(deep || I.trail.length > 1));
+            put(I.up, tr('task.map.root', 'Root'));
+            say(I.up, 'aria-label', fmt('Go to {name}', { name: nameOf(T, T.root) }));
+            setHidden(I.parent, !deep);
+            if (deep) { put(I.parent.lastElementChild, par.name); say(I.parent, 'aria-label', fmt('Go to {name}', { name: par.name })); }
+        }
+        // A lead picked names itself over its own fork; a leaf's fork is its parent's, which its way up names.
+        setHidden(I.lead, home || f !== sel);
+        if (!I.lead.hidden) put(I.lead, sel.name);
+        // The centre: the team's own token. Where the reader stands on it, it opens the team's list; else it picks its lead.
+        const current = f === sel, hubKey = `${f.id}|${current ? 1 : 0}|${f.sig}|${T.kids(f.id).length}`;
+        if (I.hub.dataset.sig !== hubKey) {
+            I.hub.innerHTML = tokenHtml(f, false);
+            I.hub.dataset.sig = hubKey;
+        }
+        I.hub.toggleAttribute('data-current', current);
+        if (current) {
+            if (I.hub.dataset.hub !== f.id) I.hub.dataset.hub = f.id;
+            if (I.hub.dataset.member != null) delete I.hub.dataset.member;
+            say(I.hub, 'aria-label', fmt('Open team of {name}', { name: nameOf(T, f) }));
+            I.hub.removeAttribute('aria-pressed');
+        } else {
+            if (I.hub.dataset.member !== f.id) I.hub.dataset.member = f.id;
+            if (I.hub.dataset.hub != null) delete I.hub.dataset.hub;
+            say(I.hub, 'aria-label', [f === T.root ? fmt('Root: {name}', { name: nameOf(T, f) }) : f.name, memberLine(f, T, true)].filter(Boolean).join(' — '));
+            say(I.hub, 'aria-pressed', 'false');
+        }
+        // The root's own token is its card's (Reply there is about the root); any other centre is a pick (MAP_PICK).
+        const kind = f === T.root ? 'root' : current ? 'hub' : 'member';
+        if (I.hub.dataset.kind !== kind) I.hub.dataset.kind = kind;
+        say(I.fork, 'aria-label', f === T.root ? tr('task.map.label', 'Subagent map') : fmt('Team of {name}', { name: f.name }));
+        // The rows: what stood keeps its place while the reader may see it; the chosen member always stands.
+        const lines = shown.map((n) => lineOf(n, false).join(' · ')), seen = new Map();
+        shown.forEach((n, i) => { const k = `${n.name}|${lines[i]}`; seen.set(k, (seen.get(k) || 0) + 1); });
+        let at = I.rows.firstElementChild;
+        const keep = new Set();
+        shown.forEach((n, i) => {
+            let b = I.rowEls.get(n.id);
+            if (!b) {
+                b = document.createElement('button');
+                b.type = 'button'; b.className = 'task-map-row'; b.dataset.member = n.id; b.dataset.kind = 'member';
+                I.rowEls.set(n.id, b);
+            }
+            keep.add(n.id);
+            const line = lineOf(n, seen.get(`${n.name}|${lines[i]}`) > 1);
+            const kids = T.kids(n.id), sig = [n.sig, n.name, line.join(' · '), kids.map((k) => `${k.view.shape}.${k.view.hue}`).join(',')].join('|');
+            if (b.dataset.sig !== sig) {
+                b.innerHTML = `${tokenHtml(n)}<span class="task-map-words"><span class="task-map-name">${escapeHtmlText(n.name)}</span>`
+                    + `${metaHtml(line)}</span>${budsHtml(T, n)}`;
+                // Buds: the first members of its own team by their marks (status_mark.js paints them, standing at rest too).
+                const buds = b.querySelectorAll('.task-map-bud');
+                front(T, kids).forEach((k, j) => paintStatusMark(buds[j], k.view, { stands: true }));
+                b.dataset.sig = sig;
+                say(b, 'aria-label', [n.name, memberLine(n, T, true)].filter(Boolean).join(' — '));
+            }
+            say(b, 'aria-pressed', String(n.id === I.sel));
+            if (at !== b) I.rows.insertBefore(b, at); else at = at.nextElementSibling;
+        });
+        for (const [id, b] of I.rowEls) {
+            if (keep.has(id)) continue;
+            if (b === document.activeElement) I.focusTo = I.focusTo || (I.rowEls.has(I.sel) && keep.has(I.sel) ? `f:${I.sel}` : 'hub');
+            b.remove(); I.rowEls.delete(id);
+        }
+        if (I.lit && !keep.has(I.lit)) I.lit = '';
+    }
+
+    // The curves, from the centre token to each row's, in the fork's own pixels (a scaled card is undone): computed in
+    // a read, drawn in its write; the pressed row's curve is lit, and the one under a pointer or the keyboard.
+    function wiresOf(I) {
+        if (!I.el || I.page.hidden || !I.hub.firstElementChild) return '';
+        const box = I.fork.getBoundingClientRect(), k = I.fork.offsetWidth ? box.width / I.fork.offsetWidth || 1 : 1;
+        const mid = (el) => { const r = el.getBoundingClientRect(); return { x: (r.left + r.width / 2 - box.left) / k, y: (r.top + r.height / 2 - box.top) / k }; };
+        const a = mid(I.hub.firstElementChild);
+        return [...I.rows.children].map((b) => {
+            const t = b.firstElementChild;
+            return t ? `<path data-for="${escapeHtmlAttr(b.dataset.member)}" d="${forkPath(a, mid(t))}"></path>` : '';
+        }).join('');
+    }
+    function drawWires(I, html) {
+        if (!I.el) return;
+        if (I.wiresHtml !== html) { I.wires.innerHTML = html; I.wiresHtml = html; }
+        light(I, I.lit);
+    }
+    function light(I, id) {
+        if (!I.el) return;
+        I.lit = id || '';
+        for (const p of I.wires.children) p.toggleAttribute('data-lit', p.dataset.for === I.sel || p.dataset.for === I.lit);
+    }
+
+    // ---- motion ---------------------------------------------------------------------------------------------------------
+    // Where each token of the fork stands before a gesture's write, by its member (`data-key`), in the page's pixels.
+    function rectsOf(I) {
+        const out = new Map();
+        if (!I.el || I.page.hidden) return out;
+        for (const t of I.page.querySelectorAll('.task-map-fork .task-map-token[data-key]')) out.set(t.dataset.key, t.getBoundingClientRect());
+        return out;
+    }
     function stopMotion(I) {
-        const m = I.motion;
-        if (!m) { I.from = null; return; }
-        cancelFrame(I.frame); clearTimeout(I.guard); I.motion = null;
-        I.from = new Map(m.cur);   // a new motion continues from where this one was cut
-        m.anims.forEach((a) => { if (a.ghost) a.el.remove(); else a.el.classList.remove('fly'); });
-        m.ghosts.forEach((g) => g.p.remove());
+        cancelFrame(I.frame); I.frame = 0;
+        (I.anims || []).forEach((a) => { try { a.cancel(); } catch { /* gone with its element */ } });
+        I.anims = []; I.flying = false;
     }
-    function upPos(T, pos, id) {
-        let p = T.by.get(id);
-        p = p && T.up(p);
-        for (let i = 0; p && i < 64; p = T.up(p), i += 1) { const q = pos.get(p.id); if (q) return q; }
-        return null;
-    }
-    function runMotion(I, G, G0, anims, ghosts, o) {
-        const t0 = performance.now(), cur = new Map(), gcur = new Map(), byKey = new Map(), gBy = new Map();
-        // The lit path draws on over the members' own motion; the thread grows back once the token stands.
-        const { ease, open: DUR, fade: FADE } = sheetTiming(), TRACE = DUR, GROW = DUR * THREAD_AT;
-        anims.forEach((a) => { (a.ghost ? gBy : byKey).set(a.k, a); if (a.far && !a.ghost) a.el.classList.add('fly'); });
-        const at = atOf(G, cur);
-        const at0 = (k) => {
-            const g = gcur.get(k), t = G0.tok.get(k);
-            if (g && t) return { x: g.x + t.ax, y: g.y + t.ay, r: t.r * g.s, out: t.out };
-            if (G.box.has(k) && G.tok.has(k)) return at(k);
-            throw new Error('gone');
-        };
-        const knot0 = o.knot0 ?? G.thread?.x;
-        const M = { cur, anims, ghosts };
-        const settle = () => {
-            if (I.motion !== M) return;
-            cancelFrame(I.frame); clearTimeout(I.guard); I.motion = null; I.from = null;
-            anims.forEach((a) => { if (a.ghost) a.el.remove(); else { setAt(a.el, a.x1, a.y1, 1, 1); a.el.classList.remove('fly'); } });
-            ghosts.forEach((g) => g.p.remove());
-            I.wires.forEach((p) => { p.style.opacity = ''; });
-            drawWires(I, G, null);
-            I.trace.style.strokeDashoffset = '0'; I.thread.style.strokeDashoffset = '0';
-            afterMotion(I);
-            if (I.resized) resized(I);
-        };
-        const frame = (now) => {
-            if (I.motion !== M) return;
-            const t = Math.max(0, now - t0);
-            let busy = t < DUR;
-            anims.forEach((a) => {
-                const p = Math.min(1, Math.max(0, (t - (a.delay || 0)) / DUR)), e = ease(p);
-                if (p < 1) busy = true;
-                const x = a.x0 + (a.x1 - a.x0) * e, y = a.y0 + (a.y1 - a.y0) * e, s = a.s0 + (a.s1 - a.s0) * e, op = a.o0 + (a.o1 - a.o0) * e;
-                a.now = op;
-                (a.ghost ? gcur : cur).set(a.k, { x, y, s, o: op });
-                setAt(a.el, x, y, s, op);
-            });
-            const pe = ease(Math.min(1, t / DUR));
-            drawWires(I, G, cur, knot0 != null && G.thread ? knot0 + (G.thread.x - knot0) * pe : null);
-            // A link comes and goes with its member, never with the whole map.
-            G.links.forEach((l) => { const a = byKey.get(l.b || l.c), p = I.wires.get(l.k); if (p) p.style.opacity = a && a.now < 0.999 ? a.now.toFixed(3) : ''; });
-            ghosts.forEach((g) => {
-                if (g.dead) return;
-                let d = '';
-                try { d = wirePath(g.l, at0); } catch { d = ''; }
-                if (!d || /NaN/.test(d)) { g.dead = true; g.p.remove(); return; }
-                const a = gBy.get(g.l.b || g.l.c);
-                g.p.setAttribute('d', d); g.p.style.opacity = (a ? a.now : 1 - pe).toFixed(3);
-            });
-            if (o.trace) { const q = Math.min(1, t / TRACE); I.trace.style.strokeDashoffset = dash(1 - ease(q)); if (q < 1) busy = true; }
-            if (o.regrow) {   // the thread grows back once the token stands: in flight it crosses nothing
-                const q = Math.min(1, Math.max(0, (t - GROW) / FADE));
-                I.thread.style.strokeDashoffset = dash(1 - ease(q));
-                if (q < 1) busy = true;
-            }
-            if (busy) I.frame = requestAnimationFrame(frame); else settle();
-        };
-        I.motion = M;
-        I.guard = setTimeout(settle, GROW + FADE + DUR + 600);   // frames that never come (a hidden tab) still settle
-        frame(t0);
-    }
-
-    // Where the keyboard is: '' on the page, a token of this map by its key (drawn anew, it is the same token), any other
-    // control (the Team door, the composer, a card's Details) as itself: taken from one to another, it was moved.
-    const focusKey = (I) => {
-        const a = document.activeElement;
-        if (!a || a === document.body || a.isConnected === false) return '';
-        return I.el?.contains(a) && a.dataset?.k ? `k:${a.dataset.k}` : a;
-    };
-    // The ends of the words selected now, or null (a pointer's selection leaves the keyboard on the page, readerAt).
-    const wordsAt = () => {
-        const s = document.getSelection?.();
-        return s && !s.isCollapsed && s.rangeCount ? [s.anchorNode, s.anchorOffset, s.focusNode, s.focusOffset] : null;
-    };
-    function afterMotion(I) {
-        const el = I.focusSel ? I.els.get(`n:${I.sel}`) : null, now = focusKey(I), words = wordsAt();
-        // Focus that fell to the page with the token it was on was not moved by the reader; words selected since the pick
-        // were their move, and a focus taken to the token would clear them (WebKit does).
-        const chose = Boolean(words) && !(I.wordsWas && words.every((v, i) => v === I.wordsWas[i]));
-        const moved = chose || (I.focusWas != null && now !== '' && now !== I.focusWas && document.activeElement !== el);
-        if (el && el.isConnected && !moved) focusOn(el);
-        I.focusSel = false; I.focusWas = null; I.wordsWas = null;
-    }
-    function clearLive(I) {
-        I.extra.forEach(({ k, el }) => { el.remove(); if (I.els.get(k) === el) I.els.delete(k); });
-        I.extra = [];
-        I.pips.forEach((r) => r.el.remove());
-        I.pips.clear(); I.arrived.clear();
-    }
-    // One tab stop on the map, the selected member's token; arrows walk the tree from it.
-    function rove(I) {
-        const stop = I.els.get(`n:${I.sel}`) || I.els.get(`n:${I.rootId}`);
-        I.els.forEach((el) => { const t = el === stop ? 0 : -1; if (el.tagName === 'BUTTON' && el.tabIndex !== t) el.tabIndex = t; });
-    }
-    // Whether a background change can keep the drawn map: the same selection at the same width, nobody gone and nobody
-    // moved under another parent, the drawn members and those arrived since (a bead, a "+N", a pip) alike.
-    const steady = (I, T, W) => I.G && I.G.sel === I.sel && I.W === W
-        && [...I.parents.keys()].every((id) => T.by.has(id) && I.parents.get(id) === (T.up(T.by.get(id))?.id || null));
-    // Whether a pick of `id` would draw the map drawn: an arrival since (a bead, "+N" or pip) may make the team read another's.
-    const drawnFor = (I, id) => I.sel === id && Boolean(I.G) && !I.compact && I.G.sel === id && !I.arrived.size;
-
-    function paintMap(I, how) {
-        const T = I.T, W = Math.max(200, how.width);
-        // A background change keeps every drawn member where it stands (DESIGN §5): states change in place, and once the
-        // reader has picked on the map newcomers take free room. Before that (the untouched overview, nothing read under
-        // it) a newcomer lays the map out again, without motion, unless the map lies above what its reader sees: there
-        // it takes free room too, and the overview lays itself out at its next change in view. A gesture or a new
-        // width always lays it out.
-        const fresh = I.mode === 'auto' && !how.above && T.nodes.some((n) => !I.G?.known.has(n.id));
-        if (how.kind === 'live' && !how.wasHidden && !fresh && steady(I, T, W)) { live(I); return; }
+    // A gesture's landing, once its write is laid out: a member's token travels from where it stood, a newcomer to the
+    // fork enters beside its curve, the fork comes in from a breath of its opacity; the curves follow every frame.
+    function land(I, how, after) {
         stopMotion(I);
-        const G0 = how.wasHidden ? null : I.G, from = I.from;
-        const G = (I.G = layoutMap(T, I.sel, { width: W, measure: I.measure }));
-        I.W = W;
-        I.parents = new Map(T.nodes.map((n) => [n.id, T.up(n)?.id || null]));
-        clearLive(I); hideTag(I);
-        const next = new Map();
-        G.els.forEach((e) => {
-            let el = I.els.get(e.k);
-            if (!el) { el = makeEl(e); I.layer.append(el); }
-            const sig = sigOf(I, e);
-            if (el.dataset.sig !== sig) { fill(I, el, e); el.dataset.sig = sig; }
-            sizeEl(el, e);
-            const t = G.tok.get(e.k);
-            if (t) el.style.transformOrigin = `${t.ax}px ${t.ay}px`;
-            setAt(el, e.x, e.y, 1, 1);
-            next.set(e.k, el);
-        });
-        const gone = [];
-        I.els.forEach((el, k) => { if (!next.has(k)) gone.push([k, el]); });
-        I.els = next;
-        // Focus on a token that leaves (it became a bead, or its team folded) goes to the token now read, not the page.
-        const lost = gone.some(([, el]) => el.contains(document.activeElement));
-        const wires = new Map(), goneW = [];
-        G.links.forEach((l) => {
-            let p = I.wires.get(l.k);
-            if (!p) { p = document.createElementNS(SVGNS, 'path'); p.setAttribute('data-k', l.k); I.links.append(p); }
-            p.setAttribute('class', `task-map-wire ${l.kind}`);
-            p.style.opacity = '';
-            wires.set(l.k, p);
-        });
-        I.wires.forEach((p, k) => { if (!wires.has(k)) goneW.push([k, p]); });
-        I.wires = wires;
-        rove(I);
-        if (lost) focusOn(I.els.get(`n:${I.sel}`) || I.els.get(`n:${I.rootId}`));
-        refocus(I);
-        teamDoor(I);
-        I.canvas.style.height = `${G.h}px`;   // the height lands at once, inside the reading owner's write
-        const moving = how.kind === 'gesture' && !reducedMotion();
-        if (!moving || !G0) {
-            gone.forEach(([, el]) => el.remove());
-            goneW.forEach(([, p]) => p.remove());
-            drawWires(I, G, null);
-            I.trace.style.strokeDashoffset = '0'; I.thread.style.strokeDashoffset = '0'; I.from = null;
-            // The team opened from its capsule fades in as one: nothing in it travels from anywhere.
-            if (moving && how.wasHidden) { const s = sheetTiming(); I.canvas.animate?.([{ opacity: 0 }, { opacity: 1 }], { duration: s.fade, easing: s.spec }); }
-            afterMotion(I);
-            return;
-        }
-        // Where a member travels from: its token's centre stays where it stood, whatever width its node had.
-        const oldAt = (k) => { const o = (from && from.get(k)) || G0.box.get(k); return o ? { x: o.x, y: o.y, s: o.s == null ? 1 : o.s, o: o.o == null ? 1 : o.o } : null; };
-        const anims = [];
-        let bi = 0;
-        G.els.forEach((e) => {
-            if (e.kind === 'hit') return;
-            const el = next.get(e.k), o = oldAt(e.k), t1 = G.tok.get(e.k) || { ax: e.w / 2, ay: e.h / 2, r: 1 };
-            if (o) {
-                const t0 = G0.tok.get(e.k) || t1;
-                const x0 = o.x + t0.ax - t1.ax, y0 = o.y + t0.ay - t1.ay, s0 = o.s * (t0.r / t1.r), far = Math.abs(x0 - e.x) + Math.abs(y0 - e.y);
-                if (far > 0.4 || Math.abs(s0 - 1) > 0.01 || o.o < 0.999) anims.push({ el, k: e.k, x0, y0, x1: e.x, y1: e.y, s0, s1: 1, o0: o.o, o1: 1, far: far > 12 });
-                return;
+        // The keyboard the write took off the map (its row gone with the fork it stood in) stands at once where the
+        // landing puts it, so a key pressed while the map still moves goes on from there.
+        const a = document.activeElement;
+        if (how.onMap && I.focusTo && (!a || a === document.body)) focusLanding(I, control(I, I.focusTo));
+        const done = () => { I.flying = false; drawWires(I, wiresOf(I)); arrive(I, how); };
+        const before = how.before;
+        if (!before || !after || reducedMotion() || typeof Element === 'undefined' || !Element.prototype.animate) { done(); return; }
+        const s = sheet(), anims = [];
+        let n = 0;
+        for (const t of I.page.querySelectorAll('.task-map-fork .task-map-token[data-key]')) {
+            const r1 = after.get(t.dataset.key), r0 = before.get(t.dataset.key);
+            if (!r1) continue;
+            if (r0) {
+                const dx = (r0.left + r0.width / 2) - (r1.left + r1.width / 2), dy = (r0.top + r0.height / 2) - (r1.top + r1.height / 2);
+                if (Math.abs(dx) + Math.abs(dy) < 0.5 && Math.abs(r0.width - r1.width) < 0.5) continue;
+                anims.push(t.animate([{ transform: `translate(${dx}px, ${dy}px) scale(${(r0.width / (r1.width || 1)).toFixed(3)})` }, { transform: 'none' }],
+                    { duration: s.open, easing: s.spec }));
+            } else if (t.parentElement?.classList.contains('task-map-row')) {
+                anims.push(t.animate([{ transform: 'translateX(-12px) scale(0.8)', opacity: 0 }, { transform: 'none', opacity: 1 }],
+                    { duration: ENTER, delay: Math.min(n++, 8) * STAGGER, easing: s.spec, fill: 'backwards' }));
             }
-            if (e.kind === 'more') { anims.push({ el, k: e.k, x0: e.x, y0: e.y, x1: e.x, y1: e.y, s0: 0.85, s1: 1, o0: 0, o1: 1 }); return; }
-            // New on the map: it grows out of its own bead (or the token it was), else out of its nearest drawn ancestor.
-            const own = G0.pos.get(e.id), b = own || upPos(T, G0.pos, e.id);
-            const delay = e.kind === 'bead' ? 0 : Math.min(bi++, 8) * LOUPE.stagger;
-            anims.push({ el, k: e.k, x0: b ? b.x - t1.ax : e.x, y0: b ? b.y - t1.ay : e.y, x1: e.x, y1: e.y,
-                s0: e.kind === 'bead' ? 1 : own ? 0.3 : 0.4, s1: 1, o0: own && e.kind !== 'bead' ? 0.6 : 0, o1: 1, delay, far: true });
-        });
-        gone.forEach(([k, el]) => {
-            const o = oldAt(k), kind = el.dataset.kind, id = el.dataset.id;
-            if (!o || kind === 'hit') { el.remove(); return; }
-            const t = G0.tok.get(k) || { ax: 0, ay: 0 };
-            let to = null, s1 = 0.4;
-            if (kind === 'more') { to = { x: o.x + t.ax, y: o.y + t.ay }; s1 = 0.85; }
-            else if (kind === 'bead') { if (next.has(`n:${id}`)) { el.remove(); return; } to = upPos(T, G.pos, id); s1 = 0.6; }
-            else to = G.pos.get(id) || upPos(T, G.pos, id);   // a token goes where this member now stands, or to its parent
-            if (!to) { el.remove(); return; }
-            el.classList.add('ghost'); el.setAttribute('aria-hidden', 'true');
-            if (el.tagName === 'BUTTON') el.tabIndex = -1;
-            anims.push({ el, k, x0: o.x, y0: o.y, x1: to.x - t.ax, y1: to.y - t.ay, s0: o.s, s1, o0: o.o, o1: 0, ghost: true });
-        });
-        const ghosts = [];
-        goneW.forEach(([k, p]) => { const l = G0.linkBy.get(k); if (l) { p.classList.add('ghost'); ghosts.push({ p, l }); } else p.remove(); });
-        const th0 = G0.thread, th1 = G.thread;
-        const regrow = Boolean(th1) && (how.selChanged || !th0 || th0.k !== th1.k || th0.from !== th1.from || Math.abs(th0.x - th1.x) > 0.5);
-        runMotion(I, G, G0, anims, ghosts, { trace: Boolean(how.selChanged), regrow, knot0: th0?.x });
-    }
-
-    // ---- background: nothing moves ------------------------------------------------------------------------------------
-    function land(I, n, spot, role) {
-        const G = I.G, k = `b:${n.id}`;
-        const e = { k, kind: 'bead', id: n.id, n, x: spot.x + 1.5, y: spot.y + 1.5, w: 8, h: 8, owner: I.T.up(n)?.id, role, fresh: true };
-        // The newcomer joins the drawn layout: later events update it here and the next gesture moves it from this cell.
-        G.els.push(e); G.box.set(k, e); G.tok.set(k, { ax: 4, ay: 4, r: 4, out: 10 });
-        G.pos.set(n.id, { x: spot.x + CELL / 2, y: spot.y + CELL / 2 }); G.shown.add(n.id); G.known.add(n.id);
-        const el = document.createElement('button');
-        el.type = 'button'; el.tabIndex = -1; el.className = 'task-map-bead new';
-        el.dataset.k = k; el.dataset.kind = 'bead'; el.dataset.id = n.id; el.dataset.go = n.id;
-        fill(I, el, e); el.dataset.sig = sigOf(I, e);
-        setAt(el, e.x, e.y, 1, 1);
-        I.layer.append(el); I.els.set(k, el); I.extra.push({ k, el });
-        reach(I);
-        if (spot.link && !G.linkBy.has(`r:${n.id}`) && G.box.has(spot.link.a)) {
-            const l = { k: `r:${n.id}`, a: spot.link.a, b: k, kind: 'run', g: spot.link.g, bx: spot.link.bx };
-            G.links.push(l); G.linkBy.set(l.k, l);
-            const p = document.createElementNS(SVGNS, 'path');
-            p.setAttribute('data-k', l.k); p.setAttribute('class', 'task-map-wire run new');
-            p.setAttribute('d', wirePath(l, atOf(G, I.motion ? I.motion.cur : null)));
-            I.links.append(p); I.wires.set(l.k, p);
         }
+        if (how.fresh) anims.push((I.view === 'team' ? I.roster.el : I.page).animate([{ opacity: 0.45 }, { opacity: 1 }], { duration: s.fade, easing: s.spec }));
+        if (!anims.length) { done(); return; }
+        I.anims = anims; I.flying = true;
+        const frame = () => { if (!I.flying) return; drawWires(I, wiresOf(I)); I.frame = requestAnimationFrame(frame); };
+        I.frame = requestAnimationFrame(frame);
+        Promise.all(anims.map((a) => a.finished)).then(() => { if (I.anims === anims) { I.anims = []; cancelFrame(I.frame); done(); } }, () => {});
     }
-    // Under a finger a newcomer standing alone reaches the touch minimum (ui.css .ui-hit-area); among other members its
-    // press opens their team's list at it instead, the one picker a finger can aim in (DESIGN "Touch and containment").
-    function reach(I) {
-        const R = 22, G = I.G;
-        I.extra.forEach(({ k, el }) => {
-            const e = G.box.get(k);
-            if (!e || el.tagName !== 'BUTTON') return;
-            const x = e.x + e.w / 2, y = e.y + e.h / 2;
-            const alone = !G.els.some((o) => o !== e && o.kind !== 'hit' && o.x < x + R && o.x + o.w > x - R && o.y < y + R && o.y + o.h > y - R);
-            el.classList.toggle('ui-hit-area', alone);
-        });
-    }
-    function bump(I, key) {
-        const e = I.G.box.get(key), el = I.els.get(key);
-        if (!e || !el) return false;
-        e.count += 1; e.fresh = (e.fresh || 0) + 1;
-        fill(I, el, e); el.dataset.sig = sigOf(I, e);
-        return true;
-    }
-    // Arrivals under a drawn token `owner` (`k`): it counts and names them all, wherever below it they stand; the pip
-    // goes to the newest.
-    function pip(I, k, n, owner) {
-        const G = I.G, node = I.els.get(k), e = G.box.get(k), t = G.tok.get(k);
-        if (!node || !e || !t) return;
-        let r = I.pips.get(k);
-        if (!r) {
-            const el = document.createElement('button');
-            el.type = 'button'; el.tabIndex = -1; el.className = 'task-map-pip';
-            const left = e.x + t.ax + t.r - 9, top = Math.max(0, e.y + t.ay - t.r - 1);
-            el.style.left = `${Math.max(0, Math.min(G.w - 26, left)).toFixed(1)}px`; el.style.top = `${top.toFixed(1)}px`;
-            node.after(el);
-            r = { el, count: 0 };
-            I.pips.set(k, r);
-        }
-        r.count += 1;
-        r.el.textContent = `+${r.count}`; r.el.dataset.owner = owner.id; r.el.dataset.new = n.id;
-        sayPip(I, r);
-    }
-    function sayPip(I, r) {
-        const p = I.T.by.get(r.el.dataset.owner), name = !p ? '' : p === I.T.root ? (p.title || p.name) : p.name;
-        const label = fmt('{n} new under {name}', { n: r.count, name });
-        if (r.el.getAttribute('aria-label') !== label) r.el.setAttribute('aria-label', label);
-    }
-    function live(I) {
-        const G = I.G, T = I.T, team = [];
-        G.els.forEach((e) => {
-            const n = e.n && T.by.get(e.id);
-            if (!n) return;
-            e.n = n;
-            if (e.kind === 'root') e.name = T.rootName;
-            else if (e.team) team.push(e);   // namesakes part again by their current facts, all together
-            else if (e.kind === 'leaf') { const c = caption(T, n, e.w, I.measure); e.name = c.name; e.sub = c.sub; e.two = c.two; }
-        });
-        captionTeam(T, team, I.measure);
-        G.els.forEach((e) => {
-            const el = I.els.get(e.k), sig = el && sigOf(I, e);
-            if (el && el.dataset.sig !== sig) { fill(I, el, e); el.dataset.sig = sig; }
-        });
-        I.pips.forEach((r) => sayPip(I, r));
-        T.nodes.forEach((n) => {
-            if (G.known.has(n.id) || I.arrived.has(n.id)) return;
-            const p = T.up(n);
-            I.arrived.set(n.id, p?.id || null);
-            I.parents.set(n.id, p?.id || null);
-            if (!p) return;
-            const tail = G.tails.get(p.id);
-            if (tail && bump(I, tail)) return;
-            const free = G.spots.get(p.id), spot = free && free.shift();
-            if (spot && spot.x >= 0 && spot.x + CELL <= G.w + 0.5 && spot.y + CELL <= G.h + 0.5) { land(I, n, spot, p.id === G.F ? 'run' : 'bud'); return; }
-            for (let q = p, i = 0; q && i < 64; q = T.up(q), i += 1) { if (I.els.has(`n:${q.id}`)) { pip(I, `n:${q.id}`, n, q); return; } }
-        });
-        if (I.hoverId) showTag(I, I.hoverId, true);
-        refocus(I);
-        teamDoor(I);
-    }
-    // The keyboard a map taken in had (release) goes on at its member's token, or the one read, unless the reader has
-    // gone on meanwhile.
-    function refocus(I) {
-        if (!I.focusTo) return;
-        const to = I.els.get(`n:${I.focusTo}`) || I.els.get(`n:${I.sel}`), a = document.activeElement;
+    // Where the gesture lands, once its motion has: the keyboard on what the reader moved to, unless they went on
+    // meanwhile; and after a move to something new (a member picked, a list opened), the member's own card or the list's
+    // first row comes up from under the composer (bringUp). A way back keeps the place it gave back.
+    function arrive(I, how) {
+        const key = I.focusTo, el = key ? control(I, key) : null, now = document.activeElement, words = wordsAt();
         I.focusTo = '';
-        if (!a || a === document.body) focusOn(to);
+        const chose = Boolean(words) && !(how.wordsWas && words.every((v, i) => v === how.wordsWas[i]));
+        const moved = chose || (how.focusWas && now && now !== document.body && now !== how.focusWas && now !== el);
+        if (el && el.isConnected && !moved) focusLanding(I, el);
+        // The feed moves once the reading owner's write has kept the card (a landing with nothing to move, under reduced
+        // motion or none travelling, arrives inside that write, whose restore would take the move back), and only for
+        // the reader's newest move.
+        if (how.reveal) queueMicrotask(() => {
+            if (I.disposed || !I.el || how.pickedAt !== I.pickedAt) return;
+            if (I.view === 'team') bringUp(I, I.roster.first());
+            else if (I.sel !== I.rootId) {
+                const card = [...I.box.querySelectorAll('.chat-live-card[data-map-place="plate"]')].find((c) => c.dataset.taskId === I.sel);
+                bringUp(I, card?.querySelector(':scope > .chat-live-summary-button'));
+            }
+        });
+    }
+    // What the reader moved to that lies past the feed's reading floor (the composer floats over its foot; the floor is
+    // its scroll padding, style.css) comes up into view, the feed moving the least it can; what stands in view stays.
+    function bringUp(I, el) {
+        const feed = I.feed || scrollerOf(I.el);
+        if (!feed || !el?.isConnected) return;
+        const by = el.getBoundingClientRect().bottom - feed.getBoundingClientRect().bottom + (parseFloat(getComputedStyle(feed).scrollPaddingBottom) || 0);
+        if (by > 0.5) feed.scrollBy({ top: by, behavior: reducedMotion() ? 'auto' : 'smooth' });
     }
 
-    // ---- a team's list: each member by name, whatever the map can draw -----------------------------------------------
-    // The map draws what fits; the list reaches everyone else (DESIGN §5). The read team's door and its "+N" open it, a
-    // finger in a row of beads too, at the member pressed; its foot jumps to the team's last member and back again.
-    function teamDoor(I) {
-        const owner = !I.compact && I.G && I.T ? I.T.by.get(I.G.F) : null, n = owner ? I.T.kids(owner.id).length : 0;
-        if (I.door.hidden !== n < 2) I.door.hidden = n < 2;   // an unchanged frame writes nothing
-        if (n >= 2) {
-            const kind = owner === I.T.root ? 'root' : 'team';   // a coordinator's door is no row of the root's card (MAP_PICK)
-            const label = kind === 'root' ? fmt('Team: {n} subagents', { n }) : fmt('Team of {name}: {n} subagents', { name: owner.name, n });
-            if (I.door.getAttribute('aria-label') !== label) I.door.setAttribute('aria-label', label);
-            if (I.door.dataset.kind !== kind) I.door.dataset.kind = kind;
+    // ---- the reader's moves -------------------------------------------------------------------------------------------
+    // A control by its key (`hub`, `team`, `back`, `root`, `parent`, `f:<id>` a fork row, or the list's own:
+    // task_map_roster.js), and back.
+    function control(I, key) {
+        // A folded fork's old row can still be mounted, but its Team door is the only visible landing.
+        if (key === 'team' || I.compact) return I.team;
+        if (key === 'hub') return I.page.hidden ? I.team : I.hub;
+        if (key === 'back') return I.view === 'team' ? I.roster.control('back') : I.back;
+        if (key === 'root') return I.up.hidden ? I.hub : I.up;
+        if (key === 'parent') return I.parent.hidden ? I.hub : I.parent;
+        if (key.startsWith('f:')) {
+            const id = key.slice(2);
+            if (I.view === 'team') return I.roster.control(`r:${id}`) || I.roster.start();
+            return I.rowEls.get(id) || (I.hub.dataset.hub === id || I.hub.dataset.member === id ? I.hub : null) || control(I, 'hub');
         }
-        syncList(I);
+        return I.roster.control(key) || (I.view === 'team' ? I.roster.start() : I.hub);
     }
-    // What a list holds: the team of `owner`, or the earliest generations the trunk's "…" holds.
-    const listed = (I, L) => {
-        if (!I.el || I.compact || !I.T) return [];
-        if (L.fold) return (I.G?.fold?.ids || []).map((id) => I.T.by.get(id)).filter(Boolean);
-        return I.T.by.has(L.owner) ? I.T.kids(L.owner) : [];
-    };
-    const listLabel = (I, L) => {
-        if (L.fold) return tr('task.map.earlier', 'Earlier generations');
-        const owner = I.T?.by.get(L.owner);
-        return !owner || owner === I.T.root ? tr('task.map.team', 'Team') : fmt('Team of {name}', { name: owner.name });
-    };
-    function syncList(I) {
-        const L = I.list;
-        if (!L || !L.binding) return;
-        const nodes = listed(I, L);
-        if (!nodes.length) { L.binding.close({ reason: 'gone' }); return; }
-        const label = listLabel(I, L), jump = L.back != null ? tr('task.map.back', 'Back') : tr('task.map.last', 'Last');
-        if (L.menu.getAttribute('aria-label') !== label) L.menu.setAttribute('aria-label', label);
-        if (L.jump.textContent !== jump) L.jump.textContent = jump;
-        const have = new Map([...L.body.children].map((r) => [r.dataset.id, r]));
-        for (const n of nodes) {
-            let r = have.get(n.id);
-            have.delete(n.id);
-            if (!r) {
-                r = document.createElement('button');
-                r.type = 'button'; r.className = 'task-map-row'; r.dataset.id = n.id; r.tabIndex = -1;
-                r.setAttribute('role', 'menuitemradio');
-                L.body.append(r);
-            }
-            const line = memberLine(n, I.T), sig = `${n.sig}|${line}`;
-            if (r.dataset.sig !== sig) {
-                r.innerHTML = `${tokenHtml(n)}<span class="task-map-row-words"><span class="task-map-row-name">${escapeHtmlText(n.name)}</span>`
-                    + `${line ? `<span class="task-map-row-line">${escapeHtmlText(line)}</span>` : ''}</span>`;
-                r.dataset.sig = sig;
-            }
-            const checked = String(n.id === I.sel);
-            if (r.getAttribute('aria-checked') !== checked) r.setAttribute('aria-checked', checked);
-            // Where its chip says the state otherwise to a screen reader (the owner's move), the row is heard as the chip says it.
-            const said = n.heard !== n.word ? `${n.name} · ${memberLine(n, I.T, true)}` : '';
-            if (said && r.getAttribute('aria-label') !== said) r.setAttribute('aria-label', said);
-            else if (!said && r.hasAttribute('aria-label')) r.removeAttribute('aria-label');
-        }
-        // A member gone from the team leaves its row, unless the reader's focus is on it.
-        have.forEach((r) => { if (r === document.activeElement) r.setAttribute('aria-disabled', 'true'); else r.remove(); });
-        const over = L.body.scrollHeight > L.body.clientHeight + 1;
-        if (L.foot.hidden === over) { L.foot.hidden = !over; L.binding.reposition(); }
+    function keyOf(I, node) {
+        if (!node || !I.el) return '';
+        if (node === I.team) return 'team';
+        if (!I.el.contains(node)) return '';
+        if (I.roster.el.contains(node)) return I.roster.keyOf(node);
+        if (node === I.hub) return 'hub';
+        if (node.closest('.task-map-row')) return `f:${node.closest('.task-map-row').dataset.member}`;
+        return node === I.up ? 'root' : node === I.parent ? 'parent' : node.closest('[data-back]') ? 'back' : '';
     }
-    // `ownerId` the team's owner, or with `fold` the trunk's "…". Members' names are their authors' words: the list is
-    // marked authored, so the page's language overlay never takes a name for chrome; its own words come from tr/fmt.
-    function openList(I, ownerId, anchor, at, fold = false) {
-        // The button whose list stands open closes it (Team, "…", "+N"): a menu's own button toggles it.
-        if (I.list?.binding && I.list.anchor === anchor && anchor?.tagName === 'BUTTON') {
-            I.list.binding.close({ restoreFocus: true, reason: 'toggle' });
-            return;
-        }
-        I.list?.binding?.close({ reason: 'replaced' });
-        const L = { owner: ownerId, fold, anchor, back: null, binding: null };
-        if (!listed(I, L).length || !anchor?.isConnected) return;
-        const menu = document.createElement('div');
-        menu.className = 'ui-popup task-map-list';
-        menu.setAttribute('role', 'menu');
-        menu.setAttribute('data-i18n-authored', '');
-        menu.innerHTML = '<div class="ui-popup-body scroll-fade-y"></div><div class="task-map-list-foot" hidden>'
-            + '<button type="button" role="menuitem" class="task-map-jump"></button></div>';
-        Object.assign(L, { menu, body: menu.firstElementChild, foot: menu.lastElementChild, jump: menu.querySelector('.task-map-jump') });
-        document.body.append(menu);
-        I.list = L;
-        if (anchor.hasAttribute('aria-expanded')) anchor.setAttribute('aria-expanded', 'true');
-        L.binding = bindMenu(menu, { anchor, align: 'start', initialFocus: false, onClose: () => {
-            menu.remove();
-            if (anchor.hasAttribute('aria-expanded')) anchor.setAttribute('aria-expanded', 'false');
-            // A settled tree's own fold, held while the list was open, comes once it closes (render).
-            if (I.list === L) { I.list = null; if (I.settled) schedule(I, 'live'); }
-        } });
-        menu.addEventListener('click', (e) => onListClick(I, L, e));
-        syncList(I);
-        // It opens where the reader is: at the member pressed, else the one read, else the team's first.
-        const id = at || I.sel, row = [...L.body.children].find((r) => r.dataset.id === id) || L.body.firstElementChild;
-        if (row) {
-            const top = row.getBoundingClientRect().top - L.body.getBoundingClientRect().top + L.body.scrollTop;
-            L.body.scrollTop = Math.max(0, top - (L.body.clientHeight - row.offsetHeight) / 2);
-            focusOn(row);
-        }
-    }
-    function onListClick(I, L, ev) {
-        const t = ev.target;
-        if (t?.closest?.('.task-map-jump')) {
-            // "Last" remembers where the reader was; the same button takes them back there.
-            const b = L.body, back = L.back != null, to = back ? L.back : b.scrollHeight - b.clientHeight;
-            L.back = back ? null : b.scrollTop;
-            try { b.scrollTo({ top: to, behavior: reducedMotion() ? 'auto' : 'smooth' }); } catch { b.scrollTop = to; }
-            L.jump.textContent = back ? tr('task.map.last', 'Last') : tr('task.map.back', 'Back');
-            return;
-        }
-        const r = t?.closest?.('.task-map-row');
-        if (!r || r.getAttribute('aria-disabled') === 'true') return;
-        L.binding.close({ reason: 'action' });
-        pick(I, r.dataset.id, 'list');
-    }
+    // The control the reader lands on with a member: its own fork's centre where it leads a team, else its row.
+    const selKey = (I) => (I.T && I.T.kids(I.sel).length ? 'hub' : `f:${I.sel}`);
 
-    // ---- gestures ----------------------------------------------------------------------------------------------------
-    function pick(I, id, from) {
-        if (!id || !I.T?.by.has(id)) return;
-        I.mode = 'open';
-        I.pickedAt = ++picks;
-        I.focusSel = from === 'map' || from === 'keys' || from === 'list';
-        I.focusWas = focusKey(I); I.wordsWas = wordsAt();
-        // The map stays where the reader pressed it, even at the live edge and when the pick stands as it was; what
-        // changes is below it.
+    // Where the reader stood: what they read, the list's words and scroll, and the control the move left from (`from`,
+    // the row or door pressed, the field Enter was pressed in), which a press in Safari does not focus; the keyboard's
+    // own place where the move did not come from the map (a landing, a key elsewhere).
+    function snapshot(I, from = null) {
+        const by = from && (from === I.team || I.el?.contains(from)) ? from : document.activeElement;
+        const list = I.view === 'team' ? I.roster.state(by) : { query: '', at: 0 };
+        return { sel: I.sel, view: I.view, whole: I.whole, owner: I.owner, query: list.query, at: list.at, mode: I.mode,
+            forkOf: I.forkOf, focus: keyOf(I, by), top: holder(I).getBoundingClientRect().top };
+    }
+    // What stands still through a gesture: the work card the map stands in (its root's own card; for an earlier
+    // episode, the container it heads in its successor's history). The map itself moves inside it, beside the root's
+    // words for a wide card's fork and under its foot for the Team list, so it is no bookmark
+    // (chat_reading_position.js mutate).
+    function holder(I) {
+        const root = records.get(I.rootId);
+        return owns(I, root) ? root.root : I.box;
+    }
+    // One gesture's write: what the reader held before it (the keyboard, on the map or elsewhere, and words selected),
+    // then the change drawn, its card kept where it stands; `fork` the team a way back draws again, `top` the card's
+    // drawn top where the reader stood before the move a way back undoes (they may have scrolled since).
+    function gesture(I, fresh = false, fork = '', top = NaN, reveal = false) {
+        const a = document.activeElement;
+        const how = { kind: 'gesture', fresh, fork, reveal, pickedAt: I.pickedAt, focusWas: a, onMap: Boolean(a && (I.el?.contains(a) || a === I.team)),
+            wordsWas: wordsAt(), before: reducedMotion() ? null : rectsOf(I) };
         claim();
-        if (drawnFor(I, id)) { afterMotion(I); return; }
-        I.sel = id;
-        write(() => render(I, { kind: 'gesture', selChanged: true }), { keep: I.el });
+        write(() => render(I, how), { keep: holder(I), ...(Number.isFinite(top) ? { keepViewportTop: top } : {}) });
     }
-    function hideTag(I) {
-        I.hoverId = null;
-        if (I.tag) I.tag.hidden = true;
-        I.layer?.querySelector('.task-map-bead[data-cur]')?.removeAttribute('data-cur');
+    // The team a view draws: its list's, or its fork's (`fork` kept, else the member's own team or its parent's).
+    const drawn = (I, fork = '') => (I.view === 'team' ? I.owner : fork || teamOwner(I.T, I.T.by.get(I.sel) || I.T.root).id);
+    function go(I, change, focus = '', from = null) {
+        if (!I.T || I.disposed) return;
+        const was = { view: I.view, owner: I.view === 'team' ? I.owner : I.forkOf };
+        I.trail.push(snapshot(I, from));
+        if (I.trail.length > 64) I.trail.shift();
+        Object.assign(I, { query: '', at: 0 }, change, { mode: 'open', pickedAt: ++picks });
+        I.focusTo = focus || (I.view === 'team' ? '' : selKey(I));
+        gesture(I, was.view !== I.view || was.owner !== drawn(I), '', NaN, true);
+        if (I.view === 'team' && !focus) focusOn(I.roster.start());
     }
-    // `again`: the member under the pointer still, whose words a background change may have changed.
-    function showTag(I, id, again = false) {
-        if (!id || (id === I.hoverId && !again) || !I.G) return;
-        const n = I.T.by.get(id), p = I.G.pos.get(id), el = I.els.get(`b:${id}`), words = n && [n.name, memberLine(n, I.T)].filter(Boolean).join(' · ');
-        if (again && words === I.tag.textContent) return;
-        hideTag(I);
-        if (!n || !p) return;
-        I.hoverId = id;
-        if (el) el.dataset.cur = '1';
-        I.tag.textContent = words;
-        I.tag.hidden = false;
-        const w = I.tag.offsetWidth || 120, x = Math.max(0, Math.min(I.G.w - w, p.x - w / 2)), y = p.y - 34 < -10 ? p.y + 10 : p.y - 34;
-        I.tag.style.transform = `translate(${x.toFixed(0)}px,${y.toFixed(0)}px)`;
+    // Back: where the reader was before their last move, or, with nothing kept, a level up; `home` the root's own fork.
+    function unwind(I, home = false) {
+        if (!I.T || I.disposed) return;
+        const T = I.T, was = { view: I.view, owner: I.view === 'team' ? I.owner : I.forkOf };
+        let s = home ? null : I.trail.pop();
+        while (s && !T.by.has(s.sel)) s = I.trail.pop();
+        const first = home ? I.trail[0] : null;
+        if (home) {
+            I.trail = [];
+            Object.assign(I, { sel: I.rootId, view: 'fork', whole: false, owner: '', query: '', at: 0 });
+            I.focusTo = 'hub';
+        } else if (s) {
+            Object.assign(I, { sel: s.sel, view: s.view, whole: s.whole, owner: s.owner, query: s.query, at: s.at, mode: s.mode });
+            I.focusTo = s.focus || (s.view === 'team' ? '' : selKey(I));
+        } else if (I.view === 'team') {
+            Object.assign(I, { view: 'fork' });
+            I.focusTo = selKey(I);
+        } else {
+            const up = T.up(T.by.get(I.sel));
+            Object.assign(I, { sel: up ? up.id : I.rootId });
+            I.focusTo = selKey(I);
+        }
+        // Home, or up to it with no earlier place kept: a settled tree folds behind its door again (render keeps a live
+        // one and an opened card's open), whatever opened it (a map that took in another's pick included).
+        if (!s && I.sel === I.rootId && I.view === 'fork') I.mode = 'auto';
+        I.pickedAt = ++picks;
+        const fork = s?.view === 'fork' ? s.forkOf || '' : '';
+        // A list with no control kept starts where a fresh one does; decided before the write, whose landing may come at
+        // once (reduced motion) and put the keyboard on the kept control already.
+        const start = I.view === 'team' && !I.focusTo;
+        gesture(I, was.view !== I.view || was.owner !== drawn(I, fork), fork, (s || first)?.top);
+        if (start) focusOn(I.roster.start());
     }
-    function nearBead(I, hit, ev) {
-        const e = I.G?.box.get(hit.dataset.k);
-        if (!e || !e.ids) return null;
-        const r = I.canvas.getBoundingClientRect(), sc = (r.width / (I.canvas.offsetWidth || r.width)) || 1;
-        const x = (ev.clientX - r.left) / sc, y = (ev.clientY - r.top) / sc;
-        let best = null, d = Infinity;
-        e.ids.forEach((id) => { const p = I.G.pos.get(id); if (!p) return; const q = (p.x - x) ** 2 + (p.y - y) ** 2; if (q < d) { d = q; best = id; } });
-        return best;
+    // A member pressed (`from` the control pressed): picked; pressed again where it is read, the reader's step back,
+    // unless it came to lead a team the fork does not draw yet, which it opens; the root goes home.
+    function pick(I, id, from = null) {
+        if (!id || !I.T?.by.has(id)) return;
+        if (id === I.rootId) { unwind(I, true); return; }
+        if (id === I.sel && I.view !== 'team' && (I.forkOf === id || !I.T.kids(id).length)) { unwind(I); return; }
+        go(I, { sel: id, view: 'fork' }, '', from);
+    }
+    function onTeam(I) {
+        if (!I.T || I.disposed) return;
+        if (I.view === 'team') { unwind(I); return; }
+        const f = I.T.by.get(I.forkOf) || I.T.root;
+        go(I, { view: 'team', owner: f.id, whole: f === I.T.root }, '', I.team);
+    }
+    function onRoster(I, kind, value, from) {
+        if (kind === 'back') unwind(I);
+        else if (kind === 'all') go(I, { view: 'team', owner: I.rootId, whole: true }, '', from);
+        else if (kind === 'pick') pick(I, value, from);
     }
     function onClick(I, ev) {
         const t = ev.target;
-        if (!t?.closest || t.closest('.task-map-els > .ghost')) return;   // what a flight leaves acts no more (a key on it too)
-        if (t.closest('button.task-map-team')) {
-            const open = !I.compact;
-            I.mode = open ? 'fold' : 'open';
-            claim();
-            write(() => render(I, { kind: open ? 'still' : 'gesture' }), { keep: I.el });
-            focusOn(I.lead.querySelector('.task-map-team'));
-            return;
-        }
-        if (t.closest('.task-map-door')) { if (I.G) openList(I, I.G.F, I.door); return; }
-        const fold = t.closest('.task-map-fold');
-        if (fold) { openList(I, '', fold, I.G?.fold?.ids.slice(-1)[0], true); return; }
-        const pp = t.closest('.task-map-pip');
-        if (pp) { pick(I, pp.dataset.new, 'map'); return; }
-        const more = t.closest('.task-map-more');
-        if (more) {
-            // Arrivals open with their newest member; otherwise the number opens its team's list at the first it holds.
-            const e = I.G?.box.get(more.dataset.k), owner = more.dataset.owner;
-            if (e?.fresh) pick(I, I.T.kids(owner).slice(-1)[0]?.id || owner, 'map');
-            else openList(I, owner, more, more.dataset.next);
-            return;
-        }
-        const go = t.closest('.task-map-bead[data-go]');
-        if (go) {
-            const owner = I.T.up(I.T.by.get(go.dataset.go))?.id;
-            if (I.touch && owner && !go.classList.contains('ui-hit-area')) openList(I, owner, go, go.dataset.go);   // reach()
-            else pick(I, go.dataset.go, 'map');
-            return;
-        }
-        const hit = t.closest('.task-map-hit');
-        if (hit) {
-            // A finger in a coordinator's cluster picks the coordinator, whose team then opens with captions; in a row of
-            // beads it opens their team's list at the bead under it. A pointer takes the nearest bead, which it names.
-            if (I.touch && hit.dataset.role === 'bud') pick(I, hit.dataset.owner, 'map');
-            else if (I.touch) openList(I, hit.dataset.owner, hit, nearBead(I, hit, ev));
-            else pick(I, nearBead(I, hit, ev) || I.hoverId, 'map');
-            return;
-        }
-        const node = t.closest('.task-map-node');
-        if (!node) return;
-        pick(I, node.dataset.id, 'map');   // a token is its own member's; its pip is the way to the arrivals
+        if (!t?.closest || I.roster.el.contains(t)) return;   // the list answers its own presses (onRoster)
+        const b = t.closest('[data-back], [data-root], [data-parent], [data-hub], [data-member]');
+        if (!b || !I.el.contains(b) || !I.T) return;
+        if (b.hasAttribute('data-back')) unwind(I);
+        else if (b.hasAttribute('data-root')) unwind(I, true);
+        else if (b.hasAttribute('data-parent')) pick(I, I.T.up(I.T.by.get(I.sel))?.id, b);
+        else if (b.dataset.hub) { const f = I.T.by.get(b.dataset.hub); if (f) go(I, { view: 'team', owner: f.id, whole: f === I.T.root }, '', b); }
+        else pick(I, b.dataset.member, b);
     }
     function onKeys(I, ev) {
-        const node = ev.target?.closest?.('.task-map-node');
-        if (!node || ev.metaKey || ev.ctrlKey || ev.altKey || !I.T) return;
-        // A key's pick still in flight keeps the keyboard on the token it left: the next key goes on from the pick.
-        const T = I.T, n = T.by.get(I.motion && I.focusSel ? I.sel : node.dataset.id);
-        if (!n) return;
-        const par = T.up(n), sib = par ? T.kids(par.id) : [n], i = sib.indexOf(n);
-        const to = { ArrowLeft: par, ArrowRight: T.kids(n.id)[0], ArrowUp: sib[i - 1], ArrowDown: sib[i + 1] }[ev.key];
+        // A key that confirms or dismisses an input method's composition (the list's field) is the field's, not a move.
+        if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.isComposing || ev.keyCode === 229 || !I.T) return;
+        if (ev.key === 'Escape') {
+            if (I.view === 'team' || I.sel !== I.rootId || I.trail.length) { ev.preventDefault(); ev.stopPropagation(); unwind(I); }
+            return;
+        }
+        // The arrows walk the fork's rows and its centre; they only move the keyboard, a press picks.
+        const rows = [...I.rows.children], i = rows.indexOf(ev.target.closest?.('.task-map-row'));
+        const to = ev.target === I.hub ? { ArrowRight: rows.find((b) => b.getAttribute('aria-pressed') === 'true') || rows[0] }[ev.key]
+            : i < 0 ? null : { ArrowDown: rows[i + 1], ArrowUp: rows[i - 1], ArrowLeft: I.hub, Home: rows[0], End: rows[rows.length - 1] }[ev.key];
         if (!to) return;
         ev.preventDefault();
-        pick(I, to.id, 'keys');
+        focusOn(to);
     }
 
     // ---- the seam -------------------------------------------------------------------------------------------------------
@@ -998,7 +902,7 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         /** A navigation landing on `node` (a quote, a search row, a work's card, a member's notes): the member holding it
          *  becomes the one read under its map, its earlier episode opens and so does its card for a landing inside it, then
          *  a tucked deck opens as before. The innermost member wins, so a walk up through its ancestors never leaves an
-         *  ancestor selected. */
+         *  ancestor selected; Back returns to where the reader was. */
         surface(node) {
             // The root's container, drawn or not yet (its first paint waits for a frame): a member's own container has no map.
             let I = null;
@@ -1017,61 +921,72 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
                 if (owner && owner.root === host && host.dataset.expanded !== '1') disclose(owner);
                 if (node !== card && card.dataset.expanded !== '1') disclose(records.get(id));   // a landing inside it, as exact() does
                 for (let d = I.box.closest('details'); d; d = d.parentElement?.closest('details')) if (!d.open) d.open = true;
-                // A map whose last paint found no room (a hidden page) draws this selection once it has its width.
-                const moved = !drawnFor(I, id) || card.dataset.mapPlace !== 'plate';
-                I.mode = 'open';
-                I.sel = id;
-                I.pickedAt = ++picks;
-                if (moved) write(() => render(I, { kind: 'gesture', selChanged: true }));
+                const moved = I.sel !== id || I.view !== 'fork' || card.dataset.mapPlace !== 'plate';
+                if (moved && I.T) { I.trail.push(snapshot(I)); if (I.trail.length > 64) I.trail.shift(); }
+                Object.assign(I, { sel: id, view: 'fork', mode: 'open', pickedAt: ++picks });
+                if (moved) write(() => render(I, { kind: 'jump' }));
             }
             return deck(node) || node || null;
         },
         /** A card a late parent takes in (chat.js): `put()` moves it there. The map it carried as a root lets go at once,
          *  its reader's pick and keyboard (the move itself takes the focus away) read on by the map that takes it in.
          *  Where the reader is, the keyboard or else the words they selected, is their newest place: in the moving cards
-         *  (this one or a member under it) that map reads the card holding it; in that map itself, its tokens or the
+         *  (this one or a member under it) that map reads the card holding it; in that map itself, its controls or the
          *  card it reads, it reads on what it reads, whatever the moving map picked. The focus, caret and selection in
          *  the moving cards stand again once that map has placed them (chat_render_batch.js), only in a mounted place:
          *  chat.js (takeIn) stands a parent not shown yet before it takes a shown card in. */
         moved(record, put = () => {}) {
             const I = record?.isSubagent && !destroyed ? instances.get(record.subagentsEl) : null;
-            const a = document.activeElement, focus = I?.el?.contains(a) ? a.closest?.('.task-map-node')?.dataset.id || I.sel : '';
+            const a = document.activeElement;
             const place = destroyed ? null : readerAt();
-            const at = !focus && record?.root?.contains(place) ? place.closest('.chat-live-card.subagent')?.dataset.taskId : '';
-            const held = at ? { sel: at, pickedAt: ++picks, focus } : undefined;
+            const inMap = I?.el?.contains(place) || I?.team?.contains(place);
+            const at = !inMap && record?.root?.contains(place) ? place.closest('.chat-live-card.subagent')?.dataset.taskId : '';
+            // Across maps the centre's member may stand in a row, not at the receiving fork's centre.
+            const focus = inMap ? (a === I.hub ? `f:${I.forkOf}` : keyOf(I, a)) : '';
+            // Returning to an open list or fork is a newer place than either map's last pick, even without a new press.
+            const held = at ? { sel: at, pickedAt: ++picks } : I ? { sel: I.sel, pickedAt: inMap ? ++picks : I.pickedAt,
+                focus, list: listOf(I) } : undefined;
+            // Keep the fork and its visible rows when reading on at the same member. The old root itself joins as a row.
+            if (I?.view === 'fork' && held.sel === I.sel && I.sel !== I.rootId && I.held?.owner === I.forkOf) {
+                held.fork = I.held;
+            }
             const saved = record?.root?.isConnected ? keepSelection(document) : null;
             put();
             const J = destroyed ? null : holderOf(record?.root);
-            if (J?.box.contains(place) && !record.root.contains(place)) J.pickedAt = ++picks;
-            if (I) release(I, focus, held);
+            // That map's own place: its cards, its fork or list (in its root's card) and its Team door.
+            const reads = J && [J.box, J.el, J.team].some((part) => part?.contains(place));
+            if (reads && !inMap && !record.root.contains(place)) J.pickedAt = ++picks;
+            if (I) release(I, held);
             else if (held && J) takeIn(J, held);
             if (saved) restoreSelection(document, record.root, saved);
         },
-        /** A card chat.js forgets: the map it carried, with its observers and its open list, goes with it. */
+        /** A card chat.js forgets: the map it carried, with its observers, goes with it. */
         release(record) {
             waiting.delete(record?.groupId);
             const I = instances.get(record?.subagentsEl);
             if (I) release(I);
         },
-        /** The room is covered or left: an open list closes, as the room's other transient menus do. */
+        /** The room is covered or left: a pointer's light on a row goes out with it (the list is the card's own page). */
         closeLists() {
-            for (const I of instances.values()) I.list?.binding?.close({ reason: 'gone' });
+            letGo();
+            for (const I of instances.values()) if (I.el && !I.disposed) light(I, '');
         },
         /** The reader's language changed (chat.js handleHistoryLanguage): the maps' own words are said again where they
          *  stand, nothing laid out anew and the selection kept. Members' names are their authors' and stay. */
         retranslate() {
             for (const I of instances.values()) {
                 if (!I.el || I.disposed) continue;
-                I.door.firstElementChild.textContent = tr('task.map.team', 'Team');
-                I.canvas.setAttribute('aria-label', tr('task.map.label', 'Subagent map'));
-                I.countsHtml = ''; I.leadHtml = '';
-                I.els.forEach((el) => { delete el.dataset.sig; });
-                I.list?.body.querySelectorAll('.task-map-row').forEach((r) => { delete r.dataset.sig; });
+                I.rowEls.forEach((b) => { delete b.dataset.sig; });
+                delete I.hub.dataset.sig;
+                I.roster.retranslate();
+                paintConvertDoor(records.get(I.rootId));   // its root's glyph door is named in words too (work_portal.js)
                 schedule(I, 'live');
             }
         },
         dispose() {
+            letGo();
             destroyed = true;
+            feed?.removeEventListener?.('pointerdown', pressing, true);
             waiting.clear();
             for (const I of [...instances.values()]) release(I);
         },

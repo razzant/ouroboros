@@ -14,17 +14,12 @@ def _isolate_settings(tmp_path, monkeypatch):
     data_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(settings_path))
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data_dir))
-    # Reload the config module so it picks up the patched paths.
-    import importlib
     import ouroboros.config as cfg
 
-    importlib.reload(cfg)
-    yield cfg
-    # Restore by reloading once more without the override on teardown so
-    # downstream tests in the same process see the real settings path.
-    monkeypatch.delenv("OUROBOROS_SETTINGS_PATH", raising=False)
-    monkeypatch.delenv("OUROBOROS_DATA_DIR", raising=False)
-    importlib.reload(cfg)
+    # Reloading the module would strand every previously imported settings reader.
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", settings_path)
+    monkeypatch.setattr(cfg, "DATA_DIR", data_dir)
+    return cfg
 
 
 def test_settings_defaults_include_mcp_keys(_isolate_settings):

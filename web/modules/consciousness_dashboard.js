@@ -23,7 +23,7 @@ import { switchActionWords, switchReadingWords, turnConsciousness } from './cons
 import { openCircles, openPlaceSheet } from './place_sheet.js';
 import { openTaskReference, taskReferenceHtml } from './task_reference.js';
 import { writeTextInPlace, writeTextNodeInPlace } from './selection_lifecycle.js';
-import { CODECS, GUARDED_WRITERS, WRITERS } from './settings_controls.js';
+import { CODECS, GUARDED_WRITERS, WRITERS, settingsSnapshot } from './settings_controls.js';
 import { mountTabSettings } from './dashboard.js';
 import { liveDoor, livePageShown, mountLivePage, watchLivePage } from './live_pages.js';
 import { whenName } from './evolution.js';
@@ -39,9 +39,17 @@ const dots = () => statusMarkHtml('consciousness-mark', { shape: 'moving', hue: 
 
 // The wake range is refused before anything is sent when its shortest wait is above its longest: the server would take
 // it and wake at the shortest (runtime_limits.get_bg_wakeup_max_sec).
-WRITERS.wakeRange = (row, value, options) => (Number(value?.[0]) > Number(value?.[1])
-    ? { state: 'refused', effect: '', withheld: '', message: 'The shortest wait is above the longest.', code: 'invalid_value' }
-    : WRITERS.generic(row, value, options));
+WRITERS.wakeRange = (row, value, options) => {
+    const settings = settingsSnapshot();
+    const range = options.only ? row.keys.map((key, i) => options.only.includes(key) ? value[i] : settings?.[key]) : value;
+    if (Number(range?.[0]) > Number(range?.[1])) {
+        return { state: 'refused', effect: '', withheld: '', message: 'The shortest wait is above the longest.', code: 'invalid_value' };
+    }
+    // The untouched value participates in validation, not persistence. Its token still protects that comparison.
+    const guards = Object.fromEntries(row.keys.filter((key) => settings?._meta?.tokens?.[key]).map((key) => [key, settings._meta.tokens[key]]));
+    return WRITERS.generic(row, range, options.only && Object.keys(guards).length
+        ? { ...options, ifUnchanged: { ...guards, ...options.ifUnchanged } } : options);
+};
 GUARDED_WRITERS.add('wakeRange');  // Undo's token and unset keys go to the generic write with the rest
 
 /** Seconds as the words a person reads: minutes below an hour, hours from there. */
@@ -413,6 +421,7 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
     let generation = 0;
     let timer = 0;
     let destroyed = false;
+    let automatic = null;  // the read the page made by itself, while it is out (refresh)
     const shown = () => !document.hidden && Boolean(livePageShown('consciousness'));
 
     // A refresh that found nothing new leaves a region's nodes alone, so focus and reading position stay.
@@ -466,7 +475,7 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
         if (view && shown()) {
             if (disagrees && !rereading) {
                 rereading = true;
-                void Promise.all([readState(), refresh()]).finally(() => { rereading = false; });
+                void Promise.all([readState(), refresh({ auto: true })]).finally(() => { rereading = false; });
             } else if (!disagrees && view.taskId !== heldTask) void readState();
             heldTask = view.taskId;
         }
@@ -594,19 +603,28 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
         }
     };
 
-    async function refresh() {
+    // A read the page makes by itself (`auto`: its period, its return, a held wake the state disagrees on) ends when the
+    // page or its window is put away (from when the page's state says so, before that is heard), before its fallback, its
+    // words and its period; a read someone asked for (the page opened, even behind a hidden window, a press, a command's
+    // settle) finishes behind them (#5037).
+    async function refresh({ auto = false } = {}) {
         if (destroyed) return;
         const current = ++generation;
+        automatic?.abort();  // a newer read stands
+        const own = automatic = auto ? new AbortController() : null;
+        const init = own ? { signal: own.signal } : {};
+        const ended = () => destroyed || current !== generation || Boolean(own) && (own.signal.aborted || !shown());
         const earlier = Boolean(snapshot);
         sayStatus(null, earlier ? '' : 'Reading…');
         let next = null;
         let readError = '';
-        try { next = await read(); } catch (error) {
+        try { next = await read(init); } catch (error) {
+            if (ended()) return;  // a newer read stands, or this one ended: none reads the fallback for it
             // A server without the panel (404) is read from its state; any other failure keeps the painted rows and says so.
             const served = error?.status !== 404;
             if (served) readError = failureText(error);
             try {
-                const state = await readFallback();
+                const state = await readFallback(init);
                 // Without earlier rows, the failure is the lists' notice: the host's template, the error its literal value.
                 next = served ? { ...state, recentWakes: snapshot?.recentWakes ?? null,
                     coverageNotice: snapshot?.recentWakes ? snapshot.coverageNotice
@@ -614,7 +632,7 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
                     coverage: snapshot?.recentWakes ? snapshot.coverage : `Recent wakes could not be read: ${readError}` } : state;
             } catch (fallbackError) { readError = failureText(fallbackError); }
         }
-        if (destroyed || current !== generation) return;
+        if (ended()) return;
         if (next) snapshot = next;
         if (toggling && Date.now() - toggledAt >= COMMAND_SETTLE_MS) toggling = '';
         // One sentence per fact, each ending once: a reason that already ends its sentence gets no second full stop.
@@ -626,10 +644,13 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
         schedule();
     }
 
+    // The period runs while the page is on screen in a window in view, and asks again when it fires: a window put away or
+    // a page left reads nothing until the page is shown again, which reads once and resumes the period (#5037).
     function schedule() {
         clearTimeout(timer);
-        if (!destroyed && shown()) timer = setTimeout(refresh, REFRESH_MS);
+        if (!destroyed && shown()) timer = setTimeout(() => { if (shown()) void refresh({ auto: true }); }, REFRESH_MS);
     }
+    const rest = () => { clearTimeout(timer); automatic?.abort(); };  // put away: the period stops, its read ends
 
     const onToggle = (event) => {
         if (event.target.matches?.('.consciousness-details')) { detailsOpen = event.target.open; return; }
@@ -708,11 +729,15 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
     body.addEventListener('click', onClick);
     body.addEventListener('toggle', onToggle, true);
     // Shown by its tab or its Settings row (it reads), or by returning to the list that shows it (it reads in a window in view).
-    const offShown = watchLivePage('consciousness', state, { shown: (how) => { if (how === 'opened' || shown()) void refresh(); }, hidden: () => clearTimeout(timer) });
+    const offShown = watchLivePage('consciousness', state, { hidden: rest,
+        shown: (how) => { if (how === 'opened') void refresh(); else if (shown()) void refresh({ auto: true }); } });
+    // The window put away rests the page; brought back with the page on screen under either list, the page reads once.
+    const onVisibility = () => { if (document.hidden) rest(); else if (livePageShown('consciousness')) void refresh({ auto: true }); };
+    document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('ouro:language-changed', onLanguage);
     // The card's frame at once, before any read: the wake rows then always arrive through the keyed per-group painter.
     paint();
-    if (shown()) void refresh();
+    if (shown()) void refresh({ auto: true });
     return {
         refresh,
         destroy() {
@@ -721,10 +746,11 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
             held?.destroy();
             cards.dispose();
             releaseNotes(body);
-            clearTimeout(timer);
+            rest();
             body.removeEventListener('click', onClick);
             body.removeEventListener('toggle', onToggle, true);
             offShown();
+            document.removeEventListener('visibilitychange', onVisibility);
             unmount();
             window.removeEventListener('ouro:language-changed', onLanguage);
         },

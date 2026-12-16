@@ -809,27 +809,6 @@
 "raw_name": "lookup"
 }
 ],
-"33b966e364f2": [
-"access",
-"attachment_import",
-"attachment_paths",
-"computer",
-"computer_confirmation",
-"continue_carrier",
-"continue_from",
-"directory_strategy",
-"effort",
-"input_files",
-"knowledge_notes",
-"max_seconds",
-"mode",
-"override_plan_readiness",
-"prompt",
-"retry_of",
-"scope_paths",
-"subagent_id",
-"workspace"
-],
 "33e6165e5ba6": [
 "browse_page",
 "browser_action",
@@ -2368,6 +2347,40 @@
 "read_file",
 "search_code"
 ],
+"8cf588ed5b46": [
+"acceptance_claims",
+"access",
+"allowed_origins",
+"attachment_import",
+"attachment_paths",
+"computer",
+"computer_confirmation",
+"constraints",
+"context",
+"deadline_at",
+"delegation_intent",
+"effort",
+"expected_output",
+"inherited_attachment_paths",
+"input_files",
+"input_sources",
+"knowledge_notes",
+"max_children",
+"may_fan_out",
+"may_mutate",
+"memory_mode",
+"memory_view",
+"mode",
+"objective",
+"persistent",
+"requested_depth",
+"required_capabilities",
+"role",
+"route_options",
+"subagent_id",
+"supervisor",
+"workspace_root"
+],
 "9363a55852f2": [
 "advisory_review",
 "ask_sender",
@@ -2771,38 +2784,6 @@
 "analyze_screenshot",
 "vlm_query",
 "view_image"
-],
-"a5e3ac37697c": [
-"acceptance_claims",
-"access",
-"allowed_origins",
-"attachment_import",
-"attachment_paths",
-"computer",
-"computer_confirmation",
-"constraints",
-"context",
-"deadline_at",
-"delegation_intent",
-"effort",
-"expected_output",
-"input_files",
-"input_sources",
-"knowledge_notes",
-"max_children",
-"may_fan_out",
-"may_mutate",
-"memory_mode",
-"memory_view",
-"mode",
-"objective",
-"requested_depth",
-"required_capabilities",
-"role",
-"route_options",
-"subagent_id",
-"supervisor",
-"workspace_root"
 ],
 "a838bcfa58e6": [
 "browse_page",
@@ -3249,6 +3230,28 @@
 "submit_skill_to_hub",
 "vcs_commit_reviewed",
 "web_search"
+],
+"b68734a813b4": [
+"access",
+"attachment_import",
+"attachment_paths",
+"computer",
+"computer_confirmation",
+"continue_carrier",
+"continue_from",
+"directory_strategy",
+"effort",
+"input_files",
+"knowledge_notes",
+"max_seconds",
+"mode",
+"override_plan_readiness",
+"persistent",
+"prompt",
+"retry_of",
+"scope_paths",
+"subagent_id",
+"workspace"
 ],
 "bc31ff344c5c": [
 "apply_patch",
@@ -4804,7 +4807,7 @@
 ]
 },
 "delegate_start": {
-"params": "@33b966e364f2"
+"params": "@b68734a813b4"
 },
 "edit_batch": {
 "enums": {
@@ -5526,7 +5529,7 @@
 ]
 },
 "delegate_start": {
-"params": "@33b966e364f2"
+"params": "@b68734a813b4"
 },
 "finish_task": {
 "params": [
@@ -5542,7 +5545,7 @@
 ]
 },
 "schedule_subagent": {
-"params": "@a5e3ac37697c"
+"params": "@8cf588ed5b46"
 }
 },
 "omissions": "@1ebd517d8fdd",
@@ -6018,7 +6021,7 @@
 ]
 },
 "delegate_start": {
-"params": "@33b966e364f2"
+"params": "@b68734a813b4"
 },
 "finish_task": {
 "params": [
@@ -6034,7 +6037,7 @@
 ]
 },
 "schedule_subagent": {
-"params": "@a5e3ac37697c"
+"params": "@8cf588ed5b46"
 },
 "verify_and_record": {
 "enums": {
@@ -6200,7 +6203,7 @@
 ]
 },
 "delegate_start": {
-"params": "@33b966e364f2"
+"params": "@b68734a813b4"
 },
 "finish_task": {
 "params": [
@@ -6216,7 +6219,7 @@
 ]
 },
 "schedule_subagent": {
-"params": "@a5e3ac37697c"
+"params": "@8cf588ed5b46"
 }
 },
 "omissions": "@1ebd517d8fdd",

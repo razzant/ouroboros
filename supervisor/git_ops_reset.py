@@ -23,7 +23,9 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import uuid
+from contextlib import suppress
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.deployment_policy import BODY_STATUS, body_replacement_refusal
@@ -389,6 +391,8 @@ def checkout_and_reset(branch: str, reason: str = "unspecified",
         return UnappliedCheckout(False, refusal)
     if _go()._update_checkout.colab_checkout_kind(_go().current_repo_dir()) == "foreign":
         return UnappliedCheckout(False, _go()._update_checkout.FOREIGN_COLAB_CHECKOUT)
+    if refusal := _go()._update_checkout.boot_checkout_refusal(_go().current_repo_dir()):
+        return UnappliedCheckout(False, refusal)
     receipt = _bootstrap_receipt()
     if reason == "bootstrap" and receipt and receipt.get("branch") == branch:
         if receipt == _bootstrap_snapshot():
@@ -600,6 +604,7 @@ def sync_runtime_dependencies(reason: str) -> Tuple[bool, str]:
         return True, skipped
 
     cmd, source, req_path = _dependency_install_plan(_go().REPO_DIR)
+    stop_by, exit_confirmed = None, False
     try:
         from ouroboros.startup_migrations import watermarks, stamp
         fingerprint = _dependency_fingerprint(req_path, cmd)
@@ -609,10 +614,10 @@ def sync_runtime_dependencies(reason: str) -> Tuple[bool, str]:
             synced = None  # an unreadable watermark file means "not known synced": sync
         if synced == fingerprint:
             return True, "unchanged:" + source
-        from ouroboros.platform_layer import kill_process_tree, subprocess_new_group_kwargs
-        from ouroboros.tools.shell_process import contained_popen, retire_tracked, tracked_start
-
+        from ouroboros.platform_layer import subprocess_new_group_kwargs
+        from ouroboros.process_containment import seconds_left
         from ouroboros.process_logging import relayed_child_output
+        from ouroboros.tools.shell_process import _kill_process_group, contained_popen, retire_tracked, tracked_start
 
         with relayed_child_output() as output:
             with tracked_start() as publish:
@@ -623,11 +628,13 @@ def sync_runtime_dependencies(reason: str) -> Tuple[bool, str]:
             try:
                 returncode = proc.wait(timeout=120)
             except subprocess.TimeoutExpired:
-                kill_process_tree(proc)
-                proc.wait(timeout=10)
+                stop_by = time.monotonic() + 10
+                _kill_process_group(proc, deadline=stop_by)
+                with suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=seconds_left(stop_by))
                 raise
             finally:
-                retire_tracked(proc)  # a running root, or a dead root's live or unknown tree, stays named
+                exit_confirmed = retire_tracked(proc, deadline=stop_by)
         if returncode != 0:
             raise subprocess.CalledProcessError(returncode, cmd)
         try:
@@ -644,6 +651,8 @@ def sync_runtime_dependencies(reason: str) -> Tuple[bool, str]:
         return True, source
     except Exception as e:
         msg = repr(e)
+        if stop_by is not None and not exit_confirmed:
+            msg += "; dependency sync process tree exit unconfirmed"
         _go().append_jsonl(
             _go().DRIVE_ROOT / "logs" / "supervisor.jsonl",
             {

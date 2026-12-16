@@ -13,7 +13,6 @@ from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, comple
 
 import inspect
 import logging
-import os
 
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.utils import run_cmd, utc_now_iso
@@ -300,16 +299,13 @@ def _set_tool_timeout(ctx: ToolContext, seconds: int) -> str:
     # Only this field is written: the runtime mode and every other saved value stay as they are on
     # disk (an owner's pending next-boot mode included), so the agent cannot change its Access or
     # lower a ratcheted mode here, and the process environment takes the field alone.
-    from ouroboros.gateway.owner_settings import (
-        _owner_update_settings,
-        fields_on_saved_document,
-        settings_document_mutation,
-    )
+    from ouroboros.config import apply_settings_to_env
+    from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document, settings_document_mutation
 
-    key = "OUROBOROS_TOOL_TIMEOUT_SEC"
+    fields = {"OUROBOROS_TOOL_TIMEOUT_SEC": timeout_sec}
     with settings_document_mutation():
-        _owner_update_settings(fields_on_saved_document({key: timeout_sec}))
-        os.environ[key] = str(timeout_sec)  # under the same lock as the commit
+        _owner_update_settings(fields_on_saved_document(fields))
+        apply_settings_to_env(fields, keys=fields)
     return f"OK: OUROBOROS_TOOL_TIMEOUT_SEC set to {timeout_sec}s and applied immediately."
 
 
@@ -372,15 +368,15 @@ CHAT_HISTORY_SCHEMA = {
     "parameters": {"type": "object", "properties": {
         "count": {"type": "integer", "default": 100, "description": "How many rows to return. With words, the first of the requested order; otherwise the latest."},
         "offset": {"type": "integer", "default": 0, "description": "How many rows to skip in that order. Without words, skip that many from the latest."},
-        "search": {"type": "string", "default": "", "description": "Text filter"},
-        "provider": {"type": "string", "default": "", "description": "Exact transport provider"},
-        "account_id": {"type": "string", "default": "", "description": "Exact transport account ID"},
-        "conversation_id": {"type": "string", "default": "", "description": "Exact transport conversation ID"},
-        "thread_id": {"type": "string", "default": "", "description": "Exact transport thread ID"},
-        "actor_id": {"type": "string", "default": "", "description": "Exact platform actor ID"},
-        "date_from": {"type": "string", "default": "", "description": "Inclusive ISO-8601 lower timestamp bound"},
-        "date_to": {"type": "string", "default": "", "description": "Inclusive ISO-8601 upper timestamp bound"},
-        "snapshot": {"type": "string", "default": "", "description": "Opaque snapshot returned by the first page; reuse it with offset to refuse shifted/mixed pages"},
+        "search": {"type": "string", "default": "", "description": "Ignores case; not with words, room_id, voice or order. Without dates it reads every row."},
+        "provider": {"type": "string", "default": "", "description": "Transport provider"},
+        "account_id": {"type": "string", "default": "", "description": "Transport account ID"},
+        "conversation_id": {"type": "string", "default": "", "description": "Transport conversation ID"},
+        "thread_id": {"type": "string", "default": "", "description": "Transport thread ID"},
+        "actor_id": {"type": "string", "default": "", "description": "Platform actor ID"},
+        "date_from": {"type": "string", "default": "", "description": "Inclusive ISO-8601 start"},
+        "date_to": {"type": "string", "default": "", "description": "Inclusive ISO-8601 end"},
+        "snapshot": {"type": "string", "default": "", "description": "Opaque token of the first page; reuse with offset to refuse shifted/mixed pages"},
         "words": {"type": "array", "items": {"type": "string"}, "description": WORDS_DESCRIPTION},
         "room_id": {"type": "string", "description": "With words: one room's chat id (1 is Main)."},
         "voice": {"type": "string", "enum": ["owner"], "description": "With words: only rows of my human's own words, a card they answered included."},
@@ -1269,7 +1265,7 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
         if refusal := tactical_switch_refusal(ctx, t_model, t_local, role=t_role):
             return refuse(ctx, refusal)
         if route_options is not None:
-            ro_note, ro_err = commit_route_options(ctx, target_model=t_model, target_local=t_local, **ro_kw)
+            ro_note, ro_err = commit_route_options(ctx, target_model=t_model, target_local=t_local, target_role=t_role, **ro_kw)
             if ro_err:
                 return refuse(ctx, ro_err)
         changes.append(primary_action(ctx, requested_primary))
@@ -1577,12 +1573,11 @@ def checked_completion_request(ctx: ToolContext | None, request: dict, *, allow_
 
 
 def _stage_checked_completion(ctx: ToolContext, checked: dict, *, source: str, reply_later: bool) -> str:
-    import copy
     import json
 
-    staged = {**checked, "source": source, "reply_later": reply_later,  # _staged_by: the attempt that wrote its words
-              **({"_staged_by": by} if type(by := getattr(ctx, "authoring_attempt", None)) is int else {}),
-              "observation": copy.deepcopy(getattr(ctx, "_completion_observation", {}))}
+    from ouroboros.loop_completion_schema import staged_selection
+
+    staged = staged_selection(ctx, checked, source=source, reply_later=reply_later)
     previous = getattr(ctx, "_completion_request", None)
     if previous is not None and previous.get("observation") == staged["observation"] and previous != staged:
         ctx._completion_conflict = True

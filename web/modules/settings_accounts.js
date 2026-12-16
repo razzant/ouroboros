@@ -15,6 +15,7 @@
  * checked" for what nobody read, and offers one Check, which only reads. Shown, the list asks the engine's program
  * inventory once as it stands (never fresh; that read never starts the engine), so a program it lacks can be found. */
 
+import { writeText } from './kept_rows.js';
 import { RESTART_LABEL } from './claudexor_restart.js';
 import { FACET_ACCOUNTS, FACET_CATALOG, FACET_QUOTA, READ_OK, accountRows, claudexorStatus, familyLabel } from './claudexor_status_store.js';
 import { accountGroups, daemonAnswered, destroyHarnessAccounts, familyAction, initHarnessAccounts, needsSignIn, quotaSummary,
@@ -24,11 +25,12 @@ import { createHarnessMaintenanceController, currentMissing, knownProgram, maint
     wakeWords } from './harness_maintenance.js';
 import { harnessPresentation } from './harness_presentation.js';
 import { fmtInto } from './i18n.js';
+import { patchMarkupRows, writeHtml } from './kept_rows.js';
 import { doorNameHtml, strokeIcon } from './page_icons.js';
 import { apiConnections, modelKeyCounts } from './route_editor_primitives.js';
 import { restoreFocusWithoutReveal } from './scroll_fade.js';
 import { editorLine, keyHeads, keyPath, keyTitle, mountKeyPage, parseKeyPath, referencesLine, setKeyEnabled } from './settings_connections.js';
-import { bindSettingRows, doorSign, settingsRow } from './settings_controls.js';
+import { bindSettingRows, doorSign, onSettingsRead, settingsRow, settingsSnapshot } from './settings_controls.js';
 import { GITHUB_CODE_PATH, mountGitHubOrigin } from './settings_github_origin.js';
 import { refreshMaintenanceCatalogs } from './settings_catalog.js';
 import { readSkills } from './settings_extension_forms.js';
@@ -48,8 +50,6 @@ const API_KEYS_LEAD = 'Paid by use. A role or an agent names the key it uses.';
 const MEMBERSHIP_KEYS_LEAD = 'API keys are billed by use; a membership key uses your plan. At its usage limit, a Fallback you chose is tried first; with none, the work waits until you try again after the reset. A role or an agent names the key it uses.';
 const CHEVRON = doorSign();
 const chipHtml = (chip) => (chip ? `<span class="ui-chip settings-chip" data-tone="${chip.tone}">${escapeHtml(chip.text)}</span>` : '');
-const switchHtml = (attrs, on) => `<label class="ui-switch"><input type="checkbox" role="switch" aria-checked="${on}" ${attrs}${on ? ' checked' : ''}>`
-    + '<span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>';
 const landed = (outcome) => outcome?.state === 'saved' || outcome?.state === 'saved_then_failed';
 /** Whether this surface may treat the engine as answering: it answered its own status, and the store carries no live
  *  read error behind that row. A `running` an earlier visit left, kept under a refusal, is no proof it still serves
@@ -63,6 +63,28 @@ const KEY_GLYPH = strokeIcon('<path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1
 function providerMarkHtml(harness) {
     const mark = harnessPresentation(harness);
     return `<svg width="16" height="16" viewBox="${mark.viewBox}" fill="currentColor" aria-hidden="true"><path d="${mark.path}"/></svg>`;
+}
+
+/** An account that takes turns now: switched on, with no failed sign-in check (`needsSignIn`), and not refused by
+ *  Google where it runs (#793). It does not prove a sign-in: an account whose login was never verified counts too.
+ *  A provider's head counts by it, and so does its page's lead. */
+const takesTurns = (row, known) => row.enabled !== false && !needsSignIn(row, known) && !row.location_refusal;
+
+/**
+ * A provider page's lead: what taking turns gives its accounts, promised to none out of rotation, waiting for a
+ * sign-in or refused where it runs. '' where they were not read, or where a program stands alone.
+ */
+export function providerLead(rows, known = true) {
+    if (!known) return '';
+    if (!rows.length) return 'No account yet.';
+    const turns = rows.filter((row) => takesTurns(row, known)).length;
+    if (turns === rows.length && turns === 1) return 'One account. Add a second one and they take turns.';
+    if (turns > 1) {
+        const count = turns === rows.length ? `${turns}` : `${turns} of ${rows.length}`;
+        return `${count} accounts take turns, so a spent quota does not stop the work.`;
+    }
+    if (rows.length === 1) return 'One account, not in rotation now.';
+    return `${rows.length} accounts, ${turns || 'none'} in rotation now.`;
 }
 
 /**
@@ -98,7 +120,7 @@ export function providerRowFacts(group, { accountsRead = READ_OK, asked = true, 
     const say = (words, chip = null) => ({ meta: [words, update].filter(Boolean).join(' · '), chip, action });
     const known = accountsRead === READ_OK;
     const waiting = group.rows.filter((row) => needsSignIn(row, known)).length;
-    const turns = group.rows.filter((row) => row.enabled !== false && !needsSignIn(row, known)).length;
+    const turns = group.rows.filter((row) => takesTurns(row, known)).length;
     const familyLine = () => `${turns} of ${total} in rotation${known ? '' : ' · last known'}`;
     const signInChip = () => (waiting ? { text: `${waiting} ${waiting === 1 ? 'needs' : 'need'} sign-in`, tone: 'warn' } : null);
     // The press speaks first. A family with accounts keeps its own line and the press rides beside it; a program alone,
@@ -150,28 +172,31 @@ export function quotaLeft(payload, row) {
 
 /**
  * A provider's accounts at a glance: one bar each, as tall as the quota it has left, and the line under them. `state`:
- * `ok` (in rotation; `left` null when its window was not read), `spent`, `need` (sign-in), `off` (out of rotation).
- * In the picture's order: the ones that take turns by what they have left, then spent, then the ones that wait.
+ * `ok` (in rotation; `left` null when its window was not read), `spent`, `away` (Google refuses it where it runs,
+ * #793), `need` (sign-in), `off` (out of rotation). In the picture's order: the ones that take turns by what they have
+ * left, then spent, then the ones that wait.
  */
 export function quotaBars(rows, payload, { accountsRead = READ_OK, quotaRead = READ_OK } = {}) {
     const known = accountsRead === READ_OK;
-    const rank = { ok: 0, spent: 1, need: 2, off: 3 };
+    const rank = { ok: 0, spent: 1, away: 2, need: 3, off: 4 };
     const bars = rows.map((row) => {
         const spent = quotaSummary(payload?.quota || [], row.harness, row.profile_id, { quotaRead, absences: payload?.quota_absences || [] }).exhausted;
-        const state = needsSignIn(row, known) ? 'need' : row.enabled === false ? 'off' : spent ? 'spent' : 'ok';
+        const state = needsSignIn(row, known) ? 'need' : row.enabled === false ? 'off' : row.location_refusal ? 'away' : spent ? 'spent' : 'ok';
         return { state, left: state === 'ok' && quotaRead === READ_OK ? quotaLeft(payload, row) : null };
     }).sort((a, b) => rank[a.state] - rank[b.state] || (b.left ?? -1) - (a.left ?? -1));
     const count = (state) => bars.filter((bar) => bar.state === state).length;
     const words = [`${count('ok') + count('spent')} in rotation`, count('spent') ? `${count('spent')} spent` : '',
+        count('away') ? `${count('away')} unavailable in this location` : '',
         count('need') ? `${count('need')} ${count('need') === 1 ? 'needs' : 'need'} sign-in` : '', count('off') ? `${count('off')} out of rotation` : ''];
     return { bars, words: words.filter(Boolean).join(' · ') };
 }
 
 /** The lead mark of an account's row: the owner's dot while it needs sign-in, else what is left of its window as a
- *  ring (an empty one when no reading says, or it is out of rotation). */
+ *  ring (an empty one when no reading says, or rotation does not take it: switched off, or refused by Google where it
+ *  runs, #793; what was read of its window stays under its More). */
 function accountMarkHtml({ row, badge }, payload) {
     if (row.enabled !== false && badge.tone === 'error') return statusMarkHtml('', { shape: 'dot', hue: 'owner' });
-    const left = row.enabled === false ? null : quotaLeft(payload, row);
+    const left = row.enabled === false || row.location_refusal ? null : quotaLeft(payload, row);
     const around = 2 * Math.PI * 9;
     const arc = (share, name) => `<circle class="${name}" cx="12" cy="12" r="9" stroke-dasharray="${(share * around).toFixed(2)} ${around.toFixed(2)}" transform="rotate(-90 12 12)"/>`;
     return `<svg class="settings-gauge" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true">`
@@ -189,7 +214,7 @@ function providerHeadHtml(group, facts) {
     // The press names its program for a reader who meets the button alone; its page does the work (familyAction).
     const act = facts.action ? `<button type="button" class="btn btn-default btn-sm" data-program-install="${escapeHtml(group.harness)}"${facts.action.connect ? ' data-connect' : ''}
             aria-label="${escapeHtml(`${facts.action.label} ${group.label}`)}">${escapeHtml(facts.action.label)}</button>` : '';
-    return `<div class="ui-row settings-head" data-entry-id="${escapeHtml(group.harness)}" data-open-path="accounts/${encodeURIComponent(group.harness)}">
+    return `<div class="ui-row settings-head" data-row-key="${escapeHtml(group.harness)}" data-entry-id="${escapeHtml(group.harness)}" data-open-path="accounts/${encodeURIComponent(group.harness)}">
         <span class="settings-head-glyph" aria-hidden="true">${providerMarkHtml(group.harness)}</span>
         <button type="button" class="settings-head-open ui-hit-area" data-entry-open>
             <span class="ui-row-title">${escapeHtml(group.label)}${chipHtml(facts.chip)}</span>
@@ -199,11 +224,11 @@ function providerHeadHtml(group, facts) {
     </div>`;
 }
 
-// A key with a switch says where its press leads right after its title, so the switch alone ends the row; a fixed
-// key, which has none, keeps its sign at the end.
-function keyHeadHtml(head, busy) {
-    const use = head.fixed ? '' : switchHtml(`data-entry-switch aria-label="${escapeHtml(`Use ${head.title}`)}"${busy ? ' disabled aria-busy="true"' : ''}`, head.enabled);
-    return `<div class="ui-row settings-head" data-entry-id="${escapeHtml(head.id)}" data-open-path="${escapeHtml(head.path)}">
+// A key with a switch says where its press leads right after its title; a fixed key keeps its sign at the end.
+function keyHeadHtml(head) {
+    const use = head.fixed ? '' : `<label class="ui-switch"><input type="checkbox" role="switch" data-entry-switch aria-label="${escapeHtml(`Use ${head.title}`)}">`
+        + '<span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>';
+    return `<div class="ui-row settings-head" data-row-key="${escapeHtml(head.id)}" data-entry-id="${escapeHtml(head.id)}" data-open-path="${escapeHtml(head.path)}" data-edit-revision="${escapeHtml(head.revision || '')}">
         <span class="settings-head-glyph" aria-hidden="true">${providerIconHtml(head.card) || KEY_GLYPH}</span>
         <button type="button" class="settings-head-open ui-hit-area" data-entry-open>
             <span class="ui-row-title" data-i18n-skip><span>${use ? doorNameHtml(head.title) : escapeHtml(head.title)}</span>${chipHtml(head.chip)}</span>
@@ -211,6 +236,15 @@ function keyHeadHtml(head, busy) {
         </button>
         <div class="ui-row-actions">${use || CHEVRON}</div>
     </div>`;
+}
+
+// A switch shows the press while its write is out. Patch the control, not the markup that holds its focus.
+function paintKeySwitch(input, checked, busy) {
+    if (input.hasAttribute('checked') !== checked) input.toggleAttribute('checked', checked);
+    if (input.checked !== checked) input.checked = checked;
+    if (input.disabled !== busy) input.disabled = busy;
+    if (input.getAttribute('aria-checked') !== String(checked)) input.setAttribute('aria-checked', String(checked));
+    if (busy) input.setAttribute('aria-busy', 'true'); else if (input.hasAttribute('aria-busy')) input.removeAttribute('aria-busy');
 }
 
 const doorHtml = (card) => `<button type="button" class="ui-row settings-row" data-kind="door" data-open-path="${card.path || keyPath(card.kind)}"${card.hint ? '' : ' data-no-meta'}>
@@ -265,26 +299,23 @@ function mountList(container, { ctx = {} }) {
         </section>`;
     const find = (selector) => container.querySelector(selector);
     const [providersEl, keysEl, moreEl, otherEl, fold] = ['[data-provider-rows]', '[data-key-rows]', '[data-more-rows]', '[data-other-rows]', '[data-settings-fold]'].map(find);
-    const drawn = { providers: '', unknown: '', keys: '', more: '', other: '' };
-    const busy = new Set();   // keys whose switch is in flight
+    const switching = new Map();   // a key whose switch is in flight → the value pressed
     let settings = null;
     let skills = [];
     const otherRows = new Map();  // each row keeps its field, caret and result while the skills list arrives
     let reveal = '';
     let gone = false;
-    // A list is drawn again only when its words changed, so a head that holds focus is not replaced under it.
-    const put = (name, host, html) => { if (drawn[name] !== html) host.innerHTML = drawn[name] = html; };
-    // The provider heads are written whole — a program the inventory adds changes every head's words — so the
-    // control that held focus takes it back by its own provider and action, without scrolling to it. A control
-    // no longer drawn takes nothing: a rebuild never moves the reader into the navigation or the first row.
-    const putHeads = (html) => {
-        if (drawn.providers === html) return;
+    // Each head keeps its nodes by its provider or key (kept_rows.js), so a read, a program the inventory adds or a
+    // neighbour's new words never take the head a reader is on or pressing (#3345). A control drawn anew in its own
+    // head (an Install that became Install & connect) takes the focus back, without scrolling to it; one no longer
+    // drawn takes nothing: a read never moves the reader into the navigation or the first row.
+    const putHeads = (htmls) => {
         const active = (container.ownerDocument || globalThis.document)?.activeElement;
         const row = active && providersEl.contains(active) ? active.closest?.('[data-entry-id]') : null;
         const held = row && active.hasAttribute?.('data-program-install') ? '[data-program-install]'
             : row && active.hasAttribute?.('data-entry-open') ? '[data-entry-open]' : '';
-        providersEl.innerHTML = drawn.providers = html;
-        if (held) restoreFocusWithoutReveal([...providersEl.children]
+        patchMarkupRows(providersEl, htmls);
+        if (held && !providersEl.contains(active)) restoreFocusWithoutReveal([...providersEl.children]
             .find((node) => node.dataset.entryId === row.dataset.entryId)?.querySelector(held));
     };
     // The engine's programs, as any surface of this session last read them; this list asks once when shown and never
@@ -371,7 +402,7 @@ function mountList(container, { ctx = {} }) {
         putHeads(groups.map((group) => providerHeadHtml(group, providerRowFacts(group, { accountsRead, asked,
             program: knownProgram(group.harness), missing: missingOf(group.harness),
             pending: providerPending(programs.view(group.harness)),
-            lastKnown: Boolean(group.lastKnown) }))).join(''));
+            lastKnown: Boolean(group.lastKnown) }))));
         const unknown = find('[data-programs-unknown]');
         // A refused inventory stands though this list's own last answer was a cached success: the refusal's words and
         // the press that reads the programs again stay, so a cache never hides why a program is missing.
@@ -380,7 +411,7 @@ function mountList(container, { ctx = {} }) {
         // An engine this client's own current read sees serving (`daemonAnswered`) keeps its refusal's own words and
         // the press that only reads the programs again; a retained 'running' row behind a request that died promises
         // nothing, so the press that says it starts the daemon stands wherever the store does not answer that it serves.
-        put('unknown', unknown, unknown.hidden ? '' : programsUnknownHtml({
+        writeHtml(unknown, unknown.hidden ? '' : programsUnknownHtml({
             starts: engineAnswers(store, payload) ? 'reads the programs again' : wakeWords(payload),
             busy: waking, error: findError, reason: sectionReason(refused),
             // While a press that starts nothing is reading the programs, say what it is doing instead of a start.
@@ -404,9 +435,12 @@ function mountList(container, { ctx = {} }) {
         fmtInto(find('[data-model-keys-title]'), counts?.membership ? 'API and membership keys' : 'API keys');
         fmtInto(find('[data-model-keys-lead]'), counts?.membership ? MEMBERSHIP_KEYS_LEAD : API_KEYS_LEAD);
         const { keys, more } = keyHeads(settings);
-        put('keys', keysEl, keys.map((head) => keyHeadHtml(head, busy.has(head.id))).join('')
-            || '<p class="settings-card-note">No API key yet.</p>');
-        put('more', moreEl, more.map(doorHtml).join(''));
+        patchMarkupRows(keysEl, keys.length ? keys.map(keyHeadHtml) : ['<p class="settings-card-note">No API key yet.</p>']);
+        keys.forEach(({ id, enabled }, i) => {
+            const input = keysEl.children[i].querySelector('[data-entry-switch]');
+            if (input) paintKeySwitch(input, switching.get(id) ?? enabled, switching.has(id));
+        });
+        writeHtml(moreEl, more.map(doorHtml).join(''));
         fold.hidden = !more.length;
         if (!keys.length) fold.open = true;
         const added = reveal && [...keysEl.querySelectorAll('[data-entry-id]')].find((node) => node.dataset.entryId === reveal);
@@ -470,22 +504,27 @@ function mountList(container, { ctx = {} }) {
         }).catch(() => {});
         const document = await Promise.resolve().then(() => ctx.readSettings()).catch(() => null);
         if (gone) return;
-        settings = document || settings;
+        settings = settingsSnapshot() || document || settings;  // landed switch state can paint, but only a GET issues a new edit revision
         paint();
     }
 
     async function switchKey(input) {
-        const head = input.closest('[data-entry-id]');
-        const [kind, name = ''] = head.dataset.entryId.split('@');
-        busy.add(head.dataset.entryId);
-        Object.assign(input, { disabled: true }).setAttribute('aria-busy', 'true');
-        const outcome = await setKeyEnabled({ kind, name }, input.checked, { ask: ctx.ask });
-        busy.delete(head.dataset.entryId);
+        const { entryId: id, editRevision: revision } = input.closest('[data-entry-id]').dataset;
+        const [kind, name = ''] = id.split('@');
+        const doc = container.ownerDocument || globalThis.document, held = doc?.activeElement === input;
+        const checked = input.checked;
+        switching.set(id, checked);
+        paintKeySwitch(input, checked, true);
+        const outcome = await setKeyEnabled({ kind, name }, checked, { ask: ctx.ask, revision });
+        switching.delete(id);
         if (gone) return;
         const keys = apiConnections(settings || {});
         setResult(find('[data-entry-result]'), landed(outcome) ? referencesLine(outcome, keys) : editorLine(outcome, 'Saved', keys));
-        drawn.keys = '';   // the switch shows what is stored again, whatever the write answered
         await read();
+        // The switch shows what is stored again, whatever the write answered: one the read left as it was drawn is
+        // turned back from a refused press, and the caret the press held stays on its switch while that stands.
+        const now = [...keysEl.children].find((node) => node.dataset?.entryId === id)?.querySelector('[data-entry-switch]');
+        if (!gone && now && held && [input, doc.body, null].includes(doc.activeElement ?? null)) restoreFocusWithoutReveal(now);
     }
 
     const onClick = (event) => {
@@ -521,6 +560,7 @@ function mountList(container, { ctx = {} }) {
     };
     const onPage = (event) => { if (event.detail?.page !== 'settings') otherRows.forEach(({ handle }) => handle.leave()); };
     const offStore = store.subscribe((view) => paintProviders(view), { visible: () => false });
+    const stopFollowing = onSettingsRead((doc) => { settings = doc; paintKeys(); });
     const win = globalThis.window;
     container.addEventListener('click', onClick);
     container.addEventListener('change', onChange);
@@ -540,6 +580,7 @@ function mountList(container, { ctx = {} }) {
         gone = true;
         if (list === mine) list = null;
         offStore();
+        stopFollowing();
         programs.dispose();
         otherRows.forEach(({ handle, secrets }) => { handle.dispose(); secrets.dispose(); });
         container.removeEventListener('click', onClick);
@@ -576,16 +617,15 @@ function mountProvider(container, { path }) {
         const rows = accountsUnsupported ? [] : accountRows(payload).filter((row) => row.harness === harness);
         // A program installed alone (no account family) has no account to speak of here.
         const known = reads.accountsRead === READ_OK && accountGroups(payload, { accountsUnsupported }).some((group) => group.harness === harness);
-        const lead = !known ? '' : rows.length > 1 ? `${rows.length} accounts take turns, so a spent quota does not stop the work.`
-            : rows.length ? 'One account. Add a second one and they take turns.' : 'No account yet.';
-        if (find('[data-provider-lead]').textContent !== lead) find('[data-provider-lead]').textContent = lead;
+        const lead = providerLead(rows, known);
+        writeText(find('[data-provider-lead]'), lead);
         // The glance is for many accounts, over windows that were really read.
         const glance = known && reads.quotaRead === READ_OK && rows.length > 3 ? quotaBars(rows, payload, reads) : null;
         find('[data-provider-quota]').hidden = !glance;
         if (!glance) return;
         const html = glance.bars.map((bar) => `<i class="accounts-bar" data-state="${bar.state}"><b style="--accounts-bar-left:${bar.state === 'ok' && bar.left !== null ? Math.max(6, Math.round(bar.left * 100)) : 0}%"></b></i>`).join('');
         if (bars !== html) find('[data-provider-bars]').innerHTML = bars = html;
-        find('[data-provider-turns]').textContent = glance.words;
+        writeText(find('[data-provider-turns]'), glance.words);
     };
     const mine = providerMounts += 1;
     void initHarnessAccounts({ family: harness, path, paintOverview, mark: (facts) => accountMarkHtml(facts, store.snapshot || {}) });

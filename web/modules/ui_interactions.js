@@ -116,9 +116,11 @@ export function bindEnterSubmit(field, button, submit = () => { if (!button.disa
  * point uses client coordinates; otherwise align to the anchor (start/end).
  * Scroll follows the anchor unless its owner supplies onAnchorScroll to close.
  * `field` protects the whole labelled field, bounds the popup to its scrollers, and scrolls it into room if needed.
+ * `keepClear()` may name one more element the popup stands clear of above or below its anchor, read at each placing;
+ * it neither bounds nor scrolls anything.
  * No focus, keyboard, ARIA, DOM reparenting or action dispatch is installed.
  */
-export function bindPopoverPosition(popup, { anchor, field, point, align = 'start', onAnchorScroll } = {}) {
+export function bindPopoverPosition(popup, { anchor, field, keepClear, point, align = 'start', onAnchorScroll } = {}) {
     const doc = popup.ownerDocument;
     const win = doc.defaultView;
     let disposed = false;
@@ -145,8 +147,14 @@ export function bindPopoverPosition(popup, { anchor, field, point, align = 'star
         }
         const width = Math.max(0, rightEdge - leftEdge);
         const height = Math.max(0, bottomEdge - topEdge);
+        const guarded = (box) => {
+            const also = keepClear?.()?.getBoundingClientRect();
+            if (!box || !also?.height) return box;
+            const top = Math.min(box.top, also.top), bottom = Math.max(box.bottom, also.bottom);
+            return { top, bottom, height: bottom - top };
+        };
         let target = anchor?.getBoundingClientRect();
-        let protectedBox = field?.getBoundingClientRect() || target;
+        let protectedBox = guarded(field?.getBoundingClientRect() || target);
         popup.style.setProperty('--ui-popup-max-width', `${width}px`);
         popup.style.setProperty('--ui-popup-max-height', `${height}px`);
         popup.style.setProperty('--ui-popup-anchor-width', `${target?.width || 0}px`);
@@ -171,7 +179,7 @@ export function bindPopoverPosition(popup, { anchor, field, point, align = 'star
                     || !canAbove && spaceBelow + down >= spaceAbove + up;
                 scroller.scrollTop += useBelow ? Math.max(0, down) : -Math.max(0, up);
                 target = anchor.getBoundingClientRect();
-                protectedBox = field.getBoundingClientRect();
+                protectedBox = guarded(field.getBoundingClientRect());
                 [spaceBelow, spaceAbove] = spaces();
             }
             below = rect.height <= spaceBelow || spaceBelow >= spaceAbove;
@@ -242,7 +250,7 @@ export function bindOptionPress(list, selector, choose) {
         return stationary || atStart || press.row.contains(list.ownerDocument.elementFromPoint(x, y)) ? press.row : null;
     }
     function pick(row) {
-        if (row && list.contains(row) && row.getAttribute('aria-disabled') !== 'true') choose(row);
+        if (row && list.contains(row) && row.getAttribute('aria-disabled') !== 'true') return choose(row);
     }
     const listeners = [
         ['pointerdown', event => {
@@ -254,17 +262,19 @@ export function bindOptionPress(list, selector, choose) {
             if (press) press.row = releasedRow(event.clientX, event.clientY);
         }],
         ['pointercancel', () => { press = { row: null }; }],
+        // The drawer cancels the move at the touch's target once it owns the gesture.
+        ['touchmove', event => { if (event.defaultPrevented && press) press.row = null; }, { passive: true }],
         ['touchend', event => {
             if (event.touches.length || !press?.row) return;
             const touch = event.changedTouches[0], row = releasedRow(touch.clientX, touch.clientY);
             // The browser's compatibility click can target the row or control now under the finger.
             event.preventDefault(); press = null;
-            pick(row);
+            return pick(row);
         }, { passive: false }],
         ['click', event => {
             const row = event.detail && press ? press.row : event.target.closest(selector);
             press = null;
-            pick(row);
+            return pick(row);
         }],
     ];
     for (const [type, listener, options] of listeners) list.addEventListener(type, listener, options);
@@ -274,7 +284,7 @@ export function bindOptionPress(list, selector, choose) {
 /**
  * Bind an already mounted menu using the popup geometry above. Adapted from
  * Project row actions; close() notifies once, destroy() only cleans up.
- * `align` is the anchor edge the menu lines up with (default end).
+ * `align` is the anchor edge the menu lines up with (default end); `keepClear` is the popup geometry's.
  * `initialFocus: false` leaves focus where it is: a menu a pointer opened from
  * beside a field must not take the field's focus (a phone keeps its keyboard).
  * Focus handed back to the opener (or the caller's `focusTarget`) leaves every
@@ -282,7 +292,7 @@ export function bindOptionPress(list, selector, choose) {
  * "Document reading": at the same place); only Tab on to another control
  * brings that control into view.
  */
-export function bindMenu(menu, { anchor, point, onClose, align = 'end', initialFocus = true } = {}) {
+export function bindMenu(menu, { anchor, point, onClose, align = 'end', initialFocus = true, keepClear } = {}) {
     const doc = menu.ownerDocument;
     const disposeFade = bindScrollFade(popupScrollBody(menu));
     let disposed = false;
@@ -346,7 +356,7 @@ export function bindMenu(menu, { anchor, point, onClose, align = 'end', initialF
     const middle = (box) => box && { x: box.left + (box.width || 0) / 2, y: box.top + (box.height || 0) / 2 };
     let openedAt = middle(anchor?.getBoundingClientRect());
     const position = bindPopoverPosition(menu, {
-        anchor, point, align, onAnchorScroll: () => {
+        anchor, point, align, keepClear, onAnchorScroll: () => {
             const now = middle(anchor?.getBoundingClientRect());
             // A queued scroll event can arrive after opening without moving the trigger, and the feed's own reflow
             // under a lifted row scrolls without moving it. Only an actual anchor move invalidates this menu.

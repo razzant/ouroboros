@@ -78,8 +78,8 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/onboarding/subagents/preview` | |
 | POST | `/api/onboarding/model-catalog` | draft access, unsaved |
 | POST | `/api/onboarding/connection/identity` | |
-| GET | `/api/settings` | effects, tokens (§7); `main_memory_budget=1` (§6.6) |
-| POST | `/api/settings` | origin, conditions, receipt (§7) |
+| GET | `/api/settings` | effects and tokens (§7); clean key editors follow accepted reads; previews (CLIENT_CONTRACT §9) |
+| POST | `/api/settings` | origin, conditions and receipt, including the installed revision for conditional key edits (§7) |
 | POST | `/api/settings/secret` | |
 | GET | `/api/settings/github-origin` | Local code copy and saved choice; HEAD: same status, no body. No GitHub call. |
 | POST | `/api/settings/github-origin` | Preview, confirm destination or keep local. Write timeout: outcome unknown (§7). |
@@ -179,10 +179,10 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/windows-hosting/passkeys/approve/finish` | user verification, counter |
 | GET | `/api/model-catalog` | scopes/batch: CLIENT_CONTRACT §14 |
 | POST | `/api/openai-compatible/models` | |
-| POST | `/api/providers/test` | |
+| POST | `/api/providers/test` | `connection_edit` binds a saved key; `draft_only` refuses an occupied name (CLIENT_CONTRACT §4). |
 | POST | `/api/tasks` | |
 | GET | `/api/tasks` | |
-| GET | `/api/tasks/{task_id}` | |
+| GET | `/api/tasks/{task_id}` | `review_wait=<id>`: addressed live review wait without loading ordinary detail (CLIENT_CONTRACT §7) |
 | GET | `/api/tasks/{task_id}/reviews` | paged; gaps |
 | GET | `/api/tasks/{task_id}/reviews/skill/{job_id}` | saved detail |
 | GET | `/api/tasks/{task_id}/reviews/{record_id}/{seat_id}` | saved source; no paths |
@@ -211,10 +211,10 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/reset` | status (CLIENT_CONTRACT §15) |
 | POST | `/api/reset` | legacy; refuses |
 | POST | `/api/reset/v1` | confirmed intent (CLIENT_CONTRACT §15) |
-| GET | `/api/git/log` | |
-| POST | `/api/git/rollback` | |
-| POST | `/api/git/promote` | off-loop recovery-point promotion under the managed update lock |
-| GET | `/api/update/status` | passive, no network/prose |
+| GET | `/api/git/log` | off-loop Recovery history of the verified checkout (§8) |
+| POST | `/api/git/rollback` | local Restore; index lock then checkout proof before stopping work (§8) |
+| POST | `/api/git/promote` | off-loop promotion of the verified checkout under the update lock (§8) |
+| GET | `/api/update/status` | passive, no network/prose; checkout refusal does not read a feed (§8) |
 | POST | `/api/update/check` | fetching check, unchanged by the 6 h background probe (`03`, `05`) |
 | POST | `/api/update/preflight` | |
 | POST | `/api/update/description` | |
@@ -231,7 +231,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/storage/free/items` | `StorageFreeItemsResponse`: pool/excluded/manual/outcomes page |
 | GET | `/api/services/kept` | `KeptServicesResponse` (§9) |
 | POST | `/api/services/kept/{launch_id}/stop` | `reason`; one launch, fresh outcome |
-| POST | `/api/storage/free/cancel` | `StorageFreeCancelRequest` `{operation}` or `{}`: stop listing/count/run; no undo |
+| POST | `/api/storage/free/cancel` | `StorageFreeCancelRequest` `{operation}` or `{}`: request Stop; `free.stop` follows its outcome; no undo |
 | GET | `/api/evolution-data` | |
 | GET | `/api/projects` | list/lookup; unavailable ≠ empty (CLIENT_CONTRACT §6) |
 | POST | `/api/projects` | |
@@ -293,7 +293,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | ANY | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/telegram/feed/{operation}` | `host_telegram_feed.py`, `telegram_owner_bot.py` |
 | WS | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/events` | |
 
-Update-status, log-tail and schedule-list run off-loop. `/api/state` gives `current_questions`/`main_attention`, `works` and `rooms` with completeness and typed gaps (§3); `active_chat_activities` is root-only. GET scans no chat and changes no work. `gateway/state_publication.py` shares display by revision and park clock unless the census reports a failed or unconfirmed read. Actions use `/api/decisions` and task endpoints.
+Update-status, log-tail and schedule-list run off-loop. `/api/state` gives `current_questions`/`main_attention`, `works` and `rooms` with completeness and typed gaps (§3); `active_chat_activities` is root-only. GET neither scans chat nor mutates work. `state_publication` reuses by revision and park clock unless census failed or is unconfirmed; probe/body share folder waits. Actions: `/api/decisions` and task endpoints.
 
 ### WebSocket protocol
 

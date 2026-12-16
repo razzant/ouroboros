@@ -2593,6 +2593,7 @@ def test_a_gate_blocked_update_tx_is_never_promoted_by_boot_recovery(monkeypatch
         pytest.fail("boot must not resume or promote a gate-refused merge")
 
     monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: ("valid", dict(tx)))
+    monkeypatch.setattr(update_merge._checkout, "boot_checkout_refusal", lambda _repo: "")
     monkeypatch.setattr(update_merge, "rollback_managed_update", rollback)
     monkeypatch.setattr(update_merge, "_recover_assisted_on_boot", forbidden)
     monkeypatch.setattr(update_merge, "_finalize_pending_boot_smoke", forbidden)

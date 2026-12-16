@@ -95,8 +95,8 @@ def _route(ctx: Any) -> dict:
 
 
 def authoring_route(ctx: Any) -> dict:
-    """The send that wrote words which wait unshown to be chosen later (a refused finish's offered draft,
-    ``loop_completion_schema.offer_refused_answer``), as that call's settled attempt recorded it
+    """The send that wrote unshown words, kept before their first showing (``loop_completion_schema.staged_selection``,
+    ``delivery_facts.retained_author``), as its settled attempt recorded it
     (``llm_observability._remember_llm_call``), never read again from settings that may have changed since: its step,
     model and locality, and what it physically went as: provider, model, the account it named (a Claudexor ``auto`` or
     configured ``pin:…``, never the account Auto observed; a remote connection's proven revision; a local server's
@@ -386,8 +386,10 @@ def delivered_fields(ctx: Any, texts: dict, *, step: Optional[str] = None, repla
     if ctx is None or not getattr(ctx, "task_id", "") or not any(map(mermaid_check.names_mermaid, texts.values())):
         return dict(texts)
     root, task_id = _root(ctx), str(ctx.task_id)
-    op_id = emission_id(task_id, authoring_step(ctx) if step is None else step, texts)
-    record = task_store.handoff_row(root, task_id, op_id)  # unreadable: the store's error, never an absent row
+    op_id = (emission_id(task_id, authoring_step(ctx) if step is None else step, texts)
+             if author is None or written_by(author) else None)
+    # A known row's read errors propagate; without a writer there is no operation key to read.
+    record = task_store.handoff_row(root, task_id, op_id) if op_id else None
     if record is not None:  # these words of this step were met before: never a second call
         return _shown(ctx, task_id, op_id, record, texts)
     if replay or _held(ctx):
@@ -399,9 +401,8 @@ def delivered_fields(ctx: Any, texts: dict, *, step: Optional[str] = None, repla
             rejected += [{**row, "index": offset + row["index"], "field": name, "local": row["index"]} for row in rows
                          if row.get("verdict") == "error" and row.get("placed")]
             offset += len(rows)
-        may_pay = author is None or written_by(author)
         shown = (_repaired(ctx, texts, rejected, op_id, author)
-                 if rejected and may_pay and (before_send is None or before_send()) else dict(texts))
+                 if rejected and op_id and (before_send is None or before_send()) else dict(texts))
     controls_met(ctx)
     return shown
 

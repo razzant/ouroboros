@@ -20,7 +20,7 @@ import { startingStatus } from './host_starting_status.js';
 import { activeModelWaits } from './model_wait.js';
 import { clockTime } from './utils.js';
 import {
-    activityWaitPhase, CENSUS_MARKS, chipWord, desiredLiveCardPhase, observeChildMember, observeChildPhase, setLiveCardPhase,
+    activityWaitPhase, CENSUS_MARKS, chipWord, desiredLiveCardPhase, followRuns, observeChildMember, observeChildPhase, setLiveCardPhase,
 } from './task_phase_chip.js';
 import {
     ACTION_FINALIZE, ACTION_HURRY, ACTION_PAUSE, ACTION_RESUME, ACTION_STOP_EARLIER, ACTION_STOP_NOW, REUSABLE_TASK_IDS,
@@ -247,7 +247,8 @@ const COUNTED_REASONS = {
 // Closed hold labels (gateway/work_status.py _SHARED_CODE_TEXTS); first asks by code. Keep the literal JSON for parity.
 const SHARED_HOLD_LABELS = {
     "project_admission": ["Waiting for Project verification", "Waiting for task scope verification",
-        "Waiting: previous run unconfirmed", "Held: original Project not recorded", "Ending: its outcome is being recorded"],
+        "Waiting: previous run unconfirmed", "Held: original Project not recorded", "Ending: its outcome is being recorded",
+        "Waiting for the Project folder"],
     "peer_answer": ["Waiting for the linked Ouroboros's answer"]
 };
 
@@ -281,17 +282,19 @@ function sleepText(wake) {
     return fmt('Sleeping until {what}', { what: said.reduce((a, b) => fmt('{a} or {b}', { a, b })) });
 }
 
+// A tail counted by the server, and the one wording of external runs (in a line and on a root's telemetry line).
+const countedTail = (tails, code) => tails.find((tail) => tail?.code === code && Number.isInteger(tail.count));
+const runsWords = (n) => (n === 1 ? tr('work.because.one_external_run', '1 external run')
+    : fmt('{count} external runs', { count: n, n }));
 // Helpers and external runs still working side by side are said in one sentence, so the line never says it twice.
 function tailWords(tails) {
-    const counted = (code) => tails.find((tail) => tail?.code === code && Number.isInteger(tail.count));
-    const helpers = counted('helpers_running');
-    const runs = counted('delegated_running');
+    const helpers = countedTail(tails, 'helpers_running');
+    const runs = countedTail(tails, 'delegated_running');
     if (!helpers || !runs) return tails.map(reasonText);
     const both = fmt('{subagents} and {runs} still working', {
         subagents: helpers.count === 1 ? tr('work.because.one_helper', '1 subagent')
             : fmt('{count} subagents', { count: helpers.count, n: helpers.count }),
-        runs: runs.count === 1 ? tr('work.because.one_external_run', '1 external run')
-            : fmt('{count} external runs', { count: runs.count, n: runs.count }),
+        runs: runsWords(runs.count),
     });
     return tails.flatMap((tail) => (tail === helpers ? [both] : tail === runs ? [] : [reasonText(tail)]));
 }
@@ -375,12 +378,17 @@ export function lineReason(work = {}) {
     return deadlineExpiredState(work) ? reasons.find((reason) => PAUSE_ATTRIBUTION.has(reason?.code)) : reasons[0];
 }
 
-export function workLine(work = {}, word = activityWord(work)) {
+// `leave` the tails a root's subagent map says itself: its helpers on the fork and its Team door, its external runs on
+// the card's telemetry line (chat_activity.js renderLiveCardMeta; projectedCardView).
+const TEAM_TAILS = new Set(['helpers_running', 'delegated_running']), RUN_TAILS = new Set(['delegated_running']);
+const HELPER_TAILS = new Set(['helpers_running']);
+export function workLine(work = {}, word = activityWord(work), { leave = null } = {}) {
     const first = lineReason(work);
     const said = first?.code === 'owner_answer' && word === chipWord('ownerWait') ? '' : reasonText(first);
     const sentence = said === word ? '' : said;
     const pressed = sentence && first.code === 'paused_by_owner' ? clock(first.since) : '';
-    return [sentence, pressed, ...tailWords(list(work.tails)), resumeAttemptClause(work.last_resume)]
+    const tails = list(work.tails).filter((tail) => !leave?.has(tail?.code));
+    return [sentence, pressed, ...tailWords(tails), resumeAttemptClause(work.last_resume)]
         .filter(Boolean).join(' · ');
 }
 
@@ -543,9 +551,22 @@ function projectedCardView(work, member, census = true) {
     // The latest refused Resume in the door's own words explains the word in the card's details (its line keeps the
     // dated clause alone); a queued work's details give the id and lane of the work it stands behind.
     const note = resumeAttemptWords(work.last_resume) || behindWords(work);
+    // A root's line while its subagent map stands (task_phase_chip.js recordPhase): `beside` once the map names every
+    // helper the server counts (`helpers` their ids), `unmapped` while it does not, keeping that count; and the words its
+    // telemetry line says of its external runs then (`runs`, chat_activity.js). With no map, `alone` is its line without
+    // its helpers' count, which a held card keeps (rootLine). Each kept only where it says more.
+    const beside = member ? line : workLine(work, word, { leave: TEAM_TAILS });
+    const unmapped = member ? line : workLine(work, word, { leave: RUN_TAILS });
+    const alone = member ? line : workLine(work, word, { leave: HELPER_TAILS });
+    const counted = member ? 0 : countedTail(list(work.tails), 'delegated_running')?.count;
+    const runs = counted ? runsWords(counted) : '';
+    const helpers = list(countedTail(list(work.tails), 'helpers_running')?.ids);
     return {
         phase: running ? 'working' : work.activity, text: word, secondary: line, classes,
+        ...(beside !== line ? { beside } : {}), ...(unmapped !== beside ? { unmapped, helpers } : {}),
+        ...(alone !== line ? { alone } : {}), ...(runs ? { runs } : {}),
         tone: waiting ? 'neutral' : 'live', waiting, ...(finalizing ? { finalizing } : {}),
+        ...(running && work.transition === 'pausing' ? { pausing: true } : {}),
         ...(note ? { note } : {}),
         ...(member && Number.isSafeInteger(work.queue_attempt) && work.queue_attempt >= 0 ? { queue_attempt: work.queue_attempt } : {}),
     };
@@ -631,6 +652,8 @@ export function applyCardWorkViews(records, state) {
         // Before the look stores this view: a requeue is read against the view it replaces (task_phase_chip.js).
         const startChanged = child && observeChildMember(record, view);
         changed = applyCardWorkLook(record, subject, view) || changed;
+        // A root's telemetry says the external runs its line leaves to a standing map (chat_activity.js).
+        if (!child) followRuns(record);
         if (child) {
             const desired = desiredLiveCardPhase(record);
             if (setLiveCardPhase(record, desired.phase, desired.text, desired.className, desired.secondary) || startChanged) {

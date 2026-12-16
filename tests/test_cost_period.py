@@ -590,22 +590,38 @@ def test_costs_keeps_recorded_spend_unshared_when_stored_bins_cannot_explain_it(
 def test_catalog_rate_reaches_reservation_wrapup_and_the_sum_of_small_attempts(
     root, monkeypatch, hour_rate, expected, small_cap_fits,
 ):
+    from ouroboros import _usage_cache_splits
     from ouroboros.llm_pricing import openrouter_price_row
     from ouroboros.task_pacing import wrapup_reservation_fits
 
-    fields = {"prompt": "0", "completion": "0", "input_cache_read": "0.00000000002",
-              "input_cache_write": "0.000001"}
+    # With no prior cache split the reservation prices one hourly write and no output.
+    # The positive base prices also distinguish this case from an unpriced $0/$0 text tariff.
+    fields = {"prompt": "0.00000020", "completion": "0.00002", "input_cache_read": "0.00000000002",
+              "input_cache_write": "0.00000020"}
     if hour_rate is not None:
         fields["input_cache_write_1h"] = hour_rate
     tariff = openrouter_price_row({"id": OPUS, "pricing": fields})
+    assert tariff is not None  # A missing hourly price is not a missing model tariff.
     monkeypatch.setitem(CATALOG, normalize_model_identity(OPUS), tariff)
-    monkeypatch.setattr(ua, "last_task_cache_split", lambda *a, **kw: None)
-    request = ua.AttemptRequest(OPUS, "openrouter", prompt_tokens_estimate=1, prompt_cache_ttl="1h", allow_live_fetch=False)
-    with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="root", root_task_id="root")):
-        bound = ua._reservation_cost(request)
+    monkeypatch.setattr(_usage_cache_splits, "_SPLITS", {})
+    # Use a root identity: a child without a recorded root is refused before pricing.
+    request = ua.AttemptRequest(OPUS, "openrouter", prompt_tokens_estimate=1, max_completion_tokens=0,
+                                prompt_cache_ttl="1h", allow_live_fetch=False, global_limit_usd=1000.0,
+                                drive_root=root, task_id="task", root_task_id="task", source="test.period")
+    with ua.usage_scope(ua.UsageScope(drive_root=root, task_id=request.task_id, root_task_id=request.root_task_id)):
         assert wrapup_reservation_fits(request=request, root_cap_usd=1e-7, deciding_usd=0) is small_cap_fits
+        assert wrapup_reservation_fits(request=request, root_cap_usd=3e-7, deciding_usd=0) is (
+            True if expected is not None else None)
+    bound = None if expected is None else pytest.approx(expected, rel=1e-12, abs=0)
     for index in range(4):
-        attempt = _call(root, prompt=1, write=1, output=0, cost=None)
+        attempt = ua.reserve_attempt(request)
+        assert attempt.reservation_upper_bound_usd == bound
+        if index == 0:
+            with usage_store.read(root) as txn:
+                reserved = txn.attempt(attempt.attempt_id)
+            assert reserved["state"] == "reserved" and reserved["reservation_upper_bound_usd"] == bound
+        ua.mark_dispatched(attempt)
+        _settle(attempt, prompt=1, write=1, output=0, cost=None)
         with usage_store.read(root) as txn:
             row = txn.attempt(attempt.attempt_id)
         assert row["cost_usd"] == bound and not row["cost_final"]
@@ -615,14 +631,46 @@ def test_catalog_rate_reaches_reservation_wrapup_and_the_sum_of_small_attempts(
             cause, = single["cache_writes"]
             assert only["cost"] == bound
             if expected:
-                assert only["by_class"]["cache_write"] == cause["write_cost"] == bound
-    model, = cost_period.cost_period(root, "24h")["models"]
+                assert only["by_class"]["cache_write"] == bound and cause["write_cost"] == bound
+            else:
+                assert only["by_class"] is None and cause["write_cost"] == 0
+    period = cost_period.cost_period(root, "24h")
+    model, = period["models"]
+    assert (model["calls"], model["priced_rows"], model["write_price_lifetime"]) == (4, 0 if expected is None else 4, "1h")
     if expected is None:
-        assert bound is None and model["cost"] is None and model["write_price_in_reads"] is None
+        assert model["cost"] is None and model["write_price_in_reads"] is None
     else:
-        assert bound == pytest.approx(expected, rel=1e-12, abs=0)
         assert model["cost"] == pytest.approx(4 * expected, rel=1e-12, abs=0)
         assert model["write_price_in_reads"] == pytest.approx(expected / 2e-11, rel=1e-12, abs=0)
+        if expected:
+            cause, = period["cache_writes"]
+            assert sum(model["by_class"].values()) == cause["write_cost"] == pytest.approx(4 * expected, rel=1e-12, abs=0)
+
+
+def test_catalog_zero_hourly_write_does_not_zero_the_short_write(root, monkeypatch):
+    from ouroboros.llm_pricing import openrouter_price_row
+
+    fields = {"prompt": "0.000004", "completion": "0.00002", "input_cache_read": "0.00000000002",
+              "input_cache_write": "0.000001", "input_cache_write_1h": "0"}
+    tariff = openrouter_price_row({"id": OPUS, "pricing": fields})
+    assert tariff is not None
+    monkeypatch.setitem(CATALOG, normalize_model_identity(OPUS), tariff)
+    # Price the observed class only. _call uses an explicit reservation; this says nothing about an upper bound.
+    attempt = _call(root, prompt=1, write=1, cost=None, ttl="5m")
+    with usage_store.read(root) as txn:
+        row = txn.attempt(attempt.attempt_id)
+    assert row["cost_usd"] == pytest.approx(1e-6, rel=1e-12, abs=0) and not row["cost_final"]
+    model, = cost_period.cost_period(root, "24h")["models"]
+    assert (model["write_price_lifetime"], model["write_price_in_reads"]) == ("5m", 50_000.0)
+
+
+def test_catalog_zero_text_tariff_with_paid_cache_is_unpriced():
+    from ouroboros.llm_pricing import classify_openrouter_tariff, openrouter_price_row
+
+    fields = {"prompt": "0", "completion": "0", "input_cache_read": "0.00000000002",
+              "input_cache_write": "0.000001", "input_cache_write_1h": "0"}
+    assert classify_openrouter_tariff(fields) == ("unpriced", ())
+    assert openrouter_price_row({"id": OPUS, "pricing": fields}) is None
 
 
 def test_named_router_wrapup_uses_the_model_tariff_and_the_connections_own_cache(root, monkeypatch):
@@ -1264,7 +1312,8 @@ def test_an_interrupted_streams_conflicting_tiers_never_split_or_estimate_by_the
     usage says ``default``. One agreeing ordinary tier is divided, or estimated, by the call's pin."""
     from types import SimpleNamespace
 
-    from ouroboros._usage_response import failure_settlement_price, usage_from_failure
+    from ouroboros._usage_response import usage_from_failure
+    from ouroboros._usage_settlement import failure_settlement_price
     from ouroboros.llm_stream import IncompleteProviderStream, _StreamAssembly
 
     def interrupted(tier, nested, later, *, billed):

@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from ouroboros import (
@@ -171,6 +173,116 @@ def test_shedding_402_rescues_without_durable_mark_and_baseline_failure_blames_n
     assert "observed_refusal" not in sp.get_serving_preference(route_key, drive_root=isolated_root)
 
 
+@pytest.mark.parametrize("raised", [False, True], ids=["body", "raised-http"])
+@pytest.mark.parametrize("status, metadata, billed, expected_posts", [
+    pytest.param(402, {"limit_source": "openrouter_in_flight_budget"}, False, 1, id="in-flight-limit"),
+    pytest.param(402, {"limit_source": "credit_balance"}, True, 1, id="work-before-billing-error"),
+    pytest.param(402, {"limit_source": "credit_balance"}, False, 2, id="clean-billing-refusal"),
+    pytest.param(403, {"error_type": "content_policy_violation"}, False, 1, id="policy-second-code"),
+    pytest.param(403, {}, False, 2, id="clean-routing-refusal"),
+])
+def test_baseline_send_requires_an_uncontradicted_routing_refusal(isolated_root, monkeypatch, raised,
+                                                                  status, metadata, billed, expected_posts):
+    import contextlib
+
+    from openai import APIStatusError, OpenAI
+    from tests._openrouter_wire import completion
+
+    monkeypatch.setattr(ua, "_reservation_cost", lambda _: 1.0)
+    target = _openrouter_target()
+    sp.save_serving_preference(target["usage_model"], {"only": ["Anthropic"]}, by="mind", why="fixture",
+                              drive_root=isolated_root)
+    routing = llm_routing.openrouter_chat_routing(target, [], drive_root=isolated_root)
+    assert routing["only"] == ["Anthropic"] and target["_mind_routing_layer_active"] == "mind_standing"
+    error = {"error": {"code": status, "message": "Synthetic provider response", "metadata": metadata}}
+    if billed:
+        error["usage"] = {"prompt_tokens": 10, "completion_tokens": 0, "cost": 0.01}
+    posts = []
+
+    def respond(request):
+        assert request.method == "POST" and request.url.path == "/api/v1/chat/completions"
+        posts.append(json.loads(request.content)["provider"])
+        if len(posts) > 1:
+            return httpx.Response(200, json=completion())
+        return httpx.Response(status if raised else 200, json={"choices": [], **error})
+
+    client = LLMClient(api_key="sk-or-test")
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        sdk = OpenAI(api_key="sk-or-test", base_url=target["base_url"], http_client=http, max_retries=0)
+        with pytest.raises(APIStatusError) if raised and expected_posts == 1 else contextlib.nullcontext() as failure:
+            response = client._create_chat_completion_with_retries(
+                sdk.chat.completions.create, {"model": target["resolved_model"], "messages": [{"role": "user", "content": "hi"}],
+                                              "extra_body": {"provider": routing}}, target)
+    assert len(posts) == expected_posts and posts[0]["only"] == ["Anthropic"]
+    if expected_posts == 2:
+        assert "only" not in posts[1] and response.model_dump()["choices"][0]["message"]["content"] == "done"
+    elif raised:
+        assert failure.value.response.json()["error"] == error["error"]
+    else:
+        assert response.model_dump()["error"] == error["error"]
+
+
+@pytest.mark.parametrize("routed", [False, True], ids=["owner-baseline", "router-reask"])
+@pytest.mark.parametrize("kind", ["typed", "tos", "quoted-earlier-tos"])
+def test_stream_403_content_does_not_reask_or_shed_a_routing_layer(isolated_root, monkeypatch, routed, kind):
+    import contextlib
+
+    from openai import OpenAI
+    from ouroboros.llm_stream import ProviderStreamError
+    from tests._openrouter_wire import chunk, sse
+
+    monkeypatch.setattr(ua, "_reservation_cost", lambda _: 1.0)
+    target = _openrouter_target()
+    sp.save_serving_preference(target["usage_model"], {"ignore": ["Google"]}, by="mind", drive_root=isolated_root)
+    routing = llm_routing.openrouter_chat_routing(target, [], drive_root=isolated_root)
+    assert target["_mind_routing_layer_active"] == "mind_standing"
+    marker = "synthetic-private-stream-text"
+    tos = f"Request prohibited due to a violation of provider terms of service: {marker}"
+    policy = kind != "quoted-earlier-tos"
+    words = {"typed": marker, "tos": tos,
+             "quoted-earlier-tos": f"No endpoints available matching your guardrail; previous diagnostic: {tos}"}[kind]
+    frame = {"error": {"code": 403, "message": words,
+                       "metadata": {"error_type": "content_policy_violation"} if kind == "typed" else {}}}
+    if routed:
+        frame["openrouter_metadata"] = {"attempts": [{"status": 429, "provider": "Anthropic"}]}
+    posts, pre_retry_episodes = [], []
+
+    def episode():
+        return route_health.active_connection_refusal(isolated_root, "openrouter", target["connection"],
+                                                     current_revision=target["dispatch_account"])
+
+    def respond(request):
+        assert request.method == "POST" and request.url.path == "/api/v1/chat/completions"
+        posts.append(json.loads(request.content)["provider"])
+        if len(posts) > 1:
+            pre_retry_episodes.append(episode())
+        answer = frame if len(posts) == 1 else chunk({"role": "assistant", "content": "done"}, "stop",
+                                                    model=target["resolved_model"])
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse(answer))
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        sdk = OpenAI(api_key="sk-or-test", base_url=target["base_url"], http_client=http, max_retries=0)
+        with pytest.raises(ProviderStreamError) if policy else contextlib.nullcontext() as rejected:
+            response = LLMClient(api_key="sk-or-test")._create_chat_completion_with_retries(
+                sdk.chat.completions.create, {"model": target["resolved_model"], "messages": [{"role": "user", "content": "hi"}],
+                                              "stream": True, "extra_body": {"provider": routing}}, target)
+    assert len(posts) == (1 if policy else 2) and posts[0]["ignore"] == ["Google"]
+    if not policy:
+        assert response.model_dump()["choices"][0]["message"]["content"] == "done"
+        if routed:
+            assert pre_retry_episodes == [None]  # An upstream attempt is contrary work for Accounts, not for re-ask.
+            assert posts[1]["allow_fallbacks"] is False and posts[1]["only"] == ["Anthropic"]
+        else:
+            prior, = pre_retry_episodes
+            assert prior["status_code"] == 403
+            assert "ignore" not in posts[1]
+    else:
+        assert rejected.value.body["error"]["message"] == words
+        assert rejected.value.display_message == "The provider's content filter stopped this request."
+        assert not sp.get_serving_preference(target["usage_model"], drive_root=isolated_root).get("observed_refusal")
+        assert episode() is None
+
+
 def test_shedding_guards_owner_words_single_send_inflight_402_output_and_pinned_settings(isolated_root, monkeypatch):
     monkeypatch.setattr(ua, "_reservation_cost", lambda _: 1.0)
     route_key = "openrouter@or-anth::anthropic/claude-opus-5.5"
@@ -305,11 +417,13 @@ def test_signature_repair_runs_before_shedding_and_dropped_work_attributes_stand
     # 1. Stale reasoning-signature 400 repairs signature FIRST without shedding or blaming standing!
     target = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
     routing = llm_routing.openrouter_chat_routing(target, [], drive_root=isolated_root)
-    monkeypatch.setattr(
-        client, "_openrouter_signature_retry_kwargs",
-        lambda t, cand, err: ({**cand, "_sig_stripped": True} if not cand.get("_sig_stripped") else None),
-    )
     seen_calls = []
+
+    def repair_signature(_target, candidate, _error, sent):
+        assert sent == seen_calls[-1]
+        return {**candidate, "_sig_stripped": True} if not candidate.get("_sig_stripped") else None
+
+    monkeypatch.setattr(client, "_openrouter_signature_retry_kwargs", repair_signature)
 
     def create_sig(**kwargs):
         seen_calls.append(kwargs)

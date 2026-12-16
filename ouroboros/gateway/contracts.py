@@ -228,11 +228,11 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     use_local_model: NotRequired[bool]
     coordinator_billing: NotRequired[str]  # Recorded subscription, measured or unknown; replay never infers it.
     coordinator_provenance: NotRequired[str]
-    # The effort decision at dispatch (a session row: its leaf's): level, the parent's request, source
-    # auto|pin|model_name|cyber. Empty/absent = unknown, no chip.
+    # Dispatch effort (a session row: its leaf's), not native proof. Persistent is a mode with no ranked
+    # level or effort chip; an empty or absent level otherwise conveys no known level.
     effort_level: NotRequired[str]
     effort_requested: NotRequired[str]  # The parent's request when it made one.
-    effort_source: NotRequired[str]  # auto | pin | model_name | cyber.
+    effort_source: NotRequired[str]  # auto | pin | model_name | cyber | persistent.
     # Latest observed progress actor, NOT terminal evidence or current liveness. Own task_id/task_attempt/run_id/
     # attempt_id, harness_id, phase, revision; optional model has explicit model_source (requested or observed).
     executor_observation: NotRequired[Dict[str, Any]]
@@ -763,7 +763,7 @@ class ActiveChatActivity(ActiveDirectTurn):  # global root census (kind also pre
     owner_wait: NotRequired[Dict[str, Any]]  # the waited quiz_id and its wait facts, independent of a Project pointer; carries its quiz state and optional wait_ended_at
     required_question: NotRequired[Dict[str, Any]]  # read-only pointer to the current required Project quiz.
     required_question_unavailable: NotRequired[bool]  # a recorded owner-question wait whose detail could not be read: possibly blocked, never "no question".
-    project_admission_hold: NotRequired[Dict[str, Any]]  # accepted unstarted work waiting for original Project authority.
+    project_admission_hold: NotRequired[Dict[str, Any]]  # accepted unstarted work waiting for Project authority or its folder.
     pause_cause: NotRequired[str]  # budget | owner | restart | sleep | authority | unknown; display only
     finishing_reviews: NotRequired[bool]  # review work an owner Pause lets finish runs on; display only, no count
     late_work: NotRequired[Dict[str, Any]]  # answered root whose late work remains: title, answered_at; display only
@@ -862,16 +862,8 @@ class StateResponse(WorkStateFields, ComputersFields):
     served_ui: NotRequired[ServedUiState]  # this generation's main interface; absent on older cores
 
 
-from ouroboros.gateway.client_contracts import SettingsReceipt, SettingsTiming, SettingsRestartState
-
-
-class SettingsNetworkMeta(TypedDict):
-    bind_host: str
-    bind_port: int
-    lan_ip: str
-    reachability: Literal["loopback_only", "lan_reachable", "host_ip_unknown"]
-    recommended_url: str
-    warning: str
+from ouroboros.gateway.client_contracts import (
+    RetainedTier, SettingsNetworkMeta, SettingsReceipt, SettingsTiming, SettingsRestartState)
 
 
 class AvailableSubagentsSettingsMeta(TypedDict, total=False):
@@ -895,8 +887,11 @@ class SettingsMeta(SettingsNetworkMeta, SettingsTiming, total=False):  # `_meta`
     available_subagents: AvailableSubagentsSettingsMeta
     policy_state: SettingsPolicyState
     restart_state: SettingsRestartState  # Component application and source uncertainty.
-    connections: list[Dict[str, Any]]  # every API connection as the picker shows it, with its opaque ``revision`` (owner_settings): {kind, name, label, builtin, enabled, configured, source, id, display, revision?}
+    connections: list[Dict[str, Any]]  # API connection projections with opaque dispatch ``revision`` and Settings ``edit_revision`` (owner_settings).
     main_connection_choice: list[str]  # the connections an unauthored Main waits to be chosen among (server_runtime)
+    retained_tier: RetainedTier  # only while a retired global tier is kept: what a role's page fills on its route
+    role_tiers_saved: Literal[True]  # displayed map is on disk, including {}, without a retired global tier beside it
+    role_options_saved: dict[str, list[str]]  # displayed entries verified against storage; presence advertises scoped saves
     known_spend_gaps: list[str]  # display labels of groups with unknown prices (pricing.spend_coverage), e.g. model roles, Web search or Agents
     partly_counted_spend: list[Dict[str, str]]  # {name, condition}: counted only under a price condition (the same), e.g. off_peak_usd or usd
 
@@ -1072,6 +1067,8 @@ class ProviderTestRequest(TypedDict):
     connection: NotRequired[str]  # a named connection of ``provider_id``; absent = the built-in one
     # The built-in compatible pair under test; absent = the historical resolution (its Clear blanks both addresses).
     api_key_setting: NotRequired[Literal["OPENAI_COMPATIBLE_API_KEY", "OPENAI_API_KEY"]]
+    connection_edit: NotRequired[str]  # the edit revision of the saved connection the draft was drawn from
+    draft_only: NotRequired[bool]  # a named Add draft, never an overlay on a saved connection
 
 
 class ProviderTestResponse(TypedDict):
@@ -1188,6 +1185,7 @@ class TaskDetailResponse(CompletionLineFields, total=False):
     cost_breakdown: TaskCostBreakdown
     history_retention: HistoryRetentionProjection  # routine progress is detail-only; only a problem appears on the collapsed card
     model_waits: Dict[str, Any]
+    review_wait: Optional[Dict[str, Any]]  # opt-in exact live view only: task_id, chat_id, project_id, wait; never stored detail
     question_rooms: Dict[str, QuestionRoom]  # keyed by the exact owner_quiz id
     # "pending" means "Cancelling…"; running/scheduled stays truthful. Absent when settled or unrequested.
     cancel_state: str
@@ -1408,7 +1406,7 @@ class LogTailResponse(TypedDict, total=False):
 
 class OnboardingCompleteRequest(TypedDict, total=False):  # POST /api/onboarding/subagents/preview accepts this same draft and declarations and returns an editable actor list without saving it.
     """Setup draft and choices; subscriptionsConnected requests a live account read, and the server re-proves fresh install."""
-
+    role_tiers_if_unchanged: str  # the bootstrap's tier token: Start refuses 409 tiers_changed_elsewhere once it moved; the role map is then sent only as a choice
     subscriptionsConnected: bool
     skipSubscriptionPresets: bool
     OUROBOROS_SUBAGENTS: Dict[str, Any]

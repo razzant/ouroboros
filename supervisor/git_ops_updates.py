@@ -21,10 +21,15 @@ import logging
 import os
 import pathlib
 import re
+import subprocess
 import threading
 from time import monotonic
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+from ouroboros.git_observation import local_git_objects
+from ouroboros.git_selection import (
+    BOOT_CHECKOUT_TIMEOUT_SEC, SOURCE_BOOTSTRAP_PENDING, BootCheckoutUnverified, checkout_for_boot,
+)
 
 
 def _go():
@@ -50,6 +55,85 @@ LEGACY_COLAB_REPO_DIR = pathlib.Path("/content/ouroboros_repo")
 COLAB_BOOT_KINDS = frozenset({"legacy_here", "bound"})
 FOREIGN_COLAB_CHECKOUT = ("Managed update belongs to another Colab checkout. Return to its original folder "
                           "or use a separate clean installation; leave this copy intact.")
+
+
+def local_boot_checkout(repo: pathlib.Path, *, deadline: float | None = None, require_head: bool = False) -> bool:
+    """Observe the checkout with the same Git and environment the supervisor uses."""
+    deadline = min(monotonic() + BOOT_CHECKOUT_TIMEOUT_SEC, deadline if deadline is not None else float("inf"))
+    def capture(args):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise BootCheckoutUnverified("Git checkout identification timed out")
+        with local_git_objects():
+            return _go()._run_git_process_bounded(["git", *args], cwd=repo, env=_go().host_git_env(),
+                                                  text=False, timeout=remaining)
+
+    if not checkout_for_boot(repo, capture):
+        return False
+    if require_head:
+        try:
+            rc, head, stderr = capture(["rev-parse", "--verify", "HEAD^{commit}"])
+        except InterruptedError:
+            raise
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            raise BootCheckoutUnverified(f"Git could not verify local HEAD: {exc}") from exc
+        if rc or not head.strip():
+            raise BootCheckoutUnverified(f"The local Git checkout has no verified HEAD commit (exit {rc}): "
+                                         f"{os.fsdecode(stderr).strip()}")
+    return True
+
+
+def boot_checkout_refusal(repo: pathlib.Path) -> str:
+    return _checkout_refusal(repo)
+
+
+_boot_checkout_hold: tuple[pathlib.Path | None, str] = (None, "")
+
+
+def record_boot_checkout_refusal(repo: pathlib.Path, detail: str) -> None:
+    """Carry a failed boot observation to passive readers, never positive mutation authority."""
+    global _boot_checkout_hold
+    _boot_checkout_hold = (repo, detail) if detail else (None, "")
+
+
+def _checkout_refusal(repo: pathlib.Path, *, deadline: float | None = None, require_head: bool = True) -> str:
+    try:
+        if local_boot_checkout(repo, deadline=deadline, require_head=require_head):
+            if require_head and _boot_checkout_hold[0] == repo:
+                record_boot_checkout_refusal(repo, "")
+            return ""
+    except BootCheckoutUnverified as exc:
+        return str(exc)
+    return "This checkout has no .git metadata"
+
+
+def initialize_source_checkout(repo: pathlib.Path) -> None:
+    """Seed an archive after proven absence; failed preparation cannot grant downstream writes."""
+    import dulwich.repo
+
+    repo.mkdir(parents=True, exist_ok=True)  # live source: never replace it
+    dulwich.repo.Repo.init(str(repo))
+    if not local_boot_checkout(repo):
+        raise BootCheckoutUnverified("Source archive init did not create its own Git metadata")
+    pending = repo / ".git" / SOURCE_BOOTSTRAP_PENDING
+    pending.touch(exist_ok=False)  # survive a failed first setup; never resume by staging fresh owner work
+    _go()._ensure_repo_gitignore(repo)
+    with local_git_objects():
+        rc, _, error = _go().rescue_git_capture(["git", "status", "--porcelain"])
+    if rc:
+        raise BootCheckoutUnverified(f"Could not inspect source archive (exit {rc}): {error}")
+    if error := _go()._ensure_git_identity():
+        raise BootCheckoutUnverified(error)
+    dev, stable = _go().BRANCH_DEV, _go().BRANCH_STABLE
+    steps = [("symbolic-ref", "HEAD", f"refs/heads/{dev}"), ("add", "-A"),
+             ("commit", "-m", "Initial commit from bundle")]
+    if stable != dev:
+        steps.append(("branch", stable))
+    for step in steps:
+        rc, _, error = _go().git_capture(["git", *step])
+        if rc:
+            raise BootCheckoutUnverified(f"Could not initialize source archive: git {step[0]} (exit {rc}): {error}")
+    pending.unlink()
 
 
 def read_managed_repo_record(repo: pathlib.Path) -> dict[str, Any]:
@@ -98,8 +182,9 @@ def colab_update_pending(repo: pathlib.Path) -> bool:
 
 
 def colab_boot_source_matches(repo: pathlib.Path, served_sha: str) -> bool:
-    """Compare the executing generation with the Git checkout under the update lock."""
+    """Bind finalization and possible recovery-point promotion to this checkout and generation."""
     return bool(served_sha and _go().current_repo_dir().resolve() == repo
+                and not boot_checkout_refusal(repo)
                 and _go().git_capture(["git", "rev-parse", "--verify", "HEAD"])[:2] == (0, served_sha))
 
 
@@ -192,13 +277,14 @@ def managed_update_remote_url(meta: Optional[Dict[str, Any]] = None) -> str:
     return configured or _go().OFFICIAL_UPDATE_REMOTE_URL
 
 
-def ensure_official_update_remote() -> Tuple[bool, str]:
+def ensure_official_update_remote(*, git_deadline: float | None = None) -> Tuple[bool, str]:
     """Ensure the managed update remote points at the install's update source
     (the configured ``managed_remote_url``, else the official repository)."""
-    # Honor the manifest-selected managed remote name (default "managed") so the
-    # repaired/added remote matches the one _managed_update_target fetches from.
     if colab_checkout_kind(_go().current_repo_dir()) == "foreign":
         return False, FOREIGN_COLAB_CHECKOUT
+    if reason := _checkout_refusal(_go().current_repo_dir(), deadline=git_deadline):
+        return False, f"git_checkout_unverified:{reason}"
+    # Honor the manifest-selected remote name used by _managed_update_target.
     meta = _go()._read_managed_repo_meta()
     remote_name = _go()._managed_remote_name(meta)
     remote_url = _go().managed_update_remote_url(meta)
@@ -351,8 +437,10 @@ def _read_local_checkout(state: Dict[str, Any]) -> bool:
     if rc == 0:
         state["current_sha"] = sha
         state["current_short_sha"] = sha[:8]
-    elif err:
-        state["warnings"].append(f"head_error:{err}")
+    if not state["current_sha"]:
+        state.update(current_branch="unknown", remote="", remote_branch="", target_ref="", official_repo_url="", check_ok=False)
+        state["warnings"].append(f"git_checkout_unverified:{err or 'No local HEAD commit could be read.'}")
+        return False
 
     # Progress notifications can trigger this read during checkout/reset/stash.
     # Do not refresh the index under its optional write lock from a status read.
@@ -415,7 +503,6 @@ def probe_managed_update_status(
     check-and-describe checks and to owner updates.
     Returns ``(status, aborted_reason, published)``: ``published`` is true only when the state store
     committed this probe's record, whether or not the feed's tip changed."""
-    from ouroboros.git_observation import local_git_objects
     from ouroboros.update_channels import get_update_channel
     from supervisor import state as sup_state
     from supervisor.git_ops_reset import _foreign
@@ -432,6 +519,9 @@ def probe_managed_update_status(
     if not meta or not remote_name or not branch_ref or _foreign("Update check"):
         return {}, "", False
     if sup_state.read_state(_go().current_drive_root()).quality == "uninitialized":
+        return {}, "", False
+    if reason := boot_checkout_refusal(_go().current_repo_dir()):
+        log.warning("Background update probe skipped: %s", reason)
         return {}, "", False
     remote_url = _go().managed_update_remote_url(meta)
     rc, _out, _err = _go()._update_source.git_fetch_probe_bounded(remote_url, update_channel=update_channel)
@@ -509,7 +599,8 @@ def compute_managed_update_status(fetch: bool = False, *, git_deadline: float | 
     if fetch:
         with fetching_update_check():
             return _compute_managed_update_status(fetch=True, git_deadline=git_deadline)
-    return _compute_managed_update_status(fetch=False)
+    with local_git_objects():
+        return _compute_managed_update_status(fetch=False)
 
 
 def _compute_managed_update_status(*, fetch: bool, git_deadline: float | None = None) -> Dict[str, Any]:
@@ -529,20 +620,32 @@ def _compute_managed_update_status(*, fetch: bool, git_deadline: float | None = 
     if foreign:
         state["warnings"].append(f"foreign_checkout:{foreign}")
         return state
+    repo = _go().current_repo_dir()
+    if not fetch or not remote_name:
+        boot_repo, held = _boot_checkout_hold
+        reason = held if not fetch and boot_repo == repo else ""
+        if reason or (reason := _checkout_refusal(repo, deadline=git_deadline, require_head=fetch)):
+            state.update(remote="", remote_branch="", target_ref="", warnings=[f"git_checkout_unverified:{reason}"], check_ok=False)
+            return state
 
     # Fetch before recording the local base: a long network call gives a live
     # writer time to advance HEAD, and the returned SHA becomes the apply pin.
     fetch_failed = False
     if remote_name:
-        official_remote_ok, official_remote_err = _go().ensure_official_update_remote() if fetch else (True, "")
+        deadline_arg = {} if git_deadline is None else {"git_deadline": git_deadline}
+        if fetch and not (remote_ok := _go().ensure_official_update_remote(**deadline_arg))[0]:
+            detail = remote_ok[1] or "unknown error"
+            if not detail.startswith("git_checkout_unverified:"):
+                detail = f"remote_config_error:{detail}"
+                state["managed"] = False
+            else:
+                state.update(remote="", remote_branch="", target_ref="")
+            state["warnings"].append(detail)
+            return state
         url_rc, remote_url, _url_err = _go().git_capture(["git", "remote", "get-url", remote_name])
         state["official_repo_url"] = _public_repo_url(
             remote_url.strip() if url_rc == 0 and remote_url.strip() else _go().managed_update_remote_url()
         )
-        if not official_remote_ok:
-            state["warnings"].append(f"remote_config_error:{official_remote_err or 'unknown error'}")
-            state["managed"] = False
-            return state
         if fetch:
             remaining = git_deadline - monotonic() if git_deadline is not None else None
             if remaining is not None and remaining <= 0:
@@ -738,6 +841,8 @@ def prepare_managed_update(
         }
     if colab_checkout_kind(_go().current_repo_dir()) == "foreign":
         return False, {"error": FOREIGN_COLAB_CHECKOUT, "reason": "foreign_colab_checkout"}
+    if reason := boot_checkout_refusal(_go().current_repo_dir()):
+        return False, {"error": reason, "reason": "git_checkout_unverified"}
     if not _go()._read_managed_repo_meta():
         return False, {"error": "Managed updates are unavailable for this checkout."}
     from ouroboros.update_channels import get_update_channel

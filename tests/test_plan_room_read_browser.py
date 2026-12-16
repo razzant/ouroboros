@@ -32,7 +32,8 @@ import pytest
 
 from ouroboros import dialogue_store
 from ouroboros.configured_subagents import SUBAGENTS_SETTING
-from tests.test_batch4_owner_controls_browser import _reply, _user_text, _wait
+from tests._owner_controls_model import _reply
+from tests.test_batch4_owner_controls_browser import _user_text, _wait
 from tests.ui_console_errors import PageErrors
 
 pytest_plugins = ("tests.test_ui_smoke_playwright",)
@@ -197,6 +198,8 @@ def seed(fixture):
     fixture["stop_server"]()
     settings_path = root / "settings.json"
     settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    # The loopback model serves Main and all seats. Main waits inside a request, so leave a slot for their replies.
+    settings["OUROBOROS_MODEL_MAX_CONCURRENCY"] = 2
     settings[SUBAGENTS_SETTING] = json.dumps({"enabled": True, "items": [
         {"subagent_id": seat, "recommended_use": f"{seat} reviewer", "effort": "high", "review_eligible": True,
          "route": {"kind": "api_model", "target_id": f"openai-compatible::mock-{seat}"},
@@ -282,14 +285,17 @@ def chain_facts(detail, root, task_id):
     """The record, its exact snapshot and the seats' own retained history, as the host left them."""
     from ouroboros import review_ledger
     from ouroboros.artifacts import task_artifact_dir_path
+    from tests._source_store_helpers import list_retained_sources, read_retained_source_bytes
 
     [ask] = detail["plan_record"]["asks"]
     store = task_artifact_dir_path(root, task_id, create=False)
     source = (store / ask["dialogue_ref"]["ref"]["path"]).read_bytes()
     histories = []
-    for path in sorted(store.glob("source_handles/context_checkpoints/*-history-*.json")):
-        history = json.loads(path.read_text(encoding="utf-8"))
-        histories.append({"file": path.name, "coverage": history.get("coverage"), "observed_read_coverage": history.get("observed_read_coverage"),
+    for name in list_retained_sources(root, task_id):
+        if not Path(name).match("*-history-*.json"):
+            continue
+        history = json.loads(read_retained_source_bytes(root, task_id, f"source_handles/context_checkpoints/{name}"))
+        histories.append({"file": name, "coverage": history.get("coverage"), "observed_read_coverage": history.get("observed_read_coverage"),
                           "required_sources": history.get("required_sources"), "read_receipts": [
                               {key: receipt.get(key) for key in ("tool", "opened_root", "opened_path", "source_revision", "source_start_char",
                                                                  "source_end_char", "complete_chars", "delivered")}

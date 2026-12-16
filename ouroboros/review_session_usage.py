@@ -6,7 +6,6 @@ import copy
 from typing import Any, Dict, Tuple
 
 from ouroboros._usage_rows import REVIEW_ATTRIBUTION_KEYS
-from ouroboros._usage_response import _normalized_input_token_usage
 from ouroboros.event_usage import event_token_counts
 
 
@@ -22,7 +21,7 @@ def session_usage_facts(run_id: str, *, requested_route: str = "",
     sources), null when the harness disclosed none; the light verdict-extraction
     call reports its own usage, never these.
     """
-    from ouroboros.delegate_custody_usage import disclosed_cost
+    from ouroboros.delegate_custody_usage import disclosed_cost, disclosed_input_split
 
     observed = copy.deepcopy(observed_attempt) if isinstance(observed_attempt, dict) else {}
     summary = summary if isinstance(summary, dict) else {}
@@ -31,7 +30,7 @@ def session_usage_facts(run_id: str, *, requested_route: str = "",
     delegated_route = str(observed.get("harness_id") or "")
     receipt = {"run_id": str(run_id or ""), "requested_route": str(requested_route or ""),
                "delegated_route": delegated_route, "observed_attempt": copy.deepcopy(observed)}
-    split = _normalized_input_token_usage(summary.get("inputTokenUsage"))
+    split = disclosed_input_split(summary.get("inputTokenUsage"))
     if split is not None:
         receipt["usage_scope"] = "run"  # totals span attempts, not just observed_attempt
     return {
@@ -173,27 +172,54 @@ def join_service_gap(actor: Any, recorded: Any) -> Any:
     return actor
 
 
+def bound_run_pending(actor: Any, run_id: str, recorded: Any, *, lookup_only: bool) -> Any:
+    """A verified run binding supersedes an unconfirmed start, not the missing terminal result."""
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
+
+    actor.usage["delegated_run_id"] = str(run_id)
+    actor.operation_state, actor.late_result_pending = "in_flight", True
+    if lookup_only or actor.failure_code == REVIEW_START_LOOKUP_ONLY:
+        actor.failure_code = actor.reported_cause = ""
+        actor.error = "The delegated run is bound; its outcome is not available yet."
+        actor.usage.pop("custody_state", None)
+    return join_service_gap(actor, recorded)
+
+
 def with_open_gaps(rows: Any, sources: Any) -> list:
-    """ROWS, a read's rendered ledger rows, where each still-open row that says no ``service_gap`` takes the bare code a
-    SOURCE says for its same nonempty seat and operation: a seat this read collected (read as the ledger's
-    ``_apply_raw`` reads one) or a row an earlier render of this read joined. For that answer only, never a settlement
-    or watch input: a later or superseded row, and every verdict, stay as recorded, and nothing is written."""
+    """Project only this read's known run binding and preparation gap onto the same open seat/operation.
+
+    A later or superseded row and every verdict stay as recorded; this is never a settlement or watch input."""
     from ouroboros.helper_receipt import service_gap_fact
     from ouroboros.review_ledger import seat_open
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
 
     def seat_key(row):
         key = (str(row.get("slot_id") or row.get("seat_id") or ""), str(row.get("operation_id") or ""))
         return key if all(key) else None
 
-    gaps = {}
+    observed = {}
     for source in sources:
         key = seat_key(source) if isinstance(source, dict) else None
         usage = source.get("usage") if key and isinstance(source.get("usage"), dict) else {}
-        if key and (gap := service_gap_fact(source) or service_gap_fact(source.get("outcome"))
-                    or service_gap_fact(usage.get("review_source_delivery"))):
-            gaps[key] = gap
-    return [{**row, **gaps[seat_key(row)]} if isinstance(row, dict) and seat_open(row) and not row.get("service_gap")
-            and seat_key(row) in gaps else row for row in rows]
+        if key:
+            gap = service_gap_fact(source) or service_gap_fact(source.get("outcome")) or service_gap_fact(usage.get("review_source_delivery"))
+            run = usage.get("delegated_run_id") or (source.get("usage_ref") or {}).get("delegated_run_id")
+            observed[key] = gap, run
+
+    def project(row):
+        if not isinstance(row, dict) or not seat_open(row) or seat_key(row) not in observed:
+            return row
+        gap, run = observed[seat_key(row)]
+        if run:
+            usage_ref = dict(row.get("usage_ref") or {})
+            usage_ref["delegated_run_id"] = usage_ref.get("delegated_run_id") or run
+            row = {**row, "usage_ref": usage_ref}
+            if row.get("failure_code") == REVIEW_START_LOOKUP_ONLY:
+                for key in ("failure_code", "reported_cause", "raw_text"):
+                    row.pop(key, None)
+        return {**row, **gap} if gap and not row.get("service_gap") else row
+
+    return [project(row) for row in rows]
 
 
 def review_event_identity(request: Any) -> Dict[str, str]:

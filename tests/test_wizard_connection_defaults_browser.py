@@ -14,6 +14,9 @@ says where it is tested. The draft's model-list read is the fixture's empty answ
 the typed key. That key is synthetic and nothing leaves this process: any model lookup or request a Test made would be
 recorded instead of made, the page may reach only 127.0.0.1, and a name resolution for any other host is refused and
 recorded.
+
+The optional AI/ML API cases close the module: its first run and its Settings editor answer from the controlled
+fixture, and its stored named-only install runs on the real three above.
 """
 from __future__ import annotations
 
@@ -27,8 +30,10 @@ import pytest
 from tests._wizard_walk import past_quick_steps, step_order, walk
 
 from ouroboros.kimi_code import BASE_URL as KIMI_URL
-from ouroboros.provider_models import CONNECTIONS_KEY, DIRECT_PROVIDER_DEFAULTS
+from ouroboros.provider_models import AIMLAPI_DIRECT_DEFAULTS, CONNECTIONS_KEY, DIRECT_PROVIDER_DEFAULTS
+from ouroboros.test_evidence import diagnostic_directory
 from tests import test_subscription_setup_browser as setup_browser
+from tests.settings_browser_helpers import open_settings, settings_page
 from tests.test_connection_aware_defaults import HOME, WORK
 
 pytestmark = [pytest.mark.ui_browser]
@@ -803,3 +808,171 @@ def test_a_launch_held_kimi_code_key_has_no_clear_and_a_replacement_is_dropped_b
     assert all(not facts["overflow"] and facts["body"][1] <= facts["viewport"][0] + 1
                for facts in report["frames"].values()), report["frames"]
     assert seen["sends"] == [] and seen["external"] == [] and seen["looked_up"] == []
+
+
+def _routing_notice_once(page):
+    """Summary's AI/ML API routing note: visible, outside any disclosure, and the only one on the screen."""
+    from playwright.sync_api import expect
+
+    notice = page.locator("[data-routing-notice]")
+    expect(notice).to_be_visible()
+    expect(notice).to_contain_text("does not request zero data retention")
+    assert notice.evaluate("el => !el.closest('details')")
+    expect(page.get_by_text("does not request zero data retention").filter(visible=True)).to_have_count(1)
+    expect(notice).to_be_in_viewport(ratio=1)
+    return notice
+
+
+def test_first_run_with_only_aimlapi(subscription_ui, tmp_path):
+    """A first install with only an AI/ML API key can reach Start and save the route it saw."""
+    from playwright.sync_api import expect
+
+    ui, page = subscription_ui, subscription_ui["page"]
+    ui["fixture"]["status"]["profiles"]["profiles"] = []
+    frames = diagnostic_directory(tmp_path / "frames", "aimlapi-only-setup", publish=True)
+    key = "aimlapi-test-key-not-real"
+    main = AIMLAPI_DIRECT_DEFAULTS["main"]
+    light = AIMLAPI_DIRECT_DEFAULTS["light"]
+    page.goto(ui["url"] + "/onboarding")
+    for section in ("api-access", "more-providers"):
+        page.locator(f'[data-collapse="{section}"] > summary').click()
+    field = page.get_by_label("AI/ML API Key", exact=True)
+    expect(field).to_be_visible()
+    expect(page.locator("#aimlapi-key-help")).to_contain_text("does not request zero data retention")
+    # The badges follow the typed value at once, the section's own and the outer Accounts one: on typing and clearing.
+    outer = page.locator('[data-collapse="api-access"] > summary .selection-badge')
+    inner = page.locator('[data-collapse="more-providers"] > summary .selection-badge')
+    expect(outer).to_have_text("Optional")
+    expect(inner).to_have_text("Optional")
+    field.fill(key)
+    expect(inner).to_have_text("Configured")
+    expect(outer).to_have_text("Configured")
+    field.fill("")
+    expect(inner).to_have_text("Optional")
+    expect(outer).to_have_text("Optional")
+    field.fill(key)
+    expect(inner).to_have_text("Configured")
+    expect(outer).to_have_text("Configured")
+    next_button = page.locator("#next-btn")
+    expect(next_button).to_be_enabled()
+    page.locator("#aimlapi-key-help").evaluate("el => el.scrollIntoView({block: 'center'})")
+    page.screenshot(path=str(frames / "01-accounts.png"), animations="disabled")
+    next_button.click()
+
+    for slot, route in (("main", main), ("light", light)):
+        role = page.locator(f'[data-model-role="{slot}"]')
+        expect(role.locator("[data-model-role-source]")).to_have_value("api:aimlapi")
+        expect(role.locator("[data-model-role-model]")).to_have_value(route.partition("::")[2])
+        # Its calls count by the price each reply states (``pricing.price_source``), never `Price unknown`.
+        expect(role.locator("[data-model-role-status]")).to_contain_text("Counted when AI/ML API reports a price")
+    expect(next_button).to_be_enabled()
+    page.screenshot(path=str(frames / "02-models.png"), animations="disabled")
+    walk(page, "models", "summary")
+    summary = page.locator(".summary-card")
+    key_row = summary.locator(".summary-kv").filter(has=page.locator('strong:text-is("AI/ML API")'))
+    expect(key_row).to_contain_text("configured")
+    expect(summary).to_contain_text(main.partition("::")[2])
+    _routing_notice_once(page)
+    page.screenshot(path=str(frames / "03-summary.png"), animations="disabled")
+    next_button.click()
+    page.wait_for_url(ui["url"] + "/")
+
+    writes = [body for path, body in ui["posts"] if path == "/api/onboarding/complete"]
+    assert len(writes) == 1
+    assert (writes[0]["AIMLAPI_API_KEY"], writes[0]["OUROBOROS_MODEL"], writes[0]["OUROBOROS_MODEL_LIGHT"]) == (
+        key, main, light)
+
+
+def test_named_only_key_and_conditional_cost_on_both_screens(subscription_ui, onboarding, tmp_path, monkeypatch):
+    """A stored install holding only a named AI/ML API key, through the real bootstrap, preview and save: the roles and
+    the reviewer stay on that connection, and both groups the reply prices are named on both screens."""
+    from playwright.sync_api import expect
+
+    from ouroboros import config as cfg
+    from ouroboros.pricing import spend_coverage
+    from ouroboros.reviewer_slot_config import review_pool_rows
+
+    for setting in cfg.SETTINGS_DEFAULTS:  # no operator key or choice joins the read
+        monkeypatch.delenv(setting, raising=False)
+    ui = subscription_ui
+    row = {"kind": "aimlapi", "name": "team", "api_key": "fixture-key-not-real", "enabled": True}
+    named = {slot: AIMLAPI_DIRECT_DEFAULTS[slot].replace("aimlapi::", "aimlapi@team::")
+             for slot in ("main", "light", "fallback")}
+    keys = dict(zip(named, SLOTS))
+    frames = diagnostic_directory(tmp_path / "frames", "aimlapi-named", publish=True)
+    page = _open(ui, onboarding, monkeypatch, {CONNECTIONS_KEY: [row], "OUROBOROS_WEBSEARCH_BACKEND": "ddgs"})
+    # The bootstrap the real page derives from that document: the key is masked, every role is still a proposal.
+    masked, = ui["bootstrap"]["initialState"]["connections"]
+    assert masked["api_key"] != row["api_key"]
+    _models(page)
+    for slot, route in named.items():
+        role = _row(page, slot)
+        expect(role.locator("[data-model-role-source]")).to_have_value("api:aimlapi@team")
+        expect(role.locator("[data-model-role-model]")).to_have_value(route.partition("::")[2])
+    walk(page, "models", "budget")
+    details = page.locator('[data-collapse="api-budget"]')
+    if not details.evaluate("el => el.open"):
+        details.locator("summary").click()
+    expected = "Partly counted: all model roles, Agents (when AI/ML API reports a price)."
+    expect(page.locator("#budget-gaps")).to_have_text(expected, timeout=30_000)
+    priced = [{"name": name, "condition": "reported"} for name in ("all model roles", "Agents")]
+    assert _reviewers(ui, every=False) == [named["main"]]  # the last preview was answered, its one reviewer on Main
+    preview = ui["previews"][-1][1]
+    assert (preview["known_spend_gaps"], preview["partly_counted_spend"]) == ([], priced)
+    shown, = [item for item in preview["available_subagents"]["items"] if item.get("review_eligible")]
+    page.locator("#budget-gaps").evaluate("el => el.scrollIntoView({block: 'center'})")
+    page.screenshot(path=str(frames / "05-limits.png"), animations="disabled")
+    walk(page, "budget", "summary")
+    # The key's field and its note stay folded and empty in More options: Summary says the contract's note before Start.
+    note, = [field["note"] for field in ui["bootstrap"]["contract"]["providerFields"]
+             if field["settingKey"] == "AIMLAPI_API_KEY"]
+    expect(_routing_notice_once(page)).to_have_text(note)
+    page.screenshot(path=str(frames / "05b-summary.png"), animations="disabled")
+    page.locator("#next-btn").click()
+    page.wait_for_url(ui["url"] + "/")
+
+    # Sent: the named routes, each still declared the wizard's own, beside the masked row.
+    write, = [body for path, body in ui["posts"] if path == "/api/onboarding/complete"]
+    assert {slot: write[key] for slot, key in keys.items()} == named
+    assert set(SLOTS) <= set(write["propose_models"])
+    assert write["OUROBOROS_CONNECTIONS"] == [masked]
+    # Stored: the key and the switch as they were, Main and the roster; untouched Light and Fallbacks may follow access.
+    saved = onboarding.saved()
+    assert saved["OUROBOROS_CONNECTIONS"] == [row]
+    assert saved["OUROBOROS_MODEL"] == named["main"]
+    roster = json.loads(saved["OUROBOROS_SUBAGENTS"])
+    reviewer, = [item for item in roster["items"] if item.get("review_eligible")]
+    assert roster["enabled"] and reviewer.get("enabled", True)
+    assert (reviewer["subagent_id"], reviewer["route"]) == (shown["subagent_id"], shown["route"])
+    # What the next read binds: the roles, the reviewer's credential and the reviewer a review wave would seat.
+    effective = _runs_on("aimlapi@team", [named["main"]])
+    assert {slot: effective[key] for slot, key in keys.items()} == named
+    assert [(seat.slot_id, seat.target_id) for seat in review_pool_rows(effective)] == [
+        (reviewer["subagent_id"], named["main"])]
+    # Costs reads those settings and that roster through the reader Settings' meta uses (gateway/settings.py).
+    gaps, partial = spend_coverage(effective, roster, live=True)
+    ui["settings"]["_meta"].update(known_spend_gaps=gaps, partly_counted_spend=partial)
+    page.locator('[data-nav-page="dashboard"]:visible').first.click()
+    page.locator('[data-dashboard-tab="costs"]').click()
+    note = page.locator("#costs-gaps")
+    expect(note).to_have_text(expected)
+    note.evaluate("el => el.scrollIntoView({block: 'center'})")
+    expect(note).to_be_visible()
+    page.screenshot(path=str(frames / "06-costs.png"), animations="disabled")
+
+
+def test_settings_explains_routing_before_a_key_is_saved(subscription_ui, tmp_path):
+    from playwright.sync_api import expect
+
+    ui, page = subscription_ui, subscription_ui["page"]
+    page.goto(ui["url"])
+    open_settings(page, "accounts").locator('[data-open-path="accounts/key/new"]').click()
+    editor = settings_page(page, "accounts/key/new")
+    editor.get_by_label("Provider", exact=True).select_option("aimlapi")
+    note = editor.locator(".settings-card-note").filter(has_text="automatic routing")
+    expect(note).to_be_visible()
+    expect(note).to_contain_text("not its zero-retention route")
+    expect(editor.locator('[data-connection-field="api_key"]')).to_have_attribute("type", "password")
+    assert not ui["posts"]
+    frames = diagnostic_directory(tmp_path / "frames", "aimlapi-settings", publish=True)
+    page.screenshot(path=str(frames / "04-settings.png"), animations="disabled")

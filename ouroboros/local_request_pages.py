@@ -89,10 +89,11 @@ def pages_allowed(strict: bool) -> bool:
     that send's seam keeps the work's room beside the whole reply (``max_unfit``) by the final copy's count, which
     the paged choice cannot know before the copy is built, and its view changes from Low's, so the cache has little
     to give it; it goes as its one notice, as it did before the pages, and the frames never keep it out. Nor does a
-    turn whose one notice already reached this route (``note_sent_form``). A single
-    send (a letter, a resume, a timeout's repeat) takes the form its gates give the same view, as its original did:
-    the one notice of a Main copy already ends in several user rows (the clock's among them), so no template that
-    refuses the pages takes it either, and a letter's refusal has its own plain request (``loop_llm_call``)."""
+    turn whose one notice already reached this route (``note_sent_form``). An explicit ordinary ``LegacyResumeSend``
+    can start with one notice in alternating order on local ``/v1`` or native Ollama without a Go template, even
+    without a live verdict: the sole send neither retries nor teaches that order. A final letter or a timeout repeat
+    does not get that preference; its existing gates choose the form, and a letter's refusal has its own plain
+    request (``loop_llm_call``)."""
     from ouroboros.usage_accounting import current_physical_attempt_context, current_physical_attempt_predicate
 
     context = current_physical_attempt_context()

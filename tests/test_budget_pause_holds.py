@@ -531,7 +531,7 @@ def test_owner_wait_keeps_the_budget_paused_carrier_across_a_planned_restart(tmp
     """F5: the ONE serializer carries the paused interval, so a task that was budget
     paused and later parks in an owner wait resumes on the SAME execution clock.
     Without it the restart's finite-lifetime reader charges the pause as execution."""
-    from ouroboros import config, model_wait, owner_wait
+    from ouroboros import config, delegate_restart_records, model_wait, owner_wait
     from ouroboros.task_results import STATUS_RUNNING, write_task_result
 
     write_task_result(tmp_path, "wait-5", STATUS_RUNNING, result="running")
@@ -550,9 +550,8 @@ def test_owner_wait_keeps_the_budget_paused_carrier_across_a_planned_restart(tmp
     assert model_wait.execution_elapsed_seconds(meta, now) == pytest.approx(370.0, abs=5.0)
 
     owner_wait.set_owner_wait(tmp_path, "wait-5", {**handoff, "state": "waiting", "started_at": started})
-    monkeypatch.setattr("ouroboros.delegate_recovery._read_restart_transaction",
-                        lambda _root, _tid: {"status": "normal_exit_acknowledged", "task_ids": ["wait-5"]})
-    monkeypatch.setattr("ouroboros.delegate_recovery._ack_direct_exec_successor", lambda _root: None)
+    delegate_restart_records.write(tmp_path, {
+        "transaction_id": "tx-5", "status": "normal_exit_acknowledged", "task_ids": ["wait-5"]})
     monkeypatch.setattr("ouroboros.cancel_intents.has_active_intent", lambda *_a, **_k: False)
     monkeypatch.setattr(config, "get_task_abs_ceiling_sec", lambda: 500.0)
     row = {"id": "wait-5", "_owner_wait_resume": {**handoff, "restart_transaction_id": "tx-5",
@@ -740,7 +739,7 @@ def test_assignment_keeps_a_paused_roots_reason_over_the_selection_it_ran_under(
     from ouroboros.task_results import load_task_result, write_task_result
     from supervisor.events_budget import BUDGET_HOLD_KEY, budget_hold_fact, budget_resume_dispatch_allowed, install_exact_budget_pause
     from supervisor.owner_pause_control import request_owner_pause
-    from supervisor.restart_retention import hold_stopped_queue
+    from supervisor.restart_returns import hold_stopped_queue
     from tests._budget_pause_exact_helpers import _fast_hold, _mock_pause_observation
     from tests.test_budget_pause_lineage import _member_ctx, _park, _sup
 

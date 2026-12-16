@@ -11,6 +11,8 @@ from pathlib import Path
 import subprocess
 from typing import Any
 
+from ouroboros.platform_layer import IS_WINDOWS
+
 
 def copy_binding(value: Any) -> dict:
     """Read the host's existing task metadata carrier, preserving legacy absence."""
@@ -33,10 +35,10 @@ def same_directory(left: Any, right: Any) -> bool:
         return False
 
 
-def source_is_system_repo(source: Any, system_repo: Any) -> bool:
+def source_is_system_repo(source: Any, system_repo: Any, *, require_known: bool = False) -> bool:
     """Admission-time Git identity, including nested/linked copies of the body. A work-domain folder never is:
     the mappings may not reach the checkout, and a Git directory its repository names is the work's spelling,
-    never one the service may resolve into its own."""
+    never one the service may resolve into its own. Destructive callers can require a measured answer."""
     from ouroboros import work_domain
 
     if work_domain.is_work(source):
@@ -44,20 +46,35 @@ def source_is_system_repo(source: Any, system_repo: Any) -> bool:
     source, system = Path(source).resolve(), Path(system_repo).resolve()
     if same_directory(source, system):
         return True
-    def common(root):
-        try:
-            from ouroboros import work_domain  # a work repository's Git runs as the work domain
 
+    def common(root, *, plain_install_ok=False):
+        try:
             proc = work_domain.run(["git", "rev-parse", "--git-common-dir"], cwd=str(root),
-                                   capture_output=True, text=True, encoding="utf-8", timeout=5)
+                                   capture_output=True, timeout=5)
+            raw = proc.stdout
+            ending = b"\r\n" if IS_WINDOWS and raw.endswith(b"\r\n") else b"\n"
+            name = raw.removesuffix(ending)
+            if proc.returncode or not name:
+                if proc.returncode == 128 and plain_install_ok:
+                    from ouroboros.body_candidate import _serving_worktree
+
+                    if not _serving_worktree(root):
+                        return None  # a proven Git-less install has no linked checkout
+                raise OSError("Git could not identify the common directory.")
+            path = Path(name.decode("utf-8", "surrogateescape"))
+            return (path if path.is_absolute() else root / path).resolve()
         except (OSError, subprocess.SubprocessError):
+            if require_known:
+                raise
             return None
-        if proc.returncode:
-            return None
-        path = Path(proc.stdout.strip())
-        return (path if path.is_absolute() else root / path).resolve()
+
     source_common = common(source)
-    return source_common is not None and same_directory(source_common, common(system))
+    if source_common is None:
+        return False
+    system_common = common(system, plain_install_ok=require_known)
+    if system_common is None:
+        return False
+    return source_common.samefile(system_common) if require_known else same_directory(source_common, system_common)
 
 
 def workspace_copy_source_is_system(ctx: Any, selected_root: str = "") -> bool:
@@ -102,6 +119,7 @@ def admitted_copy_metadata(write_root: str, data_dir: Any = None) -> dict:
             "source_is_system_repo": row.get("source_is_system_repo", True),
             "baseline_sha": row["base_sha"], "target_head": row.get("target_head", ""),
             "source_index_clean": row.get("source_index_clean", False),
+            **{key: row[key] for key in ("clean_dispatch", "received_git_preimages", "git_file_preimages") if key in row},
             "file_baseline": row.get("file_baseline", {}),
         }
     raise ValueError("provisioned isolated child has no task-owned registry binding")

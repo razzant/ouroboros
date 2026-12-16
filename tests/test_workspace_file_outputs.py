@@ -1,13 +1,21 @@
 """File-only and mixed Git results preserve complete bytes and conflict semantics."""
-from hashlib import sha256
+import errno
+import logging
 import os
+import stat
+import tempfile
+from contextlib import nullcontext
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
+from ouroboros import workspace_file_outputs as outputs
 from ouroboros import workspace_patch_capture as capture
 from ouroboros.workspace_file_outputs import (
-    file_output_changes, prepare_file_outputs, verify_file_outputs,
+    file_output_changes,
+    prepare_file_outputs,
+    verify_file_outputs,
 )
 from tests._workspace_git import commit, git, publish_capture, repository
 
@@ -114,6 +122,90 @@ def test_all_target_paths_checked_before_any_file_apply(tmp_path):
     assert (target / "two.bin").read_bytes() == b"concurrent edit"
 
 
+def replaced_file_capture(tmp_path, monkeypatch):
+    """A tracked file replaced in the source: the target's copy is the preimage, as a file result."""
+    source = repository(tmp_path / "source")
+    (source / "data.bin").write_bytes(b"original\x00bytes")
+    baseline = commit(source)
+    (source / "data.bin").write_bytes(b"new\x00bytes")
+    monkeypatch.setattr(capture, "_PATCH_FILE_REFERENCE_BYTES", 8)
+    target = tmp_path / "target"
+    git(tmp_path, "clone", str(source), str(target))
+    _, manifest = capture.write_workspace_patch_artifacts(source, tmp_path / "capture", task={})
+    assert manifest["status"] == "ready_with_changes", manifest["errors"]
+    return target, file_output_changes(manifest, tmp_path / "capture"), baseline
+
+
+@pytest.mark.parametrize("raised", [False, True])
+def test_unreleased_staging_is_logged_never_raised_over_the_outcome(tmp_path, monkeypatch, caplog, raised):
+    target, manifest, cap_dir = two_file_capture(tmp_path)
+    rows = file_output_changes(manifest, cap_dir)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))  # own the intentionally retained staging directory
+
+    def busy(_path):
+        raise PermissionError(errno.EACCES, "staging busy")
+
+    monkeypatch.setattr(outputs, "force_rmtree", busy)
+    refusal = ValueError("refused by the caller")
+    outcome = pytest.raises(ValueError, match=str(refusal)) if raised else nullcontext()
+    with caplog.at_level(logging.WARNING, logger="ouroboros.workspace_file_outputs"), outcome as caught:
+        with prepare_file_outputs(rows, target) as prepared:
+            staging = prepared.temporary
+            if raised:
+                raise refusal
+            prepared.apply()
+    if raised:
+        assert caught.value is refusal
+    assert staging.is_dir()
+    assert prepared.verify_applied() is not raised
+    assert f"File-result staging {staging}" in caplog.text and "PermissionError" in caplog.text
+    assert "staging busy" not in caplog.text  # the path and kind only, never what the folder or an error carries
+
+
+def test_unreleased_postimage_beside_the_recovery_receipt_is_logged_not_raised(tmp_path, monkeypatch, caplog):
+    target, rows, baseline = replaced_file_capture(tmp_path, monkeypatch)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    chmod, after = Path.chmod, None
+
+    def refuse_after(self, mode):
+        if self == after:
+            raise PermissionError(errno.EACCES, "postimage busy")
+        return chmod(self, mode)
+
+    with caplog.at_level(logging.WARNING, logger="ouroboros.workspace_file_outputs"), monkeypatch.context() as patch:
+        patch.setattr(Path, "chmod", refuse_after)
+        with prepare_file_outputs(rows, target, baseline_sha=baseline) as prepared:
+            prepared.keep_preimages()
+            after = prepared.temporary / "0.after"
+    assert after.exists() and prepared.recovery_manifest.is_file()
+    assert str(after) in caplog.text and str(prepared.recovery_manifest) in prepared.recovery
+
+
+def test_locked_local_preimage_takes_the_mode_not_the_source_lock(tmp_path, monkeypatch):
+    if not hasattr(os, "chflags") or not hasattr(stat, "UF_IMMUTABLE"):
+        pytest.skip("file flags are a BSD property")
+    target, rows, baseline = replaced_file_capture(tmp_path, monkeypatch)
+    locked = target / "data.bin"
+    locked.chmod(0o640)  # the working file's permissions need not equal Git's 0o644
+    original_flags = locked.stat().st_flags
+    try:
+        os.chflags(locked, original_flags | stat.UF_IMMUTABLE)
+    except OSError as exc:
+        pytest.skip(str(exc))
+    try:
+        assert locked.stat().st_flags & stat.UF_IMMUTABLE
+        with prepare_file_outputs(rows, target, baseline_sha=baseline) as prepared:
+            staging, preimage = prepared.temporary, prepared.temporary / "0.before"
+            assert preimage.read_bytes() == b"original\x00bytes"
+            assert stat.S_IMODE(preimage.stat().st_mode) == 0o640
+            assert not preimage.stat().st_flags & stat.UF_IMMUTABLE
+        assert locked.stat().st_flags & stat.UF_IMMUTABLE
+    finally:
+        os.chflags(locked, original_flags)
+    assert not staging.exists()
+    assert locked.read_bytes() == b"original\x00bytes"
+
+
 def test_each_target_checked_again_when_an_editor_changes_later_file_during_copy(tmp_path, monkeypatch):
     from ouroboros import artifacts
     target, manifest, cap_dir = two_file_capture(tmp_path)
@@ -127,6 +219,7 @@ def test_each_target_checked_again_when_an_editor_changes_later_file_during_copy
         monkeypatch.setattr(artifacts, "copy_artifact_file", copy_with_other_editor)
         with pytest.raises(ValueError, match="changed during apply: two.bin"):
             prepared.apply()
+        assert prepared.applied == [0] and prepared.write_confirmed is True
         assert (target / "one.bin").read_bytes() == b"one.bin\x00answer"
         assert (target / "two.bin").read_bytes() == b"concurrent edit during first copy"
         prepared.rollback()
@@ -229,7 +322,96 @@ def test_text_patch_and_file_result_deliver_together_with_explicit_git_staging(t
     assert set(git(target, "diff", "--cached", "--name-only").decode().splitlines()) == {"answer.bin", "code.txt"}
 
 
-def publish_child_patch(tmp_path, monkeypatch, shape="mixed", *, text_change=None, producer_layout=None):
+@pytest.mark.skipif(os.name == "nt", reason="literal backslash is a POSIX filename")
+@pytest.mark.parametrize("route", ["binary", "size", "attribute", "copied", "received", "tracked", "deleted", "symlink"])
+def test_backslash_file_route_keeps_exact_unapplied_postimage(tmp_path, monkeypatch, route):
+    from ouroboros.workspace_file_outputs import _side, unapplied_file_artifacts
+    from ouroboros.workspace_patch_rules import declared_capture_paths, unapplied_file_rows
+
+    root = repository(tmp_path / "source")
+    relative, task = r"a\b", {}
+    source = root / relative
+    (root / "code.txt").write_text("old\n")
+    if route in {"received", "tracked", "deleted", "symlink"}:
+        source.write_bytes(b"tracked file old contents")
+    if route == "attribute":
+        (root / ".gitattributes").write_text("*b -diff\n")
+    commit(root)
+    if route == "copied":
+        source.write_bytes(b"copied input")
+        task = {"metadata": {"file_baseline": {relative: _side(source)}}}
+    if route == "received":
+        task = {"received_file_outputs": {relative: "received"}}
+    if route in {"tracked", "deleted", "symlink"}:
+        monkeypatch.setattr(capture, "_PATCH_FILE_REFERENCE_BYTES", 12)
+    if route == "size":
+        monkeypatch.setattr(capture, "_PATCH_MAX_UNTRACKED_FILE_BYTES", 20)
+    if route in {"deleted", "symlink"}:
+        source.unlink()
+        if route == "symlink":
+            source.symlink_to("a/b")
+    else:
+        content = b"binary\x00postimage" if route == "binary" else b"literal postimage\n" * 3
+        source.write_bytes(content)
+    (root / "a").mkdir()
+    (root / "a/b").write_bytes(b"portable\x00file")
+    (root / "code.txt").write_text("new\n")
+    cap_dir = tmp_path / "capture"
+    artifacts, manifest = capture.write_workspace_patch_artifacts(root, cap_dir, task=task)
+    assert manifest["status"] == "ready_with_changes" and not manifest["errors"], manifest
+    assert manifest["patch_size"] and b"new" in (cap_dir / "workspace.patch").read_bytes()
+    assert [row["path"] for row in file_output_changes(manifest, cap_dir)] == ["a/b"]
+    assert declared_capture_paths(manifest) == ["a/b", "code.txt"]
+    [excluded] = unapplied_file_rows(manifest)
+    assert excluded["path"] == relative and "backslash" in excluded["reason"]
+    carrier = "tracked_excluded" if route in {"received", "tracked", "deleted", "symlink"} else "untracked_excluded"
+    assert excluded in manifest[carrier]
+    side = excluded["unapplied_postimage"]
+    if route == "deleted":
+        assert side is None and not list(unapplied_file_artifacts(manifest))
+    elif route == "symlink":
+        assert side["kind"] == "symlink" and side["link_target"] == "a/b"
+        assert not list(unapplied_file_artifacts(manifest))
+    else:
+        [held] = [row for row in artifacts if row["kind"] == "workspace_unapplied_file"]
+        assert held["name"] == side["name"] and "\\" not in held["name"]
+        assert held["sha256"] == sha256(content).hexdigest()
+        assert Path(held["path"]).read_bytes() == content
+
+
+@pytest.mark.parametrize("relative", [r"a\b", "port:file", "device/NUL.txt", "trailing.", "trailing "])
+def test_windows_file_output_addresses_refuse_ambiguous_native_spelling(tmp_path, monkeypatch, relative):
+    from ouroboros import confined_files, platform_layer
+    from ouroboros.workspace_file_outputs import _path
+
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", True)
+    monkeypatch.setattr(confined_files, "IS_WINDOWS", True)
+    assert _path(tmp_path, "a/b") == tmp_path / "a/b"
+    with pytest.raises(ValueError, match="invalid file-result path"):
+        _path(tmp_path, relative)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="literal backslash is a POSIX filename")
+def test_backslash_recovery_io_failure_keeps_capture_failed(tmp_path, monkeypatch):
+    import ouroboros.artifacts as artifacts
+
+    root, cap_dir = repository(tmp_path / "source"), tmp_path / "capture"
+    (root / r"a\b").write_bytes(b"not\x00portable")
+    (root / "regular.txt").write_text("still not a complete capture\n")
+
+    def no_copy(*args, **kwargs):
+        raise OSError("cannot save recovery bytes")
+
+    monkeypatch.setattr(artifacts, "copy_artifact_file", no_copy)
+    _, manifest = capture.write_workspace_patch_artifacts(root, cap_dir, task={})
+    assert manifest["status"] == "failed"
+    assert manifest["errors"][0]["type"] == "file_capture_failed"
+    assert "cannot save recovery bytes" in manifest["errors"][0]["message"]
+    assert not (cap_dir / "workspace.patch").exists()
+    assert (root / r"a\b").read_bytes() == b"not\x00portable"
+
+
+def publish_child_patch(tmp_path, monkeypatch, shape="mixed", *, text_change=None, producer_layout=None, additional=None):
     """Publish the child through ordinary host finalization, registering its exact files."""
     from ouroboros.task_results import load_task_result
     from ouroboros.tools.registry import ToolContext
@@ -254,6 +436,10 @@ def publish_child_patch(tmp_path, monkeypatch, shape="mixed", *, text_change=Non
         contents["archive.bin"] = b"\x00child archive"
     for name, data in contents.items():
         (child / name).write_bytes(data)
+    for name, data in (additional or {}).items():
+        path = child / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
     producer = drive
     if producer_layout:
         from ouroboros.task_results import write_task_result
@@ -266,6 +452,217 @@ def publish_child_patch(tmp_path, monkeypatch, shape="mixed", *, text_change=Non
     artifacts = load_task_result(producer, "child")["artifacts"]
     ctx = ToolContext(repo_dir=target, drive_root=drive, task_id="parent")
     return ctx, target, contents, {row["kind"]: row for row in artifacts}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="literal backslash is a POSIX filename")
+@pytest.mark.parametrize("decision", ["apply", "reject", "corrupt"])
+def test_backslash_recovery_published_through_disposition_and_drive_retirement(tmp_path, monkeypatch, decision):
+    import shutil
+
+    from ouroboros import cli
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.subagent_integration import _integrate_subagent_patch
+    from tests._task_file_http import task_file_client, use_cli_http
+    from tests._workspace_git import retire_published_capture
+
+    layout = "state/headless_tasks/child/data"
+    literal, portable = b"literal\x00", b"portable\x00"
+    ctx, target, _, records = publish_child_patch(tmp_path, monkeypatch, "text", producer_layout=layout,
+                                                  additional={r"a\b": literal, "a/b": portable})
+    recovery = records["workspace_unapplied_file"]["name"]
+    write_task_result(ctx.drive_root, "parent", "completed")
+    retire_published_capture(ctx.drive_root, ctx.drive_root / layout, "child")
+    store = task_artifact_dir_path(ctx.drive_root, "child")
+    if decision == "corrupt":
+        (store / recovery).write_bytes(portable)
+        text = _integrate_subagent_patch(ctx, task_id="child", decision="apply")
+        assert "INTEGRATE_CAPTURE_FAILED" in text, text
+        assert not git(target, "status", "--porcelain")
+        return
+    text = _integrate_subagent_patch(ctx, task_id="child", decision=decision, reason="fixture disposition")
+    assert recovery in text and "left out of apply" in text, text
+    assert not (target / r"a\b").exists()
+    if decision == "apply":
+        assert "✅ Integrated" in text and git(target, "show", ":a/b") == portable
+        assert git(target, "show", ":answer.txt") == b"child text\n"
+    else:
+        assert "Rejected subagent patch" in text
+        assert not git(target, "status", "--porcelain")
+    shutil.rmtree(tmp_path / "child")  # neither the execution checkout nor its artifact drive remains
+    with task_file_client(ctx.drive_root) as http:
+        reader, _ = use_cli_http(monkeypatch, http)
+        result = reader.request("GET", "/api/tasks/child")
+        assert b"child text" in cli._patch_bytes_from_result(reader, "child", result, strict=True)
+        assert reader.get_bytes(f"/api/tasks/child/artifacts/{recovery}") == literal
+
+
+@pytest.mark.skipif(os.name == "nt", reason="literal backslash is a POSIX filename")
+@pytest.mark.parametrize("case", [
+    "exact", "disjoint", "alias", "distinct", "hardlink", "unverifiable", "regular_parent",
+    "restored_alias", "ambiguous_disjoint", "ambiguous_overlap", "legacy_restored_alias", "legacy_ambiguous_disjoint",
+])
+def test_native_saved_recovery_path_cannot_also_be_applied(tmp_path, monkeypatch, case):
+    import json
+
+    from ouroboros import headless
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.delegate_custody_current import marks
+    from ouroboros.task_results import write_task_result
+    from ouroboros.task_status import load_effective_task_result
+    from ouroboros.tools.join_ledger import _current_child_result_disposition
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.subagent_integration import _integrate_subagent_patch
+    from tests._task_file_http import task_file_client, use_cli_http
+    from tests._workspace_git import (
+        RECOVERY_BYTES, RECOVERY_LITERAL, RECOVERY_READER_REFUSALS, prepare_recovery_reader_target,
+        recovery_reader_target, recovery_target_state, restore_recovery_at_git_lock, saved_recovery_capture,
+    )
+
+    legacy = case.startswith("legacy_")
+    case = case.removeprefix("legacy_")
+    code_only = case == "ambiguous_disjoint"
+    drive = tmp_path / "data"
+    drive.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(drive))
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    target, indexed = recovery_reader_target(tmp_path / "target", case)
+    source = tmp_path / "child"
+    git(tmp_path, "clone", "-q", str(target), str(source))
+    base = git(source, "rev-parse", "HEAD").decode().strip()
+    binding = None if legacy else {
+        "source_root": str(target), "baseline_sha": base, "target_head": base, "source_index_clean": True,
+    }
+    task = {
+        "id": "child", "parent_task_id": "parent", "root_task_id": "parent",
+        "delegation_role": "subagent", "workspace_root": str(source),
+        "workspace_mode": "self_worktree", **({"metadata": {"workspace_copy": binding}} if binding else {}),
+        "task_constraint": {"mode": "acting_subagent", "surface": "self_worktree",
+                            "write_root": str(source), "base_sha": base},
+    }
+    write_task_result(drive, "parent", "running")
+    with monkeypatch.context() as old_writer:
+        old_writer.setattr(headless, "write_workspace_patch_artifacts",
+                           lambda root, folder, **_: saved_recovery_capture(
+                               root, folder, overlap=not code_only and case not in {"disjoint", "unverifiable", "regular_parent"},
+                               workspace_copy=binding, indexed=indexed, regular_parent=case == "regular_parent",
+                               code_only=code_only))
+        folder, manifest = publish_capture(drive, task)
+    if case == "regular_parent":
+        assert manifest["untracked_excluded"][0]["path"] == r"out/a\b"
+    recovery = manifest["untracked_excluded"][0]["unapplied_postimage"]["name"]
+    prepare_recovery_reader_target(target, indexed, case, monkeypatch)
+    refusal = RECOVERY_READER_REFUSALS.get(case)
+    git(target, "apply", "--check", "--index", str(folder / "workspace.patch"))
+    before = recovery_target_state(target)
+    ctx = ToolContext(repo_dir=target, drive_root=drive, task_id="parent")
+    verdict = task_artifact_dir_path(drive, "parent") / "subagent_patch_verdict_child.json"
+    if case == "restored_alias":
+        parked = restore_recovery_at_git_lock(target, indexed, monkeypatch)
+    text = _integrate_subagent_patch(ctx, task_id="child")
+    if case == "restored_alias":
+        assert not parked.exists(), "the preimage was restored at the real target Git lock"
+    if refusal:
+        assert refusal in text and "workspace.patch" in text and "workspace_patch.json" in text, text
+        assert ("injected target directory listing failure" if case == "unverifiable" else repr(indexed)) in text
+        assert recovery_target_state(target) == before
+        assert not verdict.exists() and not marks(drive, "parent").get("patch_verdicts")
+        assert not _current_child_result_disposition(load_effective_task_result(drive, "child"))
+        rejected = _integrate_subagent_patch(ctx, task_id="child", decision="reject")
+        assert "Rejected subagent patch" in rejected and recovery in rejected, rejected
+        assert recovery_target_state(target) == before
+        assert json.loads(verdict.read_bytes())["outcome"] == "rejected"
+    else:
+        assert "✅ Integrated" in text and recovery in text, text
+        assert json.loads(verdict.read_bytes())["outcome"] == "applied"
+        assert git(target, "show", ":code.txt") == (target / "code.txt").read_bytes() == b"after\n"
+        if code_only:
+            assert git(target, "diff", "--cached", "--name-only", "-z") == b"code.txt\0"
+            assert git(target, "show", f":{indexed}") == before[0][indexed]
+            assert (target / "backup.bin").samefile(target / indexed)
+        else:
+            assert git(target, "show", ":same/path") == (target / "same/path").read_bytes() == b"portable\n"
+        if not code_only and indexed == RECOVERY_LITERAL:
+            assert git(target, "show", f":{RECOVERY_LITERAL}") == before[0][RECOVERY_LITERAL]
+        elif not code_only:
+            assert not (target / indexed).exists()
+            assert indexed.encode() not in git(target, "ls-files", "-z").split(b"\0")
+        assert (target / RECOVERY_LITERAL).read_bytes() == before[0][RECOVERY_LITERAL]
+        if case == "regular_parent":
+            assert git(target, "show", ":out") == (target / "out").read_bytes() == before[0]["out"] == b"owner file\n"
+
+    assert _current_child_result_disposition(load_effective_task_result(drive, "child")) == (
+        "irrelevant" if refusal else "integrated"
+    )
+    with task_file_client(drive) as http:
+        reader, _ = use_cli_http(monkeypatch, http)
+        assert reader.get_bytes(f"/api/tasks/child/artifacts/{recovery}") == RECOVERY_BYTES
+
+
+@pytest.mark.skipif(os.name == "nt", reason="exercises POSIX confined descent")
+def test_recovery_overlap_does_not_descend_through_a_symlink(tmp_path):
+    from ouroboros.workspace_patch_rules import recovery_overlaps
+
+    root, sibling = tmp_path / "target", tmp_path / "sibling"
+    root.mkdir()
+    sibling.mkdir()
+    (root / "kept").write_bytes(b"target")
+    (sibling / "kept").write_bytes(b"sibling")
+    (root / "linked").symlink_to(sibling, target_is_directory=True)
+    with pytest.raises(OSError):
+        recovery_overlaps(root, ["kept"], ["linked/kept"])
+    (root / "linked-file").symlink_to(sibling / "kept")
+    with pytest.raises(OSError):
+        recovery_overlaps(root, ["kept"], ["linked-file/kept"])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="exercises POSIX confined descent")
+def test_recovery_overlap_leaves_file_to_directory_change_to_git(tmp_path):
+    from ouroboros.workspace_patch_rules import recovery_overlaps
+
+    (tmp_path / "x").write_bytes(b"tracked preimage\n")
+    assert recovery_overlaps(tmp_path, ["kept"], ["x", "x/y"]) == set()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="literal backslash is a POSIX filename")
+def test_recovery_overlap_does_not_guess_an_alias_for_absent_names(tmp_path):
+    from ouroboros.tools.patch_staging import index_entries
+    from ouroboros.workspace_patch_rules import recovery_overlaps
+    from tests._workspace_git import seeded_repository
+
+    root = seeded_repository(tmp_path / "target", {"code.txt": b"before\n"})
+    recovery, candidate = r"same\path", r"Same\path"
+    for name in (recovery, candidate):
+        with pytest.raises(FileNotFoundError):
+            (root / name).lstat()
+    assert index_entries(root, [recovery, candidate]) == {}
+    before = (root / ".git" / "index").read_bytes()
+    assert recovery_overlaps(root, [recovery], [candidate]) == set()
+    assert (root / ".git" / "index").read_bytes() == before
+
+
+@pytest.mark.parametrize("parent_state", ["running", "missing", "unreadable"])
+def test_captured_patch_does_not_release_drive_until_its_real_parent_ends(tmp_path, monkeypatch, parent_state):
+    from ouroboros.task_custody import settle_child_drive
+    from ouroboros.task_results import write_task_result
+    from tests._store_shared import unreadable_result
+    from tests._workspace_git import retire_published_capture
+
+    layout = "state/headless_tasks/child/data"
+    ctx, _, _, _ = publish_child_patch(tmp_path, monkeypatch, "text", producer_layout=layout)
+    child = ctx.drive_root / layout
+    unique = child / "still-used"
+    unique.write_bytes(b"work not part of the patch")
+    if parent_state != "missing":
+        write_task_result(ctx.drive_root, "parent", "running" if parent_state == "running" else "completed")
+    with monkeypatch.context() as patch:
+        if parent_state == "unreadable":
+            unreadable_result(patch, "parent", root=ctx.drive_root)
+        hold = "related_work_active" if parent_state == "running" else "related_work_unreadable"
+        retire_published_capture(ctx.drive_root, child, "child", expected_hold=hold)
+        assert unique.read_bytes() == b"work not part of the patch"
+    write_task_result(ctx.drive_root, "parent", "completed")
+    assert settle_child_drive(ctx.drive_root, "child", child, live=lambda _: False)["status"] == "removed"
 
 
 @pytest.mark.parametrize("shape", ["text", "binary", "mixed"])
@@ -470,7 +867,8 @@ def test_a_failed_legacy_staging_undoes_text_patch_file_results_and_index(tmp_pa
     git(target, "update-index", "--assume-unchanged", "--", "flag.txt")
     (child / "code.txt").write_bytes(b"new\n")
     (child / "flag.txt").write_bytes(b"flag2\n")
-    (child / "fresh.txt").write_bytes(b"f\n")
+    # Git already staged the text patch. This exact-file result still needs a real add.
+    (child / "fresh.bin").write_bytes(b"fresh\x00file result")
     (child / "pinned.bin").write_bytes(b"pinned\x00by the child")
     (child / "dist").mkdir()
     (child / "dist" / "notes.txt").write_bytes(b"n\n")
@@ -481,28 +879,32 @@ def test_a_failed_legacy_staging_undoes_text_patch_file_results_and_index(tmp_pa
     _, manifest = capture.write_workspace_patch_artifacts(
         child, artifacts, task={"metadata": {"workspace_preflight": {"git": {"head": base}}}})
     assert manifest["status"] == "ready_with_changes" and manifest["patch_size"] > 0, manifest
-    assert {row["path"] for row in file_output_changes(manifest, artifacts)} == {"pinned.bin", "dist/new.bin"}
+    assert {row["path"] for row in file_output_changes(manifest, artifacts)} == {"pinned.bin", "dist/new.bin", "fresh.bin"}
     write_task_result(data, "child", "completed", parent_task_id="parent",
                       task_constraint={"mode": "acting_subagent", "surface": "self_worktree"})
 
     def state():
         files = {name: (target / name).read_bytes() if (target / name).exists() else None
-                 for name in ("code.txt", "flag.txt", "other.txt", "pinned.bin", "fresh.txt",
+                 for name in ("code.txt", "flag.txt", "other.txt", "pinned.bin", "fresh.bin",
                               "dist/notes.txt", "dist/new.bin")}
         return (git(target, "ls-files", "--stage", "-v", "-z"), git(target, "diff", "--cached", "--binary"),
                 git(target, "diff-files", "--name-only", "-z"), files)
 
-    before, real, calls = state(), staging._git_paths, []
+    before, real, calls, refused_calls = state(), staging._git_paths, [], []
 
     def locked(root, args, paths, prefix=b""):
         calls.append(args)
-        step = (args[1:2] == ["add"] and not {"-u", "-N", "--refresh"} & set(args) if failing == "new_file_add"
-                else "--assume-unchanged" in args and sum("--assume-unchanged" in seen for seen in calls) == 1)
+        step = (args[1:2] == ["add"] and paths == ["fresh.bin"] if failing == "new_file_add"
+                else "--assume-unchanged" in args and paths == ["flag.txt"]
+                and sum("--assume-unchanged" in seen for seen in calls) == 1)
         if step:
             lock = Path(root) / ".git" / "index.lock"
             lock.write_bytes(b"")
             try:
-                return real(root, args, paths, prefix)
+                refused = real(root, args, paths, prefix)
+                assert refused.returncode and b"index.lock" in refused.stderr
+                refused_calls.append(list(paths))
+                return refused
             finally:
                 lock.unlink()
         return real(root, args, paths, prefix)
@@ -512,13 +914,14 @@ def test_a_failed_legacy_staging_undoes_text_patch_file_results_and_index(tmp_pa
     out = _integrate_subagent_patch(ctx, task_id="child")
     assert "INTEGRATE_CONFLICT" in out and "index.lock" in out and "nothing is half-applied" in out, out
     assert "separate file result(s) rolled back" in out and "EXCLUDED" not in out
+    assert refused_calls == [["fresh.bin" if failing == "new_file_add" else "flag.txt"]]
     assert state() == before
     verdict = json.loads((task_artifact_dir_path(data, "parent") / "subagent_patch_verdict_child.json").read_text())
     assert (verdict["outcome"], verdict["applied"]) == ("conflict", False)
     monkeypatch.setattr(staging, "_git_paths", real)  # the lock is gone: the same captured result now lands
     out = _integrate_subagent_patch(ctx, task_id="child")
     assert "✅ Integrated" in out and "6 file(s), 4 staged)" in out, out
-    assert git(target, "show", ":code.txt") == b"new\n" and git(target, "show", ":fresh.txt") == b"f\n"
+    assert git(target, "show", ":code.txt") == b"new\n" and git(target, "show", ":fresh.bin") == b"fresh\x00file result"
     assert git(target, "show", ":flag.txt") == b"flag2\n" and git(target, "ls-files", "-v", "--", "flag.txt")[:1] == b"h"
     assert git(target, "show", ":pinned.bin") == b"pinned\x00by the child"
     assert git(target, "ls-files", "--", "dist") == b"" and (target / "dist" / "new.bin").exists()
@@ -670,6 +1073,7 @@ def _encode_fixed_git_capture(drive, records, *, historical):
 def test_git_capture_after_drive_retirement(tmp_path, monkeypatch, form, clean, damage):
     from ouroboros import cli
     from ouroboros.artifacts import artifact_record, task_artifact_dir_path
+    from ouroboros.task_results import write_task_result
     from ouroboros.tools.subagent_integration import _integrate_subagent_patch, _locate_child_patch
     from tests._store_shared import add_artifact_conflict
     from tests._task_file_http import task_file_client, use_cli_http
@@ -683,6 +1087,7 @@ def test_git_capture_after_drive_retirement(tmp_path, monkeypatch, form, clean, 
     expected = b"" if clean else Path(records["workspace_patch"]["path"]).read_bytes()
     if form != "current":
         _encode_fixed_git_capture(child, records, historical=form == "fixed")
+    write_task_result(ctx.drive_root, "parent", "completed")
     retire_published_capture(ctx.drive_root, child, "child")
     store = task_artifact_dir_path(ctx.drive_root, "child")
     patch, header = store / "workspace.patch", store / "workspace_patch.json"

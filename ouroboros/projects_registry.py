@@ -12,7 +12,7 @@ import uuid
 import pathlib
 import threading
 from contextlib import ExitStack, contextmanager, nullcontext
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Literal, Optional
 
 from ouroboros.contracts.chat_id_policy import project_chat_id
 from ouroboros.composer_cognition import (_seed_rows as _seed_cognition_rows, ensure_project_cognition, main_cognition,
@@ -20,7 +20,7 @@ from ouroboros.composer_cognition import (_seed_rows as _seed_cognition_rows, en
                                           project_processing_choice)
 from ouroboros.contracts.schema_versions import with_schema_version
 from ouroboros.project_facts import can_be_workspace_shelf, project_display_name, sanitize_project_id
-from ouroboros.project_closure import apply_closed, select_projects
+from ouroboros.project_closure import apply_closed, closed_identity, select_projects
 from ouroboros.project_sources import apply_folder, require_durable_folder
 from ouroboros.store import StoreBusy, StoreError, StoreMigrating, acquisition_budget, open_store
 from ouroboros.store_capture import capture
@@ -94,8 +94,8 @@ def _validated_name(value: Any, fallback: str = "") -> str:
     return name
 
 
-def _save(drive_root: Any, data: Dict[str, Any]) -> None:
-    recovery.save(drive_root, with_schema_version(data, recovery.SCHEMA_VERSION))
+def _save(drive_root: Any, data: Dict[str, Any], *, cell=None) -> None:
+    recovery.save(drive_root, with_schema_version(data, recovery.SCHEMA_VERSION), cell=cell)
 
 
 # Closed enum of typed origin-absence reasons. ``producer_missing_ref`` is the
@@ -190,7 +190,7 @@ def bind_task_to_project(
     origin: Dict[str, Any],
     admission_basis: Optional[dict] = None,
     execution_readmission: bool = False,
-    reopen_closed: bool = True,
+    reopen_closed: bool | Literal["after_admission"] = True,
 ) -> Dict[str, Any]:
     """Durably bind an existing task/live card to a project thread.
 
@@ -202,6 +202,8 @@ def bind_task_to_project(
     valid ref UPGRADES a ref-less existing row (one-way enrichment); an existing valid ref is never changed.
     The registry writer lock spans the ACTIVE check and the store commit (deletion is linearized by it); the
     store's wait is what remains of that lock's own budget, a shorter inherited one kept (``StoreBusy`` past it).
+    ``reopen_closed=False`` requires an open room at the exact chat address. ``"after_admission"`` allows a
+    closed room at that address without changing its closure: Continue is only preparing its binding here.
     """
     tid = str(task_id or "").strip()
     pid = sanitize_project_id(project_id)
@@ -209,7 +211,9 @@ def bind_task_to_project(
         raise ValueError("task_id is required")
     if not pid:
         raise ValueError(f"unusable project id: {project_id!r}")
-    if reopen_closed and admission_basis is None and get_reserved_project(drive_root, pid) is None:
+    defer_reopen = reopen_closed == "after_admission"
+    reopen_now = bool(reopen_closed) and not defer_reopen
+    if reopen_now and admission_basis is None and get_reserved_project(drive_root, pid) is None:
         _validated_origin(origin, int(chat_id) if chat_id is not None else project_chat_id(pid))
         create_project(drive_root, pid)
     store_bindings.prepare(drive_root)  # the schema and a first-touch import, before either lock
@@ -223,7 +227,7 @@ def bind_task_to_project(
         if not isinstance(project, dict) or project.get("lifecycle") != PROJECT_ACTIVE:
             lifecycle = project.get("lifecycle") if isinstance(project, dict) else "missing"
             raise ValueError(f"project {pid!r} is {lifecycle}; it cannot accept bindings")
-        if not reopen_closed and ("closed" in project or project.get("chat_id") != chat_id):
+        if not reopen_now and (project.get("chat_id") != chat_id or (not defer_reopen and "closed" in project)):
             raise ValueError("the local Project return address no longer accepts bindings")
         try:
             resolved_chat = int(chat_id if chat_id is not None else project.get("chat_id"))
@@ -242,9 +246,16 @@ def bind_task_to_project(
         }
         with acquisition_budget(max(0.0, _REGISTRY_WAIT_SEC - (time.monotonic() - requested))):
             row, outcome, start, end = store_bindings.bind(drive_root, row, origin_fields)
-        if reopen_closed and outcome == "inserted" and "closed" in project:
+        if reopen_now and outcome == "inserted" and "closed" in project:
             apply_closed(project, None)
-            _save(drive_root, registry_data)
+            try:
+                _save(drive_root, registry_data)
+            except OSError:
+                if not execution_readmission:
+                    raise
+                # The placement binding already committed. Leave the closure as the registry records it;
+                # rejecting the move here would make a preparing turn miss its already accepted room.
+                log.warning("Placement of %s committed; reopening %s failed", tid, pid, exc_info=True)
     if outcome == "inserted":
         touch_project(drive_root, pid)
     if outcome != "unchanged":
@@ -1013,7 +1024,7 @@ def create_project(
 
 def update_project(
     drive_root: Any, project_id: str, *, only_if_empty: tuple = (), admission_basis: Optional[dict] = None,
-    return_changed: bool = False, lock_wait_sec: float = 4.0, **updates: Any,
+    return_changed: bool = False, lock_wait_sec: float = 4.0, expected_closure: tuple | None = None, **updates: Any,
 ) -> Optional[Dict[str, Any] | tuple[Dict[str, Any], bool]]:
     """Update metadata, including ``closed={at, by, note}`` or None to reopen.
     Provenance/clone_url/trusted_at are historical attach facts, not live Git data.
@@ -1037,10 +1048,12 @@ def update_project(
             with project_admission_guard(drive_root, admission_basis):
                 pass  # the writer lock keeps this comparison valid through _save
         data = _load(drive_root, strict=True, project_id=pid)
-        for entry in data["projects"]:
+        for index, entry in enumerate(data["projects"]):
             if entry.get("id") != pid or entry.get("lifecycle") != PROJECT_ACTIVE:
                 continue
             original = dict(entry)
+            if expected_closure is not None and closed_identity(entry) != expected_closure:
+                return (original, False) if return_changed else original
             for key, value in updates.items():
                 if key not in allowed or key in only_if_empty and (
                         str(entry.get(key) or "").strip() or key == "working_dir" and "no_folder" in entry):
@@ -1056,7 +1069,11 @@ def update_project(
                 else:
                     entry[key] = value
             if entry != original:
-                _save(drive_root, data)
+                field = next(iter(updates)) if len(updates) == 1 else None
+                if field in ("last_active_at", "pinned"):
+                    _save(drive_root, data, cell=(index, field))
+                else:
+                    _save(drive_root, data)
             return (dict(entry), entry != original) if return_changed else dict(entry)
     return None
 

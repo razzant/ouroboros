@@ -129,7 +129,7 @@ def _head_identity(repo) -> str:
 
 def _top(repo) -> Tuple[pathlib.Path, str]:
     """Where status rows, index entries and ``--index-info`` all name a path alike: the working tree's top, joined
-    as ``git_vcs_ops`` acts on status rows (``--show-cdup`` under REPO, resolved in REPO's domain, never here), and
+    lexically under REPO using ``--show-cdup`` from REPO's execution domain (no host resolution), and
     REPO's prefix there, which turns a name relative to REPO into the top's."""
     from ouroboros.git_observation import host_git_env
 
@@ -195,23 +195,6 @@ def _kept_conflicts(top, held, own, names, gone) -> set:
     kept = {p for p, flags in found.items() if p in held or (flags & _FLAGGED and p not in own)}
     return {p for p in names if kept & {str(q) for q in pathlib.PurePosixPath(p).parents}
             or any(k.startswith(p + "/") for k in kept)} | (set(gone) & kept)
-
-
-def _index_neighbours(top, names) -> set:
-    """The index entries (literal, from TOP) above or below NAMES, their own entries apart: the ones an entry written
-    at a name would displace, since Git replaces a file by a directory's files at its name and the reverse. Ancestors
-    by exact name, entries below a name by ``ls-files``; raises when the index cannot be read."""
-    from ouroboros.git_observation import host_git_env
-
-    names = sorted(names)
-    found = set(patch_staging.index_entries(top, sorted(
-        {str(q) for p in names for q in pathlib.PurePosixPath(p).parents if str(q) != "."})))
-    for at in range(0, len(names), 200):  # argv batches, as ``patch_staging.index_entries`` reads
-        found |= {row.decode("utf-8", "surrogateescape") for row in work_domain.run(
-            ["git", "-c", "core.precomposeunicode=false", "--no-optional-locks", "--literal-pathspecs", "ls-files",
-             "-z", "--", *names[at:at + 200]], cwd=str(top), capture_output=True, env=host_git_env(),
-            check=True).stdout.split(b"\0") if row}
-    return found - set(names)
 
 
 def _unstaged_drift(top, staged: Dict[str, str], names) -> set:
@@ -336,9 +319,9 @@ COMMIT_REVIEW_CALL_FIELDS = (
     "_current_review_tool_name", "_current_review_retry_key", "_current_review_record_id", "_review_reconcile_only",
     "_review_resume_pending", "_pending_review_attempt", "_review_open_peers", "_review_cyber_pending", "_review_moved_peer",
     "_review_frozen_rows", "_last_review_slot_executions", "_review_custody_lost", "_current_review_attempt_number",
-    "_collect_commit_source", "_review_collected_peer", "_author_commit_source", "_author_commit_scope",
-    "_author_commit_source_root", "_author_commit_decision", "_author_commit_record", "_commit_review_status",
-    "_commit_preflight", "_commit_panel_buys_wave", "_commit_review_panel", "_preflight_execution", "_review_since",
+    "_collect_commit_source", "_collect_commit_observed_fingerprint", "_review_collected_peer", "_review_continuation_seats",
+    "_author_commit_source", "_author_commit_scope", "_author_commit_source_root", "_author_commit_decision", "_author_commit_record",
+    "_commit_review_status", "_commit_preflight", "_commit_panel_buys_wave", "_commit_review_panel", "_preflight_execution", "_review_since",
     "_commit_attribution", "_tests_gate_outcome", "_commit_review_frames", "_review_dispute_input", "_review_detached_operations",
     "_staged_selection", "_staging_left", "_stage_working_files", "_index_drift", "_index_outside", "_index_forced", "_unstaged_edits_held",
 )
@@ -803,7 +786,7 @@ def _unstage_candidate(ctx: ToolContext, *, collected_wave: bool = False) -> str
         ours = {p: target for p in still if (target := entries[p][0 if collected else 1]) != entries[p][2]}
         skipped, restoring = {}, [p for p, e in ours.items() if e]
         try:  # never restore over an entry staged since above or below that name; the rest is undone
-            foreign = _index_neighbours(top, restoring) - set(ours) if restoring else set()
+            foreign = patch_staging.index_neighbours(top, restoring) - set(ours) if restoring else set()
         except Exception as exc:
             raise RuntimeError(f"Reading Git before undoing this call's staging failed ({exc}); what the index holds "
                                f"of {', '.join(sorted(entries))} is unconfirmed.") from exc

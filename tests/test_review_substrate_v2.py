@@ -490,8 +490,8 @@ def test_the_single_usage_row_carries_the_reviewer_attribution(tmp_path):
     assert row["review_skill"] == "commit_triad"
 
 
-def test_session_row_reports_its_own_route_provider_and_model(tmp_path):
-    """A delegated session's own facts outrank an inferred provider."""
+def test_review_usage_uses_the_reported_provider_and_never_the_requested_model():
+    """Subscription, missing provider and actual API facts keep their own accounting attribution."""
     from ouroboros.tools.review_helpers import emit_review_usage
 
     ctx = SimpleNamespace(task_id="session-review", pending_events=[])
@@ -506,9 +506,14 @@ def test_session_row_reports_its_own_route_provider_and_model(tmp_path):
     emit_review_usage(
         api_ctx, model="anthropic/claude-test", usage={"prompt_tokens": 10}, source="test",
     )
+    emit_review_usage(
+        api_ctx, model="anthropic/claude-test", usage={"provider": "openrouter", "prompt_tokens": 10}, source="test",
+    )
 
     assert ctx.pending_events[0]["provider"] == "claudexor"
-    assert api_ctx.pending_events[0]["provider"] == "openrouter"  # inferred, as before
+    missing, actual = api_ctx.pending_events
+    assert (missing["provider"], missing["api_key_type"], missing["model"]) == ("unknown", "unknown", "anthropic/claude-test")
+    assert (actual["provider"], actual["api_key_type"]) == ("openrouter", "openrouter")
 
 
 def test_review_substrate_parses_fenced_json_array_findings(tmp_path):

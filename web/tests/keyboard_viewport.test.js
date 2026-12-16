@@ -228,6 +228,32 @@ test('a post-blur scroll ends the watch at a settled height and keeps a keyboard
     }
 });
 
+test('a paired keyboard close survives a scroll during a pause and stops reading after restoration', () => {
+    for (const pause of [424, 508, 620, 844]) {
+        const w = world();
+        try {
+            const release = bindKeyboardViewport();
+            w.focus(true);
+            w.win.innerHeight = w.vv.height = 508;
+            w.run(300);
+            assert.equal(read(w).open, true);
+            w.focus(false);
+            w.win.innerHeight = w.vv.height = pause;
+            w.vv.emit('resize');
+            w.run(500);
+            w.doc.emit('scroll');
+            w.frame();
+            assert.equal(read(w).vvh, pause);
+            assert.equal(postBlurReads(w.doc), pause === 844 ? 0 : 3, `scroll at ${pause}`);
+            w.win.innerHeight = w.vv.height = 844;  // no event for the last part of the restore
+            w.doc.emit('touchstart');
+            assert.equal(read(w).vvh, 844);
+            assert.equal(postBlurReads(w.doc), 0);
+            release.dispose();
+        } finally { w.restore(); }
+    }
+});
+
 test('document scroll resets to 0 on stack viewport events while leaving pinch zoom untouched', () => {
     const w = world();
     try {
@@ -387,16 +413,17 @@ test('shownRoom remeasures the composer and reflows the reading place synchronou
     const w = world();
     try {
         const calls = [];
-        // The room's short mark ('' short by height; composer_fold.js syncShortRoom writes it).
-        let shortAttr = null;
+        // A short room and the floating controls' band use separate DOM attributes.
+        const attrs = new Map();
+        const bar = { getBoundingClientRect: () => ({ height: 93, bottom: 93 }) };
         const page = {
             ownerDocument: w.doc,
             getBoundingClientRect: () => ({ height: 210 }),
-            querySelector: () => ({ getBoundingClientRect: () => ({ height: 93 }) }),
-            hasAttribute: () => shortAttr !== null,
-            getAttribute: () => shortAttr,
-            setAttribute: (_name, value) => { shortAttr = value; calls.push(`short:${value === '' ? true : value}`); },
-            removeAttribute: () => { shortAttr = null; calls.push('short:false'); },
+            querySelector: (selector) => (selector.includes('.chat-page-header') ? bar : null),
+            hasAttribute: (name) => attrs.has(name),
+            getAttribute: (name) => attrs.get(name) ?? null,
+            setAttribute: (name, value) => { attrs.set(name, value); calls.push(`set:${name}=${value}`); },
+            removeAttribute: (name) => { attrs.delete(name); calls.push(`remove:${name}`); },
         };
         const room = {
             page,
@@ -408,7 +435,8 @@ test('shownRoom remeasures the composer and reflows the reading place synchronou
         w.focus(true);
         w.vv.height = 210;
         w.vv.emit('resize');
-        assert.deepEqual(calls, ['remeasure:start', 'short:true', 'remeasure:end', 'reflow:210:true']);
+        assert.deepEqual(calls, ['remeasure:start', 'set:data-short-room=', 'remeasure:end', 'reflow:210:true']);
+        assert.equal(page.getAttribute('data-short-room'), '');
 
         // Identical geometry writes nothing and triggers no redundant reflow.
         calls.length = 0;

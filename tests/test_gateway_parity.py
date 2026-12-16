@@ -178,6 +178,7 @@ def test_provider_test_gateway_contract_shape_is_exact():
                  if row["method"] == "POST" and row["path"] == "/api/providers/test")
     assert route["request"]["schemas"] == ["ProviderTestRequest"]
     assert route["responses"]["200"]["schemas"] == ["ProviderTestResponse"]
+    assert route["responses"]["409"]["schemas"] == ["ErrorResponse"]
 
     request = document["schemas"]["ProviderTestRequest"]
     response = document["schemas"]["ProviderTestResponse"]
@@ -189,6 +190,8 @@ def test_provider_test_gateway_contract_shape_is_exact():
         "overrides": {"type": "object"},
         "connection": {"type": "string"},
         "api_key_setting": {"enum": ["OPENAI_COMPATIBLE_API_KEY", "OPENAI_API_KEY"]},
+        "connection_edit": {"type": "string"},
+        "draft_only": {"type": "boolean"},
     }
     # The published schema represents mappings as objects; Python also pins the flat string values.
     request_hints = get_type_hints(ProviderTestRequest, include_extras=True)

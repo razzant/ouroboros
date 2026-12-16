@@ -318,12 +318,9 @@ def _data_write(
         _skill_target = _data_skill_target(write_path, pathlib.Path(ctx.drive_root))
         explicit_skill_target = _skill_target.target_path if _skill_target is not None else None
         p = explicit_skill_target if explicit_skill_target is not None else ctx.drive_path(write_path)
-    # Defense-in-depth: settings.json is owner-only. Use inode-aware matching
-    # for symlinks/hardlinks/case-insensitive APFS/NTFS, with a fallback for
-    # not-yet-existing case variants.
     from ouroboros import config as _cfg
+    from ouroboros.settings_launch_inputs import settings_control_path
     target_path = pathlib.Path(p)
-    settings_path = pathlib.Path(_cfg.SETTINGS_PATH)
     data_root = (
         _resolved_binding.state_drive_root
         if _resolved_binding is not None
@@ -380,20 +377,9 @@ def _data_write(
         )
     if not cyber and (peer_state := peer_state_refusal(ctx, write=True)(lexical_target, target_path)):
         return peer_state
-    matches = False
-    try:
-        if target_path.exists() and settings_path.exists():
-            matches = target_path.samefile(settings_path)
-    except OSError:
-        matches = False
-    if not matches:
-        try:
-            same_parent = target_path.parent.resolve() == settings_path.parent.resolve()
-        except OSError:
-            same_parent = False
-        if same_parent and target_path.name.lower() == settings_path.name.lower():
-            matches = True
-    if matches and not cyber:
+    if not cyber and (owner_path := settings_control_path(target_path, _cfg.SETTINGS_PATH)) is not None:
+        if owner_path != pathlib.Path(_cfg.SETTINGS_PATH).expanduser():
+            return f"⚠️ DATA_WRITE_BLOCKED: {owner_path.name} is owner-edited control-plane state."
         return (
             "⚠️ DATA_WRITE_BLOCKED: settings.json is the canonical owner-edited file. Tool-level writes must route "
             "through /api/settings, declaring headers X-Ouroboros-Actor: ouroboros and X-Ouroboros-Task-Id: <your "
@@ -620,6 +606,15 @@ def _write_file(
     ), "")
     if protected_block:
         return protected_block
+    if normalized not in {"runtime_data", "skill_payload"}:  # those writes use _data_write's guard
+        from ouroboros.config import SETTINGS_PATH, get_runtime_mode
+        from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
+        from ouroboros.settings_launch_inputs import settings_control_path
+
+        if not mode_has_unrestricted_agency(get_runtime_mode()):
+            for item in binding_items:
+                if (owner_path := settings_control_path(item.target_path, SETTINGS_PATH)) is not None:
+                    return f"⚠️ WRITE_FILE_BLOCKED: {owner_path.name} is owner-edited control-plane state."
     if normalized in {"active_workspace", "system_repo"}:
         from ouroboros.tools.git import _repo_write
 
@@ -942,7 +937,7 @@ from ouroboros.code_search_rg import (  # noqa: E402
     _search_wall_clock_sec,
     is_search_skippable as _is_search_skippable,  # noqa: F401 — re-exported for tests/call sites
     search_skip_reason as _search_skip_reason, matches_include,
-    MATCH_WINDOW_CHARS, match_window, search_text,
+    MATCH_WINDOW_CHARS, format_file_cap_note, match_window, search_text,
 )
 
 
@@ -1196,9 +1191,9 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
                 break
         if truncated or files_capped or deadline_hit:
             break
-    # So the saved sources' three facts are the answer's.
+    virtual_file_capped = False
     if not work and not truncated and not files_capped and not deadline_hit:
-        vf, truncated, files_capped, deadline_hit = append_fallback_virtual_matches(
+        vf, truncated, virtual_file_capped, deadline_hit = append_fallback_virtual_matches(
             matches, search_root, root_path, lambda r: _root_display_path(normalized, r), query,
             regex=bool(regex), include=include, max_results=max_results,
             path_allowed=_path_allowed_for_rg, deadline=_search_deadline, dropped=search_drops,
@@ -1222,14 +1217,14 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
         key: count for key, count in search_drops.items()
         if key != "protected_artifact"
     })
+    cap_note = format_file_cap_note(loose=files_capped, virtual=virtual_file_capped)
     if not matches:
         suffix = f" {protected_omitted} protected artifact file(s) omitted." if protected_omitted else ""
-        cap_note = f" Scan stopped after {_MAX_SEARCH_FILES_SCANNED} files — narrow the path or glob." if files_capped else ""
         return f"No matches found for {'regex' if regex else 'literal'} `{query}` in {display_search_path} ({files_searched} files searched).{suffix}{other_dropped_note}{cap_note}{deadline_note}"
 
     header = f"Found {len(matches)} match{'es' if len(matches) != 1 else ''} in {display_search_path} ({files_searched} files searched)"
-    if files_capped:
-        header += f" — scan stopped at {_MAX_SEARCH_FILES_SCANNED} files (narrow the path or glob)"
+    if cap_note:
+        header += " —" + cap_note.rstrip(".")
     if truncated:
         header += f" — truncated at {max_results} results"
     if deadline_hit:

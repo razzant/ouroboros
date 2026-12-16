@@ -9,11 +9,13 @@ while the writer gate is closed.
 from __future__ import annotations
 
 import functools
+import hashlib
 import logging
 import pathlib
 import time
 import uuid
-from typing import Any, Dict, Optional
+from contextlib import ExitStack
+from typing import Any, Callable, Dict, Optional
 
 from ouroboros.model_wait import budget_paused_seconds, native_sleep_started_at, settle_execution_carry
 from ouroboros.task_carrier import EXECUTOR_WORKER, LANE_CONVERSATION, LANE_PROJECT
@@ -21,6 +23,7 @@ from ouroboros.usage_origin import payer_root
 from supervisor.events_budget import budget_fence_selected, budget_hold_fact
 from ouroboros.work_stop import archive_source_state, continuation_refusal
 from supervisor.queue import _queue_lock
+from supervisor.queue_snapshot import APP_STOP_RESUME_NOTICE
 from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
 
 
@@ -143,8 +146,8 @@ def _cancel_unauthorized_evolution(task: Dict[str, Any], reason: str) -> bool:
     return True
 
 
-def _mirror_assigned_running_status(task: Dict[str, Any]) -> None:
-    """Write the durable RUNNING mirror one step before the worker dispatches.
+def _mirror_assigned_running_status(task: Dict[str, Any], *, defer: bool = False) -> Optional[Callable[[], None]]:
+    """Stamp assignment intent; normally write the durable RUNNING mirror before dispatch.
 
     Assignment is the first host-visible execution fact, and it is one for a ROOT
     too: both orphan healers key on the STORED status, so a root that exists only
@@ -152,7 +155,9 @@ def _mirror_assigned_running_status(task: Dict[str, Any]) -> None:
     forever. Never raises: a task that runs without its mirror is better than an
     assignment tick that stops. A returned owner turn, which only the conversation
     lane's carrier takes (``_assign_returned_turns``), keeps its direct origin,
-    stamped as an admission stamps it."""
+    stamped as an admission stamps it. An ordinary app-stop working successor
+    can refuse its clock after the durable claim: return its write for after
+    put instead. Its earlier possible-dispatch mark and drive custody still bind."""
     try:
         from ouroboros.task_results import STATUS_RUNNING, write_task_result
         from ouroboros.task_status import execution_owner_record
@@ -224,27 +229,150 @@ def _mirror_assigned_running_status(task: Dict[str, Any]) -> None:
             owner = current.get("execution_owner")
             same_start = (current.get("status") == STATUS_RUNNING
                           and (not owner or owner == _mirror["execution_owner"]))
-            if attempt > _mirror["task_attempt"] or same_start:
+            if attempt > _mirror["task_attempt"] or same_start or (defer and attempt == _mirror["task_attempt"]):
                 return None  # a worker/newer attempt already published; another owner is rebound
             return fields
-        write_task_result(
-            task.get("budget_drive_root") or _pool().DRIVE_ROOT,
-            str(task.get("id") or ""),
-            STATUS_RUNNING,
-            _field_projector=before_dispatch, strict_existing_dict=True,
-            **_mirror,
-            result=("Subagent assigned to a worker." if _is_subagent
-                    else "Assigned to a worker."),
-        )
+
+        def publish() -> None:
+            try:
+                write_task_result(
+                    root, str(task.get("id") or ""), STATUS_RUNNING,
+                    _field_projector=before_dispatch, strict_existing_dict=True, **_mirror,
+                    result="Subagent assigned to a worker." if _is_subagent else "Assigned to a worker.",
+                )
+            except Exception:
+                log.debug("Failed to mirror the running assigned status", exc_info=True)
+
+        if defer:
+            return publish
+        publish()
     except Exception:
         log.debug("Failed to mirror the running assigned status", exc_info=True)
+    return None
 
 
-def _settled_running_task(task: Dict[str, Any], resume: Dict[str, Any]) -> Dict[str, Any]:
-    """#939: choose the clock carry on a copy, before the physical handoff."""
+def _settled_running_task(task: Dict[str, Any], resume: Dict[str, Any], *, now=None) -> Dict[str, Any]:
+    """Before put, choose the clock carry and retire the pre-dispatch hold fallback on the launched copy."""
     running = dict(task)
-    settle_execution_carry(running, origin_preserved=bool(resume.get("started_at")))
+    running.pop(APP_STOP_RESUME_NOTICE, None)
+    if isinstance(selection := running.get("_resume_selection"), dict) and "prior_app_stop" in selection:
+        running["_resume_selection"] = {key: value for key, value in selection.items() if key != "prior_app_stop"}
+    settle_execution_carry(running, origin_preserved=bool(resume.get("started_at")), now=now)
     return running
+
+
+def _app_stop_working_hold(task):
+    """The rollback record of an ordinary working selection, never a retained exact park."""
+    from ouroboros.owner_wait import governing_continuation
+
+    hold = (task.get("_resume_selection") or {}).get("prior_app_stop")
+    return hold if isinstance(hold, dict) and governing_continuation(task) == "working" else None
+
+
+def _refuse_app_stop_handoff(task, hold, refusal, *, dispatch_mark="") -> Optional[dict]:
+    """Under the put's locks: retire its right, retain its mark and record any letter owed off Q."""
+    from ouroboros.work_stop import APP_STOP_LIFETIME_DETAIL, SELECTION_KEY, declare_stop
+    from supervisor.queue_publication import mark_dirty_locked
+    from supervisor.queue_timeouts import deadline_marker
+
+    witness = _unsent(task)
+    before = (witness or {}).get("unsubmitted") or {}
+    if refusal["error"] == "deadline_passed" and (_lend_unsubmitted_deadline(task)
+            or deadline_marker(task) is not None or before.get("dispatch_mark")):
+        return None  # expiry rechecks the selection and its no-put evidence; a new Pause can supersede it
+    if witness is not None:
+        _COMMITTED_UNSENT.pop(str(task.get("id") or ""), None)
+    selection = task.pop(SELECTION_KEY, {})  # a refused choice is not a resumable interrupted selection
+    requester = (selection.get("selected_by") or "") if refusal["error"] == "lifetime_exhausted" and dispatch_mark else ""
+    detail = ("The task deadline passed before the saved helper reached a worker."
+              if refusal["error"] == "deadline_passed" else APP_STOP_LIFETIME_DETAIL)
+    restored = {**hold, "detail": detail, **({"_lifetime_before_put_mark": dispatch_mark} if requester else {})}
+    kept = declare_stop(task, restored)
+    notice = None
+    if kept is restored and requester and requester != "owner":
+        episode = hashlib.sha256(f"{task['id']}:{requester}:{dispatch_mark}".encode()).hexdigest()
+        notice = task[APP_STOP_RESUME_NOTICE] = {"recipient": requester, "episode": episode}
+    mark_dirty_locked("app_stop_resume_clock_refused")
+    return notice
+
+
+_resume_notice_jobs: set[int] = set()  # queued mailbox attempts, not part of the saved debt
+
+
+def _append_app_stop_resume_notice(queue, task, notice) -> bool:
+    """Once-only system letter to the physical selector, never a new response to its selection."""
+    from ouroboros.owner_mailbox import mailbox_reader_live, write_task_message
+    from ouroboros.task_status import SETTLED_STATUSES
+    from ouroboros.task_store import task_drive_status
+    from ouroboros.work_stop import APP_STOP_LIFETIME_DETAIL
+
+    requester, episode = notice["recipient"], notice["episode"]
+    with queue._queue_lock:
+        actor = (queue.RUNNING.get(requester) or {}).get("task") or next(
+            (row for row in queue.PENDING if row.get("id") == requester), {})
+        home = actor.get("child_drive_root") or actor.get("drive_root")
+    status, recorded_home = task_drive_status(queue.DRIVE_ROOT, [requester]).get(requester, ("", ""))
+    if status in SETTLED_STATUSES:
+        return True
+    if not actor:  # a queue/record gap is not the end of this actor or permission to redirect
+        return False
+    drive = pathlib.Path(home or recorded_home or queue.DRIVE_ROOT)
+    live = None
+
+    def admit():
+        nonlocal live
+        live = mailbox_reader_live(queue.DRIVE_ROOT, drive, requester)
+        return live is True
+
+    task_id = task["id"]
+    return write_task_message(drive, f"Resume of helper {task_id} refused: {APP_STOP_LIFETIME_DETAIL}",
+                              requester, source_task_id=task_id, provenance="system", msg_id=episode, admit=admit,
+                              work_attention={"kind": "child_resume_refused", "task_id": task_id,
+                                              "waiting_for_task_id": task_id, "episode_id": episode,
+                                              "error": "lifetime_exhausted"}) or live is False
+
+
+def _tell_app_stop_lifetime_refused(queue, task, notice, *, queued=False) -> None:
+    from ouroboros.store import acquisition_budget
+    from supervisor.queue_publication import mark_dirty_locked
+
+    done = False
+    try:
+        with queue._queue_lock:
+            if task.get(APP_STOP_RESUME_NOTICE) is not notice or not any(row is task for row in queue.PENDING):
+                return
+        with acquisition_budget(0):  # a contended letter must not stall a new admission or a stop
+            done = _append_app_stop_resume_notice(queue, task, notice)
+    except Exception:
+        log.debug("Late Resume refusal for %s still owes mail", task.get("id"), exc_info=True)
+    finally:
+        with queue._queue_lock:
+            if queued:
+                _resume_notice_jobs.discard(id(notice))
+            if done and task.get(APP_STOP_RESUME_NOTICE) is notice:
+                task.pop(APP_STOP_RESUME_NOTICE)
+                mark_dirty_locked("app_stop_resume_notice_settled")
+
+
+def retry_app_stop_resume_notices(queue, rows) -> None:
+    """The parked-work pass dispatches its addressed mail debts, never _launch_attempt again."""
+    from supervisor.workspace_preparation import ADMISSION_LANE, current_generation
+
+    generation = current_generation()
+    if generation is not None and generation.launches_closed():
+        return
+    with queue._queue_lock:
+        debt = [(row, notice) for row in rows if not row.get(_LAUNCH_CLAIM)
+                and isinstance(notice := row.get(APP_STOP_RESUME_NOTICE), dict)
+                and notice.get("recipient") and notice.get("episode") and id(notice) not in _resume_notice_jobs]
+        _resume_notice_jobs.update(id(notice) for _, notice in debt)
+    for row, notice in debt:
+        job = functools.partial(_tell_app_stop_lifetime_refused, queue, row, notice, queued=True)
+        if generation is None:
+            job()
+        elif not generation.submit(job, ADMISSION_LANE):
+            with queue._queue_lock:
+                _resume_notice_jobs.discard(id(notice))
 
 
 def _deadline_refuses_launch(queue, candidate, *, unsubmitted=None) -> bool:
@@ -256,8 +384,12 @@ def _deadline_refuses_launch(queue, candidate, *, unsubmitted=None) -> bool:
         return False
     from supervisor.queue_timeouts import pending_deadline_expirable, _retain_unsubmitted_deadline
 
-    if unsubmitted is not None:
-        _retain_unsubmitted_deadline(candidate, unsubmitted)
+    if _lend_unsubmitted_deadline(candidate):
+        return True
+    if (unsubmitted is not None and not unsubmitted.get("unmirrored")
+            and _retain_unsubmitted_deadline(candidate, unsubmitted)):
+        _COMMITTED_UNSENT.pop(str(candidate.get("id") or ""), None)
+        return True
     if pending_deadline_expirable(candidate):
         queue._expire_pending_deadlines_locked(_pool(), time.time())
     return True  # unknown or protected custody never authorizes an expired handoff
@@ -309,12 +441,33 @@ def _commit_launch(queue, candidate, unsubmitted=None):
     from supervisor import schedule_occurrence as occurrences
     from supervisor.task_admission import commit_dispatch_marks, project_dispatch_projection
 
+    if candidate.get("_owner_wait_resume"):
+        from ouroboros.delegate_restart_records import receiver_revoked
+
+        if receiver_revoked():
+            return False  # an inline Restore displaced the boot that admitted this queued owner wait
     task_id = str(candidate.get("id") or "")
     witness = _unsent(candidate)
     if witness is None:
         _COMMITTED_UNSENT.pop(task_id, None)  # another row or attempt of this id never inherits it
         row = occurrences.occurrence_row(candidate) if occurrences._occurrence_of(candidate) else ""
-        projections = [p for p in (project_dispatch_projection(candidate),
+        project = project_dispatch_projection(candidate)
+        if unsubmitted is not None and project is not None:
+            from supervisor.queue_timeouts import _deadline_launch_claim
+
+            project_mark = project.project
+
+            def capture_claim(current, incoming):
+                fields = project_mark(current, incoming)
+                if fields is not None:
+                    unsubmitted.update(claim=_deadline_launch_claim(current),
+                                       dispatch_mark=fields["admitted_dispatch_mark"])
+                    if unsubmitted.get("unmirrored"):
+                        unsubmitted["prior_mark"] = current.get("admitted_dispatch_mark")
+                return fields
+
+            project.project = capture_claim  # attested by the same transaction as the mark, not a second read
+        projections = [p for p in (project,
                                    occurrences.dispatch_projection(candidate, row=row)) if p is not None]
         prior = candidate.get("admitted_dispatch")
         if not projections:
@@ -322,6 +475,8 @@ def _commit_launch(queue, candidate, unsubmitted=None):
             if queue.publish_queue_snapshot(reason="worker_launch_claimed") is not True:  # durable before the put
                 candidate["admitted_dispatch"] = prior
                 return None
+            # Legacy snapshot evidence is not the commit of an addressed dispatch mark. A live retry
+            # builds its projections again (placement can make it scoped); a closing generation cannot put it.
             return []
         if queue.publish_queue_snapshot(reason="worker_launch_locator") is not True:
             return None
@@ -342,6 +497,8 @@ def _commit_launch(queue, candidate, unsubmitted=None):
             recommitted = commit_dispatch_marks(candidate, witness["projections"])
             if recommitted is not True:  # refused now (terminal, Stop, owner hold) or unresolved: no put;
                 return recommitted       # the row stays in custody
+    if witness["unsubmitted"] is not None:
+        witness["unsubmitted"].pop("prior_mark", None)  # a confirmed mark cannot fall back to its predecessor
     if queue.publish_queue_snapshot(reason="worker_launch_claimed") is not True:  # durable before the put
         return None
     return witness["projections"]
@@ -361,7 +518,7 @@ def _mark_launch_row(candidate, projections: list) -> bool:
 _LAUNCH_CLAIM = "_launch_claim"
 
 
-def _claim_worker_launch(queue, candidate, worker, *, deferred: Optional[set] = None):
+def _claim_worker_launch(queue, candidate, worker, *, deferred: Optional[set] = None, off_q: Optional[ExitStack] = None):
     """Reserve the launch under Q, persist it on the admission lane, put after revalidation.
 
     Under Q (the caller holds it) only memory decides: the deadline, the placement lease, the
@@ -371,24 +528,26 @@ def _claim_worker_launch(queue, candidate, worker, *, deferred: Optional[set] = 
     the lane then re-takes Q, revalidates memory only (the claim, the worker, fences, holds,
     deadline; a closed generation refused before the marks) and puts. None: reserved, the lane finishes it; False: refused, released; True: a
     host without a generation (the historical inline path) launched synchronously under Q with
-    zero-wait acquisitions, contention joining ``deferred`` as residual demand. A refusal after
+    zero-wait acquisitions, contention joining ``deferred`` as residual demand. ``off_q`` takes inline notices
+    to the caller's lock exit. A refusal after
     the marks committed keeps ``_COMMITTED_UNSENT``'s witness: the same row, attempt and marks
     finish and put once later; the put, not the marks, is the handoff (invariant 25).
     """
     from ouroboros.owner_pause import OwnerPauseRefused
-    from ouroboros.project_placement import readmit_placement
+    from ouroboros.project_placement import placement_blocked, readmit_placement
     from supervisor import workspace_preparation
 
+    if placement_blocked(queue.DRIVE_ROOT, candidate):
+        return False
     witness = _unsent(candidate)
     if (witness is None or witness["unsubmitted"] is None) and _deadline_refuses_launch(queue, candidate):
         return False
     generation = workspace_preparation.current_generation()
     try:
-        if not readmit_placement(queue.DRIVE_ROOT, candidate, repo_dir=_pool().REPO_DIR,
-                                running=_started_projection(), pending=_pool().PENDING):
+        if not readmit_placement(queue.DRIVE_ROOT, candidate, running=_started_projection(), pending=_pool().PENDING):
             return False
         if generation is None:
-            outcome = _launch_attempt(queue, candidate, worker, "", lane=False)
+            outcome = _launch_attempt(queue, candidate, worker, "", lane=False, off_q=off_q)
             if outcome is None and deferred is not None:  # unresolved: retried here, still demand
                 deferred.add(str(candidate.get("id") or ""))
             return bool(outcome)
@@ -407,7 +566,7 @@ def _claim_worker_launch(queue, candidate, worker, *, deferred: Optional[set] = 
     if generation.launches_closed():
         return False  # a stopping generation starts nothing more
     token = uuid.uuid4().hex
-    candidate[_LAUNCH_CLAIM] = {"token": token, "wid": worker.wid}
+    candidate[_LAUNCH_CLAIM] = {"token": token, "wid": worker.wid, "lane": getattr(worker, "lane", LANE_PROJECT)}
     worker.busy_task_id = str(candidate.get("id") or "")
     if not generation.submit(functools.partial(_launch_job, queue, candidate, worker, token, generation),
                              workspace_preparation.ADMISSION_LANE):
@@ -456,23 +615,45 @@ def _launch_job(queue, candidate, worker, token: str, generation) -> None:
 def _started_projection() -> list:
     """Under Q: RUNNING plus launches reserved on the admission lane; caps and leases count both,
     as when the inline launch bound RUNNING before the next choice (a returned turn's, as its lane's row)."""
-    from supervisor.conversation_lane import resumes_on_lane
-
-    return list(_pool().RUNNING.values()) + [{"task": row, **({"lane": LANE_CONVERSATION} if resumes_on_lane(row)
-                                                               else {})}
-                                             for row in _pool().PENDING if row.get(_LAUNCH_CLAIM)]
+    return list(_pool().RUNNING.values()) + [
+        {"task": row, "lane": row[_LAUNCH_CLAIM].get("lane", LANE_PROJECT)}
+        for row in _pool().PENDING if row.get(_LAUNCH_CLAIM)]
 
 
 def _release_launch(queue, candidate, worker, token: str) -> None:
-    """Under Q: the row returns to residual demand and the slot frees (a reaping slot keeps its id
-    for the reaper's identity check; its replacement starts free). Only this claim's own holder
-    releases: once the put retired the claim, the worker holds the task even if the job raised."""
+    """Under Q: release the row and slot only for this launch's exact claim.
+
+    Entering put retires the claim, even if the put raises. A health job already
+    holding the old slot may still replace it, but owns no released reservation.
+    """
+    from supervisor.queue_timeouts import deadline_marker
+
     with queue._queue_lock:
         if (candidate.get(_LAUNCH_CLAIM) or {}).get("token") != token:
             return
+        if (_unsent(candidate) is not None and (deadline_marker(candidate) is not None
+                or queue._task_deadline_ts(candidate, missing=float("inf")) <= time.time())
+                and any(row is candidate for row in queue.PENDING)):
+            _lend_unsubmitted_deadline(candidate)
         candidate.pop(_LAUNCH_CLAIM, None)
-        if worker.busy_task_id == str(candidate.get("id") or "") and not getattr(worker, "reaping", False):
+        if worker.busy_task_id == str(candidate.get("id") or ""):
+            if getattr(worker, "reaping", False):
+                worker.released_launch_task_id = worker.busy_task_id
             worker.busy_task_id = None
+
+
+def _lend_unsubmitted_deadline(task) -> bool:
+    """Under Q, lend the unsent, unmirrored witness at refusal/release or expiry of an unclaimed row."""
+    from supervisor.queue_timeouts import _retain_unsubmitted_deadline
+
+    witness = _unsent(task)
+    before = None if witness is None else witness["unsubmitted"]
+    if not before or not before.get("unmirrored"):
+        return False
+    if not _retain_unsubmitted_deadline(task, before, unmirrored=True):
+        return False
+    _COMMITTED_UNSENT.pop(str(task.get("id") or ""), None)
+    return True
 
 
 def _launch_claim_held(queue, candidate, worker, token: str) -> bool:
@@ -485,7 +666,8 @@ def _launch_claim_held(queue, candidate, worker, token: str) -> bool:
             and worker_ready(worker) and getattr(worker, "active_capacity", True))
 
 
-def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generation=None) -> Optional[bool]:
+def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generation=None,
+                    off_q: Optional[ExitStack] = None) -> Optional[bool]:
     """One launch attempt: the schedule control, the durable steps under the root's launch lock,
     then the put under Q and the schedule's table hold. The chooser read the same gates with the same functions
     (``dispatch_choice``); these reads are the ones that authorize, each under its own owner's hold.
@@ -503,21 +685,23 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
     import copy
     from types import SimpleNamespace
     from ouroboros.owner_pause import launch_admission
-    from ouroboros.task_results import load_task_result
+    from ouroboros.project_placement import execution_placement, placement_blocked
     from supervisor.followup_policy import scheduled_start
     from supervisor.queue_schedules import automatic_acquisitions
-    from supervisor.queue_timeouts import _pending_continuation, _deadline_launch_claim, pending_deadline_expirable
-    from supervisor.dispatch_choice import _root_resume, resume_admits, resume_read
+    from supervisor.queue_timeouts import _pending_continuation, deadline_marker
+    from supervisor.dispatch_choice import _app_stop_retry_selector, _root_resume, resume_admits, resume_read
 
     witness = _unsent(candidate)
-    with automatic_acquisitions():
+    with ExitStack() as after_launch, automatic_acquisitions():
+        notices = after_launch if lane else off_q
         # The schedule owner's control (origin Stop, hold, binding) is read before any durable
         # step, under its own short table hold; the put re-reads it inside that hold below.
         with scheduled_start(queue.DRIVE_ROOT, candidate) as allowed:
             if not allowed:
                 return False
         with queue._queue_lock:
-            if lane and not _launch_claim_held(queue, candidate, worker, token):
+            if (placement_blocked(queue.DRIVE_ROOT, candidate)
+                    or lane and not _launch_claim_held(queue, candidate, worker, token)):
                 return False
             resume = _root_resume(queue, candidate)
         # The root's launch lock and its control reads (owner Pause, sleep grants) wait for nothing
@@ -530,18 +714,21 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
             with queue._queue_lock:
                 if generation is not None and generation.launches_closed() and witness is None:
                     return False  # a stopping generation writes no marks: the row stays never-started
-                if unsubmitted is not None and _deadline_refuses_launch(queue, candidate, unsubmitted=unsubmitted):
+                if placement_blocked(queue.DRIVE_ROOT, candidate):
+                    return False
+                if unsubmitted is not None and _deadline_refuses_launch(
+                        queue, candidate, unsubmitted=unsubmitted if "claim" in unsubmitted else None):
                     return False  # a committed, never-put launch expires on its own pre-commit claim
+                app_stop_hold = _app_stop_working_hold(candidate)
                 claim_source = (witness is None and queue._task_deadline_ts(candidate)
-                                and _pending_continuation(candidate) == "_working_recovery"
-                                and pending_deadline_expirable(candidate))
+                                and _pending_continuation(candidate) == "_working_recovery")
             if claim_source:
-                # Before this invocation claims: retain its exact authorized
-                # source and prior owner, not an inference from persisted possible.
-                stored = load_task_result(candidate.get("budget_drive_root") or queue.DRIVE_ROOT,
-                                          candidate["id"], strict=True) or {}
+                # Only the mark's projector can add the prior owner to this
+                # source. A best-effort expiry read can fail before its write succeeds.
+                root = pathlib.Path(candidate.get("budget_drive_root") or queue.DRIVE_ROOT).resolve()
                 unsubmitted = copy.deepcopy({"task_id": candidate["id"], "task_attempt": candidate["_attempt"],
-                    "source": candidate["_working_recovery"], "claim": _deadline_launch_claim(stored)})
+                    "source": candidate["_working_recovery"], "data_root": str(root),
+                    "unmirrored": app_stop_hold is not None})
             from ouroboros.server_restart import agent_restart_boundary, agent_restart_holds
 
             if not agent_restart_boundary.acquire(blocking=False):
@@ -554,47 +741,97 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
                 agent_restart_boundary.release()
             if projections is None or projections is False:
                 return projections  # unresolved (None) or refused (False): the same row stays queued
+            if witness := _unsent(candidate):
+                unsubmitted = witness["unsubmitted"]
             from ouroboros.obligations import drive_started
-            drive_started(_pool().DRIVE_ROOT, candidate)
-            _mirror_assigned_running_status(candidate)
-            selection = resume_read(queue, candidate) if lane else None  # C2's reads for the put, before Q
-            from supervisor.queue import bindings_before_q  # the revalidation's bindings, read before Q
-            with scheduled_start(queue.DRIVE_ROOT, candidate) as allowed, bindings_before_q(queue.DRIVE_ROOT), queue._queue_lock:
-                if not allowed:
-                    return False
-                if lane and not (_launch_claim_held(queue, candidate, worker, token)
-                                 and not _candidate_ineligible(queue, candidate, float("inf"),
-                                                               list(_pool().RUNNING.values()), own_claim=token)
-                                 and resume_admits(queue, candidate, selection)):
-                    return False
-                # Marks written while the generation was open complete their handoff, as at base: a
-                # refusal here would leave only a memory witness, and restore would hold the row.
-                if _deadline_refuses_launch(queue, candidate, unsubmitted=unsubmitted):  # positively before any put
-                    return False
-                if not _mark_launch_row(candidate, projections):
-                    return None  # committed, row mark unwritten: the same process retries it
-                continuation = candidate.get("_owner_wait_resume") or candidate.get("_budget_pause_resume") or candidate.get("_working_recovery") or {}
-                launched = _settled_running_task(candidate, continuation)
-                # Each physical handoff gets a fresh phase-generation token.  Attempt and
-                # worker identity can both be reused by Resume, so they cannot fence a
-                # buffered phase frame from the previous execution.
-                launched["_phase_generation"] = uuid.uuid4().hex
-                # The handoff boundary: from here this worker may hold the task.
-                _COMMITTED_UNSENT.pop(str(candidate.get("id") or ""), None)
-                worker.quiescence_token = ""
-                worker.quiescence_confirmed = False
-                try:
-                    worker.in_q.put(launched)
-                except Exception:
-                    log.exception("Handoff of %s raised after entering the worker queue; it stays bound to "
-                                  "worker %s until that worker reports or is reaped", candidate.get("id"),
-                                  getattr(worker, "wid", "?"))
+            phase_generation = uuid.uuid4().hex
+            drive_started(_pool().DRIVE_ROOT, {**candidate, "_phase_generation": phase_generation})
+            if app_stop_hold is None:
+                _mirror_assigned_running_status(candidate)
+                publish_mirror = None
+                assignment_fields = {}
+            else:
+                prepared = dict(candidate)
+                publish_mirror = _mirror_assigned_running_status(prepared, defer=True)
+                assignment_fields = {key: value for key, value in prepared.items() if candidate.get(key) is not value}
+            from ouroboros.project_lease import without_folder_observations
+            from ouroboros.server_control import panic_termination_requested
+            from supervisor.queue import bindings_before_q
+
+            selector = _app_stop_retry_selector(candidate)
+            selection = resume_read(queue, candidate) if lane and not selector else None
+            with bindings_before_q(queue.DRIVE_ROOT, fresh=lane), ExitStack() as final_q:
+                with scheduled_start(queue.DRIVE_ROOT, candidate) as allowed, ExitStack() as stop_guard:
+                    if not allowed:
+                        return False
+                    if selector:
+                        selection = resume_read(queue, candidate, cancel_guard=stop_guard)
+                    # A Stop can already hold Q and be waiting on this projection. Never wait back.
+                    if not queue._queue_lock.acquire(blocking=not selector):
+                        return None
+                    final_q.callback(queue._queue_lock.release)
+                    if (placement_blocked(queue.DRIVE_ROOT, candidate)
+                            or generation is not None and generation.launches_closed() and _unsent(candidate) is None
+                            or _app_stop_working_hold(candidate) is not app_stop_hold
+                            or _app_stop_retry_selector(candidate) != selector
+                            or lane and not _launch_claim_held(queue, candidate, worker, token)):
+                        return False
+                    if app_stop_hold is not None and deadline_marker(candidate) is not None:
+                        _refuse_app_stop_handoff(candidate, app_stop_hold, {"error": "deadline_passed"})
+                        return False
+                    if lane and (execution_placement(queue.DRIVE_ROOT, candidate) or _candidate_ineligible(
+                            queue, candidate, float("inf"), list(_pool().RUNNING.values()), own_claim=token)):
+                        return False
+                    if (lane or selector) and not resume_admits(queue, candidate, selection):
+                        return False
+                    if not selector and _deadline_refuses_launch(queue, candidate, unsubmitted=unsubmitted):
+                        return False
+                    if not _mark_launch_row(candidate, projections):
+                        return None  # committed, row mark unwritten: the same process retries it
+                    continuation = (candidate.get("_owner_wait_resume") or candidate.get("_budget_pause_resume")
+                                    or candidate.get("_working_recovery") or {})
+                    carry_at = time.time() if app_stop_hold is not None else None
+                    launched = _settled_running_task({**candidate, **assignment_fields} if assignment_fields
+                                                     else candidate, continuation, now=carry_at)
+                    launched["_phase_generation"] = phase_generation  # same-ID Resume can reuse its attempt and worker
+                    packet = without_folder_observations(launched)
+                    packet.pop(_LAUNCH_CLAIM, None)
+                    packet.pop("_placement_workspace_check", None)
+                    if selector and panic_termination_requested():
+                        return False
+                    if app_stop_hold is not None:
+                        from supervisor.budget_resume_unstarted import _retry_clock_refusal
+
+                        refusal = _retry_clock_refusal(candidate, now=time.time(), launched=packet)
+                        if refusal:
+                            mark = next((p.dispatch_mark for p in projections if hasattr(p, "dispatch_mark")), "")
+                            notice = _refuse_app_stop_handoff(candidate, app_stop_hold, refusal, dispatch_mark=mark)
+                            if notice and notices is not None:
+                                notices.callback(_tell_app_stop_lifetime_refused, queue, candidate, notice)
+                            return False
+                    elif selector and queue._task_deadline_ts(candidate, missing=float("inf")) <= time.time():
+                        return False  # an exact park keeps its separately checked, frozen execution clock
+                    # The handoff boundary: from here this worker may hold the task.
+                    _COMMITTED_UNSENT.pop(str(candidate.get("id") or ""), None)
+                    worker.quiescence_token = ""
+                    worker.quiescence_confirmed = False
+                    try:
+                        worker.in_q.put(packet)
+                    except Exception:
+                        log.exception("Handoff of %s raised after entering the worker queue; it stays bound to "
+                                      "worker %s until that worker reports or is reaped", candidate.get("id"),
+                                      getattr(worker, "wid", "?"))
                 candidate.pop("_execution_handoff_sec", None)
                 candidate.update(launched)
                 if lane:
                     candidate.pop(_LAUNCH_CLAIM, None)
                     _bind_running(queue, candidate, worker)
-                return True
+            if publish_mirror is not None:  # the put was entered, even if it raised
+                from ouroboros.store import acquisition_budget
+
+                with acquisition_budget(0):
+                    publish_mirror()
+            return True
 
 
 def _bind_running(queue, task, worker) -> None:
@@ -721,7 +958,7 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     (``own_claim``: the revalidating launch's own token, the one claim that does not exclude the row). Side-effect free
     except that a moved room's binding refreshes the row's room and folder and a foreign root is named once, off Q."""
     from ouroboros.project_lease import candidate_is_leasable, lane_holders
-    from ouroboros.project_placement import refresh_pending_placement
+    from ouroboros.project_placement import placement_blocked, refresh_pending_placement
     from ouroboros.config import get_max_active_subagents_per_root
     from supervisor.conversation_lane import resumes_on_lane
     from supervisor.pool_admission import acting_children
@@ -731,8 +968,10 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     task_id = str(candidate.get("id") or "")
     root_task_id = str(candidate.get("root_task_id") or "").strip()
     claim = candidate.get(_LAUNCH_CLAIM) or {}
-    if (task_id in refused or task_id in selected or candidate.get("_owner_hold")
+    if (task_id in refused or task_id in selected or placement_blocked(queue.DRIVE_ROOT, candidate)
+            or candidate.get("_owner_hold")
             or candidate.get("_project_admission_restore_hold") or candidate.get(ADMISSION_RECEIPT_HOLD)
+            or isinstance(expiry := candidate.get("_terminalization_retry"), dict) and expiry.get("unsubmitted_launch")
             or claim and claim.get("token") != own_claim):
         return True
     if _pool()._invalid_depth_deferred(candidate, unresolved_invalid_id_set):
@@ -803,14 +1042,14 @@ def _assign_returned_turns(queue, remaining, unresolved_invalid_id_set) -> bool:
         if not chosen:
             break
         [task] = chosen
-        with _queue_lock:
+        with ExitStack() as off_q, queue.bindings_before_q(), _queue_lock:
             if not any(row is task for row in _pool().PENDING):
                 continue  # settled since the choice: the next look decides
             carrier = ready_idle_carrier(for_owner=True)
             if carrier is None:
                 waiting.add(str(task.get("id") or ""))
                 continue
-            outcome = _claim_worker_launch(queue, task, carrier, deferred=deferred)
+            outcome = _claim_worker_launch(queue, task, carrier, deferred=deferred, off_q=off_q)
             if outcome is False:
                 refused.add(str(task.get("id") or ""))
             elif outcome is True:  # the inline path put it; bind it here under the same Q hold

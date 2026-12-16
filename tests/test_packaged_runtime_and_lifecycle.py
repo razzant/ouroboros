@@ -984,6 +984,7 @@ def test_cancelling_a_subagent_preserves_the_full_output_on_the_canonical_drive(
     from ouroboros.task_results import load_task_result
     import supervisor.queue as q
     from supervisor import task_lifecycle, workers
+    from tests._cancel_intents_shared import settled_off_loop, stub_worker_retirement
 
     monkeypatch.setattr(q, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(q, "PENDING", [])
@@ -1005,7 +1006,7 @@ def test_cancelling_a_subagent_preserves_the_full_output_on_the_canonical_drive(
     )
     worker = types.SimpleNamespace(wid=0, proc=proc, busy_task_id=task_id, reaping=False)
     monkeypatch.setattr(workers, "WORKERS", {0: worker}, raising=False)
-    monkeypatch.setattr(workers, "respawn_worker", lambda wid, **_kwargs: None, raising=False)
+    stub_worker_retirement(q, workers, monkeypatch)
     monkeypatch.setattr(
         "ouroboros.platform_layer.kill_pid_tree",
         lambda *a, **k: state.__setitem__("alive", False),
@@ -1025,8 +1026,7 @@ def test_cancelling_a_subagent_preserves_the_full_output_on_the_canonical_drive(
     request_cancel(tmp_path, task_id, allow_settled_target=True)
 
     assert q.cancel_task_custody(task_id) == q.CANCEL_CANCELLED
-
-    from tests._cancel_intents_shared import settled_off_loop
+    assert not workers.WORKERS
 
     assert not settled_off_loop(tmp_path, task_id, child_drive), "history remains custodied until background retention"
     result = load_task_result(tmp_path, task_id)
@@ -1089,6 +1089,8 @@ def test_start_agent_never_overwrites_an_operator_env_host(monkeypatch, tmp_path
         return types.SimpleNamespace(pid=4242, stdout=io.BytesIO(b""), kill=lambda: None)
 
     monkeypatch.setattr(launcher, "_hidden_popen", _capture_popen)
+    # POSIX start on every host: pid 4242 is no child of this test, so no Windows Job may adopt or resume it.
+    monkeypatch.setattr(launcher, "IS_WINDOWS", False)
     monkeypatch.setattr(launcher, "_write_server_process_record", lambda *a, **k: None)
     monkeypatch.setattr(launcher, "DATA_DIR", tmp_path)
     monkeypatch.setattr(

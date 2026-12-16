@@ -17,6 +17,7 @@ from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros import lead_fact, loop, owner_wait, route_choice
 from ouroboros.tools.registry import ToolRegistry
 from tests._budget_pause_exact_helpers import _install_queue
+from tests._model_wait_retry import assert_model_wait_retried, retry_model_wait
 from tests._task_settings_helpers import isolated_runtime, save_owner  # noqa: F401
 
 A, B, C = "openai::a", "openai::b", "openai::c"
@@ -666,6 +667,11 @@ def test_model_wait_wake_memoizes_only_complete_reads_and_retries_store_contenti
     assert owner_model.waiting_wake(waiter) is None
     assert len(reads) == 1
     assert act(host, model=B).status_code == 200
+    path = owner_mailbox._mailbox_path(host[0], "work")
+    complete = path.read_bytes()
+    path.write_bytes(complete.rstrip(b"\r\n"))
+    assert owner_model.waiting_wake(waiter) is None
+    path.write_bytes(complete)
     def busy(_ctx):
         raise StoreBusy("writer is busy", reason="contention")
     monkeypatch.setattr(owner_model, "read_current", busy)
@@ -685,6 +691,7 @@ def test_owner_model_act_during_a_tools_helper_wait_keeps_the_loop_running(host,
     task = running(host)
     tools, ctx = turn(host, monkeypatch)
     calls, ticks = [], []
+    retries = []
     execute = tools.execute_result
     def helper_wait(name, arguments, **kwargs):
         if name != "read_file":
@@ -693,12 +700,13 @@ def test_owner_model_act_during_a_tools_helper_wait_keeps_the_loop_running(host,
             ticks.append(True)
             if len(ticks) == 1:
                 assert act(host, model=B).status_code == 200
-            else:
-                for row in waiter.waits.values():
-                    row["_action"] = {"action": "retry", "request_id": "helper-ready"}
-            return None
+            elif len(ticks) == 2:
+                retries.append(retry_model_wait(waiter))
+            return "test_wait_limit" if len(ticks) > 3 else None
         values = {"model": C, "model_role": "vision", "model_poll_control": poll}
         assert waiter.wait(None, RuntimeError("unavailable"), values) == values
+        [wait_id] = retries
+        assert_model_wait_retried(waiter, wait_id)
         from ouroboros.tools.tool_result import ToolResult
         return ToolResult(text="The helper finished.")
     def call(_llm, _messages, model, *_args, **_kwargs):
@@ -718,7 +726,8 @@ def test_owner_model_act_during_a_tools_helper_wait_keeps_the_loop_running(host,
             SimpleNamespace(default_model=lambda: A), host[0], lambda *_a, **_k: None,
             queue.Queue(), task_id="work", drive_root=host[0], event_queue=ctx.event_queue)
     # The helper still finishes its own wait. Only the successor sees the handover reminder.
-    assert len(ticks) == 2 and calls == [A, B, B] and text == "done"
+    # Two polls, then the control recheck before applying Retry.
+    assert len(ticks) == 3 and calls == [A, B, B] and text == "done"
     [handover] = trace["route_handovers"]
     assert (handover["from_model"], handover["to_model"], handover["selection"]) == (A, B, "answer")
     assert handover["recovery_prompted"] and usage.get("reason_code") != "authoring_handover_incomplete"
@@ -736,18 +745,20 @@ def test_forced_finalization_wait_does_not_spin_or_consume_a_primary_act(host, m
         round_idx=1, event_queue=ctx.event_queue, accumulated_usage={}, task_type="task",
         active_use_local=False, max_rounds=2, drive_root=host[0], tools=tools, tool_schemas=[])
     polls, calls = [], []
+    retries = []
     def send(*_args, **kwargs):
         calls.append(True)
         def poll():
             polls.append(True)
             if len(polls) == 1:
                 assert act(host, model=B).status_code == 200
-            else:
-                for row in waiter.waits.values():
-                    row["_action"] = {"action": "retry", "request_id": "final-ready"}
-            return None
+            elif len(polls) == 2:
+                retries.append(retry_model_wait(waiter))
+            return "test_wait_limit" if len(polls) > 3 else None
         waiter.wait(None, RuntimeError("unavailable"), {"model": A, "model_role": kwargs["model_role"],
                     "model_poll_control": poll})
+        [wait_id] = retries
+        assert_model_wait_retried(waiter, wait_id)
         return {"role": "assistant", "content": "Final answer"}, 0.0
     monkeypatch.setattr(loop, "call_llm_with_retry", send)
     monkeypatch.setattr(forced, "_forced_physical_context", lambda *_: None)
@@ -757,7 +768,8 @@ def test_forced_finalization_wait_does_not_spin_or_consume_a_primary_act(host, m
         waiter.tool_context = ctx
         ctx.model_wait_context = waiter
         assert forced._call_forced_model_once(limit) == "Final answer"
-        assert ctx.active_model == A and len(calls) == 1 and len(polls) == 2
+        # The third callback rechecks controls; it does not issue a second Retry.
+        assert ctx.active_model == A and len(calls) == 1 and len(polls) == 3
         drain_and_apply(host, tools, ctx)
         assert ctx.active_model == B
 

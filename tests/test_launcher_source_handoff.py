@@ -109,20 +109,23 @@ def test_the_cold_check_counts_the_packaged_trees_the_warm_check_only_what_is_lo
 
 def test_the_launchers_git_asks_for_a_hidden_window(tmp_path, monkeypatch):
     """The packaged GUI launcher is the one Ouroboros process without a console: its own Git calls would open a
-    console window each (one flash per start, two per restart) unless they ask Windows for none."""
+    console window each unless they ask Windows for none, including the probes before each HEAD read."""
     repo, seed, origin = checkout(tmp_path)
     land(repo, "launcher.py")
     head, seen, run = git(repo, "rev-parse", "HEAD"), [], subprocess.run
 
     def recorded(args, **kwargs):
-        seen.append((args[:2], kwargs.pop("creationflags", 0)))
+        seen.append((args, kwargs.pop("creationflags", 0)))
         return run(args, **kwargs)
 
     monkeypatch.setattr(platform_layer, "IS_WINDOWS", True)
     monkeypatch.setattr(bootstrap_module.subprocess, "run", recorded)
     assert bootstrap_module.checkout_sha(repo) == head
     assert bootstrap_module.launcher_sources_changed(repo, origin, bundle_dir=seed) is True
-    assert [args for args, _ in seen] == [["git", "rev-parse"], ["git", "rev-parse"], ["git", "diff"]]
+    executable = bootstrap_module.selected_git()
+    reads = [[executable, "rev-parse", arg] for arg in ("--show-toplevel", "--absolute-git-dir", "HEAD")]
+    assert [args for args, _ in seen[:-1]] == reads * 2
+    assert seen[-1][0][:6] == [executable, "diff", "--quiet", origin, head, "--"]
     assert all(flags & NO_WINDOW for _, flags in seen)
 
 
@@ -262,6 +265,15 @@ def test_windows_starts_the_successor_quoted_after_the_lock_then_leaves(hand_ove
     assert flags == (0 if console_clients else NO_WINDOW), "hidden only without a console to inherit"
     assert not flags & (NEW_GROUP | BREAKAWAY | DETACHED | NEW_CONSOLE), "never a group, breakaway or console change"
     assert kwargs["close_fds"] is True and kwargs["env"][MARK] == "1" and kwargs["env"]["PATH"] == os.environ["PATH"]
+
+
+def test_windows_warm_source_handoff_keeps_the_original_seed_and_marker(hand_over):
+    seed = context(hand_over.tmp_path).bundle_dir
+    with pytest.raises(Exited):
+        hand_over(["--seed-bundle", str(seed)], windows=True, frozen=False)
+    _, args, kwargs = next(call for call in hand_over.calls if isinstance(call, tuple) and call[0] == "popen")
+    assert args[-2:] == ["--seed-bundle", str(seed)] and args.count("--seed-bundle") == 1
+    assert kwargs["env"][MARK] == "1" and kwargs["env"]["PATH"] == os.environ["PATH"]
 
 
 @pytest.mark.parametrize(("windows", "argv", "owned"), [

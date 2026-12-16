@@ -166,8 +166,12 @@ def _xml_tool_argument(value: str, schema: Any) -> Any:
         return value
     if "boolean" in kinds and value.strip() in ("True", "False"):
         return value.strip() == "True"
+    from ouroboros.tool_capabilities import DuplicateToolArgument, load_unique_tool_json
+
     try:
-        parsed = json.loads(value)
+        parsed = load_unique_tool_json(value)
+    except DuplicateToolArgument:
+        raise
     except ValueError:
         return value
     if not kinds and not isinstance(parsed, (dict, list)):
@@ -180,16 +184,21 @@ def _parse_tool_call_block(body: str, tool_schemas: Optional[Dict[str, Any]],
     """``(name, arguments)`` of one ``<tool_call>`` body: a JSON object (Qwen3 and earlier) or a
     ``<function=NAME><parameter=KEY>VALUE</parameter>…</function>`` block (Qwen3.5 and later), whose values a tool's
     parameters schema types: the request's own (``tool_schemas``), else ``schema_lookup``'s for a tool outside it."""
+    from ouroboros.tool_capabilities import load_unique_tool_json, unique_tool_fields
+
     if body.startswith("{"):
         try:
-            obj = json.loads(body)
+            obj = load_unique_tool_json(body)
         except json.JSONDecodeError:
             if body.startswith("{{") and body.endswith("}}"):
-                obj = json.loads(body[1:-1])
+                obj = load_unique_tool_json(body[1:-1])
             else:
                 raise
         if not isinstance(obj, dict):
             raise ValueError("tool_call payload must be an object")
+        # A misplaced argument is not a request to use the tool's defaults.
+        if obj.keys() - {"name", "arguments"}:
+            raise ValueError("JSON tool_call accepts just name and arguments")
         return str(obj.get("name", "")).strip(), obj.get("arguments", {})
     if not body.startswith("<function=") or not body.endswith("</function>"):
         raise ValueError("tool_call is neither a JSON object nor a <function=...> block")
@@ -226,7 +235,8 @@ def _parse_tool_call_block(body: str, tool_schemas: Optional[Dict[str, Any]],
         schema = schema_lookup(name)
     properties = schema.get("properties") if isinstance(schema, dict) else None
     properties = properties if isinstance(properties, dict) else {}
-    return name, {key: _xml_tool_argument(value, properties.get(key)) for key, value in params}
+    return name, {key: _xml_tool_argument(value, properties.get(key))
+                  for key, value in unique_tool_fields(params).items()}
 
 
 def _one_shot_result(result: Tuple[Dict[str, Any], Dict[str, Any]],
@@ -303,6 +313,7 @@ class LLMClient(
         work_role: str = "",
         *,
         tools_optional: bool = False,
+        default_response_format: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Single LLM call returning (message, usage); no_proxy avoids macOS fork proxy crashes.
 
@@ -311,7 +322,9 @@ class LLMClient(
         routes ignore it; Claudexor refuses any non-``None`` value before creating the
         operation (``unsupported_parameter``). ``supports_response_format`` answers only
         whether a route carries the field, not whether a model accepts every format.
-        Where it is not carried, omit it and ask for JSON in the prompt.
+        ``default_response_format`` is an optional hint for a prompt that can
+        work without it. Choose it on the actual route after waiting, only when
+        there is no explicit format and that route carries the field.
 
         ``default_temperature`` is a host hint, unlike explicit ``temperature``.
         Resolve it on this invocation's effective route after any model wait:
@@ -365,6 +378,8 @@ class LLMClient(
                 target = {**target, "processing_preference": processing_on_target(target, processing_preference, processing_connection),
                           "chat_conversation_id": chat_conversation_id}
                 temperature = resolve_temperature_hint(target, temperature, default_temperature)
+                if response_format is None and default_response_format is not None and self.supports_response_format(model):
+                    response_format = default_response_format
                 message, usage = self._chat_remote(
                     target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
                     no_proxy=no_proxy,
@@ -522,7 +537,7 @@ class LLMClient(
                         target, omit_unmapped_originals(messages, "native Ollama chat", target), tools, reasoning_effort, max_tokens, tool_choice, temperature,
                         no_proxy=no_proxy, timeout=timeout, stream=stream, model_role=model_role,
                         window=configured_window(target), response_format=response_format,
-                        **({"tools_optional": True} if tools_optional else {}))
+                        **({"tools_optional": tools_optional} if tools_optional else {}))
                 result[1]["ledger_attempt_ids"] = list(attempt_ids)
                 return _one_shot_result(result, tools)
             except OllamaProgramChanged:  # retired: this call continues on /v1 below, its originals as they were

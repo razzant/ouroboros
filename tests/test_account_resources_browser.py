@@ -1509,6 +1509,52 @@ def test_poll_wraps_metadata_above_pressed_more_on_phone(more_ui):
     assert_at(page.locator(selector), point)
 
 
+@pytest.mark.parametrize("translated", [False, True])
+def test_unchanged_poll_near_the_end_keeps_the_program_and_quota_in_place(more_ui, translated):
+    """Rebuilding unchanged content above the list can end an animated wheel just short of the last account."""
+    from playwright.sync_api import expect
+
+    page, ui = more_ui
+    level = show_more_page(page, ui)
+    details = level.locator("[data-maintenance-details]")
+    turns = level.locator("[data-provider-turns]")
+    expect(turns).to_contain_text("in rotation")
+    if translated:
+        lead = level.locator("[data-provider-lead]")
+        sentence = "20 comptes se relaient pour continuer même quand un quota est atteint."
+        page.evaluate("""async ([source, text]) => {
+            const {applyPayload} = await import('/static/modules/i18n.js');
+            applyPayload({language: 'fr', english: false, revision: 1, entries: {[source]: {text}}});
+        }""", [lead.inner_text(), sentence])
+        expect(lead).to_have_text(sentence)
+    for expanded in (False, True):
+        if expanded:
+            details.click()
+        level.evaluate("""box => {
+            box.scrollTop = box.scrollHeight - box.clientHeight;
+            window.__settingsWrites.length = 0;
+            window.__kept = [box.querySelector('[data-provider-lead]').firstChild,
+                             box.querySelector('#agents-service-banner').firstChild,
+                             box.querySelector('#btn-harness-refresh').firstChild,
+                             box.querySelector('#btn-claudexor-restart').firstChild,
+                             box.querySelector('[data-maintenance-details]'),
+                             box.querySelector('[data-provider-turns]').firstChild];
+        }""")
+        page.evaluate(SETTLED)
+        store_call(page, "s.observe({afterCurrent: true})")
+        page.evaluate(SETTLED)
+        assert page.evaluate("window.__settingsWrites") == []
+        assert page.evaluate("window.__kept.every(node => node.isConnected)")
+        expect(details).to_have_attribute("aria-expanded", str(expanded).lower())
+    ui["fixture"]["status"]["quota"][3]["constraints"][0]["used_ratio"] = 1
+    store_call(page, "s.observe({afterCurrent: true})")
+    expect(turns).to_contain_text("1 spent")
+    details.scroll_into_view_if_needed()
+    capture(page, "account-poll-kept-program")
+    details.click()
+    expect(details).to_have_attribute("aria-expanded", "false")
+
+
 def test_poll_growing_above_the_view_keeps_the_row_read_while_small_wheels_move_it(more_ui):
     """What grows above the view while the owner's hand moves the box (a trackpad, a finger, momentum: small wheels,
     a move every frame) still leaves the row they read where it was: it moves only as the hand moves it (DESIGN "A
@@ -1578,7 +1624,8 @@ def test_poll_drawn_as_the_owners_scroll_leaves_the_top_lets_it_run_to_its_end(m
     # The case is an answer drawn while a part above the list still stands at the box's top edge. A slow frame draws it
     # later, past them: that is the runner's pace, not the page's fault, so the scroll is made again from the top.
     for attempt in range(4):
-        budgets(ui, 3 + attempt, number=1)
+        # The spending list is inside a closed panel. Change a visible bar and watch that paint alone.
+        ui["fixture"]["status"]["quota"][3]["constraints"][0]["used_ratio"] = (61 + attempt) / 100
         store_call(page, "(window.__holdNext = true, s.observe({afterCurrent: true}))", wait=False)
         page.wait_for_function("() => typeof window.__release === 'function'")
         frames = level.evaluate("""box => new Promise(done => {
@@ -1586,7 +1633,7 @@ def test_poll_drawn_as_the_owners_scroll_leaves_the_top_lets_it_run_to_its_end(m
             const list = box.querySelector('#harness-accounts-groups').getBoundingClientRect().top - box.getBoundingClientRect().top;
             let drawn = null;
             const seen = new MutationObserver(() => { drawn ??= [frames.length, box.scrollTop]; });
-            seen.observe(box, {childList: true, subtree: true});
+            seen.observe(box.querySelector('[data-provider-bars]'), {childList: true, subtree: true});
             const look = () => {
                 frames.push(box.scrollTop);
                 if (window.__release && box.scrollTop > 0) { window.__release(); window.__release = null; }

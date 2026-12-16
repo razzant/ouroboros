@@ -249,9 +249,8 @@ def connections_meta(settings: Mapping[str, Any], document: Mapping[str, Any],
 
 def launch_connection_ids(environ: Mapping[str, Any] | None = None) -> set[str]:
     """The ids of the named rows the operator's own launch ``OUROBOROS_CONNECTIONS`` supplies (``environ``, by default
-    ``settings_integrity.skill_environ``: never a value this process tree projected). The loader shows that list again
-    whenever the saved one is empty (``config.settings_of_document``), so the app can turn such a key off, not remove
-    it. Ids only, no values."""
+    ``settings_integrity.skill_environ``: never a value this process tree projected). Settings offers Turn off for
+    these rows, even when a saved choice also names one. Ids only, no values."""
     from ouroboros.settings_integrity import skill_environ
 
     source = skill_environ() if environ is None else environ
@@ -606,6 +605,14 @@ def connection_account_matches(account: Any, model: str, use_local: bool) -> boo
     name = api_connection_for_model(model, use_local)
     prefix = f"api:{name}#"
     return bool(name and isinstance(account, str) and account.startswith(prefix) and _REVISION.fullmatch(account[len(prefix):]))
+
+
+def refused_dispatch_account(error: Any, model: str, use_local: bool = False) -> str:
+    """Read the refused attempt's saved connection revision, independent of its fit. A key repaired while trying
+    other routes wakes its wait at once. Without proof for ``model``'s connection, watch from wait entry instead."""
+    capture = getattr(error, "physical_attempt_capture", None)
+    account = getattr(capture, "connection_revision", "")
+    return account if connection_account_matches(account, model, use_local) else ""
 
 
 def plan_connection_revisions(read: tuple | None, before: Mapping[str, Any], proposed: Mapping[str, Any]) -> dict:

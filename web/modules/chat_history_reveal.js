@@ -41,7 +41,7 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
     };
 
     // A team's map shows the member that holds a target itself (task_map.js surface): a card holding it only through that
-    // map, an ancestor on its trunk or the map's root, stays as its reader left it.
+    // map, an ancestor on its way up or the map's root, stays as its reader left it.
     const memberOf = (node) => node?.closest?.('.chat-subagents[data-map] .chat-live-card.subagent') || null;
     const throughMap = (card, member) => {
         const box = member?.closest?.('.chat-subagents[data-map]');

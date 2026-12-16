@@ -134,20 +134,19 @@ def publish_lead(ctx: Any, **route: Any) -> None:
 _NO_HELD_OVERRIDE = object()
 
 
-def _wait_card_override_changed(waiter: Any, role: str, held: Any) -> bool:
+def wait_card_switched(waiter: Any, role: str, held: Any) -> bool:
     """True when ``waiter.overrides[role]`` is a fresh entry distinct from ``held`` (Switch, not Retry)."""
     overrides = getattr(waiter, "overrides", None)
     entry = overrides.get(role) if isinstance(overrides, Mapping) else None
     return bool(entry) and entry is not held
 
 
-def wait_card_switched(model_call: Any, role: str, waiter: Any) -> bool:
-    """Whether ``role`` received a Switch on a wait card: ordinary main calls keep prior behavior,
-    while provisional fallback trials require a newer override object than ``fallback_held_override``."""
-    if getattr(model_call, "fallback_is_primary", None) is None:
-        return _wait_card_override_changed(waiter, role, None)
-    held = getattr(model_call, "fallback_held_override", _NO_HELD_OVERRIDE)
-    return held is not _NO_HELD_OVERRIDE and _wait_card_override_changed(waiter, role, held)
+def apply_wait_card_switch(ctx: Any, role: str, waiter: Any, held: Any) -> None:
+    """Apply a new owner choice before preparing its send; Retry and credential wakes keep the hold."""
+    if wait_card_switched(waiter, role, held):
+        ctx.route_choice = route_choice.explicit("wait_card")
+        if route_choice.primary_wait_holds(ctx, role):
+            ctx.route_wait_on_primary = False
 
 
 def fallback_trial_choice(ctx: Any, model_call: Any, waiter: Any = None) -> dict:
@@ -163,17 +162,23 @@ def fallback_trial_choice(ctx: Any, model_call: Any, waiter: Any = None) -> dict
         waiter = current_model_wait() or getattr(ctx, "model_wait_context", None)
     role = str(getattr(model_call, "model_role", "") or "")
     held = getattr(model_call, "fallback_held_override", _NO_HELD_OVERRIDE)
-    if held is not _NO_HELD_OVERRIDE and _wait_card_override_changed(waiter, role, held):
+    if held is not _NO_HELD_OVERRIDE and wait_card_switched(waiter, role, held):
         return route_choice.explicit("wait_card")
     return route_choice.after_fallback(ctx, bool(getattr(model_call, "fallback_is_primary", False)))
 
 
 def fallback_cause(failure: Mapping) -> str:
     """Why a fallback took the work over: the failed call's class, or this computer's own refusal to send to a server
-    engine nobody confirmed here. That one's class says only that the route was unavailable, though nothing was sent."""
+    engine nobody confirmed here. That one's class says only that the route was unavailable, though nothing was sent.
+    An API key's own refusal, which that very attempt's answer proved (``model_wait_reason``), keeps the wait card's
+    code instead (``api_key_auth``, ``api_key_billing``); a sign-in or quota class without that proof stays the class."""
     from ouroboros.remote_recipients import SEND_REFUSAL
+    from ouroboros.route_health import API_KEY_WAIT_REASONS
 
-    return SEND_REFUSAL if failure.get("provider_code") == SEND_REFUSAL else str(failure.get("failure_code") or "configured fallback")
+    if failure.get("provider_code") == SEND_REFUSAL:
+        return SEND_REFUSAL
+    refusal = str(failure.get("resource_refusal") or "")
+    return refusal if refusal in API_KEY_WAIT_REASONS else str(failure.get("failure_code") or "configured fallback")
 
 
 def adopt_fallback(ctx: Any, is_primary: bool, failure: Mapping, role: str, choice: Mapping | None = None) -> None:

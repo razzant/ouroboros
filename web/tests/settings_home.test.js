@@ -12,7 +12,7 @@ test('a door names its destination, without adding words to an internal row', ()
     assert.equal(settingsDoorName('Models', 'models'), 'Models');
 });
 
-import { STATUS_READ_LIFETIME_MS, createClaudexorStatusStore } from '../modules/claudexor_status_store.js';
+import { LOCATION_REFUSAL_SENTENCE, STATUS_READ_LIFETIME_MS, createClaudexorStatusStore } from '../modules/claudexor_status_store.js';
 import { createContributionsStore, getContributions } from '../modules/contributions.js';
 import { createHolds } from '../modules/holds.js';
 import { createHostModules } from '../modules/host_modules.js';
@@ -64,6 +64,19 @@ test('accounts that need sign-in again are one row per harness, only over an acc
     // A read that found the daemon unasked is no row either: nothing on the card offers to start it.
     assert.deepEqual(needRows({ accounts: accounts([], 'not_read', 'wake') }), []);
     assert.deepEqual(needRows({}), [], 'nothing read yet says nothing');
+});
+
+test('an account Google refuses where it runs is no sign-in need on the home, and the first row is judged like the rest (#793)', () => {
+    // Claudexor #793, synthetic: the store's projection of Google's typed refusal on an Antigravity row.
+    const abroad = { ...account('agy', 'abroad', 'failed'), location_refusal: LOCATION_REFUSAL_SENTENCE };
+    const expired = account('agy', 'expired', 'failed');
+    // `.filter` hands its index on: the shared needsSignIn would read 0 as "last known" for the first row.
+    const rows = needRows({ accounts: accounts([expired, abroad]) });
+    assert.deepEqual(kinds(rows), ['sign-in:agy']);
+    assert.match(rows[0].text, /expired@example\.com needs sign-in again/);
+    assert.deepEqual(needRows({ accounts: accounts([abroad]) }), []);
+    assert.equal(homeAnswers({ accounts: accounts([abroad]) }).accounts.owner, false);
+    assert.equal(homeAnswers({ accounts: accounts([expired, abroad]) }).accounts.owner, true);
 });
 
 test('a tool server that needs sign-in is a row; unreadable MCP status is named apart from the skills count', () => {
@@ -958,6 +971,37 @@ test('the Accounts row counts the accounts beside every page: the home\'s passiv
     assert.deepEqual([answer(), passive()], ['4 accounts, 2 API keys', before]);
 });
 
+test('a roster the home asked before the store read the accounts never speaks after it, also once the store\'s next read fails', async (t) => {
+    const { env, content } = world(t);
+    const roster = (verification) => ({ profiles: [{ profile: { harness_id: 'codex', profile_id: 'p0', display_name: 'p0',
+        enabled: true }, status: { verification, verification_source: 'vendor' }, identity: {} }] });
+    let answerRoster = null;
+    env.routes.set('/api/claudexor/status?view=quota', () => new Promise((resolve) => {
+        answerRoster = () => resolve({ ok: true, status: 200, json: async () => ({ view: 'quota', profiles: roster('failed'),
+            quota: [], reads: { catalog: 'not_read', accounts: 'ok', quota: 'ok' } }) });
+    }));
+    let full = { ok: true, status: 200, json: async () => ({ daemon: { state: 'running' }, harnesses: [], profiles: roster('passed'),
+        quota: [], reads: { catalog: 'ok', accounts: 'ok', quota: 'ok' } }) };
+    const store = createClaudexorStatusStore({ fetchImpl: async () => full });
+    t.after(() => store.dispose());
+    const home = mountSettingsHome(content, { open() {}, store, ctx: { readSettings, ws: { isConnected: () => true }, stateSnapshots: { latest: () => ({}) } } });
+    t.after(() => home.dispose());
+    const shown = home.refresh();
+    await settle();
+    assert.equal(typeof answerRoster, 'function', 'the home\'s own roster read is out');
+    await store.refresh();                     // a page read the accounts: signed in
+    await settle();
+    answerRoster();                            // the older roster lands late, still saying the login failed
+    await shown;
+    await settle();
+    const needs = () => content.querySelector('[data-settings-card]').querySelectorAll('[data-needs]').map((row) => row.dataset.needs);
+    assert.deepEqual(needs(), []);
+    full = { ok: false, status: 503, json: async () => ({ error: 'engine unreachable' }) };
+    await store.refresh();                     // the store's next read fails: its own memory, never the older roster
+    await settle();
+    assert.deepEqual(needs(), []);
+});
+
 test('a Settings door keeps one history entry from the list or a page, and a refused leave keeps its levels', async (t) => {
     const { createLayerStack } = await import('../modules/layers.js');
     const { createPageNavigation } = await import('../modules/page_navigation.js');
@@ -1218,6 +1262,32 @@ test('the Updates row takes the update status the version row or the Updates pag
     assert.deepEqual(seen, { taken: '7.13.3 → 7.14.0', olderOwn: '7.13.3 → 7.14.0', failedShared: '7.13.3 → 7.14.0',
         shared: ['row:qa', 'home:qa'], saved: 'Update status is unknown', leftAnswer: 'Update status is unknown' });
     assert.equal(env.calls.filter((call) => call === '/api/update/status').length, 2, 'only the home\'s own reads went out');
+});
+
+test('the Settings Updates row drops its previous offer when its own GET cannot verify the checkout', async (t) => {
+    const { env, content } = world(t);
+    const { home, answer } = listHome(t, content);
+    await home.refresh([]); // Settings shows the list; a hidden list keeps shared facts without painting them.
+    const offer = { managed: true, update_channel: 'development', current_version: '7.13.3', current_sha: 'a'.repeat(40),
+        latest_version: '7.14.0', checked_at: '2026-12-06T12:50:00Z', available: true, safe_to_apply: true, check_ok: true };
+    const refused = { ...offer, current_sha: '', latest_version: '', checked_at: '', available: false, safe_to_apply: false,
+        check_ok: false, warnings: ['git_checkout_unverified:proof unavailable'] };
+    shareStatusRead(offer, updateReadTicket(), 'row');
+    await settle();
+    assert.equal(answer('updates'), '7.13.3 → 7.14.0');
+    const old = updateReadTicket();
+    let shared;
+    env.window.addEventListener('ouro:update-status-read', ({ detail }) => { if (detail.source === 'home') shared = detail.status; });
+    env.routes.set('/api/update/status', async () => reply(refused));
+    await home.refresh(['update']);
+    await settle();
+    assert.equal(answer('updates'), 'Updates are waiting for Git');
+    assert.equal(shared?.available, false);
+    shareStatusRead(offer, old, 'row');
+    assert.equal(answer('updates'), 'Updates are waiting for Git');
+    shareStatusRead(offer, updateReadTicket(), 'page');
+    await settle();
+    assert.equal(answer('updates'), '7.13.3 → 7.14.0');
 });
 
 test('the Updates row orders its own answers like the other readers\': a status the server could not read (HTTP 200) leaves the check it knew and says the attempt it read, and an answer still reading an earlier stage takes back no restart', async (t) => {

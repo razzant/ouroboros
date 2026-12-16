@@ -1,6 +1,6 @@
 """The rows a person reads when a window cannot hold the next request (#3206, #3276, #3773), each from its real
 producer: the refused-after-Resume round (one working task, one exact owner Resume, one unsent required-book refusal),
-a refused start and an ended call. Kept outside test modules so the scene and its browser reading reuse them."""
+refused starts and an ended call. Kept outside test modules so the scene and its browser reading reuse them."""
 from dataclasses import replace
 import queue
 from types import SimpleNamespace
@@ -182,6 +182,22 @@ def refused_start_row():
     limit = WindowLimit(272_000, "input", "provider_metadata", "2026-11-29T10:00:00+00:00")
     refusal_route(unfit, {"model": "synthetic/model"}, WindowRecord("scene", input=limit, reserve=24_576))
     return _context_capacity_terminal(unfit)[1]["host_notice_row"]
+
+
+def advised_start_row(root, monkeypatch, *, editable=True):
+    """A synthetic text start refused by the real fitter, with the advice computed before the normal notice."""
+    from ouroboros import capability_evidence
+    from ouroboros.agent_dispatch import _context_capacity_terminal
+    from tests._context_start_testing import build_minimum_view
+
+    with monkeypatch.context() as patch:
+        patch.setattr(capability_evidence, "canonical_evidence_root", lambda: root)
+        with pytest.raises(context_fit.MinimumViewUnfit) as raised:
+            source = capability_evidence.SOURCE_USER_SETTING if editable else capability_evidence.SOURCE_PROVIDER_METADATA
+            build_minimum_view(root, patch, "memory", window_source=(source, ""))
+    unfit = raised.value
+    assert unfit.memory_measured and unfit.retry_limit_tokens is not None
+    return _context_capacity_terminal(unfit)[1]["host_notice_row"], unfit
 
 
 def ended_call_row():

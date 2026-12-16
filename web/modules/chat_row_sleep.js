@@ -12,8 +12,8 @@
 // they sleep again once the width has held.
 // A feed that is not shown lays nothing out: its rows wait until it is.
 //
-// A row holding a part sized by the window's height (a review's long detail or full body, a widget's JSON or chart:
-// style.css `vh`) never sleeps: only the window's height changes it, which wakes nothing else.
+// A row holding a part sized by the window's height (a review's long detail or full body, a widget's JSON or chart, an
+// open team list: style.css `vh`) never sleeps: only the window's height changes it, which wakes nothing else.
 //
 // Only message rows sleep (a bubble, a work card), and never within a screen of the feed's view: a skipped row is
 // contained (layout, style and paint) and clips what reaches past it, such as a control's larger touch area. Near the
@@ -31,13 +31,16 @@ const CHANGED_FRAMES = 30;  // a row that changes often (a streaming answer, a l
 const HELD_FRAMES = 12;     // a width that held this long has stopped moving (chat_reading_position.js)
 // What changes a row's size besides its text and children: its classes, a part hidden or opened, an inline size,
 // a picture's source, a note a deck tucks away or brings back, the ledges a stack's front card reserves room for
-// (chat_relay_deck.js), the member a team's map shows or puts away (task_map.js).
-const RESIZING = ['class', 'hidden', 'open', 'style', 'src', 'data-deck-tucked', 'data-deck-edges', 'data-map', 'data-map-place'];
+// (chat_relay_deck.js), the member a team's map shows or puts away and the card's layout around its map and its band's
+// form beside it (task_map.js).
+const RESIZING = ['class', 'hidden', 'open', 'style', 'src', 'data-deck-tucked', 'data-deck-edges', 'data-map', 'data-map-place', 'data-task-map',
+    'data-band'];
 // What on the page's root restyles every row: the theme, the layout, the language and its direction.
 const RESTYLING = ['data-theme', 'data-layout', 'lang', 'dir'];
 const ROWS = '.chat-bubble, .chat-live-card';  // the rows that sleep; a history control or notice never does
 const NEAR = '100% 0px';  // within the feed's own height above and below its view
-const WINDOW_SIZED = '.review-facts[open] > .review-facts-body, .skill-review-full, .widget-json pre, .widget-chart-canvas';
+const WINDOW_SIZED = '.review-facts[open] > .review-facts-body, .skill-review-full, .widget-json pre, .widget-chart-canvas, '
+    + '.task-map-roster:not([hidden]) > .task-map-list';
 
 // `onRestyle`: the room's reading owner places the passage again once a restyle (theme, layout, language, fonts) has
 // woken every row: rows far from the view change size at once, in one layout.
@@ -45,7 +48,7 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
     // Without an IntersectionObserver no row is ever known to be far from the view: none sleeps.
     if (!feed || typeof win?.requestAnimationFrame !== 'function' || typeof win.MutationObserver !== 'function'
         || typeof win.IntersectionObserver !== 'function') {
-        return { flush() {}, destroy() {} };
+        return { wake() {}, flush() {}, destroy() {} };
     }
     const doc = feed.ownerDocument;
     const due = new Map();  // row → the frame it may sleep at
@@ -65,11 +68,36 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
         due.set(row, Math.max(due.get(row) || 0, frame + frames));
         if (!ticking) { ticking = true; win.requestAnimationFrame(tick); }
     };
-    const wake = (row, frames = CHANGED_FRAMES) => {
+    const wakeRow = (row, frames = CHANGED_FRAMES) => {
         if (row.hasAttribute(MARK)) row.removeAttribute(MARK);
         queue(row, frames);
     };
-    const wakeAll = () => { for (const row of feed.children) wake(row, ADDED_FRAMES); };
+    const wakeAll = () => { for (const row of feed.children) wakeRow(row, ADDED_FRAMES); };
+
+    // WebKit keeps an offscreen range but exposes no selected text while its row sleeps. Keep the
+    // rows the range crosses awake, including a selection restored when returning to this room.
+    let selected = new Set();
+    const selectionChanged = () => {
+        const selection = doc?.getSelection?.();
+        if (!selected.size && (!selection || selection.isCollapsed)) return;
+        const next = new Set();
+        for (let i = 0; selection && !selection.isCollapsed && i < selection.rangeCount; i++) {
+            const range = selection.getRangeAt(i);
+            if (!range.intersectsNode(feed)) continue;
+            const last = rowOf(range.endContainer);
+            for (let row = rowOf(range.startContainer) || feed.firstElementChild; row; row = row.nextElementSibling) {
+                if (range.intersectsNode(row)) {
+                    next.add(row);
+                    if (row.hasAttribute(MARK)) row.removeAttribute(MARK);
+                }
+                if (row === last) break;
+            }
+        }
+        for (const row of selected) if (!next.has(row) && row.parentElement === feed) queue(row, ADDED_FRAMES);
+        selected = next;
+    };
+    doc?.addEventListener?.('selectionchange', selectionChanged);
+    selectionChanged();
 
     // The rows near the view, which never carry the mark; one that leaves may sleep again. `placed`: the rows the
     // observer has reported since they were put in the feed; the others are neither near nor far.
@@ -99,7 +127,7 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
     };
 
     function sleep(row) {
-        if (!placed.has(row) || near.has(row) || !row.matches?.(ROWS) || row.querySelector?.(WINDOW_SIZED)) return;
+        if (selected.has(row) || !placed.has(row) || near.has(row) || !row.matches?.(ROWS) || row.querySelector?.(WINDOW_SIZED)) return;
         // A picture or a video whose size has not arrived yet (a video's box is 300x150 until its metadata).
         const pictures = [...row.querySelectorAll('img, video')]
             .filter((media) => (media.tagName === 'VIDEO' ? media.readyState === 0 : !media.complete));
@@ -146,7 +174,7 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
                 continue;
             }
             const row = rowOf(record.target);
-            if (row) wake(row);
+            if (row) wakeRow(row);
         }
     };
     const changes = new win.MutationObserver(settle);
@@ -172,6 +200,13 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
     for (const row of feed.children) arrived(row);
 
     return {
+        // A jump can reach a row and pass it before its observer sees it near. Lay out the words
+        // for the caret now and let the row sleep again even if that report never comes.
+        wake(node) {
+            if (destroyed) return;
+            const row = rowOf(node);
+            if (row?.hasAttribute(MARK)) wakeRow(row, ADDED_FRAMES);
+        },
         // The changes written so far wake their rows now, not at the next microtask: a reader's place measured right
         // after a write sees every changed row at its new size.
         flush() { if (!destroyed) settle(changes.takeRecords()); },
@@ -183,6 +218,8 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
             watch.disconnect();
             resized?.disconnect();
             doc?.fonts?.removeEventListener?.('loadingdone', restyle);
+            doc?.removeEventListener?.('selectionchange', selectionChanged);
+            selected.clear();
             due.clear();
         },
     };

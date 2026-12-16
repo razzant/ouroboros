@@ -4,7 +4,8 @@ A root that ended (an answer, a provider death) can leave a delegated run workin
 verdict for that run, so custody spared it. The run is a live member of the root's work and the cascade
 Stop door reaches it (``task_subtree_is_live`` counts the tree's open runs): the cascade cancels it behind
 the owner's verdict, attach-only, and answers 200 once custody records the run settled, else 202 while the
-cancel is unconfirmed, which the intent watchdog finishes. Ouroboros's own ``cancel_task`` reaches the same
+cancel is unconfirmed, which the intent watchdog finishes; its changed pending reason is recorded under the
+press it belongs to. Ouroboros's own ``cancel_task`` reaches the same
 run. A tree with nothing open still answers 404 and its work offers no Stop. An accepted start no engine run
 answers is a fact on its task, not Stop custody: it admits no Stop and lists no work until the sweep binds it.
 """
@@ -574,3 +575,262 @@ def test_a_crashed_cancel_handoff_lets_one_distinct_later_stop_reserve_again(qen
         once_more = press(third, "third-press", 4)
     assert engine.cancels == [rid], "the reserved handoff's outcome ends further presses"
     assert once_more["outcome"] == custody.CANCEL_REQUESTED
+
+
+def _stop_rows(drive, event, task_id=ROOT):
+    """A task's Stop ledger rows of one kind, as Logs reads them."""
+    rows = [json.loads(line) for line in _log_rows(drive, "supervisor.jsonl")]
+    return [row for row in rows if row.get("type") == "cancel_intent" and row.get("task_id") == task_id
+            and row.get("event") == event]
+
+
+def test_a_stop_waiting_on_its_run_reports_one_unchanged_reason_and_raises_no_alarm(qenv, monkeypatch, caplog):
+    """An accepted cancel still awaiting verification emits one wait, no false failure or empty snapshot."""
+    import logging
+
+    caplog.set_level(logging.INFO)
+    _ended_tree(qenv.drive)
+    engine = _engine(monkeypatch, obeys=False)
+    assert _stop(qenv.drive, stop_action_id="press-1").status_code == 202
+    intent = ci.active_intent(qenv.drive, ROOT)
+    press = (intent["request_id"], intent["followup_stop"]["control_id"])
+    for hours in (1, 2, 3):
+        assert qenv.tl.sweep_cancel_intents(now=time.time() + 3600 * hours) == {ROOT: qenv.tl.CANCEL_FAILED}
+    waits = _stop_rows(qenv.drive, "cascade_waiting")
+    assert [(row["waiting_for"], row["request_id"], row["control_id"]) for row in waits] == \
+        [("delegated_run", *press)], "the watchdog does not rewrite an unchanged diagnostic"
+    for event, count in (("requested", 1), ("claimed", 4), ("cascade_settle_deferred", 4)):
+        rows = _stop_rows(qenv.drive, event)
+        assert [(row["request_id"], row["control_id"]) for row in rows] == [press] * count, (event, rows)
+    written = [json.loads(line) for line in _log_rows(qenv.drive, "supervisor.jsonl")]
+    assert not [row for row in written if row.get("type") == "task_cancel_subtree_snapshot"], \
+        "re-judging a settled root alone captures no subtree"
+    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR] == []
+    assert ci.active_intent(qenv.drive, ROOT)["request_id"] == press[0], "the Stop stays pending"
+    assert engine.cancels[0] == ("run-1", "owner_task_gone")
+
+
+@pytest.mark.parametrize("failure,waiting_for,reason", [
+    ("handshake", "delegated_engine_unavailable", "daemon_unreachable"),
+    ("read", "delegated_run_unreadable", ""),
+    ("refused", "delegated_cancel_refused", ""),
+    ("empty_receipt", "delegated_stop_unconfirmed", ""),
+    ("unconfirmed", "delegated_stop_unconfirmed", ""),
+])
+def test_stop_reports_the_engine_observation_in_compact_logs(qenv, monkeypatch, failure, waiting_for, reason):
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from tests._logs_raw_shared import client, preview, read
+
+    def disconnected(*_args, **_kwargs):
+        raise ClaudexorUnavailable("daemon_unreachable", "test engine did not answer")
+
+    _ended_tree(qenv.drive)
+    engine = _engine(monkeypatch, obeys=False)
+    method = {"handshake": "handshake", "read": "get_run"}.get(failure, "cancel_run")
+    receipts = {"refused": {"accepted": False, "status": "refused"}, "empty_receipt": {}}
+    with monkeypatch.context() as change:
+        change.setattr(engine, method, (lambda *_args, **_kwargs: receipts[failure]) if failure in receipts else disconnected)
+        results = []
+        cancel = custody.cancel_and_verify
+
+        def observe_cancel(*args, **kwargs):
+            result = cancel(*args, **kwargs)
+            results.append(result)
+            return result
+
+        change.setattr(custody, "cancel_and_verify", observe_cancel)
+        assert _stop(qenv.drive, stop_action_id="one-press").status_code == 202
+        for hours in (1, 2):
+            qenv.tl.sweep_cancel_intents(now=time.time() + 3600 * hours)
+        [failure_row] = _stop_rows(qenv.drive, "cascade_waiting")
+        assert not engine.cancels, "no cancellation was accepted by the fixture"
+        assert failure_row.get("reason", "") == reason
+        assert failure_row["waiting_for"] == waiting_for
+        assert ci.active_intent(qenv.drive, ROOT)["state"] == "requested"
+        assert _noop_incidents(qenv.drive, ROOT) == [], "the observed engine problem has its own diagnosis"
+        if failure in receipts:
+            assert results
+            for result in results:
+                assert set(result) == {"outcome", "accepted", "control_status", "state", "fault_reason", "detail"}
+                assert result["outcome"] == custody.CANCEL_FAILED and result["accepted"] is False
+                assert result["fault_reason"] == (custody.CANCEL_REJECTED_RUN_STILL_LIVE if failure == "refused"
+                                                  else "cancel_unverified")
+    qenv.tl.sweep_cancel_intents(now=time.time() + 10800)
+    engine.state = "cancelled"
+    assert qenv.tl.sweep_cancel_intents(now=time.time() + 14400) == {ROOT: qenv.tl.CANCEL_CANCELLED}
+    assert ci.active_intent(qenv.drive, ROOT) is None
+    with client(qenv.drive) as http:
+        records = [row for row in preview(http, "supervisor") if row.get("type") == "cancel_intent"
+                   and row.get("task_id") == ROOT]
+        [failed, accepted, settled] = [row for row in records if row.get("event") in ("cascade_waiting", "settled")]
+        assert (failed["waiting_for"], accepted["waiting_for"], settled["outcome"]) == (waiting_for, "delegated_run", "cancelled")
+        assert {(row["request_id"], row["control_id"]) for row in (failed, accepted, settled)} == {
+            (failure_row["request_id"], failure_row["control_id"])}
+        assert len({row["cancel_record_id"] for row in records}) == len(records)
+        raw = json.loads(read(http, failed, "supervisor").json()["text"])
+        assert (raw["cancel_record_id"], raw["waiting_for"]) == (failure_row["cancel_record_id"], waiting_for)
+
+
+@pytest.mark.parametrize("producer", ["review_operation", "review_controller_unverified", "post_task_synthesis"])
+def test_stop_and_watchdog_share_the_ending_producer_diagnosis(qenv, monkeypatch, caplog, producer):
+    import logging
+
+    from ouroboros import post_task_checkpoint, review_operation
+    from supervisor import queue_transitions
+
+    _ended_tree(qenv.drive, run_settled=True)
+    engine = _engine(monkeypatch)
+    running = True
+
+    def review(_root, task_id, *, unsure=None):
+        live = running and task_id == ROOT and producer != "post_task_synthesis"
+        if live and producer == "review_controller_unverified" and unsure is not None:
+            unsure.append("controller")
+        return live
+
+    def synthesis(_root, task_id):
+        return running and task_id == ROOT and producer == "post_task_synthesis"
+
+    monkeypatch.setattr(review_operation, "task_has_live_review_operation", review)
+    monkeypatch.setattr(post_task_checkpoint, "post_task_synthesis_in_flight", synthesis)
+    monkeypatch.setattr(queue_transitions, "post_task_synthesis_in_flight", synthesis)
+    caplog.set_level(logging.WARNING)
+    response = _stop(qenv.drive, stop_action_id="producer-wait")
+    assert response.status_code == 202 and response.json()["reason_code"] == "teardown_unconfirmed"
+    for hours in (1, 2):
+        assert qenv.tl.sweep_cancel_intents(now=time.time() + 3600 * hours) == {ROOT: qenv.tl.CANCEL_FAILED}
+    [wait] = _stop_rows(qenv.drive, "cascade_waiting")
+    assert (wait["waiting_for"], wait["request_id"]) == (producer, response.json()["request_id"])
+    releases = _stop_rows(qenv.drive, "claim_released")
+    assert releases and {row["waiting_for"] for row in releases} == {producer}
+    if producer != "post_task_synthesis":
+        diagnostic = ("review controller liveness could not be confirmed" if producer == "review_controller_unverified"
+                      else "review operation still owns paid work")
+        assert {row["error"] for row in releases} == {diagnostic}
+        assert ci.active_intent(qenv.drive, ROOT)["last_error"] == diagnostic
+    assert _noop_incidents(qenv.drive, ROOT) == []
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+    running = False
+    assert qenv.tl.sweep_cancel_intents(now=time.time() + 10800) == {ROOT: qenv.tl.CANCEL_CANCELLED}
+    assert ci.active_intent(qenv.drive, ROOT) is None and not engine.cancels
+    assert load_task_result(qenv.drive, ROOT)["status"] == "failed", "Stop does not replace the natural terminal"
+
+
+def test_a_second_press_and_the_runs_end_are_said_under_the_press_they_belong_to(qenv, monkeypatch):
+    """Press B lands while A checks its run. A's evidence stays on A; the HTTP acknowledgement reads the current request."""
+    _ended_tree(qenv.drive)
+    engine = _engine(monkeypatch, obeys=False)
+    cancel = engine.cancel_run
+    observed = []
+
+    def overlap(*args, **kwargs):
+        if not observed:
+            observed.append(ci.active_intent(qenv.drive, ROOT))
+            ci.request_cancel(qenv.drive, ROOT, source="http_cascade", scope=ci.SCOPE_CASCADE,
+                              stop_action_id="press-2", requested_stop_policy=ci.STOP_POLICY_IMMEDIATE)
+        return cancel(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "cancel_run", overlap)
+    response = _stop(qenv.drive, stop_action_id="press-1")
+    assert response.status_code == 202 and response.json()["cancel_state"] == "pending"
+    [first] = observed
+    second = ci.active_intent(qenv.drive, ROOT)
+    request = first["request_id"]
+    controls = [first["followup_stop"]["control_id"], second["followup_stop"]["control_id"]]
+    assert response.json()["request_id"] == second["request_id"] == request and controls[0] != controls[1]
+    assert _noop_incidents(qenv.drive, ROOT) == [], "A observed a pending run, even though B is now current"
+    qenv.tl.sweep_cancel_intents(now=time.time() + 7200)
+    waits = [(row["request_id"], row["control_id"]) for row in _stop_rows(qenv.drive, "cascade_waiting")]
+    assert waits == [(request, controls[0]), (request, controls[1])], waits
+    engine.state = "cancelled"
+    assert qenv.tl.sweep_cancel_intents(now=time.time() + 10800) == {ROOT: qenv.tl.CANCEL_CANCELLED}
+    [settled] = _stop_rows(qenv.drive, "settled")
+    assert (settled["outcome"], settled["request_id"], settled["control_id"]) == ("cancelled", request, controls[1])
+    assert len(_stop_rows(qenv.drive, "cascade_waiting")) == 2, "the settling pass names no wait"
+    assert ci.active_intent(qenv.drive, ROOT) is None and reconcile.open_runs(qenv.drive) == []
+
+
+def test_only_a_stop_waiting_on_a_producer_is_spared_the_alarm(tmp_path, caplog):
+    """The verdict reads only what the postcondition found: a refusal, a live queue row or a cascade no Stop request
+    owns stays an ERROR and writes no row; a Stop waiting on a producer writes its one row and no alarm."""
+    import logging
+
+    from supervisor.cancel_publication import report_unsettled_cascade
+
+    q, press = SimpleNamespace(DRIVE_ROOT=tmp_path), {"request_id": "ci_press", "followup_stop": {"control_id": "c1"}}
+    name = "supervisor.cancel_publication"
+    caplog.set_level(logging.INFO, logger=name)
+    alarms = [(press, ["a-child"], "delegated_run"), (press, [], "running"), (press, [], "descendant"),
+              (press, [], "queued"), ({}, [], "delegated_run"), (None, [], "review_operation")]
+    for intent, failed, waiting in alarms:
+        caplog.clear()
+        report_unsettled_cascade(q, ROOT, intent, failed, waiting)
+        assert [r.levelno for r in caplog.records if r.name == name] == [logging.ERROR], (intent, failed, waiting)
+    assert _log_rows(tmp_path, "supervisor.jsonl") == [], "an alarm is said once, as an alarm"
+    caplog.clear()
+    parts = ["delegated_run", "review_operation", "post_task_synthesis"]
+    for part in parts:
+        report_unsettled_cascade(q, ROOT, press, [], part,
+                                 run_observations=[{"run_id": "run-1", "action": "cancelled", "outcome": "requested"}])
+    assert [record for record in caplog.records if record.name == name] == []
+    rows = [json.loads(line) for line in _log_rows(tmp_path, "supervisor.jsonl")]
+    assert [(row["type"], row["event"], row["task_id"], row["request_id"], row["control_id"], row["waiting_for"])
+            for row in rows] == [("cancel_intent", "cascade_waiting", ROOT, "ci_press", "c1", part) for part in parts]
+
+
+def test_a_seen_presence_carrier_does_not_account_for_other_running_or_resumed_work(qenv, caplog):
+    from supervisor.cancel_publication import CascadeObservation, _carrier_stamp, report_unsettled_cascade
+    from supervisor.queue_transitions import task_subtree_live_reason
+
+    def running(task_id, *, parent=""):
+        write_task_result(qenv.drive, task_id, "running")
+        return {"task": {"id": task_id, "parent_task_id": parent, "root_task_id": parent or task_id},
+                "attempt": 2, "worker_id": 91, "phase_generation": "seen"}
+
+    carrier = qenv.q.RUNNING[ROOT] = running(ROOT)
+    qenv.q.RUNNING["outside"] = running("outside")
+    observed = CascadeObservation()
+    observed.member_waits[ROOT] = "inline_presence"
+    observed.carriers[ROOT] = (carrier, _carrier_stamp(carrier))
+    pending = {"request_id": "presence-stop"}
+
+    def show():
+        wait = task_subtree_live_reason(ROOT, ignore_intents=True, witnessed_carrier=observed.witnessed_carrier)
+        report_unsettled_cascade(qenv.q, ROOT, pending, [ROOT], wait, observation=observed)
+        return wait
+
+    assert show() == "inline_presence" and observed.accounts_for(pending)  # an unrelated tree is irrelevant
+    child = qenv.q.RUNNING[HELPER] = running(HELPER, parent=ROOT)
+    assert show() == "running" and not observed.accounts_for(pending)  # same tree, not witnessed
+    write_task_result(qenv.drive, HELPER, "completed", result="done")
+    assert qenv.q.RUNNING[HELPER] is child and show() == "inline_presence"  # settled child no longer counts
+    carrier["phase_generation"] = "resumed"  # same task and worker, different physical handoff
+    assert show() == "running"
+    assert len([record for record in caplog.records if "did not settle" in record.getMessage()]) == 2
+    assert [row["waiting_for"] for row in _stop_rows(qenv.drive, "cascade_waiting")] == ["inline_presence"] * 2
+
+
+def test_the_watchdog_line_names_custody_outcomes_without_claiming_durable_settlement(tmp_path, monkeypatch, caplog):
+    """Custody can return cancelled while publication or intent settlement is still owed. Open waits are said
+    where they arose, not repeated by the watchdog."""
+    import logging
+    import threading
+
+    from ouroboros import server_maintenance as sm
+    from supervisor import ended_work_helpers, task_lifecycle
+    from supervisor.owner_stop import OWNER_STOP_HOLDING
+
+    passes = [{"waiting": "failed", "held": OWNER_STOP_HOLDING, "done": "cancelled"}, {"waiting": "failed"}]
+    monkeypatch.setattr(task_lifecycle, "sweep_cancel_intents", lambda: passes.pop(0))
+    monkeypatch.setattr(ended_work_helpers, "close_abandoned_helpers", lambda: [])
+    monkeypatch.setattr(sm, "_stop_requested", lambda _stop=None: False)
+    monkeypatch.setattr(sm, "_STEP_FAILURES", {})
+    caplog.set_level(logging.INFO, logger="server")
+    for _pass in range(2):
+        latch = threading.Lock()
+        latch.acquire()
+        sm._run_terminal_duty(tmp_path, "cancel_intent_sweep", latch)
+        assert not latch.locked()
+    assert passes == []
+    assert [record.getMessage() for record in caplog.records if record.name == "server"] == \
+        ["Cancel-intent watchdog custody outcomes: {'done': 'cancelled'}"]

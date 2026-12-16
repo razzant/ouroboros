@@ -357,11 +357,13 @@ def unshown_holds(ctx: Any, rows: Dict[str, Any]) -> list:
     row a hold is in also carries the key it is deduplicated by (``observation_key``). Read only where a wait is
     chosen and at its park: never a wake source, so a re-armed wait is never woken by a stop it already saw, and one
     that begins after the park wakes nothing."""
+    from ouroboros.task_carrier import reader_dispatch
     from ouroboros.project_admission import HOLD_LABELS, hold_after_resume
     from ouroboros.task_status import SETTLED_STATUSES
     from ouroboros.work_stop import stop_for_reader
 
     seen, reader, shown = getattr(ctx, "_held_dependencies_seen", None) or {}, str(getattr(ctx, "task_id", "") or ""), {}
+    dispatch = reader_dispatch(ctx)
     for task_id, data in rows.items():
         stop, hold = (data.get(key) if isinstance(data, dict) and isinstance(data.get(key), dict) else {}
                       for key in ("current_stop", "project_admission_hold"))
@@ -370,7 +372,7 @@ def unshown_holds(ctx: Any, rows: Dict[str, Any]) -> list:
         key = "|".join(filter(None, (str(stop.get("identity") or ""), hold and "project:" + hold["reason"] + (
             ":stale" if hold.get("queue_freshness") else ""))))
         if key and str(data.get("status") or "").lower() not in SETTLED_STATUSES and seen.get(task_id) != key:
-            shown[task_id] = {"task_id": task_id, **stop_for_reader(stop, data, reader),
+            shown[task_id] = {"task_id": task_id, **stop_for_reader(stop, data, reader, reader_dispatch=dispatch),
                               **({"project_admission_hold": hold, "observation_key": key} if hold else {})}
     for row in getattr(ctx, "_held_dependencies_pending", None) or ():
         shown.setdefault(str(row.get("task_id") or ""), {**row, "from_earlier_call": True})
@@ -630,7 +632,8 @@ def wake_reason(ctx: Any, chosen: Dict[str, Any], *, seen: Any = (), review_entr
             continue  # context only: unread, the next drain delivers it
         attention = entry.get("work_attention")
         attention = attention if isinstance(attention, dict) else {}
-        if (entry.get("provenance") == "system" and attention.get("kind") in {"silence", "deadline_expired"}
+        if (entry.get("provenance") == "system"
+                and attention.get("kind") in {"silence", "deadline_expired", "child_resume_refused"}
                 and attention.get("task_id") == source and attention.get("episode_id")
                 and attention.get("waiting_for_task_id") in named):
             return f"work_attention:{source}"
@@ -731,7 +734,7 @@ def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_trans
     # matters only to a root that holds a folder's lane: its cold sleep is the one that releases it,
     # and no queued row of its tree carries that custody to the lane. A helper's (or a folderless
     # root's) sleep releases no lane: a sibling's leftover run is that sibling's.
-    from ouroboros.owner_pause import (tree_member_results, tree_model_requests, current_tool_operation,
+    from ouroboros.owner_pause import (tree_member_results, tree_model_custody, current_tool_operation,
                                        _member_coordinates)
     from ouroboros.delegate_custody_current import tree_task_ids
     from ouroboros.task_status import SETTLED_STATUSES
@@ -749,8 +752,9 @@ def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_trans
         blockers.append({"kind": "tree_custody_unreadable", "detail": str(exc)[:200]})
     linked = set(members)
     try:  # the root's open model requests tie their tasks here, as Continue's census reads them
-        linked.update(str(attempt.get("task_id") or "") for attempt in (tree_model_requests(root, tree_id)
-                                                                         if lane else ()))
+        if lane:
+            model_members, _ = tree_model_custody(root, tree_id, include_handoffs=False)
+            linked.update(model_members)
     except Exception as exc:
         links_known = False
         blockers.append({"kind": "attempt_custody_unreadable", "detail": str(exc)[:200]})

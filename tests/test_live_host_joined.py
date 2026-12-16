@@ -148,7 +148,8 @@ def test_feature_renewal_joins_cancelled_real_mailbox(monkeypatch, tmp_path):
     async def run():
         host, entered, release, checkpoints, row = mailbox_host(monkeypatch, tmp_path)
         transition = asyncio.Event()
-        host.hub = SimpleNamespace(send_state=lambda *args: transition.set())
+        host.hub = SimpleNamespace(send_state=lambda *args: transition.set(), closed=False,
+                                   ended_by_owner=False, ended_by_ouroboros=False)
         class LocalCall(_Call):
             async def provider(self):
                 await asyncio.Event().wait()
@@ -234,7 +235,7 @@ def test_extension_cancellation_drains_the_call_and_preserves_the_primary_outcom
         events.append('host finished')
 
     turn.feature = {'handler': handler, 'configure': lambda: None}
-    host = SimpleNamespace(check=check, watch_controls=watch_controls, finish=finish, warm=lambda: None,
+    host = SimpleNamespace(check_opening=check, watch_controls=watch_controls, finish=finish, warm=lambda: None,
         trace={}, observe=lambda *_: None, _session_opened=True, executor=SimpleNamespace(shutdown=lambda **_: None),
         wire=SimpleNamespace(close=lambda: events.append('wire closed')))
     hub = SimpleNamespace(input_audio_evidence=dict)

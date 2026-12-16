@@ -126,7 +126,8 @@ def test_chooser_touch_selection(touch_role_ui):
 
 def test_partial_numeric_context_blocks_save_and_preserves_auto(role_ui):
     roles.configure_mixed(role_ui)
-    role_ui['settings']['OUROBOROS_MODEL_CONTEXT_WINDOWS'] = {'main': 8192}
+    key = 'OUROBOROS_MODEL_CONTEXT_WINDOWS'
+    role_ui['settings'][key] = {'main': 8192}
     page = roles.open_models(role_ui)
     row = page.locator('[data-model-role="main"]')
     row.locator('summary').click()
@@ -137,21 +138,23 @@ def test_partial_numeric_context_blocks_save_and_preserves_auto(role_ui):
     field.press('e')
     assert field.evaluate('e => e.validity.badInput')
     page.locator('[data-editor-save]').click()
-    assert not [path for path, _ in role_ui['posts'] if path == '/api/settings']
+    assert not roles.settings_saves(role_ui)
     assert field.get_attribute('aria-invalid') == 'true'
     field.fill('16384')
     assert field.get_attribute('aria-invalid') == 'false'
-    press_editor_save(page)
-    saved = roles.settings_saves(role_ui)[-1]
-    assert saved['OUROBOROS_MODEL_CONTEXT_WINDOWS']['main'] == 16384
-    row.locator('summary').click()
+    assert press_editor_save(page).startswith('Saved')
+    assert row.locator('[data-editor-result]').get_attribute('data-tone') == 'ok'
+    assert roles.settings_saves(role_ui) == [{key: {'main': 16384}}]
+    assert field.is_visible()
     field.fill('')
     assert not field.evaluate('e => e.validity.badInput')
-    press_editor_save(page)
-    saved = roles.settings_saves(role_ui)[-1]
-    assert saved['OUROBOROS_MODEL_CONTEXT_WINDOWS']['main'] == 0
+    assert press_editor_save(page).startswith('Saved')
+    assert row.locator('[data-editor-result]').get_attribute('data-tone') == 'ok'
+    assert roles.settings_saves(role_ui) == [{key: {'main': 16384}}, {key: {'main': 0}}]
+    assert [body.get('role_options') for path, body in role_ui['posts']
+            if path == '/api/owner/safety-model'] == ['main', 'main']
+    assert field.is_visible()
     roles.capture(page, 'numeric-context-corrected-auto')
-    row.locator('summary').click()
     field.press('1')
     field.press('e')
     assert field.evaluate('e => e.validity.badInput')
@@ -913,15 +916,17 @@ def test_refresh_preserves_pressed_model_suggestion(touch_role_ui, gesture):
 
 
 # Another interface language, then a later dictionary of it, arriving while Settings shows an unlisted model ID
-# (i18n.js applyPayload, where the gateway's frames end): the help under the field and the same words in its open, empty
-# list are said again in place, as the words around them are; the typed ID, its caret and the open list stay. English
+# (i18n.js applyPayload, where the gateway's frames end): the one help line under the field changes in place.
+# An empty popup must not cover the actions. The typed ID, selection and focus stay. English
 # brings the English back (owner decision 27.11.2026, #4375 item 1: the help invites in the reader's language).
 MODEL_ID_HELP = "You can enter a model ID your source supports."
 APPLY = """async (payload) => (await import('/static/modules/i18n.js')).applyPayload(payload)"""
 HELP_WORDS = """(field) => { const owner = field.closest('.ui-model-chooser'), status = owner.querySelector('[data-model-custom]');
     const list = document.getElementById(field.getAttribute('aria-controls'));
     return {status: status.textContent, shown: !status.hidden, empty: list?.querySelector('.ui-model-empty')?.textContent ?? null,
-            open: field.getAttribute('aria-expanded'), value: field.value, caret: [field.selectionStart, field.selectionEnd],
+            open: field.getAttribute('aria-expanded'), hidden: list.closest('[data-model-popup]').hidden,
+            matches: list.querySelectorAll('[role="option"]').length,
+            value: field.value, caret: [field.selectionStart, field.selectionEnd],
             focused: document.activeElement === field}; }"""
 
 
@@ -934,12 +939,12 @@ def test_the_typed_id_help_follows_the_interface_language_in_place(role_ui):
     field.fill('owner/new-unknown-id')
     field.evaluate("e => e.setSelectionRange(3, 7)")
     before = field.evaluate(HELP_WORDS)
-    assert before == {"status": MODEL_ID_HELP, "shown": True, "empty": MODEL_ID_HELP, "open": "true",
+    assert before == {"status": MODEL_ID_HELP, "shown": True, "empty": None, "open": "false", "hidden": True, "matches": 0,
                       "value": "owner/new-unknown-id", "caret": [3, 7], "focused": True}, before
     for revision, words in ((1, "Ÿöü čåñ ëñţëř å ṁöðëł ÏÐ ÿöüř šöüřčë šüṗṗöřţš."),
                             (2, "Ýóú ćáń éńtéŕ á ḿódél ÍD ýóúŕ śóúŕćé śúṕṕóŕtś.")):
         page.evaluate(APPLY, _language(revision, words))
-        assert field.evaluate(HELP_WORDS) == {**before, "status": words, "empty": words}, revision
+        assert field.evaluate(HELP_WORDS) == {**before, "status": words}, revision
     page.evaluate(APPLY, {"language": "", "english": True, "revision": 3, "entries": {}})
     assert field.evaluate(HELP_WORDS) == before
     # Nothing is saved; the only writes are the overlay's report of the words its dictionary lacks.

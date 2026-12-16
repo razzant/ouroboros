@@ -218,22 +218,33 @@ def _blocked_executor_terminal(cap_info: Dict[str, Any], task: Optional[Dict[str
     return text, usage, {"reasoning_notes": [usage["reason_code"]], "tool_calls": []}
 
 
-# A refused start's line, one template per form: what this work's start needs against this model's limit, in one unit
-# (the input against an input limit, else the input with the reserve against the whole window), "about" a measured
-# need rounded up, "at least" a lower bound when memory was not priced. Only the numbers are its values, so the
-# install translates each form once (``host_notice.phrase``); a required handbook is named in the line itself, as the
-# step that follows speaks of it.
-_START_NEEDS = {(input_limit, measured, book): (
-    "This work's start" + (", with the development handbook it requires," if book else "")
-    + (" needs about {need} tokens" if measured else " needs at least {need} tokens")
-    + (" of input, and this model's input limit here is {limit} tokens." if input_limit else
-       " with the room kept for the reply and the work, and this model's context window here is {limit} tokens."))
-    for input_limit in (False, True) for measured in (False, True) for book in (False, True)}
+_START_RETRY_STEPS = {"main_window": "retry_main_window", "local_context": "retry_local_context",
+                      "ollama_window": "retry_ollama_window"}
 
 
-_OLLAMA_WINDOW_GUIDANCE = ("Set the model's window in Settings and start a new turn. A larger window can reload the model and use "
-                           "more memory. With Auto, raise OLLAMA_CONTEXT_LENGTH, restart Ollama and reload the model so /api/ps "
-                           "reports its new window.")
+def _local_window_guidance(unfit: Any) -> str:
+    window = getattr(unfit, "window", None) or {}
+    if window.get("kind") != "total" or getattr(unfit, "other_limit", None) is not None:
+        return ""  # Increasing a total window does not remove an independent limit.
+    source = window.get("source")
+    if getattr(unfit, "uses_builtin_model", False) and source == "local_health":
+        if getattr(unfit, "builtin_role_window_matches", False):
+            return ""
+        return ("If the built-in model supports a larger window, raise Context length in Settings › Models › Local model "
+                "and restart the model before starting a new turn.")
+    load = getattr(unfit, "ollama_load", None)
+    if not getattr(unfit, "ollama_may_run_locally", False) or source != "server_metadata" or load is None:
+        return ""
+    # The early bound can refuse before the advice trial can report the model maximum.
+    maximum = getattr(unfit, "ollama_maximum", None)
+    if maximum is not None and maximum <= window["tokens"]:
+        return ""
+    if load:
+        return ("If this chat follows Main and its Ollama model runs locally and supports a larger window, "
+                "increase Context window in Settings › Models › Main and start a new turn. "
+                "Ollama can reload the model and use more memory.")
+    return ("In Ollama Auto, if this model runs locally and supports a larger window, raise OLLAMA_CONTEXT_LENGTH, "
+            "restart Ollama and reload the model. Check its new window in /api/ps, then start a new turn.")
 
 
 def _context_capacity_terminal(unfit: Any) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
@@ -242,8 +253,8 @@ def _context_capacity_terminal(unfit: Any) -> Tuple[str, Dict[str, Any], Dict[st
     In the reader's words: what the start needs against the route's limit, the step that changes it (for a
     directly required handbook, the choices that remain), then the measured parts; the host switches nothing. Money
     stays the ledger's answer, and an earlier attempt's or started run's effects stay theirs: this attempt's own
-    loop evidence is absent, never a zero, so nothing here claims the task had no effect. The record keeps all of it;
-    the owner's row says the comparison (``_START_NEEDS``) and its step, and its Details what those two do not say.
+    loop evidence is absent, never a zero, so nothing here claims the task had no effect. The owner's row gives the
+    comparison or the same-route retry estimate and its step; the measured parts belong in Details.
     """
     from ouroboros.context_budget import REQUIRED_BOOK_CHOICES
     from ouroboros.host_notice import STEPS, phrase
@@ -252,46 +263,74 @@ def _context_capacity_terminal(unfit: Any) -> Tuple[str, Dict[str, Any], Dict[st
     # route's total, or the input alone against an input limit (#3276: the frame's total is that limit plus the
     # reserve, a number no provider states). The further room a start wants is no threshold (a start with less runs):
     # named only as measured.
-    # The paths named are the ones every surface keeps: the room's model button, Settings › Models, Context Length.
-    # A window is a role's setting: a chat with its own model has none to correct, so only Main's is named.
-    # A refusal that priced no memory (``memory_measured`` False) knows a lower bound: "at least", never rounded down.
     book, measured, window = unfit.required_book_tokens, getattr(unfit, "memory_measured", True), getattr(unfit, "window", None) or {}
     if getattr(unfit, "book_bound", None) is not None:
         return _cold_book_terminal(unfit)
     input_limit = window.get("tokens") if window.get("kind") == "input" else None
     limit = window.get("tokens") or unfit.window_tokens
     need = unfit.estimated_input_tokens + (0 if input_limit else unfit.response_reserve_tokens)
-    shown = f"{-(-need // 1000) * 1000:,}" if measured else f"{need:,}"  # about: rounded up; at least: exact
-    text = (f"⚠️ This model's context window is too small to start this work: the start needs "
-            f"{'about' if measured else 'at least'} {shown} tokens "
-            + (f"of input, and the model's input limit here is {limit:,}." if input_limit else
-               f"(its input plus the room kept for the reply and the work), and the model's limit here is {limit:,}."))
+    retry = getattr(unfit, "retry_limit_tokens", None) if not book else None
+    other = getattr(unfit, "other_limit", None)
+    retry_step = _START_RETRY_STEPS.get(getattr(unfit, "retry_window_setting", "")) if retry and other is None else None
+    step = retry_step or ("required_book" if book else "larger_window")
+    rescue = getattr(unfit, "alternate_start_input", False)
+    local_ollama = getattr(unfit, "ollama_may_run_locally", False)
+    values = {"limit": f"{limit:,}"}
+    named_limit = "{limit}-token " + ("input limit" if input_limit else "context window")
+    if retry:
+        values["need"] = f"{retry:,}"
+        template = ("This work did not fit the " + named_limit
+                    + (" when started with a reference to the original input." if rescue else ".")
+                    + " On the same route, the original input is estimated to need a total window of about {need} tokens.")
+    else:
+        subject = "This work's start" + (", with the development handbook it requires," if book else
+                                        " using a reference to the original input" if rescue else "")
+        key = "estimate" if measured else "need"
+        values[key] = f"{need:,}"
+        template = (subject + (" was estimated at {estimate}" if measured else " needs at least {need}")
+                    + (" input tokens" if input_limit else " tokens with the reserve for reply and work")
+                    + " against this model's " + named_limit + ".")
+    if other is not None:
+        values["other"] = f"{other.tokens:,}"
+        template += (" The model's reported maximum is {other} tokens." if other.source == "model_maximum" else
+                     " A larger setting alone still leaves a {other}-token "
+                     + ("input limit." if other.kind == "input" else "context window."))
+    elif not retry and not book and measured:
+        template += " No reliable retry size is known."
+    if step == "larger_window":
+        if not input_limit and getattr(unfit, "builtin_role_window_matches", False):
+            template += (" The configured Context window and the built-in model's Context length both limit this start. "
+                         "Raising only one won't help.")
+        if other is None and window.get("source") in {"provider_metadata", "pool", "refusal", "server_metadata"} and not local_ollama:
+            template += " Main's setting does not enlarge the provider's window."
+        if retry:
+            template += " A different model may need a different size."
+        if local_ollama:
+            template += " For a local Ollama model, a larger window may reload the model and use more memory."
     if book:
         said = f"This task directly requires the whole development handbook (~{book:,} tokens)"
         said += ("; without it the start fits." if unfit.ordinary_view_fits else
                  ". The handbook alone exceeds the input available on this route.")
-        text += f" {said} " + REQUIRED_BOOK_CHOICES.format("; a Continue keeps it")  # a Continue cause
-        rest = [f"{said} A Continue keeps the requirement."]
-    else:
-        rest = ["For a built-in local model, raise Context Length and restart it. If this chat follows Main and the "
-                "model's real limit is higher, set Main's window in Settings › Models."]
-        text += f" {STEPS['larger_window']} {rest[0]}"
-    if getattr(unfit, "server_program", "") == "ollama":
-        rest.append(_OLLAMA_WINDOW_GUIDANCE)
-        text += f" {rest[-1]}"
     inside = [("core, request and tools", unfit.fixed_input_tokens - book), ("handbook", book),
               ("further memory", unfit.memory_view_tokens)]
     facts = (f"Measured, in tokens: input {'' if measured else 'at least '}{unfit.estimated_input_tokens:,} ("
              + "; ".join([*(f"{name} {value:,}" for name, value in inside if value), *(() if measured else ("memory not measured",))])
              + f") · reserve for the reply and the work {unfit.response_reserve_tokens:,} · {'input limit' if input_limit else 'limit'} {limit:,}"
              + (f" · further room the start wanted {unfit.work_room_tokens:,}" if unfit.work_room_tokens else "") + ".")
+    if rescue:
+        facts += " These measured parts describe the attempt with the input reference; a new start tries the original input first."
+    if retry:
+        facts += (" The retry estimate checks the captured view and known first-request rows, with room left by rounding. "
+                  "The server can count differently; live additions, new input or a different route can change the estimate.")
     model = getattr(unfit, "route_model", "")
     facts += (f"\n{f'Model: {model}. ' if model else ''}{window.get('text') or 'window unknown'}. This start's own request "
               "was not sent; what the work saved before it stays saved.")
-    text += f"\n\n{facts}"
-    said_text, said_fields = phrase("context_capacity", _START_NEEDS[bool(input_limit), bool(measured), bool(book)],
-                                    step="required_book" if book else "larger_window",
-                                    details=" ".join(rest) + f"\n\n{facts}", limit=f"{limit:,}", need=shown)
+    if not retry and (guidance := _local_window_guidance(unfit)):
+        facts = f"{guidance}\n\n{facts}"
+    details = f"{said} A Continue keeps the requirement.\n\n{facts}" if book else facts
+    said_text, said_fields = phrase("context_capacity", template, step=step, details=details, **values)
+    action = f"{said} {REQUIRED_BOOK_CHOICES.format('; a Continue keeps it')}" if book else STEPS[step]
+    text = f"⚠️ {said_text} {action}\n\n{facts}"
     return _capacity_row(text, said_text, said_fields)
 
 
@@ -314,8 +353,8 @@ def _cold_book_terminal(unfit):
     details = ("The handbook alone exceeds the input available on this route. A Continue keeps the requirement. "
                f"Model: {getattr(unfit, 'route_model', '') or 'not recorded'}. {credit}. "
                "This attempt was not sent; the saved work is retained.")
-    if getattr(unfit, "server_program", "") == "ollama":
-        details += " " + _OLLAMA_WINDOW_GUIDANCE
+    if guidance := _local_window_guidance(unfit):
+        details += " " + guidance
     said, fields = phrase("context_capacity", template, step="required_book", details=details, **values)
     return _capacity_row(f"⚠️ {said} {REQUIRED_BOOK_CHOICES.format('; a Continue keeps it')}\n\n{details}", said, fields)
 

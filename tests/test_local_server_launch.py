@@ -312,7 +312,7 @@ def test_a_gpu_number_every_save_once_wrote_reads_as_auto_once_whatever_its_spel
     view = config.load_settings()
     assert (view[_GPU], view[_GPU_MARK]) == (-1, 1)
     assert local_model.local_model_settings(view)[_GPU] == -1
-    config.save_settings(view)  # config's own whole-document writer (Settings writes through ``persisted_settings``)
+    config.save_settings(view)  # config's own whole-document writer (a Settings save writes only what it decides)
     saved_document = json.loads(launch_settings.read_text(encoding="utf-8"))
     assert (saved_document[_GPU], saved_document[_GPU_MARK]) == (-1, 1)
     launch_settings.write_text(json.dumps({**saved_document, _GPU: 0}), encoding="utf-8")

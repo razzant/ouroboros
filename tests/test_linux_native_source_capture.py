@@ -23,6 +23,8 @@ def source_fixture(directory, package='webkit2gtk', version='2.50.4-0ubuntu0.22.
 
 
 def test_capture_downloads_exact_source_versions_and_exports_transformation_and_hashes(tmp_path, monkeypatch):
+    from scripts import release_proof
+
     root = tmp_path / 'linux-gtk'
     (root / 'share/doc').mkdir(parents=True)
     (root / 'share/common-licenses').mkdir()
@@ -39,7 +41,7 @@ def test_capture_downloads_exact_source_versions_and_exports_transformation_and_
             kwargs['stdout'].write('fixture\t1\n')
 
     monkeypatch.setattr(capture['subprocess'], 'run', run)
-    archive = tmp_path / 'sources.tar.gz'
+    archive = tmp_path / 'native-sources-linux-7.7.1.tar.gz'
     capture['capture'](root, archive)
     assert calls[0] == ['apt-get', 'source', '--download-only', '--only-source', 'webkit2gtk=2.50.4-0ubuntu0.22.04.1']
     with tarfile.open(archive) as tar:
@@ -48,7 +50,9 @@ def test_capture_downloads_exact_source_versions_and_exports_transformation_and_
         assert 'linux-native-sources/build-inputs/scripts/bundle_linux_gtk.py' in names
         assert 'linux-native-sources/share/doc/webkit-relocation.txt' in names
         assert json.load(tar.extractfile('linux-native-sources/gtk-manifest.json')) == manifest
-    assert archive.with_suffix('.gz.sha256').read_text().split()[0] == capture['sha256'](archive)
+    assert archive.with_suffix('.gz.sha256').read_text(encoding='utf-8').split()[0] == capture['sha256'](archive)
+    assert release_proof._linux_native_source(tmp_path, '7.7.1') == {
+        'name': archive.name, 'size': archive.stat().st_size, 'sha256': capture['sha256'](archive)}
     stage = tmp_path / 'linux-native-sources'
     for line in (stage / 'SHA256SUMS').read_text().splitlines():
         digest, relative = line.split('  ', 1)

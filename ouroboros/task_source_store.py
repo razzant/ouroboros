@@ -26,7 +26,7 @@ MIN_CHUNK_BYTES = 16384
 MAX_CHUNK_BYTES = 131072
 ANCHOR_MASK = 255
 ZLIB_LEVEL = 1
-_BUSY_TIMEOUT_MS = 30000
+_BUSY_TIMEOUT_SEC = 30.0
 _FILE_READ_BLOCK = MAX_CHUNK_BYTES
 
 
@@ -78,6 +78,7 @@ def _rollback_on_error(conn: sqlite3.Connection) -> Iterator[None]:
     try:
         yield
         if conn.in_transaction:
+            conn.execute(f"PRAGMA busy_timeout = {conn._source_commit_wait_ms}")
             conn.execute("COMMIT")
     except Exception:
         with contextlib.suppress(sqlite3.Error):
@@ -150,14 +151,16 @@ def _mkdir_and_sync_ancestors(target: pathlib.Path) -> None:
 
 
 @contextlib.contextmanager
-def _container_lock(db_path: pathlib.Path, *, create_parent: bool = False, timeout_sec: float = 30.0) -> Iterator[bool]:
+def _container_lock(db_path: pathlib.Path, *, create_parent: bool = False, timeout_sec: float = _BUSY_TIMEOUT_SEC,
+                    deadline: Optional[float] = None) -> Iterator[bool]:
     """Serialize container lifecycle across threads AND processes without leaking lazy directories."""
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
     from ouroboros.task_custody import holds_task_custody_lock, task_custody_lock
 
     lock_path = db_path.with_name(f"{db_path.name}.lock")
     custody = _child_drive_target(db_path)
-    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    if deadline is None:
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
     for attempt in range(2):
         with contextlib.ExitStack() as outer:
             if custody is not None and not holds_task_custody_lock(custody[0], custody[2]):
@@ -200,6 +203,16 @@ def _container_lock(db_path: pathlib.Path, *, create_parent: bool = False, timeo
                         fd, box.fd = box.fd, None
                         release_exclusive_file_lock(lock_path, fd)
                 return
+
+
+@contextlib.contextmanager
+def _writer_lock(db_path: pathlib.Path, *, create_parent: bool = False) -> Iterator[Optional[float]]:
+    """Keep the container lock and pass the remaining acquisition to SQL, not to COMMIT."""
+    from ouroboros.store import acquisition_deadline
+
+    deadline = acquisition_deadline(_BUSY_TIMEOUT_SEC)
+    with _container_lock(db_path, create_parent=create_parent, deadline=deadline) as locked:
+        yield deadline if locked else None
 
 
 def _normalize_rel_path(rel_path: Any) -> str:
@@ -253,60 +266,63 @@ def _storage_tier(db_path: pathlib.Path, drive_root: Any = None) -> str:
         return "enforced"
 
 
-def _verify_container_identity(conn: sqlite3.Connection, db_path: pathlib.Path) -> None:
+def _verify_container_identity(conn: sqlite3.Connection, db_path: pathlib.Path, deadline: float) -> None:
     """Refuse a foreign file (another ``application_id``) and a future one (another ``schema_version``)."""
+    from ouroboros.store_connections import set_busy_timeout
+
+    set_busy_timeout(conn, deadline)
     app_id = conn.execute("PRAGMA application_id").fetchone()
     if not app_id or int(app_id[0]) != _CONTAINER_APP_ID:
         raise SourceContainerError(f"not an Ouroboros source container: {db_path}")
+    set_busy_timeout(conn, deadline)  # the first standalone read released its SQLite lock
     ver = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
     if ver is None or str(ver[0]).strip() != str(SCHEMA_VERSION):
         got = ver[0] if ver is not None else None
         raise SourceContainerError(f"unsupported schema_version {got!r} in Ouroboros source container: {db_path}")
 
 
-def _remaining_timeout(deadline: Optional[float]) -> float:
-    return 30.0 if deadline is None else max(0.0, deadline - time.monotonic())
+def _configure_conn(conn: sqlite3.Connection, *, readonly: bool, sql_deadline: float) -> sqlite3.Connection:
+    from ouroboros.store_connections import set_busy_timeout
 
-
-def _configure_conn(
-    conn: sqlite3.Connection, *, readonly: bool = False, tier: Optional[str] = None, timeout_sec: float = 30.0,
-) -> sqlite3.Connection:
-    from ouroboros import store
-    busy_ms = 0 if tier == store.TIER_NAME else max(0, int(round(max(0.0, float(timeout_sec)) * 1000)))
     conn.row_factory = sqlite3.Row
-    conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
     conn.execute("PRAGMA foreign_keys = ON")
     if not readonly:
+        set_busy_timeout(conn, sql_deadline)
         conn.execute("PRAGMA synchronous = FULL")
     return conn
 
 
-def _open_sqlite(
-    target: str, db_path: pathlib.Path, *, uri: bool = False, tier: Optional[str] = None, timeout_sec: float = 30.0,
-) -> sqlite3.Connection:
-    from ouroboros import store
-    if tier == store.TIER_NAME:
-        vfs = "win32-none" if os.name == "nt" else "unix-none"
-        open_target = f"{target}&vfs={vfs}" if uri else f"{pathlib.Path(os.path.abspath(target)).as_uri()}?mode=rwc&vfs={vfs}"
-        return store.counted_connect(open_target, db_path, uri=True, timeout=0.0, isolation_level=None)
-    return store.counted_connect(target, db_path, uri=uri, timeout=max(0.0, float(timeout_sec)), isolation_level=None)
-
-
 def _open_configured(
     target: str, db_path: pathlib.Path, *, uri: bool = False, readonly: bool = False,
-    tier: Optional[str] = None, timeout_sec: float = 30.0,
+    tier: Optional[str] = None, deadline: Optional[float] = None,
 ) -> sqlite3.Connection:
-    conn = _open_sqlite(target, db_path, uri=uri, tier=tier, timeout_sec=timeout_sec)
+    from ouroboros import store
+    from ouroboros.store_connections import remaining_wait
+
+    deadline = store.acquisition_deadline(_BUSY_TIMEOUT_SEC) if deadline is None else deadline
+    sql_deadline = deadline
+    if tier == store.TIER_NAME:
+        vfs = "win32-none" if os.name == "nt" else "unix-none"
+        target = f"{target if uri else _file_uri(pathlib.Path(target), 'rwc')}&vfs={vfs}"
+        uri, sql_deadline = True, 0.0
+    conn = store.counted_connect(target, db_path, uri=uri, timeout=remaining_wait(sql_deadline),
+                                 isolation_level=None, _deadline=deadline)
     try:
-        return _configure_conn(conn, readonly=readonly, tier=tier, timeout_sec=timeout_sec)
+        # The writer can wait for rollback-journal readers at COMMIT, independently of open/BEGIN.
+        conn._source_commit_wait_ms = int(store.bounded_wait(_BUSY_TIMEOUT_SEC) * 1000) if tier != store.TIER_NAME else 0
+        return _configure_conn(conn, readonly=readonly, sql_deadline=sql_deadline)
     except BaseException:
         with contextlib.suppress(sqlite3.Error):
             conn.close()
         raise
 
 
-def _init_container_schema(conn: sqlite3.Connection) -> None:
+def _init_container_schema(conn: sqlite3.Connection, deadline: float) -> None:
+    from ouroboros.store_connections import set_busy_timeout
+
+    set_busy_timeout(conn, deadline)
     conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+    set_busy_timeout(conn, deadline)
     with _rollback_on_error(conn):
         conn.execute(f"PRAGMA application_id = {_CONTAINER_APP_ID}")
         for stmt in filter(None, (s.strip() for s in _SCHEMA_SQL.split(";"))):
@@ -332,29 +348,37 @@ def _convert_from_wal(conn: sqlite3.Connection) -> None:
         conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
 
 
-def _open_read_only(db_path: pathlib.Path, *, tier: str, deadline: Optional[float] = None) -> sqlite3.Connection:
-    """Open and verify a container in a directory this process cannot write: ``mode=ro`` first, whatever the header
-    says (a WAL log beside it is read through its ``-shm``). Only when that fails and neither a non-empty ``-wal`` nor
-    a ``-journal`` lies beside the file is it opened immutable (nothing can write here, and no log or hot journal
-    holds rows the file lacks); otherwise it is unreadable."""
-    timeout_sec = _remaining_timeout(deadline)
-    conn = _open_configured(_file_uri(db_path, "ro"), db_path, uri=True, readonly=True, tier=tier,
-                            timeout_sec=timeout_sec)
+def _open_read_only(db_path: pathlib.Path, *, tier: str, deadline: Optional[float] = None,
+                    allow_immutable: bool = True) -> sqlite3.Connection:
+    """Open and verify with ``mode=ro``. If allowed, a WAL file that cannot access shared memory may use immutable
+    only with no non-empty WAL or rollback journal; a busy file stays busy, including rollback-journal files
+    with no sidecar."""
+    from ouroboros import store
+
+    deadline = store.acquisition_deadline(_BUSY_TIMEOUT_SEC) if deadline is None else deadline
+    sql_deadline = 0.0 if tier == store.TIER_NAME else deadline
+    conn = _open_configured(_file_uri(db_path, "ro"), db_path, uri=True, readonly=True, tier=tier, deadline=deadline)
     try:
-        _verify_container_identity(conn, db_path)
+        _verify_container_identity(conn, db_path, sql_deadline)
         return conn
     except sqlite3.OperationalError as exc:
         conn.close()
+        if not allow_immutable or store.busy(exc) or not store.wal_file(db_path):
+            raise
         wal = pathlib.Path(f"{db_path}-wal")
-        if os.path.lexists(f"{db_path}-journal") or (wal.exists() and wal.stat().st_size > 0):
+        with contextlib.suppress(FileNotFoundError):
+            pathlib.Path(f"{db_path}-journal").lstat()
             raise SourceContainerUnreadable(f"source container with a log in a read-only directory: {db_path}") from exc
+        with contextlib.suppress(FileNotFoundError):
+            if wal.stat().st_size > 0:
+                raise SourceContainerUnreadable(f"source container with a log in a read-only directory: {db_path}") from exc
     except BaseException:
         conn.close()
         raise
     conn = _open_configured(_file_uri(db_path, "ro&immutable=1"), db_path, uri=True, readonly=True, tier=tier,
-                            timeout_sec=timeout_sec)
+                            deadline=deadline)
     try:
-        _verify_container_identity(conn, db_path)
+        _verify_container_identity(conn, db_path, sql_deadline)
         return conn
     except BaseException:
         conn.close()
@@ -363,7 +387,7 @@ def _open_read_only(db_path: pathlib.Path, *, tier: str, deadline: Optional[floa
 
 def _connect(
     db_path: pathlib.Path, *, create: bool, readonly: bool = False, drive_root: Any = None, deadline: Optional[float] = None,
-    tier: Optional[str] = None,
+    tier: Optional[str] = None, passive: bool = False,
 ) -> Optional[sqlite3.Connection]:
     """Open ``db_path``; return None when absent (or 0-byte) and ``create`` is False. A ``create`` caller holds the
     container lock that created the task folder; ``tier`` is the caller's, when it already has it.
@@ -371,8 +395,10 @@ def _connect(
     Where this process can write the container's directory the connection is read-write: SQLite rolls back a
     crashed writer's journal itself, the first write open creates the schema of an empty file, and a container whose
     header still says WAL is converted (``_convert_from_wal``; the caller holds the container lock). Elsewhere it
-    is read-only (``_open_read_only``, which verifies the identity itself)."""
+    is read-only (``_open_read_only``, which verifies the identity itself). A passive open is strictly
+    read-only and leaves legacy WAL to demand."""
     from ouroboros import store
+    from ouroboros.store_connections import set_busy_timeout
 
     if not create:
         try:
@@ -388,20 +414,26 @@ def _connect(
     if _is_link_or_junction(db_path):
         raise ValueError(f"source container may not be a symlink: {db_path}")
     tier = tier or _storage_tier(db_path, drive_root)
-    writable = create or (os.access(db_path.parent, os.W_OK | os.X_OK) and os.access(db_path, os.W_OK))
+    deadline = store.acquisition_deadline(_BUSY_TIMEOUT_SEC) if deadline is None else deadline
+    sql_deadline = 0.0 if tier == store.TIER_NAME else deadline
+    if passive and store.wal_file(db_path):
+        return None
+    writable = not passive and (create or (os.access(db_path.parent, os.W_OK | os.X_OK) and os.access(db_path, os.W_OK)))
     if writable:
         conn = _open_configured(_file_uri(db_path, "rwc" if create else "rw"), db_path, uri=True, readonly=readonly,
-                                tier=tier, timeout_sec=_remaining_timeout(deadline))
+                                tier=tier, deadline=deadline)
     else:
-        conn = _open_read_only(db_path, tier=tier, deadline=deadline)
+        conn = _open_read_only(db_path, tier=tier, deadline=deadline, allow_immutable=not passive)
     try:
-        if not writable:
-            return conn
-        if create and conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None:
-            _init_container_schema(conn)
-        _verify_container_identity(conn, db_path)
-        if store.wal_file(db_path):
-            _convert_from_wal(conn)
+        if writable:
+            if create:
+                set_busy_timeout(conn, sql_deadline)
+                if conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None:
+                    _init_container_schema(conn, sql_deadline)
+            _verify_container_identity(conn, db_path, sql_deadline)
+            if store.wal_file(db_path):
+                _convert_from_wal(conn)
+        set_busy_timeout(conn, sql_deadline)
         return conn
     except BaseException:
         conn.close()
@@ -449,6 +481,8 @@ def _compress_piece(raw: bytes) -> Tuple[str, bytes]:
 
 
 def _decompress_piece(codec: str, payload: bytes, expected_sha: str, *, max_raw_bytes: int = MAX_CHUNK_BYTES) -> bytes:
+    if not isinstance(payload, bytes):  # SQLite affinity does not enforce BLOB storage.
+        raise ValueError(f"piece failed sha256 verification (non-BLOB payload): {expected_sha}")
     limit = max(0, int(max_raw_bytes))
     if codec == "zlib":
         try:
@@ -550,7 +584,7 @@ def _put_with_chunks(
     drive_root: Any, task_id: str, norm_rel: str, chunks_factory: Any, *,
     digest: str, size: int, category: str, source_id: str,
     container_path: Any = None,
-    preserve_retired: bool = False, conflict_on_diff: bool = False,
+    preserve_retired: bool = False, conflict_on_diff: bool = False, sparse_loose: bool = False,
 ) -> Dict[str, Any]:
     """Write one source under the container lock; an identical active row is reused without reading it back.
 
@@ -561,9 +595,9 @@ def _put_with_chunks(
     from ouroboros.task_custody import fence_publication
     db_path = _resolve_db_path(drive_root, task_id, container_path)
     try:
-        with _container_lock(db_path, create_parent=True):
+        with _writer_lock(db_path, create_parent=True) as deadline:
             fence_publication()
-            with contextlib.closing(_connect(db_path, create=True, drive_root=drive_root)) as conn:
+            with contextlib.closing(_connect(db_path, create=True, drive_root=drive_root, deadline=deadline)) as conn:
                 assert conn is not None
                 with _rollback_on_error(conn):
                     return _write_row(conn, db_path, norm_rel, chunks_factory, digest=digest, size=size,
@@ -573,7 +607,7 @@ def _put_with_chunks(
         if not _structurally_damaged(exc) or container_path is not None or _child_drive_target(db_path) is not None:
             raise
         return _write_loose(db_path, norm_rel, chunks_factory, exc, digest=digest, size=size, category=category,
-                            source_id=source_id, conflict_on_diff=conflict_on_diff)
+                            source_id=source_id, conflict_on_diff=conflict_on_diff, sparse=sparse_loose)
 
 
 def _structurally_damaged(exc: BaseException) -> bool:
@@ -584,12 +618,14 @@ def _structurally_damaged(exc: BaseException) -> bool:
 
 def _write_loose(
     db_path: pathlib.Path, norm_rel: str, chunks_factory: Any, exc: BaseException, *,
-    digest: str, size: int, category: str, source_id: str, conflict_on_diff: bool,
+    digest: str, size: int, category: str, source_id: str, conflict_on_diff: bool, sparse: bool,
 ) -> Dict[str, Any]:
     """The source as a loose file at ``norm_rel`` in the container's task folder, streamed through the atomic writer
     and verified against ``digest`` and ``size`` before it replaces anything; the reader chain (loose, then container,
     then pack) serves it. A present file with those bytes is kept; a differing one is replaced unless
     ``conflict_on_diff``. Reported once per container per process."""
+    from ouroboros.artifact_storage import sparse_file_sink
+
     target = db_path.parent.parent.joinpath(*norm_rel.split("/"))
     result = {"path": norm_rel, "category": str(category), "source_id": str(source_id), "sha256": digest, "size": size,
               "stored_delta": 0, "container": str(db_path), "loose": True}
@@ -601,7 +637,8 @@ def _write_loose(
 
     def write(temporary: pathlib.Path) -> None:
         hasher, seen = hashlib.sha256(), 0
-        with open(temporary, "wb") as out:
+        sink = sparse_file_sink if sparse else contextlib.nullcontext
+        with open(temporary, "wb") as handle, sink(handle) as out:
             for chunk in chunks_factory():
                 hasher.update(chunk)
                 seen += len(chunk)
@@ -648,13 +685,15 @@ def put_source_file(
     """Stream ``file_path`` into ``sources.sqlite`` in bounded memory.
 
     A caller that already hashed the file passes ``digest`` and ``size`` and the file is read once more, to chunk
-    it (the chunking pass still checks those bytes); otherwise it is hashed here first.
+    it (the chunking pass still checks those bytes); otherwise it is hashed here first. Non-checkpoint file sources
+    use a sparse sink if a damaged public container forces a loose write.
     """
     norm_rel, src = _normalize_rel_path(rel_path), pathlib.Path(file_path)
     if digest is None or size is None:
         digest, size = _file_digest(src)
     return _put_with_chunks(drive_root, task_id, norm_rel, lambda: _iter_chunks(src), digest=digest, size=int(size),
-                            category=category, source_id=source_id, container_path=container_path)
+                            category=category, source_id=source_id, container_path=container_path,
+                            sparse_loose=category != CHECKPOINT_CATEGORY)
 
 
 def put_sources(
@@ -667,9 +706,9 @@ def put_sources(
 
     items = [(_normalize_rel_path(row["path"]), bytes(row["data"]), row) for row in rows]
     db_path, now = _resolve_db_path(drive_root, task_id, container_path), _utc_now_iso()
-    with _container_lock(db_path, create_parent=True):
+    with _writer_lock(db_path, create_parent=True) as deadline:
         fence_publication()
-        with contextlib.closing(_connect(db_path, create=True, drive_root=drive_root)) as conn:
+        with contextlib.closing(_connect(db_path, create=True, drive_root=drive_root, deadline=deadline)) as conn:
             assert conn is not None
             with _rollback_on_error(conn):
                 return [_write_row(conn, db_path, norm_rel, lambda raw=raw: _iter_chunks(raw),
@@ -690,11 +729,11 @@ def reuse_source_by_sha(
     norm_rel, db_path = _normalize_rel_path(rel_path), _resolve_db_path(drive_root, task_id, container_path)
     if not os.path.lexists(db_path):
         return None
-    with _container_lock(db_path, create_parent=False) as locked:
-        if not locked:
+    with _writer_lock(db_path) as deadline:
+        if deadline is None:
             return None
         fence_publication()
-        conn = _connect(db_path, create=False, drive_root=drive_root)
+        conn = _connect(db_path, create=False, drive_root=drive_root, deadline=deadline)
         if conn is None:
             return None
         with contextlib.closing(conn), _rollback_on_error(conn):
@@ -724,9 +763,11 @@ def _row_to_info(row: sqlite3.Row, db_path: pathlib.Path) -> Dict[str, Any]:
 @contextlib.contextmanager
 def _ro_conn(
     drive_root: Any, task_id: str, container_path: Any = None, rel_path: Any = None,
-    *, txn: bool = False, timeout_sec: float = 30.0,
+    *, txn: bool = False, timeout_sec: float = _BUSY_TIMEOUT_SEC, passive: bool = False,
 ) -> Iterator[Tuple[Optional[sqlite3.Connection], pathlib.Path, str]]:
     from ouroboros import store
+    from ouroboros.store_connections import remaining_wait
+
     norm_rel = _normalize_rel_path(rel_path) if rel_path is not None else ""
     db_path = _resolve_db_path(drive_root, task_id, container_path)
     if not os.path.lexists(db_path):
@@ -736,15 +777,16 @@ def _ro_conn(
     # A lock-less volume serializes every open by the container lock, and a step 1 container still in WAL mode is
     # converted under it; a directory this process cannot write holds no lock and nothing writes there.
     writable = os.access(db_path.parent, os.W_OK | os.X_OK)
-    need_proc_lock = writable and (tier == store.TIER_NAME or store.wal_file(db_path))
-    deadline = time.monotonic() + max(0.0, float(timeout_sec))
-    lock_cm = _container_lock(db_path, create_parent=False, timeout_sec=_remaining_timeout(deadline))
+    need_proc_lock = writable and (tier == store.TIER_NAME or (not passive and store.wal_file(db_path)))
+    deadline = store.acquisition_deadline(float(timeout_sec))
+    lock_cm = _container_lock(db_path, create_parent=False, timeout_sec=remaining_wait(deadline))
     with (lock_cm if need_proc_lock else contextlib.nullcontext(True)) as locked:
         if need_proc_lock and not locked:
             yield None, db_path, norm_rel
             return
-        with _db_lock(db_path, timeout_sec=_remaining_timeout(deadline)):
-            conn = _connect(db_path, create=False, readonly=True, drive_root=drive_root, deadline=deadline, tier=tier)
+        with _db_lock(db_path, timeout_sec=remaining_wait(deadline)):
+            conn = _connect(db_path, create=False, readonly=True, drive_root=drive_root, deadline=deadline,
+                            tier=tier, passive=passive)
             if conn is None:
                 yield None, db_path, norm_rel
                 return
@@ -771,6 +813,20 @@ def get_source_info(
         clause = "" if include_retired else " AND retired_at IS NULL"
         row = conn.execute(f"SELECT * FROM source WHERE rel_path = ?{clause}", (norm_rel,)).fetchone()
         return _row_to_info(row, db_path) if row else None
+
+
+def active_source_path_hints(drive_root, task_id, paths, *, container_path):
+    """One bounded batch of exact names, metadata only. None means the container could not be checked.
+
+    Callers supply small batches and use matches only to skip speculation, never as verified bytes.
+    """
+    paths = tuple(paths)
+    with _ro_conn(drive_root, task_id, container_path, timeout_sec=0, passive=True) as (conn, path, _):
+        if conn is None:
+            return None if os.path.lexists(path) else set()
+        placeholders = ",".join("?" for _ in paths)
+        return {row[0] for row in conn.execute(
+            f"SELECT rel_path FROM source WHERE rel_path IN ({placeholders}) AND retired_at IS NULL", paths)}
 
 
 def list_sources(
@@ -883,10 +939,10 @@ def retire_source(drive_root: Any, task_id: str, rel_path: Any, *, reason: str, 
     """Logically retire ``rel_path``, free unreferenced chunks, and give their pages back to the file system
     (``PRAGMA incremental_vacuum``: every free page, best effort; a refused vacuum leaves them for the next retire)."""
     norm_rel, db_path = _normalize_rel_path(rel_path), _resolve_db_path(drive_root, task_id, container_path)
-    with _container_lock(db_path, create_parent=False) as locked:
-        if not locked:
+    with _writer_lock(db_path) as deadline:
+        if deadline is None:
             return False
-        conn = _connect(db_path, create=False, drive_root=drive_root)
+        conn = _connect(db_path, create=False, drive_root=drive_root, deadline=deadline)
         if conn is None:
             return False
         with contextlib.closing(conn):

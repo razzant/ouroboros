@@ -180,19 +180,18 @@ def emit_review_usage(
     """
     try:
         from ouroboros.event_usage import event_token_counts
-        from ouroboros._usage_response import _normalized_input_token_usage
-        from ouroboros.pricing import infer_api_key_type, infer_model_category, infer_provider_from_model
+        from ouroboros.delegate_custody_usage import disclosed_input_split
+        from ouroboros.pricing import infer_api_key_type, infer_model_category
 
         usage_data = dict(usage or {})
-        split = _normalized_input_token_usage(usage_data.get("input_token_usage"))
+        split = disclosed_input_split(usage_data.get("input_token_usage"))
         session = isinstance(usage_data.get("claudexor"), dict) and usage_data["claudexor"].get("run_id")
         prompt_cache_ttl = str(usage_data.get("prompt_cache_ttl") or "")
         ledger_attempt_ids = [str(value) for value in (usage_data.get("ledger_attempt_ids") or []) if value]
-        # One attempt's own fact states an unknown model as an explicit ``None``: nothing is then inferred from a
-        # name it does not have, and only a stated provider that is itself a key type names the key.
+        # A requested seat/model label is not evidence of the provider that answered it.
+        # Keep the blank attribution of receipts that explicitly have no observed model.
         unknown_model = "resolved_model" in usage_data and usage_data["resolved_model"] is None
-        routed_provider = provider or str(usage_data.get("provider") or "") or (
-            "" if unknown_model else infer_provider_from_model(model))
+        routed_provider = str(provider or usage_data.get("provider") or "").strip() or ("" if unknown_model else "unknown")
         api_key_type = infer_api_key_type(model, routed_provider)
         if unknown_model and api_key_type != routed_provider.strip().lower():
             api_key_type = ""
@@ -661,20 +660,24 @@ def goal_forms(goal: str, scope: str, commit_message: str, owner_words: str, exh
 
 def review_subject_pulse(review_root: Any, layer: str, managed: Any = None, frozen: Any = None) -> str:
     """The diff pulse a review brief carries: ``review.diff_pulse`` over the reading root's
-    index, which holds the subject. Only the body has a contribution base to grow from, and
+    index. Only the body has a contribution base to grow from, and
     a managed resolution is reviewed as its declared delta rather than as that growth, so
     neither another root's subject nor a managed one carries a pulse. A ``frozen`` subject
     read in its isolated checkout that is not the gate's own (a ``base..head`` range, an index
     or worktree against its parent) is measured from its own parent, so owners, touched flags
     and removed prose speak of the diff its reviewers read; the gate's subject keeps the
     contribution base for its totals, as the commit gate's pulse does, and reads those three
-    against HEAD (``review.diff_pulse``)."""
+    against HEAD. On a live root those reads are not bound to the frozen subject."""
     if layer != "body" or managed is not None:
         return ""
     from ouroboros.review import diff_pulse
 
     own = frozen is not None and getattr(frozen, "checkout", "") and not frozen.is_system_index
-    return diff_pulse(Path(review_root), staged=True, subject_parent=frozen.parent_sha if own else "")
+    pulse = diff_pulse(Path(review_root), staged=True, subject_parent=frozen.parent_sha if own else "")
+    if pulse and getattr(frozen, "is_system_index", False) and not frozen.checkout:
+        return ("Live checkout size measurement (context only): this section reads the index and HEAD, "
+                "which may differ from the pinned review subject or change during measurement.\n\n" + pulse)
+    return pulse
 
 
 def intent_material() -> list:

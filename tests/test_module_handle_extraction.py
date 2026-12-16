@@ -99,10 +99,10 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     # tree did not bear it out, so the three invariants below were not running on
     # them. Sets are the tool-derived exact read sets on these bytes.
     "supervisor/queue_snapshot.py": ("supervisor/queue.py", "_queue", frozenset({
-        "BUDGET_ROOT_FENCES", "DRIVE_ROOT", "PENDING", "PRIOR_DIRECT_ROOTS",
+        "BUDGET_ROOT_FENCES", "DRIVE_ROOT", "INITIALIZED", "PENDING", "PRIOR_DIRECT_ROOTS",
         "QUEUE_PUBLICATION", "QUEUE_SEQ_COUNTER_REF", "QUEUE_SNAPSHOT_PATH", "RUNNING", "_queue_lock",
         "append_jsonl", "enqueue_task", "parse_iso_to_ts",
-        "persist_queue_snapshot", "restore_invalid_depth_admission", "sort_pending",
+        "restore_invalid_depth_admission", "sort_pending",
     })),
     # L5 (server-saturation sprint): publication left the restore leaf for its own owner; the
     # capture reads the live maps and the publication record through the same handle.
@@ -133,14 +133,14 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "utc_now_iso",
         # A disabled pool's frozen membership.
         "_WORKER_POOL_DISABLED_REASON",
-        # A moved work's placement readmission validates its new room folder at launch.
-        "REPO_DIR",
     })),
     # WP7 (pool-capacity): the assignment pass and its one predicate's store stage left worker_assignment.
     "supervisor/dispatch_choice.py": ("supervisor/workers.py", "_pool", frozenset({
         "DRIVE_ROOT", "PENDING", "_cancel_unauthorized_evolution", "_evolution_assignment_error",
         "_normalize_pending_task_depth", "_terminalize_invalid_pending_depth", "direct_chat_turn",
         "repo_writer_task_allowed",
+        # A moved work's new folder is checked while screening, before the launch claim.
+        "REPO_DIR",
     })),
     "supervisor/worker_health.py": ("supervisor/workers.py", "_pool", frozenset({
         # Runtime707: health hands off recovery; the reaper owns the respawn.
@@ -219,9 +219,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     "ouroboros/tools/git_vcs_ops.py": ("ouroboros/tools/git.py", "_git", frozenset({
         "_acquire_git_lock", "_authorized_managed_update_resolver",
         "_current_runtime_mode", "_release_git_lock", "_run_git_network_cmd",
-        "binding_targets_system_repo",
-        "is_protected_runtime_path", "normalize_repo_path", "protected_paths_in",
-        "run_cmd",
+        "binding_targets_system_repo", "protected_paths_in", "run_cmd",
     })),
     "supervisor/git_ops_remotes.py": ("supervisor/git_ops.py", "_go", frozenset({
         "BRANCH_DEV", "REPO_DIR", "_configure_credential_helper",
@@ -257,7 +255,8 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     "supervisor/git_ops_updates.py": ("supervisor/git_ops.py", "_go", frozenset({
         "BRANCH_DEV", "FETCH_TIMEOUT_RC", "MANAGED_REPO_META_NAME", "OFFICIAL_UPDATE_REMOTE_URL", "UPDATE_INTENT_MARKER_NAME",
         "_collect_repo_sync_state",
-        "_compute_ref_ahead_count", "_create_rescue_snapshot",
+        "_compute_ref_ahead_count", "_create_rescue_snapshot", "_run_git_process_bounded", "host_git_env",
+        "_ensure_git_identity", "_ensure_repo_gitignore", "BRANCH_STABLE", "rescue_git_capture",
         "_has_remote", "_list_remotes", "_managed_remote_name",
         "_managed_update_target", "_read_managed_repo_meta",
         "_rescue_untracked_incomplete", "_resolve_managed_update_target", "_update_source",
@@ -276,12 +275,9 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     # control_subagent_spec/control_task_results leaves carry no handle reads
     # and stay off this table (D08 control-leaf precedent).
     "ouroboros/delegate_custody_reconcile.py": ("ouroboros/delegate_custody.py", "_custody", frozenset({
-        "CANCEL_CONFIRMED", "RECONCILED", "RunCustody", "START_FAILED", "_reconcile_one", "admitted_store_id",
-        "cancel_and_verify", "close_absent_run", "daemon_says_absent", "emit",
-        "is_terminal", "names_another_run", "output_disposition", "pending_invocations",
-        "record_containment_fault", "record_settled_unread",
-        "retire_settled_registrations", "review_owned_source",
-        "settle_run", "summary_of",
+        "CANCEL_REJECTED_RUN_STILL_LIVE", "RECONCILED", "RunCustody", "START_FAILED", "_reconcile_one",
+        "admitted_store_id", "emit", "output_disposition", "pending_invocations", "record_settled_unread",
+        "retire_settled_registrations", "review_owned_source", "settle_run",
     })),
     "ouroboros/tools/delegate_payload_patch.py": ("ouroboros/tools/delegate_integration.py", "_di", frozenset({
         "_rebind_payload_reference", "_resolved", "payload_content_hash",
@@ -361,7 +357,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         '_forced_fallback_result', '_forced_orphan_note', '_handle_text_response',
         '_latch_final_answer_marker', '_load_direct_child_results',
         '_maybe_early_finalize', '_maybe_inject_finalization_nudges',
-        '_merge_finalization_trace', '_no_tool_final_answer', '_project_child_result_dispositions',
+        '_no_tool_final_answer', '_project_child_result_dispositions',
         '_resolve_delivery_control',
         # The fold: the result review is its own tool, so the leaf reads no acceptance
         # decision, binding or review mode; the seal's owner follow-up names its new home.
@@ -435,7 +431,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_truncate_review_artifact", "_utc_now", "load_state", "update_state",
     })),
     "ouroboros/review_state_model.py": ("ouroboros/review_state.py", "_rs", frozenset({
-        "_DEFAULT_TOOL_NAME", "_LEGACY_CURRENT_REPO_KEY", "_MAX_ATTEMPT_HISTORY",
+        "_DEFAULT_TOOL_NAME", "_MAX_ATTEMPT_HISTORY",
         "_attempt_has_active_review_custody", "_attempt_history_evictable",
         "_attempt_identity_tuple", "_attempt_review_roster_rows",
         "_dedupe_strings", "_filter_lifecycle_records", "_filter_repo_scope",

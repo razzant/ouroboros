@@ -15,9 +15,11 @@ from ouroboros.llm_routing import resolve_target
 from tests._kimi_code_fixtures import (BODY, KEY, MODEL, NAME, PLAIN, REAL_SAFETY_ROUTING, ROUTE, ROW, TOOLS, Stub,
                                        assert_identity, chat, save_document, settings, stub as stub_fixture)
 from tests._safety_fixtures import supervisor as supervisor_fixture
+from tests._native_model_testing import MODEL as SUBSCRIPTION, live_wait as live_wait_fixture, setup as wait_setup
 
 # The shared fixtures, under the names these tests request.
 stub, supervisor = stub_fixture, supervisor_fixture
+setup, live_wait = wait_setup, live_wait_fixture
 
 
 def test_kimi_request_uses_profile_and_echoes_reasoning_on_the_next_tool_round(stub):
@@ -99,6 +101,50 @@ def test_kimi_safety_holds_if_the_shared_structured_hint_retry_also_fails(stub, 
     assert not allowed and 'response_format' in detail
     sent = [payload for request, payload in server.requests if request.method == 'POST']
     assert [payload.get('response_format') for payload in sent] == [{'type': 'json_object'}, None]
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["safety-hint", "caller-format"])
+def test_a_wait_card_rebinds_kimi_to_the_subscription_without_erasing_an_explicit_format(stub, live_wait, monkeypatch, explicit):
+    from ouroboros import config, safety
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    server, _ = stub
+    root, engine, client, waiter, events, decide = live_wait
+    monkeypatch.setattr(config, "SETTINGS_PATH", root / "settings.json")
+    save_document(OUROBOROS_MODEL_SAFETY=ROUTE, OUROBOROS_CONNECTIONS=[ROW])
+    server.error = (429, "You've reached your 5-hour usage limit")
+    engine.results[0]["message"] = {"role": "assistant", "content": '{"status":"SAFE","reason":"Fixture"}'}
+    drain, requests = waiter._drain_controls, []
+
+    def choose_then_read():
+        assert not requests, "the next check should leave the published wait without a second choice"
+        [initial] = list(events.queue)
+        switch = {"decision_id": f"model_wait:task-one:{initial['wait_id']}", "request_id": "switch-checker",
+                  "revision": initial["revision"], "action": "switch", "model": SUBSCRIPTION,
+                  "use_local": False, "credential_profile_id": "account-a"}
+        response = decide(switch)
+        assert response.status_code == 202 and not json.loads(response.body)["applied"]
+        requests.append(switch)
+        drain()
+
+    monkeypatch.setattr(waiter, "_drain_controls", choose_then_read)
+    if explicit:
+        with pytest.raises(ClaudexorModelError) as rejected:
+            client.chat([{"role": "user", "content": "JSON fixture"}], model=ROUTE, model_role="safety",
+                        response_format={"type": "json_object"})
+        assert rejected.value.code == "unsupported_parameter" and not engine.uploads and not engine.creates
+    else:
+        message, _ = safety._safety_model_call(client=client, ctx=None, tool_name="fixture_tool", light_model=ROUTE,
+            use_local=False, call_type="safety", user_prompt="JSON fixture", on_usage=lambda _: None,
+            wait_for_resources=True)
+        assert json.loads(message["content"])["status"] == "SAFE"
+        [(payload, _)] = engine.uploads
+        assert len(engine.creates) == 1 and "responseFormat" not in payload["options"]
+    [payload] = [body for request, body in server.requests if request.method == "POST"]
+    assert payload["response_format"] == {"type": "json_object"}
+    [initial, resolved] = list(events.queue)
+    assert initial["state"] == "waiting"
+    assert resolved["resolution"] == "model_switched" and resolved["applied_request_id"] == "switch-checker"
 
 
 @pytest.mark.parametrize('asked, sent', [('none', 'low'), ('minimal', 'low'), ('low', 'low'), ('medium', 'high'),
@@ -344,9 +390,11 @@ def test_test_reports_three_distinct_429s_without_retry(stub, answer, message):
     (429, "You've reached your concurrent request limit", 'provider_transient', True),
     (429, 'An unknown limit', 'provider_transient', True),
 ])
-def test_provider_refusals(stub, status, message, kind, retry):
+def test_provider_refusals(stub, tmp_path, status, message, kind, retry):
+    from ouroboros.failure_classification import confirmed_api_key_refusal
     from ouroboros.loop_llm_call import classify_llm_exception
     from ouroboros.model_wait import model_wait_reason
+    from ouroboros.route_health import API_KEY_AUTH, API_KEY_BILLING, active_connection_refusal
 
     server, _ = stub
     server.error = (status, message)
@@ -354,6 +402,16 @@ def test_provider_refusals(stub, status, message, kind, retry):
         chat()
     fact = classify_llm_exception(error.value)
     assert (fact.kind, fact.retry_same_request, fact.status_code) == (kind, retry, status)
+    expected = API_KEY_AUTH if status == 401 else API_KEY_BILLING if kind == 'quota_exhausted' else ''
+    assert confirmed_api_key_refusal(error.value, model=ROUTE, use_local=False) == expected
+    if status == 429:
+        revision = error.value.physical_attempt_capture.connection_revision
+        assert revision
+        episode = active_connection_refusal(tmp_path, 'openai-compatible', NAME, current_revision=revision)
+        if expected:
+            assert (episode['status_code'], episode['code'], episode['words']) == (429, 'quota_exhausted', message)
+        else:
+            assert episode is None
     if kind == 'subscription_window_exhausted':
         assert model_wait_reason(error.value) == 'quota'
     if status == 401:
@@ -381,9 +439,10 @@ def test_only_a_transient_membership_check_keeps_the_retry_after_it_was_sent(stu
 
 
 @pytest.mark.parametrize('window_exhausted', [False, True])
-def test_direct_main_only_parks_on_a_settled_membership_window(stub, tmp_path, monkeypatch, window_exhausted):
+def test_direct_main_only_parks_on_a_settled_membership_window(stub, tmp_path, window_exhausted):
     import openai
-    from ouroboros.model_wait import ModelWaitInterrupted, TaskModelWait, task_model_wait_scope
+    from queue import Queue
+    from ouroboros.model_wait import ModelWaitInterrupted, task_model_wait_scope
     from ouroboros.task_carrier import owner_wait_surface
     from ouroboros.task_results import write_task_result
 
@@ -392,49 +451,53 @@ def test_direct_main_only_parks_on_a_settled_membership_window(stub, tmp_path, m
     task = {'id': 'kimi-fixture', 'type': 'task', 'chat_id': 1}
     write_task_result(tmp_path, task['id'], 'running', chat_id=1, root_task_id=task['id'])
     assert owner_wait_surface(task)
-    publications = []
-    monkeypatch.setattr(TaskModelWait, '_publish', lambda _self, row, **_kw: publications.append(dict(row)))
-    with task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=None, worker_slot_held=True,
-                               owner_control=lambda: 'owner_stop' if publications else None):
+    publications = Queue()
+    with task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=publications, worker_slot_held=True,
+                               owner_control=lambda: None if publications.empty() else 'owner_stop') as owner:
         with pytest.raises(ModelWaitInterrupted if window_exhausted else openai.RateLimitError):
             chat(model_role='main')
+        waits = owner.read_rows()
     assert len(server.requests) == 1
     if window_exhausted:
-        waiting, resolved = publications
+        waiting, resolved = list(publications.queue)
         assert (waiting['state'], waiting['model'], waiting['reason']) == ('waiting', ROUTE, 'quota')
         assert waiting['refusal_code'] == 'subscription_window_exhausted'  # the received, settled window refusal
         assert waiting['connection_profile'] == PROFILE and 'connection_reason' not in waiting
         assert waiting['reset_at'] == '' and waiting['auto_continue'] is False
         assert resolved['state'] == 'resolved' and resolved['resolution'] == 'owner_stop'
+        assert waits[waiting['wait_id']]['revision'] == resolved['revision'] > waiting['revision']
     else:
-        assert not publications
+        assert publications.empty() and not waits
 
 
 @pytest.mark.parametrize('model', [ROUTE, f'{ROUTE} (local)'], ids=['route', 'legacy-label-on-network'])
 @pytest.mark.parametrize('cause', ['missing', 'unconfirmed-window'])
-def test_a_membership_wait_card_names_its_profile_and_only_a_received_window(stub, tmp_path, monkeypatch, cause, model):
+def test_a_membership_wait_card_names_its_profile_and_only_a_received_window(stub, tmp_path, cause, model):
     """A Kimi Code wait card carries its row's profile. Its usage-window code (``refusal_code``) needs a received,
-    settled 429 (``model_wait._confirmed_resource_refusal``): an unavailable key, or the window's words with no
+    settled 429 (``failure_classification.confirmed_subscription_refusal``): an unavailable key, or the window's words with no
     response behind them, never shows it."""
     from threading import Event
+    from queue import Queue
 
     from ouroboros.llm_attempt import ConnectionUnavailable
     from ouroboros.model_wait import ModelWaitInterrupted, TaskModelWait
+    from ouroboros.task_results import write_task_result
 
     error = ConnectionUnavailable(f'openai-compatible@{NAME}', 'missing')
     if cause == 'unconfirmed-window':
         error = RuntimeError('fixture: no response was received')
         error.kimi_code_refusal = ('subscription_window_exhausted', 'Kimi Code', "You've reached your 5-hour usage limit")
-    waiter = TaskModelWait(task={'id': 'fixture'}, drive_root=tmp_path, event_queue=None, worker_slot_held=False)
-    published = []
-    monkeypatch.setattr(waiter, '_publish', lambda row, **_: published.append(dict(row)))
+    published = Queue()
+    write_task_result(tmp_path, 'fixture', 'running')
+    waiter = TaskModelWait(task={'id': 'fixture'}, drive_root=tmp_path, event_queue=published, worker_slot_held=False)
     cancel = Event()
     cancel.set()
     with pytest.raises(ModelWaitInterrupted):
         waiter.wait(None, error, {'model': model, 'model_role': 'main', 'use_local': False}, caller_cancel=cancel)
-    row = published[0]
+    row, resolved = list(published.queue)
     assert row['connection_profile'] == PROFILE and not {'refusal_code', 'connection_reason'} & row.keys()
     assert row['reason'] == ('connection_unavailable' if cause == 'missing' else 'quota')
+    assert resolved['resolution'] == 'caller_cancelled' and resolved['wait_id'] == row['wait_id']
 
 
 @pytest.mark.parametrize('sentence, units, bound, tokens', [

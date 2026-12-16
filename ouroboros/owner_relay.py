@@ -6,7 +6,7 @@ Return addresses are retained by the recipient independently of the teller.
 How a member comes to hold my human's rows lives here too: the host's carriage of a
 work's rows down its tree at receipt (``carry_at_receipt``) and each drain's catch-up
 (``carry_to_members``), its birth set from its record and room (``task_words_text``, files
-staged by ``stage_birth_files``), and the identity read of a text already sent
+staged by ``chat_uploads``), and the identity read of a text already sent
 (``words_unseen_in`` for a review's brief; an ordinary
 helper's typed first-input anchor for in-process carriage), which lets the host render a row once without guessing.
 """
@@ -20,7 +20,10 @@ from typing import Any
 
 from ouroboros import owner_held_state
 from ouroboros.chat_chain import _FULL_DIGEST, _row_chat_id, format_address
-from ouroboros.chat_uploads import row_attachments, upload_specs
+from ouroboros.chat_uploads import NOT_GIVEN as NOT_GIVEN
+from ouroboros.chat_uploads import (
+    retained_attachments_note, row_attachments, selected_birth_files, stage_birth_files, stage_quoted,
+)
 from ouroboros.context_budget import OWNER_WORDS_KIND
 from ouroboros.owner_held_state import flush_held_state as flush_held_state
 from ouroboros.owner_held_state import held_copy as _held_copy
@@ -31,6 +34,7 @@ from ouroboros.owner_held_state import takes_source as takes_source
 from ouroboros.owner_held_state import uncarried as _uncarried
 from ouroboros.safety_evidence import CLOSED_STAMP, UNKINDED_STAMP
 
+log = logging.getLogger(__name__)
 KIND_RELAY = "relay_entry"
 # A carried row's ``went_to`` when no work was delivered it: a head of the room routed it. A typed marker, never a
 # task id (an id carries no colon) and never the empty value that means ``reached this work``.
@@ -134,9 +138,6 @@ def _own_staged_files(ctx, root) -> dict:
         return {}
     return {(row["sha256"], row.get("size")): row["abs_path"] for row in rows
             if row.get("status") == "staged" and row.get("abs_path") and row.get("sha256")}
-
-
-NOT_GIVEN = "not given to this work"
 
 
 def mark_context_files(carried, own, reached=()) -> None:
@@ -548,7 +549,7 @@ def with_reply_source(row: dict, root=None, *, again: bool = False, whole: bool 
 
 
 def _quote_body(row: dict, line: str, living: dict | None = None, root=None, *, once: bool = False,
-                cited: bool | str = False) -> str:
+                cited: bool | str = False, attachment_note: str = "") -> str:
     """The quoted row under its line: its words whole (a press without words: the host's record of the act) and the
     fields a form was submitted with, by name; then the message it replies to, the card it answers and the files it
     carries, each as a host frame beside my human's words. ``once`` (a helper's live frame): where the words above are
@@ -596,7 +597,9 @@ def _quote_body(row: dict, line: str, living: dict | None = None, root=None, *, 
         from ouroboros.owner_quiz import recorded_answer_frame
         above = once and bool(text.strip()) and str(answered.get("comment") or "") == text  # the words stand above, whole
         body += "\n[Host question frame]\n" + recorded_answer_frame(answered, asker=str(asker or ""), words_above=above)
-    if row.get("attachments"):
+    if attachment_note:
+        body += "\n" + attachment_note
+    elif row.get("attachments"):
         body += "\n[Host-retained attachments]\n" + json.dumps(row["attachments"], ensure_ascii=False)
     return body
 
@@ -660,8 +663,8 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
     as any row that reached this work (``owner_mailbox.member_carriage``). A ``host_carried`` entry takes the carried
     mode (``inject_carried``). Returns the addresses of carried rows shown under ``reached this work``; ``[]`` otherwise."""
     from ouroboros import loop, reply_source
-    from ouroboros.answer_facts import card_reference_view, mark_press_arrival, row_source
-    from ouroboros.owner_words import OWNER_PRESS, answered_card_reply, answered_card_source, owner_place_accounts, reply_target
+    from ouroboros.answer_facts import card_input, card_reference_view, carried_form_reading, mark_press_arrival, row_source
+    from ouroboros.owner_words import OWNER_PRESS, accepted_work_card, answered_card_reply, answered_card_source, owner_place_accounts, reply_target
     from ouroboros.safety_evidence import verified_chat_mail_kind
     from ouroboros.tool_access import canonical_data_root
 
@@ -688,16 +691,15 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
             continue
         retain_owner_message(ctx, row, accounts=accounts, source_root=source_root)
         address = owner_row_address(row)
-        # An answer replies to its card (a quiz row's own, or a late answer's snapshot), else to its chat target. A
-        # rebuilt answer reads as the host reads it, its card a reference by address (``card_reference_view``).
-        from ouroboros.answer_facts import card_input, carried_form_reading
+        # Keep a submission's own card first, then a rebuilt card reference, a chat target or the accepted work preview.
         living = card_input(row, source_root)
         reading = living or carried_form_reading(row)
         answered, asker = answered_card_source(row, source_root)
         carried_answer = row.get("corpus_answer") or {}  # a rebuilt quote's card, rejoined by its address
-        target = (living.get("reply_to") or answered_card_reply(answered, asker)
-                  or card_reference_view(row.get("_owner_corpus_card") or carried_answer.get("reply_to") or {}))
-        replied = target or row.get("_owner_reply_target") or reply_target(source_root, row.get("reply_to")) or None
+        replied = (living.get("reply_to") or answered_card_reply(answered, asker)
+                   or card_reference_view(row.get("_owner_corpus_card") or carried_answer.get("reply_to") or {})
+                   or row.get("_owner_reply_target") or reply_target(source_root, row.get("reply_to"))
+                   or accepted_work_card(row.get("reply_to")) or None)
         source = reading.get("source") or row_source(row, "owner_mailbox", source_root)
         teller = entry.get("source_task_id")
         author = reading.get("source_task_id") or asker or carried_answer.get("source_task_id")
@@ -752,18 +754,16 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
 
 
 def first_request_stamps(messages: list) -> dict:
-    """``{reference: source}`` of the owner-words stamps in a member's first request: everything before its first
-    assistant turn, read as it was sent (``stamped_sources``). ``{}`` when it holds no stamp or cannot
-    be read: every row is then new (a duplicate is the cheaper error than a loss)."""
-    stamps: dict = {}
-    for message in messages if isinstance(messages, list) else []:
+    """Owner-word references and sources before the first assistant turn. Missing stamps attest no delivery."""
+    stamps = {}
+    for message in messages if isinstance(messages, list) else ():
         if not isinstance(message, dict) or message.get("role") == "assistant":
             break
         content = message.get("content")
         blocks = [content] if isinstance(content, str) else content if isinstance(content, list) else []
         for block in blocks:
-            stamps.update(stamped_sources(block if isinstance(block, str) else (block or {}).get("text")
-                                          if isinstance(block, (str, dict)) else ""))
+            if isinstance(block, (str, dict)):
+                stamps.update(stamped_sources(block.get("text") if isinstance(block, dict) else block))
     return stamps
 
 
@@ -837,33 +837,44 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
     proved in the ordinary helper's first usable input renders no words, only the host fact when a context row
     is now addressed to this work. Until that input is pinned its view is not known: a draft may be rebuilt before
     it is sent, so the quote is delivered as a row of the transcript, which no rebuilding of the view replaces (a
-    repeat beside the view's own copy is the cheaper error than a loss). Files are staged either way (by saved
-    hash, idempotent). Returns the addresses shown under ``reached this work``."""
+    repeat beside the view's own copy is the cheaper error than a loss). The schedule alone decides which physical
+    rows are subject to the copy choice. Later addressed files stage by saved hash. Returns addressed rows."""
     from ouroboros import context_input_selection, loop, reply_source
     from ouroboros.answer_facts import card_input, mark_press_arrival, row_source
+    from ouroboros.delegate_documents import task_contract
     from ouroboros.owner_mailbox import passive_facts, passive_mail
     from ouroboros.owner_words import OWNER_PRESS, _chat_ref, task_governing_words
+    from ouroboros.tool_access import canonical_data_root
 
     fact_of = entry["host_carried"]
     went = str(fact_of.get("went_to") or "")
     earlier_ref = str(fact_of.get("earlier_ref") or "")
     held = held_owner_messages(ctx) if ctx is not None else {}
     enrich = fact_of.get("enrich")
-    birth = _field_rows(task_governing_words(getattr(ctx, "task_metadata", None))[0]) if enrich else {}
-    helper = ((getattr(ctx, "task_metadata", None) or {}).get("delegation_role") == "subagent"
-              and getattr(ctx, "_configured_subagent_route_kind", "") != "agent_session")
+    metadata = getattr(ctx, "task_metadata", None) or {}
+    birth = _field_rows(task_governing_words(metadata)[0]) if enrich else {}
+    session = getattr(ctx, "_configured_subagent_route_kind", "") == "agent_session"
+    helper = metadata.get("delegation_role") == "subagent" and not session
     state = getattr(ctx, "_historical_author_inputs", None) or {}
     first = next(iter(state.get("anchors") or ()), {}) if state.get("task_id") == getattr(ctx, "task_id", None) else {}
     recovering = getattr(ctx, "_restore_accepted_owner_mail", False)
     restored = getattr(ctx, "_restored_owner_inputs", None)
+    contract = task_contract(ctx)
+    limited_attachments = "inherited_attachment_paths" in contract
+    upper = metadata.get(owner_held_state.ATTACHMENT_SELECTION_UPPER)
+    attachment_root = canonical_data_root(ctx) if limited_attachments and getattr(ctx, "drive_root", None) else None
+    seen_rows = {}
     if helper:
         # A saved pin retains the first accepted view; neither the current system message nor a draft not yet
         # sent can stand for it.
         seen_rows = first.get("helper_owner_rows") if first.get("position") == "first" and first.get("source_ref") and (
             first.get("status") == "captured" and first.get("physical_source_status") == "observed_projection") else None
         seen_rows = seen_rows if isinstance(seen_rows, dict) else {}
+    elif session and limited_attachments:
+        if not recovering:
+            seen_rows = context_input_selection.helper_owner_rows_in_system(ctx, messages)
     elif not recovering:
-        stamps = first_request_stamps(messages)  # the other host carriage surfaces keep their own policy
+        stamps = first_request_stamps(messages)
     addressed, addressed_here = [], owner_held_state.is_addressed(fact_of)
     for row, quote in _quotes_by_row(entry):
         source = quote.get("source") if isinstance(quote.get("source"), dict) else {}
@@ -897,10 +908,10 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
         in_transcript = restored is not None and digest in restored
         if in_transcript:
             seen, from_context = True, not restored[digest]
-        elif helper:
+        elif helper or (session and limited_attachments):
             standing = (context_input_selection.helper_owner_rows_in_system(ctx, messages) if retold else seen_rows).get(digest)
             seen, from_context = standing in ("context", "tree"), standing == "context"
-        elif recovering:  # no text-shaped evidence of an already injected owner row at a recovered position
+        elif recovering:
             seen, from_context = False, False
         else:
             refs = {address, _chat_ref(row) if row.get("client_message_id") else "", earlier_ref}
@@ -908,19 +919,28 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
             seen, from_context = bool(sources), any(part.startswith("room_message") for part in sources)
         cited = (addressed_here and (not seen or from_context)  # the row its Reply answers, before its words or fact
                  and reply_source.append_carried_reply(messages, ctx, row, entry))
+        source_root = row.get("_owner_source_root") or entry.get("relay_canonical_root") or attachment_root or getattr(ctx, "drive_root", None)
+        copy_files = not passive_mail(entry) and (
+            not limited_attachments or addressed_here and attachment_root is not None and row_attachments(row, source_root)
+            and Path(source_root).resolve() == attachment_root
+            and owner_held_state.attachment_source_after_cut(attachment_root, owner_row_identity(row), upper, digest=digest))
         if not seen:
-            source_root = row.get("_owner_source_root") or entry.get("relay_canonical_root") or getattr(ctx, "drive_root", None)
             living = card_input(row, source_root)
             kind = living.get("source") or row_source(row, "")
             line = carried_quote_line(quote, address=address, fact=fact_of, input_source=kind)
             read, bounded = (row, True) if cited else reply_source.carried_passage(ctx, row, source_root)
-            body = _quote_body(read, line, living, source_root, once=helper, cited=bounded)
-            loop._append_or_merge_user_message(messages, body if passive_mail(entry) else quote_content(ctx, entry, row, body),
+            note = ""
+            if limited_attachments and addressed_here and not copy_files and (files := row_attachments(row, source_root)):
+                # Give the same receipt as the birth view without annotating the held source row.
+                selected_birth_files(ctx.drive_root, ctx.task_id, [{"attachments": files}], contract, late_rows=set())
+                note = retained_attachments_note(files)
+            body = _quote_body(read, line, living, source_root, once=helper, cited=bounded, attachment_note=note)
+            loop._append_or_merge_user_message(messages, quote_content(ctx, entry, row, body) if copy_files else body,
                                                slot=ctx, kind=OWNER_WORDS_KIND)
             owner_held_state.stamp_input(ctx, messages[-1], row, addressed=addressed_here, source=cited)
             if kind == OWNER_PRESS:
                 mark_press_arrival(ctx, messages[-1])
-        elif ctx is not None and not passive_mail(entry) and row_attachments(row, row.get("_owner_source_root") or entry.get("relay_canonical_root")):
+        elif ctx is not None and copy_files and row_attachments(row, source_root):
             stage_quoted(ctx, entry, row)  # its words stand in the first request; its bytes are on this drive
         if seen and (not addressed_here or not from_context):
             continue  # shown at birth under the standing it has now: nothing more
@@ -936,23 +956,13 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
     return addressed
 
 
-def stage_quoted(ctx, entry, row) -> list:
-    """Stage a quoted row's files on the recipient's drive from their saved uploads, by their saved hashes
-    (idempotent: a copy already there is kept); the manifest rows, staged or rejected under their names. The
-    uploads are read from the root the row was read from (``_owner_source_root``), else the entry's root."""
-    from ouroboros.artifacts import stage_task_attachments
-    from ouroboros.tool_access import canonical_data_root
-    root = row.get("_owner_source_root") or entry.get("relay_canonical_root") or canonical_data_root(ctx)
-    return stage_task_attachments(ctx.drive_root, ctx.task_id, upload_specs(row, root))
-
-
 def task_words_text(drive_root: Any, task: dict, *, audience: str = "child", indent: str = "",
                     stage: bool = False, marks: Any = None, source_metadata: dict | None = None,
                     rendered: list | None = None) -> str:
     """A task's set rendered from its record at its start (a helper's birth), ``owner_words``'s set in its rendering:
     the field it was scheduled with and the rows its record holds, then the live rows of its room, read once here;
-    without ``drive_root`` the record alone. ``stage`` (a birth): the files the rows carry are staged on the task's
-    own drive and named by path.
+    without ``drive_root`` the record alone. ``stage`` (a birth): eligible files are staged on the task's
+    own drive and named by path, subject to the scheduled attachment copy choice.
     ``marks``: the acting marks the caller's capture holds, so the marked rows are cut from them (``_live_words``).
     ``rendered`` receives the rows this rendering printed, as ``project_rows`` takes them: a brief of the same request
     points at a body one of them prints (``main_context_authority.project_main_task_authority``); never stored."""
@@ -992,9 +1002,23 @@ def task_words_text(drive_root: Any, task: dict, *, audience: str = "child", ind
             for row in rows:
                 if row.get("row_sha256"):
                     row["_capture_row_sha256"] = row["row_sha256"]
+        contract = _mapping(record.get("task_contract")) or _mapping(meta.get("task_contract"))
+        selection = stage and "inherited_attachment_paths" in contract
+        upper_field = owner_held_state.ATTACHMENT_SELECTION_UPPER
+        upper = record.get(upper_field, meta.get(upper_field))
+        # Check standing before deduplication: the first carrier may be passive even for a row read in this room.
+        late_rows = {digest for row in rows if (digest := row.get("row_sha256")) and row.get("attachments")
+                     and not row["carrier"].startswith("went to ") and owner_held_state.attachment_source_after_cut(
+                         drive_root, row.get("address") or _words_identity(row), upper, digest=digest)
+                     } if selection else set()
         rows = _deduped(rows, addressed=addressed)
         if stage and task_id:
-            stage_birth_files(drive_root, record, task_id, rows)
+            from supervisor.queue_timeouts import _task_drive_for_task
+
+            drive = (record.get("child_drive_root") or record.get("drive_root") or meta.get("child_drive_root")
+                     or _task_drive_for_task(dict(record), task_id, canonical=drive_root))
+            fresh = selected_birth_files(drive, task_id, rows, contract, late_rows=late_rows) if selection else rows
+            stage_birth_files(drive_root, drive, task_id, fresh)
     compressed = audience == "child" and (record.get(WORK_ORDER_PROJECTION) is True or meta.get(WORK_ORDER_PROJECTION) is True)
     rows = with_card_facts(rows, drive_root) if compressed else rows  # an answered card closes with what its answer's frame gives
     shown = project_rows(rows) if compressed else rows
@@ -1016,38 +1040,6 @@ def task_words_text(drive_root: Any, task: dict, *, audience: str = "child", ind
                 "source", "schedule_id", "field", "supplier", "supplier_task_id", "supplied_at") if key in item} for item in items])
     schedule = render_schedule_text(items, audience=audience, indent=indent)
     return "\n\n".join(part for part in (words, schedule) if part)
-
-
-def stage_birth_files(drive_root: Any, record: dict, task_id: str, rows: list[dict[str, Any]]) -> None:
-    """At a helper's birth the files its set's rows carry are staged on its own drive from their saved uploads
-    (``stage_quoted``, as a relay stages at a drain: by saved hash, idempotent), and each file's line
-    names the staged path it opens, or the host's reason it could not be staged; a declared helper and a
-    grandchild stage the same way. A row that reaches the helper only as its root's carried context keeps its files
-    named and uncopied, as in its root (``mark_context_files``); one that is also a held, room, Project origin or
-    marked row here is copied as that row (``task_words_text``). A failed staging leaves the file named. Never raises."""
-    from types import SimpleNamespace
-
-    from ouroboros.owner_words import _mapping
-    from supervisor.queue_timeouts import _task_drive_for_task
-
-    meta = _mapping(record.get("metadata"))
-    # The record's drive fields, else the drive the mailbox writer resolves for the same task (``carry_to_members``).
-    drive = str(record.get("child_drive_root") or record.get("drive_root") or meta.get("child_drive_root") or "") or (
-        _task_drive_for_task(dict(record), task_id, canonical=drive_root) if drive_root is not None else "")
-    ctx = SimpleNamespace(drive_root=Path(drive) if drive else drive_root, task_id=task_id)
-    for row in rows:
-        if not row.get("attachments") or any(str(ref.get("staged") or "").startswith(NOT_GIVEN) for ref in row["attachments"]):
-            continue
-        try:
-            manifest = stage_quoted(ctx, {"relay_canonical_root": str(drive_root)}, row)
-        except Exception as exc:  # the file stays named; the birth block is never refused over a copy
-            logging.getLogger(__name__).warning("owner words: files of a row not staged at the birth of %s (%s: %s)",
-                                                task_id, type(exc).__name__, exc)
-            continue
-        for ref, item in zip(row["attachments"], manifest if isinstance(manifest, list) else []):
-            item = _mapping(item)
-            ref["staged"] = (f"read_file(root='artifact_store', path='{item.get('relpath')}')"
-                             if item.get("status") == "staged" else f"not staged: {item.get('reason') or 'unknown'}")
 
 
 def quote_content(ctx, entry, row, body):
@@ -1213,15 +1205,15 @@ def _words_identity(row: dict) -> Any:
 
 def _member_identity(row: dict) -> tuple[str, str]:
     """An exact physical identity, or a legacy by-value row (never a physical row's alias). A writer's kind shown beside
-    a row (``mail_kind``), an input's shared body (``COPY_EVENT``) and what it keeps of the message it answers (``REPLY_FACTS``)
+    a row (``mail_kind``), an input's shared body (``COPY_EVENT``) and its reply facts, including ``WORK_CARD_REPLY``,
     are no part of it: a field written before rows carried one keeps its identity's bytes."""
-    from ouroboros.delegated_owner_projection import COPY_EVENT, COPY_WORDS, REPLY_FACTS
+    from ouroboros.delegated_owner_projection import COPY_EVENT, COPY_WORDS, REPLY_FACTS, WORK_CARD_REPLY
     from ouroboros.project_dialogue import _text_sha256
 
     digest = row.get("row_sha256")
     if isinstance(digest, str) and _FULL_DIGEST.fullmatch(digest):
         return "row_sha256", digest
-    by_value = {key: value for key, value in row.items() if key not in ("mail_kind", COPY_EVENT, COPY_WORDS, *REPLY_FACTS)}
+    by_value = {key: value for key, value in row.items() if key not in ("mail_kind", COPY_EVENT, COPY_WORDS, *REPLY_FACTS, WORK_CARD_REPLY)}
     return "governing_word", _text_sha256(json.dumps(by_value, sort_keys=True, ensure_ascii=False))
 
 
@@ -1265,7 +1257,7 @@ def _pristine_form(ctx, row: dict, targets: dict | None = None) -> tuple:
     message the row replies to (``REPLY_ADDRESS``) rides beside it too, by that address with its body where this set
     holds one: what it answers, never part of its address nor any authority."""
     from ouroboros.answer_facts import card_reference
-    from ouroboros.delegated_owner_projection import REPLY_ADDRESS
+    from ouroboros.delegated_owner_projection import REPLY_ADDRESS, WORK_CARD_REPLY
     from ouroboros.owner_words import _carried_selection, _reply_body_key
 
     ref, client = str(row.get("ref") or ""), ""
@@ -1281,6 +1273,8 @@ def _pristine_form(ctx, row: dict, targets: dict | None = None) -> tuple:
     if selection := _carried_selection(citation := row.get("reply_citation"), targets or {}, attachments=True):
         pristine["reply_to"] = {**selection, "author_label": selection["author"],
                                 **({"role": citation["role"]} if citation.get("role") else {})}
+    elif (card := row.get(WORK_CARD_REPLY)) and "answer_input" not in row:
+        pristine["_owner_reply_target"] = card  # the accepted reference is not a byte of the rebuilt owner row
     elif (whole := row.get(REPLY_ADDRESS)) and "answer_input" not in row:
         body = (targets or {}).get(_reply_body_key(whole)) or {}
         pristine["_owner_reply_target"] = {"address": whole, **{key: copy.deepcopy(body[key]) for key in (
@@ -1308,7 +1302,7 @@ def _pristine_form(ctx, row: dict, targets: dict | None = None) -> tuple:
 
 def _rows_to_carry(ctx, root) -> list:
     """``(identities, address, quote, went_to, earlier ref, passive fact)`` of tree and held context rows, excluding
-    targets alone and another work's passive context. Carriage comes from ``member_carriage``; quotes use the held
+    targets alone and context kept by the root alone. Carriage comes from ``member_carriage``; quotes use the held
     row without carriage or its recorded form. Identities are physical digests, else current and earlier addresses/refs.
     Copy events name shared words (``started_words``); rebuilt whole-Reply proofs stay outside the raw owner row."""
     from ouroboros.delegated_owner_projection import AUTHORED_SOURCE, copy_facts
@@ -1324,7 +1318,7 @@ def _rows_to_carry(ctx, root) -> list:
             canonical = _carrier_ref(value, canonical=key)
             if (carriage := member_carriage(fact)) is None:
                 passive.update({canonical, key, ("row_sha256", owner_row_identity(value)["row_sha256"])})
-                continue  # a watching root cannot turn another work's context into its own tree's mail
+                continue  # an observer's root-only copy does not become its tree's mail
             source, quiet = (str(key), _uncarried(value), carriage[0]), carriage[1]
             birth_ref = fact.get("birth_ref")
             by_hash[owner_row_identity(value)["row_sha256"]] = (*source, birth_ref, canonical, quiet)
@@ -1336,9 +1330,8 @@ def _rows_to_carry(ctx, root) -> list:
     targets = _reply_bodies(rows)
     earlier, carried = _earlier_refs(ctx), []
     for row in rows:
-        if row["source"] == REPLY_TARGET or row["ref"] in passive or _member_identity(row) in passive:
+        if row["source"] == REPLY_TARGET or row["ref"] in passive or (identity := _member_identity(row)) in passive:
             continue
-        identity = _member_identity(row)
         if identity[0] == "row_sha256":
             source = by_hash.get(identity[1])
             if source is None:
@@ -1420,7 +1413,6 @@ def carry_to_members(ctx, *, delivered: bool) -> None:
     write that fails for one member stops no other; the next drain writes what is missing, exactly once."""
     if ctx is None or not getattr(ctx, "drive_root", None) or not getattr(ctx, "task_id", ""):
         return
-    log = logging.getLogger(__name__)
     metadata = getattr(ctx, "task_metadata", None) or {}
     task_id, helper = str(ctx.task_id), metadata.get("delegation_role") == "subagent"
     memo = getattr(ctx, "_carriage_memo", None)
@@ -1474,7 +1466,7 @@ def carry_at_receipt(drive_root, work_id: str, quotes: list, *, went_to: str = "
     from ouroboros.task_status import FINAL_STATUSES, find_child_tasks
     from supervisor.queue_timeouts import _task_drive_for_task
 
-    log, tree = logging.getLogger(__name__), tree or work_id
+    tree = tree or work_id
     rows = [({address, ("row_sha256", owner_row_identity(quote["owner_row"])["row_sha256"]),
               _chat_ref(quote["owner_row"]) if quote["owner_row"].get("client_message_id") else ""} - {""},
              address, quote, went_to, "", {})
@@ -1574,7 +1566,6 @@ def carry_room_context(drive_root, chat_id: int, client_message_id: str, roots: 
     (``carry_at_receipt``; its drain is the catch-up). A write that fails stops no other root and never the message."""
     from supervisor.queue_timeouts import _task_drive_for_task
 
-    log = logging.getLogger(__name__)
     try:
         row = _delivery_source(drive_root, client_message_id, source_ref=source_ref, rooms={chat_id})
         if not quotable_owner_row(row, drive_root):

@@ -16,8 +16,8 @@ before, every custody row decoded (``delegate_custody.replay``):
   two-transaction read lets the start through; live, unsettled-disposed,
   closed-undisposed and pending holders refuse, settled-and-disposed and terminal-owner
   holders release, nonfinite facts never hide a holder and a failed read refuses typed;
-* by-id readers (retry, orphan, continuation, hand-over, apply, sleep) answer exactly as
-  over every row, keep ``None`` versus ``KeyError`` and the one existing memo seed;
+* by-id readers (retry, orphan, continuation, hand-over, apply, sleep) preserve their
+  absence outcomes and the one existing memo seed; a continuation binds one addressed row;
 * Python decodes stay equal at 10 and 5,000 unrelated closed rows (SQL still visits them).
 """
 
@@ -481,9 +481,9 @@ def test_bind_continuation_hands_its_task_line_the_named_row_as_a_mapping(tmp_pa
 
 
 @pytest.mark.parametrize("access", ["readonly", "workspace_write"])
-def test_start_binding_keeps_the_missing_row_key_error(tmp_path, access):
-    """Only a writing continuation reaches the snapshot read's subscript; both subscripts keep KeyError."""
+def test_start_binding_admits_and_adopts_from_one_addressed_row(tmp_path, monkeypatch, access):
     from ouroboros import delegate_continuation as continuation
+    from ouroboros.delegate_shared import delegate_payload
 
     target = str(tmp_path / "target")
     _own_readonly(tmp_path, access=access, target_root=target)
@@ -492,11 +492,14 @@ def test_start_binding_keeps_the_missing_row_key_error(tmp_path, access):
     common = dict(gateway=gateway, invocation_id="inv-next", text="carry on", source_binding={},
                   **{**_CONTINUE, "authority": SimpleNamespace(access=access), "target_root": target})
     ctx = SimpleNamespace(task_id="own")
-    start, refusal = continuation.start_binding(ctx, tmp_path, "run-c", **common)
+    reads, read = [], current.run
+    monkeypatch.setattr(current, "run", lambda root, token: reads.append(token) or read(root, token))
+    start, refusal = continuation.start_binding(ctx, tmp_path, " run-c ", **common)
     assert refusal is None and start.custody == {"continuation_of": "run-c"}
-    assert start.request["continueFrom"] == "run-c"
-    with pytest.raises(KeyError):  # the floors strip the token; the row subscripts never did
-        continuation.start_binding(ctx, tmp_path, " run-c", **common)
+    assert start.request["continueFrom"] == "run-c" and reads == ["run-c"]
+    start, refusal = continuation.start_binding(ctx, tmp_path, "run-missing", **common)
+    assert not start.request and reads == ["run-c", "run-missing"]
+    assert delegate_payload(refusal)["reason"] == continuation.REFUSAL_SOURCE_UNKNOWN
 
 
 def test_the_snapshot_hand_over_reads_the_one_predecessor_row(tmp_path):

@@ -733,7 +733,19 @@ def finalize_on_boot(data_dir: Any, repo_dir: Any, *, supervisor_ready: bool,
                                                 f"The serving body is at its previous commit.{interpreter}")
     if phase != "switched":
         return {}
-    head = _git(repo_dir, "rev-parse", "HEAD", check=False).stdout.strip()
+    from ouroboros.git_observation import local_git_objects
+    from supervisor.git_ops_updates import boot_checkout_refusal
+
+    if reason := boot_checkout_refusal(pathlib.Path(repo_dir)):
+        _log(data_dir, "body_adoption_unconfirmed", handoff, reason="git_checkout_unverified", detail=reason)
+        return {**_waiting(data_dir, handoff, f"Adoption of {cand} is unconfirmed: {reason}."), "git_unverified": True}
+    with local_git_objects():
+        seen_head = _git(repo_dir, "rev-parse", "HEAD", check=False)
+    head = seen_head.stdout.strip()
+    if seen_head.returncode or not head:
+        _log(data_dir, "body_adoption_unconfirmed", handoff, reason="head_unreadable")
+        return {**_waiting(data_dir, handoff, f"Adoption of {cand} is unconfirmed because Git could not read HEAD."),
+                "git_unverified": True}
     if head != handoff.get("cand"):
         _archive(data_dir, handoff, f"superseded:head={head[:12]}")
         return _settled(handoff, "superseded", f"Adoption of {cand} landed, then the checkout moved to {head[:12]}.")
@@ -864,7 +876,8 @@ def settle_on_boot(data_dir: Any, repo_dir: Any, *, supervisor_ready: bool) -> D
         lines.append(sentence)
         result["note"] += f" {sentence}"
 
-    if result.get("note") and result.get("outcome") in ("adopted", "unconfirmed"):  # the adoption record: running
+    if (result.get("note") and not result.get("git_unverified")
+            and result.get("outcome") in ("adopted", "unconfirmed")):
         from ouroboros.review_overrides import landed_line
 
         gate = landed_line(repo_dir, data_dir, base=str(result.get("previous") or ""), target=result["candidate"],

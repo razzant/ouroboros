@@ -76,6 +76,12 @@ _FETCH_STUB_JS = """
                 cancel_state: 'pending', stop_policy: 'finalize_then_cancel',
             }, 202);
         }
+        if (url.includes(`/api/tasks/${taskId}/pause`)) {
+            record('pause');  // the menu's whole-tree Pause: a stray press is counted here and never reaches the queue
+            return jsonResp({
+                ok: true, task_id: taskId, root_task_id: taskId, state: 'requested', duplicate: false,
+            });
+        }
         if (method === 'GET' && url.endsWith(`/api/tasks/${taskId}`) && window.__s3PendingCancel) {
             return jsonResp({
                 ok: true, task_id: taskId, status: 'running',
@@ -608,7 +614,8 @@ def test_s3_chat_card_dropdown_hurry_and_soft_stop(direct_server_with_data):
 @pytest.mark.ui_browser
 def test_s3_activity_tab_dropdown_parity_and_no_chat_hurry(direct_server_with_data):
     """Activity surface: the SAME shared dropdown (labels, order, hurry flow)
-    and the same no-chat acknowledgement — product-wide parity (Q2/HQ1)."""
+    and the same no-chat acknowledgement — product-wide parity (Q2/HQ1). A
+    refresh keeps the open menu while its row stays and removes it with the row."""
     pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
     from playwright.sync_api import Error as PlaywrightError
     from playwright.sync_api import sync_playwright
@@ -621,15 +628,19 @@ def test_s3_activity_tab_dropdown_parity_and_no_chat_hurry(direct_server_with_da
     activity_stub = """
     (taskId) => {
         const real = window.fetch.bind(window);
+        // The work's row is served while it is in `__s3Running`; every queue read is counted.
+        window.__s3Row = { id: taskId, type: 'task', runtime_sec: 42, task: { id: taskId, title: 'Active task' } };
+        window.__s3Running = [window.__s3Row];
+        window.__s3QueueReads = 0;
         window.fetch = (input, init = {}) => {
             const url = String(input && input.url ? input.url : input);
             const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
             if (method === 'GET' && url.includes('/api/tasks?queue_only=1')) {
+                window.__s3QueueReads += 1;
                 return Promise.resolve(new Response(JSON.stringify({
                     ok: true,
                     queue: {
-                        running: [{ id: taskId, type: 'task', runtime_sec: 42,
-                                    task: { id: taskId, title: 'Active task' } }],
+                        running: window.__s3Running,
                         pending: [],
                     },
                 }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
@@ -643,6 +654,22 @@ def test_s3_activity_tab_dropdown_parity_and_no_chat_hurry(direct_server_with_da
         };
     }
     """
+
+    def refresh_queue(page, row_present, clocks=None):
+        """Activity reads its queue again (its tab shown once more) while the stub serves the work's row, its clock
+        fields updated from ``clocks`` when given, and returns once that read is painted: the queue section is no longer
+        busy and says nothing (a failed read says "Could not refresh…" there)."""
+        reads = page.evaluate("""([present, clocks]) => {
+            if (clocks !== null) Object.assign(window.__s3Row, clocks);
+            window.__s3Running = present ? [window.__s3Row] : [];
+            return window.__s3QueueReads; }""", [row_present, clocks])
+        page.evaluate("""() => window.dispatchEvent(new CustomEvent(
+            'ouro:dashboard-subtab-shown', { detail: { tab: 'activity' } }))""")
+        page.wait_for_function("""reads => window.__s3QueueReads > reads && !document.querySelector(
+            '#dashboard-panel-activity [data-activity-section="queue"]').hasAttribute('aria-busy')""",
+                               arg=reads, timeout=10_000)
+        status = page.locator('#dashboard-panel-activity [data-activity-section="queue"] .activity-read-status')
+        assert status.text_content() == "", status.text_content()
 
     try:
         with sync_playwright() as pw:
@@ -674,18 +701,42 @@ def test_s3_activity_tab_dropdown_parity_and_no_chat_hurry(direct_server_with_da
                     path=str(diagnostic_directory(data_dir.parent, "task-control", publish=True) / "s3-activity-control-open.png"), full_page=True,
                 )
 
-                # Activity refresh replaces its subtree before awaiting network
-                # reads. The trigger observer must dispose the body portal.
-                page.evaluate(
-                    """
-                    () => window.dispatchEvent(new CustomEvent(
-                        'ouro:dashboard-subtab-shown', { detail: { tab: 'activity' } },
-                    ))
-                    """,
-                )
+                # A refresh that brings the same work keeps its row's nodes (#5073, kept_rows.js), said again
+                # unchanged or with its time run on (only the changed words are written), so the menu open on it
+                # stays, with its actions and the item the reader is on, while its row exists (DESIGN principle 6);
+                # nothing is sent. Its one clock caption turns from a bare duration to both clocks (carried earlier
+                # runs) and back when they read the same again.
+                row_btn.evaluate("(node) => { node.__s3Anchor = true; }")
+                on = menu.locator('[data-task-control="hurry"]')
+                on.focus()
+                on.evaluate("(node) => { node.__s3Focus = true; }")
+                spent = page.locator('#dashboard-panel-activity .activity-row[data-row-key="act-1"] > .activity-sub')
+                # Both clocks are said in the formatter's words (web/tests/activity_elapsed_words.test.js pins them).
+                both = page.evaluate("async () => (await import('/static/modules/activity_clock.js'))"
+                                     ".queueClockWords(240, 7200)")
+                for clocks, words in (({"runtime_sec": 42}, "42s"),
+                                      ({"started_at": 1_700_000_000, "runtime_sec": 240, "execution_sec": 7200}, both),
+                                      ({"runtime_sec": 75, "execution_sec": 75}, "1 min")):
+                    refresh_queue(page, True, clocks)
+                    _scrolls_settled(page)  # frames for the trigger's observer: a replaced row would close the menu
+                    assert spent.text_content().endswith(f" · {words}"), spent.text_content()
+                    assert row_btn.evaluate("(node) => node.__s3Anchor === true"), "the refresh replaced the work's row"
+                    assert row_btn.get_attribute("aria-expanded") == "true"
+                    assert menu.is_visible() and _menu_labels(menu) == EXPECTED_ACTIONS
+                    _assert_menu_geometry(_menu_metrics(page, menu, row_btn), placement="below")  # still clear of Stop…
+                    assert page.evaluate("() => document.activeElement?.__s3Focus === true"), "the refresh moved focus"
+                    assert page.evaluate("() => window.__s3Calls.length") == 0
+
+                # A refresh without the work removes its row, and the menu goes with its trigger.
+                refresh_queue(page, False)
                 menu.wait_for(state="detached", timeout=10_000)
+                assert row_btn.count() == 0
                 assert page.evaluate("() => window.__s3Calls.length") == 0
+
+                # The work is back: a refresh draws its row and control again.
+                refresh_queue(page, True)
                 row_btn.wait_for(state="visible", timeout=30_000)
+                assert row_btn.inner_text().strip() == "Stop…"
 
                 # "Hurry up" from Activity: local toast only, no chat bubble.
                 # Baseline captured HERE (post-navigation) so async startup
@@ -693,6 +744,7 @@ def test_s3_activity_tab_dropdown_parity_and_no_chat_hurry(direct_server_with_da
                 bubbles_before = _chat_bubble_count(page)
                 row_btn.click()
                 menu.wait_for(state="visible", timeout=10_000)
+                assert _menu_labels(menu) == EXPECTED_ACTIONS
                 menu.locator('[data-task-control="hurry"]').click()
                 page.locator(".toast", has_text="Hurry up: accepted").wait_for(
                     state="visible", timeout=10_000,

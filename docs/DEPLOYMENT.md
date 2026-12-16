@@ -223,11 +223,10 @@ brings Pillow 13 and filelock 4.3.3. A locked source checkout on Python 3.10 kee
 Pillow 12.3 and filelock 3.32.2; recreating its environment on Python 3.12
 (`uv sync --locked --extra browser --group dev --python 3.12`) brings both.
 
-The move leaves what only the old app reads; delete it once that app is gone:
-`state/python-userbase/lib/python3.10` (Windows `Python310`; usually a few MB)
-and the managed container's `/ouroboros/body/venv` (the whole old lock, hundreds
-of MB). The `cpython-310` files in `state/pycache.noindex` are compiled bytecode,
-often hundreds of MB; deleting them, or the whole folder, is safe at any time.
+After retiring the old app, you can delete `state/python-userbase/lib/python3.10`
+(Windows `Python310`; a few MB) and the old container's `/ouroboros/body/venv`
+(whole lock, hundreds of MB). Ordinary sweeps reclaim aged earlier CPython bytecode (e.g. 3.10 on 3.12).
+Deleting `state/pycache.noindex` only costs recompilation.
 
 ## Containers
 
@@ -784,3 +783,16 @@ deployment connects a destination of its own.
   refuses or cannot be reached is shown there while work and the local logs go on.
   Failures that happen before the extension loads stay in the local logs only,
   as do the launcher's and the Claudexor daemon's.
+- `history_reads` in `logs/supervisor.jsonl` (`supervisor_load`) reports two measurements.
+  Cause groups time GET endpoint exits, including unanswered exits with no status or
+  bytes. `read_paths` (`n`, `total_ms`, `max_ms`) records reader work: `server` times each
+  inline build, including exceptions; `child` times admitted dispatch, including input
+  capture, through a complete status reply, including HTTP refusals returned by the child.
+  Slot waits, server-side refusals before a build and child failures without complete
+  status replies do not count. A HEAD that produces timed work counts only by path.
+  Path counts follow completion, even after a client leaves; they can differ from GET
+  counts, and elapsed times can overlap. In an observed window an absent path has no
+  recorded completions. An idle supervisor defers publication, and exit can lose the
+  open window. Compare server PSS with the row's UTC `ts` and `window_sec`;
+  `room_history_reader_fallback` in `logs/server.log` names changes in fallback cause.
+  A rise in both server reads and PSS does not establish a cause.

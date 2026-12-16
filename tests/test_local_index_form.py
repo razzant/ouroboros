@@ -562,12 +562,21 @@ def test_local_index_answers_to_its_own_physical_price(tmp_path, index_id, estim
         assert not rows[0].get("start_room")  # the measured physical miss also owns the rendered reader label
 
 
-@pytest.mark.parametrize("retry", [False, True])
-def test_ordinary_main_start_teaches_from_its_one_accepted_wire(tmp_path, monkeypatch, retry):
-    """Run the ordinary start and local sender, not a projection standing in for its receipt."""
-    from scripts.nano_reference_capacity import abracadabra, capture_start, mature_sizes
+@pytest.fixture
+def capture_start(tmp_path, monkeypatch):
+    """Release the default extensions this profile installs in the worker, as run_profile does."""
+    from scripts import nano_reference_capacity as ref
 
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    yield ref.capture_start
+    ref.release_profile(tmp_path)
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_ordinary_main_start_teaches_from_its_one_accepted_wire(tmp_path, capture_start, retry):
+    """Run the ordinary start and local sender, not a projection standing in for its receipt."""
+    from scripts.nano_reference_capacity import abracadabra, mature_sizes
+
     texts = []
     def tokenize(text):
         texts.append(text)
@@ -618,10 +627,10 @@ def index_only(monkeypatch):
 
 @pytest.mark.usefixtures("index_only")
 @pytest.mark.parametrize("case", ["fits", "priced_fits", "outline_fits", "neither_fits"])
-def test_busy_unpriced_index_waits_for_the_wire_count(tmp_path, monkeypatch, case):
+def test_busy_unpriced_index_waits_for_the_wire_count(capture_start, monkeypatch, case):
     """The ordinary local sender's exact count, not a busy planner's estimate, decides the full index."""
     from ouroboros import context_fit, model_concurrency
-    from scripts.nano_reference_capacity import abracadabra, capture_start, mature_sizes
+    from scripts.nano_reference_capacity import abracadabra, mature_sizes
 
     summary = abracadabra("Nano summary 00", 2).replace("\n", " ")
     wire_measure = context_fit._wire_measure
@@ -658,7 +667,6 @@ def test_busy_unpriced_index_waits_for_the_wire_count(tmp_path, monkeypatch, cas
                        lif._sha(json.dumps([rows, tools, arguments], ensure_ascii=False, sort_keys=True))))
         return size
 
-    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     if case == "priced_fits":
         original = lif.StartIndexForms.total
         monkeypatch.setattr(lif.StartIndexForms, "total", lambda self, offered: 68_716 if offered else original(self, offered))
@@ -703,7 +711,7 @@ def test_busy_unpriced_index_waits_for_the_wire_count(tmp_path, monkeypatch, cas
             print(f"same native request with only the index changed: outline {counterfactual} vs full {sent['input_tokens']}")
 
 
-def test_rich_start_refused_on_the_wire_uses_the_unread_input_rescue(tmp_path, monkeypatch):
+def test_rich_start_refused_on_the_wire_uses_the_unread_input_rescue(capture_start, monkeypatch):
     from scripts import nano_reference_capacity as ref
 
     text = "Distinct synthetic work for the failed first send."
@@ -722,9 +730,8 @@ def test_rich_start_refused_on_the_wire_uses_the_unread_input_rescue(tmp_path, m
                 return 71_809
         return (len(json.dumps([rows, tools, arguments], ensure_ascii=False).encode()) + 2) // 3
 
-    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(ref, "first_round", run)
-    result = ref.capture_start(text, MODEL, count, {}, present=False, sizes=None, tokens=vocabulary)
+    result = capture_start(text, MODEL, count, {}, present=False, sizes=None, tokens=vocabulary)
     measure, prepared = result["round"], result["prepared"][MODEL]
     assert measure["rescue_count"] is None  # the initial estimate did not take an early pointer
     assert measure["counts"][0] == 71_809 and offered_work[0]
@@ -735,7 +742,7 @@ def test_rich_start_refused_on_the_wire_uses_the_unread_input_rescue(tmp_path, m
 
 @pytest.mark.usefixtures("index_only")
 @pytest.mark.parametrize("case", ["busy_fit", "available_fit", "band", "overflow"])
-def test_unpriced_start_reconciles_whole_and_minimum(tmp_path, monkeypatch, case):
+def test_unpriced_start_reconciles_whole_and_minimum(capture_start, monkeypatch, case):
     """Both planning estimates miss; only the templated counts can distinguish the outcomes."""
     from ouroboros import context_fit, model_concurrency
     from scripts import nano_reference_capacity as ref
@@ -763,12 +770,11 @@ def test_unpriced_start_reconciles_whole_and_minimum(tmp_path, monkeypatch, case
             return 69_400 if case.endswith("fit") else 76_900
         return 72_230 if case == "overflow" or "[CONTEXT_FACTS]" in packed else 71_540
 
-    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(context_fit, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
     monkeypatch.setattr(context_fit, "_wire_measure", overestimate)
     if case == "busy_fit":
         monkeypatch.setattr(model_concurrency, "_attempt_measurement_slot", lambda *_a: None)
-    result = ref.capture_start(work, MODEL, count, {}, present=False, sizes=ref.mature_sizes(2), tokens=None)
+    result = capture_start(work, MODEL, count, {}, present=False, sizes=ref.mature_sizes(2), tokens=None)
     round_, sent = result["round"], result["prepared"][MODEL]
     assert round_["sent"] == 1 and sent["input_tokens"] <= 71_808
     payload = json.dumps(sent["messages"], ensure_ascii=False)

@@ -214,6 +214,8 @@ def scan_occurrences(inventory: ci.CodeInventory, query: str | None, *, mode: st
             text = raw.decode("utf-8", "replace")
             scan.limits["invalid UTF-8 replaced"] += 1
         scan.files_scanned += 1
+        if pattern is not None and query not in text:
+            continue  # a literal miss; the regex still decides the token boundaries
         matches = list(pattern.finditer(text)) if pattern else []
         if pattern and not matches:
             continue

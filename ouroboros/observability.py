@@ -357,7 +357,7 @@ def container_blob_bytes(
     opened again; a walk's part cache answers a part it already read), and one nothing holds raises
     ``FileNotFoundError``."""
     from ouroboros import task_source_store as tss
-    from ouroboros.evidence_packs import EvidenceCorrupt, blob_ref_fields
+    from ouroboros.evidence_packs import EvidenceCorrupt, blob_ref_fields, shared_part_reader
     from ouroboros.shared_values import splice_chunks
 
     sha256, kind, size = blob_ref_fields(ref)
@@ -384,30 +384,59 @@ def container_blob_bytes(
             except ValueError as exc:
                 raise EvidenceCorrupt(f"evidence_corrupt: call body {name} failed verification") from exc
 
-        def part(digest: str) -> bytes:
-            raw = row(call_body_name(digest, "json"), max_bytes)
-            if raw is None:  # a part stored before the container, or by a refused write: loose or packed
-                from ouroboros.evidence_packs import active_part_cache, blob_bytes
-
-                cache = active_part_cache.get()  # the walk's part cache, as a loose skeleton's splice reads it
-                raw = cache.get((os.path.realpath(root), digest)) if cache is not None else None
-                if raw is None:
-                    raw = blob_bytes(root, {"sha256": digest, "kind": "json", "encoding": "gzip"},
-                                     expected_kind="json", max_bytes=max_bytes, admit=admit)
-                    if cache is not None:
-                        cache.offer(root, digest, raw)
-            return raw
-
         raw = row(call_body_name(sha256, kind), max_bytes)
         if raw is None and kind == "json":
             skeleton = row(call_body_name(sha256, kind, shared=True), None)
             if skeleton is not None:
+                fallback = shared_part_reader(root, max_bytes=max_bytes, admit=admit, task_id=task, inside_container=True)
+
+                def part(digest: str) -> bytes:
+                    found = row(call_body_name(digest, "json"), max_bytes)
+                    return fallback(digest) if found is None else found
+
                 raw = splice_chunks((skeleton,), part, limit=max_bytes, context=f"view {sha256[:12]}")
     if raw is None:
         return None
     if size not in (-1, len(raw)) or hashlib.sha256(raw).hexdigest() != sha256:
         raise EvidenceCorrupt("evidence_corrupt: observability blob ref failed size or sha256 verification")
     return raw
+
+
+def container_parts(root: pathlib.Path, task_id: Any, digests: List[str], *,
+                    limit: int = 8 << 20) -> Tuple[Dict[str, Optional[bytes]], int]:
+    """``(found, covered)``: of the first ``covered`` positions in ``digests`` (repeats included), ``found`` maps each
+    digest read to the bytes of its direct ``<digest>.json`` row in ``task_id``'s private call container (pieces, row
+    and requested sha256 verified), else ``None``, all in one transaction that never waits and stops before a part that
+    would carry it past ``limit`` bytes (the first is always read). A part without such a row or a busy or unreadable
+    container gives no verdict: the caller reads that part alone (``evidence_packs.blob_bytes``), whose typed outcome
+    stands at its own position. Callers must already allow the private SQLite container; no admission runs here."""
+    from ouroboros import task_source_store as tss
+    from ouroboros.store import acquisition_budget
+
+    found: Dict[str, Optional[bytes]] = {}
+    task = _call_task(task_id) if digests else ""
+    if not task:
+        return found, len(digests)
+    container, held, covered = tss.call_container_path(root, task), 0, 0
+    try:
+        with acquisition_budget(0), tss._ro_conn(root, task, container, txn=True) as (conn, _path, _rel):
+            for digest in digests if conn is not None else ():
+                if digest not in found:
+                    name = call_body_name(digest, "json")
+                    snapshot = tss._read_snapshot_chunks(conn, name, include_retired=False)
+                    if snapshot is not None and covered and held + snapshot[0] > limit:
+                        return found, covered
+                    found[digest] = None
+                    if snapshot is not None and snapshot[1] == digest:
+                        try:
+                            found[digest] = tss._snapshot_bytes(snapshot, name, max_bytes=snapshot[0])
+                            held += snapshot[0]
+                        except ValueError:  # this row failed verification: the part's own read names it
+                            pass
+                covered += 1
+    except (sqlite3.Error, OSError, ValueError):  # busy, locked or unreadable now: nothing waited
+        pass
+    return found, len(digests)
 
 
 def export_call_bodies_for_older_body(drive: Any, target_kind: str, report: Dict[str, Any]) -> None:
@@ -454,11 +483,12 @@ def export_call_bodies_for_older_body(drive: Any, target_kind: str, report: Dict
             report.setdefault("skipped_containers", []).append(tse._skip_record(task, container, exc))
 
 
-def _ref_path(drive_root: pathlib.Path, ref: dict, relative: pathlib.Path) -> pathlib.Path:
+def _ref_path(drive_root: pathlib.Path, ref: dict, relative: pathlib.Path, task_id: str = "") -> pathlib.Path:
     """Use an exact canonical locator only when the recorded locator is missing.
 
     Existing out-of-scope files and corrupt bytes never get a second candidate.
     A retired alias must still spell the same store suffix; no disk search.
+    ``relative`` is the physical (sanitized) suffix; ``task_id`` the call's exact owner.
     The caller verifies the captured digest and identity after resolution.
     """
     base = pathlib.Path(drive_root)
@@ -482,7 +512,7 @@ def _ref_path(drive_root: pathlib.Path, ref: dict, relative: pathlib.Path) -> pa
         if path.parts[-len(suffix):] != suffix:
             raise ValueError("observability ref points outside its drive") from exc
         child = pathlib.Path(*path.parts[:-len(suffix)])
-        task_id = relative.parts[1] if relative.parts[0] == "calls" else ""
+        task_id = task_id or (relative.parts[1] if relative.parts[0] == "calls" else "")
         if not retained_child_root(base, child, task_id):
             # A captured old locator may name a retired reader root. Only an
             # already-held exact CAS object may resolve it locally; never read
@@ -552,7 +582,7 @@ def read_call_manifest_ref(
 
     checked = None if admit is None else admitted
     try:
-        path = _ref_path(drive_root, ref, pathlib.Path("calls") / safe_task / f"{call_id}.json")
+        path = _ref_path(drive_root, ref, pathlib.Path("calls") / safe_task / f"{call_id}.json", str(task_id))
         if checked is not None:
             checked(path)
         if max_bytes is None:
@@ -974,7 +1004,7 @@ def promote_child_task_refs(
         artifacts = rewritten.get("artifacts")
         if isinstance(artifacts, list):
             from ouroboros.headless import _copy_child_artifacts_to_parent
-            from ouroboros.outcomes import artifact_bundle_from_result
+            from ouroboros.workspace_capture_result import rebuild_artifact_bundle
 
             def source(path: Any) -> str:  # a row's file as its copy-back names it pending: resolved in the child
                 path = pathlib.Path(str(path))  # (a configured data root's spelling may differ from the resolved one)
@@ -990,8 +1020,7 @@ def promote_child_task_refs(
                 iterator = iter(copied)
                 rewritten["artifacts"] = ([next(iterator) if row in selected else row for row in artifacts]
                                           if retry_only else copied)
-                rewritten.pop("artifact_bundle", None)
-                rewritten["artifact_bundle"] = artifact_bundle_from_result(rewritten)
+                rewritten["artifact_bundle"] = rebuild_artifact_bundle(rewritten)
         from ouroboros.source_retention import retention_walk
 
         with retention_walk(parent_root, child_root, state) as walk:
@@ -1026,14 +1055,32 @@ def promote_child_task_ref_patch(
     return patch
 
 
-def call_manifest_path(drive_root: pathlib.Path, task_id: str, call_id: str) -> pathlib.Path:
-    """The shared address of a known call; resolving it creates nothing."""
+def call_manifest_directory(drive_root: pathlib.Path, task_id: str) -> pathlib.Path:
+    """Physical call address, not ownership: distinct task ids can share this directory."""
     root = pathlib.Path(drive_root)
     if not root.is_absolute():
         raise ValueError("observability drive_root must be an absolute path")
     safe_task = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(task_id or "unknown")).strip("_") or "unknown"
+    if safe_task in {".", ".."}:
+        raise ValueError("observability task has no valid call directory")
+    return root / OBSERVABILITY_DIR / "calls" / safe_task
+
+
+def call_inventory_mtime(directory: pathlib.Path) -> Optional[int]:
+    """Cheap inventory witness: a link or failed lookup cannot certify an empty directory."""
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(f"not a call inventory directory: {directory}")
+    return info.st_mtime_ns
+
+
+def call_manifest_path(drive_root: pathlib.Path, task_id: str, call_id: str) -> pathlib.Path:
+    """The shared address of a known call; resolving it creates nothing."""
     safe_call = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(call_id)).strip("_")
-    return root / OBSERVABILITY_DIR / "calls" / safe_task / f"{safe_call}.json"
+    return call_manifest_directory(drive_root, task_id) / f"{safe_call}.json"
 
 
 def read_call_payload(drive_root: pathlib.Path, *, task_id: str, call_id: str) -> tuple:
@@ -1044,7 +1091,7 @@ def read_call_payload(drive_root: pathlib.Path, *, task_id: str, call_id: str) -
 
         path = next((candidate for child in retained_task_roots(drive_root, task_id)
                      if (candidate := call_manifest_path(child, task_id, call_id)).is_file()), path)
-    path = _ref_path(drive_root, {"path": str(path)}, pathlib.Path("calls") / task_id / f"{call_id}.json")
+    path = _ref_path(drive_root, {"path": str(path)}, pathlib.Path("calls", path.parent.name, path.name), task_id)
     raw = path.read_bytes()
     manifest = json.loads(raw)
     if not isinstance(manifest, dict) or manifest.get("task_id") != task_id or manifest.get("call_id") != call_id:
@@ -1065,6 +1112,7 @@ def write_call_manifest(
     task_id: str,
     call_id: str,
     manifest: Dict[str, Any],
+    create_only: bool = False,
 ) -> Dict[str, Any]:
     """Write the small per-call manifest with refs into the private ledger: one atomic replace that waits on no
     lock (the evidence packer keeps every ref a manifest names readable, loose or packed: docs/PERSISTENCE.md,
@@ -1085,7 +1133,8 @@ def write_call_manifest(
         **dict(manifest or {}),
     }
     kind = str(payload.get("call_type") or "manifest")
-    timed(f"{kind}.manifest_write", atomic_write_json, path, payload, trailing_newline=True)
+    timed(f"{kind}.manifest_write", _publish_new_call_manifest if create_only else atomic_write_json,
+          path, payload, trailing_newline=True)
     _chmod_private(path)
     try:
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -1099,6 +1148,32 @@ def write_call_manifest(
         "call_id": safe_call,
         "sha256": digest,
     }
+
+
+class CallManifestPublicationUnsupported(OSError):
+    """This volume reported that neither atomic create-only primitive is supported."""
+
+
+def _publish_new_call_manifest(path, payload, *, trailing_newline):
+    """Promotion's empty slot may be claimed by a different logical task in the same directory."""
+    from ouroboros.platform_file_rename import UNAVAILABLE_ERRNOS, publish_exclusive, rename_exclusive
+    from ouroboros.task_custody import fence_publication
+    from ouroboros.temp_sweep import atomic_temp_path
+
+    staged = atomic_temp_path(path)
+    try:
+        atomic_write_json(staged, payload, trailing_newline=trailing_newline)
+        _chmod_private(staged)
+        fence_publication()
+        try:
+            rename_exclusive(staged, path)
+        except OSError as exc:
+            if exc.errno not in UNAVAILABLE_ERRNOS:
+                raise
+            if why := publish_exclusive(staged, path):
+                raise CallManifestPublicationUnsupported(f"No atomic create-only call manifest publication: {why}")
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def update_call_manifest_metadata(
@@ -1254,10 +1329,9 @@ def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
     (``EvidenceUnavailable``) ends the search with "": it may hold the latest text, and an
     older one is never passed off as the last.
     """
-    safe_task = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(task_id or "")).strip("_")
-    if not safe_task:
+    if not task_id:
         return ""
-    calls_dir = _observability_root(pathlib.Path(drive_root)) / "calls" / safe_task
+    calls_dir = call_manifest_directory(drive_root, task_id)
     if not calls_dir.is_dir():
         return ""
     manifests = sorted(
@@ -1272,6 +1346,9 @@ def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
     for manifest_path in manifests:
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict) or (manifest.get("task_id"), manifest.get("call_id")) != (
+                    task_id, manifest_path.stem):
+                continue  # The physical folder is not a task identity.
             from ouroboros.evidence_packs import EvidenceUnavailable, blob_bytes
             try:
                 payload = json.loads(blob_bytes(drive_root, manifest.get("full_payload_ref"), task_id=str(task_id)
@@ -1348,19 +1425,23 @@ SALVAGED_OUTPUT_NOTE_LIMIT = 4000
 SALVAGED_OUTPUT_DIR = "salvaged"
 
 
-def preserve_salvaged_output(preserve_root: pathlib.Path, task_id: str, text: str) -> str:
-    """Write the FULL salvaged text durably under ``preserve_root``; return its path.
+def _salvage_copy_paths(root: pathlib.Path, task_id: str, *, undelivered: bool = False) -> tuple:
+    folder = _observability_dir(root) / SALVAGED_OUTPUT_DIR
+    suffix = ".undelivered" if undelivered else ""
+    # Lowercase digest distinguishes case even on insensitive volumes; '+' cannot appear in a legacy name.
+    owner = hashlib.sha256(task_id.encode("utf-8")).hexdigest()
+    legacy = re.sub(r"[^A-Za-z0-9_.-]+", "_", task_id + suffix).strip("_")
+    return folder / f"id+{owner}{suffix}.txt", folder / f"{legacy}.txt"
 
-    The observability root is the drive's durable forensic area
-    (nothing deletes it), so a copy
-    landed here survives the child-drive removal that follows a cancel/timeout
-    publication. Returns "" when nothing could be written.
-    """
-    safe_task = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(task_id or "")).strip("_")
-    if not safe_task or not str(text or ""):
-        return ""
-    path = _observability_root(pathlib.Path(preserve_root)) / SALVAGED_OUTPUT_DIR / f"{safe_task}.txt"
+
+def undelivered_copy_paths(root: pathlib.Path, task_id: str) -> tuple:
+    """Address an exhausted delivery separately from a task literally named ``<id>.undelivered``."""
+    return _salvage_copy_paths(root, task_id, undelivered=True)
+
+
+def _preserve_output(path: pathlib.Path, text: str) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
+    _chmod_private_dir(path.parent.parent)
     _chmod_private_dir(path.parent)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
     try:
@@ -1377,14 +1458,64 @@ def preserve_salvaged_output(preserve_root: pathlib.Path, task_id: str, text: st
     return str(path)
 
 
+def preserve_salvaged_output(preserve_root: pathlib.Path, task_id: str, text: str) -> str:
+    """Keep the full draft in durable observability, beyond removal of the execution drive."""
+    return _preserve_output(_salvage_copy_paths(preserve_root, task_id)[0], text) if task_id and text else ""
+
+
+def preserve_undelivered_output(preserve_root: pathlib.Path, task_id: str, text: str) -> str:
+    """Keep the full exhausted delivery, independently of any salvage for the same task."""
+    return _preserve_output(undelivered_copy_paths(preserve_root, task_id)[0], text) if task_id and text else ""
+
+
+def salvage_for_delivery(root: pathlib.Path, task_id: str, delivery_id: str) -> tuple[str, str]:
+    """Read the copy whose exact bytes match the registered draft ID, without reading call history."""
+    from ouroboros.confined_files import open_regular_file
+    from supervisor.terminal_delivery import delivery_id_for
+
+    if not re.fullmatch(rf"final:{re.escape(task_id)}:[0-9a-f]{{16}}", delivery_id):
+        return "", ""
+    for candidate in _salvage_copy_paths(root, task_id):
+        try:
+            native, _ = open_regular_file(candidate.parent, candidate.name)
+            with native:
+                text = native.read().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if text and delivery_id_for(task_id, text) == delivery_id:
+            return str(candidate), text
+    return "", ""
+
+
 def preserved_salvage_path(preserve_root: pathlib.Path, task_id: str) -> str:
-    """The durable full-salvage copy path for a task, or "" when none exists. A pure read: no
-    directory is created and no mode re-applied (``preserve_salvaged_output`` owns both)."""
-    safe_task = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(task_id or "")).strip("_")
-    if not safe_task:
+    """Find a draft without writing. A legacy bare filename proves neither identity nor bytes."""
+    if not task_id:
         return ""
-    path = _observability_dir(pathlib.Path(preserve_root)) / SALVAGED_OUTPUT_DIR / f"{safe_task}.txt"
-    return str(path) if path.is_file() else ""
+    from ouroboros.confined_files import open_regular_file
+    from ouroboros.store_connections import StoreError
+    from ouroboros.task_results import load_task_result
+
+    path, legacy = _salvage_copy_paths(preserve_root, task_id)
+    try:
+        if path.is_file() and not path.is_symlink():
+            return str(path)
+        if not legacy.is_file():
+            return ""
+        row = load_task_result(preserve_root, task_id, strict=True) or {}
+        text = (row.get("result") if row.get("task_id") == task_id and row.get("terminal_origin") == "host_salvage"
+                and row.get("terminal_salvage_path") == str(legacy) and not row.get("finalization_recovery") else None)
+        # An ordinary producer keeps its full result. Otherwise corroborate from the exact owner's call history,
+        # never an old Stop receipt that may itself have obtained its digest by reopening this ambiguous filename.
+        text = text or latest_llm_response_text(preserve_root, task_id)
+        if text:
+            expected = text.encode("utf-8")
+            native, info = open_regular_file(legacy.parent, legacy.name)
+            with native:
+                if info.st_size == len(expected) and native.read(len(expected) + 1) == expected:
+                    return str(legacy)
+    except (OSError, ValueError, sqlite3.Error, StoreError):
+        pass
+    return ""
 
 
 def salvaged_output_note(

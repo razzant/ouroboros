@@ -25,6 +25,7 @@ from ouroboros.server_routing_context import (
     RootSnapshot,
     _decision_turn_metadata,
     addressable_roots,
+    admitted_project_roots,
     _project_id_for_registered_chat,
     _reserved_project_for_chat,
     _root_results_exist,
@@ -119,20 +120,7 @@ def _carry_project_room_context(ctx, chat_id, project_id, ingress_chat, client_m
     drive_root, members, unread = ctx.DRIVE_ROOT, [], []
     rows = roots.rows(chat_id)
     if roots.gap:  # the root set is unknown: the live roots this host holds whose admitted Project is the decided one
-        rows = [{**task, "task_id": tid} for tid, task in [
-            *((str(tid), entry.get("task") if isinstance(entry.get("task"), dict) else entry)
-              for tid, entry in list((getattr(ctx, "RUNNING", None) or {}).items()) if isinstance(entry, dict)),
-            *((str(task.get("id") or ""), task) for task in list(getattr(ctx, "PENDING", None) or ()) if isinstance(task, dict))]
-            if tid and task.get("delegation_role") != "subagent" and str(task.get("project_id") or "") == project_id]
-        from supervisor.active_activity import get_direct_activity_registry
-        from supervisor.workers import direct_chat_turn
-
-        for entry in get_direct_activity_registry().actors():  # and the live direct turns admitted there
-            if (lock := getattr(entry.actor, "_owner_message_admission_lock", None)) is not None:
-                with lock:
-                    turn = direct_chat_turn(entry.activity_id)
-                if turn and str(turn.get("project_id") or "") == project_id:
-                    rows.append({**turn, "task_id": str(turn.get("id") or ""), "direct_chat": True})
+        rows = admitted_project_roots(ctx, {project_id})
         log.warning("Owner row %s of room %s: the room's live roots could not be read (%s); its words reach the %d live "
                     "root(s) admitted to Project %s", client_message_id, chat_id, roots.gap, len(rows), project_id)
     for root in rows:
@@ -1192,7 +1180,7 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
         unnamed_label = ""  # its turn named nothing yet: the receipt says saved, never a placeholder name
     # An unconfirmed fallback write leaves it unproven that a turn took the Reply: nobody is told the room handles it.
     if delivery is not None and not (work_fallback and delivery_status == "unconfirmed"):
-        carry_reply_context(ctx, roots, ingress_chat, delivery,
+        carry_reply_context(ctx, roots, ingress_chat, delivery, source_project=project_id,
                             exclude=(routed_to_task,) if work_fallback and routed_to_task else ())
     if routed_to_task:
         # A direct Reply has one recipient: the addressed work answers it. Its tree heard it at receipt above, as any

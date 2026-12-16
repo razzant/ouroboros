@@ -16,7 +16,7 @@ const MOVE_FRAMES = 3, HELD_FRAMES = 12;
 const NEAR_END = 48;
 
 export function createChatReadingPosition({ visible, alive, ready, feed, anchors, changed, afterWrite, activity, updateButton,
-    band = () => null, afterScroll = () => {} }) {
+    band = () => null, afterScroll = () => {}, wakeRow = () => {} }) {
     let generation = 0, scheduled = false;
     let mutationDepth = 0, reply = null;
     // Where the feed is laid out in the page (its offsetTop up the offsetParent chain; a transform does not count): a
@@ -195,9 +195,19 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             if (style?.display === 'inline') continue;
             const pad = (parseFloat(style?.paddingBottom) || 0) + (parseFloat(style?.borderBottomWidth) || 0);
             if (rect.top < area.top && rect.bottom - pad <= area.top) { passed = true; continue; }
-            const inner = rect.top < area.top && depth < 32 && !scroller(box) ? lineIn(box.children || [], 0, area, depth + 1) : undefined;
+            if (rect.top >= area.top || depth >= 32 || scroller(box)) return box;
+            if (depth === 0) wakeRow(box);
+            const inner = lineIn(box.children || [], 0, area, depth + 1);
             if (inner) return inner;
-            if (inner === undefined) return box;
+            if (inner === undefined) {
+                // A line's spacing can reach below the header when its words, including any inline
+                // spans, end above it. Only a measured text box proves the next line is the one read.
+                if (!box.textContent?.trim() || !box.ownerDocument?.createRange) return box;
+                const text = box.ownerDocument.createRange();
+                text.selectNodeContents(box);
+                const words = text.getBoundingClientRect();
+                if (!(words.width > 0 && words.height > 0 && words.bottom <= area.top)) return box;
+            }
             passed = true;
         }
         return passed ? null : undefined;
@@ -236,6 +246,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     const wordAt = (line, top, held) => {
         const doc = feed.ownerDocument;
         if (!doc?.caretPositionFromPoint && !doc?.caretRangeFromPoint) return null;
+        wakeRow(line);
         const rect = line.getBoundingClientRect();
         if (!(rect.top < top)) return null;
         const x = rect.left + Math.min(16, rect.width / 2), y = top + 1;

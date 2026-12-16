@@ -30,7 +30,12 @@ DELIVERED_REPLIED = "delivered_replied"
 DELIVERED_WAITING = "delivered_waiting"
 QUEUED_NEXT_TURN = "queued_next_turn"
 QUEUED_HELD = "queued_held"
-HELD_BY_RECIPIENT = "held_by_recipient"
+HELD_BY_RECIPIENT = "held_by_recipient"  # the chat keeps what it was given until its person goes on; nothing sent
+SESSION_BUSY = "session_busy"  # the chat works on a turn now; nothing sent: the sender waits and sends again itself
+CURRENT_TURN_UNAVAILABLE = "current_turn_unavailable"  # a letter only for the turn running now: no road ensures it
+CURRENT_TURN = ("no road here can ensure that a letter reaches the turn running now, and a letter that waits for a "
+                "later turn was not asked for; nothing was queued or sent. A correction for the current turn needs "
+                "the person in that chat now: tell them")
 SESSION_CLOSED = "session_closed"
 SESSION_NOT_RUNNING = "session_not_running"
 SESSION_NOT_STARTED = "session_not_started"
@@ -47,6 +52,15 @@ LOOP_LIMIT_REACHED = "loop_limit_reached"
 FAILED = "failed"
 WAITING_STATES = frozenset({DELIVERED_WAITING, QUEUED_NEXT_TURN})
 STOPPED = "the task was stopped before sending; nothing was sent"  # the detail of a ``failed`` that proves no effect
+QUEUE_DELIVERY = "AGENT_HOST_SEND_DELIVERY_QUEUE"  # the Cursor receipt that can identify an ordinary turn
+
+# What a look at a chat says of a letter still owed an answer, as the record's status (``cursor_observed_status``): the
+# look is the current state, and the transport's receipt stays history, so yesterday's queue placement is never read
+# as where the letter is now.
+OBSERVED_STATUS = {"queued": QUEUED_NEXT_TURN, "queued_held": QUEUED_HELD, "running": DELIVERED_WAITING,
+                   "held": QUEUED_HELD, "taken": DELIVERED_WAITING, "unconfirmed": SENT_UNCONFIRMED,
+                   "replied": DELIVERED_WAITING, "ambiguous": REPLY_AMBIGUOUS, "interrupted": FAILED}
+CURSOR_REPLY_PROOF = "cursor_sole_input_v1"
 
 MAX_MESSAGE_CHARS = 16000
 MAX_TURN_CHARS = 4000
@@ -256,6 +270,69 @@ def store_gap(exc: Exception) -> dict:
     return {"state": "unknown", "turns": [{"gap": f"the chat index cannot be read ({type(exc).__name__})"}]}
 
 
+def held_detail(record: dict, mine: bool, held: str) -> str:
+    """Why a send to a chat or thread whose earlier letter may still wait was refused; that letter's id only for the
+    room that sent it, which can read it (another room learns only that one waits)."""
+    which = f"; it is {record.get('corr_id')}, from this room: read it by that correlation_id" if mine else ""
+    return f"{held}{which}; nothing was queued"
+
+
+def cursor_observed_status(observed: str, taken: bool) -> str:
+    """A fresh socket look owns placement. Gaps preserve evidence of a take, never an old queue position."""
+    if taken and observed in ("unconfirmed", "unread", "unmasked"):
+        return DELIVERED_WAITING
+    return OBSERVED_STATUS.get(observed, SENT_UNCONFIRMED)
+
+
+def transport_history(record: dict) -> dict:
+    """What the transport said then, separate from a Cursor socket letter's current placement."""
+    return {key: record[f"transport_{key}"] for key in ("status", "detail")
+            if record.get(f"transport_{key}") not in (None, "")}
+
+
+def cursor_socket(record: dict) -> bool:
+    return record.get("program") == "cursor" and not record.get("via_hook")
+
+
+def listing_position(after: Any) -> Optional[list]:
+    """A listing cursor as ``[program, time..., session_id]``; None for anything else."""
+    try:
+        found = json.loads(str(after))
+    except ValueError:
+        return None
+    ok = isinstance(found, list) and len(found) in (3, 4) and isinstance(found[0], str) and isinstance(found[-1], str)
+    return found if ok and all(isinstance(v, (int, float, str)) and not isinstance(v, bool) for v in found) else None
+
+
+def listing_selector(keep: Optional[Callable[[dict], bool]], after: Optional[list], limit: int) -> Callable:
+    """Select the folder's light rows past one listing position in descending order; one page and its next cursor.
+    If needed, obtain each selected row's position from the adapter's ``position`` reader before sorting."""
+    def select(rows: list[dict], position: Optional[Callable[[dict], list]] = None) -> tuple[list, Optional[list]]:
+        found = [r for r in rows if keep is None or keep(r)]
+        for row in found if position else ():
+            row["_pos"] = position(row)
+        try:
+            found = sorted((r for r in found if after is None or r["_pos"] < after), key=lambda r: r["_pos"],
+                           reverse=True)
+        except TypeError:
+            raise ValueError("this position belongs to another listing; list again without after") from None
+        return found[:limit], (found[limit - 1]["_pos"] if len(found) > limit else None)
+    return select
+
+
+def within_path(path: Any, base: str) -> bool:
+    """``path`` equals or lies within ``base`` by normalized components, including Windows paths and file URIs."""
+    import ntpath
+    import posixpath
+    from pathlib import PurePosixPath, PureWindowsPath
+    path, base = local_path(path), local_path(base)
+    if not path or not base:
+        return False
+    flavour, pure = (ntpath, PureWindowsPath) if windows() else (posixpath, PurePosixPath)
+    a, b = (pure(flavour.normcase(flavour.normpath(x))) for x in (path, base))
+    return a == b or b in a.parents
+
+
 def readonly_sqlite(path: pathlib.Path) -> sqlite3.Connection:
     """Open another program's database without writing. A WAL database with a live ``-wal`` file opens read-only
     so its newest pages stay visible; anything else opens immutable, which also creates no ``-wal``/``-shm`` files
@@ -336,7 +413,12 @@ def jsonl_after(path: pathlib.Path, offset: int, max_bytes: int = 4_000_000) -> 
         return [{GAP: "the file is shorter than what was read: truncated or replaced"}], 0
     with open(path, "rb") as handle:
         handle.seek(offset)
-        data = handle.read(min(size - offset, max_bytes))
+        return jsonl_lines(handle.read(min(size - offset, max_bytes)), offset, max_bytes)
+
+
+def jsonl_lines(data: bytes, offset: int, max_bytes: int) -> tuple[list[dict], int]:
+    """``jsonl_after``'s rows and new offset for ``data``, the bytes it read at ``offset`` in a window of
+    ``max_bytes``; for a reader that opens and checks the file itself."""
     end = data.rfind(b"\n")
     if end < 0:  # one line longer than the window (a huge tool output) is passed over, never waited on forever
         if len(data) >= max_bytes:
@@ -355,15 +437,20 @@ def jsonl_window(path: pathlib.Path, before: Optional[int] = None,
     to that later call, and a window with no line beginning inside it (one record longer than the window) is one
     ``GAP`` row at the window's start, so reading goes on before it one window at a time. Raises OSError when the
     file cannot be read, and ValueError for a ``before`` past its end (not a position of this file as it is)."""
-    size = path.stat().st_size
+    with open(path, "rb") as handle:
+        return jsonl_window_on(handle, before, max_bytes)
+
+
+def jsonl_window_on(handle: Any, before: Optional[int], max_bytes: int) -> tuple[list[dict], int]:
+    """The same bounded backward read on an opened file whose caller already checked its identity."""
+    size = os.fstat(handle.fileno()).st_size
     if before is not None and int(before) > size:
         raise ValueError("this position lies past the transcript's end, so it is not one a read of this transcript "
                          "returned; read again without before")
     end = size if before is None else max(int(before), 0)
     start = max(0, end - max_bytes)
-    with open(path, "rb") as handle:
-        handle.seek(max(0, start - 1))
-        data = handle.read(end - max(0, start - 1))
+    handle.seek(max(0, start - 1))
+    data = handle.read(end - max(0, start - 1))
     head: Optional[int] = 0 if start == 0 or data[:1] == b"\n" else None  # where the first whole line begins
     data = data[1:] if start else data
     if head is None:
@@ -380,7 +467,7 @@ def jsonl_window(path: pathlib.Path, before: Optional[int] = None,
         at += len(line) + 1
     if tail < len(data):
         if before is None and not rows:  # only a last line still being written: read on before it (once)
-            return jsonl_window(path, start + tail, max_bytes)
+            return jsonl_window_on(handle, start + tail, max_bytes)
         if before is not None:  # the start of a record that goes on past ``before``, passed over there
             rows.append({GAP: _LONG, OFFSET: start + tail})
     return rows, start + head

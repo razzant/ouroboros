@@ -196,14 +196,13 @@ async def api_consciousness(request: Request) -> JSONResponse:
 
 
 def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: Optional[tuple] = None,
-                    authors: Optional[dict] = None) -> Dict[str, Any]:
+                    authors: Optional[dict] = None, folder_waits: Optional[dict] = None) -> Dict[str, Any]:
     """Collect every heavy synchronous input for the ``/api/state`` payload: the publication's production.
 
     Runs inside the state publication's one executor job (``state_publication.Publisher.refresh``), after
     the revision probe, so state.json reads, the usage-ledger projection, the evolution snapshot and the
-    projects/bindings reads never run per request or on the event loop. ``direct`` (the probe's ``(direct turns,
-    complete)``), ``authors`` (its ``live_presence_roots``) and ``checkout`` (its ``checkout_identities``) are what the
-    revision stamped, so the census starts from them; each is read here when absent.
+    projects/bindings reads never run per request or on the event loop. The census uses the probe's direct turns,
+    Presence authors, checkout identities and folder waits; callers without a probe read them here.
     """
     from ouroboros.tools.github import github_token_from_env_or_settings
     from ouroboros.config import load_settings
@@ -297,6 +296,7 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
     activities = _chat_activities_snapshot_safe(
         drive_root, task_bindings, direct_turns=direct_turns, availability=activity_availability, authors=authors,
         decision_owners=decision_owners, work_facts=work_facts, park_clock=(observed_at, park_limits),
+        folder_waits=folder_waits,
     )
     panic_recovery, panic_complete = _panic_recovery(decision_owners, work_facts)
     close_unconfirmed = any(facts.get("close_unconfirmed") for facts in work_facts.values())  # ``_expired_parks``
@@ -821,7 +821,7 @@ def _owner_inputs(row):
 
 
 def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, owners_only=False, note_waits=False,
-                         queue_nowait=False, authors=None):
+                         queue_nowait=False, authors=None, folder_waits=None):
     """Copy process-owned census inputs before resolving their bindings or loading their stores."""
     from ouroboros.post_task_checkpoint import post_task_model_waits
     from supervisor import queue as queue_mod
@@ -859,6 +859,8 @@ def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, ow
                     "_lead_request_id": meta.get("_lead_request_id"), "processing_last": meta.get("processing_last"),
                     "turn_phase": meta.get("turn_phase"), "_census_carrier": "worker" if meta.get(
                         "worker_id") is not None else "",
+                    "_placement_folder_wait": (dict(meta.get("_placement_folder_wait") or {}) if folder_waits is None
+                                               else folder_waits.get((str(task_id), meta.get("attempt")))),
                     "owner_wait": dict(meta.get("owner_wait") or {}),
                     # The live silence fact is the RUNNING row's, never its task's (silence_attention.observe).
                     "silence_attention": dict(meta.get("silence_attention") or {}),
@@ -893,13 +895,15 @@ def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, ow
 
 def _chat_activities_snapshot_safe(drive_root: Any, task_bindings: Any = None, *, direct_turns=None, availability=None,
                                   decision_owners=None, owners_only: bool = False, question_details: bool = True,
-                                  work_facts=None, park_clock=None, copied=None, synthesis=None, authors=None) -> list:
+                                  work_facts=None, park_clock=None, copied=None, synthesis=None, authors=None,
+                                  folder_waits=None) -> list:
     """Copy live owners first, then read their control/phase facts in one store transaction."""
     from ouroboros.store_hot_facts import snapshot
 
     direct_rows, pending_rows, fence_rows, running_rows, late_owners, presence_rows = copied if copied is not None else (
         copy_activity_inputs(drive_root, direct_turns=direct_turns, availability=availability,
-                             owners_only=owners_only, note_waits=work_facts is not None, authors=authors))
+                             owners_only=owners_only, note_waits=work_facts is not None, authors=authors,
+                             folder_waits=folder_waits))
     owners = [(str(row.get("activity_id") or ""), row) for row in direct_rows]
     owners += [(str(row.get("id") or ""), row) for row in pending_rows]
     owners += [(tid, row) for tid, row, _started in running_rows]
@@ -1050,9 +1054,13 @@ def _fold_running_direct_row(act: Optional[dict], row: Dict[str, Any], work_fact
             act.pop("presence_pause", None)
         if route_facts := lead_processing_fields(row.get("lead"), row):
             act.update(route_facts)
+        if act.get("phase") == "preparing" and (hold := row.get("_placement_folder_wait")):
+            act["project_admission_hold"] = hold  # only the live census; no queue/recovery or wait-tool authority
     if work_facts is not None:
         entry = work_facts.setdefault(task_id, {})
         entry["queue_custodied"] = True
+        if type(attempt := row.get("_queue_attempt")) is int and attempt >= 0:
+            entry["queue_attempt"] = attempt  # observed RUNNING ordinal, not the physical attempt or a display default
         if row.get("_presence_turn"):
             entry["_presence_turn"] = True
         if row.get("silence_attention"):  # its silence: RUNNING's
@@ -1376,11 +1384,12 @@ def current_work_in_room(drive_root: Any, task_bindings: Any, matches: Callable[
     return [task_id for task_id in in_room if not _answer_stored(_task_hot_facts(drive_root, task_id).get("late_phase"))]
 
 
-def _production(request: Request, direct: Optional[tuple], checkout: Optional[tuple], authors: Any) -> Dict[str, Any]:
+def _production(request: Request, direct: Optional[tuple], checkout: Optional[tuple], authors: Any,
+                folder_waits: dict) -> Dict[str, Any]:
     """One production of the publication: the snapshot, its produced fields, the bindings map apart."""
     from ouroboros.gateway.state_publication import produced_fields
 
-    snap = _state_snapshot(request, direct=direct, checkout=checkout, authors=authors)
+    snap = _state_snapshot(request, direct=direct, checkout=checkout, authors=authors, folder_waits=folder_waits)
     kept = ("task_bindings", "task_bindings_revision", "roots", "jobs", "member_run_activity",
             "panic_recovery_complete", "census_reusable", "park_clock_range", "builtin_revision")
     return {"fields": produced_fields(snap), **{name: snap[name] for name in kept}}

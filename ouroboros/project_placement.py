@@ -7,9 +7,82 @@ running row cannot acquire a lease and must never change its folder underneath i
 from __future__ import annotations
 
 import logging
-from typing import Any
+from contextlib import contextmanager
+from contextvars import ContextVar
+from time import monotonic
+from typing import Any, Callable
 
 log = logging.getLogger(__name__)
+
+# Q owns these transient facts. A move invalidates just its id in the readers whose off-Q observation can
+# precede its commit, even if a same-id row replaces the one that was queued. No revision or historical index.
+_PLACING: set = set()
+_READERS: dict = {}
+_READ = ContextVar("placement_read", default=None)
+
+# A restored mount need not change the Project registry. Reprobe off Q, not on every tick or new chat admission.
+_PREPARING_RETRY_SEC = 2.0
+PROJECT_FOLDER_WAIT_LABEL = "Waiting for the Project folder"
+
+
+@contextmanager
+def placement_read(drive_root: Any, *, fresh: bool = False):
+    """Enrol before reading bindings off Q; nested reuse inherits the same invalidations."""
+    from supervisor.queue import _queue_lock
+
+    root = str(drive_root)
+    prior = _READ.get()
+    if not fresh and prior is not None and prior[0] == root:
+        yield
+        return
+    read = (root, set())
+    with _queue_lock:
+        _READERS[id(read)] = read
+    token = _READ.set(read)
+    try:
+        yield
+    finally:
+        _READ.reset(token)
+        with _queue_lock:
+            _READERS.pop(id(read), None)
+
+
+def placement_blocked(drive_root: Any, task: dict) -> bool:
+    """Under Q: only this task's physical launch waits for a move or a later binding read."""
+    root, task_id = str(drive_root), str(task.get("id") or "")
+    read = _READ.get()
+    return ((root, task_id) in _PLACING
+            or read is not None and read[0] == root and task_id in read[1])
+
+
+def _finish_placement(key: tuple) -> None:
+    """Under Q, even an uncertain store outcome retires old observations, never replays a bind."""
+    for root, changed in _READERS.values():
+        if root == key[0]:
+            changed.add(key[1])
+    _PLACING.discard(key)
+
+
+def submit_project_write(job: Callable[[], None], *, on_stopped: Callable[[], None] | None = None) -> bool:
+    """Run a host Project write without blocking event delivery or the physical dispatch lane."""
+    from supervisor.workspace_preparation import PROJECT_WRITE_LANE, current_generation
+
+    generation = current_generation()
+    if generation is not None:
+        def while_current():
+            if current_generation() is generation and not generation.closed():
+                job()
+            elif on_stopped is not None:
+                on_stopped()
+
+        return not generation.closed() and generation.submit(while_current, PROJECT_WRITE_LANE)
+    from threading import Thread
+
+    try:  # a standalone host may not have armed a pool generation
+        Thread(target=job, name=PROJECT_WRITE_LANE, daemon=True).start()
+    except RuntimeError:
+        return False
+    return True
 
 
 # The one sentence of each typed refusal that leaves the work in Main: the 409 ``error`` the card's toast shows as
@@ -309,16 +382,59 @@ def move_task_to_project(drive_root: Any, task_id: str, project_id: str, *, name
                 episodes = verified_work_episodes(drive_root, task_id)
             except ValueError as exc:
                 naming_refusal = getattr(exc, "reason", "project_name_source_unavailable")
+        key = (str(drive_root), task_id)
         with _queue_lock:
-            project, binding, bound, renamed, pid = _place(drive_root, task_id, project_id, name, origin, basis,
-                                                          initiated_by, automatic_name, naming_refusal, episodes,
-                                                          settings)
-            # Only PENDING rows can acquire a new lease on their next assignment.
-            if mark_task_project(running, pending, task_id, pid, authority="binding", project=project):
+            _PLACING.add(key)
+        dirty = False
+        try:
+            project, binding, bound, renamed, pid = _place(
+                drive_root, task_id, project_id, name, origin, basis, initiated_by, automatic_name,
+                naming_refusal, episodes, settings)
+            # Keep the handoff fenced until the *current* Preparing row has its tuple, or its own retry owns it.
+            # A row can enter or be replaced while the registry write or resource validation is in flight.
+            while True:
+                with _queue_lock:
+                    seed = _unstarted_turn(running, task_id)
+                    if seed is None or not binding.get("placement_admission"):
+                        dirty = mark_task_project(running, pending, task_id, pid, authority="binding", project=project,
+                                                  bound_at=binding.get("bound_at"))
+                        _finish_placement(key)
+                        break
+                    original = seed["task"]
+                    if applied_placement(original) == binding["bound_at"]:
+                        _finish_placement(key)
+                        break  # repeating a placement never re-admits a tuple this attempt already owns
+                    seed_input = {**original, "metadata": dict(original.get("metadata") or {})}
                 try:
-                    persist_queue_snapshot(reason="project_placement")
-                except Exception:
-                    log.warning("Placement committed; queue snapshot write failed", exc_info=True)
+                    turn = _prepare_current_turn(drive_root, seed_input, binding)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    log.warning("Placement of %s committed; its Preparing row still needs readmission", task_id,
+                                exc_info=True)
+                    turn, failure = None, exc
+                with _queue_lock:
+                    if _unstarted_turn(running, task_id) is not seed or seed["task"] is not original:
+                        continue
+                    if int(seed.get("attempt") or 1) > 1:
+                        seed["_unpublished"] = True  # an earlier crash-retry barrier saved the pre-move tuple
+                    if turn is None:
+                        seed["_placement_retry"] = binding["bound_at"]
+                        seed["_placement_retry_after"] = monotonic() + _PREPARING_RETRY_SEC
+                        _note_folder_wait(seed, failure)
+                    else:
+                        _apply_placement(original, binding, *turn)
+                        _clear_placement_retry(seed)
+                    dirty = True
+                    _finish_placement(key)
+                    break
+        finally:
+            with _queue_lock:
+                if key in _PLACING:
+                    _finish_placement(key)
+    if dirty:
+        try:
+            persist_queue_snapshot(reason="project_placement")
+        except Exception:
+            log.warning("Placement committed; queue snapshot write failed", exc_info=True)
     from ouroboros.project_handoff import enqueue_project_handoff, handoff_identity
 
     receipt = enqueue_project_handoff(drive_root, task_id, source_ref=origin.get("ref"))
@@ -340,7 +456,7 @@ def move_task_to_project(drive_root: Any, task_id: str, project_id: str, *, name
 
 def _place(drive_root, task_id, project_id, name, origin, basis, initiated_by, automatic_name, naming_refusal, episodes,
            settings):
-    """The exact room and binding transaction under the placement and queue locks."""
+    """Order room/binding writes under the origin lock; never hold Q through this transaction."""
     from ouroboros.projects_registry import (
         _validated_origin, bind_task_to_project, create_project, get_project, project_chat_id,
         project_admission_basis, project_admission_guard, update_project,
@@ -379,6 +495,125 @@ def _place(drive_root, task_id, project_id, name, origin, basis, initiated_by, a
     return project, binding, bound, renamed, pid
 
 
+def _unstarted_turn(running: Any, task_id: str) -> dict | None:
+    from ouroboros.task_carrier import LANE_CONVERSATION
+
+    meta = running.get(task_id) if hasattr(running, "get") else None
+    return (meta if meta and meta.get("lane") == LANE_CONVERSATION and meta.get("worker_id") is None
+            and not meta.get("_inline_bind") and not meta.get("_terminal_file_recovery") else None)
+
+
+def _prepare_moved_turn(drive_root: Any, task: dict, project: dict) -> tuple:
+    """Resolve the committed move's resource off Q, before handing the unstarted turn to a carrier."""
+    from ouroboros.workspace_admission import WorkspaceRootError, validate_workspace_root
+    from supervisor import workers
+
+    pinned, body = keeps_own_resource(drive_root, task)
+    workspace = {"root": str(task.get("workspace_root") or ""), "mode": str(task.get("workspace_mode") or "")}
+    if not pinned:
+        try:
+            folder = validate_workspace_root(project.get("working_dir"), system_repo_dir=workers.REPO_DIR,
+                                             drive_root=drive_root)
+        except (OSError, RuntimeError) as exc:
+            raise WorkspaceRootError("The Project folder could not be verified.") from exc
+        workspace = {"root": str(folder or ""), "mode": "external" if folder else ""}
+    return workspace, body
+
+
+def _prepare_current_turn(drive_root: Any, task: dict, binding: dict) -> tuple:
+    """Off Q, while this turn cannot be handed out: admit the bound room's current folder, not the binding's old
+    default. After the folder probe, the last committed registry read orders readmission with folder changes.
+    Applying that tuple still requires the same Preparing row under Q; a subsequent folder choice is for new work."""
+    from ouroboros.project_admission import project_admission_basis, project_admission_guard
+
+    with project_admission_guard(drive_root, {**binding["placement_admission"], "frozen": True}) as project:
+        workspace, body = _prepare_moved_turn(drive_root, task, project)
+    with project_admission_guard(drive_root, project_admission_basis(binding["project_id"], project)):
+        return project, workspace, body
+
+
+def _note_folder_wait(meta: dict, failure: Exception) -> None:
+    """Under Q: the current lane row's display fact, never a saved admission or a Stop."""
+    from ouroboros.workspace_admission import WorkspaceRootError
+
+    if isinstance(failure, WorkspaceRootError):
+        meta.setdefault("_placement_folder_wait", {
+            "reason": "project_folder_unavailable", "label": PROJECT_FOLDER_WAIT_LABEL,
+            "detail": "Restore the Project folder or select a usable one. Ouroboros checks again automatically.",
+        })
+    else:
+        meta.pop("_placement_folder_wait", None)  # a later admission failure need not concern the folder
+
+
+def _clear_placement_retry(meta: dict) -> None:
+    for key in ("_placement_retry", "_placement_retry_after", "_placement_folder_wait"):
+        meta.pop(key, None)
+
+
+def retry_preparing_placement(drive_root: Any, running: dict, meta: dict) -> None:
+    """Retry only this Preparing row's already committed move; never recompute an executing turn's resource."""
+    from supervisor.queue import _queue_lock, bindings_before_q, persist_queue_snapshot
+
+    with _queue_lock:
+        task = meta["task"]
+        task_id = str(task["id"])
+        bound_at = meta.get("_placement_retry")
+        if not bound_at or _unstarted_turn(running, task_id) is not meta:
+            return
+    try:
+        with bindings_before_q(drive_root):
+            binding = pending_placement(drive_root, task)
+            if binding.get("bound_at") != bound_at:
+                return
+            try:
+                turn = _prepare_current_turn(drive_root, task, binding)
+            except (OSError, ValueError, RuntimeError) as exc:
+                turn, failure = None, exc
+            with _queue_lock:
+                if (_unstarted_turn(running, task_id) is not meta or meta["task"] is not task
+                        or meta.get("_placement_retry") != bound_at or placement_blocked(drive_root, task)):
+                    return
+                if turn is None:
+                    _note_folder_wait(meta, failure)
+                    return
+                _apply_placement(task, binding, *turn)
+                _clear_placement_retry(meta)
+        persist_queue_snapshot(reason="project_placement")
+    except (OSError, ValueError, RuntimeError):
+        log.debug("Preparing placement still unavailable for %s", task_id, exc_info=True)
+
+
+def submit_preparing_placement_retry(drive_root: Any, running: dict, meta: dict) -> None:
+    """Join the existing off-loop Project lane; a tick never runs a filesystem probe or waits for it."""
+    from supervisor.queue import _queue_lock
+
+    with _queue_lock:
+        if (not meta.get("_placement_retry") or meta.get("_placement_retry_active")
+                or monotonic() < meta.get("_placement_retry_after", 0.0)):
+            return
+        meta["_placement_retry_active"] = True
+
+    def release():
+        with _queue_lock:
+            if meta.get("_placement_retry"):
+                meta["_placement_retry_after"] = monotonic() + _PREPARING_RETRY_SEC
+            meta.pop("_placement_retry_active", None)
+
+    def retry():
+        try:
+            retry_preparing_placement(drive_root, running, meta)
+        finally:
+            release()
+
+    if not submit_project_write(retry, on_stopped=release):
+        release()
+
+
+def applied_placement(task: dict) -> Any:
+    """The binding stamp already applied to this task, including the metadata-only saved form."""
+    return task.get("placement_applied_at") or (task.get("metadata") or {}).get("placement_applied_at")
+
+
 def pending_placement(drive_root: Any, task: dict, *, bindings_snapshot: dict | None = None) -> dict:
     """Read the move this pending attempt has not consumed; never consult siblings."""
     from ouroboros.projects_registry import project_binding_for_task
@@ -389,9 +624,46 @@ def pending_placement(drive_root: Any, task: dict, *, bindings_snapshot: dict | 
     binding = project_binding_for_task(  # the slim map holds its facts: one revision read, or the operation's own
         drive_root, str(task.get("id") or ""), strict=True,
         bindings_snapshot=projection(drive_root) if bindings_snapshot is None else bindings_snapshot) or {}
-    return binding if (binding.get("placement_admission")
-                       and (task.get("placement_applied_at") or (task.get("metadata") or {}).get("placement_applied_at"))
-                       != binding.get("bound_at")) else {}
+    return binding if binding.get("placement_admission") and applied_placement(task) != binding.get("bound_at") else {}
+
+
+def execution_placement(drive_root: Any, task: dict, *, binding: dict | None = None,
+                        bindings_snapshot: dict | None = None) -> dict:
+    """The move this handoff can apply. Accepted cold custody keeps the exact parked execution's tuple and lane.
+    The binding still owns dialogue routing and remains unconsumed for a later readmission without the receipt.
+    This does not authorize a return: the chooser and put still require their own live continuation checks."""
+    from ouroboros.project_admission import ProjectAdmissionError
+    from ouroboros.sleep_custody import carrier_keeps_custody, carrier_receipt
+
+    binding = pending_placement(drive_root, task, bindings_snapshot=bindings_snapshot) if binding is None else binding
+    if binding:
+        if carrier_receipt(task).get("retains_project_lane"):
+            return {}
+        if carrier_keeps_custody(task, project_lane=True):
+            raise ProjectAdmissionError("project_routing_fence_lookup_failed", "The retained Project lane cannot be verified.")
+    return binding
+
+
+def retained_placement(drive_root: Any, task: dict, binding: dict, pause: dict, *, snapshot: tuple[dict, bool]) -> bool:
+    """Validate the deferred move against the very pause that proved the exact grant. No second read under Q."""
+    from ouroboros.project_admission import project_admission_guard
+    from ouroboros.sleep_custody import accepted_receipt, carrier_receipt
+
+    tid = str(task["id"])
+    handoff = task["_budget_pause_resume"]
+    raw = ((handoff.get("pause") or {}).get("external_custody"), pause.get("external_custody"))
+    if any(item is not None and not isinstance(item, dict) for item in raw):
+        raise ValueError("The retained Project lane receipt is unreadable.")
+    if not any(item and item.get("retains_project_lane") for item in raw):
+        return False
+    durable, carried = accepted_receipt(tid, pause), carrier_receipt(task)
+    if (durable.get("retains_project_lane") is not True or carried != durable
+            or durable["binding"]["task_attempt"] != task.get("_attempt")):
+        raise ValueError("The retained Project lane cannot be verified.")
+    with project_admission_guard(drive_root, {**binding["placement_admission"], "frozen": True}, snapshot=snapshot) as room:
+        if not room or (room["id"], room["chat_id"]) != (binding["project_id"], binding["project_chat_id"]):
+            raise ValueError("The retained work's destination Project cannot be verified.")
+    return True
 
 
 def placement_folder(drive_root: Any, task: dict, project: dict | None, *, own: bool | None = None) -> str:
@@ -450,14 +722,17 @@ def settle_resource(task: dict, basis: dict, own: bool, body: bool) -> bool:
 
 
 def queued_lane_folders(drive_root: Any, task: dict, *, bindings_snapshot: dict | None = None) -> tuple:
-    """Off Q, for a queued row as a queue publication shows it: the folder lanes it holds or waits for, as the
-    chooser reads them (``project_lease.wait_folders``: a pending move's ``placement_folder`` from its durable binding
+    """Off Q: folders a published queued pooled row waits for. Match the chooser (``project_lease.wait_folders``:
+    a pending move's ``placement_folder`` from its durable binding
     and that room's row, else its recorded folder; a writing subagent's in-place one and its tree's). A readmitted or
     RUNNING row's lane is its recorded folder (``project_lease.lane_folder``)."""
     from ouroboros.project_lease import wait_folders
     from ouroboros.projects_registry import get_project
+    from ouroboros.sleep_custody import carrier_keeps_custody
 
     task = {key: value for key, value in task.items() if key != "_placement_folder"}
+    if carrier_keeps_custody(task, project_lane=True):
+        return wait_folders(task)
     binding = pending_placement(drive_root, task, bindings_snapshot=bindings_snapshot)
     if not binding:
         return wait_folders(task)
@@ -475,17 +750,14 @@ def refresh_pending_placement(drive_root: Any, task: dict, *, binding: dict | No
     will work in. Memory decides it (``known_resource``) or it is none until the chooser read the copy records off
     Q (``pending_resource``): nothing is read for it under Q. The queue snapshot carries it to the publication's
     readers. Enqueue, restore, admission and readmission refresh identity only."""
-    from ouroboros.sleep_custody import carrier_receipt
     from ouroboros.project_admission import project_admission_basis, project_admission_guard
 
     try:
-        binding = pending_placement(drive_root, task) if binding is None else binding
+        binding = execution_placement(drive_root, task, binding=binding)
         if not binding:
             task.pop("_placement_folder", None)
             task.pop(_OWN, None)
             return True
-        if carrier_receipt(task).get("retains_project_lane"):
-            return False
         with project_admission_guard(drive_root, {**binding["placement_admission"], "frozen": True}) as project:
             task["project_id"] = binding["project_id"]
             task["_project_admission"] = project_admission_basis(binding["project_id"], project, frozen=True)
@@ -519,18 +791,45 @@ def keeps_own_resource(drive_root: Any, task: dict) -> tuple[bool, bool]:
     return body or kind in {"explicit_resource", "explicit_none"}, body
 
 
-def readmit_placement(drive_root: Any, task: dict, *, repo_dir: Any, running: Any, pending: Any) -> bool:
+def prepare_moved_workspace(drive_root: Any, task: dict, *, repo_dir: Any) -> tuple[str, str, str] | None:
+    """Off Q: validate the target read by the chooser, including any Git alias not named by the room."""
+    from ouroboros.workspace_admission import validate_workspace_root
+
+    if "_placement_folder" not in task:
+        return None
+    room = (task.get("_project_admission") or {}).get("project") or {}
+    requested = str(room.get("working_dir") or "").strip()
+    if (task.get(_OWN) or {}).get("own") or _resource_basis(task, {}).get("kind") in {
+            "explicit_resource", "explicit_none"}:
+        return None
+    if not requested:
+        return "", "", ""  # a checked choice of no folder is not a missing check
+    try:
+        resolved = validate_workspace_root(requested, system_repo_dir=repo_dir, drive_root=drive_root)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return requested, "", str(exc)
+    return requested, str(resolved or ""), ""
+
+
+def readmit_placement(drive_root: Any, task: dict, *, running: Any, pending: Any) -> bool:
     """Under Q, wait for the lane of the folder the selected resource works in before changing execution resources.
 
     ``running``: what holds lanes now, RUNNING with the launches claimed beside it
-    (``worker_assignment._started_projection``); a mapping is read by its values."""
-    from ouroboros.project_admission import project_admission_basis, project_admission_guard
-    from ouroboros.project_lease import candidate_is_leasable, lane_holders, recorded_folder
-    from ouroboros.workspace_admission import validate_workspace_root
+    (``worker_assignment._started_projection``); a mapping is read by its values. It binds a folder only as the
+    chooser read it off Q for this row (#5153, ``project_lease.spellings_read``): one its room chose after that read
+    leaves the row as it was for the next pass to read. The chooser also validates a moved Git root off Q, where
+    it can compare the directory Git reports even if its spelling was not known before Git answered."""
+    from ouroboros.project_admission import project_admission_guard
+    from ouroboros.project_lease import (
+        candidate_is_leasable, keep_spellings, lane_holders, recorded_folder, spellings_read,
+    )
+    from ouroboros.workspace_admission import WorkspaceRootError
     from supervisor.conversation_lane import resumes_on_lane
 
-    binding = pending_placement(drive_root, task)
+    binding = execution_placement(drive_root, task)
     if not binding:
+        for field in ("_placement_folder", "_placement_workspace_check", _OWN):
+            task.pop(field, None)
         return True
     if not refresh_pending_placement(drive_root, task, binding=binding, lane=False):
         return False
@@ -539,43 +838,55 @@ def readmit_placement(drive_root: Any, task: dict, *, repo_dir: Any, running: An
     # My human's returned turn takes no folder lane, as on its lane (``resumes_on_lane``) and as a fresh turn; pooled
     # work waits for the folder the resource below selects, whichever room holds it.
     pooled = not resumes_on_lane(task)
-    metadata = task.setdefault("metadata", {})
-    kind = (metadata.get("resource_intent") or {}).get("kind")
     pinned, body = keeps_own_resource(drive_root, task)  # the launch reads it afresh, as it always did
     task[_OWN] = {**_resource_basis(task, binding), "own": pinned, "body": body}  # the chooser's next pass reads it
+    reading = spellings_read(task)  # its folders as the chooser read them off Q before it chose this row
     # Placement pins room identity; readmission consumes its current generation.
     with project_admission_guard(drive_root, {**binding["placement_admission"], "frozen": True}) as project:
         workspace = {"root": str(task.get("workspace_root") or ""), "mode": str(task.get("workspace_mode") or "")}
-        if not pinned:
-            folder = validate_workspace_root(project.get("working_dir"), system_repo_dir=repo_dir, drive_root=drive_root)
-            workspace = {"root": str(folder or ""), "mode": "external" if folder else ""}
+        requested = str(project.get("working_dir") or "").strip()
+        prepared = task.get("_placement_workspace_check")
+        unread = not pinned and (prepared is None or prepared[0] != requested)
+        if not (pinned or unread):
+            _, folder, error = prepared
+            if error:
+                raise WorkspaceRootError(error)
+            workspace = {"root": folder, "mode": "external" if folder else ""}
         selected = recorded_folder({**task, "workspace_root": workspace["root"], "workspace_mode": workspace["mode"]})
-        if pooled and not candidate_is_leasable({**task, "_placement_folder": selected}, holders):
-            # The folder it would select is held: nothing of this work changed; the chooser waits for that folder.
+        if unread or selected and selected not in reading or pooled and not candidate_is_leasable(
+                {**task, "_placement_folder": selected}, holders):
+            # Update only the next destination, never the sleeping tree's held execution folder.
             task["_placement_folder"] = placement_folder(drive_root, task, project, own=pinned)
             return False
-        task.pop("_placement_folder", None)
-        task.pop(_OWN, None)
-        # A Presence turn keeps its source conversation's chat id: every room reader resolves its binding first.
-        task.update(project_id=binding["project_id"], chat_id=task.get("chat_id") if metadata.get(
-                        "presence_event_identity") else project.get("chat_id"),
-                    workspace_root=workspace["root"], workspace_mode=workspace["mode"],
-                    _project_admission=project_admission_basis(binding["project_id"], project, frozen=True),
-                    placement_applied_at=binding["bound_at"])
-        task.pop("_project_scope_none", None)
-        contract = task.get("task_contract") or metadata.get("task_contract")
-        if isinstance(contract, dict):
-            task["task_contract"] = {**contract, "workspace": workspace}
-        metadata["placement_applied_at"] = binding["bound_at"]
-        if isinstance(metadata.get("task_contract"), dict):
-            metadata["task_contract"] = task["task_contract"]
-        if body and not kind and not workspace["root"]:
-            # Recorded where every default resolver reads it: no room lens or scratch replaces the body.
-            # A kept folder is never relabelled system_repo; children and follow-ups inherit the label.
-            metadata["resource_intent"] = {"kind": "system_repo"}
-        metadata.pop("_project_room_dir", None)
-        metadata.pop("_project_room_note", None)
+        _apply_placement(task, binding, project, workspace, body)
+        keep_spellings(task, reading)  # now as any row keeps it: the folders its volume spells otherwise
     return True
+
+
+def _apply_placement(task: dict, binding: dict, project: dict, workspace: dict, body: bool) -> None:
+    """Apply the complete execution tuple under Q; a pooled caller already proved the selected folder's lease."""
+    from ouroboros.project_admission import project_admission_basis
+
+    metadata = task.setdefault("metadata", {})
+    for field in ("_placement_folder", "_placement_workspace_check", _OWN, "_project_scope_none"):
+        task.pop(field, None)
+    # A Presence turn keeps its source conversation's chat id: every room reader resolves its binding first.
+    task.update(project_id=binding["project_id"], chat_id=task.get("chat_id") if metadata.get(
+                    "presence_event_identity") else project.get("chat_id"),
+                workspace_root=workspace["root"], workspace_mode=workspace["mode"],
+                _project_admission=project_admission_basis(binding["project_id"], project, frozen=True),
+                placement_applied_at=binding["bound_at"])
+    contract = task.get("task_contract") or metadata.get("task_contract")
+    if isinstance(contract, dict):
+        task["task_contract"] = {**contract, "workspace": workspace}
+    metadata["placement_applied_at"] = binding["bound_at"]
+    if isinstance(metadata.get("task_contract"), dict):
+        metadata["task_contract"] = task["task_contract"]
+    if body and not (metadata.get("resource_intent") or {}).get("kind") and not workspace["root"]:
+        # Never replace body work with a room lens or scratch; children and follow-ups inherit the label.
+        metadata["resource_intent"] = {"kind": "system_repo"}
+    metadata.pop("_project_room_dir", None)
+    metadata.pop("_project_room_note", None)
 
 
 def append_placement_notice(ctx: Any, messages: list) -> bool:

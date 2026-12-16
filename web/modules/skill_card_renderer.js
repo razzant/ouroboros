@@ -301,7 +301,23 @@ export function renderRequirementNotice(deployment) {
     </section>`;
 }
 
-const paintedCases = new WeakMap();  // a Skills card -> the markup it was last given
+const painted = new WeakMap();  // an element this module paints -> the markup it was last given
+// Compared with the markup the element was last given, never with the browser's serialization of it (which writes an
+// escaped apostrophe back as itself and a valueless attribute as `=""`, and holds the words the translator put in):
+// unchanged markup keeps its nodes, the focus inside them and their translation. Hidden when there is nothing to say.
+function paintMarkup(el, markup) {
+    if (painted.get(el) !== markup) {
+        el.innerHTML = markup;
+        painted.set(el, markup);
+    }
+    el.hidden = !markup;
+}
+
+/** The organization's notice in its place above the list (`#skills-org-requirements`), hidden when nothing is unmet. */
+export function paintRequirementNotice(container, deployment) {
+    paintMarkup(container, renderRequirementNotice(deployment));
+}
+
 /**
  * The card that starts Skills (`#skills-page-modules`): one row per standing page-module case (`pageModuleCases`), in
  * the words Settings says it with, its action beside it — Start it in place, or Open the skill's own card. Hidden
@@ -319,13 +335,7 @@ export function paintPageModuleCases(card, facts) {
             + `<p class="ui-row-meta" data-i18n-fmt="skills.page_module">${escapeHtml(item.note)}</p>`
             + `<div class="ui-row-actions"><button type="button" class="btn btn-default btn-sm" ${attrs} aria-describedby="${words}">${escapeHtml(item.label)}</button></div></div>`;
     }).join('');
-    // Compared with the markup this card was last given, never with the browser's serialization of it (which writes
-    // an escaped apostrophe back as itself): an unchanged case keeps its node and the focus on its button.
-    if (paintedCases.get(card) !== rows) {
-        card.innerHTML = rows;
-        paintedCases.set(card, rows);
-    }
-    card.hidden = !rows;
+    paintMarkup(card, rows);  // an unchanged case keeps its node and the focus on its button
 }
 
 // The held module a Start it starts, by key and the revision it was drawn for: a replaced revision starts nothing.

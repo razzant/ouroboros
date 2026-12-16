@@ -38,6 +38,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional
 
 from ouroboros.contracts.schema_versions import read_schema_version, with_schema_version
+from ouroboros.review_dispatch import fit_withheld, panel_submission_facts
 from ouroboros.review_execution_projection import (
     api_reply_model, api_review_dispatch_evidence, distinct_model_facts, ledger_seat_model, normalize_model_name, plan_unparseable_ledger_row,
 )
@@ -183,10 +184,10 @@ def _task_for_sources(task_id: Any) -> str:
         return "review-ledger"
 
 
-def retain_text_source(drive_root: Any, task_id: str, *, record_id: str, seat_id: str, role: str,
-                       part: str = "", text: Any) -> Dict[str, Any]:
+def retain_text_source(drive_root: Any, task_id: str, *, record_id: str, seat_id: str, role: str, part: str = "",
+                       text: Any, on_error: Callable[[Exception], Any] = lambda exc: None, loose: bool = False) -> Dict[str, Any]:
     """Retain one brief or one raw answer as exact bytes BEFORE any index row names
-    it. A failure is recorded as an ``unavailable`` ref, never dropped."""
+    it. A failure is recorded as an ``unavailable`` ref, never dropped, unless ``on_error`` raises its own refusal."""
     body = str(text if text is not None else "")
     ref: Dict[str, Any] = {"role": role, "part": part, "seat_id": seat_id, "chars": len(body),
                            "status": "retained" if body else "empty", "ref": None}
@@ -194,13 +195,13 @@ def retain_text_source(drive_root: Any, task_id: str, *, record_id: str, seat_id
         return ref
     try:
         from ouroboros.artifacts import store_actor_source_bytes
-
         owner = _task_for_sources(task_id)
         ref["ref"] = store_actor_source_bytes(
-            drive_root, owner, category=_SOURCE_CATEGORY, data=body.encode("utf-8"), extension="txt",
+            drive_root, owner, category=_SOURCE_CATEGORY, data=body.encode("utf-8"), extension="txt", loose=loose, fsync=loose,
             source_id=f"review-ledger-{record_id}-{seat_id}-{role}" + (f"-{part}" if part else ""))
         ref["task_id"] = owner
     except Exception as exc:
+        on_error(exc)
         ref.update(status="unavailable", error=f"{type(exc).__name__}: {exc}")
     return ref
 
@@ -273,12 +274,16 @@ def record_sources_resolvable(drive_root: Any, payload: Dict[str, Any]) -> bool:
     return all(source_ref_resolvable(drive_root, task_id, ref) for ref in refs if isinstance(ref, dict) and "role" in ref)
 
 
-def _read_json(path: pathlib.Path) -> Optional[Dict[str, Any]]:
+def _read_json(path: pathlib.Path, *, soft: bool = False) -> Optional[Dict[str, Any]]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        if isinstance(payload, dict):
+            return payload
+        raise ValueError("expected a JSON object")
+    except (OSError, ValueError) as exc:
+        if not soft and not isinstance(exc, FileNotFoundError):
+            raise ValueError(f"review ledger record {path.stem} could not be read") from exc
         return None
-    return payload if isinstance(payload, dict) else None
 
 
 def record_revision(record: Dict[str, Any]) -> int:  # zero-aware: a reservation is 0, an unnumbered record 1
@@ -327,8 +332,8 @@ def _write_and_index(drive_root: Any, path: pathlib.Path, payload: Dict[str, Any
 
 
 def write_record(drive_root: Any, record: Any) -> Dict[str, Any]:
-    """Write the record atomically, then index it. An existing equal or newer revision wins and
-    is returned unchanged (``review_projection._keep_newer_producer_facts`` precedent)."""
+    """Write the record atomically, then index it. An existing equal or newer revision wins and is returned unchanged
+    (``review_projection._keep_newer_producer_facts`` precedent); unreadable bytes stay and raise ``ValueError``."""
     payload = _payload(record)
     path = record_path(drive_root, payload["record_id"])
     with _ledger_lock(drive_root):
@@ -348,8 +353,8 @@ class RecordUnchanged(Exception):
 
 
 def revise_record(drive_root: Any, record_id: str, mutate: Callable[[Dict[str, Any]], Any]) -> Optional[Dict[str, Any]]:
-    """Locked read-modify-write that raises ``revision`` by one; ``None`` when absent. A mutation that
-    raises ``RecordUnchanged`` (a rejoin, an already settled record) returns the record as it is."""
+    """Locked read-modify-write that raises ``revision`` by one; ``None`` when absent, unreadable bytes stay and raise
+    ``ValueError``. A mutation raising ``RecordUnchanged`` (a rejoin, a settled record) returns the record as it is."""
     path = record_path(drive_root, record_id)
     with _ledger_lock(drive_root):
         current = _read_json(path)
@@ -368,19 +373,13 @@ def revise_record(drive_root: Any, record_id: str, mutate: Callable[[Dict[str, A
 
 
 def load_record(drive_root: Any, record_id: str) -> Optional[Dict[str, Any]]:
-    """The full record by id (junction for the PR/merge reader): ``None`` when no such
-    record exists; ``ValueError`` when the file is there but cannot be read as a record,
-    so a corrupt record is never reported as absent."""
+    """Read the full record by id for the PR/merge reader. An inadmissible id or
+    a missing file returns ``None``; unreadable bytes raise ``ValueError``."""
     try:
         path = record_path(drive_root, record_id)
     except ValueError:
         return None
-    if not path.exists():
-        return None
-    payload = _read_json(path)
-    if payload is None:
-        raise ValueError(f"review ledger record {record_id} exists but is not readable as a record")
-    return payload
+    return _read_json(path)
 
 
 def note_author_decision(drive_root: Any, record_id: str, decision: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -446,10 +445,10 @@ def attach_tests_evidence(drive_root: Any, record_id: str, *, tests: Dict[str, A
 
 
 def index_row(drive_root: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Bounded projection of one record. Heavy fields are stripped only when the record
-    and every retained source it names resolve on disk
-    (``review_state_custody._strip_attempt_heavy_payload`` precedent); a row whose
-    source is not resolvable keeps them, so nothing is lost silently."""
+    """Bounded projection of one record, its custody ``retry_key`` beside its purchase id (an older row's
+    ``review_wave_id`` was that key). Heavy fields are stripped only when the record and every retained source it
+    names resolve on disk (``review_state_custody._strip_attempt_heavy_payload`` precedent); a row whose source is
+    not resolvable keeps them, so nothing is lost silently."""
     verdict, panel, subject = (dict(payload.get(k) or {}) for k in ("verdict", "panel", "subject"))
     resolvable = record_sources_resolvable(drive_root, payload)
     row: Dict[str, Any] = {
@@ -464,7 +463,7 @@ def index_row(drive_root: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
         "verdict": {k: verdict.get(k) for k in ("aggregate", "per_question", "quorum", "degraded_reasons")},
         "panel": {k: panel.get(k) for k in ("seats", "additional_seats", "distinct_models", "distinct_engines", "single_model_panel")},
         "cost": payload.get("cost"), "dispatch_refusal": payload.get("dispatch_refusal"),
-        "reuse_key": str((payload.get("fingerprints") or {}).get("reuse_key") or ""),
+        **{key: str((payload.get("fingerprints") or {}).get(key) or "") for key in ("reuse_key", "retry_key")},
         "source_ref": {"kind": "review_ledger_record", "path": f"state/{LEDGER_SUBDIR}/{payload['record_id']}.json"},
         "heavy_stripped": resolvable,
     }
@@ -594,7 +593,7 @@ def _preflight_heads(drive_root: Any) -> Dict[str, Any]:
     """Read saved heads or the bounded legacy window. Incomplete history cannot establish absence."""
     path, saved = ledger_dir(drive_root) / PREFLIGHT_HEADS_NAME, None
     if path.exists():
-        data = _read_json(path)
+        data = _read_json(path, soft=True)
         if (data is None or not isinstance(data.get("heads"), dict)
                 or not isinstance(data.get("complete"), bool) or not isinstance(data.get("unordered", {}), dict)
                 or any(type(at) not in (int, float) for at in data.get("unordered", {}).values())
@@ -619,7 +618,7 @@ def _keep_preflight_head(drive_root: Any, look: Optional[Dict[str, Any]], proof:
     while the index still holds the looks that order them."""
     path = ledger_dir(drive_root) / PREFLIGHT_HEADS_NAME
     root = str(((look or {}).get("subject") or {}).get("root") or "")
-    if not root and path.exists() and ((saved := _read_json(path)) is None or "order" in saved):
+    if not root and path.exists() and ((saved := _read_json(path, soft=True)) is None or "order" in saved):
         return
     from ouroboros.review_state import place_preflight_look, preflight_head_keys
 
@@ -635,7 +634,7 @@ def _keep_preflight_head(drive_root: Any, look: Optional[Dict[str, Any]], proof:
     kept, bounds = ({k: v for k, v in held.items() if not k or pathlib.Path(k).exists()} for held in (heads, unordered))
     data.update(heads=kept, unordered=bounds,
                 complete=data["complete"] and len(kept) == len(heads) and len(bounds) == len(unordered))
-    if _read_json(path) != data:  # a replayed placement that changes nothing writes nothing
+    if _read_json(path, soft=True) != data:  # a replayed placement that changes nothing writes nothing
         write_text_atomic(path, json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
 
 
@@ -1063,7 +1062,7 @@ def build_rows(facts: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Join roster, actors and executions. A legacy raw row without parts is a packet seat asked change."""
     structured = dict(facts.get("structured") or {})
     executions, since = dict(facts.get("slot_executions") or {}), str(structured.get("started_ts") or "")
-    raws = [r for r in (facts.get("triad_raw") or []) if isinstance(r, dict)]
+    raws = [r for r in (facts.get("triad_raw") or []) if isinstance(r, dict) and not fit_withheld(r)]
     plans = list(structured.get("rows") or []) or [
         {"slot_id": r.get("slot_id") or "", "model": r.get("model_id") or "", "route": r.get("route") or "api_chat",
          "parts": list(r.get("parts") or (PART_CHANGE,)), "retrieves": PART_COUPLING in (r.get("parts") or ()),
@@ -1103,9 +1102,9 @@ def _retain_wave_sources(drive_root: Any, task_id: str, record_id: str, rows: Li
         _retain_seat_text(drive_root, task_id, record_id, seat)
 
 
-def _retain_seat_text(drive_root: Any, task_id: str, record_id: str, seat: dict) -> None:
+def _retain_seat_text(drive_root: Any, task_id: str, record_id: str, seat: dict, *, retain=True) -> None:
     """Pending notes remain historical evidence; only terminal answers/failures are current sources."""
-    if seat.get("raw_text"):
+    if retain and seat.get("raw_text"):
         pending = seat_open(seat)
         role = "pending" if pending else "response" if seat.get("status") in ANSWERED_STATUSES else "failure"
         seat.setdefault("historical_source_refs" if pending else "source_refs", []).append(retain_text_source(
@@ -1189,47 +1188,48 @@ def round_sha_of(*, rebuttal_sha: str = "", questions: Any = (), goal: str = "",
     return hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _reusable_in(drive_root: Any, key: str, path: pathlib.Path, lookup: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """The newest settled, dispatched record of ``key`` indexed in ONE segment, else ``None``."""
+def _reusable_in(drive_root, key, path, lookup, legacy_key, owner_task, gap):
     rows = [row for row in iter_jsonl_objects(path) if isinstance(row, dict)]
-    lookup["rows_read"] = int(lookup.get("rows_read") or 0) + len(rows)
+    lookup["rows_read"] += len(rows)
     for row in reversed(rows):
-        if str(row.get("reuse_key") or "") != key:
+        candidate = str(row.get("reuse_key") or "")
+        historical = bool(candidate and legacy_key and candidate != key and candidate == legacy_key(row))
+        if candidate != key and not historical:
             continue
-        try:
+        record = None
+        with contextlib.suppress(ValueError):
             record = load_record(drive_root, str(row.get("record_id") or ""))
-        except ValueError:
-            continue
-        if (record is not None and record.get("state") == STATE_SETTLED
-                and str((record.get("fingerprints") or {}).get("reuse_key") or "") == key and reusable_outcome(record)):
-            return record
-    return None
+        fingerprints = (record or {}).get("fingerprints")
+        bound = (isinstance(fingerprints, dict) and record.get("record_id") == row.get("record_id")
+                 and fingerprints.get("reuse_key") == candidate and (not historical or legacy_key(record) == candidate))
+        if bound and record.get("state") == STATE_SETTLED and reusable_outcome(record):
+            return record, gap
+        if historical and (not bound and row.get("state") == STATE_SETTLED or (
+                owner_task and row.get("task_id") == owner_task and (not bound or record.get("state") != STATE_SETTLED))):
+            raise ValueError(f"The indexed prior review {row.get('record_id')} cannot be verified; no new review was sent.")
+        if not bound and candidate == key and owner_task and row.get("task_id") == owner_task and (
+                row.get("state") == STATE_SETTLED and row.get("surface") in {"change", "preflight"} and not row.get("dispatch_refusal")):
+            gap = gap or str(row.get("record_id") or "unknown")
+    return None, gap
 
 
-def find_reusable(drive_root: Any, reuse_key: str, *, lookup: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-    """The newest SETTLED, DISPATCHED record carrying this reuse key, else ``None``.
-    A pending record, a refusal (``NOT_DISPATCHED``) or an unperformed wave is never
-    reused: the author is owed a real wave, not a replayed gap (advisers alone who all answered are: ``reusable_outcome``).
-
-    The read is staged and disclosed. The bounded hot index (``INDEX_MAX_BYTES``) is
-    read first; archived segments are opened only after a hot miss — every new
-    subject is one — newest first, and only until the first match. ``lookup``, when
-    given, receives what the call read: ``rows_read`` and ``archive_segments`` (the
-    segments opened), and an archive read is logged with those counts."""
-    key = str(reuse_key or "").strip()
+def find_reusable(drive_root, reuse_key, *, lookup=None, legacy_key=None, owner_task=""):
+    """First usable settled record: hot, then newest archive first; count reads and recheck legacy keys against full records."""
     facts = lookup if lookup is not None else {}
     facts.update({"rows_read": 0, "archive_segments": 0})
-    if not key:
+    if not (key := str(reuse_key or "").strip()):
         return None
-    record = _reusable_in(drive_root, key, index_path(drive_root), facts)
+    record, gap = _reusable_in(drive_root, key, index_path(drive_root), facts, legacy_key, owner_task, None)
     for segment in reversed(_index_segments(drive_root)) if record is None else ():
         facts["archive_segments"] += 1
-        record = _reusable_in(drive_root, key, segment, facts)
+        record, gap = _reusable_in(drive_root, key, segment, facts, legacy_key, owner_task, gap)
         if record is not None:
             break
     if facts["archive_segments"]:
         log.info("review ledger reuse lookup missed the hot index and opened %d archived segment(s) (%d rows read, %s)",
                  facts["archive_segments"], facts["rows_read"], "found" if record is not None else "no settled record")
+    if record is None and gap is not None:
+        raise ValueError(f"The indexed prior review {gap} cannot be verified; no new review was sent.")
     return record
 
 
@@ -1302,7 +1302,7 @@ def build_wave_record(facts: Dict[str, Any], *, surface: str, record_id: str = "
         enforcement_blocks=bool(facts.get("enforcement_blocks")),
         panel={**panel_facts(rows, composition=str(facts.get("composition") or "full_pool"),
                           reason=str(facts.get("composition_reason") or ""), chosen_by=str(facts.get("chosen_by") or "owner")),
-               **dict(facts.get("panel") or {}),
+               **panel_submission_facts(facts),
                "not_reached": panel_not_reached(rows, lost_is_terminal=bool(facts.get("lost_seat_terminal")))},
         rows=rows, verdict=verdict,
         tests=dict(facts.get("tests") or {"policy": "NOT_RUN", "result": UNKNOWN}),
@@ -1389,17 +1389,17 @@ def settle_pending_payload(prior: Dict[str, Any], fresh: Dict[str, Any]) -> Dict
         merged = {**{k: v for k, v in kept.items() if k not in alone}, **row,
                   **{field: kept[field] for field in ROW_PROVENANCE_FIELDS if field in kept}, **_settled_sources(kept, row)}
         rows.append(merged)
-    settled["rows"], surface, gate_reason = rows, settled.get("surface"), str((fresh.get("verdict") or {}).get("reason") or "")
+    prior_verdict, fresh_verdict = prior.get("verdict") or {}, fresh.get("verdict") or {}
+    settled["rows"], surface, gate_reason = rows, settled.get("surface"), str(fresh_verdict.get("reason") or "")
     counted_open = any(seat_open(r) for r in counted_roster(rows, surface) if not r.get("additional"))
     still_open = counted_open or (surface == "commit_gate" and prior.get("state") != STATE_SETTLED and any(map(seat_open, rows)))
     verdict = reduce_verdict(rows, gate_blocked=gate_reason.startswith("gate_block"), gate_reason=gate_reason.removeprefix("gate_block:"),
                              pending=counted_open, dispatch_refusal=settled.get("dispatch_refusal"))
     for name in (*HEAVY_VERDICT_FIELDS, "degraded_reasons", "wave_failures"):
-        values = [*((prior.get("verdict") or {}).get(name) or []), *((fresh.get("verdict") or {}).get(name) or [])]
-        verdict[name] = _merge_evidence(values)
-    settled.update(verdict=verdict, state=STATE_PENDING if still_open else STATE_SETTLED,
+        if name != "wave_failures" or name in prior_verdict or name in fresh_verdict:
+            verdict[name] = _merge_evidence(prior_verdict.get(name) or [], fresh_verdict.get(name) or [])
+    settled.update(verdict=verdict, cost=record_cost(rows), state=STATE_PENDING if still_open else STATE_SETTLED,
                    panel={**settled.get("panel", {}), "not_reached": panel_not_reached(rows, lost_is_terminal=not still_open)})
-    settled["cost"] = record_cost(rows)
     return settled
 
 
@@ -1453,14 +1453,14 @@ def open_additional_seats(record: Optional[Dict[str, Any]]) -> bool:
     return (bool(record) and record.get("state") == STATE_SETTLED and not record.get("dispatch_refusal")
             and any(map(seat_open, rows)) and not any(seat_open(r) for r in counted_roster(rows, "") if not r.get("additional")))
 
-def settle_from_collected(drive_root: Any, record_id: str, raws: Iterable[Dict[str, Any]], *,
+def settle_from_collected(drive_root: Any, record_id: str, raws: Iterable[Dict[str, Any]], *, writer=None,
                           accept: Optional[Callable[[Dict[str, Any], Dict[str, Any], Dict[str, Any]], bool]] = None) -> Optional[Dict[str, Any]]:
     """Settle a pending record from collected answers (``review_pause``), or close an open additional adviser on a
     settled mixed record with matching nonempty operation/wave identity (keeping counted answers, verdict, both
     questions, author decision and settled state). ``None`` when absent; unchanged records return as they are."""
     from ouroboros.reviewer_slot_config import collected_slot_execution
     by_slot = {str(raw.get("slot_id") or ""): raw for raw in raws if isinstance(raw, dict)}
-    def _mutate(prior: Dict[str, Any]) -> Dict[str, Any]:
+    def _mutate(prior: Dict[str, Any], *, retain=True) -> Dict[str, Any]:
         settled_mixed = open_additional_seats(prior)
         if prior.get("state") != STATE_PENDING and not settled_mixed:
             raise RecordUnchanged()
@@ -1487,7 +1487,7 @@ def settle_from_collected(drive_root: Any, record_id: str, raws: Iterable[Dict[s
                     _apply_execution(seat, collected_slot_execution(seat, raw, surface=str(prior.get("surface") or ""), record_id=record_id), "")
                     applied.append({**raw, "answers": seat["answers"]} if out.get("answers") and not raw.get("answers") else raw)
                     closed_verdicts[sid] = row_verdict(seat)
-                    _retain_seat_text(drive_root, task_id, record_id, seat)
+                    _retain_seat_text(drive_root, task_id, record_id, seat, retain=retain)
                     seat.update(_settled_sources(row, seat))
             seat.pop("raw_text", None)
             rows.append(seat)
@@ -1504,7 +1504,7 @@ def settle_from_collected(drive_root: Any, record_id: str, raws: Iterable[Dict[s
             verdict.update({key: _merge_evidence(before.get(key) or [], found[key]) for key in HEAVY_VERDICT_FIELDS}, **{key: list(before.get(key) or []) for key in ("degraded_reasons", "wave_failures")})
         return {**prior, "rows": rows, "verdict": verdict, "state": STATE_SETTLED if settled_mixed or not still_open else STATE_PENDING,
                 "cost": record_cost(rows), "panel": {**dict(prior.get("panel") or {}), "not_reached": panel_not_reached(rows, lost_is_terminal=not still_open)}}
-    return revise_record(drive_root, record_id, _mutate)
+    return writer(_mutate) if writer is not None else revise_record(drive_root, record_id, _mutate)
 
 
 def mark_provenance_unknown(record: ReviewLedgerRecord) -> ReviewLedgerRecord:

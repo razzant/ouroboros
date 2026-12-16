@@ -165,6 +165,116 @@ def _settled(entry):
     until(lambda: entry.key not in review_custody._ACTIVE)
 
 
+@pytest.mark.parametrize(("busy", "crossed", "closed_at_binding"), [
+    pytest.param(False, True, False, id="generation-advanced"),
+    pytest.param(True, False, False, id="busy-then-mail"),
+    pytest.param(True, True, False, id="busy-then-generation-advanced"),
+    pytest.param(False, True, True, id="closed-at-binding"),
+])
+def test_receptive_start_keeps_attention_and_fences_unarmed_preparation(session, monkeypatch, busy, crossed, closed_at_binding):
+    from ouroboros.owner_mailbox import drain_owner_entries, write_owner_message
+    from ouroboros.store import StoreBusy
+
+    f, outcome = session, {}
+    request = _request(f)
+    if not crossed:
+        f.poll_release.clear()
+
+    def contended(*_args, **_kwargs):
+        raise StoreBusy("only the initial generation read was busy", reason="contention")
+
+    def author():
+        with _parent(f) as parent:
+            parent.tool_context = f.ctx
+            if closed_at_binding:
+                owner_pause.install_fence(f.root, TASK, request_id="pause-before-binding")
+            with monkeypatch.context() as during_binding:
+                if busy:
+                    during_binding.setattr(owner_pause, "read_fence", contended)
+                binding = review_pause.receptive_binding(f.ctx)
+            with review_pause.receptive_author(binding):
+                if crossed:
+                    if not closed_at_binding:
+                        owner_pause.install_fence(f.root, TASK, request_id="pause-before-wait")
+                    released = owner_pause.release_fence(f.root, TASK, reason="test_quick_release")
+                    assert released["generation"] == 1 and not released.get("resume_grant")  # no grant consumed here
+                outcome["actor"] = _run(f, request).actors[0]
+
+    thread = threading.Thread(target=author, daemon=True)
+    f.threads.append(thread)
+    thread.start()
+    try:
+        if not crossed:
+            assert f.poll_entered.wait(10), outcome
+            entry = _entry(request)
+            write_owner_message(f.root, "Leave this wait while the bound reviewer answers", TASK)
+        thread.join(10)
+        assert not thread.is_alive(), "the reviewer is still held; the author must receive its mailbox"
+        actor = outcome["actor"]
+        if crossed:
+            assert not f.posts and not f.checkpoints and not f.reads
+            assert actor["operation_state"] == "not_dispatched" and not actor["late_result_pending"], actor
+            if busy:
+                assert actor["failure_code"] == "owner_pause_generation_unreadable", actor
+            else:
+                assert actor["usage"]["owner_pause_preparing"], actor
+            until(lambda: review_custody._attempt_key(request, _slot()) not in review_custody._ACTIVE)
+            with _parent(f) as parent:
+                parent.tool_context = f.ctx
+                with review_pause.receptive_author(review_pause.receptive_binding(f.ctx)):
+                    sent = _run(f, request).actors[0]
+            assert len(f.posts) == 1 and sent["status"] == "ok", sent
+            assert sent["operation_id"] != actor["operation_id"], "a synchronous non-send is not a late receipt"
+            return
+        assert not f.poll_release.is_set() and actor["operation_state"] == "in_flight"
+        assert actor["usage"]["author_left_for"] == review_pause.ADDRESSED_EVENT
+        assert [row["text"] for row in drain_owner_entries(f.root, TASK, set(), 1)] == [
+            "Leave this wait while the bound reviewer answers"]
+        assert len(f.posts) == 1
+    finally:
+        f.poll_release.set()
+    _settled(entry)
+    with _parent(f):
+        final = _run(f, request).actors[0]
+    assert final["operation_id"] == actor["operation_id"] and final["status"] == "ok" and len(f.posts) == 1
+
+
+@pytest.mark.parametrize("replay", [False, True], ids=["fresh", "exact-replay"])
+def test_transient_binding_contention_after_released_pause_keeps_review_send(session, monkeypatch, replay):
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.store import StoreBusy
+
+    f = session
+    request = _request(f, "advisory_review")  # no automatic retry after the deliberately lost first ACK
+    with _parent(f) as parent:
+        parent.tool_context = f.ctx
+        if replay:
+            FakeGateway.start_error = ClaudexorUnavailable("daemon_unreachable", "POST outcome unknown", status_code=0)
+            first = _run(f, request).actors[0]
+            assert first["operation_state"] == "in_flight" and first["late_result_pending"], first
+            until(lambda: review_custody._attempt_key(request, _slot()) not in review_custody._ACTIVE)
+            assert len(f.posts) == 1
+        owner_pause.install_fence(f.root, TASK, request_id="older-pause")
+        assert owner_pause.release_fence(f.root, TASK, reason="test_quick_release")["generation"] == 1
+        read_fence, misses = owner_pause.read_fence, []
+
+        def busy_once(*args, **kwargs):
+            if not misses:
+                misses.append(True)
+                raise StoreBusy("first binding probe was busy", reason="contention")
+            return read_fence(*args, **kwargs)
+
+        with monkeypatch.context() as during_binding:
+            during_binding.setattr(owner_pause, "read_fence", busy_once)
+            binding = review_pause.receptive_binding(f.ctx)
+        with review_pause.receptive_author(binding):
+            result = _run(f, request).actors[0]
+    assert misses and result["status"] == "ok", result
+    assert len(f.posts) == 1 + replay
+    if replay:
+        assert f.posts[0] == f.posts[1] and first["operation_id"] == result["operation_id"]
+
+
 @pytest.mark.parametrize(("fast_resume", "surface"), [
     pytest.param(False, "multi_model_review", id='pause-held-multi_model_review'),
     pytest.param(True, "scope_review", id='fast-resume-scope_review'),
@@ -235,6 +345,7 @@ def test_started_session_finishes_and_collects_without_another_post(session, res
 @pytest.mark.parametrize("remote_state", ["started", "unknown"])
 def test_recovered_invocation_is_not_reclassified_as_unsent(session, remote_state):
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
     f = session
     request = _request(f, "advisory_review")  # one attempt; no transport retry in this surface
     if remote_state == "unknown":
@@ -263,21 +374,25 @@ def test_recovered_invocation_is_not_reclassified_as_unsent(session, remote_stat
     assert entry.started_at == "" and not owner_pause.episode_armed(entry.episode)
     pending = _pause(f, outcome)
     assert pending["operation_state"] == "in_flight" and pending["late_result_pending"]
-    assert not entry.pause_before_launch and not entry.episode.get("pause_before_launch")
+    # Only the unconfirmed handoff needs a fence against a new local POST. A bound run can still be read.
+    replay = remote_state == "unknown"
+    assert entry.pause_before_launch is replay and entry.episode["pause_before_launch"] is replay
     assert pending["usage"]["pending_invocation_id"] == token
+    assert bool(pending["usage"].get("delegated_run_id")) is not replay
+    _resume(f, outcome)
     f.checkpoint_release.set()
     f.poll_release.set()
     _settled(entry)
     assert len(f.posts) == 1, "recovery under Pause sent another POST"
     if remote_state == "unknown":
-        assert entry.actor.operation_state == "custody_lost" and entry.actor.late_result_pending
+        assert (entry.actor.operation_state, entry.actor.failure_code) == ("in_flight", REVIEW_START_LOOKUP_ONLY)
+        assert entry.actor.late_result_pending
         assert entry.retry_state["pending_invocation_id"] == token
         retained = delegate_custody.invocation_record(f.root, token)
         assert retained["state"] == "pending" and retained["request"] == original["request"]
         assert not [project for gateway in FakeGateway.instances for project in gateway.removals]
     else:
         assert entry.actor.status == "ok" and entry.actor.operation_id == operation_id
-    _resume(f, outcome)
     with _parent(f):
         collected = _run(f, request).actors[0]
     assert collected["operation_id"] == operation_id and len(f.posts) == 1

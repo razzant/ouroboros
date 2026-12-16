@@ -28,3 +28,14 @@ def _write(ctx, **over):
               "done_when": [{"id": "c1", "claim": "exactly 5 slides", "support": "count them"}], "affected_paths": []}
     fields.update(over)
     return _call(ctx, **fields)
+
+
+def plan_with_open_and_withdrawn_objections(harness):
+    """A real recorded council that leaves the export objection open and withdraws the title objection."""
+    ctx = harness.make_ctx()
+    sub = harness.install({'s1': _reply('Two gaps.', objections=[('o1', 'no export path'), ('o2', 'no title slide')]),
+                           's2': _reply('Fine.'), 's3': _reply('Fine.')})
+    _write(ctx, ask='council')
+    sub.answers['s1'] = _reply('The title is there now.', withdrawn=[('o2', 'revision 2 added a title slide')])
+    _call(ctx, plan='Outline first, add a title slide, then draft each slide.', ask=['s1'], message='title added')
+    return ctx

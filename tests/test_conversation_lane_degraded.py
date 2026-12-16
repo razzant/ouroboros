@@ -383,6 +383,77 @@ def test_inline_start_phases_reach_the_admitted_row(degraded, monkeypatch, execu
     assert all(frame.get("phase_generation") == meta["phase_generation"] for frame in frames)
 
 
+@pytest.mark.parametrize("executor,raises", [(EXECUTOR_INLINE_CALL, False), (EXECUTOR_INLINE_DEGRADED, False),
+                                             (EXECUTOR_INLINE_DEGRADED, True)])
+def test_a_still_live_inline_executor_has_a_stop_wait_not_a_failed_kill(degraded, monkeypatch, caplog, executor, raises):
+    from ouroboros.cancel_intents import active_intent, request_cancel
+    from ouroboros.gateway import tasks as routes
+    from supervisor import queue, worker_pool_lifecycle
+
+    taken, joined, incidents = [], [], []
+    entered, release = threading.Event(), threading.Event()
+
+    def handle(_task):
+        entered.set()
+        release.wait(10)
+        return []
+
+    def arm(task_id):
+        taken.append(task_id)
+        if raises:
+            raise OSError("could not arm cooperative control")
+
+    monkeypatch.setattr(degraded.actor, "handle_task", handle)
+    monkeypatch.setattr(inline_carrier, "arm_inline_stop", arm)
+    monkeypatch.setattr(worker_pool_lifecycle, "kill_worker_tree", lambda *_a, **_kw: pytest.fail("a thread has no process to kill"))
+    monkeypatch.setattr(routes, "_record_cascade_incident", lambda *args: incidents.append(args))
+    task = {"id": "inline-stop", "chat_id": 1, "text": "hello", "metadata": {}}
+    with queue._queue_lock:
+        meta = conversation_lane.admit_turn(task, chat_id=1, client_message_id="cm-stop", reserved=True)
+    assert conversation_lane.publish_awaiting_rows()
+    with queue._queue_lock:
+        slot = inline_carrier.start_inline_turn(meta, executor=executor, reason="test")
+    try:
+        assert entered.wait(5)
+        join = slot.proc.join
+        later_press = {}
+
+        def short_join(timeout):
+            if raises and not joined:  # a second press lands during the first failed teardown
+                later_press.update(request_cancel(degraded.root, task["id"], source="http_cascade",
+                                                   scope="cascade", stop_action_id="second-press"))
+            joined.append(timeout)
+            join(0)
+
+        with monkeypatch.context() as shortened:
+            shortened.setattr(slot.proc, "join", short_join)
+            intent = request_cancel(degraded.root, task["id"], source="http_cascade", scope="cascade", stop_action_id="press")
+            response = routes._drive_stop(task["id"], intent, cascade=True)
+        assert response.status_code == 202 and active_intent(degraded.root, task["id"])["state"] == "requested"
+        assert workers.RUNNING[task["id"]] is meta and slot.proc.is_alive() and not slot.reaping
+        assert joined == [5] * 4 and taken == [task["id"]]
+        rows = [json.loads(line) for line in (degraded.root / "logs" / "supervisor.jsonl").read_text().splitlines()]
+        stops = [row for row in rows if row.get("type") == "cancel_intent" and row.get("task_id") == task["id"]]
+        waits = [row["waiting_for"] for row in stops if row.get("event") == "cascade_waiting"]
+        assert waits == ([] if raises else ["inline_executor"])
+        assert bool(incidents) is raises
+        assert not [row for row in caplog.records if "survived kill escalation" in row.getMessage()]
+        assert bool([row for row in caplog.records if "inline Stop request failed" in row.getMessage()]) is raises
+        first_claim = next(row for row in stops if row.get("event") == "claimed")
+        first_release = next(row for row in stops if row.get("event") == "claim_released")
+        assert (first_release["request_id"], first_release["control_id"]) == (
+            first_claim["request_id"], first_claim["control_id"])
+        if raises:
+            current = active_intent(degraded.root, task["id"])
+            assert current["request_id"] == later_press["request_id"] == first_claim["request_id"]
+            assert current["followup_stop"]["control_id"] == later_press["followup_stop"]["control_id"]
+            assert current["followup_stop"]["control_id"] != first_claim["control_id"]
+            assert first_release["error"] == "inline Stop request failed"
+    finally:
+        release.set()
+        _await_inline(slot)
+
+
 # ---- a live Presence author's negative pseudo-slot: only the boot's old-workers stop spares it (#3149) ----------
 
 @pytest.fixture

@@ -5,7 +5,7 @@ Extracted from loop.py (v7 L-B split); loop.py re-exports every name."""
 
 from __future__ import annotations
 
-from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, bound_host_row
+from ouroboros.context_budget import FIT_RESERVE_PREFIX, HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, bound_host_row
 from ouroboros.context_view_facts import CONTEXT_FACTS_NAME, FRESH_FACTS_KEY, size_refusal
 from ouroboros.config import runtime_setting
 
@@ -353,6 +353,7 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
     metadata = getattr(ctx, "task_metadata", None)
     metadata = metadata if isinstance(metadata, dict) else {}
     from ouroboros.answer_facts import answer_source, card_input, unrecorded_entry_input
+    from ouroboros.chat_references import corpus_reply_target
     from ouroboros.delegated_owner_projection import COPY_EVENT, COPY_WORDS, door_words
     from ouroboros.dialogue_provenance import run_origin
     from ouroboros.owner_quiz import late_answer_ref, late_answer_owner_text
@@ -423,12 +424,13 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
             composed = isinstance(author, dict) and author.get("kind") == "ui_control"
             stamped = run_origin({"metadata": metadata})["owner_ingress"] and not composed
             root = getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None)
-            target = reply_target(root, metadata.get("reply_reference")) if stamped else {}
+            door = metadata.get("origin_message_ref") or {}
+            read_reply = corpus_reply_target if stamped and door.get("row_sha256") else reply_target
+            target = read_reply(root, metadata.get("reply_reference")) if stamped else {}
             # A late answer's head: my human's words with the card they answered, never the host's frame; a press
             # without words is their act, kept under the door's own message id and time.
             if stamped and (submitted := card_input(metadata, root, "initial_user")):
                 from ouroboros.safety_evidence import opening_card_mail_kind
-                door = metadata.get("origin_message_ref") or {}
                 opening_kind = opening_card_mail_kind(submitted)
                 _loop()._record_owner_directive(ctx, source=submitted["source"], content=submitted["content"],
                         reply_to=submitted.get("reply_to"), origin={**{key: door.get(key) for key in ("chat_id", "client_message_id", "ts", "row_sha256")},
@@ -442,14 +444,13 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
                 content = ""
             elif snapshot.get("attachments") and isinstance(metadata.get("origin_message_text"), str):
                 content = metadata["origin_message_text"]
-            door = metadata.get("origin_message_ref") or {}  # its hash proves where my human's words end in the content
             _loop()._record_owner_directive(ctx, source="initial_user" if stamped else "initial_text", content=content,
                                             origin={"row_sha256": door["row_sha256"], **door_words(door, content)}
                                             if stamped and door.get("row_sha256") else None,
                                             attachments=snapshot.get("attachments"), reply_to=target or None)
             break
     schedule_text()
-    return target
+    return {} if (target or {}).get("kind") == "work_card" else target  # the preview is not an authored source row
 
 
 def owner_source_sha256(ctx: Any) -> str:
@@ -992,7 +993,9 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
                          focus_fact: str = "", subagents_fact: Optional[str] = None,
                          now: Optional[float] = None) -> tuple[str, Dict[str, Any]]:
     """Build the round's ``[CONTEXT_FACTS]`` text and its structured delta state (5A)."""
-    from ouroboros.context_budget import OWNER_LOW_TARGET_TOKENS, delta_segment, facts_delta_baseline, over_target_cue
+    from ouroboros.context_budget import (
+        OWNER_LOW_TARGET_TOKENS, PLANNED_REPLY_CAP_PREFIX, delta_segment, facts_delta_baseline, over_target_cue,
+    )
     from ouroboros.context_runtime_facts import round_clock_fact
     from ouroboros.context_source_view import superseded_host_fact
     from ouroboros.event_usage import format_cumulative_token_fact
@@ -1057,16 +1060,18 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
             how = "fresh same-model measurement at comparable input size"
         if usage.get("_context_measurement_basis") == "refused_input":  # a changed candidate is counted, not stated
             how = "host estimate at the density of the size-refused request: its provider-stated input over its estimate"
-        floor = int(usage.get("_context_response_reserve_tokens") or reserve or 0)
+        planned_cap = int(reserve or 0)
+        floor = int(usage.get("_context_response_reserve_tokens") or planned_cap)
+        fit_suffix = f" ({FIT_RESERVE_PREFIX}{floor:,})" if floor != planned_cap else ""
         parts.append(f"input ~{int(estimate):,} before this line ({how})")
-        delta_segment(parts, carried, delta_state, "reserve", f"reply reservation {int(reserve or 0):,}"
-                      + (f" (reply floor {floor:,})" if floor != int(reserve or 0) else ""))
-        # Known-window admission acts on this prediction; a reservation is no provider observation.
+        delta_segment(parts, carried, delta_state, "reserve", f"{PLANNED_REPLY_CAP_PREFIX}{planned_cap:,}{fit_suffix}")
+        # Admission prices the fit reserve; each physical attempt records what it actually sends.
         parts.append(f"predicted free ~{int(capacity) - int(estimate) - floor:,}" if capacity is not None
                      and refused is None else "free unknown (acceptance established no reply room)")
         book = int(usage.get("_context_required_book_tokens") or 0)
         if effective_target is not None:  # a directly required handbook stands beside the target, never inside it
             input_only = target_input is not None
+            balance_suffix = "" if input_only else fit_suffix
             excess = (int(estimate) - int(effective_target) - book) if input_only else (
                 int(estimate) + floor - int(effective_target) - book)
             if excess > 0:
@@ -1082,14 +1087,12 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
                 cue = over_target_cue(input_only=input_only, compact_callable=compact_callable, window_capped=capped)
                 emit_cue = bool(cue and (not over_active or cue_shown != cue))
                 cue_suffix = f" ({cue})" if emit_cue else ""
-                floor_suffix = f" (reply floor {floor:,})" if (not input_only and floor != int(reserve or 0)) else ""
-                parts.append(f"over target {excess:,}{cue_suffix}{floor_suffix}")
+                parts.append(f"over target {excess:,}{cue_suffix}{balance_suffix}")
                 delta_state["over_target_active"] = True
                 if emit_cue:
                     delta_state["over_target_cue_shown"] = cue
             else:
-                floor_suffix = f" (reply floor {floor:,})" if (not input_only and floor != int(reserve or 0)) else ""
-                parts.append(f"target room {-excess:,}{floor_suffix}")
+                parts.append(f"target room {-excess:,}{balance_suffix}")
                 delta_state["over_target_active"] = False
     from ouroboros.context_compaction import context_units
     from ouroboros.tools.compact_context import view_count_facts
@@ -1141,7 +1144,8 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
     if tool_ctx is not None:
         try:  # a facts row never takes the round down: an unreadable clock is said, not raised
             parts.append(round_clock_fact(tool_ctx, now, carried=carried, delta_state=delta_state))
-            parts.extend(part for part in (nanny_burn_fact(tool_ctx), _final_answer_fact(tool_ctx)) if part)
+            marker = _final_answer_fact(tool_ctx, getattr(ctx, "_pending_trace_calls", 0))
+            parts.extend(part for part in (nanny_burn_fact(tool_ctx), marker) if part)
         except Exception:
             log.debug("time/nanny facts unavailable for the facts line", exc_info=True)
             parts.append("time and nanny facts unavailable")
@@ -1252,7 +1256,7 @@ def _whole_work_line(tree: Dict[str, Any]) -> str:
             f"{axis('root')}, {axis('group')}")
 
 
-def _final_answer_fact(tool_ctx: Any) -> str:
+def _final_answer_fact(tool_ctx: Any, pending_calls: int = 0) -> str:
     """Under the answer protocol only: whether a FINAL ANSWER line is latched (``_latch_final_answer_marker``)."""
     from ouroboros.contracts.task_contract import answer_protocol_active
 
@@ -1264,7 +1268,7 @@ def _final_answer_fact(tool_ctx: Any) -> str:
     trace = getattr(tool_ctx, "_execution_trace", None)
     if not isinstance(trace, dict) or not trace.get("best_valid_final_answer"):
         return "FINAL ANSWER line latched: none"
-    later = len(trace.get("tool_calls") or []) - int(trace.get("best_valid_final_answer_tools") or 0)
+    later = len(trace.get("tool_calls") or []) + pending_calls - int(trace.get("best_valid_final_answer_tools") or 0)
     return (f"FINAL ANSWER line latched earlier, not current ({later} later tool calls)"
             if later > 0 else "FINAL ANSWER line latched: yes, current")
 
@@ -1304,8 +1308,10 @@ def cached_tariff_text(
         from ouroboros.provider_models import normalize_model_identity
 
         provider = str(provider or "")
-        model = str(model or "") if provider == "openrouter" else normalize_model_identity(str(model or ""))
-        catalog = get_pricing(provider=provider, model=model if provider == "openrouter" else "", allow_live_fetch=False)
+        model = str(model or "")
+        catalog = get_pricing(provider=provider, model=model if provider in ("openrouter", "cloudru") else "", allow_live_fetch=False)
+        if provider != "openrouter":
+            model = normalize_model_identity(model)
         if provider == "openrouter":
             pool = admitted_endpoints(catalog, routing, model=model) if routing else catalog
             if not pool:
@@ -1487,12 +1493,13 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
         from ouroboros import task_pacing
 
         tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
-        # A changed reprepare can follow a long quota wait in the same round.
-        # The unchanged-row fast path above already avoids redundant observations.
+        # Only the trial copies for a single tool batch share its price sample. The actual round reads afresh,
+        # as does a changed reprepare after a wait. The unchanged-row fast path above needs no observation.
+        money_usage = getattr(ctx, "_batch_money_usage", usage)
         if usage.get("_context_facts_round") == ctx.round_idx:
-            usage.pop("_round_money_observation", None)
+            money_usage.pop("_round_money_observation", None)
         observed = task_pacing.round_money_observation(
-            usage, ctx.round_idx, tree_reader=lambda: _loop()._loop_tree_accounting(
+            money_usage, ctx.round_idx, tree_reader=lambda: _loop()._loop_tree_accounting(
                 refresh=True, max_age_sec=_loop()._TREE_ACCOUNTING_MAX_STALE_SEC))
         money = {"wallet": observed["wallet"], "tree": observed["tree"],
                  "cost_ceiling": getattr(tool_ctx, "_cost_ceiling", None)}

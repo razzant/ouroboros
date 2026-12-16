@@ -8,9 +8,27 @@ from __future__ import annotations
 
 import ast
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
+
+
+class TestDiskSpaceError(RuntimeError):
+    """A test launch cannot establish the requested available disk space."""
+
+
+def require_test_disk_space(role: str, path: Path, minimum: int) -> None:
+    """Check the filesystem serving an allocated test path, once."""
+    if not minimum:
+        return
+    message = f"SAFE_TEST_DISK_SPACE {role} {path}: required {minimum} bytes"
+    try:
+        available = shutil.disk_usage(path).free
+    except OSError as exc:
+        raise TestDiskSpaceError(f"{message}, available unknown ({exc})") from exc
+    if available < minimum:
+        raise TestDiskSpaceError(f"{message}, available {available} bytes")
 
 
 def _short_temp_platform() -> bool:

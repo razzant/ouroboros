@@ -182,15 +182,14 @@ def plan_account(plan: Any, target: dict, role: str, *, require_window_proof: bo
             or not getattr(plan, "window_witness_bound", False) or getattr(plan, "stale", True)
             or (route["source"], route["model"]) != (target["source"], target["resolved_model"])):
         return {}
-    status = getattr(plan, "status", "")
     if not require_window_proof:
-        return route if status == "confirmed" else {}
-    from ouroboros.capability_evidence import route_fingerprint
+        return route if getattr(plan, "status", "") == "confirmed" else {}
+    from ouroboros.capability_evidence import is_known, route_fingerprint
 
     scope = route_fingerprint(provider="claudexor", model=plan.model, base_url=getattr(plan, "route_base_url", ""),
                               options=dict(zip(("source_id", "credential_profile_id", "account_fingerprint"),
                                                (route[key] for key in _ACCOUNT))))
-    return route if status in {"asserted", "confirmed"} and account_bounded_window(
+    return route if is_known(plan, require_fresh=True) and account_bounded_window(
         getattr(plan, "window_record", None), scope) is not None else {}
 
 
@@ -377,6 +376,7 @@ def same_route_refusal(accumulated_usage: dict, *, compare_output_limit: bool = 
                 and not (compare_output_limit and _comparable_output_limit(acting)))
             or (walk.get("trailing_skip") and reached.get("failure_code") == "content_filter"
                 and acting.get("llm_call_id") and reached.get("llm_call_id") == acting["llm_call_id"])
+            or bool(acting.get("resource_refusal"))  # a later trial's failure can speak without reopening this route
             or capability_refused(accumulated_usage) or unsent_policy_refusal(accumulated_usage)
             or unrepairable_field_refused(accumulated_usage, compare_output_limit=compare_output_limit))
 
@@ -919,18 +919,14 @@ def announce_api_connection_refusal(
     if not parsed.valid or parsed.kind not in PROVIDER_KINDS:
         return False
     cid = connection_id(parsed.kind, parsed.connection)
-    ep = route_health.active_connection_refusal(drive_root, parsed.kind, parsed.connection)
-    status = ep.get("status_code") if isinstance(ep, dict) else fail.get("status_code")
-    code = str((ep or {}).get("code") or fail.get("provider_code") or "").strip()
+    # Key waits supply their dispatch revision ('' when unknown); legacy callers still read current health.
+    bound = fail.get("connection_revision")
+    eligible, ep = route_health.failure_health(drive_root, parsed, fail)
+    if not eligible:
+        return False
+    status, code, words, upstream, from_episode = route_health.refusal_notice_facts(fail, ep)
     err_kind = str(fail.get("failure_code") or "").strip()
-    words = str((ep or {}).get("words") or "").strip()
-    if not words:
-        raw_disp = fail.get("provider_display")
-        if isinstance(raw_disp, dict):
-            words = str(raw_disp.get("_last_llm_provider_message") or "").strip()
-        if not words:
-            words = route_health.extract_provider_words(payload={"error": {"message": str(fail.get("error") or "")}}, limit=160)
-    if ep is None and not route_health.is_connection_refusal_episode(
+    if not from_episode and not route_health.is_connection_refusal_episode(
         status_code=status if isinstance(status, int) else None,
         error_kind=err_kind,
         code=code,
@@ -943,18 +939,21 @@ def announce_api_connection_refusal(
     short_words = " ".join(words.split()).strip()
     if len(short_words) > 140:
         short_words = short_words[:139].rstrip() + "…"
-    status_tag = f"HTTP {status}" if isinstance(status, int) else (code or err_kind or "refusal")
+    status_tag = f"HTTP {status}" if isinstance(status, int) else (
+        {route_health.API_KEY_AUTH: "API key rejected", route_health.API_KEY_BILLING: "Provider declined billing"}.get(code)
+        or code or err_kind or "refusal")
     reason = f"{status_tag}: {short_words}" if short_words else status_tag
     step = "contact_org_admin_key" if route_health.is_org_fixed_connection(cid) else "check_api_connection"
-    detail_parts = [f"connection={cid}", f"model={model}"]
+    observed_model = ep.get("model") if from_episode else model
+    detail_parts = [f"connection={cid}"] + ([f"model={observed_model}"] if observed_model else [])
     if isinstance(status, int):
         detail_parts.append(f"status={status}")
     if code:
         detail_parts.append(f"code={code}")
     if ep and ep.get("failing_since"):
         detail_parts.append(f"since={ep['failing_since']}")
-    if ep and ep.get("upstream"):
-        detail_parts.append(f"upstream={ep['upstream']}")
+    if upstream:
+        detail_parts.append(f"upstream={upstream}")
     if words:
         detail_parts.append(f"provider={words}")
     label = ""
@@ -965,7 +964,9 @@ def announce_api_connection_refusal(
             label = task_presentation_snapshot(drive_root, task_id, task=task).get("target_label") or ""
         except Exception:
             label = ""
-    template = "{connection} is refusing requests ({reason}). First seen in {label}." if label else "{connection} is refusing requests ({reason})."
+    template = "{connection} refused this request ({reason})." if bound == "" else "{connection} is refusing requests ({reason})."
+    if label:
+        template += " First seen in {label}."
     phrase_vals = {"connection": conn_disp, "reason": reason, **({"label": label} if label else {})}
     text, notice_fields = host_notice.phrase(
         "api_connection_refusal",
@@ -974,7 +975,7 @@ def announce_api_connection_refusal(
         details="; ".join(detail_parts),
         **phrase_vals,
     )
-    rev = str((ep or {}).get("connection_revision") or route_health.live_connection_revision_key(str(model)) or "unknown")
+    rev = (ep or {}).get("connection_revision") or (route_health.live_connection_revision_key(str(model)) if bound is None else bound) or "unknown"
     since = str((ep or {}).get("failing_since") or (fail.get("ts") or "")[:10])
     digest = hashlib.sha256(f"{cid}|{rev}|{since}".encode("utf-8")).hexdigest()[:20]
     delivery_id = f"api-connection:{digest}"

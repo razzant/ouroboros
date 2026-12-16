@@ -1246,9 +1246,8 @@ class UpdateLetter(TypedDict):  # outlives the update it describes; relation let
 
 
 class UpdateTransactionState(TypedDict, total=False):
-    """An update in progress: ``{active: false}``, or active with its phase, assisted task and the
-    ``attempt_id`` a retained attempt's ``tx_attempt_id`` binds to. ``pre_restart_smoke`` is its own
-    check before the restart, omitted when the transaction does not say or this version cannot read it."""
+    """Inactive: `active=false`; a live transaction names its phase and resolver task when known (CLIENT_CONTRACT §15).
+    `attempt_id` binds `tx_attempt_id`; unknown `pre_restart_smoke` is omitted and does not authorize Restart."""
 
     active: Required[bool]
     phase: str
@@ -1256,15 +1255,16 @@ class UpdateTransactionState(TypedDict, total=False):
     attempt_id: str
     restart_required: bool
     local_work_recovery: bool
+    assisted_recovery_held: bool  # Recovery could not verify this transaction's continuation.
     pre_restart_smoke: Literal["pending", "passed"]
 
 
 class UpdateStatusResponse(TypedDict, total=False):
     """``GET /api/update/status`` (no network) and ``POST /api/update/check`` (fetches first, records range
     facts but never prose, and broadcasts ``update_progress_changed``). ``running_sha`` is the commit the
-    running core started from; ``current_sha`` is the checkout's. ``check_ok`` is null on status.
-    ``ahead``/``behind`` count commits (history); ``local_changes`` says whether the checkout holds
-    content of its own, omitted when no comparison was attempted: ``present`` is a tree delta since
+    running core started from; ``current_sha`` is the checkout's. Passive ``check_ok`` is null, or false
+    without an offer on ``git_checkout_unverified``. ``ahead``/``behind`` count commits (history);
+    ``local_changes`` describes the checkout's content, omitted without comparison: ``present`` is a tree delta since
     the shared base, not authorship or upstream equivalence, and never replaces the apply merge plan."""
 
     running_sha: Required[str]
@@ -1276,6 +1276,7 @@ class UpdateStatusResponse(TypedDict, total=False):
     letter: Optional[UpdateLetter]
     letter_unavailable: bool  # projection failed; a null letter alone is an observed absence; the other update facts stay usable
     boot_deferred: bool  # only true: this serving generation's boot left Update undecided (e.g. store unpublished, smoke unable to run); its transaction stays
+    boot_waiting: str  # saved_queue blocks a landed update check; assisted_provider / assisted_dispatch block resolver recovery
     after_update: Optional[Dict[str, Any]]  # Retained before/after process samples; missing observations stay null.
     managed: bool
     remote: str

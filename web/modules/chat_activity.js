@@ -12,7 +12,7 @@ import { connectionLabel, routeConnectionId } from './connection_labels.js';
 import { fitText, fullText } from './text_fit.js';
 import { delegatedActivityBodyHtml, delegatedHeadline, delegatedLineView } from './delegated_activity.js';
 import { REUSABLE_TASK_IDS } from './task_control_menu.js';
-import { ownLiveDetail, paintLiveDetail, resetChildStart } from './task_phase_chip.js';
+import { mappedRuns, ownLiveDetail, paintLiveDetail, resetChildStart } from './task_phase_chip.js';
 import { fmt, tr } from './i18n.js';
 import { retriedOnStandardWords, signalStandardRetry, standardRetryStands, takeExecution } from './standard_retry.js';
 import { receiptWords } from './processing_choice.js';
@@ -31,7 +31,7 @@ import {
 } from './utils.js';
 import { formatLimitUsd } from './storage_format.js';
 import { renderSkillIcon } from './page_icons.js';
-import { syncLiveCardToggle } from './chat_render_batch.js';
+import { keepSelection, restoreSelection, syncLiveCardToggle } from './chat_render_batch.js';
 
 // The work card's chevron, the shared control glyph as an element (::after stays the touch hit area): chat.js draws it
 // after Details and on Reviews, and a line that unfolds in place wears the same one after the same word.
@@ -1434,11 +1434,15 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
     const { toolCalls: count = record.toolCalls, toolErrors = record.toolErrors } = record.attemptMetrics || record;
     const toolCalls = Number.isInteger(count) ? `${count} tool ${count === 1 ? 'call' : 'calls'}` : '';
     const rounds = Number.isInteger(record.rounds) && record.rounds >= 0 ? `${record.rounds} round${record.rounds === 1 ? '' : 's'}` : '';
-    const cost = (record.costMeta && Array.isArray(record.costMeta.meta)) ? record.costMeta.meta : [];
+    const spent = (record.costMeta && Array.isArray(record.costMeta.meta)) ? record.costMeta.meta : [];
     // A Main portal is the collapsed form of a work that lives in its Project room: tool calls ·
     // cost · updated, plus the facts that change what the owner may trust. Executor, model and
     // effort details stay on the room's card.
     const portal = record.root?.dataset?.portal === '1';
+    // A root whose subagent map stands open beside it (task_map.js) says its money in its Details, by its explanation.
+    const mapped = !portal && /^(fork|team)$/.test(record.root?.dataset?.taskMap || ''), cost = mapped ? [] : spent;
+    // Its external runs, which its chip's line leaves to the map meanwhile, said here while its chip confirms its work.
+    const external = (record.runsSaid = mapped ? mappedRuns(record) : '');
     const clock = clockLabel(record);
     // A root card's clock moves whole to its head; a portal and a child keep it last on this line.
     const headClock = ordinaryRoot(record);
@@ -1490,6 +1494,7 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
                 ? `<span class="chat-live-meta-text chat-live-meta-error">${escapeHtml(`${toolErrors} error${toolErrors === 1 ? '' : 's'}`)}</span>` : '',
             ...[
                 Number.isFinite(record.durationSec) ? formatLogDuration(record.durationSec) : '',
+                external,
                 !supervision && count > 0 ? toolCalls : '',
                 ...(Array.isArray(record._lastFrameMeta) ? record._lastFrameMeta : []),
                 ...cost,
@@ -1527,6 +1532,7 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
         // success and no charge: the provider refused the requested tier before generation and the call ran again on Standard.
         [tr('task.fact.retried', 'Retry'), retried ? escapeHtml(tr('task.fact.retried_standard',
             'A call in this work (possibly a web search) was retried on Standard after the provider refused the requested tier before generation.')) : ''],
+        ...(mapped && spent.length ? [[tr('task.fact.cost', 'Cost'), escapeHtml(spent.join(META_PART_SEPARATOR))]] : []),
         ...(record.costBreakdownRows || []),  // a root's detail: where its money and work went
     ]);
     const detailChanged = paintLiveDetail(record, 'liveCostDetail', String(record.costMeta?.detail || ''));
@@ -1545,22 +1551,21 @@ function paintHeadClock(record, text) {
     return true;
 }
 
-// The Reviews door stands in a root card's head beside Details; a child docks it in its own foot, before its
-// controls, the action row under its metadata (DESIGN "Reviews inside task cards"). The same node moves, never a copy.
-export function dockChildReviewDoor(record) {
-    const door = record?.reviewSummaryEl;
-    const end = ownFootEnd(record);
-    if (!record?.isSubagent || !door || !end || door.parentElement === end) return false;
-    end.prepend(door);
-    return true;
+// A root card's name stands on its own line under its status row. A child docks its name in its identity row after the
+// chip's own group (found as that group, never as the chip's parent) and its Reviews door in its foot before its controls
+// (DESIGN "Reviews inside task cards"): the same nodes move, never copies, the words selected and keyboard kept (chat.js).
+export function dockChildParts(record) {
+    if (!record?.isSubagent) return;
+    const door = record.reviewSummaryEl, end = ownFootEnd(record), title = record.titleEl;
+    const main = record.summaryButtonEl?.querySelector?.('.chat-live-summary-main');
+    const moves = main && title && title.previousElementSibling !== main, saved = moves && title.isConnected ? keepSelection(title.ownerDocument) : null;
+    if (moves) { main.after(title); if (saved) restoreSelection(title.ownerDocument, title, saved); }
+    if (door && end && door.parentElement !== end) end.prepend(door);
 }
 
-// Only host-attested cancelable queue roots receive this control.
-// A card's OWN actions row: a nested child card carries a row of its own, and a
-// descendant lookup would hand a root without one its child's.
-// The row lives at the end of the card's own foot: a root's beside its meta line, right-docked, and under it
-// when the two do not fit; a child's and a portal's under the meta line, after the child's docked Reviews door
-// or the portal's Project reference. A nested child's foot is its own, so a descendant lookup is never used.
+// The end of a card's OWN foot, where its actions row lives: a root's beside its meta line, right-docked, and under it
+// when the two do not fit; a child's and a portal's under the meta line, after the child's docked Reviews door or the
+// portal's Project reference. A nested child's is its own: a descendant lookup would hand a root without one its child's.
 function ownFootEnd(record) {
     const foot = record?.footEl;
     const end = record?.footEndEl;

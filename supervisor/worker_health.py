@@ -227,10 +227,14 @@ def _ensure_workers_healthy_locked(queue: Any) -> tuple[List[int], bool]:
 def _dead_job_is_current(job: dict) -> bool:
     """Called under queue lock; a slot id alone never identifies a generation."""
     w, task_id, meta = job["worker"], job["task_id"], job["meta"]
+    busy = str(w.busy_task_id or "")
+    released_launch = not busy and meta is None and getattr(w, "released_launch_task_id", None) == task_id
     if (str(_pool().DRIVE_ROOT) != job["drive_root"]
             or _pool().WORKERS.get(job["worker_id"]) is not w
-            or str(w.busy_task_id or "") != task_id or w.proc.is_alive()):
+            or (busy != task_id and not released_launch) or w.proc.is_alive()):
         return False
+    if released_launch:
+        return True  # only the captured dead slot; the task may already be running elsewhere
     current = _pool().RUNNING.get(task_id) if task_id else None
     if current is not meta:
         return False
@@ -264,7 +268,9 @@ def recover_confirmed_dead_worker(job: dict) -> None:
     with _queue_lock:
         if not _dead_job_is_current(job):
             return
-    w, task_id, task = job["worker"], job["task_id"], job["task"]
+        w = job["worker"]
+        task_id = job["task_id"] if w.busy_task_id else ""  # a released reservation was never a Presence carrier
+    task = job["task"]
     root = pathlib.Path(job["drive_root"])
     retry_prepared = "_prepared_scheduled_crash_retry" in job
     if not retry_prepared:
@@ -877,6 +883,7 @@ def _readmit_crash_retry(job: dict, queue: Any, task: dict, attempt: int) -> Opt
     its billing binding read before Q.
     """
     from contextlib import nullcontext
+    from ouroboros.project_placement import pending_placement, placement_blocked
     from supervisor.conversation_lane import conversation_row, readmit_after_crash
     from supervisor.queue_schedules import automatic_acquisitions
     from supervisor.queue_transitions import clear_acceptance_fence_for_attempt
@@ -886,11 +893,24 @@ def _readmit_crash_retry(job: dict, queue: Any, task: dict, attempt: int) -> Opt
     lane_turn = conversation_row(meta)
     metadata = task.get("metadata")
     scheduled = not lane_turn and isinstance(metadata, dict) and bool(metadata.get("schedule_id"))
-    # enqueue_task stamps metadata in place; keep the prepared retry intact for a second admission probe.
-    candidate = {**task, "metadata": dict(metadata)} if scheduled else task
-    with (nullcontext() if lane_turn else queue.prepared_root_billing(candidate)), _queue_lock:
+    # The Preparing tuple and scheduled enqueue stamp metadata in place. The dead actor and a prepared retry probe
+    # must not share the new row's mutable metadata.
+    candidate = {**task, "metadata": dict(metadata)} if isinstance(metadata, dict) and (lane_turn or scheduled) else task
+    preparation = (queue.bindings_before_q(queue.DRIVE_ROOT, fresh=True) if lane_turn else
+                   queue.prepared_root_billing(candidate))
+    with preparation, _queue_lock:
         if not _dead_job_is_current(job):
             return None
+        placement = {}
+        if lane_turn:
+            if placement_blocked(queue.DRIVE_ROOT, task):
+                raise TerminalFileRecoveryPending("conversation crash retry placement changed")
+            try:
+                # Served by the enrolled off-Q observation. A later move either fences the put
+                # or finds this exact retry in Preparing and places it before releasing the fence.
+                placement = pending_placement(queue.DRIVE_ROOT, task)
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise TerminalFileRecoveryPending("conversation crash retry placement is unreadable") from exc
         # #1183: the dead attempt's own active fence must not refuse its retry.
         # An unknown pid proves no exact owner, so its fence stays.
         if isinstance(getattr(w.proc, "pid", None), int):
@@ -898,7 +918,7 @@ def _readmit_crash_retry(job: dict, queue: Any, task: dict, attempt: int) -> Opt
         _pool().RUNNING.pop(task_id)
         try:
             if lane_turn:
-                return readmit_after_crash(task, meta)
+                return readmit_after_crash(candidate, meta, placement=placement)
             # The host's own readmission of this same row: its attested absence of a Project stays.
             with (automatic_acquisitions() if scheduled else nullcontext(),
                   queue.host_readmission(task_id, "crash_retry")):

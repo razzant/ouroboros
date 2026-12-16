@@ -382,7 +382,7 @@ def finish_receipt_owed(root: Any, tid: str, row: dict, receipt: dict) -> bool:
 def _answer_copy(root, tid, receipt, exhausted, text) -> str | None:
     """Return the recorded path, or None when a reused filename cannot be verified against this answer."""
     from ouroboros.confined_files import open_confined_file
-    from ouroboros.observability import preserved_salvage_path
+    from ouroboros.observability import undelivered_copy_paths
 
     path = receipt.get("preserved_path")
     if not isinstance(path, str):
@@ -391,7 +391,7 @@ def _answer_copy(root, tid, receipt, exhausted, text) -> str | None:
             other is not receipt and other.get("preserved_path") == path for other in exhausted)):
         return path
     try:
-        if root is None or not isinstance(text, str) or path != preserved_salvage_path(root, f"{tid}.undelivered"):
+        if root is None or not isinstance(text, str) or pathlib.Path(path) not in undelivered_copy_paths(root, tid):
             return None
         def forms(answer):  # the exact bytes, and the copy an earlier Windows text write made of them
             return answer.encode("utf-8"), answer.replace("\n", os.linesep).encode("utf-8")

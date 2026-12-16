@@ -165,6 +165,48 @@ def test_the_last_withdrawal_returns_the_exact_words_in_the_next_request_and_aft
     assert _decisions(again, world.core) == _decisions(before, world.core)
 
 
+@pytest.mark.parametrize("reader", ["binding", "release state"])
+def test_finding_withdrawal_keeps_both_accounts_when_file_admission_cannot_read(world, monkeypatch, reader):
+    from ouroboros import payload_release_state, store
+    from ouroboros.tools import core_file_tools
+
+    before, first, ref, _receipt = _folded(world)
+    earlier = load_task_result(world.drive, TASK, strict=True)[view.SELECTED_VIEW_FIELD]
+    path = record_view(before, world.core)["addresses"][_failed(before, world.core)["source"]]["source_ref"]["path"]
+    binding, release = core_file_tools.build_resolved_resource_binding, payload_release_state.read_release_state
+    attempted = []
+
+    def busy():
+        attempted.append(reader)
+        raise store.StoreBusy("synthetic read contention", reason="contention")
+
+    def refuse_binding(ctx, **kwargs):
+        if kwargs.get("path") == path:
+            busy()
+        return binding(ctx, **kwargs)
+
+    def refuse_release(root, task):
+        if task == TASK:
+            busy()
+        return release(root, task)
+
+    withdrawn = {"bound_decision": ref + "#1", "remark": "", "reason": ""}
+    with monkeypatch.context() as patch:
+        if reader == "binding":
+            patch.setattr(core_file_tools, "build_resolved_resource_binding", refuse_binding)
+        else:
+            patch.setattr(payload_release_state, "read_release_state", refuse_release)
+        refused, receipt, _ = apply_local(world.ctx, first, "Only take back the second account.", review_notes=[withdrawn])
+        assert attempted and receipt["status"] == "selection_failed" and receipt["retry_later"], receipt
+        assert _decisions(refused, world.core) == _decisions(first, world.core)
+        assert load_task_result(world.drive, TASK, strict=True)[view.SELECTED_VIEW_FIELD] == earlier
+
+    applied, receipt, _ = apply_local(world.ctx, refused, "Try the same withdrawal now.", review_notes=[withdrawn])
+    assert receipt["status"] == "applied" and [note["remark"] for note in receipt["review_notes"]["withdrawn"]] == [DECLINED["remark"]]
+    findings = _failed(applied, world.core)["reason"]["findings"]
+    assert findings[0]["authored_view"]["remark"] == FIXED["remark"] and findings[1]["reason"] == TWO
+
+
 def test_a_change_in_work_again_shows_whole_at_the_next_update_and_takes_no_account(world):
     """The author's word of work returns the critic's words to the same transcript and to a cold start, and no account
     of a finding is taken while it stands."""
@@ -503,6 +545,32 @@ def test_an_address_whose_arguments_are_refused_shows_the_original_until_its_byt
     tss.put_source(world.drive, TASK, source["path"], kept, category="context_checkpoints", source_id="restored")
     cold = _cold(world.ctx)
     assert len(_once(cold)) == 1 and len(_choices(cold)) == 1
+
+
+@pytest.mark.parametrize('stage', ['binding', 'release'])
+def test_reach_admission_preserves_the_original_hard_read_refusal(world, monkeypatch, stage):
+    from ouroboros import payload_release_state
+    from ouroboros.review_history import complete_reads
+    from ouroboros.store_connections import StoreBusy
+    from ouroboros.tools import core_file_tools
+
+    source = ledger.seat_text_source(ledger.load_record(world.drive, world.core)['rows'][0])
+    ref = source['ref']
+    reach = resident.own_reach(world.ctx, TASK)
+    assert reach(source, ref)
+    hard = StoreBusy('synthetic uninspectable store during address admission', reason='uninspectable')
+
+    def refuse(*args, **kwargs):
+        raise OSError('translated admission read failure') from hard
+
+    module, reader = ((core_file_tools, '_direct_resource_binding') if stage == 'binding'
+                      else (payload_release_state, 'require_file_available'))
+    monkeypatch.setattr(module, reader, refuse)
+    with pytest.raises(StoreBusy) as refused, complete_reads():
+        reach(source, ref)
+        pytest.fail('a storage refusal returned as an ordinary unreachable address')
+    assert refused.value is hard
+    assert not reach(source, ref)  # an ordinary view continues to show the original
 
 
 def test_a_new_round_over_the_same_copy_leaves_the_chosen_answers_historical_in_their_own_rows(world):

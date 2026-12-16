@@ -23,31 +23,62 @@ import pytest
 from ouroboros import platform_layer as platform
 from ouroboros import usage_accounting as ua
 from ouroboros import usage_ledger as ledger
+from ouroboros import usage_store
 from ouroboros.llm_attempt import PhysicalDispatchInterrupted
 from ouroboros.model_wait import task_model_wait_scope
 from ouroboros.review_dispatch import ReviewPaidStamp, bind_api_review_paid_stamp
 from tests._usage_store_testing import ledger_rows, request, root as root
 
+# Ordinary time for the holder's own steps: capturing its lock (creating a fresh root's store first) and,
+# as an emergency limit only, holding it until the test lets go. Only the contender's acquisitions are the
+# scenario's short ones (``short_acquisitions``). A passing run spends neither bound: the capture wait ends
+# when the holder captured or failed, and the hold ends when the test releases it.
+HOLDER_SEC = 30
 
 
 @contextlib.contextmanager
-def held_lock(root, timeout=5):
+def _held_by_thread(acquire, timeout):
+    """``acquire()`` held by another thread until the test releases it.
+
+    The holder's own failure (an exception before it captured, or its ``timeout`` emergency limit
+    expiring before the test released it) is raised here in the test's thread, never left to the
+    thread's excepthook: a holder that never held, or stopped holding on its own, proves no
+    contention."""
     acquired, release = threading.Event(), threading.Event()
+    failures = []
 
     def hold():
-        with ua._locked(root):
-            acquired.set()
-            assert release.wait(timeout)
+        try:
+            with acquire():
+                acquired.set()
+                if not release.wait(timeout):
+                    raise AssertionError(f"the holder's {timeout} s emergency limit expired before the test released it")
+        except BaseException as exc:
+            failures.append(exc)
+        finally:
+            acquired.set()  # wakes the test on a failure as well
 
-    thread = threading.Thread(target=hold)
+    thread = threading.Thread(target=hold, name="usage-lock-holder", daemon=True)
     thread.start()
     try:
-        assert acquired.wait(2)
+        assert acquired.wait(HOLDER_SEC), f"the holder neither captured its lock nor failed in {HOLDER_SEC} s"
+        if failures:
+            raise failures[0]
         yield release
     finally:
         release.set()
-        thread.join(3)
+        thread.join(HOLDER_SEC)
         assert not thread.is_alive()
+    if failures:
+        raise failures[0]
+
+
+def held_lock(root, timeout=HOLDER_SEC):
+    """The store's write hold, taken with the store's own wait: ``ua._locked`` may be a test's shortened
+    or observed acquisition, and that is the contender's. #4542: on a loaded host the old holder, whose
+    acquisition went through the scenario's 25 ms ``ua._locked``, had not captured within the 2 s the test
+    waited; whether it was still waiting or had failed was not recorded."""
+    return _held_by_thread(lambda: usage_store.hold(root), timeout)
 
 
 @pytest.fixture(autouse=True)
@@ -85,107 +116,177 @@ def rows(root):
     return ledger_rows(root)
 
 
+@pytest.mark.parametrize("stage", ["reserve", "dispatch"])
+def test_money_contention_yields_to_presend_owner_before_retry(root, monkeypatch, stage):
+    from ouroboros import _usage_wait, queue_observation, store
+
+    usage_store.migrate_from_journal(root)
+    opens, sleeps = [], []
+    with owner(root), contextlib.ExitStack() as holder:
+        pending = ua.reserve_attempt(request(root)) if stage == "dispatch" else None
+        holder.enter_context(held_lock(root))
+        original = ua._locked
+
+        @contextlib.contextmanager
+        def observed(*args, **kwargs):
+            assert not opens or sleeps, "the accounting probe retried before the outside owner could wait"
+            opens.append(1)
+            with original(*args, **kwargs) as txn:
+                yield txn
+
+        def outside_sleep(seconds):
+            assert store.bounded_wait(1.0) == 1.0  # the acquisition context has unwound
+            sleeps.append(seconds)
+            holder.close()  # the real writer unlocks before the next probe, without a timer
+
+        monkeypatch.setattr(ua, "_locked", observed)
+        monkeypatch.setattr(queue_observation, "_sleep", outside_sleep)
+        if pending is None:
+            pending = ua.reserve_attempt(request(root))
+        else:
+            ua.mark_dispatched(pending)  # a ledger claim, never a provider call
+
+    assert opens == [1, 1] and sleeps == [_usage_wait.ACQUISITION_SLICE_SEC]
+    assert [(row["attempt_id"], row["state"]) for row in rows(root)] == [
+        (pending.attempt_id, "reserved" if stage == "reserve" else "dispatched")]
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_async_first_generation_real_writer_contention_keeps_loop_and_custody(root, monkeypatch, cancel):
+    from ouroboros import _usage_wait
     from ouroboros.llm_stream import consume_stream_async
     from ouroboros.openrouter_cost import binding_for_target
-    from tests.test_openrouter_transport_evidence import Wire, frame, target
+    from ouroboros.transport_custody import _capture_on_chain
+    from tests._openrouter_wire import WireResponse, chunk, sse, target
 
-    acquired, release, entered, expired = (threading.Event() for _ in range(4))
-    send_or_finish = asyncio.Event()
-    original, bindings, threads = ua.bind_provider_generation, [], []
-
-    def observe(generation, **kwargs):
-        bindings.append(generation)
-        entered.set()
-        return original(generation, **kwargs)
-
-    def hold():
-        with ua._locked(root):
-            acquired.set()
-            if not release.wait(3):
-                expired.set()  # Bounded failure if the event loop cannot release us.
-
-    monkeypatch.setattr(ua, "bind_provider_generation", observe)
-
-    async def send():
-        send_or_finish.set()
-        holder = threading.Thread(target=hold)
-        threads.append(holder)
-        holder.start()
-        assert acquired.wait(2)
-        wire = Wire([frame(usage={"cost": 0.25}, finish="stop"), b"data: [DONE]\n\n"],
-                    header="gen-fixture")
-        return await consume_stream_async(wire)
+    usage_store.migrate_from_journal(root)  # ordinary store setup, before starting either bound
+    generation_id = "gen-fixture"
+    wire = WireResponse(sse(chunk({"content": "answer"}, "stop", id=generation_id, usage={"cost": 0.25})))
+    wire.headers["x-generation-id"] = generation_id
+    release, expired, bound = (threading.Event() for _ in range(3))
+    original, bindings, sends, failures = ua.bind_provider_generation, [], [], []
 
     async def exercise():
-        req = ua.AttemptRequest(model="vendor/fixture", provider="openrouter", reservation_usd=2,
-                                drive_root=root, provider_receipt_binding=binding_for_target(target()))
-        task = asyncio.create_task(ua.execute_physical_attempt_async(req, send))
-        task.add_done_callback(lambda done: send_or_finish.set())
-        try:
-            # Preparation is outside the contended-binder responsiveness oracle.
-            await asyncio.wait_for(send_or_finish.wait(), 10)
+        loop, loop_thread = asyncio.get_running_loop(), threading.get_ident()
+        sending, acquired, engaged = (loop.create_future() for _ in range(3))
+
+        def publish(point, value=None):
+            if not point.done():
+                point.set_result(value)
+
+        def hold():
+            try:
+                with usage_store.hold(root, timeout_sec=HOLDER_SEC, migrate=False):
+                    loop.call_soon_threadsafe(publish, acquired)
+                    if not release.wait(HOLDER_SEC):
+                        expired.set()  # Emergency release can never qualify the observation.
+            except BaseException as exc:
+                failures.append(exc)
+                loop.call_soon_threadsafe(publish, acquired, exc)
+
+        def observe(generation, **kwargs):
+            bindings.append(generation)
+            try:
+                cancelled = _usage_wait._CANCEL.get()
+                assert threading.get_ident() != loop_thread and cancelled is not None, "binder is not owned off-loop"
+                # Observe a real refusal of this writer acquisition, then let the original binder do its write once.
+                try:
+                    with usage_store.hold(root, timeout_sec=0.025, migrate=False):
+                        raise AssertionError("the contender acquired the held store")
+                except ledger.UsageLockUnavailable as exc:
+                    assert exc.reason == "contention", exc.reason
+            except BaseException as exc:
+                loop.call_soon_threadsafe(publish, engaged, exc)
+                raise
+            loop.call_soon_threadsafe(publish, engaged, cancelled)
+            original(generation, **kwargs)
+            bound.set()
+
+        async def send():
+            sends.append(1)
+            publish(sending)
+            if isinstance(value := await acquired, BaseException):
+                raise value
+            return await consume_stream_async(wire)
+
+        cancelled_in_run = []
+
+        async def run():
+            req = ua.AttemptRequest(model="vendor/fixture", provider="openrouter", reservation_usd=2,
+                                    drive_root=root, provider_receipt_binding=binding_for_target(target()))
+            try:
+                response = await ua.execute_physical_attempt_async(req, send)
+            except asyncio.CancelledError as exc:
+                # CPython 3.10 can replace the exception when awaiting the Task.
+                capture = exc.physical_attempt_capture
+                assert isinstance(capture, ua.PhysicalAttemptCapture)
+                assert ua.last_physical_attempt_capture() is capture
+                cancelled_in_run.append(capture)
+                raise
+            return response, ua.last_physical_attempt_capture()
+
+        monkeypatch.setattr(ua, "bind_provider_generation", observe)
+        holder = threading.Thread(target=hold, name="generation-store-holder", daemon=True)
+        task = asyncio.create_task(run())
+
+        async def wait_for(point, label):
+            await asyncio.wait((point, task), timeout=HOLDER_SEC, return_when=asyncio.FIRST_COMPLETED)
             if task.done():
-                await task  # Surface an early preparation failure, not an entered timeout.
-            for _ in range(200):
-                if entered.is_set():
-                    break
-                await asyncio.sleep(0.01)
-            assert entered.is_set() and not expired.is_set()
+                await task  # Surface the early failure rather than call it a missing event.
+            assert point.done(), f"no {label} within {HOLDER_SEC} s"
+            value = point.result()
+            if isinstance(value, BaseException):
+                raise value
+            return value
+
+        try:
+            await wait_for(sending, "sender entry")  # Admission and dispatch happened before the hold.
+            holder.start()
+            await wait_for(acquired, "writer capture")
+            cancelled = await wait_for(engaged, "binder contention")
+            assert not (expired.is_set() or bound.is_set() or task.done() or wire.closed)
             if cancel:
                 task.cancel()
-            # This coroutine must progress while the real store writer remains held.
-            await asyncio.sleep(0.03)
-            assert not task.done() and not expired.is_set()
+                assert await asyncio.to_thread(cancelled.wait, HOLDER_SEC), "cancellation did not reach the binder's owner"
+                assert not (expired.is_set() or bound.is_set() or task.done() or wire.closed), "the binder was not joined"
             release.set()
             if cancel:
-                with pytest.raises(asyncio.CancelledError):
+                with pytest.raises(asyncio.CancelledError) as interrupted:
                     await task
+                assert task.cancelled()
+                [capture] = cancelled_in_run
+                assert _capture_on_chain(interrupted.value) is capture
             else:
-                assert (await task).model_dump()["choices"][0]["message"]["content"] == "answer"
+                response, capture = await task
+                assert response.model_dump()["choices"][0]["message"]["content"] == "answer"
+            assert bound.is_set() and wire.closed and not expired.is_set()
+            return capture
         finally:
             release.set()
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+            if holder.ident is not None:
+                holder.join(HOLDER_SEC)
+                assert not holder.is_alive()
 
-    try:
-        asyncio.run(exercise())
-    finally:
-        release.set()
-        for holder in threads:
-            holder.join(3)
-            assert not holder.is_alive()
-    assert bindings == ["gen-fixture"]
-    row = rows(root)[0]
-    assert row["provider_receipt_binding"]["generation_id"] == "gen-fixture"
-    assert row["state"] == ("unresolved" if cancel else "settled")
+    capture = asyncio.run(exercise())
+    assert not failures, failures
+    assert sends == [1] and bindings == [generation_id]
+    [row] = rows(root)
+    assert row["provider_receipt_binding"]["generation_id"] == generation_id
+    assert (row["attempt_id"], row["state"]) == (capture.attempt_id, capture.state)
+    assert capture.state == ("unresolved" if cancel else "settled")
 
 
-@contextlib.contextmanager
-def held_name_lock(root, timeout=5):
+def held_name_lock(root, timeout=HOLDER_SEC):
     """The name-protocol helper itself (the store's ``name`` tier lock)."""
-    acquired, release = threading.Event(), threading.Event()
-
-    def hold():
-        with ledger._locked(root):
-            acquired.set()
-            assert release.wait(timeout)
-
-    thread = threading.Thread(target=hold)
-    thread.start()
-    try:
-        assert acquired.wait(2)
-        yield release
-    finally:
-        release.set()
-        thread.join(3)
-        assert not thread.is_alive()
+    return _held_by_thread(lambda: ledger._locked(root), timeout)
 
 
-@pytest.mark.parametrize("factory, lock_owner", [(held_lock, ua), (held_name_lock, ledger)])
+@pytest.mark.parametrize("factory, lock_owner", [(held_lock, usage_store), (held_name_lock, ledger)])
 def test_hold_setup_failure_still_releases_its_thread(tmp_path, monkeypatch, factory, lock_owner):
+    primitive = "hold" if lock_owner is usage_store else "_locked"  # what each factory's holder enters
     real_event, real_thread = threading.Event, threading.Thread
     events, threads = [], []
 
@@ -204,7 +305,7 @@ def test_hold_setup_failure_still_releases_its_thread(tmp_path, monkeypatch, fac
 
     monkeypatch.setattr(threading, "Event", event)
     monkeypatch.setattr(threading, "Thread", thread)
-    monkeypatch.setattr(lock_owner, "_locked", lambda root: contextlib.nullcontext())
+    monkeypatch.setattr(lock_owner, primitive, lambda root: contextlib.nullcontext())
     released_by_helper = False
     try:
         with pytest.raises(AssertionError):
@@ -221,7 +322,7 @@ def test_hold_setup_failure_still_releases_its_thread(tmp_path, monkeypatch, fac
 
 @pytest.mark.parametrize(("interactive", "stage"), [(False, "reserve"), (True, "dispatch")])
 def test_same_chain_preparation_stamp_claim_and_one_send(root, short_acquisitions, monkeypatch, stage, interactive):
-    calls, prepared, stamps = [], [], []
+    calls, prepared, stamps, released_by = [], [], [], []
     with contextlib.ExitStack() as stack:
         events = stack.enter_context(owner(root, task={"_is_direct_chat": interactive, "_presence_turn": interactive}))
         stack.enter_context(ua.physical_attempt_limit(1))
@@ -231,8 +332,16 @@ def test_same_chain_preparation_stamp_claim_and_one_send(root, short_acquisition
             # Only the attempt's first contended slice (or the cleanup watchdog) releases the
             # hold: a fixed 0.18 s timer raced it, and on a throttled host one 25 ms busy wait
             # (SQLite counts its planned sleeps) outlasted the timer, so no wait was disclosed.
-            release = stack.enter_context(held_lock(root, timeout=None))
+            # The holder captured with the store's own wait (``held_lock``); the short slices
+            # are the attempt's alone.
+            release, first = stack.enter_context(held_lock(root, timeout=None)), threading.Lock()
             shortened = ua._locked
+
+            def release_by(cause):
+                with first:  # the first releaser is recorded alone
+                    if not release.is_set():
+                        released_by.append(cause)
+                        release.set()
 
             @contextlib.contextmanager
             def observed_lock(*args, **kwargs):
@@ -241,13 +350,14 @@ def test_same_chain_preparation_stamp_claim_and_one_send(root, short_acquisition
                     heartbeat = held.enter_context(shortened(*args, **kwargs))
                 except ledger.UsageLockUnavailable as exc:
                     if exc.reason == "contention":
-                        release.set()
+                        release_by("contention")
                     raise
                 with held:
                     yield heartbeat
 
             monkeypatch.setattr(ua, "_locked", observed_lock)
-            watchdog = threading.Timer(5, release.set)
+            # An emergency exit for a hung attempt, never a way to pass: the check below fails if it released.
+            watchdog = threading.Timer(HOLDER_SEC, release_by, args=("watchdog",))
             watchdog.start()
             stack.callback(watchdog.join, 2)
             stack.callback(watchdog.cancel)
@@ -263,6 +373,7 @@ def test_same_chain_preparation_stamp_claim_and_one_send(root, short_acquisition
         assert ua.execute_physical_attempt(request(root), lambda: calls.append(1) or response,
                                            before_dispatch=before) is response
         assert ua._PHYSICAL_LIMIT.get().used == 1
+    assert released_by == ["contention"], "the hold must end at the attempt's real contended slice"
     assert len(calls) == len(prepared) == len(stamps) == 1
     assert [row["state"] for row in rows(root)] == ["settled"]
     assert len({row["attempt_id"] for row in rows(root)}) == 1
@@ -761,7 +872,9 @@ def test_last_poll_name_release_race_recontends_and_sends_once(root, monkeypatch
     def acquire(*args, **kwargs):
         waits.append(1)
         if len(waits) == 1:
-            raise ledger.UsageLockUnavailable("observed last-poll race", reason=facts["reason"])
+            error = ledger.UsageLockUnavailable("observed last-poll race", reason=facts["reason"])
+            error.rollback_confirmed = True  # this _locked double failed before entering the transaction
+            raise error
         with original(*args, **kwargs) as beat:
             yield beat
     monkeypatch.setattr(ua, "_locked", acquire)

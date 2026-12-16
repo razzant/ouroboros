@@ -36,7 +36,6 @@ def _wire_git_ops(monkeypatch, repo: pathlib.Path, root: pathlib.Path) -> None:
 
     monkeypatch.setattr(git_ops, "REPO_DIR", repo, raising=False)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", root, raising=False)
-    monkeypatch.setattr(git_ops, "git_capture", lambda cmd: (0, git(repo, *cmd[1:]), ""))
 
 
 # ---- the predicate ---------------------------------------------------------------------------
@@ -380,13 +379,15 @@ def _census(**over):
 
 
 @pytest.mark.parametrize("alive", [True, False])
-def test_restart_census_refuses_a_maintenance_exit_until_confirmed(tmp_path, monkeypatch, alive):
+def test_restart_census_refuses_a_maintenance_exit_until_confirmed(tmp_path, monkeypatch, alive, target_repo):
     import server
     from ouroboros import maintenance
 
     root = tmp_path / "data"
     root.mkdir()
-    signals, switches = [], []
+    repo, old, new = target_repo
+    git(repo, "checkout", "-q", "--detach", old)
+    signals, owner = [], Owner(repo)
     child = SimpleNamespace(poll=lambda: None if alive else 0, kill=lambda: signals.append("kill"))
     packer = maintenance.MaintenanceChild()
     packer._process = child
@@ -402,16 +403,16 @@ def test_restart_census_refuses_a_maintenance_exit_until_confirmed(tmp_path, mon
     cleanup = server._emergency_process_cleanup()
     assert bool(cleanup["live_children"]) is alive
     assert packer._stopped.is_set() and signals == ["kill"]
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *a: {"handles": False, "money": False, "facts": False})
-    monkeypatch.setattr(store_switch, "rev_parse", lambda *a: "example-target")
-    monkeypatch.setattr(store_switch, "switching_owner", lambda *_: lambda intent: (switches.append(intent) or True, "switched"))
-    store_switch.record_switch_intent(root, target_sha="example-target", target_ref="example", reason="test", door="ui_rollback")
-    outcome = store_switch.switch_at_restart(root, root, cleanup)
+    monkeypatch.setattr(store_switch, "switching_owner", lambda *_: owner)
+    store_switch.record_switch_intent(root, target_sha=new, target_ref="example", reason="test", door="ui_rollback")
+    outcome = store_switch.switch_at_restart(root, repo, cleanup)
     if alive:
         assert outcome["status"] == "refused" and outcome["reason"] == "quiescence_unconfirmed"
-        assert switches == []
+        assert "child_processes_alive" in outcome["blockers"]
+        assert owner.calls == [] and git(repo, "rev-parse", "HEAD") == old
     else:
-        assert outcome["status"] == "switched" and len(switches) == 1
+        assert outcome["status"] == "switched" and len(owner.calls) == 1
+        assert git(repo, "rev-parse", "HEAD") == new
 
 
 def _background_owners(monkeypatch, tmp_path, order, armed):
@@ -536,7 +537,7 @@ def test_maintenance_census_covers_a_spawn_before_the_child_handle_is_published(
 
 
 @pytest.mark.parametrize("door", ["boot", "restart"])
-def test_switch_doors_pass_restore_callback_and_restore_before_switch(tmp_path, monkeypatch, door):
+def test_switch_doors_pass_restore_callback_and_restore_before_switch(tmp_path, monkeypatch, door, target_repo):
     from ouroboros import evidence_packs
     from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _task, _handle_path
@@ -548,15 +549,15 @@ def test_switch_doors_pass_restore_callback_and_restore_before_switch(tmp_path, 
     assert legacy.pack_settled(root)["packed"] == 1
     target = _handle_path(root, "restore", handle)
     assert not target.exists()
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *a: {"handles": True, "money": False, "facts": False})
-    monkeypatch.setattr(store_switch, "rev_parse", lambda *a: "example-target")
-    store_switch.record_switch_intent(root, target_sha="example-target", target_ref="example", reason="test", door="ui_rollback")
-    calls = []
+    repo, old, new = target_repo
+    git(repo, "checkout", "-q", "--detach", old)
+    store_switch.record_switch_intent(root, target_sha=new, target_ref="example", reason="test", door="ui_rollback")
+    switch = Owner(repo)
 
     def owner(intent):
         assert target.read_bytes() == raw
-        calls.append(intent)
-        return True, "switched"
+        assert git(repo, "rev-parse", "HEAD") == old
+        return switch(intent)
 
     name = "resume_pending_switch" if door == "boot" else "run_switch_seam"
     original = getattr(store_switch, name)
@@ -568,12 +569,13 @@ def test_switch_doors_pass_restore_callback_and_restore_before_switch(tmp_path, 
     monkeypatch.setattr(store_switch, name, seam)
     monkeypatch.setattr(store_switch, "switching_owner", lambda *_: owner)
     if door == "boot":
-        assert store_switch.start(root, repo_dir=root, request_restart=lambda: None) == {"status": "importing"}
+        assert store_switch.start(root, repo_dir=repo, request_restart=lambda: None) == {"status": "importing"}
         outcome = store_switch.wait_ready(root, timeout=60)
         store.end_import(root)
     else:
-        outcome = store_switch.switch_at_restart(root, root, _census())
-    assert outcome["status"] == "switched" and len(calls) == 1
+        outcome = store_switch.switch_at_restart(root, repo, _census())
+    assert outcome["status"] == "switched" and len(switch.calls) == 1
+    assert git(repo, "rev-parse", "HEAD") == new
 
 
 def test_switch_at_restart_without_an_intent_is_a_no_op(tmp_path):
@@ -598,7 +600,7 @@ def test_a_tree_that_already_lost_the_store_exports_at_the_restart_exit_without_
     assert receipt["intent"]["target_sha"] == old and receipt["intent"]["door"] == "vcs_rollback"
 
 
-def test_a_tree_without_the_dialogue_store_gets_its_rows_back_at_the_restart_exit(tmp_path, monkeypatch):
+def test_a_tree_without_the_dialogue_store_gets_its_rows_back_at_the_restart_exit(tmp_path, monkeypatch, target_repo):
     """A manual checkout of a body that reads the facts store but not the dialogue store (every
     release before it): the restart exit exports the rows only the store holds into the chain
     files that body reads; the facts store stays where it is and nothing resets a second time."""
@@ -607,16 +609,18 @@ def test_a_tree_without_the_dialogue_store_gets_its_rows_back_at_the_restart_exi
     root = fixture_root(tmp_path)
     ensure_current_store(root)
     dialogue_store.append(root, "chat", {"direction": "out", "chat_id": 1, "text": "a reply only the store holds"})
-    monkeypatch.setattr(store_switch, "switch_needs",
-                        lambda *_: {"facts": False, "money": False, "handles": False, "dialogue": True})
-    monkeypatch.setattr(store_switch, "rev_parse", lambda *_: "older-head")
+    repo, _, new = target_repo
+    git(repo, "rm", "-q", "ouroboros/dialogue_store.py")
+    git(repo, "commit", "-qm", "facts without a dialogue store")
+    head = git(repo, "rev-parse", "HEAD")
     monkeypatch.setattr(store_switch, "switching_owner", lambda door: pytest.fail("nothing may reset a second time"))
-    outcome = store_switch.switch_at_restart(root, root, _census())
+    outcome = store_switch.switch_at_restart(root, repo, _census())
     assert outcome["status"] == "switched", outcome
     assert "a reply only the store holds" in (root / "logs" / "chat.jsonl").read_text(encoding="utf-8")
     assert store.probe(root)[0] == "present" and store_switch.read_switch_intent(root) is None
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *_: dict.fromkeys(("facts", "money", "handles", "dialogue"), False))
-    assert store_switch.switch_at_restart(root, root, _census())["status"] == "no_intent", "a tree that reads both"
+    assert git(repo, "rev-parse", "HEAD") == head
+    git(repo, "checkout", "-q", "--detach", new)
+    assert store_switch.switch_at_restart(root, repo, _census())["status"] == "no_intent", "a tree that reads both"
 
 
 @pytest.mark.parametrize("cleanup, blocker", [

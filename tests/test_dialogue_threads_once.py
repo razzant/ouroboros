@@ -352,11 +352,14 @@ _CONVERSATION_READERS = {
     "ouroboros/tool_effects.py::_touch_groups": "a published tool effect's conversation argument selector (a string)",
     "ouroboros/safety.py::_exit_subject": "call_place_facts touches: resolved conversation address ids",
     "ouroboros/safety_evidence.py::lean_event": "the task document's presence event for the Supervisor: its capture as lines",
+    "ouroboros/safety_evidence.py::_wake_addresses.resolve": "captured call_place_facts touches: scalar conversation ids, never stored rows",
     "ouroboros/dialogue_provenance.py::RoomLabelResolver.label": "whether a row's facts carry their conversation's scalars",
     "ouroboros/dialogue_provenance.py::RoomLabelResolver._place_label": "tail facts or a row: the scalar name/audience only",
     "ouroboros/memory_view_conversations.py::_scalars": "tail facts or a row: the conversation's scalars only, for a label",
     "ouroboros/memory_view_events.py::receipt_situation": "the task document's route conversation: a string title/name/full name/username only, for a label",
     "ouroboros/tools/chronicle.py::publish_covered_page": "a page's own covers.conversation flag, never a row's conversation",
+    "ouroboros/tools/chronicle_telling.py::write_telling": ("the tool call's own argument: an over selector's conversation "
+                                                            "flag, handed to _expand as a page's is; never a row's conversation"),
     "ouroboros/memory_reading.py::_arrivals": "the task document's presence event: its thread snapshot's message ids only",
 }
 # Every function that decodes a stored dialogue body itself (``Row`` readers go through ``project_source``).
@@ -364,6 +367,7 @@ _BODY_DECODERS = {
     "ouroboros/dialogue_store.py::whole_body": "expands",
     "ouroboros/dialogue_store.py::revise_text": "expands: refreshes the identity, returns the row as written",
     "ouroboros/dialogue_store.py::annotation_sources": "stored row, its address only",
+    "ouroboros/main_room_state.py::_non_web_after_seen": "Main revision and feed membership only, no row handed on",
     "ouroboros/place_arrivals.py::project_source": "every Row reader: identity and words; whole_rows hands rows on",
     "ouroboros/place_arrivals.py::heard_replay": "stored row, identity and import marker only",
     "ouroboros/place_arrivals.py::record_heard": "stored row, identity only",

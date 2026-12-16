@@ -46,15 +46,19 @@ class _InlineThread:
 
 def _system(tmp_path, monkeypatch):
     from ouroboros.gateway import control
-    from supervisor import git_ops, worker_pool_lifecycle, worker_process
+    from supervisor import git_ops, queue_publication, queue_snapshot, worker_pool_lifecycle, worker_process
     from ouroboros.utils import append_jsonl
+    from tests._workspace_git import git_repository
 
     admission = worker_pool_lifecycle.admissible_starts  # this system grows its project slot on demand
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    # These aborts run on a serving supervisor (the fixture drives its ticks).
+    monkeypatch.setattr(queue_snapshot, "_RESTORED", {str(queue.QUEUE_SNAPSHOT_PATH.absolute())})
+    monkeypatch.setattr(queue_publication, "tick_publisher_alive", lambda: True)
+    monkeypatch.setattr(workers, "BOOT_POOL_STARTED", True)  # its boot spawned the pool an aborted update stops (#5136)
     monkeypatch.setattr(worker_pool_lifecycle, "admissible_starts", admission)
     _pool_events(workers, monkeypatch)
-    repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
+    repo = git_repository(tmp_path / "repo")
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(git_ops, "_git_dir", lambda: repo / ".git")
@@ -379,13 +383,13 @@ def test_active_assisted_transaction_refuses_gateway_abort_recovery(tmp_path, mo
 
 
 def test_the_same_update_can_still_return_saved_work_on_real_restart_restore(tmp_path, monkeypatch):
-    from ouroboros import delegate_recovery
+    from ouroboros.delegate_restart_records import active_path
     from tests.test_restart_saved_work import _ack
 
     system = _system(tmp_path, monkeypatch)
     system.saved()
     assert system.control._quiesce_repo_writers("auto_merge") == []
-    active = json.loads(delegate_recovery._active_restart_transaction_path(tmp_path).read_text())
+    active = json.loads(active_path(tmp_path).read_text())
     _ack(tmp_path, active["transaction_id"])
     system.workers.RUNNING.clear()
     assert system.queue.restore_pending_from_snapshot() == 1
@@ -685,10 +689,11 @@ def test_boot_recovery_resumes_once_every_child_imported_or_unwinds_for_the_owne
         (0, "", "") if command == ["git", "status", "--porcelain"] else capture(command, **kw)))
     monkeypatch.setattr(update_candidate, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
     monkeypatch.setattr(update_merge, "_assisted_head_state", lambda _tx: "in_progress")
-    monkeypatch.setattr(update_merge, "_merge_head_sha", lambda: "")
+    monkeypatch.setattr(update_merge, "_assisted_boot_merge_head", lambda: "")  # no merge choices to preserve
+    monkeypatch.setattr(update_merge, "live_unmerged_paths", lambda: [])
     monkeypatch.setattr(worker_chat_lane, "preload_owner_control_path", lambda: None)
     monkeypatch.setattr(git_ops, "rescue_into_tx", lambda *_args, **_kw: {})
-    monkeypatch.setattr(update_merge, "materialize_assisted_merge_live", lambda *_args: materialized.append(
+    monkeypatch.setattr(update_merge, "materialize_assisted_merge_live", lambda *_args, **_kwargs: materialized.append(
         sorted(worker_ready(slot) for slot in system.workers.WORKERS.values())) or (True, "", "m0"))
     result = update_merge._recover_assisted_on_boot(tx, True)
     if child.startswith("spare_reports"):

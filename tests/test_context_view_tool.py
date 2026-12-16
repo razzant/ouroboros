@@ -231,6 +231,9 @@ def test_checkpoint_event_still_explains_its_structures_after_child_gc(tmp_path,
     write_task_result(child, task_id, "completed", result="The answer", artifact_status="ready")
     headless.copy_child_task_result(parent, {"id": task_id, "drive_root": str(child)})
     headless.retry_child_task_refs(parent, child, task_id)
+    held = settle_child_drive(parent, task_id, child, live=lambda _: False)
+    assert held["reason"] == "related_work_unreadable" and child.is_dir(), held
+    write_task_result(parent, "parent", "completed")
     outcome = settle_child_drive(parent, task_id, child, live=lambda _: False)
     assert outcome["status"] == "removed", outcome
     assert not child.exists()

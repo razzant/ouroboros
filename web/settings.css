@@ -1277,9 +1277,11 @@ button.settings-row:focus-visible { outline: 2px solid var(--focus-accent-border
    the page is the container their columns read, as a card is in setup. */
 .agents-filters { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-inline: calc(-1 * var(--space-1)); }
 .agents-filters > .filter-chip { --control-h: var(--control-h-sm); }
-/* Under a finger the small capsules reach 8px past their look: in a narrow card Add agent wraps to stand right above
-   the filters, so the two rows part by both reaches and neither covers the other (DESIGN "Touch and containment"). */
-@media (pointer: coarse) { .agents-filters { margin-top: var(--space-1); } }
+/* Wrapping filters need their own full hit box. Keep the clearance for the smaller Add agent above the strip. */
+@media (pointer: coarse) {
+    .agents-filters { margin-top: var(--space-1); }
+    .agents-filters > .filter-chip { --control-h: var(--touch-target-min); }
+}
 .agents-root .settings-head-open > .agents-head-use { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
 .agent-page { container: subagentcard / inline-size; }
 .agent-page .available-subagent-purpose textarea { min-height: 84px; max-height: none; }
@@ -1390,8 +1392,8 @@ textarea.ui-control.settings-rules-text {
 .agent-family-accounts > .agent-family-id { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-3); }
 .agent-family-accounts > .agent-family-login:empty { display: none; }
 /* Many accounts at a glance: one bar for each, as tall as the quota it has left (--accounts-bar-left, written by the
-   page for each bar); a spent one is its rail, one out of rotation a short rail, and the one that needs sign-in stands
-   in the owner's hue. */
+   page for each bar); a spent one, or one Google refuses where it runs, is its rail, one out of rotation a short rail,
+   and the one that needs sign-in stands in the owner's hue. */
 .accounts-bars { display: flex; align-items: flex-end; gap: 3px; height: 52px; }
 .accounts-bar { flex: 1 1 0; display: flex; align-items: flex-end; max-width: 16px; height: 100%; overflow: hidden; border-radius: 4px; background: rgba(var(--neutral-rgb), 0.1); }
 .accounts-bar > b { display: block; width: 100%; height: var(--accounts-bar-left, 0%); border-radius: 4px; background: var(--text-secondary); }

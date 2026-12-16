@@ -56,6 +56,24 @@ def test_the_snapshot_is_registered_autouse_for_every_test(request):
     assert "_os_environ_isolation" in request.fixturenames
 
 
+@pytest.fixture(scope="module")
+def mixed_write():
+    """Check after the test and its function-scoped fixtures, including monkeypatch, have all finished."""
+    key = "OURO_TEST_MIXED_WRITE"
+    before = os.environ.get(key)
+    yield key
+    after = os.environ.pop(key, None)
+    if before is not None:
+        os.environ[key] = before
+    assert after == before, "monkeypatch restored a value written within the test"
+
+
+def test_a_direct_write_then_a_patched_delete_leaves_no_projection(mixed_write, monkeypatch):
+    os.environ[mixed_write] = "projected"
+    monkeypatch.delenv(mixed_write)
+    assert mixed_write not in os.environ
+
+
 def test_a_settings_document_left_at_the_shared_root_is_named_and_removed(tmp_path):
     """The settings file is the other worker-shared state: ``config.SETTINGS_PATH`` is bound
     once per worker, so a document a test persists there is read by every later test of the

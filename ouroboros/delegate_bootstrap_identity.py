@@ -1,4 +1,4 @@
-"""Durable identity of the one automatic leaf-first bootstrap per task."""
+"""Durable identity and saved inputs of the work order's first assignment start."""
 from __future__ import annotations
 
 import json
@@ -7,6 +7,19 @@ from typing import Any
 
 from ouroboros import delegate_custody as custody
 from ouroboros.utils import atomic_write_json
+
+
+def assignment_inputs(saved: dict, options: dict) -> dict:
+    """Defaults for the first start only; an explicit selection (including []) replaces that default."""
+    from ouroboros.delegate_documents import first_start_selection
+
+    inputs = first_start_selection(saved) if options.get("attachment_paths") is None else {}
+    if options.get("attachment_import") is not None:  # keep the saved paths, not the saved import decision or key
+        inputs.pop("attachment_import", None)
+        inputs.pop("_document_intent", None)
+    if options.get("input_files") is None and saved.get("prepared_input_files"):
+        inputs["_prepared_inputs"] = list(saved["prepared_input_files"])
+    return inputs
 
 
 def _path(drive: Any, task_id: str) -> Path:
@@ -24,7 +37,7 @@ def read_identity(drive: Any, task_id: str) -> dict:
 
 
 def claim_initial_invocation(drive: Any, task_id: str, request: dict) -> dict:
-    """Called inside the actor decision lock, before START_REQUESTED and transport."""
+    """Fence bootstrap and model-issued first Persistent starts under the actor lock before START_REQUESTED."""
     prior = read_identity(drive, task_id)
     if prior:
         return {"reason": "initial_start_already_claimed", "invocation_id": prior["invocation_id"],
@@ -50,13 +63,15 @@ def initial_receipt(ctx: Any, bootstrap: dict) -> dict:
             raise ValueError("bootstrap custody unreadable")
         row = read_identity(drive, task_id)
         if not row:
-            # Legacy or model-issued starts can lack a marker. Only a fresh
-            # assignment start counts: a continuation may carry its fingerprint.
+            # Legacy and some model-issued assignment starts have no marker.
+            # Independent starts and continuations can have the same fingerprint.
             from ouroboros.delegate_custody_current import task_snapshot
 
             view = task_snapshot(drive, task_id)
-            candidates = [vars(run) for run in view["runs"].values() if not run.review_owned]
-            candidates += [item for item in view["pending"] if not custody.review_owned_source(item.get("source"))]
+            candidates = [vars(run) for run in view["runs"].values()
+                          if not run.review_owned and run.request_event.get("independent_start") is not True]
+            candidates += [item for item in view["pending"] if item.get("independent_start") is not True
+                           and not custody.review_owned_source(item.get("source"))]
             fingerprints = {str(value) for key in ("work_order_fingerprint", "legacy_work_order_fingerprint")
                             if (value := bootstrap.get(key))}
             row = next((item for item in candidates if item.get("invocation_id") and not item.get("continuation_of")
@@ -67,7 +82,7 @@ def initial_receipt(ctx: Any, bootstrap: dict) -> dict:
             return {}
         from ouroboros.delegate_accepted import saved_facts
         from ouroboros.delegate_invocation import snapshot
-        from ouroboros.helper_receipt import service_gap_fact
+        from ouroboros.helper_receipt import recorded_start_metadata
 
         identity = str(row["invocation_id"])
         fate, runs = snapshot(drive, [identity])[identity]
@@ -79,5 +94,5 @@ def initial_receipt(ctx: Any, bootstrap: dict) -> dict:
                 "invocation_state": str(fate.get("state") or "unknown"),
                 "run_id": str(fate.get("run_id") or ""), "physical_start": "not_repeated",
                 **({"retry_of": identity} if fate.get("state") == "pending" else {}),
-                # A bound start's saved facts repeat its service_gap; an unbound one says it from its request record.
-                **(saved_facts(identity, runs.get(held), fate) if held else service_gap_fact(fate.get("request")))}
+                # An unbound start reports only its compact request metadata, never an accepted or observed mode.
+                **(saved_facts(identity, runs.get(held), fate) if held else recorded_start_metadata(fate.get("request")))}

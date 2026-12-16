@@ -740,13 +740,13 @@ Both lists use the same fields. Unknown keys or an ID repeated anywhere reject t
 - `task_session` and `browser_policy` control call lifetime (DEVELOPMENT §12).
   `browser_policy` requires `task_session: true`.
 
-When the skill is accepted for its current bytes, enabled, has its blocking grants and its packages are
-ready, its card offers **Connect tools**. The owner confirms the listed servers and
-any others that turning MCP on would start. Connect sets `MCP_ENABLED` and writes
-one row per declaration (`id`, `name`, `enabled`, `transport: stdio`, `skill`, both flags).
-It preserves other settings, skips identical writes and refuses ID conflicts.
-For `skill_owner_action(action="connect_mcp")`, use `preview: true` first, then the
-owner's answer as `owner_source` with the preview's `settings_digest`.
+Once the current bytes are accepted, the skill is on, blocking grants are in place and packages are ready,
+**Connect tools** asks the owner to confirm the declared servers and any other enabled servers that MCP
+would start. Connect sets `MCP_ENABLED` and keeps one row per declaration (`id`, `name`, `enabled`,
+`transport: stdio`, `skill`, both flags). Other settings stay as they were; inherited servers stay at launch,
+including their credentials. Connect skips identical writes and refuses ID conflicts.
+For `skill_owner_action(action="connect_mcp")`, use `preview: true` first, then the owner's answer as
+`owner_source` with the preview's `settings_digest` (CLIENT_CONTRACT §11).
 
 The row stores no command. Listing, Test and calls derive binary, entry, cwd and flags from the installed
 skill. Moving it or the runtime needs no reconnect. The skill supplies granted settings
@@ -2181,13 +2181,11 @@ this way, so its first named action needs no schema-enablement reconnect.
 loaded provider and its credential grants. Beta defaults off. No connection duration
 or per-call dollar limit exists; responses share the ordinary spending limit.
 
-`handler(host)` receives the `LiveHost` protocol in `contracts/live_conversation.py`. Additive `prepare_session(options)` (None on older hosts) returns a silent successor lease with async `run(consume)`/`close()` and `caught_up` (canonical arrivals delivered on adoption). Additive `ContextUpdate.respond` (default true; false delivers catch-up history without asking an answer). Providers opt in with `LiveSession.silent_context_updates=True` (absent: sequential renewal); `context_updates_carry_model_role=False`: an answer after a successor's seal earns one refit per renewal. Additive `take_mail_answer()` claims an unanswered durable mailbox delivery after cancellation; old hosts: false; returned mailbox rows still request an answer. Additive `take_mail_rows()` returns, once, what that waiter would have received (a fresh fit holds them; a native resume writes them before their pointer; old hosts: none). Additive `tool_requested(call)` records a provider's call as a host fact before its effect (old hosts: None); `record_fact(text)` records the call's own observations, such as a hearing gap (else `observe_context`).
-The host owns admission, current canonical history, ordinary context fitting, tools,
-mailbox, accounting and Stop. The feature owns call state, media, captions, languages
-and session renewal. It calls `session(consume, LiveOptions(...))`; every reopen
-refits current rows and schemas through the ordinary window ladder. Feature then owner
-instructions are in the fit. Known overflow the ladder cannot fit refuses
-with a typed sentence. Provider windows use the route's ordinary density
+`handler(host)` takes `LiveHost` (`contracts/live_conversation.py`). `prepare_session(options)` returns a silent lease with async `run(consume)`/`close()` and `caught_up` (arrivals delivered on adoption); older hosts return None. Use a wrapper from `opening_attempt()`, when available, as `await attempt(method, *args)` for prepare, refit or resume of the same unsent replacement. Discard it on adoption or returning to service. `ContextUpdate.respond=False` catches up silently (default true). Ahead prep requires `LiveSession.silent_context_updates=True`; `context_updates_carry_model_role=False` earns one refit per renewal for an answer after its seal. `take_mail_answer()` claims durable unanswered mail after cancellation (old hosts: false; returned rows still ask an answer). `take_mail_rows()` takes that read's rows once (fresh fits hold them; resume writes before their pointer; old hosts: none). `tool_requested(call)` records the engine's call before its effect (old hosts: None); `record_fact(text)` saves a call observation, such as a hearing gap (else `observe_context`).
+The host owns admission, context, history, tools, mailbox, accounting and Stop. The feature moves media,
+captions and languages and asks for renewals. `session(consume, LiveOptions(...))` fits current rows, schemas
+and feature then owner instructions at every open. An unserved lease yields to accepted End; bundled
+`connect_provider` checks again after adapter settings. Overflow refuses typed. Provider windows use ordinary density
 (cold 1.0); split text-input usage calibrates selected text only, never media. Estimator
 windows use raw chars/4 (Grok usage omits instructions, teaches no density) and renew before their line, except under
 the bundled call a `serves_past_window` session (Grok), whose reserve is live room, not a renewal point.
@@ -2918,13 +2916,12 @@ Rules every module author follows:
   — a second window or device runs a second instance. A program that must be a
   singleton, be supervised, or be independent of any window is a
   `companion_process`, not a widget.
-- **Hidden pages are throttled by the browser, not by the host.** In
-  Chromium-based browsers animation frames pause while the page is hidden;
-  timers, audio, and bridged requests continue at the rate the browser allows.
-  The macOS desktop shell (WKWebView) does not throttle hidden frames; the
-  Windows shell (WebView2) and ordinary Chromium browsers pause animation
-  frames while hidden. No tick rate is promised. Keep work that must progress
-  off `requestAnimationFrame`.
+- **Hidden pages are throttled by the browser, not by the host.** While the
+  page or the widgets view is hidden, Chromium-based browsers and the Windows
+  shell (WebView2) pause a kept frame's animation frames, and the macOS shell
+  (WKWebView) may slow or stop them; timers, audio, and bridged requests
+  continue at the rate the browser allows. No tick rate is promised. Keep work
+  that must progress off `requestAnimationFrame`.
 - **A visible placement starts the card.** Installation and enabling do not execute
   browser code themselves. Showing Widgets, showing Costs for a card placed there,
   or adding a card to either page while it is open can start it under its launch policy.
@@ -3140,8 +3137,9 @@ password values are not retained across renders. Table presentations are the
 closed number/status/link set and an unsafe URL renders as text. Charts keep
 unknown/non-finite values as `null`, use `spanGaps=false`, and expose an ARIA
 label plus an expandable same-data semantic table (also the Chart.js fallback).
-Kanban drag/drop and the native `Move to` control call the same `on_move` route
-with `{card_id, column_id}` and share busy/error state. A `status` component can
+Kanban drag/drop (a column takes only its own board's card, never a file or
+text) and the native `Move to` control call the same `on_move` route with
+`{card_id, column_id}` and share busy/error state. A `status` component can
 also observe `refreshing`: a background poll refetch that already has
 data keeps the content and shows a thin indicator instead of a loading swap —
 your declared `loading` label is reused unless you declare a `refreshing` one.
@@ -3220,15 +3218,14 @@ on by default like `ui_design`.
 `unix_computer_use`, `windows_computer_use` and `ui_look` are bundled extensions; `ui_look` adds one
 read-only tool that runs `ui_design`'s live stand, so `ui_design` stays an instruction that delegated
 sessions keep in their index.
-`desktop_agents`, a bundled extension on by default, lists the person's open Claude Code, Codex, Cursor
-and Antigravity chats and writes a signed message into one through that program's own interface (no screen
-control). The answer returns in the tool result or later through `/late_result` to the work that asked; else it stays
-readable in that room, which gets a pointer keyed `peer-reply:<ref>`. When a send needs it, it adds its own entry to
-Cursor's or Antigravity's global config, keeping a copy of an existing file and telling that room once
-(for work without a local room, Main gets only the settings notice); `desktop_agent_connect` takes it
-out. Off leaves it there, doing nothing; uninstalling the skill and Reset wait until it is out. The host looks for it
-only in the files its own list (`SKILL_OUTSIDE_SETTINGS`, `contracts/skill_payload_policy.py`) names; no manifest or
-skill record adds one.
+`desktop_agents` (on by default) lists Claude Code, Codex, Cursor and Antigravity chats and sends signed
+messages without screen control. `current_turn_only` refuses rather than defers. Cursor Send Now can interrupt
+and declares the turn as a separate write. A retained possible queue entry holds its Codex thread. Queueing,
+taking the letter and answering it alone differ (see `SKILL.md`). Replies return via the tool or `/late_result`,
+else stay in the room with a `peer-reply:<ref>` pointer. A send may add a Cursor or Antigravity config entry
+with backup and one room notice (without a local room, only the settings notice goes to Main). Off leaves it
+inert; uninstall and Reset await removal (`desktop_agent_connect` or manual). `SKILL_OUTSIDE_SETTINGS` in
+`contracts/skill_payload_policy.py` alone names files to check.
 
 Non-declared delegated sessions receive an index of enabled, accepted or reviewed
 instruction skills from every installed bucket: bounded descriptions, triggers and

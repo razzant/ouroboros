@@ -130,7 +130,7 @@ def _git_show_staged(repo_dir, path: str) -> Optional[str]:
     return read_release_file(repo_dir, path, source="index")
 
 
-def _preflight_check(commit_message: str, staged_files: str,
+def _preflight_check(commit_message: str, staged_files: str | list[tuple[str, str]],
                      repo_dir, *, neutral_allowed: Optional[bool] = None) -> Optional[str]:
     """Fast deterministic review preflight for common incomplete staged diffs.
 
@@ -148,26 +148,16 @@ def _preflight_check(commit_message: str, staged_files: str,
     """
     import string as _string
 
-    # Accept either name-status lines ("A  path") or plain filenames.
-    raw_lines = staged_files.strip().splitlines()
-    file_status: list[tuple[str, str]] = []  # (status_char, filepath)
-    for raw in raw_lines:
-        raw = raw.strip()
-        if not raw:
-            continue
-        # Name-status format: "X  path".
-        if (len(raw) >= 4
-                and raw[0] in _string.ascii_uppercase
-                and raw[1:3] == "  "):
-            status = raw[0].upper()
-            path = raw[3:].strip()
-            # Renames display as "R  old -> new".
-            if " -> " in path:
-                path = path.split(" -> ")[-1].strip()
-            file_status.append((status, path))
-        else:
-            # Plain filenames are treated as modified.
-            file_status.append(("M", raw))
+    file_status = staged_files
+    if isinstance(staged_files, str):  # older callers supply status lines ("A  path") or plain filenames
+        file_status = []
+        for raw in staged_files.splitlines():
+            if not (raw := raw.strip()):
+                continue
+            if len(raw) >= 4 and raw[0] in _string.ascii_uppercase and raw[1:3] == "  ":
+                file_status.append((raw[0], raw[3:].rsplit(" -> ", 1)[-1].strip()))
+            else:
+                file_status.append(("M", raw))
 
     # active_staged excludes deletions for companion-file checks.
     staged_set = {path for _, path in file_status}
@@ -468,6 +458,7 @@ def _triad_governance_context(ctx: ToolContext, touched_paths: list,
     declared already inline; ``subject_root`` is the reviewed repository whose
     own documents the navigation names. ``full_files`` is a packet's word on its
     own touched-file pack (``review_admission.pack_carries``)."""
+    from ouroboros.review_frames import has_frozen_frames
     from ouroboros.tools.governance_context import GovernanceContext, governance_context
 
     if not api_models:
@@ -489,6 +480,7 @@ def _triad_governance_context(ctx: ToolContext, touched_paths: list,
         subject_root=subject_root,
         review_words=review_words,
         full_files=full_files,
+        packet_frames=delivery == "packet" and has_frozen_frames(getattr(ctx, "_commit_review_frames", None)),
     )
 
 
@@ -502,15 +494,14 @@ def _capture_triad_staged_diff(
     evidence stays the byte-exact hardened staged diff — and
     ``(None, None, None)`` on failure, recorded as a warning: the triad is
     skipped rather than reviewing a placeholder that would yield authoritative
-    findings about a diff nobody has. A ``frozen`` subject that is not the
-    system repo's own index IS the evidence (its diff text and managed artifact);
-    the system index keeps the gate's live capture, byte-identical to today.
+    findings about a diff nobody has. A supplied frozen subject is the evidence;
+    a synchronous gate without one captures its live index.
     """
     from ouroboros.tools.review_binary_context import (
         StagedDiffUnavailable, capture_staged_diff)
     from ouroboros.tools.review_subject import managed_review_subject
 
-    if frozen is not None and not frozen.is_system_index:
+    if frozen is not None:
         return frozen.diff_text, frozen.managed, None
     try:
         subject = managed_review_subject(ctx, target_repo)
@@ -529,16 +520,19 @@ def _capture_triad_staged_diff(
         return None, None, None
 
 
-def _subject_changed_paths(frozen: Any, target_repo) -> tuple[list, str]:
-    """``(paths, preflight_staged)`` of the reviewed subject: the gate asks the
-    staged index of the reading root; a frozen worktree/base..head subject has
-    no staged index to ask and carries its own frozen path set. ``paths`` are the
-    names as the tree holds them, a line feed included; only the preflight's
-    text joins them into lines."""
-    if frozen is not None and not frozen.is_system_index:
-        paths = [path for _status, path in frozen.name_status]
-        return paths, format_name_status_for_preflight(
-            "\n".join(f"{status}\t{path}" for status, path in frozen.name_status), fallback="\n".join(paths))
+def _subject_changed_paths(frozen: Any, target_repo) -> tuple[list[str], str | list[tuple[str, str]]]:
+    """Paths of the whole candidate for preflight; the managed review narrows its own packet separately.
+
+    A pinned diff's names come from the same delta even if HEAD advances without changing the index.
+    Only an unfrozen caller reads the live index. Preflight checks both sides of a move without parsing display text."""
+    if frozen is not None:
+        from ouroboros.tools.review_file_pack import preflight_path_status
+        from ouroboros.tools.review_subject import tree_delta_changes
+
+        sources = dict(frozen.path_sources)
+        rows = (tree_delta_changes(target_repo, frozen.parent_sha, frozen.tree_sha) if frozen.managed is not None
+                else [(status, path, sources.get(path, "")) for status, path in frozen.name_status])
+        return [path for _status, path, _source in rows], preflight_path_status(rows)
     from ouroboros.tools.review_subject import subject_changes
 
     # NUL-decoded paths: a display-quoted name (a UTF-8 rename on default Git) would not open in the touched-file
@@ -554,8 +548,8 @@ def _subject_changed_paths(frozen: Any, target_repo) -> tuple[list, str]:
 
 
 def _staged_index_tree(frozen: Any, target_repo) -> str:
-    """The tree a staged-index packet's full files are read from, while its diff and file list are read live: the
-    frozen subject's own tree, or the gate's index as written before its reads. "" for a subject with no live index
+    """The index to check at a live reader: the frozen subject's own tree, or the gate's index before its reads.
+    "" for a subject with no live index
     to read (its frozen trees are its evidence) and for an index that cannot be written as a tree (unmerged), which
     keeps reading the index itself."""
     from ouroboros.tools.review_binary_context import StagedDiffUnavailable
@@ -591,6 +585,52 @@ def _gate_governance_root(ctx: ToolContext) -> pathlib.Path:
     project_aware = getattr(ctx, "workspace_root", None) is not None or bool(
         getattr(ctx, "serving_repo_dir", None) or getattr(ctx, "system_repo_dir", None))
     return review_repo_dirs_for(ctx)[0] if project_aware else pathlib.Path(ctx.repo_dir)
+
+
+def _review_preflight(ctx, commit_message, preflight_staged, target_repo, layer, frozen) -> bool:
+    """Render preflight evidence only for the bound base. Return whether live pulse details still describe it."""
+    from ouroboros.commit_admission import preflight_evidence_unavailable
+    from ouroboros.preflight_receipts import with_preparation_finding
+    from ouroboros.tools.review_subject import _rev_parse
+
+    same_parent = True
+    if frozen is not None and frozen.is_system_index and not frozen.checkout:
+        try:
+            same_parent = _rev_parse(target_repo, "HEAD^{commit}") == frozen.parent_sha
+        except ValueError:
+            same_parent = False
+    if not same_parent:
+        preflight_err = "⚠️ PREFLIGHT_UNAVAILABLE: the reading folder's HEAD is not the pinned review parent."
+    else:
+        preflight_err = _preflight_check(commit_message, preflight_staged, target_repo) if layer == "body" else ""
+    if preflight_err:
+        ctx._last_review_block_reason = (
+            "infra_failure" if preflight_evidence_unavailable(preflight_err) else "preflight")
+        _handle_review_block_or_warning(ctx, preflight_err, "Preflight warning (it does not stop the commit): ")
+        ctx._preflight_execution = with_preparation_finding(getattr(ctx, "_preflight_execution", None), preflight_err,
+            continued_under="Cyber Pro" if cyber_review_authority() else "the author's decision")
+    return same_parent
+
+
+def _index_read_drift(ctx, target_repo, index_tree, frozen, *, final=False) -> str:
+    """An actual live reader must still see the bound index. Frozen packets never re-read it for their contents."""
+    from ouroboros.tools.review_subject import StagedReviewBindingMismatch, _rev_parse
+
+    if not index_tree or (final and getattr(frozen, "checkout", "")):
+        return ""
+    moved = index_moved(target_repo, index_tree)
+    if getattr(frozen, "bound_gate", False) and final and not moved:
+        try:
+            if _rev_parse(target_repo, "HEAD^{commit}") != frozen.parent_sha:
+                moved = "the live reader's HEAD changed after the review subject was bound"
+        except ValueError as exc:
+            moved = str(exc)
+    if moved and getattr(frozen, "bound_gate", False):
+        raise StagedReviewBindingMismatch(moved)
+    if moved:
+        ctx._last_review_block_reason = "infra_failure"
+        _handle_review_block_or_warning(ctx, moved, "The staged index changed under the review; nothing was reviewed. ")
+    return moved
 
 
 def _prepare_unified_review(ctx: ToolContext, commit_message: str,
@@ -635,9 +675,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         return None, capture_block, True
 
     paths, preflight_staged = _subject_changed_paths(frozen, target_repo)
-    if index_tree and (moved := index_moved(target_repo, index_tree)):
-        ctx._last_review_block_reason = "infra_failure"
-        _handle_review_block_or_warning(ctx, moved, "The staged index changed under the review; nothing was reviewed. ")
+    if _index_read_drift(ctx, target_repo, index_tree, frozen):
         return None, None, True
     # Reviewers of a managed resolution read the RESOLUTION path set (delta ∪
     # conflict anchors); the preflight staged list stays on the FULL candidate
@@ -646,16 +684,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     # a foreign root under the body's rules (layer ``core``) does not carry it.
     touched_paths = [name for name in (subject.touched_paths() if subject is not None else paths) if name]
     review_changed = "\n".join(touched_paths)  # the packet's "Changed files" lines; a name keeps its own place above
-    preflight_err = _preflight_check(commit_message, preflight_staged, target_repo) if layer == "body" else ""
-    if preflight_err:
-        from ouroboros.commit_admission import preflight_evidence_unavailable
-        ctx._last_review_block_reason = (
-            "infra_failure" if preflight_evidence_unavailable(preflight_err) else "preflight"
-        )
-        _handle_review_block_or_warning(ctx, preflight_err, "Preflight warning (it does not stop the commit): ")
-        from ouroboros.preflight_receipts import with_preparation_finding  # the seats see what the wave continued past
-        ctx._preflight_execution = with_preparation_finding(getattr(ctx, "_preflight_execution", None), preflight_err,
-            continued_under="Cyber Pro" if cyber_review_authority() else "the author's decision")
+    pulse_available = _review_preflight(ctx, commit_message, preflight_staged, target_repo, layer, frozen)
 
     rebuttal_section = build_rebuttal_section(review_rebuttal)
 
@@ -754,7 +783,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     owner_words, execution = owner_words_text(ctx), dict(getattr(ctx, "_preflight_execution", None) or {})
     # The same subject lines on every seat's brief: its growth, then the selected composition's attribution gap.
     from ouroboros.mutation_attribution import selection_disclosure
-    pulse = "\n\n".join(line for line in (review_subject_pulse(target_repo, layer, subject, frozen),
+    pulse = "\n\n".join(line for line in (review_subject_pulse(target_repo, layer, subject, frozen) if pulse_available else "",
                                           selection_disclosure(getattr(ctx, "_commit_attribution", None))) if line)
     goals = goal_forms(goal, scope, commit_message, owner_words, execution, pulse)  # whole, and the exhibit counted
     scope_section = build_scope_section(scope)
@@ -812,8 +841,8 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         prompt, stable_prefix_len, fit_error = _fit_triad_prompt(
             api_models, _assemble_prompt, current_files_section, diff_text,
             review_changed, target_repo, ctx=ctx, subject=subject, votes=votes, layer=layer,
-            slots=api_slots,  # a frozen non-index subject re-renders ITS pinned trees at -U0; a staged index holds its tree
-            compact_diff=(lambda: frozen.render_prompt_diff(0)) if frozen is not None and not frozen.is_system_index
+            slots=api_slots,
+            compact_diff=(lambda: frozen.render_prompt_diff(0)) if frozen is not None
             else index_compact_diff(target_repo, index_tree) if index_tree else None,
         )
         for i, slot in zip(api_indices, api_slots):
@@ -862,7 +891,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         subject=subject, frozen=frozen, diff_text=diff_text, layer=layer, checklist_section=checklist_section,
         commit_message=commit_message, goal=goal, scope=scope, review_rebuttal=review_rebuttal,
         owner_words=owner_words, task_evidence=task_evidence, preflight_execution=execution, diff_pulse=pulse,
-        review_words=words)
+        review_words=words, index_tree=index_tree)
     if brief_failure is not None:
         _release_wave_copies(retrieving_manifests)  # nothing is sent: the copies made for earlier seats go
         review_frames.release_frames_session_view(frames)
@@ -877,6 +906,17 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         )
         return None, None, True
 
+    checking_source = commit_checking_source(ctx, row_plan, target_repo, frozen)
+    checked = False
+    try:
+        checked = not _index_read_drift(ctx, target_repo, index_tree, frozen, final=True)
+    finally:
+        if not checked:
+            _release_wave_copies(retrieving_manifests)
+            review_frames.release_frames_session_view(frames)
+    if not checked:
+        return None, None, True
+
     # The governance manifest is the packet's disclosure record: which rules were
     # inlined, which arrived as navigation and why (BIBLE P1). It rides the
     # prepared packet so the durable prompt record and the api rows' actor
@@ -885,11 +925,11 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     return {
         "prompt": prompt, "stable_prefix_len": stable_prefix_len,
         "models": models, "routes": row_routes, "row_plan": row_plan,
-        "session_task": "", "target_repo": target_repo,
+        "target_repo": target_repo,
         "task_evidence": task_evidence, "preflight_execution": execution, "authored_frames": frames,
         "layer": layer,
-        "governance_manifest": list(governance.manifest), "checking_source": commit_checking_source(ctx, row_plan, target_repo, frozen),
-        "governance_packet_slots": [slot.slot_id for slot in api_slots],
+        "governance_manifest": list(governance.manifest), "checking_source": checking_source,
+        "governance_packet_slots": [slot.slot_id for slot in api_slots] if api_models else [],
         "retrieving_manifests": retrieving_manifests,
         "brief_texts": brief_texts,
     }, None, False
@@ -988,7 +1028,7 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
     _governance_manifest = list(prepared.get("governance_manifest") or [])
     _packet_slots = set(prepared.get("governance_packet_slots") or [])
     _retrieving = {str(m.get("slot_id") or ""): m for m in prepared.get("retrieving_manifests") or []}
-    for record in triad_raw:
+    for record in _triad_raw:  # A withheld packet never received the prepared governance.
         slot_id = str(record.get("slot_id") or "")
         if _governance_manifest and slot_id in _packet_slots:
             record["governance_manifest"] = _governance_manifest

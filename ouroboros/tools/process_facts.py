@@ -77,6 +77,15 @@ def redact_process_data(value, *, stream=False):
                  # round-trip unchanged in the durable row and the typed result alike: a selected
                  # value equal to one must not rewrite the code (arbitrary text elsewhere masks).
                  "output_source_unavailable", "output_source_call_unavailable"}
+        if value.get("operation_outcome") == "unknown":
+            typed.add("operation_outcome")  # an executor's unknown completion is not process output
+        if value.get("check_surface") == "unavailable":
+            typed.add("check_surface")  # no artifact lifecycle observation was made
+        if "comparison_cause" in value:
+            from ouroboros._outcome_receipts import receipt_comparison_cause
+
+            if receipt_comparison_cause(value):
+                typed.add("comparison_cause")
         return {key: item if key in typed else redact_process_data(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [redact_process_data(item) for item in value]
@@ -147,7 +156,7 @@ _RAW_JSON_LINE_BREAKS = str.maketrans(dict.fromkeys("\x85\u2028\u2029", "\n"))
 
 def receipt_line_safe(text):
     """``text`` with the line breaks ``str.splitlines`` honours but JSON writes raw (U+0085, U+2028, U+2029) folded to
-    ``\\n``: a bounded preview stored in a JSONL receipt keeps its row one line for ``read_receipts``."""
+    ``\\n``: a bounded preview stored in a receipt shows them as ordinary newlines (its row ends at LF alone)."""
     return str(text or "").translate(_RAW_JSON_LINE_BREAKS)
 
 
@@ -260,7 +269,7 @@ def _read_call(args):
     return f"read_file({', '.join(f'{key}={value!r}' for key, value in args.items())})"
 
 
-def _offered_read(ctx, reader, target, rows, end):
+def _offered_read(ctx, reader, target, rows, end, begin=None):
     """``(args, paging, code, reason)`` for the proposed ``reader``. ``args`` is that proposal as this task's dispatch
     would run it: the registry's Presence argument bindings and capability ceiling (``_presence_bound_args``) applied
     once, nothing refitted. On it then run the resource guard, the REAL ``read_file`` entry's public-argument
@@ -275,11 +284,12 @@ def _offered_read(ctx, reader, target, rows, end):
     handler admits as an alias of the same file is allowed, a different file is not; the admission's normalized root
     is applied to the advertised arguments, because that is the label the handler reads. Then
     ``_render_line_slice``'s arithmetic over the retained ``rows``, never a read, decides whether that window
-    delivers the last real character (``end``). An empty or whitespace-only range past it is no delivery:
-    ``presence_window``. An argument refusal is the stable typed omission ``arg_refused`` and keeps the genuine
-    retained source, never a fabricated call. ``paging`` names the window's effective start_line; earlier text is
-    requested only as far as the bindings permit."""
+    delivers the last real character (``end``) and, given ``begin``, every one from it. An empty or whitespace-only
+    range past it is no delivery: ``presence_window``. An argument refusal is the stable typed omission
+    ``arg_refused`` and keeps the genuine retained source, never a fabricated call. ``paging`` names the window's
+    effective start_line; earlier text is requested only as far as the bindings permit."""
     from ouroboros.tools import core, tool_resolution
+    from ouroboros.tools.arg_feedback import ABSENT, read_end_spelling
     from ouroboros.tools.core_file_tools import (_coerce_line_window, _coerce_max_chars, _coerce_start_char,
                                                  read_admission)
     from ouroboros.tools.registry_core import _presence_bound_args
@@ -301,6 +311,13 @@ def _offered_read(ctx, reader, target, rows, end):
     if arg_error := tool_resolution._prepare_public_builtin_args(entry, args, ctx=ctx):
         return args, "", "arg_refused", said(arg_error)
     tool_resolution._normalize_dispatch_path_args_result(ctx, "read_file", args)  # rewrites args in place, as dispatch reads them
+    # A binding can supply an execution-only spelling. Consult the handler's own translation without a result
+    # slot: a hypothetical refusal must not be published on this invocation. Keep the actual bound call intact.
+    window = args.get("max_lines")
+    if "end_line" in args or "end_char" in args:
+        window, _, refusal = read_end_spelling(None, args, window, args.get("end_line", ABSENT), args.get("end_char", ABSENT))
+        if refusal:
+            return args, "", "arg_refused", said(refusal)
     root, binding, refusal = read_admission(ctx, args.get("root"), args.get("path"),
                                             bucket=str(args.get("bucket") or ""),
                                             skill_name=str(args.get("skill_name") or ""))
@@ -311,16 +328,17 @@ def _offered_read(ctx, reader, target, rows, end):
     if binding is None or pathlib.Path(binding.target_path).resolve() != pathlib.Path(target).resolve():
         return args, "", "target_changed", f"read_file resolves {getattr(binding, 'root', args.get('root'))}:{args.get('path')} to another file."
     # The span read_file delivers for exactly these arguments, in source characters (``_render_line_slice``).
-    start, span = _coerce_line_window(args.get("start_line", 1), args.get("max_lines", 2000))
+    start, span = _coerce_line_window(args.get("start_line", 1), window)
     start = max(1, min(start, len(rows) + 1))
     stop = min(start + span - 1, len(rows))
     base, size = sum(map(len, rows[:start - 1])), sum(map(len, rows[start - 1:stop]))
     offset, budget = min(_coerce_start_char(args.get("start_char", 0)), size), _coerce_max_chars(args.get("max_chars"))
     delivered, reach = base + offset, base + (size if budget is None else min(size, offset + budget))
     changed = sorted(key for key in set(args) | set(reader) if args.get(key) != reader.get(key))
-    if not delivered < end <= reach:
+    if not delivered <= (end - 1 if begin is None else begin) < end <= reach:
         return args, "", "presence_window", (f"Presence argument bindings set {', '.join(changed)} for read_file; that window "
-                                             f"(lines {start}-{stop}, characters {delivered}-{reach}) misses this run's end at {end}.")
+                                             f"(lines {start}-{stop}, characters {delivered}-{reach}) misses "
+                                             + (f"this run's end at {end}." if begin is None else f"characters {begin}-{end}."))
     # Equality with the proposal proves no freedom (a binding may pin the proposed value), so the guidance is qualified.
     return args, (f"this window starts at start_line={start}; earlier characters or lines take another start_char or "
                   "start_line only where this task's bindings permit."), "", ""
@@ -814,13 +832,10 @@ def publish_process_facts(
 
     ``duration_ms`` is always recorded; ``exit_code``/``signal`` only when the
     child actually returned a code (a timeout or a pre-exec failure has none).
-    Returns the facts it published. ``timed_out`` says the host stopped the child on its deadline,
-    ``killed_by_host`` that the host killed it at all (a deadline kill sets
-    both), and ``pre_exec_failure`` carries the typed cause — the exception
-    class the platform raised — of a child that never started. On POSIX a
-    host kill is normally ALSO visible as ``signal``; on Windows it is not,
-    and ``killed_by_host`` beside whatever ``TerminateProcess`` left in
-    ``exit_code`` is the whole honest fact the platform gives.
+    ``timed_out`` says the command wait timed out, independently of ``killed_by_host`` (the caller's termination
+    action, never proof of exit). ``pre_exec_failure`` carries the platform's exception class for a child that
+    never started. An observed POSIX signal comes from the exit code, never from either flag; Windows has no
+    POSIX signal to report. Returns the facts it published.
     """
     facts: Dict[str, object] = {
         "duration_ms": max(0, int((time.monotonic() - float(started_ts)) * 1000)),
@@ -928,3 +943,47 @@ def describe_returncode(returncode: int, *, cwd=None, binding=None,
             target.append(f"skill={binding.skill_name}")
         target_suffix = "; " + ", ".join(target)
     return f"exit_code={returncode}{rendered_suffix}{target_suffix}"
+
+
+def _format_process_output(stdout: str, stderr: str) -> str:
+    """Mask each stream before joining it. Whole text goes to the exact-source delivery, which bounds only the view."""
+    stdout_text = redact_process_data(str(stdout or ""), stream=True)
+    stderr_text = redact_process_data(str(stderr or ""), stream=True)
+    parts = []
+    if stdout_text.strip():
+        parts.append(f"STDOUT:\n{stdout_text}")
+    if stderr_text.strip():
+        parts.append(f"STDERR:\n{stderr_text}")
+    return "\n\n".join(parts) if parts else "STDOUT:\n(empty)"
+
+
+def _publish_finished_process_facts(ctx, res, started_ts) -> int:
+    """Publish typed facts for a returned child; return its measured lifetime in ms."""
+    lived_ms = max(0, int((time.monotonic() - started_ts) * 1000))
+    publish_process_facts(returncode=getattr(res, "returncode", None), started_ts=started_ts,
+                          resolved_runtime=active_resolved_runtime(ctx), memory_oom=getattr(res, "memory_oom", None))
+    return lived_ms
+
+
+def _service_memory_note() -> str:
+    """Where commands get their own memory group, a service does not: say so beside the advice to start one."""
+    from ouroboros import command_memory
+
+    return (" (a service has no memory group of its own here: a runaway one can take the room of the whole runtime)"
+            if command_memory.isolating() else "")
+
+
+def _publish_unfinished_process_facts(ctx, started_ts, *, timed_out=False, spawn_error=None, killed=False,
+                                      memory_oom=None, kill_requested=None) -> None:
+    """The child's missing return code, a timeout, a Stop and a pre-exec refusal are separate facts.
+
+    An OSError at spawn (or a memory refusal) names a pre-exec cause; an error around execution does not.
+    Existing timeout and Stop producers may not carry a request receipt. A retained witness that refused a signal
+    must not be reported as a host kill. Kernel OOM is independent of the host's request.
+    """
+    publish_process_facts(started_ts=started_ts, resolved_runtime=active_resolved_runtime(ctx), timed_out=timed_out,
+                          killed_by_host=kill_requested is not False and (timed_out or killed),
+                          pre_exec_failure=(type(spawn_error).__name__
+                                            if isinstance(spawn_error, OSError)
+                                            or getattr(spawn_error, "memory_oom", None) else ""),
+                          memory_oom=memory_oom or getattr(spawn_error, "memory_oom", None))

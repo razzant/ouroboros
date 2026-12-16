@@ -80,8 +80,8 @@ def _now() -> str:
 # ---- jobs ------------------------------------------------------------------------------------
 
 def _promotion_due(root: pathlib.Path, row: Dict[str, Any], facts: Dict[str, Any], child: bool) -> bool:
-    """A pending promotion member with no remembered refusal at its current row and body: a new
-    member, a transient failure, or a row that changed since (``source_retention.RetentionMemo``)."""
+    """Select by row signature and body epoch. The walk rechecks watched facts
+    (``child_promotion_retry.unchanged_unavailable_retry``)."""
     from ouroboros.source_retention import memo_epoch
 
     observed, epoch = row.get("observed") or {}, memo_epoch()
@@ -423,9 +423,23 @@ def due(root: Any, *, lane: Optional[str] = None, child: bool = False) -> List[s
     return [name for name in names if JOBS[name][0](root, rows.get(name) or {}, facts, child)]
 
 
-def _contention(exc: BaseException) -> bool:
-    """A held store or lock (current facts, packs index, money): the job stays due, nothing failed."""
-    return isinstance(exc, store.StoreBusy) or getattr(exc, "reason", None) == "contention"
+_contention = maintenance_jobs.contention
+
+
+def _job_lock(name: str, outcome: Dict[str, Any]) -> Dict[str, str]:
+    fact = maintenance_jobs.lock_fact(outcome.get("lock"), outcome.get("reason"))
+    if not fact or outcome.get("state") == "pending":
+        return fact
+    lock, state = fact.get("lock"), outcome.get("state")
+    store_locks = (store.LOCK_NAME, store.IMPORT_LOCK_NAME)
+    if name == evidence_index_retry.NAME and state == "done":
+        from ouroboros.evidence_packs import INDEX_LOCK_NAME
+
+        if lock in (*store_locks, INDEX_LOCK_NAME):
+            return fact
+    if name == maintenance_retirement.JOB and state in {"done", "failed"} and lock in store_locks:
+        return fact
+    return {}
 
 
 def run_job(root: Any, name: str, *, should_stop: Optional[Callable[[], bool]] = None) -> Optional[Dict[str, Any]]:
@@ -460,20 +474,26 @@ def run(root: Any, *, should_stop: Optional[Callable[[], bool]] = None, lane: Op
     for name in (("dialogue_import",) if dialogue_only else lane_jobs(lane)):
         if stop():
             break
-        try:
-            outcome = run_job(root, name, should_stop=stop)
-        except Exception as exc:
-            if not _contention(exc):
-                log.warning("Maintenance job %s failed", name, exc_info=True)
-                report["status"] = "failed"
-                _last_error(root, name, exc)
-            outcome = {"state": "pending" if _contention(exc) else "failed", "items": 0}
-        else:
-            if outcome is not None:
-                _last_error(root, name, None)
+        with maintenance_jobs.lock_observation() as held:
+            try:
+                outcome = run_job(root, name, should_stop=stop)
+            except Exception as exc:
+                pending = _contention(exc)
+                if pending:
+                    maintenance_jobs.observe_refusal(exc)
+                else:
+                    log.warning("Maintenance job %s failed", name, exc_info=True)
+                    report["status"] = "failed"
+                    _last_error(root, name, exc)
+                outcome = {"state": "pending" if pending else "failed", "items": 0}
+            else:
+                if outcome is not None:
+                    _last_error(root, name, None)
+                elif held:
+                    outcome = {"state": "pending", "items": 0}  # due was refused, not run
         if outcome is not None:
             report["jobs"][name] = {"state": str(outcome.get("state") or "unknown"),
-                                    "items": int(outcome.get("items") or 0)}
+                                    "items": int(outcome.get("items") or 0), **_job_lock(name, {**outcome, **held})}
     return report
 
 
@@ -487,7 +507,8 @@ def _record(data_root: Any, phase: str, **facts: Any) -> None:
 
 
 def _report_fields(raw: bytes) -> Dict[str, Any]:
-    """The child's report under a closed schema; anything else is ``{}`` (phase unknown)."""
+    """The child's report under a closed schema; anything else is ``{}`` (phase unknown). A pass can
+    report a lock refusal independently of whether it finished (``_job_lock``)."""
     try:
         value = json.loads(raw) if len(raw) <= _REPORT_BYTES else None
         if not isinstance(value, dict) or value.get("status") not in {"completed", "unknown", "failed"}:
@@ -500,7 +521,8 @@ def _report_fields(raw: bytes) -> Dict[str, Any]:
             state, items = (outcome or {}).get("state"), (outcome or {}).get("items")
             if state not in {*maintenance_jobs.STATES, "unknown"} or type(items) is not int or items < 0:
                 return {}
-            fields["jobs"][name] = {"state": state, "items": items}
+            held = _job_lock(name, outcome)
+            fields["jobs"][name] = {"state": state, "items": items, **held}
         return fields
     except (ValueError, UnicodeError, TypeError, AttributeError):
         return {}
@@ -547,6 +569,7 @@ class MaintenanceChild:
         self._owed = True  # the first maintenance tick of a process looks at the job facts once
         self._process = None
         self._thread: Optional[threading.Thread] = None
+        self._look_refusal: Dict[str, str] = {}
 
     def request(self, *, retry: bool = False, lane: Optional[str] = None) -> None:
         """Ask the next supervisor maintenance tick to look at the job facts (a job was scheduled);
@@ -606,17 +629,29 @@ class MaintenanceChild:
         with contextlib.suppress(OSError):
             process.kill()  # its own process group: the signal reaches only our child
 
+    def _report_refusal(self, root, held, record, previous):
+        if held and held != previous and not self._stopped.is_set():
+            with contextlib.suppress(OSError):  # diagnostic log availability cannot decide whether boot retries
+                record(root, phase="deferred", **held)
+                return dict(held)
+        return previous
+
     def _recover_dialogue(self, root: pathlib.Path, repo: pathlib.Path, reconcile: Callable[[], None]) -> None:
         """Boot-only bounded probe, then the usual named child job; only contention repeats this pass."""
         from ouroboros import dialogue_store
 
+        work_refusal = {}  # A successful look ends its own episode, not ongoing contention in the work it enables.
         while not self._stopped.is_set():
             started = time.monotonic()
+            looked = False
             try:
                 if not (dialogue_store.present(root) or dialogue_store.holds_dialogue_files(root)):
+                    self._look_refusal = {}
                     return  # a fresh root did not cut over; the ordinary projects step owns it
                 with store.acquisition_budget(0):
                     due_now = _dialogue_due(root, maintenance_jobs.job(root, "dialogue_import") or {}, {}, True)
+                looked = True
+                self._look_refusal = {}
                 if self._stopped.is_set():
                     return
                 if due_now:
@@ -626,6 +661,7 @@ class MaintenanceChild:
                         return  # failed/unknown exit: do not loop on it
                     state = fields.get("jobs", {}).get("dialogue_import", {}).get("state")
                     if state == "pending":
+                        work_refusal = {}  # this separate refusal is in the child report
                         if self._stopped.wait(0.25):
                             return
                         continue
@@ -638,6 +674,12 @@ class MaintenanceChild:
                 if not _contention(exc):
                     log.warning("Providerless dialogue recovery did not complete", exc_info=True)
                     return
+                held = maintenance_jobs.observe_refusal(exc)
+                if looked:
+                    work_refusal = self._report_refusal(root, held, _record, work_refusal)
+                else:
+                    work_refusal = {}
+                    self._look_refusal = self._report_refusal(root, held, _record, self._look_refusal)
                 self._stopped.wait(0.25)
             finally:
                 with self._lock:
@@ -654,13 +696,16 @@ class MaintenanceChild:
         try:
             while True:  # one look; the checkpoint lane looks again after a pass that left its job done (_look_again)
                 try:
-                    with store.acquisition_budget(0):  # contention defers to the next look, never waits
+                    with maintenance_jobs.lock_observation() as observed, store.acquisition_budget(0):
                         names = due(data_root, **select)
-                except Exception:
+                except Exception as exc:
                     if retry:  # a look the store refused keeps its retry window
                         self.retry_look()
+                    held = maintenance_jobs.observe_refusal(exc) or observed
+                    self._look_refusal = self._report_refusal(data_root, held, record, self._look_refusal)
                     log.debug("Maintenance job facts unavailable; the next look retries", exc_info=True)
                     return
+                self._look_refusal = self._report_refusal(data_root, observed, record, self._look_refusal) if observed else {}
                 if not names or self._stopped.is_set():
                     return
                 args = {} if lane is None else {"args": ("--lane", lane)}
@@ -758,7 +803,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         report = run(pathlib.Path(args.data_root), lane=args.lane, dialogue_only=args.dialogue_only)
     except Exception as exc:
         report = {"status": "failed", "jobs": {}, "exception_class": type(exc).__name__}
-    print(json.dumps({key: report[key] for key in ("status", "jobs")}, separators=(",", ":")), flush=True)
+    line = json.dumps({key: report[key] for key in ("status", "jobs")}, separators=(",", ":"))
+    if len(line) + len(os.linesep) > _REPORT_BYTES:  # line and newline fit the parent's read; lock names go first
+        jobs = {name: {key: job[key] for key in ("state", "items")} for name, job in report["jobs"].items()}
+        line = json.dumps({"status": report["status"], "jobs": jobs}, separators=(",", ":"))
+    print(line, flush=True)
     return 1 if report["status"] == "failed" else 0
 
 

@@ -154,11 +154,25 @@ def test_real_loop_first_contact_learns_native_window_without_server(tmp_path, m
                 "name": "read_file", "arguments": {"path": str(proof)}}}]}, prompt_eval_count=tokens)
         return completed(message={"role": "assistant", "content": ANSWER}, prompt_eval_count=tokens)
 
+    from ouroboros import capability_evidence as ce
+
     server = install_http(OllamaHTTP(answer, loaded=published))
+    # Route fitting and transport share the installation's evidence store.
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path / "data")
     # The episode helper only requires base_url; no ScriptedStubModel is created.
     episode = _episode(tmp_path, monkeypatch, SimpleNamespace(base_url=TARGET["base_url"]))
     proof.write_text("OLLAMA_NATIVE_TOOL_PROOF_9182", encoding="utf-8")
     assert episode.plan.initial_mode == ("nano" if published else "max")
+    assert "/api/ps" in server.gets and not server.posts
+    scope = episode.plan.window_record.route_fp
+    frontier = ce._read(episode.drive).get("main_windows", {}).get(scope, {})
+    reads = frontier.get("reads", [])
+    if published:
+        [loaded] = reads
+        assert (loaded["tokens"], loaded["source"]) == (N_CTX, ce.SOURCE_SERVER_METADATA)
+        assert episode.plan.window_record.total.tokens == N_CTX
+    else:
+        assert not reads
     text, _, _ = _run(episode)
     assert ANSWER in str(text), (text, observations)
     assert all(post["truncate"] is False and post["shift"] is False for post in server.posts)
@@ -199,9 +213,15 @@ def test_loaded_ollama_settings_window_applies_before_start_fit(tmp_path, monkey
             helpers._episode(tmp_path, monkeypatch, SimpleNamespace(base_url=TARGET['base_url']))
         from ouroboros import capability_evidence as ce
         assert any(row.get("window_tokens") == expected for row in ce._read(tmp_path / "data").get("probes", {}).values())
-        text = _context_capacity_terminal(caught.value)[0]
+        text, usage, _ = _context_capacity_terminal(caught.value)
         assert 'OLLAMA_CONTEXT_LENGTH' in text and 'start a new turn' in text
         assert 'restart Ollama and reload the model' in text and '/api/ps' in text
+        row = usage['host_notice_row']
+        assert 'OLLAMA_CONTEXT_LENGTH' not in row['text']
+        details = row['notice']['details']
+        for words in ('OLLAMA_CONTEXT_LENGTH', 'restart Ollama and reload the model', '/api/ps', 'start a new turn',
+                      'Measured, in tokens:', 'was not sent'):
+            assert words in details
         assert not server.posts
         return
     episode = helpers._episode(tmp_path, monkeypatch, SimpleNamespace(base_url=TARGET['base_url']))

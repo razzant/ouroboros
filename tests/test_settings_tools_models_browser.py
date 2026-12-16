@@ -20,16 +20,17 @@ import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests.settings_browser_helpers import (
-    HOME, commit_row, go_back, open_entry, open_settings, press_editor_save, search_settings, setting_row, settings_page, top_path)
+    HOME, LANGUAGES, commit_row, go_back, install_language, open_entry, open_settings, press_editor_save, search_settings,
+    setting_row, settings_page, top_path, wait_language)
 from tests.settings_section_helpers import header_back, lead_name, show_card, show_page
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
 
 SIZES = [(1087, 740), (320, 640)]
-CHECKER_KEYS = {"OUROBOROS_MODEL_SAFETY", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL", "USE_LOCAL_LIGHT", "USE_LOCAL_MAIN",
-                "OUROBOROS_MODEL_ACCOUNTS", "OUROBOROS_MODEL_CONTEXT_WINDOWS", "OUROBOROS_MODEL_PROCESSING_PREFERENCES",
-                "OUROBOROS_SUBAGENTS"}
+ROLE_MAPS = {"OUROBOROS_MODEL_ACCOUNTS", "OUROBOROS_MODEL_CONTEXT_WINDOWS", "OUROBOROS_MODEL_PROCESSING_PREFERENCES"}
+CHECKER_KEYS = {*ROLE_MAPS, "OUROBOROS_MODEL_SAFETY", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL", "USE_LOCAL_LIGHT",
+                "USE_LOCAL_MAIN", "OUROBOROS_SUBAGENTS"}
 SERVERS = [
     {"id": "slack", "name": "Slack", "enabled": True, "transport": "streamable_http", "url": "https://mcp.example.com/slack",
      "auth_header": "Authorization", "auth_token": "xoxb...", "auth_configured": True},
@@ -81,6 +82,7 @@ class FakeSettings:
     def document(self):
         return {**json.loads(json.dumps(self.values)), "_meta": {
             "setup_contract": self.setup_contract, "effects": {key: _effect(key) for key in self.values},
+            "role_options_saved": {key: list(value) for key, value in self.values.items() if key in ROLE_MAPS},
             "tokens": {key: self._token(key) for key in self.values if not key.endswith("_API_KEY")}}}
 
     def status(self):
@@ -106,6 +108,7 @@ class FakeSettings:
             route.fulfill(content_type="application/json", body=json.dumps(self.document()))
             return
         body = request.post_data_json or {}
+        role = body.pop("role_options", None)
         settings = body.get("settings") if path == "/api/owner/safety-model" else {key: value for key, value in body.items() if key != "if_unchanged"}
         held = body.get("if_unchanged") or {}
         self.posts.append((path, settings, held))
@@ -121,7 +124,7 @@ class FakeSettings:
         changes = {}
         for key, value in settings.items():
             old = self.values.get(key)
-            self.values[key] = value
+            self.values[key] = {**(old or {}), **value} if role and key in ROLE_MAPS else value
             self.versions[key] = self.versions.get(key, 0) + 1
             changes[key] = ({"withheld": "structure", "token": self._token(key)} if isinstance(value, (dict, list))
                             else {"old": old, "new": value, "token": self._token(key)})
@@ -131,10 +134,14 @@ class FakeSettings:
         return [settings for posted, settings, _held in self.posts if posted == path]
 
 
-def _page(ui, width=1087, height=740, theme="dark", **values):
+def _page(ui, width=1087, height=740, theme="dark", language=None, **values):
+    """A Settings page over this file's fake. With `language` (an answer of GET /api/ui/i18n) the install is in that
+    language throughout (settings_browser_helpers.install_language)."""
     page = ui["new_page"](viewport={"width": width, "height": height}, has_touch=width < 720)
     server = FakeSettings(ui, **values)
     # The page's own routes answer before the fixture's catch-all.
+    if language:
+        install_language(page, language)
     page.route(lambda url: urlparse(url).path == "/api/settings" and not urlparse(url).query, server.answer)
     page.route("**/api/owner/safety-model", server.answer)
     page.route("**/api/mcp/status", server.answer)
@@ -146,6 +153,8 @@ def _page(ui, width=1087, height=740, theme="dark", **values):
                    {"legs": [{"source": "openai", "model": "gpt-search", "model_source": "provider_default"}], "unavailable": []})))
     page.goto(ui["url"] + "/#settings")
     page.wait_for_function("() => Boolean(window.__ouroSettings && window.ouroTheme)")
+    if language:
+        wait_language(page, language)
     page.evaluate("theme => window.ouroTheme.set(theme)", theme)
     return page, server
 
@@ -208,9 +217,9 @@ def both_engines_ui(request, monkeypatch):
 
 # Where a server's controls stand on a phone: the row, its switch, Sign in (and whether a press at its middle reaches it),
 # and the switch of an ordinary server for the column the switches make.
-ENDS = """() => {
+ENDS = """level => {
     const box = (node) => { const r = node.getBoundingClientRect(); return [r.left, r.right, r.top, r.bottom]; };
-    const head = (id) => document.querySelector(`.page.active [data-entry-id="${id}"]`);
+    const head = (id) => level.querySelector(`[data-entry-id="${id}"]`);
     const asking = head('slack'), plain = head('github'), signIn = asking.querySelector('[data-entry-sign-in]');
     const at = box(signIn);
     return {rtl: getComputedStyle(asking).direction === 'rtl', row: box(asking), switch: box(asking.querySelector('.ui-switch')),
@@ -223,15 +232,17 @@ ENDS = """() => {
 def test_on_a_phone_a_servers_switch_after_its_sign_in_ends_the_row(both_engines_ui, direction):
     """On a phone a server that asks to sign in puts Sign in and its switch on a line of their own under its name: the
     switch still ends the row, in the column the other servers' switches make, and Sign in stays within reach at the
-    line's start (#4373 item 10: one control at the row's end), in either reading direction."""
-    page, _server = _page(both_engines_ui, 390, 844)
-    if direction == "rtl":
-        page.evaluate("document.documentElement.dir = 'rtl'")
+    line's start (#4373 item 10: one control at the row's end), in either reading direction, as an install's language
+    sets it."""
+    page, _server = _page(both_engines_ui, 390, 844, language=LANGUAGES[direction])
     page.locator(f'{HOME} [data-settings-open="page:skills"]').click()
     page.locator('#page-skills [data-extensions-open="tools"]').click()
     level = _settled(page, "tools")
     level.locator('[data-entry-id="slack"] [data-entry-sign-in]').wait_for(state="visible")
-    ends = page.evaluate(ENDS)
+    # Playwright considers a level visible even at opacity zero, before its entrance starts moving it.
+    level = page.locator('#page-skills [data-settings-page="tools"]:not([data-settings-arrive])')
+    level.wait_for(state="visible")
+    ends = level.evaluate(ENDS)
     end, start = (0, 1) if ends["rtl"] else (1, 0)  # a side's x: left is [0], right is [1]
     assert ends["rtl"] == (direction == "rtl") and ends["signIn"][2] >= ends["title"][3] - 1, ends  # its own line, under
     assert abs(ends["switch"][end] - ends["plain"][end]) <= 1, ends  # the switches' column at the row's end
@@ -299,6 +310,21 @@ def commit_row_quiet(page, row_id):
     page.wait_for_function("id => { const row = document.querySelector(`.page.active [data-setting-row=\"${id}\"]`);"
                            " return row && !row.querySelector('[aria-busy=\"true\"]'); }", arg=row_id)
     return row.locator("[data-setting-result]").inner_text().strip()
+
+
+def _save_held(page, editor, pending):
+    """Press the editor's Save and return once the route handler holds that very POST in `pending`, before anything is
+    typed: `expect_request` returns on the request's own event, and sync Playwright runs a route handler only inside a
+    later call (#4595)."""
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/settings")) as saving:
+        editor.locator("[data-editor-save]").click()
+    return setup_browser.held_route(page, lambda: pending, saving.value)
+
+
+def _answer_save(pending, saving, answer):
+    assert pending == [saving], "only this Save may be held"
+    pending.remove(saving)
+    answer(saving)
 
 
 def test_a_tool_servers_page_saves_its_entry_keeps_typed_text_and_remove_asks_first(subscription_ui):
@@ -375,8 +401,7 @@ def test_mcp_address_typed_after_save_belongs_to_the_next_save(subscription_ui, 
     editor.locator(address).fill(first)
     pending = []
     page.route("**/api/settings", lambda route: pending.append(route) if route.request.method == "POST" else route.fallback())
-    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/settings")):
-        editor.locator("[data-editor-save]").click()
+    saving = _save_held(page, editor, pending)
     editor.locator(address).fill(second)
     field, start = address, len("https://")
     if edit_header:
@@ -385,7 +410,7 @@ def test_mcp_address_typed_after_save_belongs_to_the_next_save(subscription_ui, 
         field, start = '[data-mcp-header-field="name"]', len("X-")
         editor.locator(field).fill("X-second")
     editor.locator(field).evaluate("(el, start) => el.setSelectionRange(start, start + 6, 'backward')", start)
-    server.answer(pending.pop())
+    _answer_save(pending, saving, server.answer)
 
     saved_page = settings_page(page, "tools/notes")
     expect(saved_page.locator("[data-editor-result]")).to_contain_text("unsaved")
@@ -398,6 +423,7 @@ def test_mcp_address_typed_after_save_belongs_to_the_next_save(subscription_ui, 
     page.keyboard.insert_text("final")
     final_url = second if edit_header else second.replace("second", "final")
     expect(current).to_have_value("X-final" if edit_header else final_url)
+    assert not pending, "there was no second write before the next Save"
     page.unroute("**/api/settings")
     assert press_editor_save(page) == "Saved"
     assert [(row["id"], row["url"]) for row in server.values["MCP_SERVERS"]] == [("notes", final_url)]
@@ -448,18 +474,18 @@ def test_mcp_draft_after_save_and_another_list_write(subscription_ui, external):
     editor.locator('[data-mcp-header-field="name"]').fill("X-Mode")
     editor.locator('[data-mcp-header-field="value"]').fill("submitted-fixture")
     save = editor.locator("[data-editor-save]")
-    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/settings")):
-        save.click()
+    saving = _save_held(page, editor, pending)
     address = editor.locator('[data-mcp-field="url"]')
     latest = "https://next.example.test"
     address.fill(latest)
     if external == "overlapping-header":
         editor.locator('[data-mcp-header-field="value"]').fill("next-fixture")
-    server.answer(pending.pop())
+    _answer_save(pending, saving, server.answer)
     result = editor.locator("[data-editor-result]")
     expect(result).to_contain_text("latest edits are unsaved")
     expect(address).to_have_value(latest)
     expect(save).to_be_enabled()
+    assert len(server.writes()) == 1 and not pending, "one write before the next Save"
     if external in ("same-entry", "overlapping-header", "removed"):
         expect(result).to_contain_text("could not be confirmed")
         if external == "overlapping-header":
@@ -479,13 +505,14 @@ def test_mcp_draft_after_save_and_another_list_write(subscription_ui, external):
         else:
             expect(address).to_have_value("https://notes.example.test")
             assert server.values["MCP_SERVERS"][0]["headers"] == {"X-Mode": "external-fixture"}
-        assert len(server.writes()) == 1
+        assert len(server.writes()) == 1 and not pending
     else:
         expect(editor.locator('[data-mcp-header-field="value"]')).to_have_value("***set***")
         assert press_editor_save(page) == "Saved"
         notes, other = server.values["MCP_SERVERS"]
         assert notes["url"] == latest and other["name"] == "Other updated"
         assert notes["headers"] == {"X-Mode": "external-fixture" if external == "masked-value" else "submitted-fixture"}
+        assert len(server.writes()) == 2 and not pending
         assert server.posts[-1][2] == {"MCP_SERVERS": "MCP_SERVERS#2"}
     page.close()
 
@@ -522,14 +549,14 @@ def test_mcp_header_stored_by_one_save_is_kept_by_the_next(subscription_ui):
     editor.locator("[data-mcp-more] > summary").click()
     values = editor.locator('[data-mcp-header-field="value"]')
     values.nth(0).fill("submitted-a-fixture")
-    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/settings")):
-        editor.locator("[data-editor-save]").click()
+    saving = _save_held(page, editor, pending)
     values.nth(1).fill("next-b-fixture")
-    commit(pending.pop())
+    _answer_save(pending, saving, commit)
     expect(editor.locator("[data-editor-result]")).to_contain_text("latest edits are unsaved")
     expect(values.nth(0)).to_have_value("***set***")
     expect(values.nth(1)).to_have_value("next-b-fixture")
     expect(values.nth(1)).to_be_focused()
+    assert len(server.writes()) == 1 and not pending
     assert server.values["MCP_SERVERS"][0]["headers"] == {"X-A": "submitted-a-fixture", "X-B": "stored-b-fixture"}
 
     server.values["MCP_SERVERS"][0]["headers"]["X-A"] = "other-window-fixture"
@@ -579,12 +606,12 @@ def test_mcp_header_a_save_stored_says_remove_while_its_value_is_typed_again(sub
     value.fill("first-fixture")
     remove = editor.locator("[data-mcp-header-remove]")
     expect(remove).to_have_text("Discard row")
-    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/settings")):
-        editor.locator("[data-editor-save]").click()
+    saving = _save_held(page, editor, pending)
     value.fill("second-fixture")
-    server.answer(pending.pop())
+    _answer_save(pending, saving, server.answer)
     expect(editor.locator("[data-editor-result]")).to_contain_text("latest edits are unsaved")
     expect(value).to_have_value("second-fixture")
+    assert len(server.writes()) == 1 and not pending
     assert server.values["MCP_SERVERS"][0]["headers"] == {"X-Example": "first-fixture"}
     expect(remove).to_have_text("Remove")
     expect(remove).to_have_attribute("aria-label", "Remove header 1")
@@ -592,6 +619,7 @@ def test_mcp_header_a_save_stored_says_remove_while_its_value_is_typed_again(sub
     remove.click()
     editor.locator("[data-editor-save]").click()
     expect(editor.locator("[data-editor-result]")).to_have_text("Saved")
+    assert len(server.writes()) == 2 and not pending
     assert "X-Example" not in (server.values["MCP_SERVERS"][0].get("headers") or {})
     page.close()
 
@@ -639,6 +667,8 @@ _RECORD_CATALOGUE_READERS = """() => {
 
 @pytest.mark.parametrize("width,height", SIZES)
 def test_models_from_search_a_role_saves_through_its_writer_and_the_context_door_posts_nothing(subscription_ui, width, height):
+    from playwright.sync_api import expect
+
     page, server = _page(subscription_ui, width, height)
     # The list with Ouroboros's card (beside a page, the card is the pane its row opens). The list reads its answers when
     # it comes on screen (settings.js look): Settings shown again after another page reads every one of them, and none
@@ -677,15 +707,25 @@ def test_models_from_search_a_role_saves_through_its_writer_and_the_context_door
     page.wait_for_function("() => document.querySelector('#page-chat')?.classList.contains('active')")
     assert not server.posts and not [path for path, _body in subscription_ui["posts"] if "context-mode" in path]
 
-    # Vision gets a model of its own: its route is a plain key, written by the generic save alone.
+    # Vision leaves inherited Main for OpenAI. Only Vision is written, but the source and all of its options
+    # must stand together through that write: Main was the old source, and the three maps can carry Vision options.
     open_settings(page, "models/role/vision")
     editor = _settled(page, "models/role/vision")
     editor.locator("[data-editor-save]").wait_for(state="visible")
-    editor.locator("[data-model-role-source]").select_option("api:openai")
+    source = editor.locator("[data-model-role-source]")
+    expect(source).to_have_value("inherit")
+    source.select_option("api:openai")
     _type_model(editor, "gpt-vision")
     assert press_editor_save(page).startswith("Saved · applies from the next model call")
-    assert server.posts[-1][:2] == ("/api/settings", {"OUROBOROS_MODEL_VISION": "openai::gpt-vision"})
-    assert server.posts[-1][2] == {"OUROBOROS_MODEL_VISION": "OUROBOROS_MODEL_VISION#0"}
+    assert server.posts == [("/api/settings", {"OUROBOROS_MODEL_VISION": "openai::gpt-vision"}, {
+        "OUROBOROS_MODEL_VISION": "OUROBOROS_MODEL_VISION#0",
+        "OUROBOROS_MODEL": "OUROBOROS_MODEL#0",
+        "USE_LOCAL_MAIN": "USE_LOCAL_MAIN#0",
+        "OUROBOROS_MODEL_ACCOUNTS": "OUROBOROS_MODEL_ACCOUNTS#0",
+        "OUROBOROS_MODEL_CONTEXT_WINDOWS": "OUROBOROS_MODEL_CONTEXT_WINDOWS#0",
+        "OUROBOROS_MODEL_PROCESSING_PREFERENCES": "OUROBOROS_MODEL_PROCESSING_PREFERENCES#0",
+    })]
+    assert server.values["OUROBOROS_MODEL_VISION"] == "openai::gpt-vision"
 
     # Light is the checker's: its route goes through the owner's checker transaction, never the generic save.
     open_settings(page, "models/role/light")
@@ -693,24 +733,43 @@ def test_models_from_search_a_role_saves_through_its_writer_and_the_context_door
     _type_model(editor, "gpt-lighter")
     before = len(server.posts)
     assert press_editor_save(page).startswith("Saved")
-    sent = server.posts[before:]
-    assert [(path, sorted(settings)) for path, settings, _held in sent] == [("/api/owner/safety-model", ["OUROBOROS_MODEL_LIGHT"])]
+    assert server.posts[before:] == [("/api/owner/safety-model", {"OUROBOROS_MODEL_LIGHT": "openai::gpt-lighter"}, {
+        "OUROBOROS_MODEL_LIGHT": "OUROBOROS_MODEL_LIGHT#0", "USE_LOCAL_LIGHT": "USE_LOCAL_LIGHT#0",
+    })]
+    assert server.values["OUROBOROS_MODEL_LIGHT"] == "openai::gpt-lighter"
     assert not [key for path, settings, _held in server.posts if path == "/api/settings" for key in settings if key in CHECKER_KEYS]
 
-    # The fallbacks' order is changed on the list: the order by the generic save, their windows by the checker.
+    # The fallbacks' order and windows land in one generic save, and nothing lands while Remove asks.
     open_settings(page, "models")
     level = _settled(page, "models")
+    before = len(server.posts)
     level.locator('[data-entry-id="fallback/2"] [data-fallback-move="-1"]').click()
     page.wait_for_function("() => /Order saved/.test(document.querySelector('#page-settings [data-settings-page=models] [data-entry-result]')?.textContent || '')")
+    [(path, moved, held)] = server.posts[before:]
+    assert (path, moved) == ("/api/settings", {
+        "OUROBOROS_MODEL_FALLBACKS": "moonshotai/kimi-k3-pro, anthropic::claude-opus-test, openai::gpt-sol",
+        "OUROBOROS_MODEL_CONTEXT_WINDOWS": {"fallback": [128000, 0, 0]},
+    })
+    assert held == {
+        "OUROBOROS_MODEL_FALLBACKS": "OUROBOROS_MODEL_FALLBACKS#0", "USE_LOCAL_FALLBACK": "USE_LOCAL_FALLBACK#0",
+        "OUROBOROS_MODEL_ACCOUNTS": "OUROBOROS_MODEL_ACCOUNTS#0", "OUROBOROS_MODEL_CONTEXT_WINDOWS": "OUROBOROS_MODEL_CONTEXT_WINDOWS#0",
+        "OUROBOROS_MODEL_PROCESSING_PREFERENCES": "OUROBOROS_MODEL_PROCESSING_PREFERENCES#0",
+    }
     assert server.values["OUROBOROS_MODEL_FALLBACKS"] == "moonshotai/kimi-k3-pro, anthropic::claude-opus-test, openai::gpt-sol"
     assert server.values["OUROBOROS_MODEL_CONTEXT_WINDOWS"] == {"fallback": [128000, 0, 0]}
     # Remove asks first.
     level.locator('[data-entry-id="fallback/3"] [data-fallback-remove]').click()
     dialog = page.locator(".confirm-dialog-backdrop")
     dialog.wait_for(state="visible")
+    assert len(server.posts) == before + 1
     dialog.get_by_role("button", name="Remove").click()
     page.wait_for_function("() => /^Removed/.test(document.querySelector('#page-settings [data-settings-page=models] [data-entry-result]')?.textContent || '')")
+    assert len(server.posts) == before + 2 and server.posts[-1][0] == "/api/settings"
+    assert server.posts[-1][1] == {"OUROBOROS_MODEL_FALLBACKS": "moonshotai/kimi-k3-pro, anthropic::claude-opus-test"}
+    assert server.posts[-1][2] == {**held, "OUROBOROS_MODEL_FALLBACKS": "OUROBOROS_MODEL_FALLBACKS#1",
+                                   "OUROBOROS_MODEL_CONTEXT_WINDOWS": "OUROBOROS_MODEL_CONTEXT_WINDOWS#1"}
     assert server.values["OUROBOROS_MODEL_FALLBACKS"] == "moonshotai/kimi-k3-pro, anthropic::claude-opus-test"
+    assert server.values["OUROBOROS_MODEL_CONTEXT_WINDOWS"] == {"fallback": [128000, 0, 0]}
     page.close()
 
 
@@ -718,7 +777,9 @@ def _open_role(page, role):
     """A role's page as the owner opens it: from Models, so it lies over that page and its Back leads there (beside
     the list a first-level page has no Back: the list is its way back, docs/DESIGN.md "Settings")."""
     open_settings(page, "models")
-    _settled(page, "models").locator(f'[data-entry-id="{role}"]').click()  # the role's row is its door
+    head = _settled(page, "models").locator(f'[data-entry-id="{role}"]')
+    # A fallback head has separate Move and Remove controls beside its door.
+    (head.locator("[data-entry-open]") if role.startswith("fallback/") else head).click()
     settings_page(page, f"models/role/{role}").wait_for(state="visible")
     back = header_back(page)
     assert back.is_visible() and back.get_attribute("aria-label") == "Back to Models"
@@ -788,6 +849,267 @@ def test_a_kept_role_saves_only_what_was_changed_and_a_model_chosen_elsewhere_me
     assert written.get("OUROBOROS_MODEL_PROCESSING_PREFERENCES", {}).get("vision") == "fast", written
     assert server.values["OUROBOROS_MODEL_VISION"] == "openai::gpt-vision-new"
     page.close()
+
+
+def test_a_fallbacks_save_and_move_stand_on_the_list_as_pressed_whatever_a_read_brings_meanwhile(subscription_ui):
+    """#3345. A fallback's page read again unchanged keeps its row, source list, option and model field. A Save pressed
+    on it stands on the list the page showed: a read that lands while the Save's own read is held, with the list
+    reordered on another device, moves the clean page to the entry now there, and the Save sends nothing onto it. A Move
+    on the list then writes the order and options together, guarded by every fallback key's token as read."""
+    from playwright.sync_api import expect
+
+    fallbacks, windows = "OUROBOROS_MODEL_FALLBACKS", "OUROBOROS_MODEL_CONTEXT_WINDOWS"
+    fallback_keys = [fallbacks, "USE_LOCAL_FALLBACK", "OUROBOROS_MODEL_ACCOUNTS", windows, "OUROBOROS_MODEL_PROCESSING_PREFERENCES"]
+    page, server = _page(subscription_ui)
+    editor = _open_role(page, "fallback/1")
+    model, save = editor.locator("[data-model-role-model]"), editor.locator("[data-editor-save]")
+    expect(model).to_have_value("claude-opus-test")
+    parts = """() => { const at = document.querySelector('#page-settings [data-settings-page="models/role/fallback/1"]');
+        const parts = ['[data-model-role]', '[data-model-role-source]', '[data-model-role-model]'].map((s) => at.querySelector(s));
+        return [...parts, parts[1].firstElementChild]; }"""
+    page.evaluate(f"() => {{ window.roleParts = ({parts})(); }}")
+    shown = "path => window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', {detail: {path, place: 'settings'}}))"
+    page.evaluate(shown, "models/role/fallback/1")  # read again, unchanged
+    save.click()  # untouched: nothing to save, and the page reads once more
+    expect(editor.locator("[data-editor-result]")).to_contain_text("Nothing to save")
+    assert page.evaluate(f"() => ({parts})().every((node, at) => node === window.roleParts[at])"), "the reads kept every node"
+    assert not server.posts
+
+    held = []
+
+    def hold(route):
+        if route.request.method != "GET":
+            server.answer(route)
+            return
+        held.append(route)
+        page.evaluate(f"window.modelReadsHeld = {len(held)}")
+
+    reads = lambda url: urlparse(url).path == "/api/settings" and not urlparse(url).query  # noqa: E731
+    page.route(reads, hold)
+    save.click()
+    page.wait_for_function("window.modelReadsHeld >= 1")
+    save_read = held[0]
+    # Another device moves kimi to the top; the page, shown again, reads that while the Save's read waits.
+    server.values[fallbacks] = "moonshotai/kimi-k3-pro, anthropic::claude-opus-test, openai::gpt-sol"
+    server.versions[fallbacks] = 1
+    page.evaluate(shown, "models/role/fallback/1")
+    page.wait_for_function("window.modelReadsHeld >= 2")
+    released = held[1:]
+    for route in released:
+        server.answer(route)
+    expect(model).to_have_value("moonshotai/kimi-k3-pro")
+    expect(save).to_have_attribute("aria-busy", "true")  # this is the shown read, not the held Save completing
+    page.unroute(reads, hold)
+    for route in held[1 + len(released):]:
+        server.answer(route)
+    server.answer(save_read)
+    expect(editor.locator("[data-editor-result]")).to_contain_text("Changed on another device")
+    assert not server.posts, "nothing is sent onto the entry now in that place"
+    assert server.values[fallbacks] == "moonshotai/kimi-k3-pro, anthropic::claude-opus-test, openai::gpt-sol"
+
+    open_settings(page, "models")
+    level = _settled(page, "models")
+    level.locator('[data-entry-id="fallback/2"] [data-fallback-move="-1"]').click()
+    expect(level.locator("[data-entry-result]")).to_contain_text("Order saved")
+    [(path, moved, held)] = server.posts
+    as_read = {key: f"{key}#{1 if key == fallbacks else 0}" for key in fallback_keys}
+    assert (path, moved, held) == ("/api/settings", {
+        fallbacks: "anthropic::claude-opus-test, moonshotai/kimi-k3-pro, openai::gpt-sol",
+        windows: {"fallback": [128000, 0, 0]},
+    }, as_read)
+    assert server.values[fallbacks] == "anthropic::claude-opus-test, moonshotai/kimi-k3-pro, openai::gpt-sol"
+    assert server.values[windows] == {"fallback": [128000, 0, 0]}
+    page.close()
+
+
+def test_a_roles_discard_shows_the_role_as_read_at_once_so_a_save_while_its_reread_waits_writes_nothing_discarded(subscription_ui):
+    """#3345. Discard draws the role as last read at once. A Save pressed while Discard's own reread is held writes
+    none of the discarded words, and the model typed after Discard is the only one a later Save writes. A reread that
+    fails leaves the page clean and says it shows the role as last read: Save still has nothing to write."""
+    from playwright.sync_api import expect
+
+    page, server = _page(subscription_ui, OUROBOROS_MODEL_VISION="openai::gpt-vision")
+    editor = _open_role(page, "vision")
+    model, discard, result = (editor.locator(s) for s in ("[data-model-role-model]", "[data-editor-discard]", "[data-editor-result]"))
+    expect(model).to_have_value("gpt-vision")
+    reads = lambda url: urlparse(url).path == "/api/settings" and not urlparse(url).query  # noqa: E731
+    held = []
+
+    def hold(route):
+        if route.request.method != "GET":
+            server.answer(route)
+            return
+        held.append(route)
+        page.evaluate(f"window.discardReadsHeld = {len(held)}")
+
+    def offline(route):
+        if route.request.method != "GET":
+            server.answer(route)
+            return
+        route.fulfill(status=500, content_type="application/json", body=json.dumps({"error": "offline"}))
+
+    _type_model(editor, "gpt-discarded")
+    page.route(reads, hold)
+    discard.click()
+    page.wait_for_function("window.discardReadsHeld >= 1")
+    page.unroute(reads, hold)
+    expect(model).to_have_value("gpt-vision")
+    expect(discard).to_be_hidden()
+    assert press_editor_save(page) == "Nothing to save."
+    assert not server.posts, "nothing discarded is written"
+    _type_model(editor, "gpt-after")
+    for route in held:
+        server.answer(route)
+    expect(discard).to_be_visible()
+    assert press_editor_save(page).startswith("Saved")
+    # This edit stays on the same explicit OpenAI source, so it does not guard the old parent's route or maps.
+    assert server.posts == [("/api/settings", {"OUROBOROS_MODEL_VISION": "openai::gpt-after"},
+                             {"OUROBOROS_MODEL_VISION": "OUROBOROS_MODEL_VISION#0"})]
+    _type_model(editor, "gpt-discarded-again")
+    page.route(reads, offline)
+    discard.click()
+    expect(result).to_have_text("Discarded. Settings could not be read again: this shows them as last read.")
+    page.unroute(reads, offline)
+    expect(model).to_have_value("gpt-after")
+    expect(discard).to_be_hidden()
+    assert press_editor_save(page) == "Nothing to save."
+    assert len(server.posts) == 1, "the failed reread left nothing to write"
+    page.close()
+
+
+def test_a_role_read_again_around_the_caret_keeps_it_in_the_same_model_field(subscription_ui):
+    """#3345. A new key and context window appear without replacing the clean model field or its open disclosure."""
+    from playwright.sync_api import expect
+
+    page, server = _page(subscription_ui, ANTHROPIC_API_KEY="", OUROBOROS_MODEL_VISION="openai::gpt-vision-old")
+    editor = _open_role(page, "vision")
+    model = editor.locator("[data-model-role-model]")
+    expect(model).to_have_value("gpt-vision-old")
+    details = editor.locator('.model-role-details')
+    details.locator('summary').click()
+    details.evaluate('node => { window.roleMore = node; }')
+    model.focus()
+    model.evaluate("node => { node.setSelectionRange(4, 10); window.roleModel = node; }")
+    server.values["ANTHROPIC_API_KEY"] = "***set***"
+    server.values['OUROBOROS_MODEL_CONTEXT_WINDOWS']['vision'] = 64000
+    server.versions['OUROBOROS_MODEL_CONTEXT_WINDOWS'] = 1
+    page.evaluate("path => window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', {detail: {path, place: 'settings'}}))",
+                  "models/role/vision")
+    expect(editor.locator('[data-model-role-source] option[value="api:anthropic"]')).to_have_count(1)
+    expect(editor.locator('[data-model-role-context]')).to_have_value('64000')
+    assert details.evaluate('node => node === window.roleMore && node.open')
+    kept = "node => [node === window.roleModel, document.activeElement === node, node.value, node.selectionStart, node.selectionEnd]"
+    assert model.evaluate(kept) == [True, True, "gpt-vision-old", 4, 10]
+    assert not server.posts
+    page.close()
+
+
+@pytest.mark.parametrize('path,key,new,selector,kind,shown', [
+    ('models', 'OUROBOROS_MODEL', 'openai::new-main', '.models-main-name', 'text', 'new-main'),
+    ('models/role/vision', 'OUROBOROS_MODEL_VISION', 'openai::new-vision', '[data-model-role-model]', 'value', 'new-vision'),
+    ('models/role/websearch', 'OUROBOROS_WEBSEARCH_MODEL', 'new-search', '#s-websearch-model', 'value', 'new-search'),
+])
+@pytest.mark.parametrize('home_first', [False, True], ids=['page-first', 'home-first'])
+def test_models_pages_follow_the_accepted_home_read_on_reconnect(subscription_ui, path, key, new, selector, kind, shown, home_first):
+    from playwright.sync_api import expect
+
+    page, server = _page(subscription_ui, OUROBOROS_MODEL_VISION='openai::old-vision')
+    level = open_settings(page, path)
+    field = level.locator(selector)
+    expect(field).to_be_visible()
+    expect(page.locator(HOME)).to_be_visible()
+    page.evaluate("async () => { const { settingsReadSnapshot } = await import('/static/modules/settings_controls.js'); "
+                  "window.modelSettingsRead = settingsReadSnapshot; }")
+    page.wait_for_function('Boolean(window.modelSettingsRead())')
+    old = server.document()
+    server.values[key], server.versions[key] = new, 1
+    held = []
+    reads = lambda url: urlparse(url).path == '/api/settings' and not urlparse(url).query  # noqa: E731
+
+    def hold(route):
+        assert route.request.method == 'GET'
+        held.append(route)
+        page.evaluate('n => { window.modelReconnectReads = n; }', len(held))
+
+    page.route(reads, hold)
+    page.evaluate("window.__ouroWs.emit('open', {previouslyConnected: true})")
+    page.wait_for_function('window.modelReconnectReads >= 2')
+    assert len(held) == 2
+    order = [(1, server.document()), (0, old)] if home_first else [(0, old), (1, server.document())]
+    for i, document in order:
+        with page.expect_response(lambda response: reads(response.url)):
+            held[i].fulfill(json=document)
+    page.wait_for_function('([key, value]) => window.modelSettingsRead()?.[key] === value', arg=[key, new])
+    (expect(field).to_have_text if kind == 'text' else expect(field).to_have_value)(shown)
+    assert len(held) == 2 and not server.posts
+    page.close()
+
+
+@pytest.mark.parametrize('leave', [False, True], ids=['typing-during-post', 'back-during-post'])
+def test_a_role_saved_while_its_editor_changes_can_save_again(subscription_ui, leave):
+    from playwright.sync_api import expect
+
+    key = 'OUROBOROS_MODEL_VISION'
+    page, server = _page(subscription_ui, **{key: 'openai::old-vision'})
+    editor = _open_role(page, 'vision')
+    model = editor.locator('[data-model-role-model]')
+    expect(model).to_have_value('old-vision')
+    post = []
+
+    def hold(route):
+        if route.request.method == 'POST':
+            post.append(route)
+            page.evaluate('window.rolePostHeld = true')
+        else:
+            route.fallback()
+
+    page.route('**/api/settings', hold)
+    page.evaluate("async key => { const { onSettingsRead } = await import('/static/modules/settings_controls.js'); "
+                  "onSettingsRead(doc => { if (doc[key] === 'openai::first-vision') window.firstVisionRead = true; }); }", key)
+    _type_model(editor, 'first-vision')
+    editor.locator('[data-editor-save]').click()
+    page.wait_for_function('window.rolePostHeld === true')
+    if leave:
+        assert go_back(page) == 'models'
+    else:
+        _type_model(editor, 'second-vision')
+    page.unroute('**/api/settings', hold)
+    server.answer(post[0])
+    page.wait_for_function('window.firstVisionRead === true')
+    if leave:
+        editor = _open_role(page, 'vision')
+        expect(model).to_have_value('first-vision')
+        _type_model(editor, 'second-vision')
+    else:
+        expect(model).to_have_value('second-vision')
+        expect(editor.locator('[data-editor-result]')).to_contain_text('Changes made since are not saved yet')
+    assert press_editor_save(page).startswith('Saved')
+    assert server.posts == [('/api/settings', {key: f'openai::{value}-vision'}, {key: f'{key}#{i}'})
+                            for i, value in enumerate(('first', 'second'))]
+
+
+@pytest.mark.parametrize('backend,compatible', [('openrouter', True), ('anthropic', False)])
+def test_web_search_merges_only_a_compatible_concurrent_source(subscription_ui, backend, compatible):
+    from playwright.sync_api import expect
+
+    source_key, model_key = 'OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL'
+    page, server = _page(subscription_ui)
+    editor = open_settings(page, 'models/role/websearch')
+    field = editor.locator('#s-websearch-model')
+    expect(editor.locator('#s-websearch-source')).to_have_value('auto')
+    field.fill('native-search')
+    server.values[source_key], server.versions[source_key] = backend, 1
+    words = press_editor_save(page)
+    if compatible:
+        assert words.startswith('Saved')
+        assert server.posts == [('/api/settings', {model_key: 'native-search'},
+                                {source_key: f'{source_key}#1', model_key: f'{model_key}#0'})]
+        expect(editor.locator('#s-websearch-source')).to_have_value(backend)
+    else:
+        assert 'changed on another device' in words
+        expect(field).to_have_value('native-search')
+        expect(editor.locator('[data-editor-discard]')).to_be_visible()
+        assert not server.posts and not server.values[model_key]
 
 
 def test_the_local_model_page_saves_a_row_for_its_own_restart_and_never_offers_a_restart_of_ouroboros(subscription_ui):

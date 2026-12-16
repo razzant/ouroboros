@@ -157,6 +157,75 @@ test('triggers before a frame coalesce into one layout; the disposer cancels the
     assert.equal(layouts, 1, 'a cancelled frame never lays out');
 });
 
+test('`now` lays out within the call; a board that follows its scroller, within the report of a new width; by default a frame later', () => {
+    const { flush, pending } = installGlobals();
+    // ResizeObservers that keep their callback and targets, so the case can report a box.
+    const observers = [];
+    globalThis.ResizeObserver = class {
+        constructor(callback) { this.callback = callback; this.targets = []; observers.push(this); }
+        observe(target, options) { this.targets.push([target, options]); }
+        unobserve() {}
+        disconnect() { this.targets = []; }
+    };
+    let layouts = 0;
+    const item = fakeItem('demo:a');
+    item.style.setProperty = (name) => { if (name === '--masonry-y') layouts += 1; };
+    const container = fakeContainer([item], 320);
+    // A board that follows nothing: a layout a frame later; shown again, at once, the pending frame cancelled.
+    const plain = applyMasonry(container, { order: ['demo:a'] });
+    assert.equal(observers.length, 2);
+    assert.equal([layouts, pending()].join('/'), '0/1');
+    applyMasonry(container, { now: true });
+    assert.equal([layouts, pending()].join('/'), '1/0');
+    plain();
+    // A board that follows its scroller watches that box's border box.
+    const scroller = {};
+    const follows = applyMasonry(container, { order: ['demo:a'], followWidthOf: scroller });
+    const watcher = observers.find((observer) => observer.targets.some(([target]) => target === scroller));
+    assert.deepEqual(watcher.targets, [[scroller, { box: 'border-box' }]]);
+    flush();
+    assert.equal(layouts, 2);
+    // A report that brings no new width (the scroller's height, a scroll bar) lays nothing out.
+    watcher.callback();
+    assert.equal([layouts, pending()].join('/'), '2/0');
+    // A new width is laid out within the report, which comes before that frame paints; a frame already asked for is
+    // cancelled.
+    container.clientWidth = 640;
+    applyMasonry(container);
+    assert.equal(pending(), 1);
+    watcher.callback();
+    assert.equal([layouts, pending()].join('/'), '3/0');
+    // Out of sight, a new width is neither measured nor laid out.
+    container.checkVisibility = () => false;
+    container.clientWidth = 700;
+    watcher.callback();
+    assert.equal([layouts, pending()].join('/'), '3/0');
+    follows();
+    assert.deepEqual(watcher.targets, [], 'the disposer disconnects it');
+});
+
+test('a board out of sight is neither measured nor laid out; shown again, it is', () => {
+    const { flush } = installGlobals();
+    let layouts = 0;
+    const item = fakeItem('demo:a');
+    item.style.setProperty = (name) => { if (name === '--masonry-y') layouts += 1; };
+    const container = fakeContainer([item], 320);
+    // Its hidden page may keep the box it had (style.css): a width read there would lay out what that page skips.
+    let visible = false;
+    container.checkVisibility = () => visible;
+    Object.defineProperty(container, 'clientWidth', {
+        get() { if (!visible) throw new Error('measured out of sight'); return 320; },
+    });
+    const dispose = applyMasonry(container, { order: ['demo:a'] });
+    flush();
+    applyMasonry(container, { now: true });
+    assert.equal(layouts, 0);
+    visible = true;
+    applyMasonry(container, { now: true });
+    assert.equal(layouts, 1);
+    dispose();
+});
+
 test('the disposer disconnects both ResizeObservers and the MutationObserver, once, and forgets the container', () => {
     const { counters } = installGlobals();
     const container = fakeContainer([fakeItem('demo:a')], 320);

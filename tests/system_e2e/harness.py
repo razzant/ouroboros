@@ -160,6 +160,7 @@ SCENARIOS = {
     # The first «Multibrain» step on the two-install stand (two_isolated_servers).
     "S45": ("two installations of one owner: introduction at both owner doors, a letter refused until the six digits are confirmed on each side, A's delegate_to_ouroboros letter becomes one link-key-authored root on B under its ceiling, B's ask_sender question wakes A asleep in delegate_wait and delegate_answer's answer wakes the same root, B's result returns into A's work; B never starts work on A, B's pause refuses A's next letter before any work and B's revocation makes A's key link_unknown", LANE_MOCK),
     "S46": ("two installations of one owner exchange standalone messages: B, which may not start work on A, writes A a note; with A's consciousness Off the note is saved in the link's room as heard, with no model call and no task there; with it On the next note starts one focus turn whose reply returns to B once, never as the owner's words, and each sender's room shows its words delivered only from the receiver's typed answer", LANE_MOCK),
+    "S47": ("Linux terminal: discover the running installation, join the caller's Project, steer a held turn and render its progress, detach before the answer, then reopen saved history and recall the answer in a new turn", LANE_MOCK),
 }
 
 MOCK_SLUG = "openai-compatible::mock-model"
@@ -381,6 +382,54 @@ def turn_texts(body: dict) -> list:
     if paged:  # a header without its end line and no turn's message after it: a half-framed notice
         raise NoticeFrameError(f"local notice never reaches its end line {paged}")
     return texts
+
+
+def stand_inputs(body: dict) -> list[tuple[str, str]]:
+    """Input heads for the browser stands' marker-routed model stubs, not a parser for arbitrary owner text.
+
+    These fixtures put their prompts on the first line of a user row. Bracketed and heading-led rows are context
+    in this fixture grammar (Reply, program history, clock, return facts, etc.), except the named input frames
+    below. Never look inside such a row or split on TURN_SEPARATOR: a quoted body can contain that separator too.
+    Keep only the input line for evidence, excluding any host suffix, quote, image or history glued after it.
+    """
+    from ouroboros.loop_messages import _owner_marked_content
+
+    tag = _owner_marked_content("").rstrip()
+    inputs = []
+    for index, text in enumerate(turn_texts(body)):
+        text = text.lstrip()
+        if text == tag or text.startswith((tag + " ", tag + "\n")):
+            kind, text = "live", text[len(tag):].lstrip()
+        elif index == 0 and text.startswith("[OBJECTIVE_AUTHOR] "):
+            # An authored objective starts after the closed heading (context.build_user_content).
+            head, end, text = text.partition(" [/OBJECTIVE_AUTHOR]\n\n")
+            if not end or "\n" in head:
+                continue
+            kind = "objective"
+        elif index == 0 and text.startswith("[CONTINUE] Continue was requested for task "):
+            kind = "continue"  # owner_continue.work_order_text; its predecessor's words are not this input
+        elif text.startswith(("[", "#")):
+            continue
+        else:
+            kind = "plain"
+        inputs.append((kind, text.partition("\n")[0]))
+    return inputs
+
+
+def stand_marker(inputs, identify):
+    """Newest separate opening supersedes earlier ones; an unmarked live follow-up keeps its current work."""
+    for kind, line in reversed(inputs):
+        marker = identify(line)
+        if marker or kind != "live":
+            return marker
+    return ""
+
+
+def stand_prompt_facts(inputs):
+    """Capture the opening and recent input heads, independently of which marker the stand selected."""
+    shown = inputs if len(inputs) <= 4 else inputs[:1] + inputs[-3:]
+    return {"inputs": [{"kind": kind, "text": line[:512], "chars": len(line), "clipped": len(line) > 512}
+                       for kind, line in shown], "omitted": len(inputs) - len(shown)}
 
 
 def body_text(body: dict) -> str:

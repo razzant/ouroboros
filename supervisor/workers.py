@@ -66,9 +66,9 @@ def _get_ctx():
 
 
 def init(repo_dir: pathlib.Path, drive_root: pathlib.Path,
-         branch_dev: str = "ouroboros", branch_stable: str = "ouroboros-stable") -> None:
-    global REPO_DIR, DRIVE_ROOT, BRANCH_DEV, BRANCH_STABLE
-    REPO_DIR = repo_dir
+         branch_dev: str = "ouroboros", branch_stable: str = "ouroboros-stable", *, restore_owed: bool = False) -> None:
+    global REPO_DIR, DRIVE_ROOT, BRANCH_DEV, BRANCH_STABLE, BOOT_POOL_STARTED
+    REPO_DIR, BOOT_POOL_STARTED = repo_dir, False
     DRIVE_ROOT = drive_root
     BRANCH_DEV = branch_dev
     BRANCH_STABLE = branch_stable
@@ -76,7 +76,7 @@ def init(repo_dir: pathlib.Path, drive_root: pathlib.Path,
     from ouroboros.project_lease import note_serving_body
     from supervisor import queue
     note_serving_body(repo_dir)  # once, outside Q: whether body work edits this checkout in place (its folder lane)
-    queue.init(drive_root)
+    queue.init(drive_root, restore_owed=restore_owed)
     queue.init_queue_refs(PENDING, RUNNING, QUEUE_SEQ_COUNTER_REF)
 
 @dataclass
@@ -118,6 +118,9 @@ _EVENT_Q_GENERATION = ""
 _EVENT_Q_LOCK = threading.Lock()
 _EVENT_Q_SHUTDOWN = False
 _WORKER_POOL_DISABLED_REASON = ""
+# This generation's boot started its pool, after its saved queue's restore: an update aborted before then leaves the
+# start to that boot, one aborted after restarts the pool it stopped, first tick or not (#5136).
+BOOT_POOL_STARTED = False
 
 
 class EventBusLost(RuntimeError):
@@ -393,15 +396,14 @@ def repo_writer_admission_closed() -> str:
 
 def repo_writer_task_allowed(task: Dict[str, Any]) -> bool:
     """Only the tx-authorized resolver may dispatch while the gate is closed."""
-    if not repo_writer_admission_closed():
-        return True
+    metadata = task.get("metadata")
+    if not isinstance(metadata, dict) or "managed_update" not in metadata:
+        return not repo_writer_admission_closed()
+    # A restored resolver needs its original transaction even if a foreign/missing checkout has no active marker.
     try:
         from supervisor.update_merge import authorized_assisted_task
 
-        return bool(authorized_assisted_task(
-            str(task.get("id") or ""),
-            task.get("metadata") if isinstance(task.get("metadata"), dict) else None,
-        ))
+        return bool(authorized_assisted_task(str(task.get("id") or ""), metadata))
     except Exception:
         return False
 
@@ -1203,11 +1205,10 @@ def _settle_terminalization_retry_task(
         from ouroboros.cancel_intents import active_intents, release_claim
 
         if release_claim(
-            DRIVE_ROOT,
-            str(task.get("id") or ""),
-            error="terminalization retry completed",
+            DRIVE_ROOT, str(task.get("id") or ""), error="terminalization retry completed",
             expected_generation=claim.get("generation"),
             request_id=str(claim.get("request_id") or ""),
+            observed_intent=claim,
         ):
             return True
         current = active_intents(DRIVE_ROOT, strict=True).get(str(task.get("id") or ""))
@@ -1283,7 +1284,7 @@ from supervisor.worker_pool_lifecycle import _serialized_worker_lifecycle, provi
 
 @_serialized_worker_lifecycle
 def spawn_workers(n: int = 0, *, preload_base: str = "") -> None:
-    global _CTX, _WORKER_POOL_DISABLED_REASON
+    global _CTX, _WORKER_POOL_DISABLED_REASON, BOOT_POOL_STARTED
     global _LAST_SPAWN_TIME
     with _queue_lock:
         if any(map(provides_pool, WORKERS)):  # a Host thread's negative pseudo-slot is no pool (#3149)
@@ -1359,7 +1360,7 @@ def spawn_workers(n: int = 0, *, preload_base: str = "") -> None:
                     close_worker_stop_channel(worker.proc)
             raise RuntimeError("worker pool appeared during serialized startup")
         WORKERS.update(new_workers)
-        _WORKER_POOL_DISABLED_REASON = ""
+        _WORKER_POOL_DISABLED_REASON, BOOT_POOL_STARTED = "", True
         _LAST_SPAWN_TIME = time.time()
     from supervisor import conversation_lane
 
@@ -1847,7 +1848,7 @@ def _settle_cancelled_pending_row(
         try:
             if release_claim is not None and release_claim(
                 DRIVE_ROOT, task_id, error=error,
-                expected_generation=claim.get("generation"), request_id=request_id,
+                expected_generation=claim.get("generation"), request_id=request_id, observed_intent=claim,
             ):
                 return True
         except Exception:

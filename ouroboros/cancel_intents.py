@@ -136,10 +136,22 @@ def _forensic(drive_root: Any, row: Dict[str, Any]) -> None:
     try:
         append_jsonl(
             pathlib.Path(drive_root) / "logs" / "supervisor.jsonl",
-            {"ts": utc_now_iso(), "type": "cancel_intent", **row},
+            {"ts": utc_now_iso(), "type": "cancel_intent", "cancel_record_id": uuid.uuid4().hex, **row},
         )
     except Exception:
         log.debug("cancel-intent forensic append failed", exc_info=True)
+
+
+def _episode(intent: Dict[str, Any]) -> Dict[str, Any]:
+    """The press a Stop's row belongs to: its request, and the control a press minted (one request, several presses)."""
+    stop = intent.get("followup_stop")
+    control = str(stop.get("control_id") or "") if isinstance(stop, dict) else ""
+    return {"request_id": intent.get("request_id"), **({"control_id": control} if control else {})}
+
+
+def _record_press(drive_root: Any, event: str, task_id: str, intent: Dict[str, Any], **fields: Any) -> None:
+    """Bind evidence to the observed intent snapshot, without rereading a possibly newer press."""
+    _forensic(drive_root, {"event": event, "task_id": task_id, **_episode(intent), **fields})
 
 
 def _valid_task_id(task_id: Any) -> str:
@@ -254,8 +266,8 @@ def settled_status(drive_root: Any, task_id: str) -> str:
         return ""
 
 
-def _validated_single_cancel_target(drive_root: Any, task_id: str, *, txn=None) -> str:
-    """Follow reciprocal stored retry links within the caller's control decision. Same-id retries stay exact."""
+def _validated_retry_chain(drive_root: Any, task_id: str, *, txn=None) -> tuple[str, set[str]]:
+    """Follow reciprocal stored retry links and return the leaf and checked IDs. Same-id retries stay exact."""
     from ouroboros.task_results import _admit_stored, load_task_result, resolve_task_lineage
 
     def read(tid):
@@ -281,7 +293,7 @@ def _validated_single_cancel_target(drive_root: Any, task_id: str, *, txn=None) 
         superseded_by = str(current.get("superseded_by") or "").strip()
         retry_task_id = str(current.get("retry_task_id") or "").strip()
         if not superseded_by and retry_task_id in ("", current_id):
-            return current_id
+            return current_id, seen
         if not superseded_by or superseded_by != retry_task_id:
             raise CancelIntentLineageIndeterminate(
                 f"timeout retry lineage from {current_id} is not reciprocal"
@@ -331,12 +343,17 @@ def _validated_single_cancel_target(drive_root: Any, task_id: str, *, txn=None) 
     )
 
 
-def _validated_retry_root_cancel_key(
-    drive_root: Any, task_id: str, *, task_hint: Any = None,
-) -> str:
-    """Return the logical root key for a proven physical root retry leaf.
+def _validated_single_cancel_target(drive_root: Any, task_id: str, *, txn=None) -> str:
+    """The physical target of a single-task control, after the bounded retry walk."""
+    return _validated_retry_chain(drive_root, task_id, txn=txn)[0]
 
-    Ordinary tasks and same-id retries return ``""``.  A new-id retry is an
+
+def _validated_retry_root(
+    drive_root: Any, task_id: str, *, task_hint: Any = None,
+) -> tuple[str, set[str] | None]:
+    """Return the logical root key and checked IDs for a proven physical root retry leaf.
+
+    Ordinary tasks and same-id retries return ``("", None)``.  A new-id retry is an
     alias of its logical root only when its durable row has the typed root
     attempt shape *and* the reciprocal forward chain from that root ends at
     this exact physical id.  Retry admission uses this while checking cancel
@@ -373,7 +390,7 @@ def _validated_retry_root_cancel_key(
             raise CancelIntentLineageIndeterminate(
                 f"task-result authority has no durable row for retry leaf {tid}"
             )
-        return ""
+        return "", None
     lineage = resolve_task_lineage(
         tid,
         metadata=current.get("metadata"),
@@ -384,13 +401,19 @@ def _validated_retry_root_cancel_key(
         timeout_retry_from=current.get("timeout_retry_from"),
     )
     if not lineage.get("is_retry_root_attempt"):
-        return ""
+        return "", None
     logical_root = _valid_task_id(str(lineage.get("root_task_id") or ""))
-    if _validated_single_cancel_target(drive_root, logical_root) != tid:
+    leaf, attempts = _validated_retry_chain(drive_root, logical_root)
+    if leaf != tid:
         raise CancelIntentLineageIndeterminate(
             f"logical retry root {logical_root} does not resolve to {tid}"
         )
-    return logical_root
+    return logical_root, attempts
+
+
+def _validated_retry_root_cancel_key(drive_root: Any, task_id: str, *, task_hint: Any = None) -> str:
+    """Only the logical cancellation alias; an ordinary or same-id attempt has none."""
+    return _validated_retry_root(drive_root, task_id, task_hint=task_hint)[0]
 
 
 def request_cancel(
@@ -668,7 +691,7 @@ def request_cancel(
                 {"requested_task_id": tid}
                 if str(resolved.get("task_id") or tid) != tid else {}
             ),
-            "request_id": minted.get("request_id"),
+            **_episode(minted),
             "source": minted.get("source"), "requested_by": minted.get("requested_by"),
             "scope": minted.get("scope"), "reason": reason_text,
             **({"observation": minted["observation"]} if "observation" in minted else {}),
@@ -683,7 +706,7 @@ def request_cancel(
             "event": "stop_policy_hardened",
             "task_id": str(resolved.get("task_id") or tid),
             **({"requested_task_id": tid} if str(resolved.get("task_id") or tid) != tid else {}),
-            "request_id": minted.get("request_id"), "stop_policy": STOP_POLICY_IMMEDIATE,
+            **_episode(minted), "stop_policy": STOP_POLICY_IMMEDIATE,
         })
     minted.setdefault("already_settled", False)
     result = dict(minted)
@@ -745,11 +768,7 @@ def mark_finalize_control_drained(
         )
         return False
     if recorded:
-        _forensic(drive_root, {
-            "event": "finalize_control_drained", "task_id": tid,
-            "request_id": recorded.get("request_id"),
-            "control_drained_at": stamp,
-        })
+        _record_press(drive_root, "finalize_control_drained", tid, recorded, control_drained_at=stamp)
     return bool(recorded)
 
 
@@ -777,10 +796,11 @@ def mark_intent_scope(drive_root: Any, task_id: str, scope: str) -> bool:
     scope_text = str(scope or "").strip()
     if not scope_text:
         return False
-    changed = {"value": False}
+    changed: Dict[str, Any] = {}
     narrowed: Dict[str, Any] = {}
 
     def _mutate(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        changed.clear()
         narrowed.clear()
         intents = _load_intents(current, strict=True)
         row = intents.get(tid)
@@ -790,7 +810,7 @@ def mark_intent_scope(drive_root: Any, task_id: str, scope: str) -> bool:
             narrowed.update(row)
             return None
         intents[tid] = {**row, "scope": scope_text}
-        changed["value"] = True
+        changed.update(intents[tid])
         return _encode_intents(intents)
 
     try:
@@ -801,15 +821,12 @@ def mark_intent_scope(drive_root: Any, task_id: str, scope: str) -> bool:
         log.debug("cancel-intent scope update failed for %s", task_id, exc_info=True)
         return False
     if narrowed:
-        _forensic(drive_root, {
-            "event": "scope_narrow_refused", "task_id": tid,
-            "request_id": narrowed.get("request_id"),
-            "scope": SCOPE_CASCADE, "requested_scope": scope_text,
-        })
+        _record_press(drive_root, "scope_narrow_refused", tid, narrowed,
+                      scope=SCOPE_CASCADE, requested_scope=scope_text)
         return False
-    if changed["value"]:
-        _forensic(drive_root, {"event": "scope_recorded", "task_id": tid, "scope": scope_text})
-    return changed["value"]
+    if changed:
+        _record_press(drive_root, "scope_recorded", tid, changed, scope=scope_text)
+    return bool(changed)
 
 
 def active_intents(
@@ -1065,20 +1082,12 @@ def claim_intent(drive_root: Any, task_id: str, *, owner: str,
         )
         raise CancelIntentProjectionCorrupt(str(exc)) from exc
     if claimed:
-        _forensic(drive_root, {
-            "event": "claimed", "task_id": tid,
-            "request_id": claimed.get("request_id"),
-            "claim_owner": claimed.get("claim_owner"),
-            "generation": claimed.get("generation"),
-        })
+        _record_press(drive_root, "claimed", tid, claimed,
+                      claim_owner=claimed.get("claim_owner"), generation=claimed.get("generation"))
         return dict(claimed)
     if refused:
-        _forensic(drive_root, {
-            "event": "claim_refused", "task_id": tid,
-            "request_id": refused.get("request_id"),
-            "claim_owner": refused.get("claim_owner"),
-            "generation": refused.get("generation"), "owner": str(owner or ""),
-        })
+        _record_press(drive_root, "claim_refused", tid, refused, claim_owner=refused.get("claim_owner"),
+                      generation=refused.get("generation"), owner=str(owner or ""))
         return {**refused, "claim_refused": True}
     return None
 
@@ -1109,7 +1118,8 @@ def _generation_mismatch(
 
 def release_claim(
     drive_root: Any, task_id: str, *, error: str = "",
-    expected_generation: Optional[int] = None, request_id: str = "",
+    expected_generation: Optional[int] = None, request_id: str = "", waiting_for: str = "",
+    observed_intent: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Return a claimed intent to ``requested`` after a failed custody attempt.
 
@@ -1117,6 +1127,7 @@ def release_claim(
     must never revert the claim of the custody attempt that took over from it.
     Returns ``True`` only when this exact claim was durably reopened; ``False``
     means the row was absent, already changed, or did not match the fence.
+    ``waiting_for`` and ``observed_intent`` describe the wait and the releasing attempt's press in Logs only.
 
     A corrupt projection raises ``CancelIntentProjectionCorrupt``; the caller
     logs it and the intent stays CLAIMED for the watchdog, which is the same
@@ -1153,17 +1164,12 @@ def release_claim(
     except ValueError as exc:
         raise _refuse_corrupt(drive_root, tid, "release_claim", exc) from exc
     if released:
-        _forensic(drive_root, {
-            "event": "claim_released", "task_id": tid,
-            "request_id": released.get("request_id"), "error": str(error or "")[:500],
-        })
+        observed = observed_intent if observed_intent and observed_intent.get("request_id") == released.get("request_id") else released
+        _record_press(drive_root, "claim_released", tid, observed, error=str(error or "")[:500],
+                      **({"waiting_for": waiting_for} if waiting_for else {}))
     elif mismatch:
-        _forensic(drive_root, {
-            "event": "claim_release_refused", "task_id": tid,
-            "request_id": mismatch.get("request_id"),
-            "reason": mismatch.get("_reason"),
-            "expected_generation": expected_generation,
-        })
+        _record_press(drive_root, "claim_release_refused", tid, mismatch,
+                      reason=mismatch.get("_reason"), expected_generation=expected_generation)
     return bool(released)
 
 
@@ -1257,29 +1263,23 @@ def settle_intent(
     except ValueError as exc:
         raise _refuse_corrupt(drive_root, tid, "settle_intent", exc) from exc
     if settled:
-        _forensic(drive_root, {
-            "event": "settled", "task_id": tid,
-            "request_id": settled.get("request_id"),
-            "outcome": str(outcome or ""), "detail": str(detail or "")[:500],
-            "generation": settled.get("generation"),
-        })
+        _record_press(drive_root, "settled", tid, settled, outcome=str(outcome or ""),
+                      detail=str(detail or "")[:500], generation=settled.get("generation"))
         return dict(settled)
     if cascade_deferred:
-        _forensic(drive_root, {
-            "event": "cascade_settle_deferred", "task_id": tid,
-            "request_id": cascade_deferred.get("request_id"),
-            "outcome": str(outcome or ""), "detail": str(detail or "")[:500],
-            "claim_released": bool(cascade_deferred.get("_claim_released")),
-        })
+        _record_press(drive_root, "cascade_settle_deferred", tid, cascade_deferred, outcome=str(outcome or ""),
+                      detail=str(detail or "")[:500], claim_released=bool(cascade_deferred.get("_claim_released")))
         return None
     if mismatch:
-        _forensic(drive_root, {
-            "event": "settle_refused", "task_id": tid,
-            "request_id": mismatch.get("request_id"),
-            "outcome": str(outcome or ""), "reason": mismatch.get("_reason"),
-            "expected_generation": expected_generation,
-        })
+        _record_press(drive_root, "settle_refused", tid, mismatch, outcome=str(outcome or ""),
+                      reason=mismatch.get("_reason"), expected_generation=expected_generation)
     return None
+
+
+def record_cascade_wait(drive_root: Any, task_id: str, intent: Dict[str, Any], waiting_for: str, *, reason: str = "") -> None:
+    """A changed pending reason from the cascade's existing reads. Evidence, never state."""
+    _record_press(drive_root, "cascade_waiting", str(task_id), intent,
+                  waiting_for=waiting_for, **({"reason": reason} if reason else {}))
 
 
 def withdraw_intent(
@@ -1314,9 +1314,8 @@ def withdraw_intent(
     if reason:
         raise RuntimeError(f"the intent of {tid} is no longer this claim's ({reason})")
     if withdrawn:
-        _forensic(drive_root, {"event": "settled", "task_id": tid, "request_id": seen.get("request_id"),
-                               "outcome": "withdrawn", "detail": str(detail or "")[:500],
-                               "generation": seen.get("generation")})
+        _record_press(drive_root, "settled", tid, seen, outcome="withdrawn",
+                      detail=str(detail or "")[:500], generation=seen.get("generation"))
     return dict(seen) if seen and not withdrawn else None
 
 
@@ -1482,24 +1481,33 @@ def cancel_state_fields(drive_root: Any, task_id: str, *, intents: Optional[Dict
     return fields
 
 
-def cancel_pending(drive_root: Any, task_id: str, *, strict: bool = False, propagate_busy: bool = False) -> bool:
+def cancel_pending(drive_root: Any, task_id: str, *, strict: bool = False, propagate_busy: bool = False,
+                   also_intent_for: str = "") -> bool:
     """Both cancel-pending carriers in ONE predicate — fail-soft.
 
     The durable intent projection is the live authority; the legacy
     ``cancel_requested`` STATUS latch covers pre-redesign result files that boot
     migration has not converted yet. Steering-refusal call sites must consult
     both, or a task wedged in the old shape still accepts new owner messages
-    while the supervisor is tearing it down.
+    while the supervisor is tearing it down. ``also_intent_for`` adds a running retry's intent
+    from the same projection read (boot migration gives any legacy latch its intent).
     """
-    return _pending_cancel(drive_root, task_id, strict=strict, propagate_busy=propagate_busy) is not None
+    return _pending_cancel(drive_root, task_id, strict=strict, propagate_busy=propagate_busy,
+                           also_intent_for=also_intent_for) is not None
 
 
-def _pending_cancel(drive_root: Any, task_id: str, *, strict: bool, propagate_busy: bool) -> Optional[Dict[str, Any]]:
+def _pending_cancel(drive_root: Any, task_id: str, *, strict: bool, propagate_busy: bool,
+                    also_intent_for: str = "") -> Optional[Dict[str, Any]]:
     """``cancel_pending``'s one read: the active intent row, ``{}`` for the legacy latch alone, None for neither."""
     from ouroboros.store import StoreBusy
 
     try:
-        if (row := active_intent(drive_root, task_id, strict=strict)) is not None:
+        if also_intent_for:
+            intents = active_intents(drive_root, strict=strict)
+            row = intents.get(_valid_task_id(task_id), intents.get(_valid_task_id(also_intent_for)))
+        else:
+            row = active_intent(drive_root, task_id, strict=strict)
+        if row is not None:
             return row
     except Exception:
         if strict:

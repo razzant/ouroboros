@@ -30,6 +30,7 @@ from ouroboros.anthropic_native_custody import (
     retain_native_assistant_content,
 )
 from ouroboros.llm_attempt import (
+    reply_reserve_send,
     _VALID_CACHE_TTLS,
     _attempt_request,
     _candidate_before_dispatch,
@@ -46,7 +47,7 @@ from ouroboros.llm_attempt import (
 )
 from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.llm_messages import _MessageShapingMixin
-from ouroboros.llm_stream import consume_stream
+from ouroboros.llm_stream import AssembledResponse, consume_stream
 from ouroboros.llm_capability_policy import normalize_reasoning_effort
 from ouroboros.provider_models import anthropic_thinking_off_type
 from ouroboros.reasoning_artifacts import note_replay_omission, pop_replay_omission
@@ -64,7 +65,7 @@ from ouroboros._usage_settlement import settled_cost_facts
 from ouroboros._usage_response import (
     _bounded_response_metadata_label, cache_pricing_usage, cache_write_split, cache_write_total,
     malformed_token_counts, native_prompt_tokens, observed_processing_mode, preserve_round_finish, reported_price,
-    stamp_physical_timing, text_token_counts,
+    response_reported_price, stamp_physical_timing, text_token_counts,
 )
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, anthropic_token_counts, token_count
 
@@ -554,6 +555,7 @@ class _AnthropicLaneMixin:
         resp_dict: Dict[str, Any],
         target: Dict[str, Any],
         prompt_cache_ttl: Optional[str] = None,
+        *, wire_response: Any = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         content_blocks = resp_dict.get("content") or []
         text_parts: List[str] = []
@@ -622,7 +624,10 @@ class _AnthropicLaneMixin:
             usage["cache_write_tokens_by_ttl"] = write_split
         if isinstance(target.get("wire_layout"), dict):  # the shape this call's payload took (``_build_remote_candidate``)
             usage["wire_layout"] = dict(target["wire_layout"])
-        amount, invalid, basis = reported_price(raw_usage, resp_dict.get("total_cost_usd"))
+        if isinstance(wire_response, AssembledResponse):
+            amount, invalid, basis, _ = response_reported_price(resp_dict, raw_usage, wire_response)
+        else:
+            amount, invalid, basis = reported_price(raw_usage, resp_dict.get("total_cost_usd"))
         if basis:
             usage["cost_basis"] = basis
         if amount is not None:
@@ -767,10 +772,11 @@ class _AnthropicLaneMixin:
         }
         request_timeout = float(timeout) if timeout and timeout > 0 else 120
         prior_capture = None
+        sent = None
 
-        def _send(candidate: Dict[str, Any]):
-            nonlocal prior_capture
-            candidate = _finalized_physical_candidate(target, candidate, "messages", fresh_clock=True)
+        def _send_once(candidate: Dict[str, Any]):
+            nonlocal prior_capture, sent
+            candidate = sent = _finalized_physical_candidate(target, candidate, "messages", fresh_clock=True)
             request = _attempt_request(target, candidate, source="llm.anthropic")
 
             def _post():
@@ -837,52 +843,47 @@ class _AnthropicLaneMixin:
                 note_wire_send_failed()
                 raise
 
-        try:
-            response, prompt_cache_ttl = _send(payload)
-        except UsageAccountingError:
-            raise
-        except Exception as exc:
-            if single_physical_send_active():
-                self._pop_effort_clamp_disclosure()
+        from ouroboros.request_wire_recovery import rebind_registered_source
+
+        send = reply_reserve_send(target, _send_once, lambda: sent)
+        standard = False
+        for attempt in range(9):
+            try:
+                with standard_retry_send(standard):
+                    response, prompt_cache_ttl = send(payload)
+                break
+            except UsageAccountingError:
                 raise
-            retry_payload = plan_next_wire_retry(payload, error=exc, target=target)
-            standard = retry_payload is not None and is_processing_refusal(exc)  # its Standard retry
-            if (retry_payload is None and reasoning_strip_retry_allowed(exc)
-                    and any(block.get("type") in {"thinking", "redacted_thinking"}
-                            for row in payload["messages"] for block in row["content"])):
-                # Rebuild the exact view Main will adopt, including removal of native receipts.
-                retry_payload = self._build_remote_candidate(
-                    target, self._strip_openrouter_roundtrip_metadata(messages, keep_reasoning_content=True),
-                    reasoning_effort, max_tokens, tool_choice, temperature, tools, stream=stream,
-                )
-                self._normalize_payload_cache_ttl(target, retry_payload)
-                reasoning_omitted = True
-            if retry_payload is None:
-                self._pop_effort_clamp_disclosure()
-                raise
-            for _ in range(8):
-                try:
-                    with standard_retry_send(standard):
-                        response, prompt_cache_ttl = _send(retry_payload)
-                    break
-                except UsageAccountingError:
-                    raise
-                except Exception as retry_exc:
-                    retry_payload = plan_next_wire_retry(
-                        retry_payload, error=retry_exc, target=target,
+            except Exception as exc:
+                retry = None if single_physical_send_active() else plan_next_wire_retry(payload, error=exc, target=target)
+                standard = retry is not None and is_processing_refusal(exc)
+                if (retry is None and not single_physical_send_active() and not reasoning_omitted
+                        and sent is not None and reasoning_strip_retry_allowed(exc, sent)
+                        and any(isinstance(block, dict) and block.get("type") in {"thinking", "redacted_thinking"}
+                                for row in sent["messages"] if row["role"] == "assistant" and isinstance(row["content"], list)
+                                for block in row["content"])):
+                    # Rebuild only the transcript Main will adopt; the sent tier, cap and wire repairs stay.
+                    rebuilt = self._build_remote_candidate(
+                        target, self._strip_openrouter_roundtrip_metadata(messages, keep_reasoning_content=True),
+                        reasoning_effort, sent["max_tokens"], tool_choice, temperature, tools, stream=stream,
                     )
-                    standard = retry_payload is not None and is_processing_refusal(retry_exc)
-                    if retry_payload is None:
-                        self._pop_effort_clamp_disclosure()
+                    self._normalize_payload_cache_ttl(target, rebuilt)
+                    def strip(source):
+                        return {**source, "messages": rebuilt["messages"]}
+                    retry = rebind_registered_source(sent, strip) or strip(sent)
+                    reasoning_omitted = True
+                if retry is None or attempt == 8:
+                    self._pop_effort_clamp_disclosure()
+                    if retry is None:
                         raise
-            else:
-                self._pop_effort_clamp_disclosure()
-                raise RuntimeError("request-wire recovery action bound exhausted") from exc
+                    raise RuntimeError("request-wire recovery action bound exhausted") from exc
+                payload = retry
         body = response.json()
         result = self._normalize_anthropic_response(
             body,
             target,
             prompt_cache_ttl=prompt_cache_ttl,
+            wire_response=response,
         )
         if reasoning_omitted and self._provider_body_error(body) is None:
             note_replay_omission(True)

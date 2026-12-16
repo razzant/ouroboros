@@ -85,7 +85,7 @@ test('a widget that appears joins the end, even when its key sorts before the ca
 
 test('the reorder module moves keys only: no node insertion or move API; the masonry places the cards', () => {
     const source = readFileSync(new URL('../modules/widget_reorder.js', import.meta.url), 'utf8');
-    assert.match(source, /applyMasonry\(list, \{ order: preview \|\| options\.tabs\(\)\.map\(widgetKey\), spans, held, onLayout \}\)/);
+    assert.match(source, /applyMasonry\(list, \{ order: preview \|\| options\.tabs\(\)\.map\(widgetKey\)/);
     for (const forbidden of ['.before(', '.after(', '.prepend(', '.append(', 'insertBefore', 'appendChild', 'replaceWith']) {
         assert.equal(source.includes(forbidden), false, `widget_reorder.js must not use ${forbidden}`);
     }
@@ -122,7 +122,14 @@ function styleOf(props) {
 function board(keys = ['demo:a', 'demo:b'], { width = 1200, spans = {}, heightInfo = null, resized = null } = {}) {
     globalThis.requestAnimationFrame = (callback) => { callback(); return 1; };
     globalThis.cancelAnimationFrame = () => {};
-    globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+    // What the masonry observes (the board, its cards, the box it takes its width from), with each observer's callback.
+    const observed = [];
+    globalThis.ResizeObserver = class {
+        constructor(callback) { this.callback = callback; }
+        observe(target, options) { observed.push({ target, options, callback: this.callback }); }
+        unobserve() {}
+        disconnect() {}
+    };
     globalThis.MutationObserver = class { observe() {} disconnect() {} };
     const doc = listener();
     const cardOf = (key) => {
@@ -187,7 +194,7 @@ function board(keys = ['demo:a', 'demo:b'], { width = 1200, spans = {}, heightIn
     });
     widths.relayout();
     return {
-        list, cards, doc, saves, status, widths, prefs: () => prefs,
+        list, cards, doc, saves, status, widths, observed, prefs: () => prefs,
         adopt(sizes) { prefs = { ...prefs, widget_size: sizes }; },
         add(key) {
             cards.push(cardOf(key));
@@ -206,6 +213,25 @@ const deferred = () => {
     const promise = new Promise((done) => { resolve = done; });
     return { promise, resolve };
 };
+
+// The board takes its width from its scroller (the sidebar dragged, a zoom, the shell's layout switch): a new width is
+// laid out within that box's report, before the frame paints, and Widgets shown again lays out within the call.
+test('the board lays its cards out in its scroller\'s new width before a frame paints, and at once when shown again', () => {
+    const expected = (clientWidth) => board(['demo:a', 'demo:b'], { width: clientWidth }).cards.map(width);
+    const [narrow, narrower] = [expected(900), expected(600)];
+    const { list, cards, widths, observed } = board();
+    assert.notDeepEqual(cards.map(width), narrow);
+    const scroller = observed.find((item) => item.target === list.parentElement);
+    assert.deepEqual(scroller?.options, { box: 'border-box' }, 'its scroller\'s border box is followed');
+    // No animation frame runs from here on: what is laid out is laid out within the call.
+    globalThis.requestAnimationFrame = () => 1;
+    list.clientWidth = 900;
+    scroller.callback();
+    assert.deepEqual(cards.map(width), narrow, 'laid out in the scroller\'s report');
+    list.clientWidth = 600;
+    widths.relayout(true);
+    assert.deepEqual(cards.map(width), narrower, 'shown again: laid out at once');
+});
 
 test('a width from the menu shows at once, saves one write at a time and merges what lands meanwhile', async () => {
     const { cards, saves, widths, prefs } = board();

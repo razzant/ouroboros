@@ -210,7 +210,7 @@ def test_subject_paths_distinguish_literal_spelling_and_keep_authored_text(tmp_p
 def test_each_delivery_is_told_its_means_as_a_fact(tmp_path, monkeypatch):
     """K14 W5: the packet seat is told, before the subject, that it holds only the text and what it was not shown, a
     constant inside the prompt's cached stable prefix while the subject stays after it; each retrieving seat that a copy
-    stands alone (a page's links do not resolve beside it); a seat on the owned engine is not told it runs elsewhere."""
+    stands alone (a page's links do not resolve beside it), in the one brief every session seat reads (#5066)."""
     from ouroboros.tools import review_result as rr
 
     ctx, project = _foreign_project(tmp_path, monkeypatch)
@@ -226,7 +226,7 @@ def test_each_delivery_is_told_its_means_as_a_fact(tmp_path, monkeypatch):
     assert briefs["t1"] == "" and {"t2", "s1"} <= set(briefs)
     for seat in ("t2", "s1"):
         assert "A copy stands alone under its digest name" in briefs[seat], seat
-        assert rr._REMOTE_COPIES not in briefs[seat] and rr._PACKET_MEANS not in briefs[seat], seat
+        assert rr._PACKET_MEANS not in briefs[seat] and briefs[seat] == briefs["t2"], seat
 
 
 def test_every_seat_answers_the_one_result_question_and_the_same_subject_is_reused_free(tmp_path, monkeypatch):
@@ -985,7 +985,7 @@ def test_a_lost_rejoin_shows_the_recorded_outcomes_and_an_explicit_finish_keeps_
     outcomes it was shown, never the bare record id over them, and the card saying it finished before the verdict."""
     from ouroboros.helper_receipt import service_gaps
     from ouroboros.outcomes import _review_axis
-    from ouroboros.tools import review_change as rc
+    from ouroboros.tools import review_change_custody as custody
     from ouroboros.tools import review_result as rr
     from tests.test_review_change_end_to_end import _pending_then_answering_seat
 
@@ -1009,9 +1009,9 @@ def test_a_lost_rejoin_shows_the_recorded_outcomes_and_an_explicit_finish_keeps_
     original = review_ledger.load_record(root, record_id)
     [open_seat] = [row for row in original["rows"] if review_ledger.seat_open(row)]
     assert (open_seat["seat_id"], open_seat["service_gap"]) == ("t2", "scratch_unavailable")
-    lost, lookup = original["fingerprints"]["retry_key"], rc.pending_round_attempt
+    lost, lookup = original["fingerprints"]["retry_key"], custody.pending_round_attempt
     # Only the collection lookup stops finding this operation; no death or non-dispatch is established.
-    monkeypatch.setattr(rc, "pending_round_attempt",
+    monkeypatch.setattr(custody, "pending_round_attempt",
                         lambda ctx, **kw: None if kw.get("retry_key") == lost else lookup(ctx, **kw))
     answer_text, rationale = "FINAL ANSWER: 2", "Deliver now with the remaining review outcome unknown."
     trace, shown, before = {"tool_calls": []}, [], len(sends)
@@ -2002,6 +2002,7 @@ def test_a_reasoned_pending_finish_warns_until_a_late_pass_of_its_exact_subject_
     trace, shown = {"tool_calls": []}, []
     assert rr.result_review_at_delivery(ctx, "FINAL ANSWER: 2", trace, shown.append) is True
     assert "still running" in shown[-1] and "pending_review=finish and a rationale" in shown[-1]
+    assert "Light" in shown[-1] and "may cost" in shown[-1] and "at $0" not in shown[-1]
     assert '"seat_id": "t1"' not in shown[-1], "the seats that answered were not handed back by that hold"
     from ouroboros.helper_receipt import service_gaps
     assert f"Reviewer seat t2: {service_gaps('scratch_unavailable')[0]}" in shown[-1], \
@@ -2013,6 +2014,7 @@ def test_a_reasoned_pending_finish_warns_until_a_late_pass_of_its_exact_subject_
         if decision == "first":  # t1 and s1 answered and t2 still runs: their answers reach the author first
             assert rr.result_review_at_delivery(ctx, "FINAL ANSWER: 2", trace, shown.append) is True
             assert "unresolved seats: 1" in shown[-1] and all(f'"seat_id": "{seat}"' in shown[-1] for seat in ("t1", "s1"))
+            assert "Light" in shown[-1] and "may cost" in shown[-1] and "again at $0" not in shown[-1]
             assert f"Reviewer seat t2: {service_gaps('scratch_unavailable')[0]}" in shown[-1]
             assert '"seat_id": "t2"' not in shown[-1] and ctx._acceptance_pending_review_choice == "" and len(sends) == 3
     assert rr.result_review_at_delivery(ctx, "FINAL ANSWER: 2", trace, shown.append) is False, "finished beside it"

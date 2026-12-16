@@ -6,8 +6,8 @@ Tracks non-transient API access/billing/route refusal episodes per
 ``inspect_route``, and ``capability_breakage`` stay O(1) without scanning multi-GB
 attempt ledgers.
 
-Episodes clear immediately on any accepted send on that connection or on any
-connection revision change — zero wall-clock timers. Transient rate limits (429
+Episodes clear on acceptance at their own revision and disappear from view when
+the revision changes, without timers. Transient rate limits (429
 without billing codes), 5xx outages, timeouts, content-policy refusals, and local
 ``ConnectionError``s never open a connection refusal episode.
 """
@@ -28,6 +28,7 @@ from ouroboros.provider_connections import (
     connection_id,
     connection_rows,
     live_connection_account,
+    refused_dispatch_account,
     settings_snapshot,
 )
 from ouroboros.provider_models import parse_model_route
@@ -52,6 +53,108 @@ _CONTENT_POLICY_CODES = frozenset({
     "codex_content_policy_denied",
     "provider_policy_refusal",
 })
+_PROVIDER_TOS_403 = "prohibited due to a violation of provider terms of service"
+API_KEY_AUTH = "api_key_auth"
+API_KEY_BILLING = "api_key_billing"
+API_KEY_WAIT_REASONS = frozenset({API_KEY_AUTH, API_KEY_BILLING})
+_KEY_AUTH_CODES = frozenset({"invalid_api_key", "authentication_error"})
+_OPENROUTER_KEY_LIMIT = "openrouter_key_limit"
+
+
+def api_key_error_body(body: Any) -> bool:
+    """Whether the returned JSON carries a terminal error envelope to read for key refusal, not its cause."""
+    from ouroboros._usage_response import provider_body_error, responses_body
+
+    return provider_body_error(body) is not None and (not responses_body(body) or body["status"] == "failed")
+
+
+def provider_content_refusal(answer: Any, status: Optional[int]) -> bool:
+    """A received 403's own policy evidence (#4284 or the exact ToS rejection), never display words or a cited error."""
+    if status != 403 or answer is None or not answer.walk_complete:
+        return False
+    for index, obj in enumerate(answer.objects):
+        if not answer.direct_error(index):
+            continue
+        metadata = obj.value.get("metadata")
+        if (any(code.lower() in _CONTENT_POLICY_CODES for code in obj.codes)
+                or (isinstance(metadata, dict) and metadata.get("error_type") == "content_policy_violation")
+                or _PROVIDER_TOS_403 in obj.message.lower()):
+            return True
+    return False
+
+
+def api_key_refusal_reason(status: Optional[int], codes: List[str], *, provider: str, qwencloud: bool = False,
+                           answer: Any = None, kimi_kind: str = "") -> str:
+    """The current provider answer's key refusal, narrower than a connection-health episode.
+
+    The caller separately proves that this attempt received an uncontradicted terminal refusal, and says whether
+    the send's own target was a QwenCloud profile row (``qwencloud``). ``status`` None is a body's or a stream
+    frame's typed error without an HTTP-shaped code, read by its codes alone. Neither a rejected model/policy nor a
+    temporary request or in-flight limit means the key failed.
+    """
+    from ouroboros.qwencloud import qwencloud_refusal
+
+    declared = {code.strip().lower() for code in codes}
+    if (provider not in PROVIDER_KINDS or status not in {None, 400, 401, 402, 403, 429}
+            or declared & (_CONTENT_POLICY_CODES | {"openrouter_in_flight_budget"})
+            or provider_content_refusal(answer, status)):
+        return ""
+    if provider == "openai-compatible" and status == 429 and kimi_kind == "quota_exhausted":
+        return API_KEY_BILLING  # the Kimi Code profile's own verdict, never a substring on an arbitrary key
+    if declared & {"rate_limit_exceeded", "rate_limit_error"}:
+        return ""
+    if status == 401 or (status in {None, 400, 403} and declared & _KEY_AUTH_CODES):
+        return API_KEY_AUTH
+    if status == 403 and provider == "openrouter" and answer and answer.objects:
+        # OpenRouter Errors and Debugging, Budget errors (2026-12-14, docs only): a key's own limit is a
+        # pre-routing 403 under this exact error.metadata field. Workspace and guardrail limits are separate.
+        metadata = answer.objects[0].value.get("metadata")
+        if isinstance(metadata, dict) and metadata.get("limit_source") == _OPENROUTER_KEY_LIMIT:
+            return API_KEY_BILLING
+    if qwencloud:  # its reference reads its own codes: `insufficient_quota` is its token rate, never money (qwencloud.py)
+        if qwencloud_refusal(status, codes)[0] == "billing":
+            return API_KEY_BILLING
+        declared.discard("insufficient_quota")
+    if status == 402:
+        return API_KEY_BILLING
+    return API_KEY_BILLING if status in {None, 400, 403, 429} and declared & BILLING_CREDIT_CODES else ""
+
+
+class ApiKeyBodyRefusal(RuntimeError):
+    """A completed, empty reply with a typed key refusal; the full body already belongs to its attempt.
+
+    Its codes are read both ways a compatible key's answer can mean (``readings``: a generic key's, then a QwenCloud
+    profile row's); ``bind`` keeps the one its own send's target names, which that lane marks on its body error."""
+
+    def __init__(self, capture, answer, readings):
+        from ouroboros.qwencloud import qwencloud_refusal
+        from ouroboros.utils import sanitize_tool_result_for_log
+
+        super().__init__(sanitize_tool_result_for_log(answer.innermost()[1] or "Provider refused API key access"))
+        self.readings, self.reason = readings, readings[0]
+        # Keep only the recognized diagnostic. The compatible lane will bind its origin.
+        self._profile_refusal = qwencloud_refusal(answer.status, answer.own_codes()) if readings[1] == API_KEY_BILLING else ("", "")
+        self.profile_refusal = ("", "")
+        self.physical_attempt_capture, self.status_code = capture, answer.status
+        self.body = {"error": {"code": answer.status, "message": str(self)}}
+
+    def bind(self, qwencloud: bool):
+        self.reason = self.readings[1 if qwencloud else 0]
+        self.profile_refusal = self._profile_refusal if qwencloud else ("", "")
+        return self if self.reason else None
+
+    @classmethod
+    def from_received(cls, capture, payload):
+        from ouroboros._usage_response import provider_answer
+        from ouroboros.transport_custody import returned_refusal_conflicts
+
+        if not api_key_error_body(payload):
+            return None
+        answer = provider_answer(payload)
+        readings = tuple(api_key_refusal_reason(answer.status, answer.own_codes(), provider=capture.provider, qwencloud=profile, answer=answer)
+                         for profile in (False, True))
+        if any(readings) and answer.walk_complete and not returned_refusal_conflicts(capture, payload, answer.status):
+            return cls(capture, answer, readings)
 
 
 def _health_path(drive_root: Any) -> pathlib.Path:
@@ -169,6 +272,8 @@ def extract_provider_words(
     limit: int = _WORDS_LIMIT,
 ) -> str:
     """Bounded, redacted single-line verbatim sentence from the provider's refusal."""
+    if getattr(exc, "numeric_stream_403", False):
+        return str(exc.display_message)[:limit]  # the closed stream-403 wording, never its private frame
     from ouroboros._usage_response import provider_answer
     from ouroboros.observability import redact_projection
 
@@ -259,8 +364,7 @@ def _is_tos_or_content_refusal(exc: Any, words: str, code: str) -> bool:
         if _is_tos_rejection(exc):
             return True
     low = str(words or "").lower()
-    return ("prohibited due to a violation of provider terms of service" in low
-            or "content moderation" in low or "flagged by" in low)
+    return _PROVIDER_TOS_403 in low or "content moderation" in low or "flagged by" in low
 
 
 def is_connection_refusal_episode(
@@ -378,22 +482,22 @@ def record_connection_accepted(
     drive_root: Any,
     *,
     provider: str,
+    connection_revision: str,
     connection: str = "",
 ) -> bool:
-    """Clear any open refusal episode for ``(provider, connection)``. O(1) no-op if clean."""
+    """Clear only the refusal episode for the accepted send's revision."""
     kind = str(provider or "").strip().lower()
-    if kind not in PROVIDER_KINDS or not drive_root:
+    if kind not in PROVIDER_KINDS or not drive_root or not connection_revision:
         return False
     cid = connection_id(kind, _norm_connection(connection))
     if cid not in _read_store(drive_root)["connections"]:
         return False
     path = _health_path(drive_root)
     with _LOCK, json_update_lock(path):
-        store = _read_store(drive_root, bypass_memo=True)
-        if cid not in store["connections"]:
+        conns = dict(_read_store(drive_root, bypass_memo=True)["connections"])
+        if not _revision_is_current(conns.get(cid, {}).get("connection_revision", ""), connection_revision):
             return False
-        conns = dict(store["connections"])
-        conns.pop(cid, None)
+        del conns[cid]
         try:
             _write_store(drive_root, {"version": 1, "connections": conns})
             return True
@@ -406,8 +510,8 @@ def record_connection_refusal(
     drive_root: Any,
     *,
     provider: str,
+    connection_revision: str,
     connection: str = "",
-    connection_revision: str = "",
     status_code: Optional[int] = None,
     code: str = "",
     words: str = "",
@@ -417,23 +521,20 @@ def record_connection_refusal(
 ) -> Optional[Dict[str, Any]]:
     """Open or update a revision-bound refusal episode for an API connection."""
     kind = str(provider or "").strip().lower()
-    if kind not in PROVIDER_KINDS or not drive_root:
+    rev = str(connection_revision or "").strip()
+    if kind not in PROVIDER_KINDS or not drive_root or not rev:
         return None
     conn = _norm_connection(connection)
     cid = connection_id(kind, conn)
-    rev = str(connection_revision or "").strip()
-    if not rev:
-        probe_model = str(model or "").strip() or (f"{kind}@{conn}::probe" if conn else f"{kind}::probe")
-        rev = live_connection_revision_key(probe_model, use_local=False)
-    if not rev:
-        return None
     ts = str(now or utc_now_iso())
     path = _health_path(drive_root)
     with _LOCK, json_update_lock(path):
-        store = _read_store(drive_root, bypass_memo=True)
-        conns = dict(store["connections"])
-        prev = conns.get(cid)
-        same_episode = isinstance(prev, dict) and prev.get("connection_revision") == rev
+        conns = dict(_read_store(drive_root, bypass_memo=True)["connections"])
+        prev = conns.get(cid, {})
+        same_episode = prev.get("connection_revision") == rev
+        # Revision tokens are identities, not clocks. Replacing another revision needs a live match.
+        if prev and not same_episode and not _revision_is_current(rev, _current_revision_for_id(kind, conn)):
+            return None
         episode = {
             "connection_id": cid,
             "provider": kind,
@@ -512,6 +613,7 @@ def observe_attempt_outcome(
     exc: Any = None,
     payload: Any = None,
     facts: Optional[Mapping[str, Any]] = None,
+    connection_profile: str = "",
 ) -> None:
     """Best-effort hook from physical attempt settlement to ``route_health.json``."""
     try:
@@ -524,37 +626,69 @@ def observe_attempt_outcome(
         if not rev:
             return
         if accepted:
-            record_connection_accepted(drive_root, provider=provider, connection=connection)
+            record_connection_accepted(drive_root, provider=provider, connection=connection, connection_revision=rev)
             return
         from ouroboros._usage_response import provider_answer, typed_values
+        from ouroboros.failure_classification import raised_refusal_conflicts
+        from ouroboros.kimi_code import PROFILE as KIMI_PROFILE
+        from ouroboros.llm_stream import ProviderStreamError
+        from ouroboros.qwencloud import KIND, PROFILE, qwencloud_refusal
+        from ouroboros.transport_custody import http_response_on_chain, returned_refusal_conflicts, stream_refusal_pre_output
+
+        stream = isinstance(exc, ProviderStreamError)
+        if stream and (not stream_refusal_pre_output(reservation, exc)
+                       or getattr(exc, "refusal_alternate_payload", None) is not None):
+            return  # read the frame against its reservation: settlement has not yet attached the final capture
 
         status = (facts or {}).get("provider_status_code") if isinstance(facts, Mapping) else None
         if status is None and exc is not None:
             raw_status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
             if isinstance(raw_status, int):
                 status = raw_status
-        if status is None and isinstance(payload, Mapping):
-            err = payload.get("error")
-            if isinstance(err, Mapping) and isinstance(err.get("code"), int):
-                status = err["code"]
+        body = exc.body if stream else payload
+        answer = provider_answer(body if isinstance(body, Mapping) else exc)
+        if stream and exc.stream_rejected:
+            status = None  # the frame's 200 sentinel is not its own refusal status
+        elif exc is None:
+            if status is None or (type(status) is int and 200 <= status < 300):
+                status = answer.status or status
+            if returned_refusal_conflicts(reservation, body, answer.status):
+                return
+        if not answer.walk_complete or provider_content_refusal(answer, status):
+            return
         words = str((facts or {}).get("words") or "") or extract_provider_words(exc=exc, payload=payload)
         upstream = (facts or {}).get("upstream")
         if upstream is None:
             upstream = extract_openrouter_attempts(exc=exc, payload=payload)
-        codes: List[str] = []
-        if exc is not None:
-            try:
-                codes = typed_values(exc, provider_answer(exc))
-            except Exception:
-                codes = []
-        elif isinstance(payload, Mapping) and isinstance(payload.get("error"), Mapping):
-            err = payload["error"]
-            codes = [str(v) for v in (err.get("code"), err.get("type")) if v is not None and str(v).strip()]
+        unnumbered = exc.stream_rejected if stream else exc is None and answer.status is None and (
+            status is None or type(status) is int and 200 <= status < 300)
+        codes = typed_values(exc, answer) if exc is not None and not stream else answer.own_codes()
+        qwencloud = provider == KIND and connection_profile == PROFILE
+        vendor_kind, vendor_code = qwencloud_refusal(status, codes) if qwencloud else ("", "")
+        kimi_kind = (getattr(exc, "kimi_code_refusal", None) or ("",))[0] if connection_profile == KIMI_PROFILE else ""
+        if vendor_kind == "rate" or kimi_kind in {"subscription_window_exhausted", "provider_transient"}:
+            return
+        reading = api_key_refusal_reason(None if unnumbered else status, codes, provider=provider, qwencloud=qwencloud,
+                                         answer=answer, kimi_kind=kimi_kind)
+        http = not stream and reading and http_response_on_chain(exc)
+        if http and raised_refusal_conflicts(exc, status, payload=body):
+            return  # an actual received reply with contrary work must not open a key episode
+        key_reason = reading if stream or http or (exc is None and api_key_error_body(body)) else ""
+        kind = {API_KEY_AUTH: "auth_error", API_KEY_BILLING: "quota_exhausted"}.get(key_reason, "")
+        if key_reason and unnumbered:
+            status = None  # Accounts shows the provider's typed code, not the transport's HTTP 200
+        elif not key_reason and not unnumbered and vendor_kind == "billing":
+            kind = "quota_exhausted"
         first_code = codes[0] if codes else str((facts or {}).get("provider_code") or "")
         in_flight = any(c.lower() == "openrouter_in_flight_budget" for c in codes)
-        matched_code = next((c for c in codes if c.lower() in BILLING_CREDIT_CODES), first_code)
+        matching = _KEY_AUTH_CODES if key_reason == API_KEY_AUTH else (
+            BILLING_CREDIT_CODES | {_OPENROUTER_KEY_LIMIT} if key_reason == API_KEY_BILLING and provider == "openrouter"
+            else BILLING_CREDIT_CODES)
+        preferred = (vendor_code or kimi_kind) if key_reason == API_KEY_BILLING else vendor_code if not key_reason else ""
+        matched_code = preferred or next((c for c in codes if c.lower() in matching), first_code)
         if not is_connection_refusal_episode(
             status_code=status if isinstance(status, int) else None,
+            error_kind=kind,
             code=matched_code,
             provider_code=first_code,
             codes=codes,
@@ -592,6 +726,48 @@ def is_org_fixed_connection(conn_id: str) -> bool:
         return isinstance(fixed, list) and cid in fixed
     except Exception:
         return False
+
+
+def announce_api_key_wait(waiter: Any, error: Exception, model: str, reason: str) -> None:
+    """Use the normal broken-capability outbox before holding a work for key recovery, about the refused key itself:
+    once its saved connection has another revision, the wait wakes on that edit and no notice names the old refusal."""
+    from ouroboros.failure_classification import exception_status_code
+    from ouroboros.llm_substitution import announce_api_connection_refusal
+
+    refused = refused_dispatch_account(error, model)
+    capture = getattr(error, "physical_attempt_capture", None)
+    status = error.status_code if isinstance(error, ApiKeyBodyRefusal) else (
+        None if getattr(error, "stream_rejected", False) is True else exception_status_code(error))
+    announce_api_connection_refusal(
+        waiter.canonical_root, model=model, task_id=waiter.task_id, task=waiter.task, event_queue=waiter.event_queue,
+        failure={"ts": utc_now_iso(), "status_code": status, "provider_code": reason,
+                 "physical_attempt_id": getattr(capture, "attempt_id", ""), "upstream": extract_openrouter_attempts(exc=error),
+                 "failure_code": "auth_error" if reason == API_KEY_AUTH else "quota_exhausted",
+                 "connection_revision": refused,
+                 "provider_display": {"_last_llm_provider_message": extract_provider_words(exc=error)}},
+    )
+
+
+def failure_health(drive_root: Any, route: Any, failure: Mapping[str, Any]) -> tuple[bool, Optional[dict]]:
+    """May this failure speak about the connection now, and which episode can it cite? Unknown binding can cite
+    only the request itself; an earlier key or a contradicted refusal cannot open a connection notice."""
+    bound = failure.get("connection_revision")
+    if failure.get("connection_refusal_unproven") or (bound and bound != _current_revision_for_id(route.kind, route.connection)):
+        return False, None
+    return True, (active_connection_refusal(drive_root, route.kind, route.connection, current_revision=bound or "")
+                  if drive_root and bound != "" else None)
+
+
+def refusal_notice_facts(failure: Mapping[str, Any], episode: Optional[dict]) -> tuple:
+    """Status, code, words, upstream, and source. Never mix an addressed send with the latest episode's answer."""
+    if episode is not None and not failure.get("physical_attempt_id"):
+        return (episode.get("status_code"), str(episode.get("code") or "").strip(), str(episode.get("words") or "").strip(),
+                episode.get("upstream"), True)
+    display = failure.get("provider_display")
+    words = str(display.get("_last_llm_provider_message") or "").strip() if isinstance(display, Mapping) else ""
+    if not words:
+        words = extract_provider_words(payload={"error": {"message": str(failure.get("error") or "")}}, limit=160)
+    return failure.get("status_code"), str(failure.get("provider_code") or "").strip(), words, failure.get("upstream"), False
 
 
 def attach_connection_refusals(connections: List[Dict[str, Any]], drive_root: Any) -> List[Dict[str, Any]]:
@@ -646,20 +822,13 @@ def terminal_connection_refusal_fact(
     if not parsed.valid or parsed.kind not in PROVIDER_KINDS:
         return None
     cid = connection_id(parsed.kind, parsed.connection)
-    ep = active_connection_refusal(drive_root, parsed.kind, parsed.connection) if drive_root else None
-    status = ep.get("status_code") if isinstance(ep, dict) else fail.get("status_code")
-    code = str((ep or {}).get("code") or fail.get("provider_code") or "").strip()
-    err_kind = str(fail.get("failure_code") or "").strip()
-    words = str((ep or {}).get("words") or "").strip()
-    if not words:
-        raw_disp = fail.get("provider_display")
-        if isinstance(raw_disp, Mapping):
-            words = str(raw_disp.get("_last_llm_provider_message") or "").strip()
-        if not words:
-            words = extract_provider_words(payload={"error": {"message": str(fail.get("error") or "")}}, limit=200)
-    if ep is None and not is_connection_refusal_episode(
+    eligible, ep = failure_health(drive_root, parsed, fail)
+    if not eligible:
+        return None
+    status, code, words, _upstream, from_episode = refusal_notice_facts(fail, ep)
+    if not from_episode and not is_connection_refusal_episode(
         status_code=status if isinstance(status, int) else None,
-        error_kind=err_kind,
+        error_kind=str(fail.get("failure_code") or ""),
         code=code,
         provider_code=code,
         words=words,

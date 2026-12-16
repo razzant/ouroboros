@@ -30,8 +30,6 @@ def _handle_deep_self_review_request(evt: Dict[str, Any], ctx: Any) -> None:
 
 
 def _handle_promote_to_stable(evt: Dict[str, Any], ctx: Any) -> None:
-    import subprocess as sp
-
     from ouroboros.deployment_policy import body_replacement_refusal
     from supervisor.git_ops import promote_branch_exact
 
@@ -47,7 +45,7 @@ def _handle_promote_to_stable(evt: Dict[str, Any], ctx: Any) -> None:
         release_update_lock,
     )
 
-    target = ctx.BRANCH_DEV
+    commit_sha = ""
     evolution_claim = evt.get("evolution_claim")
     if isinstance(evolution_claim, dict):
         commit_sha = str(evolution_claim.get("commit_sha") or "").strip()
@@ -71,26 +69,6 @@ def _handle_promote_to_stable(evt: Dict[str, Any], ctx: Any) -> None:
                     progress_meta=fields("promotion_claim_invalid", details=authority.get("reason") or "unknown"),
                     role="system", system_type="promotion_notice")
             return
-        try:
-            dev_sha = sp.run(
-                ["git", "rev-parse", ctx.BRANCH_DEV],
-                cwd=str(ctx.REPO_DIR), capture_output=True, text=True, check=True,
-            ).stdout.strip()
-        except Exception:
-            dev_sha = ""
-        if dev_sha != commit_sha:
-            st = ctx.load_state()
-            if st.get("owner_chat_id"):
-                ctx.send_with_budget(
-                    int(st["owner_chat_id"]),
-                    "❌ Evolution promotion refused: the development branch no longer "
-                    "matches the reviewed commit receipt.",
-                    role="system", system_type="promotion_notice")
-            return
-        # Promote the exact reviewed SHA (TOCTOU-safe: the dev branch may move
-        # between the check above and the ref update inside promote_branch_exact).
-        target = commit_sha
-
     lock_fh = None
     try:
         lock_fh = acquire_update_lock()
@@ -98,8 +76,8 @@ def _handle_promote_to_stable(evt: Dict[str, Any], ctx: Any) -> None:
             ok, result = False, {"error": "a managed update transaction is still active"}
         else:
             ok, result = promote_branch_exact(
-                target, ctx.BRANCH_STABLE, push_remote=True,
-                repo_dir=str(ctx.REPO_DIR),
+                ctx.BRANCH_DEV, ctx.BRANCH_STABLE, push_remote=True,
+                repo_dir=str(ctx.REPO_DIR), expected_source_sha=commit_sha,
             )
     except RuntimeError as exc:
         ok, result = False, {"error": str(exc)}
@@ -128,25 +106,47 @@ def _handle_promote_to_stable(evt: Dict[str, Any], ctx: Any) -> None:
 
 
 def _handle_free_storage(evt: Dict[str, Any], ctx: Any) -> None:
-    """The mind's Storage -> Free (``free_storage``, owner Q3 = A): the same preview and run the owner's
-    press makes, through the server's one Free owner with the supervisor's probes; its receipt is the
-    ``storage_free`` job row the tool reads, and the outcome is told to the owner in Main as a system row."""
+    """Two disjoint wire forms. An older supervisor drops the plan event instead of running the whole pool."""
     from ouroboros import storage_free
     from ouroboros.config import REPO_DIR
+    from ouroboros.storage_free_receipts import INVALID_REQUEST, queue_receipt, valid_request_id
+    from ouroboros.storage_free_view import REQUEST_PAGE_SIZE, plan_request_refusal
+    from supervisor.log_addressing import TASK_LINEAGE_FIELDS
 
     task_id = str(evt.get("task_id") or "").strip()
-    request_id = str(evt.get("request_id") or "").strip()
-    if not request_id:
+    request_id = evt.get("request_id")
+    if not valid_request_id(request_id):
         return
     actor = f"mind:{task_id}" if task_id else "mind"
+    # dispatch_event strips whitespace for routing only. An ambiguous type cannot select the whole pool.
+    raw_type = evt.get("type")
+    addressed = raw_type == "free_storage_plan"
+    plan = evt.get("request") if addressed else None
+    paging = isinstance(plan, dict) and plan.get("action") == "page"
+    allowed = {"type", "task_id", "request_id", "ts", "chat_id", "_is_direct_chat", "initiator", "worker_id",
+               "request" if addressed else "dry_run",
+               *TASK_LINEAGE_FIELDS}
+    valid = type(raw_type) is str and not evt.keys() - allowed and (
+        not plan_request_refusal(plan) if addressed else raw_type == "free_storage" and type(evt.get("dry_run")) is bool
+    )
+    invalid = "" if valid else INVALID_REQUEST
+    if invalid or paging:
+        # Only the immutable pool slice is read here; receipt writes stay off the supervisor tick.
+        page = {} if invalid else storage_free.free.items(ctx.DRIVE_ROOT, plan["plan_id"], "pool", plan.get("cursor", 0),
+                                                          plan.get("limit", REQUEST_PAGE_SIZE), plan.get("version"))
+        refusal = invalid or page.get("error")
+        facts = {"state": "failed", "refusal": refusal} if refusal else {"state": "done", "page": page}
+        queue_receipt(ctx.DRIVE_ROOT, {"request_id": request_id, "actor": actor, **facts}, page_only=paging)
+        return
 
     def notify(text: str) -> None:
         st = ctx.load_state()
         if st.get("owner_chat_id"):
             ctx.send_with_budget(int(st["owner_chat_id"]), text, role="system", system_type="storage_free_notice")
 
+    selection = {"exact": plan} if addressed else {"dry_run": evt["dry_run"]}
     storage_free.free.request(ctx.DRIVE_ROOT, REPO_DIR, actor=actor, request_id=request_id,
-                              dry_run=bool(evt.get("dry_run")), notify=notify)
+                              notify=notify, refusal_writer=queue_receipt, **selection)
 
 
 def _handle_cancel_task(evt: Dict[str, Any], ctx: Any) -> None:

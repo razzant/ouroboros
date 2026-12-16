@@ -16,8 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
       "existing repository, which may be public", "reconnecting keeps your saved name, trust and confirmation"),
      "It is added as a trusted git source"),
     ("docs/CLIENT_CONTRACT.md",
-     ("Official (`trusted`) and Community (`review`)", "both unconfirmed",
-      "preserves any surviving row's choices"),
+     ("restores missing unconfirmed Official (`trusted`) and Community (`review`) rows, preserving surviving choices",),
      "Official and Community rows with the chosen trust"),
 ])
 def test_source_credentials_and_reconnection_docs_match_the_runtime(path, facts, stale):

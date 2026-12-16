@@ -19,7 +19,10 @@ withdraws nothing, and its end takes back only its own epoch (``_retire``).
 ``Authority`` is the part of ``service.Service`` that does this, and the watcher's run itself (``watch_forever``: its
 start, its passes over what waits and its end), with which an epoch lives and ends; what a pass does with one letter
 is the service's ``_check``. Its state (the outbox, the epoch, its secret and port, the watcher's run latch, the
-host's readers) is the service's.
+host's readers) is the service's. So are the connections a person turns on and off, and the two roads of a send that
+need one and this watcher's grant (the Cursor hook, the Antigravity sidecar): the live epoch a letter is prepared for
+(``_live_epoch``), a connection made on first need (``_auto_connect``) and the target each road may take; the service
+chooses the road (``_target``) and sends.
 """
 from __future__ import annotations
 
@@ -31,9 +34,10 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
+from . import antigravity
 from . import common as c
-from . import connect
-from .store import ACTIVE, EXPIRED, PENDING_SEND, POSTING, WAITING, expired, now_iso, read_json
+from . import connect, cursor
+from .store import ACTIVE, EXPIRED, PENDING_SEND, POSTING, WAITING, expired, new_corr_id, now_iso, read_json
 
 fence = c.fence()
 
@@ -78,7 +82,11 @@ class Authority:
     def _grant(self, request: dict, secret: str) -> dict:
         """The live answer the hooks and the sidecar act on, for a request proved with ``secret``: ``ping`` names the
         current epoch; ``grant`` permits one exact letter of this epoch while the installation may act: the sidecar's
-        once (it sends on it), a Cursor letter while it is unclaimed (the hook's atomic claim hands it over once)."""
+        once (it sends on it), a Cursor letter while it is unclaimed (the hook's atomic claim hands it over once). A
+        sidecar asks with its protocol: a launch of another version (still running from before an update) is granted
+        nothing. Its ``verify`` (one read-only look at a chat, no letter) is granted on the same conditions. A
+        sidecar's grant names this installation's scope marker for the one ``agentapi`` launch it permits
+        (``_scope``)."""
         if not isinstance(request, dict) or not secret or secret != self.secret:
             return {"ok": False, "detail": "not this epoch's watcher"}
         op = request.get("op")
@@ -91,12 +99,15 @@ class Authority:
             return {"ok": False, "detail": "Ouroboros may not act now (Panic, off or stopping)"}
         if str(request.get("epoch") or "") != self.epoch:
             return {"ok": False, "detail": "a letter from an earlier authority epoch; withdrawn"}
-        corr_id = str(request.get("corr_id") or "")
-        program, via_hook = {"cursor": ("cursor", True), "sidecar": ("antigravity", False)}.get(
-            str(request.get("kind") or ""), ("", False))
+        corr_id, kind = str(request.get("corr_id") or ""), str(request.get("kind") or "")
+        program, via_hook = {"cursor": ("cursor", True), "sidecar": ("antigravity", False),
+                             "verify": ("antigravity", False)}.get(kind, ("", False))
         if not program:
             return {"ok": False, "detail": "no such waiting letter for this chat"}
+        if not via_hook and request.get("protocol") != antigravity.SIDECAR_PROTOCOL:
+            return {"ok": False, "detail": f"{antigravity.OUTDATED}; nothing was granted"}
         connection = "cursor_hooks" if via_hook else "antigravity_sidecar"
+        scope = {} if via_hook else _scope()  # this installation's marker, read before the lock is taken
         try:
             # The connection's disable holds this lock from the person's saved choice to the end of its sweep, so a
             # grant lands wholly before that choice or sees it; the epoch lock is taken inside it, never around it.
@@ -109,6 +120,12 @@ class Authority:
             with connect.connection_lock(self.state_dir), self._grant_lock:  # an epoch closes under the second
                 if self._declined(connection):
                     return {"ok": False, "detail": "this connection was disabled; its letters are withdrawn"}
+                if kind == "verify":  # a look, no letter: this epoch still (the lock may have outwaited an
+                    # Off/On or a new epoch), the sidecar Antigravity runs by its settings, now
+                    ok = secret == self.secret and str(request.get("epoch") or "") == self.epoch \
+                        and connect.sidecar_registered(self.state_dir) and self._skill_ok() and self._host_ok() \
+                        and self._epoch_live()
+                    return {"ok": True, **scope} if ok else {"ok": False, "detail": "Ouroboros may not look now"}
                 record = self.outbox.get(corr_id) or {}
                 if secret != self.secret or record.get("program") != program \
                         or bool(record.get("via_hook")) != via_hook \
@@ -128,7 +145,7 @@ class Authority:
                     return {"ok": False, "detail": "the letter is no longer waiting"}
         except connect.ConnectError:  # the lock did not come in time: nothing granted, the asker may ask again
             return {"ok": False, "detail": "connection changes are busy; nothing was granted"}
-        return {"ok": True}
+        return {"ok": True, **scope}
 
     def _origin_hold(self, record: dict) -> str:
         """Before a letter is handed over (a Cursor letter to its hook, a sidecar letter to Antigravity): would the
@@ -310,8 +327,9 @@ class Authority:
         asks ``may_act`` again before each write). Only inside a live run of the watcher, while this skill is still
         switched on here and never during Panic: that run's own latch and the host's reading of the skill are part
         of ``may_act``, so a repair still in its thread when Off is saved, or when Off or unload cancels the
-        watcher, writes nothing more. A repair that fails or is cut short, or leaves a notice owed whose change
-        cannot be read yet, is tried again when the next epoch opens, and never keeps the watcher from starting."""
+        watcher, writes nothing more. A repair that fails (its copies or a move it reports ``failed``) or is cut short,
+        or leaves a notice owed whose change cannot be read yet, is tried again when the next epoch opens, and never
+        keeps the watcher from starting."""
         live = self._live if live is None else live  # the asking run's latch; a later run never revives it
 
         def may_act() -> bool:
@@ -321,8 +339,12 @@ class Authority:
             return
         try:
             settled = connect.owed_notices(self.state_dir, self._owed_later, may_act=may_act)
-            connect.repair(self.state_dir, may_act=may_act)
-            self._repaired = may_act() and settled
+            done = connect.repair(self.state_dir, may_act=may_act) or {}
+            failed = [f"{name}: {step.get('error')}" for name, step in sorted(done.items())
+                      if isinstance(step, dict) and step.get("status") == "failed"]
+            if failed:
+                self._log("warning", f"desktop agents: connection repair did not finish: {'; '.join(failed)}")
+            self._repaired = may_act() and settled and not failed
         except Exception as exc:  # noqa: BLE001 - registrations wait; grants and answers do not
             self._log("warning", f"desktop agents: connection repair did not finish: {type(exc).__name__}: {exc}")
 
@@ -431,12 +453,18 @@ class Authority:
         self.outbox.sync_flag()
 
     # -- connections ---------------------------------------------------------------------------------
-    def connect(self, program: str, action: str) -> dict:
+    def connect(self, program: str, action: str, session_id: str = "") -> dict:
         """``status``/``verify`` only look. ``enable``/``disable`` are read whole before anything is written, ask the
         call's Stop first and again immediately before each write (``may_act``), and say ``failed`` when a choice
-        was not saved."""
+        was not saved. ``verify`` of the sidecar with a ``session_id`` also asks the running sidecar, on the watcher's
+        grant, whether it finds that exact chat (``antigravity.verify_chat``)."""
         if program not in ("auto_connect", *connect.TARGETS) or action not in _CONNECT_ACTIONS:
             return {"status": c.FAILED, "error": f"unknown program/action {program!r}/{action!r}; nothing was changed"}
+        if str(session_id or "").strip():
+            if (program, action) != ("antigravity_sidecar", "verify"):
+                return {"status": c.FAILED, "error": "session_id goes only with antigravity_sidecar verify; nothing "
+                                                     "was changed"}
+            return self._verify_chat(str(session_id).strip())
         if action in ("status", "verify"):
             if program == "auto_connect":
                 try:
@@ -455,6 +483,151 @@ class Authority:
             return self._disable(program) if action == "disable" else self._enable(program)
         except (OSError, ValueError) as exc:  # the lock did not come in time, a stop, or the state folder refused
             return {"status": c.FAILED, "target": program, "action": action, "error": str(exc)}
+
+    def _verify_chat(self, session_id: str) -> dict:
+        """One look at one chat through the sidecar Antigravity runs now (``antigravity.verify_chat``): asked only
+        while this call may act (asked again after the pings, right before the look), this installation's sidecar is
+        registered and the watcher answers with a live epoch; ``ok`` only when that launch, of this version, finds the
+        chat as a root conversation."""
+        base, unasked = {"target": "antigravity_sidecar", "action": "verify"}, {"visible": False, "code": "not_asked"}
+        why = self._halt() if not self._may_act() else "the sidecar is not connected" if not \
+            connect.sidecar_registered(self.state_dir) else ""
+        epoch = "" if why else self._live_epoch()
+        if not epoch:
+            why = why or "the skill's watcher does not grant now (stopped, Panic or off)"
+            return {**base, "status": c.FAILED, "conversation": unasked, "error": f"{why}; nothing was asked"}
+        found = antigravity.verify_chat(session_id, self.state_dir, epoch, may_act=self._may_act)
+        if found["visible"]:
+            return {**base, "status": "ok", "conversation": found}
+        why = f"{self._halt()}; nothing was asked" if found["code"] == "not_asked" else found.get("note") or \
+            "the sidecar did not confirm this chat"
+        return {**base, "status": c.FAILED, "conversation": found, "error": why}
+
+    # -- the roads that need a connection and this watcher's grant ----------------------------------------
+    def _live_epoch(self) -> str:
+        """The epoch the running watcher answers with right now, '' when it does not answer or may not grant."""
+        answer = fence.ask(self.state_dir, {"op": "ping"})
+        return str(answer.get("epoch") or "") if answer.get("ok") is True else ""
+
+    def _auto_connect(self, target: str, origin: dict, notices: list) -> bool:
+        """On first need, add only our entry and back up the old file. ``connect`` checks the person's choices
+        again under lock and asks ``may_act`` at each write. Before replacing a file it records the notice key
+        and room, so startup can tell the owner even if this process dies (``connect.owed_notices``).
+
+        Only real changes, including partial ones, earn one passive notice (``_notice``, no model turn).
+        The result repeats its words and adds the paths, copy and any error. No change: result only."""
+        if not self._first_use_allowed(target, notices) or not self._may_act():
+            return False
+        key = f"desktop-agents-settings.{target}.{new_corr_id()}"  # one change, one notice, one key for good
+        owed = {"key": key, **self._settings_room(origin)} if self.notify else None
+        done = connect.run_action(target, "enable", self.state_dir, may_act=self._may_act, automatic=True, owed=owed)
+        ok, facts = done.get("status") == "ok", {"changes": done["changes"]} if done.get("changes") else {}
+        if ok:
+            text = connect.change_notice(target, done)
+        elif facts or done.get("changed"):
+            text = connect.partly_notice(target)
+            facts = {"error": str(done.get("error") or ""), **facts}
+        else:
+            notices.append({"text": f"Could not connect {target} automatically: {done.get('error')}"})
+            return False
+        if text:  # another program's file really changed: told once
+            notices.append({"text": text, "notice": self._notice(origin, key, text[:400]), **facts})
+        return ok
+
+    def _first_use_allowed(self, target: str, notices: list) -> bool:
+        """Preflight only: the actual change rechecks the person's choices under lock."""
+        try:
+            settings = self._settings()
+        except connect.ConnectError as exc:
+            notices.append({"text": f"Could not connect {target} automatically: {exc}"})
+            return False
+        return bool(settings.get("auto_connect", True)) and target not in (settings.get("declined") or [])
+
+    @staticmethod
+    def _hook_unavailable(reason: str) -> tuple[str, str]:
+        status = c.PROTOCOL_UNSUPPORTED if cursor.lacks(reason) else c.ADAPTER_NOT_CONNECTED
+        return status, (f"{reason}; next-turn delivery needs {connect.tool_name('desktop_agent_connect')}"
+                        "(program='cursor_hooks', action='enable')")
+
+    def _cursor_hook_target(self, session_id: str, reason: str, notices: list) -> tuple[Optional[dict], str, str]:
+        """Plan first-use setup, but only change Cursor settings after reserving this chat in the outbox."""
+        if refusal := cursor.local_session(session_id):  # before any setting change or queue slot
+            return None, refusal, f"{reason}; Cursor's own records hold no open chat with this exact id"
+        epoch = self._live_epoch()
+        if not epoch:
+            return None, c.ADAPTER_NOT_CONNECTED, (f"{reason}; the skill's watcher in the running Ouroboros does not "
+                                                   "grant hook letters now, so no hook may act")
+        first_use = not connect.cursor_status(self.state_dir).get("enabled")
+        if first_use and not self._first_use_allowed("cursor_hooks", notices):
+            return None, *self._hook_unavailable(reason)
+        if self._chat_holds_letter(session_id):
+            return None, c.FAILED, "an earlier Ouroboros message to this chat still waits for its next turn"
+        meta = cursor._meta(session_id)
+        return {"sessionId": session_id, "hook": True, "authority_epoch": epoch, "title": str(meta.get("title") or ""),
+                "workspace": {"workspacePaths": list(meta.get("workspacePaths") or [])},
+                **({"first_use": True} if first_use else {})}, "", reason
+
+    def _cursor_first_use(self, reason: str, origin: dict, notices: list) -> Optional[dict]:
+        """Connect outside the outbox transaction. Another sender may already have enabled the hook."""
+        if connect.cursor_status(self.state_dir).get("enabled"):
+            return None
+        self._auto_connect("cursor_hooks", origin, notices)
+        if connect.cursor_status(self.state_dir).get("enabled"):
+            return None
+        status, detail = self._hook_unavailable(reason)
+        return {"status": status, "detail": f"{detail}; nothing was sent"}
+
+    def _chat_holds_letter(self, session_id: str) -> bool:
+        """Does the chat still hold a hook letter? A waiting slot whose letter is over (its record ended, or the work
+        that wrote it is proven gone) is withdrawn first, so an obsolete letter never refuses a new one. A letter a
+        hook claimed, one whose work is held and one whose work cannot be read keep the chat."""
+        taken = str((self.outbox.cursor_slot(session_id, claimed=True) or {}).get("corr_id") or "")
+        if taken and (self.outbox.get(taken) or {}).get("state") not in (PENDING_SEND, WAITING):
+            self.outbox.drop_cursor(session_id, taken)  # a claim left behind after its record durably ended
+        corr_id = str((self.outbox.cursor_slot(session_id) or {}).get("corr_id") or "")
+        if corr_id:
+            record = self.outbox.get(corr_id)
+            over = record is None or record.get("state") not in (PENDING_SEND, WAITING)
+            if (over or self._source_state(record) == "gone") \
+                    and self.outbox.withdraw_cursor(session_id, corr_id) and not over:
+                self.outbox.transition(corr_id, states={PENDING_SEND, WAITING}, state=EXPIRED, status=c.FAILED,
+                                       last_error=_SOURCE_GONE)
+        return self.outbox.cursor_pending(session_id)
+
+    def _antigravity_target(self, session_id: str, origin: dict, notices: list,
+                            verification_ref: str = "") -> tuple[Optional[dict], str, str]:
+        """An Antigravity chat a send may go to, through the sidecar Antigravity runs now. Each choice looks at the
+        launch once (``antigravity.target``): one that answers this switched-on registration and takes no letter (an
+        older version's, or one busy with another request) is never connected again or awaited, and no setting is
+        written. A send that carries ``verify``'s reference goes only through the launch that answered it (the row
+        carries the launch ``target`` proved ready), never through one connected meanwhile."""
+        enable = f"enable with {connect.tool_name('desktop_agent_connect')}(program='antigravity_sidecar', " \
+                 "action='enable')"
+        try:
+            declined = self._declined("antigravity_sidecar")
+        except connect.ConnectError as exc:  # the person's choices unread: never sent as if they allowed it
+            return None, c.FAILED, f"{exc}; nothing sent"
+        if declined:  # the person's disable outranks a listener that still runs
+            return None, c.ADAPTER_NOT_CONNECTED, f"the Antigravity sidecar was disabled; {enable}"
+        row, refusal, held = antigravity.target(session_id, self.state_dir)
+        if refusal == c.ADAPTER_NOT_CONNECTED and not (held or verification_ref) and self._live_epoch() \
+                and self._auto_connect("antigravity_sidecar", origin, notices):  # no grant, no setting changed
+            for waited in range(11):  # Antigravity loads the new registration within seconds
+                if waited:
+                    time.sleep(1.0)
+                row, refusal, held = antigravity.target(session_id, self.state_dir)
+                if refusal != c.ADAPTER_NOT_CONNECTED or held:
+                    break
+        if refusal:
+            return row, refusal, held or (enable if refusal == c.ADAPTER_NOT_CONNECTED else "")
+        if verification_ref and not antigravity.ref_matches(row, verification_ref):
+            return None, c.ADAPTER_NOT_CONNECTED, ("the Antigravity sidecar is not the launch that verified this chat "
+                                                   "(Antigravity restarted it); verify the chat again; nothing sent")
+        epoch = self._live_epoch()
+        if not epoch:
+            return None, c.ADAPTER_NOT_CONNECTED, ("the skill's watcher in the running Ouroboros does not grant "
+                                                   "sends now (stopped, Panic or off); nothing sent")
+        return {**row, "authority_epoch": epoch}, "", ""
 
     def _disable(self, program: str) -> dict:
         """The person's disable, as one ordered step under the connection lock: their choice is saved, this
@@ -491,6 +664,16 @@ def _over(live: Optional[threading.Event]) -> bool:
 
 def _ungranted(record: dict) -> bool:
     return not record.get("granted_at")
+
+
+def _scope() -> dict:
+    """This installation's scope marker (``OURO_INSTALL_SCOPE_<32 hex>=1``, no secret in it) for the one ``agentapi``
+    launch a sidecar grant permits, as ``common.child_env`` gives the host's own children, so Panic ends that launch
+    too; read from this process, never from a request. None found: nothing is added."""
+    from ouroboros.process_scope import installation_scope_entries
+
+    found = installation_scope_entries()
+    return {"scope": found} if found else {}
 
 
 def _line_value(raw: bytes) -> dict:

@@ -49,12 +49,12 @@ def promotion_permitted(ctx, entry, authority, target_root, fingerprint) -> bool
                 and target_root and target_root == ceiling.get("target_root"))
 
 
-def inherited_mode(ctx, run_id) -> str | None:
-    from ouroboros import delegate_custody as custody
-    from ouroboros.delegate_custody_current import run
-
-    entry = run(custody.custody_root(ctx), str(run_id))
-    return "plan" if entry is not None and entry.mode == "plan" else None
+def inherited_mode(entry, *, keep_readonly_agent: bool = False) -> str | None:
+    """Project the selected predecessor: keep Plan and, on the assigned session, readonly Agent."""
+    if entry is not None and (entry.mode == "plan" or
+                              (keep_readonly_agent and (entry.mode, entry.access) == ("agent", "readonly"))):
+        return entry.mode
+    return None
 
 
 def payload_continuation(ctx, run_id) -> bool:

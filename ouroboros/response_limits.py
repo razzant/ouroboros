@@ -5,8 +5,10 @@ Metadata adapters publish only fields meaning a maximum; no error-number learnin
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
+
+_UNREAD = object()
 
 
 @dataclass(frozen=True)
@@ -28,7 +30,30 @@ class ResponseLimit:
                 return min(requested, pinned[1])
         return self.ceiling(requested)
 
-    def proven_output_tokens(self, target: dict | None = None, routing: Any = None) -> int:
+    def main_owner_maximum(self, target: dict | None = None, routing: Any = None, *, processing_mode=None,
+                           parameters=frozenset(), catalog=_UNREAD) -> int:
+        """The owner's own maximum where a Main reply may ask past ``MAIN_REPLY_CEILING_TOKENS`` (#4392): stated fresh
+        for this API route above that ceiling, else 0. A fresh complete OpenRouter catalog, including the ordinary
+        unfiltered pool, may lower the static figure at zero input. R3 passes its existing catalog; a live
+        send passes ``catalog=None`` here for the acknowledgement alone and sizes its own pool against its input."""
+        from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS, NATIVE_REPLY_PROVIDERS, reply_allowance_tokens
+
+        provider = (target or {}).get("provider")
+        if (self.source != "owner_ack" or self.max_output_tokens <= MAIN_REPLY_CEILING_TOKENS or provider in NATIVE_REPLY_PROVIDERS
+                or not self.proven_output_tokens(target, routing)):
+            return 0
+        if catalog is not None and provider == "openrouter" and _public_openrouter_target(target):
+            from ouroboros.openrouter_serving_fit import reply_offer
+
+            endpoints = _openrouter_offer_endpoints(target, routing, processing_mode, parameters, catalog)
+            if endpoints is not None:
+                offer = reply_offer(endpoints, 0, self.max_output_tokens, room=lambda cap, total: reply_allowance_tokens(
+                    caller_max_tokens=cap, nano=False, owner_nano=False, input_tokens=0, window_tokens=total)).fitted
+                # No reply fits a known pool: keep the existing refusal path without buying the raised reserve.
+                return offer if offer > 0 else MAIN_REPLY_CEILING_TOKENS
+        return self.max_output_tokens
+
+    def proven_output_tokens(self, target: dict | None = None, routing: Any = None, *, catalog=_UNREAD) -> int:
         from types import SimpleNamespace
 
         from ouroboros.capability_evidence import is_known
@@ -38,10 +63,10 @@ class ResponseLimit:
                           require_fresh=True)
             return self.max_output_tokens if ok else 0
         if target and target.get("provider") == "openrouter" and self.source != "legacy_owner_ceiling":
-            pinned = _pinned_openrouter_endpoint_limits(target, routing)
+            pinned = _pinned_openrouter_endpoint_limits(target, routing, catalog=catalog)
             if pinned is not None:
                 return pinned[0]
-        return self.max_output_tokens if self.proven(target, routing) else 0
+        return self.max_output_tokens if self._proven_unpinned(target, routing) else 0
 
     def proven(self, target: dict | None = None, routing: Any = None) -> bool:
         """A fresh maximum the route's metadata or its owner stated: the evidence a Main request needs to ask for more
@@ -49,13 +74,16 @@ class ResponseLimit:
         catalog states its top provider (``record_catalog_limits``), which OpenRouter's default routing honours; for
         pinned ``only`` routing with ``allow_fallbacks: false``, the pinned endpoints' own catalog limits prove the
         intersection."""
+        if target and target.get("provider") == "openrouter" and self.source not in {"owner_ack", "legacy_owner_ceiling"}:
+            if _pinned_openrouter_endpoint_limits(target, routing) is not None:
+                return True
+        return self._proven_unpinned(target, routing)
+
+    def _proven_unpinned(self, target, routing) -> bool:
         from types import SimpleNamespace
 
         from ouroboros.capability_evidence import is_known
 
-        if target and target.get("provider") == "openrouter" and self.source not in {"owner_ack", "legacy_owner_ceiling"}:
-            if _pinned_openrouter_endpoint_limits(target, routing) is not None:
-                return True
         # The one predicate of current, sourced evidence (``is_known``), the output maximum as its magnitude.
         if not is_known(SimpleNamespace(status=self.status, window_tokens=self.max_output_tokens, stale=self.stale),
                         require_fresh=True):
@@ -103,8 +131,32 @@ def _target_or_provider(target: dict, routing: Any = None, *, drive_root: Any = 
     return _resolve_or_provider(target.get("provider_routing"))
 
 
-def _pinned_openrouter_endpoint_limits(target: dict, routing: Any = None, *, drive_root: Any = None) -> tuple[int, int] | None:
-    """``(proven_min, ceiling_max)`` completion tokens across admitted OpenRouter endpoints, or ``None``.
+def _public_openrouter_target(target) -> bool:
+    from ouroboros.openrouter_attribution import is_public_openrouter_api
+
+    base = (target.get("capability_route") or {}).get("dispatch_base_url") or target.get("base_url")
+    return not base or is_public_openrouter_api(base)
+
+
+def _openrouter_offer_endpoints(target, routing, processing_mode, parameters, catalog=_UNREAD, *, prompt_tokens=0):
+    from ouroboros.openrouter_serving_fit import offer_endpoints
+    from ouroboros.pricing import _POOL_MODES, _read_endpoint_catalog
+
+    route = target.get("capability_route") or {}
+    mode = str((target.get("processing_preference") if processing_mode is None else processing_mode) or "").strip().lower()
+    if mode and mode not in _POOL_MODES:
+        return None
+    model = str(route.get("model") or target.get("model") or target.get("resolved_model") or "")
+    if catalog is _UNREAD:
+        catalog = _read_endpoint_catalog(model, allow_live_fetch=False)
+    pool = offer_endpoints(catalog, _target_or_provider(target, routing), processing_mode=mode, model=model,
+                           parameters=parameters, unproven=True, prompt_tokens=prompt_tokens)
+    return None if pool is None else pool[0]
+
+
+def _pinned_openrouter_endpoint_limits(target: dict, routing: Any = None, *, drive_root: Any = None,
+                                       processing_mode=None, catalog=_UNREAD) -> tuple[int, int] | None:
+    """``(proven_min, ceiling_max)`` across admitted OpenRouter endpoints, or ``None``.
 
     Grounded in Probe P-R3 (2026-12-05): OpenRouter runs ``Tier Endpoint Rows -> Filter by Context
     Length -> order / Filter by Fallback``.
@@ -117,36 +169,32 @@ def _pinned_openrouter_endpoint_limits(target: dict, routing: Any = None, *, dri
       before ranking, so known positive limits prove ``(max(known), max(known))``.
     """
     from ouroboros.llm_routing import routing_admits_any_endpoint
-    from ouroboros.openrouter_attribution import is_public_openrouter_api
+    from ouroboros.model_slots import resolve_processing_preference
     from ouroboros.openrouter_routing import admitted_endpoints
-    from ouroboros.pricing import PartialEndpointCatalog, _read_endpoint_catalog
+    from ouroboros.pricing import _read_endpoint_catalog
 
-    base_url = str((target.get("capability_route") or {}).get("dispatch_base_url") or target.get("base_url") or "")
-    if base_url and not is_public_openrouter_api(base_url):
+    if not _public_openrouter_target(target):
         return None
     effective = _target_or_provider(target, routing, drive_root=drive_root)
     if not isinstance(effective, dict):
         return None
     cleaned = {k: v for k, v in effective.items() if v not in ([], {}, "", None)}
-    if not cleaned or not routing_admits_any_endpoint(cleaned):
+    if not routing_admits_any_endpoint(cleaned):
         return None
+    hard_order = cleaned.get("allow_fallbacks") is False and cleaned.get("order")
+    proc_mode = processing_mode
+    if proc_mode is None:
+        proc_mode = target["processing_preference"] if "processing_preference" in target else resolve_processing_preference()
+    proc_mode = str(proc_mode or "").strip().lower()
     model = str((target.get("capability_route") or {}).get("model") or target.get("model")
                 or target.get("resolved_model") or "")
-    catalog = _read_endpoint_catalog(model, allow_live_fetch=False) if model else {}
-    if not catalog or isinstance(catalog, PartialEndpointCatalog):
-        return None
-    from ouroboros.model_slots import resolve_processing_preference
-
-    proc_mode = (
-        str(target["processing_preference"] or "").strip()
-        if "processing_preference" in target
-        else str(resolve_processing_preference() or "").strip()
-    )
+    if catalog is _UNREAD:
+        catalog = _read_endpoint_catalog(model, allow_live_fetch=False) if model else {}
     matched = admitted_endpoints(catalog, cleaned, processing_mode=proc_mode, model=model)
     if not matched:
         return None
     limits = [positive_limit(getattr(row, "source", {}).get("max_completion_tokens")) for row in matched.values()]
-    if cleaned.get("allow_fallbacks") is False and (cleaned.get("only") or cleaned.get("order")):
+    if hard_order or (cleaned.get("allow_fallbacks") is False and cleaned.get("only")):
         if not limits or not all(limits):
             return None
         return min(limits), max(limits)
@@ -157,9 +205,9 @@ def _pinned_openrouter_endpoint_limits(target: dict, routing: Any = None, *, dri
     return top, top
 
 
-# These providers derive the endpoint from dispatch, not a preview's URL.
-# Only OpenRouter can dispatch its built-in and named routes to different endpoints.
-SINGLE_ENDPOINT_PROVIDERS = frozenset({"openai", "anthropic", "deepseek", "openrouter", "claudexor"})
+# These providers derive the endpoint from dispatch, not a preview's URL: a fixed one (DeepSeek's, AI/ML API's) is the
+# same with or without its key. Only OpenRouter can dispatch its built-in and named routes to different endpoints.
+SINGLE_ENDPOINT_PROVIDERS = frozenset({"openai", "anthropic", "deepseek", "aimlapi", "openrouter", "claudexor"})
 # The source suffix of a record a failed metadata read wrote: no statement (``capability_evidence._later_statement``).
 FAILED_READ = "metadata read failed"
 
@@ -472,15 +520,55 @@ def probe_context_route(drive_root, route: dict, *, task: dict, **options):
 
 def apply_context_role_window(evidence, route: dict, settings: dict):
     """Apply Main fitting's role/route override after the server's own read and any acknowledgement."""
-    from ouroboros.capability_evidence import with_role_window
-    from ouroboros.model_slots import MODEL_CONTEXT_WINDOWS_KEY, model_role_option
-
     target = route.get("_resolved_target") or {}
     window = route.get("bound_role_window") if target.get("requested_load_window") is not None else None
+    return resolve_role_window(evidence, model=route["model"], role=route["model_role"], settings=settings,
+                               use_local=bool(route.get("use_local")), window=window, account_pin=route.get("account_pin"))[0]
+
+
+def role_window_declaration(model, role, *, use_local, settings):
+    """The saved size, its authoring role and that role's pin, before any account evidence."""
+    from ouroboros.model_slots import (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY,
+                                      model_role_option, model_role_option_with_owner)
+
+    window, owner = model_role_option_with_owner(MODEL_CONTEXT_WINDOWS_KEY, role, settings=settings,
+                                                 model=model, use_local=use_local)
+    pin = model_role_option(MODEL_ACCOUNTS_KEY, owner, settings=settings, model=model, use_local=use_local) if (
+        window and owner != role) else ""
+    return int(window or 0), owner, pin
+
+
+def resolve_role_window(evidence, *, model, role, use_local, settings=None,
+                        window=None, window_from="", window_account="", account_pin=None):
+    """A role's own number wins. For inheritance, compare the declaring role's pin with the recipient's exact
+    evidence, using an acknowledgement before catalog capacity. A pinned recipient also bounds inheritance from
+    Auto; two Auto roles do not establish different accounts from one read. No sizing choice pins a send.
+    """
+    from ouroboros import capability_evidence as ce
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, ROLE_FOLLOWS, model_role_option
+
     if window is None:
-        window = int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, route["model_role"], settings=settings,
-                                       model=route["model"], use_local=bool(route.get("use_local"))))
-    return with_role_window(evidence, window)
+        window, owner, window_account = role_window_declaration(model, role, use_local=use_local, settings=settings)
+    else:
+        parent = ROLE_FOLLOWS.get(role)
+        if window_from and window_from not in (parent, ROLE_FOLLOWS.get(parent)):
+            raise ValueError("Unknown source role for the inherited window")
+        owner = window_from or role
+        window = int(window or 0)
+    if not window or owner == role:
+        return ce.with_role_window(evidence, window), None
+
+    limited = False
+    if (evidence.provider == "claudexor" and evidence.account_fingerprint and evidence.source_id
+            and (profile := evidence.credential_profile_id) and evidence.window_kind == "total"
+            and ce.is_known(evidence, require_fresh=True) and evidence.window_tokens < window):
+        if account_pin is None and not window_account:
+            account_pin = model_role_option(MODEL_ACCOUNTS_KEY, role, settings=settings, model=model, use_local=use_local)
+        limited = window_account != profile if window_account else account_pin == profile
+    sized = evidence if limited else ce.with_role_window(evidence, window)
+    if not limited:
+        sized.detail = f"Window inherited from {owner}"
+    return sized, {"role": owner, "tokens": window, "limited_by_account": limited}
 
 
 def _dispatch_route(route: dict, *, target: dict | None = None) -> tuple:
@@ -511,7 +599,6 @@ def probe_response_limit(drive_root, evidence, route: dict, *, read_failed: bool
                          read: dict | None = None, target: dict | None = None) -> ResponseLimit:
     """The output fact beside a window probe, bound to the endpoint its send reaches: that probe's own catalog read
     answers it (``read``), or is named as failed (``read_failed``), instead of a second read."""
-    from dataclasses import replace
     from ouroboros.utils import utc_now_iso
 
     provider, base_url, api_key = _dispatch_route(route, target=target)
@@ -542,7 +629,8 @@ def probe_response_limit(drive_root, evidence, route: dict, *, read_failed: bool
     return res
 
 
-def response_limit_preview(drive_root, route: dict, *, account="", settings=None, role="main", window=None) -> dict:
+def response_limit_preview(drive_root, route: dict, *, account="", settings=None, role="main", window=None,
+                           window_from="", window_account="") -> dict:
     """Owner projection: stored API evidence and a live local subscription catalog, without writes; ``route_notes``:
     what the route's server showed of its chat template (``local_role_order.route_notes``)."""
     from ouroboros import capability_evidence as ce
@@ -550,7 +638,6 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
     from ouroboros.context_view_facts import window_projection
     from ouroboros.context_window import resolve_window, route_observation_scope
     from ouroboros.local_role_order import route_notes
-    from ouroboros.model_slots import MODEL_CONTEXT_WINDOWS_KEY, model_role_option
 
     model = route["model"]
     target = None
@@ -578,22 +665,20 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
     provider, base_url, _key = _dispatch_route(route, target=target)
     options = ce.model_account_options(model, credential_profile_id=account, settings=settings) if provider == "claudexor" else {}
     data = ce._read(drive_root)
-    observed = None
-    if provider == "claudexor":
-        try:
-            bound = ce._claudexor_metadata_evidence(model, base_url, None, options, record=False)
-            if bound.account_fingerprint:
-                options.update(credential_profile_id=bound.credential_profile_id, account_fingerprint=bound.account_fingerprint)
-                observed = {**bound.response_limit, "stale": bool(bound.stale)}
-        except Exception:
-            pass  # Unread account capacity remains unknown, never a fabricated cap.
     window_route = {key: route[key] for key in ("provider", "model", "base_url", "use_local") if key in route}
     window_route.update(provider=provider, options=options)
     if target is not None:
         window_route["base_url"] = target["capability_route"]["base_url"]
-    evidence = ce.probe(drive_root, **window_route, allow_fetch=False, target=target)
-    if observed is not None and evidence.response_limit.get("source") != "owner_ack":
-        evidence.response_limit = observed  # This read's catalog fact, shown without being stored.
+    catalog_window = None
+    if provider == "claudexor":
+        try:
+            bound = ce._claudexor_metadata_evidence(model, window_route.get("base_url", ""), None, options, record=False)
+            if not bound.stale and all((bound.credential_profile_id, bound.account_fingerprint, bound.provenance)):
+                options.update(credential_profile_id=bound.credential_profile_id, account_fingerprint=bound.account_fingerprint)
+                catalog_window = bound
+        except Exception:
+            pass  # No capacity or output fact from a failed/mismatched catalog read.
+    evidence = ce.probe(drive_root, **window_route, allow_fetch=False, target=target, catalog_window=catalog_window)
     response = evidence.response_limit
     ceiling = saved_response_ceiling(drive_root, provider=provider, model=model, base_url=base_url,
                                      options={**options, **{key: getattr(evidence, key) for key in (
@@ -604,10 +689,9 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
         owner = response.get("source") in {"owner_ack", "legacy_owner_ceiling"}
         ceiling = {"max_output_tokens": int(response.get("max_output_tokens") or 0) if owner else 0,
                    "source": response.get("source") if owner else "none", "route_fp": response.get("route_fp", "")}
-    window = (int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, role, settings=settings, model=model,
-                                    use_local=bool(route.get("use_local", route["provider"] == "local"))))
-              if window is None else int(window))
-    evidence = ce.with_role_window(evidence, window)
+    evidence, inheritance = resolve_role_window(evidence, model=model, role=role, settings=settings,
+        use_local=bool(route.get("use_local", route["provider"] == "local")),
+        window=window, window_from=window_from, window_account=window_account, account_pin=account)
     reserve = main_output_reserve_tokens(use_local=bool(route.get("use_local")), evidence=evidence)
     if role in {"light", "deep_review"}:
         from ouroboros.consolidator import LIGHT_ANSWER_CEILING_TOKENS
@@ -619,11 +703,12 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
         reserve = ResponseLimit(**response).ceiling(reserve)
     scope = route_observation_scope({**window_route, "use_local": bool(route.get("use_local"))}, settings, target=target)
     record = resolve_window(evidence, reserve, root=drive_root, observation_fp=scope, publish=False,
-                            bound=provider != "claudexor" or bool(account))
+                            load=(target or {}).get("requested_load_window"))
     window_route.pop("use_local", None)
     window_ack = ce.stored_window_ack(data, evidence.route_fp, **window_route)
     return {"route": {**route, "provider": provider, "base_url": base_url, "options": options or None},
             "response_limit": response, "response_ceiling": ceiling, "window": window_projection(record, under_way=role == "main"),
+            "window_inheritance": inheritance,
             "window_route": {**window_route, "route_fp": evidence.route_fp},
             "window_ack": bool(window_ack), "route_notes": route_notes(
                 {**route, "provider": provider, "base_url": window_route.get("base_url", "")},

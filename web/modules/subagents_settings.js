@@ -23,7 +23,7 @@ import {
     splitSessionTarget, tierPriced, withoutPrice } from './route_editor_primitives.js';
 import { catalogPrograms } from './model_program.js';
 import { modelChooserHtml, bindModelChoosers } from './model_chooser.js';
-import { createAgentModelCatalog } from './agent_model_catalog.js';
+import { createAgentModelCatalog, legacySessionAnswered } from './agent_model_catalog.js';
 import { modelCatalog, watchModelCatalog } from './model_catalog_store.js';
 import { mergeModelCatalog, catalogReadNote, mergeHarnessModelCatalog, watchAccountModelCatalog } from './settings_catalog.js';
 import { bindSourcePickers } from './source_picker.js';
@@ -432,16 +432,16 @@ function focusSnapshot(host, doc) {
     return {
         rowId: row?.dataset?.subagentRow || '', field: active.matches?.('[data-source-picker]') ? 'route' : active.dataset?.subagentField || '',
         summary: active.tagName === 'SUMMARY' ? disclosureKind(active.parentElement) : '',
+        action: ['data-subagent-remove', 'data-subagent-duplicate', 'data-editor-discard', 'data-editor-save'].find(key => active.hasAttribute?.(key)),
         start: typeof active.selectionStart === 'number' ? active.selectionStart : null, end: typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
     };
 }
 
 function restoreFocus(host, saved) {
-    if (!saved) return;
-    const rows = host.querySelectorAll?.('[data-subagent-row]') || [];
-    const row = [...rows].find((item) => item.dataset?.subagentRow === saved.rowId);
-    const field = saved.field ? row?.querySelector?.(`[data-subagent-field="${saved.field}"]`)
-        : saved.summary ? row?.querySelector?.(`[${DISCLOSURES[saved.summary]}] > summary`) : row?.querySelector?.('[data-editor-save]');
+    const row = host.querySelector?.(`[data-subagent-row="${saved.rowId}"]`);
+    let field = saved.field ? row?.querySelector?.(`[data-subagent-field="${saved.field}"]`)
+        : saved.summary ? row?.querySelector?.(`[${DISCLOSURES[saved.summary]}] > summary`) : saved.action && row?.querySelector?.(`[${saved.action}]`);
+    if (saved.action === 'data-editor-discard' && field?.hidden) field = row.querySelector('[data-editor-save]');
     if (field?.focus) field.focus({ preventScroll: true });
     if (saved.start !== null && field?.setSelectionRange) field.setSelectionRange(saved.start, saved.end);
 }
@@ -719,6 +719,7 @@ export function createAvailableSubagentsEditor({
     const hasScopes = () => supportsScopes?.() ?? Boolean(state.supportsScopes);
     const scoped = createAgentModelCatalog({ state, saved: Boolean(page), readApiCatalog, apiCatalogAllowed, supportsScopes: hasScopes,
         readLegacySessions: () => store.refresh({ includeModels: true }),
+        legacyAnswered: ({ route }) => legacySessionAnswered(harnessMap(state.snapshot)[routeModelFields(route).harness], route, Boolean(store.includesModels && state.catalogKnown)),
         rows: () => page?.entry ? [current()].filter(Boolean) : state.setting.items,
         changed: () => { state.signature = ''; paint({ discoveryOnly: true }); }, adoptSources });
     // The saved Settings list on a core without scoped catalogues reads the window's one catalogue read as it is now.
@@ -1222,7 +1223,7 @@ export function createAvailableSubagentsEditor({
         const disposeModels = bindModelChoosers(container), disposeSources = bindSourcePickers(container);
         disposeChoosers = () => { disposeModels(); disposeSources(); };
         bindFullHints(container);
-        restoreFocus(container, focused);
+        if (focused) restoreFocus(container, focused);
         renderValidation();
         setResult(container.querySelector('[data-entry-result], [data-editor-result]'), state.result || {});
         const added = listView && reveal ? items.find((row) => row.subagent_id === reveal) : null;
@@ -1506,8 +1507,7 @@ export async function readReviewPool() {
 // The last-reviewer question of every roster write, in the owner's words (the server's sentence names a request flag).
 CONFIRMS.emptyReviewPool = (row, refused, current, ask) => ask({ title: 'Save without reviewers?', confirmLabel: 'Save without reviewers',
     danger: true, body: 'No agent marked Reviewer would be on, so the main model reviews alone: one model, no second opinion.' });
-// Helpers may change files: stored as 'true', 'false' or nothing (Auto follows Access: config.py
-// get_allow_mutative_subagents). An older spelling of yes or no reads as the same choice.
+// Auto ('auto' or the resolved legacy blank) follows Access; older yes/no spellings still read as On/Off.
 CODECS.helperMutation = { read(settings, row) {
     const text = String(settings?.[row.keys[0]] ?? '').trim().toLowerCase();
     return !settings ? undefined : /^(1|true|yes|on)$/.test(text) ? 'true' : /^(0|false|no|off)$/.test(text) ? 'false' : '';

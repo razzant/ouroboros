@@ -753,9 +753,47 @@ def test_a_reader_opened_before_a_transaction_keeps_its_lock_when_it_closes(tmp_
     assert store.held_descriptor(path) is None
 
 
+def test_cold_open_cost_is_independent_of_the_time_spent_opening(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros import store_connections
+
+    path = publish(tmp_path)
+    store.close_connections(path)
+    statements = []
+    clock = SimpleNamespace(monotonic=lambda: clock.now)
+    monkeypatch.setattr(store, "time", clock)
+    monkeypatch.setattr(store_connections, "time", clock)
+
+    class Observed(store._StoreConnection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            clock.now += clock.elapsed
+            self.set_trace_callback(statements.append)
+
+    monkeypatch.setattr(store, "_StoreConnection", Observed)
+
+    def check(timeout, elapsed, expected_ms, deadline=None):
+        clock.now, clock.elapsed = 100.0, elapsed
+        statements.clear()
+        with contextlib.closing(store.counted_connect(str(path), path, timeout=timeout, _deadline=deadline)) as conn:
+            count = len(statements)
+            assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == expected_ms
+            return count
+
+    assert check(0.25, 0, 250) == check(0.25, 0.125, 125) == check(0.25, 0.5, 0) == 1
+    assert check(0, 0, 0, deadline=100.25) == 0  # name lock, no native wait
+    assert check(0.25, 0, 0, deadline=99) == 0
+    for scope in (store.acquisition_budget(0), store.admission_acquisition()):
+        with scope:
+            assert check(0.25, 0, 0) == 0
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Windows keeps no shared descriptors")
-def test_raw_descriptor_close_excludes_only_its_own_inode(tmp_path):
+def test_raw_descriptor_close_excludes_only_its_own_inode(tmp_path, monkeypatch):
     import threading
+
+    from ouroboros import store_connections
 
     path, other = publish(tmp_path / "closing"), publish(tmp_path / "other")
     alias = path.with_name("alias.sqlite")
@@ -764,7 +802,21 @@ def test_raw_descriptor_close_excludes_only_its_own_inode(tmp_path):
     key = reader._key
     real = store._INODES[key].files[0]
     closing, release, done = (threading.Event() for _ in range(3))
-    failures = []
+    failures, waits, alias_opens = [], [], []
+    guard = store_connections._INODE_GUARD
+    wait, connect = guard.wait, sqlite3.connect
+
+    def observe_wait(timeout=None):
+        waits.append(timeout)
+        return wait(timeout)
+
+    def observe_open(target, *args, **kwargs):
+        if target == str(alias):
+            alias_opens.append(target)
+        return connect(target, *args, **kwargs)
+
+    monkeypatch.setattr(guard, "wait", observe_wait)
+    monkeypatch.setattr(sqlite3, "connect", observe_open)
 
     class PausedHandle:
         def __getattr__(self, name):
@@ -784,6 +836,16 @@ def test_raw_descriptor_close_excludes_only_its_own_inode(tmp_path):
             with pytest.raises(sqlite3.OperationalError, match="locked.*raw descriptor") as caught:
                 store.counted_connect(str(alias), alias, timeout=0)
             assert caught.value.rollback_confirmed is True
+            for budget in (store.acquisition_budget(0), store.admission_acquisition()):
+                with budget, pytest.raises(sqlite3.OperationalError, match="locked.*raw descriptor") as caught:
+                    store.counted_connect(str(alias), alias, timeout=20)
+                assert caught.value.rollback_confirmed is True
+            assert not waits and not alias_opens
+            with pytest.raises(sqlite3.OperationalError, match="locked.*raw descriptor") as caught:
+                store.counted_connect(str(alias), alias, timeout=0.1)
+            assert caught.value.rollback_confirmed is True
+            assert waits and all(0 < value <= 0.1 for value in waits) and not alias_opens
+            assert store._INODES[key].conns == 0  # expiry unwound only this opener, while the real close is held
             with store.open_for_read(alias) as fresh:
                 assert fresh.fileno() != real.fileno()
                 assert fresh.read(16) == b"SQLite format 3\x00"
@@ -810,10 +872,10 @@ def test_raw_descriptor_close_excludes_only_its_own_inode(tmp_path):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows keeps no shared descriptors")
-def test_the_registry_survives_a_failed_close_a_finalizer_and_a_closed_reader(tmp_path):
+def test_the_registry_survives_a_failed_close_a_finalizer_and_a_closed_reader(tmp_path, monkeypatch):
     import threading
 
-    from ouroboros import store_import
+    from ouroboros import store_connections, store_import
 
     store_import.ensure_current_store(tmp_path)
     path = store.store_path(tmp_path)
@@ -832,10 +894,18 @@ def test_the_registry_survives_a_failed_close_a_finalizer_and_a_closed_reader(tm
     handle = store._INODES[key].files[0]
     done = []
 
+    def unexpected_wait(*args, **kwargs):
+        pytest.fail("a reentrant opener waited for its own deferred close")
+
+    monkeypatch.setattr(store_connections._INODE_GUARD, "wait", unexpected_wait)
+
     def finalizer_inside_the_guard():  # a GC finalizer returning a borrow on the guard's own thread
         with store._inode_access():
             reader.close()
             assert not handle.closed  # physical close must wait for the outermost exit
+            with pytest.raises(sqlite3.OperationalError, match="locked.*raw descriptor") as caught:
+                store.counted_connect(str(path), path, timeout=10)
+            assert caught.value.rollback_confirmed is True  # never wait on our own pending close
         done.append(True)
 
     worker = threading.Thread(target=finalizer_inside_the_guard, daemon=True)
@@ -852,6 +922,48 @@ def _closing_raises(conn) -> bool:
     except Exception:
         return True
     return False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX inode reservations")
+@pytest.mark.parametrize("failure", ["native_open", "replaced", "removed", "close_refused"])
+def test_failed_counted_open_never_uses_sql_and_unwinds_its_reservation(tmp_path, monkeypatch, failure):
+    path = publish(tmp_path)
+    key = store._identity_key(path.stat())
+    real_connect = sqlite3.connect
+    opened, statements = [], []
+    refuse_close = failure == "close_refused"
+
+    class Connection(store._StoreConnection):
+        def close(self):
+            if refuse_close:
+                raise sqlite3.OperationalError("injected close refusal")
+            super().close()
+
+    def interrupted_connect(*args, **kwargs):
+        if failure == "native_open":
+            raise sqlite3.OperationalError("injected failure opening SQLite")
+        conn = real_connect(*args, **kwargs)
+        opened.append(conn)
+        conn.set_trace_callback(statements.append)
+        path.rename(path.with_suffix(".retired"))
+        if failure == "replaced":
+            path.touch()
+        return conn
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(sqlite3, "connect", interrupted_connect)
+        scoped.setattr(store, "_StoreConnection", Connection)
+        with pytest.raises(sqlite3.OperationalError, match="injected (failure|close refusal)|file identity changed") as caught:
+            store.counted_connect(str(path), path, timeout=0)
+    if refuse_close:
+        assert store._INODES[key].conns == 1
+        refuse_close = False
+        opened[0].close()  # only the now-confirmed close may release the pending reservation
+    assert not statements and key not in store._INODES
+    if failure in {"removed", "replaced"}:
+        assert caught.value.rollback_confirmed is True
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            opened[0].execute("SELECT 1")
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")

@@ -486,32 +486,27 @@ def load_owner_wait(ctx: Any, handoff: dict | None = None) -> dict:
     return state
 
 
-def restore_owner_wait_allowed(root: Any, task: dict, *, strict: bool = False, expiring: bool = False) -> bool:
-    """Current wait and acknowledged restart authorize a locator; strict preserves read failures.
+def restore_owner_wait_allowed(root: Any, task: dict, *, strict: bool = False, expiring: bool = False, naming: bool = False,
+                               boot_look=None, protect_delegates: bool = False, reselect: bool = False) -> bool:
+    """An acknowledged restart and current wait authorize return; a held choice needs a separate Resume.
 
-    ``expiring``: the caller is settling the task's explicit deadline (#939), so only that
-    elapsed deadline is not a refusal; every other check and read still binds."""
+    A boot uses its own receipt; live admission obeys later Restart. Strict reads preserve faults, expiry
+    waives only the explicit deadline, and run protection requires a door that keeps runs."""
     from ouroboros.cancel_intents import has_active_intent
     from ouroboros.deadline_utils import parse_deadline_ts, utc_now
-    from ouroboros.delegate_recovery import _ack_direct_exec_successor, _read_restart_transaction, _restart_transaction_path
+    from ouroboros.delegate_recovery import owner_restart_in_progress
+    from ouroboros.delegate_restart_records import RestartLook, receiver_revoked
+    from ouroboros.owner_wait_restart import native_wait_source, same_native_wait
     from ouroboros.config import resolve_task_execution_timeout_sec
     from ouroboros.model_wait import execution_elapsed_seconds
-    import time
 
-    handoff = task.get("_owner_wait_resume")
-    if not isinstance(handoff, dict):
+    if (not isinstance(handoff := task.get("_owner_wait_resume"), dict)
+            or (protect_delegates and handoff.get("without_delegates"))
+            or (not naming and boot_look is None and owner_restart_in_progress(root))
+            or (boot_look is not None and receiver_revoked())):
         return False
     root = pathlib.Path(root)
-    from ouroboros.delegate_recovery import owner_restart_in_progress
-    if owner_restart_in_progress(root):
-        return False
-    _ack_direct_exec_successor(root)
     task_id = str(task.get("id") or "")
-    transaction_id = str(handoff.get("restart_transaction_id") or "")
-    transaction = {} if strict else _read_restart_transaction(root, transaction_id)
-    if not strict and (transaction.get("status") != "normal_exit_acknowledged"
-                       or task_id not in transaction.get("task_ids", [])):
-        return False
     row = load_task_result(root, task_id, strict=True) or {}
     wait = row.get("owner_wait") or {}
     if (row.get("status") in _TRULY_TERMINAL_STATUSES
@@ -523,30 +518,31 @@ def restore_owner_wait_allowed(root: Any, task: dict, *, strict: bool = False, e
     if deadline is not None and deadline <= utc_now() and not expiring:
         return False
     started = float(handoff.get("started_at") or wait.get("started_at") or 0)
-    now = time.time()
     ceiling = resolve_task_execution_timeout_sec(task)  # None = no execution bound to have outlived
     # ONE shared clock (``model_wait.execution_elapsed_seconds``): wall time minus
     # the quota union minus the budget-paused carrier. A task that was paused and
     # then parked in an owner wait must not have that paused time charged to its
     # finite lifetime by this reader alone (#1196, F5).
-    # The durable row is the authority whenever it carries the field (0.0 included);
-    # the handoff is the fallback for a row written before it existed.
-    paused_carrier = wait.get("budget_paused_sec")
-    if paused_carrier is None:
-        paused_carrier = handoff.get("budget_paused_sec") or 0.0
+    paused = wait.get("budget_paused_sec")  # a durable zero wins over the legacy handoff clock
     executed = execution_elapsed_seconds(
         {"task": task, "started_at": started,
          "model_wait_quota_clock": wait.get("model_wait_quota_clock") or {},
-         "budget_paused_sec": paused_carrier}, now)
+         "budget_paused_sec": (handoff.get("budget_paused_sec") or 0.0) if paused is None else paused}, time.time())
     if started and ceiling is not None and executed >= ceiling:
         return False
     # Independent controls apply even when restart/replay evidence is unreadable.
-    if strict:
-        transaction = json.loads(_restart_transaction_path(root, transaction_id).read_text(encoding="utf-8"))
-    if not isinstance(transaction, dict):
-        raise ValueError("Owner-wait restart transaction is unreadable")
-    if transaction.get("status") != "normal_exit_acknowledged" or task_id not in transaction.get("task_ids", []):
+    look = boot_look if boot_look is not None else RestartLook(root)
+    try:
+        source = native_wait_source(look, handoff, task_id, naming=naming, reselect=reselect)
+        if not source or protect_delegates and source.get("door") == "owner_restart":
+            return False
+    except (OSError, ValueError):
+        if strict or naming:
+            raise
         return False
+    if (reselect or handoff.get("resume_only_from")) and (not same_native_wait(handoff, wait)
+            or wait.get("task_attempt") != task.get("_attempt", 1)):
+        return False  # a retained choice cannot name another source or episode
     read_actor_source_bytes(root, task_id, wait["source_ref"])
     return True
 
@@ -1569,6 +1565,8 @@ def prepare_owner_wait_handoffs(root: Any, running: dict, transaction_id: str, *
     Planned restarts and updates may return a sleeper to its existing wait.
     Manual Restart excludes sleep: it stays held until explicit Resume.
     """
+    from ouroboros.owner_wait_restart import same_native_wait
+
     selected = set()
     reasons = {"owner", "review", "sleep"} if include_sleep else {"owner", "review"}
     if direct is None:
@@ -1586,15 +1584,17 @@ def prepare_owner_wait_handoffs(root: Any, running: dict, transaction_id: str, *
         if not task_id or task_id in selected:
             continue
         try:
-            row = load_task_result(root, task_id, strict=True) or {}
-        except (OSError, ValueError, TypeError, RuntimeError):
-            log.warning("Restart handoff could not read task %s; its retention stays unresolved", task_id, exc_info=True)
+            wait = (load_task_result(root, task_id, strict=True) or {}).get("owner_wait")
+            if (not isinstance(wait, dict) or wait.get("state") != "waiting"
+                    or wait.get("reason") not in reasons or not wait.get("source_ref")):
+                continue
+            read_actor_source_bytes(root, task_id, wait["source_ref"])
+        except (OSError, ValueError, TypeError, RuntimeError, KeyError):
+            log.warning("Restart handoff of %s could not verify its wait source", task_id, exc_info=True)
             continue
-        wait = row.get("owner_wait") or {}
-        if (wait.get("state") != "waiting" or wait.get("reason") not in reasons
-                or not wait.get("source_ref")):
-            continue
-        read_actor_source_bytes(root, task_id, wait["source_ref"])
+        prior = task.get("_owner_wait_resume") or {}
         task["_owner_wait_resume"] = {**wait, "restart_transaction_id": transaction_id}
+        if prior.get("without_delegates") and same_native_wait(prior, wait):
+            task["_owner_wait_resume"]["without_delegates"] = True
         selected.add(task_id)
     return selected

@@ -474,7 +474,7 @@ def test_api_state_failure_is_not_stored_either(tmp_path, monkeypatch):
     """#1139: a cached 500 would hide the recovered state as surely as a stale sha."""
     from ouroboros.gateway import state as gateway_state
 
-    def broken(_request, direct=None, checkout=None, authors=None):
+    def broken(_request, **_observed):
         raise RuntimeError("state snapshot unavailable")
 
     monkeypatch.setattr(gateway_state, "_state_snapshot", broken)

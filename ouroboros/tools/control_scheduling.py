@@ -34,7 +34,9 @@ from ouroboros.contracts.task_contract import (
     effective_acceptance_claims,
     normalize_allowed_resources,
 )
+from ouroboros.delegate_shared import refusal_host_code
 from ouroboros.headless import prepare_task_drive, task_state_dir
+from ouroboros.owner_held_state import schedule_attachment_owner_words
 from ouroboros.owner_words import governing_words_for_schedule
 from ouroboros.subagent_history import snapshot_handle
 from ouroboros.subagent_runtime import (
@@ -63,6 +65,7 @@ from ouroboros.tools.control_subagent_spec import (
     SCHEDULE_REFUSAL,
     _validated_schedule_fields,
     one_refusal,
+    readonly_placement_refusal,
     schedule_subagent_param_names,
 )
 from ouroboros.tool_access import canonical_data_root, folderless_scratch_dir
@@ -300,7 +303,7 @@ def _finalize_schedule_emission(ctx: ToolContext, emission: Dict[str, Any]) -> s
         f"Subagent request queued {task_ids[0]}: {objective} "
         f"(subagent_id={selected_name}, route={route_kind}, {commitment})"
         f"{worker_note}{pool_note}{legacy_note}\n{render(build(facts))}"
-        f"{_effort_request_note(configured, str(emission.get('requested_effort') or ''), getattr(ctx, 'task_metadata', None))}"
+        f"{_effort_request_note(configured, str(emission.get('requested_effort') or ''), getattr(ctx, 'task_metadata', None), emission.get('persistent'))}"
         f"{ro_note}"
         f"{emission.get('held_note') or ''}"
         + "".join(f"\n{note}" for note in emission.get("knowledge_notes_feedback") or ())
@@ -319,7 +322,7 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
     the view I hold now draws it (0 none, None unknown; ``memory_floor.story_tokens_held``), which the memory view's
     line names beside the story the child starts with, as the level its intent carries says (``story_floor``);
     ``kept``: the start in my view was kept from before a sleep, so that level is my memory's fit now."""
-    from ouroboros.helper_receipt import REQUESTED
+    from ouroboros.helper_receipt import REQUESTED, inline_path
     from ouroboros.tool_access import predicted_subagent_profile, summarize_subagent_profile
 
     write_surface = str(emission.get("write_surface") or "")
@@ -328,8 +331,9 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
     selected = emission.get("input_files")
     facts: Dict[str, Any] = {"inputs": selected, "owner_words": emission.get("owner_task") or {}, "session": session}
     if selected:
-        facts["inputs_map"] = ("artifact_store:source_handles/delegated_readonly_inputs/"
-                               f"scheduled-{(emission.get('task_ids') or [''])[0]}/inputs.json")
+        from ouroboros.delegate_readonly_inputs import retained_input_map
+
+        facts["inputs_map"] = f"read_file(path={json.dumps(str(retained_input_map(selected[0])))})"
     try:
         profile = summarize_subagent_profile(predicted_subagent_profile(write_surface=write_surface), receipt=True)
     except Exception:
@@ -346,7 +350,7 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
         if requested is not None:
             facts["access_ignored"] = (requested, selected_name)
         if str(emission.get("workspace_root") or "").strip():
-            facts["folder"] = f"workspace_root={emission['workspace_root']}"
+            facts["folder"] = f"workspace_root={inline_path(str(emission['workspace_root']))}"
     else:
         from ouroboros.subagents import delegated_run_shape
 
@@ -365,7 +369,7 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
         # whatever its intent says, so its selection stays outside and no lineage copy is promised.
         folderless = ((emission.get("resource_intent") or {}).get("kind") == "explicit_none"
                       and not emission.get("place_bound"))
-        facts["folder"] = (f"workspace_root={workspace}, one directory" if workspace else
+        facts["folder"] = (f"workspace_root={inline_path(workspace)}, one directory" if workspace else
                            ("none, folderless " + ("selected files" if selected else "task/artifact lineage"))
                            if folderless else "inherited repository/folder")
         facts["folder"] += " (scope or checking copy: known after start)"
@@ -375,6 +379,10 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
     if emission.get("knowledge_notes") is not None:
         facts["knowledge_notes"] = {"named": emission["knowledge_notes"], "session": session}
     contract = (emission.get("owner_task") or {}).get("task_contract") or {}
+    inherited_paths = contract.get("inherited_attachment_paths")
+    if isinstance(inherited_paths, list):
+        # Scheduling verified every selected relpath before projecting the manifest.
+        facts["inherited_copies"] = len(inherited_paths)
     facts["memory_view"] = {"view": emission.get("memory_view"), "role": "nanny" if session else "child",
                             "session_leaf": session, "held": held, "floor": bool(emission.get("story_floor")), "kept": kept,
                             "declared": contract.get("input_sources") == "declared"}
@@ -383,10 +391,16 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
     return facts
 
 
-def _effort_request_note(configured: Dict[str, Any], requested: str, task_metadata: Any = None) -> str:
+def _effort_request_note(configured: Dict[str, Any], requested: str, task_metadata: Any = None,
+                         persistent: Any = None) -> str:
     """What the parent can be told about its effort request BEFORE dispatch decides: the
     request itself and, when the selected row is pinned or model-named, that outside Cyber
-    Pro the row's level stands (the dispatched level reaches the parent in the outcome)."""
+    Pro the row's level stands (the dispatched level reaches the parent in the outcome).
+    For Persistent, state which runs carry the choice in place of an effort level."""
+    if persistent is not None:
+        return ("\neffort: Persistent, as my human's words chose: this work order's first assignment run and its "
+                "continuations run in that mode, or not at all where the engine cannot serve it; later fresh starts "
+                "run at ordinary effort and say so")
     if not requested:
         return ""
     from ouroboros.route_spec import RouteSpec, model_named_effort
@@ -644,102 +658,76 @@ def _earliest_deadline_at(requested: str, inherited: str) -> str:
 
 
 def _build_child_subagent_contract(spec: Dict[str, Any]) -> Dict[str, Any]:
-    """Build a delegated child's task contract from a single spec mapping (extracted
-    from _schedule_task to keep it under the method size gate; one dict param to stay
-    within the parameter-count discipline; pure construction)."""
+    """Normalize inherited authority with one set of child-owned overrides."""
     from ouroboros.main_context_authority import project_helper_predecessor_authority
 
     parent_contract = spec.get("parent_contract")
-    input_source_fields = {}
-    if isinstance(parent_contract, dict) and "input_sources" in parent_contract:
-        input_source_fields["input_sources"] = parent_contract["input_sources"]
-    if "input_sources" in spec:
-        input_source_fields["input_sources"] = spec["input_sources"]
-    if (isinstance(parent_contract, dict) and parent_contract.get("input_sources") == "declared"
-            and input_source_fields.get("input_sources") != "declared"):
+    has_parent = isinstance(parent_contract, dict)
+    parent_selection = parent_contract.get("input_sources") if has_parent else None
+    declared = spec.get("input_sources", parent_selection) == "declared"
+    if parent_selection == "declared" and not declared:
         raise ValueError("input_sources=shared cannot widen an inherited declared selection")
-    if input_source_fields.get("input_sources") == "declared":
-        # Prior-case notes are not declared inputs; the predecessor is projected
-        # after the parent spread below, preserving its lineage read source.
-        parent_contract = {
+    if declared:
+        # Prior-case notes and context are not declared inputs.
+        inherited = {
             key: value for key, value in (parent_contract or {}).items()
             if key not in {"notes", "review_notes"}
         }
-        input_source_fields["context"] = str(spec.get("context") or "")
-    objective = spec.get("objective", "")
-    expected_output = spec.get("expected_output", "")
-    constraints = spec.get("constraints", "")
-    delegation_budget = spec.get("child_delegation_budget")
-    narrowed_deadline_at = _earliest_deadline_at(
-        str(spec.get("deadline_at") or ""),
-        str(parent_contract.get("deadline_at") or "") if isinstance(parent_contract, dict) else "",
-    )
-    # The child's claims come from the parent's EXPLICIT acceptance_claims param —
-    # its ingress — through the one effective-claims seam; there is no plan wave at
-    # dispatch. Re-stated below even when EMPTY: omitted means the child has none,
-    # never "inherit the parent's" (the deadline_at spread lesson).
+        inherited["context"] = str(spec.get("context") or "")
+    else:
+        inherited = dict(parent_contract) if has_parent else {}
+    if "input_sources" in spec:
+        inherited["input_sources"] = spec["input_sources"]
+    # Without a parent the ordinary contract defaults to host_draft;
+    # an explicit declared selection still uses parent_delegation.
+    if has_parent or declared:
+        inherited["source"] = "parent_delegation"
+        inherited["predecessor_authority"] = project_helper_predecessor_authority(
+            inherited.get("predecessor_authority"), declared=declared,
+        )
+    # The normalizer checks legacy flat keys before the child's workspace mapping.
+    inherited.pop("workspace_root", None)
+    inherited.pop("workspace_mode", None)
+    # Use the explicit call's claims through the shared ingress seam; no plan wave at dispatch.
     child_claims, _claims_source = effective_acceptance_claims(
         {"acceptance_claims": spec.get("acceptance_claims")}
     )
     return build_task_contract({
         "id": spec.get("tid"),
         "type": "task",
-        "description": objective,
-        "objective": objective,
-        "expected_output": expected_output,
-        "constraints": constraints,
-        "workspace_root": spec.get("workspace_root", ""),
-        "workspace_mode": spec.get("workspace_mode", ""),
-        "project_id": spec.get("parent_project_id", ""),
         "allowed_resources": spec.get("allowed_resources"),
-        # A caller may bind the child to an EARLIER deadline than the parent's when the
-        # parent can only consume the child's handoff inside a narrower window (planning
-        # scouts). Never LATER: the earliest of the two wins, so a requested deadline can
-        # only tighten the inherited one.
-        "deadline_at": narrowed_deadline_at,
         "parent_task_id": spec.get("parent_task_id", ""),
         "root_task_id": spec.get("root_task_id"),
         "session_id": spec.get("session_id", ""),
         "delegation_role": "subagent",
-        "metadata": {
-            "task_contract": {
-                **parent_contract,
-                "source": "parent_delegation",
-                "objective": objective,
-                "expected_output": expected_output,
-                "constraints": constraints,
-                "workspace": {"root": spec.get("workspace_root", ""), "mode": spec.get("workspace_mode", "")},
-                "workspace_root": spec.get("workspace_root", ""),
-                "workspace_mode": spec.get("workspace_mode", ""),
-                # The spread above hands the child EVERY parent field, and this merged
-                # mapping outranks the task-level keys in build_task_contract. Any field we
-                # deliberately narrow must therefore be re-stated after it, or the parent's
-                # value silently wins back — which is exactly what used to happen to a
-                # requested child deadline whenever the parent carried one of its own.
-                "deadline_at": narrowed_deadline_at,
-                "predecessor_authority": project_helper_predecessor_authority(
-                    parent_contract.get("predecessor_authority"),
-                    declared=input_source_fields.get("input_sources") == "declared"),
-                "delegation_budget": delegation_budget,
-                "resource_policy": spec.get("resource_policy", parent_contract.get("resource_policy", {})),
-                "attachment_manifest": spec.get("attachment_manifest") or [],
-                "attachment_manifest_ref": spec.get("attachment_manifest_ref"),
-                # Same lesson for the criteria carriers, re-stated even when EMPTY:
-                # without these, the parent's claims/criteria leak into every child and
-                # child verify receipts would "support" claims the child never owned.
-                "acceptance_claims": child_claims,
-                "success_criteria": [],
-                # A direct handbook answer, true or false, is the parent's own: no child inherits it.
-                "context_requires_development": None,
-                **input_source_fields,
-            } if isinstance(parent_contract, dict) else {
-                "delegation_budget": delegation_budget,
-                "resource_policy": spec.get("resource_policy", {}),
-                "acceptance_claims": child_claims,
-                "attachment_manifest": spec.get("attachment_manifest") or [],
-                "attachment_manifest_ref": spec.get("attachment_manifest_ref"),
-                **input_source_fields,
+        "task_contract": {
+            # Override in this mapping: the normalizer reads it before task-level
+            # fields, which used to let the parent's deadline undo a child's narrowing.
+            **inherited,
+            "objective": spec.get("objective", ""),
+            "expected_output": spec.get("expected_output", ""),
+            "constraints": spec.get("constraints", ""),
+            "workspace": {
+                "root": spec.get("workspace_root", ""),
+                "mode": spec.get("workspace_mode", ""),
             },
+            # A planning scout may need to return inside a shorter handoff window.
+            # The parent's deadline still wins if it is earlier.
+            "deadline_at": _earliest_deadline_at(
+                str(spec.get("deadline_at") or ""),
+                str(inherited.get("deadline_at") or ""),
+            ),
+            "delegation_budget": spec.get("child_delegation_budget"),
+            "resource_policy": spec.get("resource_policy", inherited.get("resource_policy", {})),
+            "attachment_manifest": spec.get("attachment_manifest") or [],
+            "attachment_manifest_ref": spec.get("attachment_manifest_ref"),
+            # Each child chooses its own copies: None clears the parent's selection; [] selects none.
+            "inherited_attachment_paths": spec.get("inherited_attachment_paths"),
+            # Even omitted claims must not inherit either of the parent's criteria carriers.
+            "acceptance_claims": child_claims,
+            "success_criteria": [],
+            # A direct handbook answer, true or false, is the parent's own: no child inherits it.
+            "context_requires_development": None,
         },
     })
 
@@ -879,12 +867,10 @@ def _schedule_resource_intent(ctx: ToolContext, metadata: Dict[str, Any], worksp
     return inherited or ({"kind": "system_repo"} if (parent_workspace or {}).get("source") == "system_repo" else {})
 
 
-def _route_refusal(fields: Dict[str, Any], route: Dict[str, Any]) -> tuple[str, str]:
-    """``(text, reason)`` naming every requested field the selected row cannot take, else ``("", "")``. These depend
-    on the route, so they are named together once it is selected, never before (``_shape_problems``); one reads as it
-    always did, under its own code."""
+def _route_refusal(fields: Dict[str, Any], route: Dict[str, Any], access: str | None) -> tuple[str, str]:
+    """Report all incompatibilities known only after row selection; a single problem keeps its own code."""
     if route.get("kind") == "agent_session":
-        return "", ""
+        return (readonly_placement_refusal(fields, "access='readonly'") if access == "readonly" else ""), ""
     found = [(code, problem) for wanted, code, problem in (
         (fields.get("delegated_mode"), "delegated_mode_unsupported",
          "mode requires an agent_session row; API children keep their ordinary task execution."),
@@ -903,18 +889,23 @@ def _route_refusal(fields: Dict[str, Any], route: Dict[str, Any]) -> tuple[str, 
 
 
 def _apply_route_checks(ctx: ToolContext, fields: Dict[str, Any], configured_subagent: Dict[str, Any]):
-    """Check route compatibility and optional ``route_options``; returns ``(route, configured, refusal, reason)``."""
+    """Check the selected row and caller options; return any refusal with its domain reason and host class."""
+    from ouroboros.persistent_reasoning import scheduled_row_refusal
+
     route = configured_subagent.get("route") if isinstance(configured_subagent.get("route"), dict) else {}
-    route_refusal, route_reason = _route_refusal(fields, route)
+    route_refusal, route_reason = scheduled_row_refusal(fields, configured_subagent)
     if route_refusal:
-        return route, configured_subagent, route_refusal, route_reason
+        return route, configured_subagent, route_refusal, route_reason, refusal_host_code(route_reason)
+    route_refusal, route_reason = _route_refusal(fields, route, configured_subagent.get("access"))
+    if route_refusal:
+        return route, configured_subagent, route_refusal, route_reason, "TOOL_ARG_ERROR"
     if "route_options" in fields:
         from ouroboros.tools.control_route_options import attach_subagent_route_options
 
         configured_subagent, ro_err = attach_subagent_route_options(ctx, fields, route, configured_subagent)
         if ro_err:
-            return route, configured_subagent, ro_err, "invalid_route_options"
-    return route, configured_subagent, "", ""
+            return route, configured_subagent, ro_err, "invalid_route_options", "TOOL_ARG_ERROR"
+    return route, configured_subagent, "", "", ""
 
 
 def _story_floor_intent(ctx: ToolContext, fields: Dict[str, Any], *, session: bool) -> Dict[str, Any]:
@@ -936,10 +927,10 @@ def _story_floor_intent(ctx: ToolContext, fields: Dict[str, Any], *, session: bo
     return {"story_floor": floor} if floor else {}
 
 
-def _scheduled_owner_origin(ctx: ToolContext, child_contract: Dict[str, Any], *, session: bool) -> Dict[str, Any]:
+def _scheduled_owner_origin(ctx: ToolContext, child_contract: Dict[str, Any], *, session: bool, words=None) -> Dict[str, Any]:
     """Carry the governing words and freeze visible Reply sources for a session order separately."""
     origin = {
-        **governing_words_for_schedule(ctx, session=session),
+        **(words if words is not None else governing_words_for_schedule(ctx, session=session)),
         **declared_words_fact(child_contract),
         TYPED_STAMPS_FACT: True,
         FORM_AUTHORSHIP_FACT: True,
@@ -1006,9 +997,9 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
             configured_subagent = {**configured_subagent, "work_effort": level}
     except SubagentSelectionError as exc:
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", f"⚠️ {exc.code}: {exc.detail}", reason=exc.code)
-    route, configured_subagent, route_refusal, route_reason = _apply_route_checks(ctx, fields, configured_subagent)
+    route, configured_subagent, route_refusal, route_reason, route_code = _apply_route_checks(ctx, fields, configured_subagent)
     if route_refusal:
-        return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", route_refusal, reason=route_reason)
+        return _publish_scheduling_refusal(ctx, "error", route_code, route_refusal, reason=route_reason)
     requested_model_lane = "auto"  # bounded historical projection only
     requested_executor = "harness" if route.get("kind") == "agent_session" else "native"
     current_depth, depth_error = _context_task_depth(ctx)
@@ -1063,9 +1054,9 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
                 "selected write root for this surface in the inherited capability ceiling."
             )
     resource_intent = _schedule_resource_intent(ctx, metadata, workspace_root, parent_workspace, parent_project_id)
-    named = (fields, (tid, status_drive_root, resource_intent), requested_executor == "harness")
     effective_write_root, caller_profile, task_constraint = _child_constraint(
-        ctx, params, requested_surface, (workspace_root, workspace_mode), metadata, named)
+        ctx, params, requested_surface, (workspace_root, workspace_mode), metadata,
+        (fields, (tid, status_drive_root, resource_intent), requested_executor == "harness"))
     if isinstance(task_constraint, str):
         return task_constraint
     from ouroboros.tool_access import subagent_profile_satisfies
@@ -1092,18 +1083,19 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
     if _drive_err:
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ERROR", _drive_err)
     child_attachment_authority, attachment_error = ({"attachment_manifest": []}, "")
+    inherited_paths = fields.get("inherited_attachment_paths")
+    words = schedule_attachment_owner_words(ctx, session=requested_executor == "harness") if inherited_paths is not None else None
     input_error = _prepare_child_input_files(ctx, fields, tid, workspace_root, child_drive, resource_intent,
                                             parent_project_id)
-    if not input_error and (fields.get("input_sources") != "declared" or fields.get("attachment_paths")):  # selected documents are declared material
+    if not input_error and inherited_paths != [] and (fields.get("input_sources") != "declared" or fields.get("attachment_paths")):
         child_attachment_authority, attachment_error = _materialize_child_attachment_manifest(
             parent_contract, child_drive or status_drive_root, tid, owner_drive=Path(ctx.drive_root),
             owner_task_id=parent_task_id, custody_drive=canonical_data_root(ctx), selected=fields.get("attachment_paths"),
-            declared=fields.get("input_sources") == "declared")
+            declared=fields.get("input_sources") == "declared", inherited_paths=inherited_paths)
     if attachment_error or input_error:
         shutil.rmtree(task_state_dir(status_drive_root, tid), ignore_errors=True)
         return f"⚠️ SUBTASK_ATTACHMENT_ERROR: {attachment_error}" if attachment_error else input_error
 
-    # C3.1: propagate and narrow the parent's typed delegation intent.
     child_delegation_budget = child_budget_for_schedule(
         parent_contract,
         current_depth=current_depth, new_depth=new_depth, max_depth=max_depth,
@@ -1114,12 +1106,13 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
     )
     child_contract = _build_child_subagent_contract({
         "tid": tid, "objective": objective, "expected_output": expected_output, "constraints": constraints,
-        "workspace_root": workspace_root, "workspace_mode": workspace_mode, "parent_project_id": parent_project_id,
+        "workspace_root": workspace_root, "workspace_mode": workspace_mode,
         "allowed_resources": allowed_resources, "parent_contract": parent_contract,
         "parent_task_id": parent_task_id, "root_task_id": root_task_id, "session_id": session_id,
         "child_delegation_budget": child_delegation_budget, "deadline_at": str(fields["deadline_at"] or ""),
         "acceptance_claims": fields["acceptance_claims"], "resource_policy": fields["resource_policy"],
         "context": context,
+        "inherited_attachment_paths": inherited_paths,
         **({"input_sources": fields["input_sources"]} if "input_sources" in fields else {}),
         **child_attachment_authority,
     })
@@ -1146,12 +1139,12 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         "parent_cognitive_route": parent_cognitive_route,
         **{key: fields[key] for key in ("directory_strategy", "scope_paths", "delegated_mode", "workspace",
                                         "attachment_paths", "attachment_import", "document_import_intent",
-                                        "prepared_input_files", "memory_view", "knowledge_notes") if key in fields},
+                                        "prepared_input_files", "memory_view", "knowledge_notes", "persistent") if key in fields},
         **_story_floor_intent(ctx, fields, session=requested_executor == "harness"),
         **({ORIGINAL_INPUTS_FACT: True} if fields.get("prepared_input_files") else {}),
         "resource_intent": resource_intent,
     }
-    owner_origin = _scheduled_owner_origin(ctx, child_contract, session=requested_executor == "harness")
+    owner_origin = _scheduled_owner_origin(ctx, child_contract, session=requested_executor == "harness", words=words)
     from ouroboros.held_notes import carried_situation  # my situation names, by value, where the install records claims
 
     held_origin, held_note = carried_situation(ctx, canonical_data_root(ctx), declared=bool(declared_words_fact(child_contract)))
@@ -1402,7 +1395,7 @@ def _context_task_depth(ctx: ToolContext) -> tuple[int, str]:
 def _materialize_child_attachment_manifest(
     parent_contract: Dict[str, Any], target_root: Path, task_id: str,
     *, owner_drive: Optional[Path] = None, owner_task_id: str = "", custody_drive: Optional[Path] = None,
-    selected: Optional[list] = None, declared: bool = False,
+    selected: Optional[list] = None, declared: bool = False, inherited_paths: Optional[list] = None,
 ) -> tuple[dict, str]:
     """Copy inherited task inputs into the child's own artifact store.
 
@@ -1413,17 +1406,21 @@ def _materialize_child_attachment_manifest(
     """
 
     from ouroboros.artifacts import materialize_inherited_attachment_manifest, remove_staged_attachments
-    from ouroboros.delegate_documents import DocumentSelectionError, carry_owner_receipts, select_inputs
+    from ouroboros.delegate_documents import DocumentSelectionError, carry_owner_receipts, retained_inputs, select_inputs
 
     copied = []
     try:
         if parent_contract.get("attachment_manifest_ref") and (owner_drive is None or not owner_task_id):
             return {}, "attachment manifest source owner is unavailable"
-        inherited = resolve_attachment_manifest(owner_drive, owner_task_id, parent_contract)
-        if owner_drive is not None and owner_task_id:
-            from ouroboros.owner_mailbox import owner_attachment_manifest
+        if inherited_paths is not None:
+            inherited = select_inputs(retained_inputs(owner_drive, owner_task_id, parent_contract),
+                                      inherited_paths, allow_images=True)
+        else:
+            inherited = resolve_attachment_manifest(owner_drive, owner_task_id, parent_contract)
+            if owner_drive is not None and owner_task_id:
+                from ouroboros.owner_mailbox import owner_attachment_manifest
 
-            inherited.extend(owner_attachment_manifest(owner_drive, owner_task_id))
+                inherited.extend(owner_attachment_manifest(owner_drive, owner_task_id))
         if selected:
             chosen = {row["relpath"] for row in select_inputs(inherited, selected)}
             if declared:
@@ -1433,6 +1430,9 @@ def _materialize_child_attachment_manifest(
         copied, error = materialize_inherited_attachment_manifest(inherited, target_root, task_id)
         if error:
             return {}, error
+        required_paths = set(inherited_paths or ()) | set(selected or ())
+        if missing := required_paths - {row["relpath"] for row in copied if row.get("status") == "staged"}:
+            raise ValueError(f"selected attachment paths changed during copying: {sorted(missing)!r}")
         return attachment_manifest_projection(target_root, task_id, copied), ""
     except DocumentSelectionError as exc:
         return {}, f"{exc.code}: {exc.detail}"

@@ -31,6 +31,7 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
+import stat
 import subprocess
 from typing import Any, Optional
 
@@ -106,8 +107,10 @@ def validate_workspace_root(
 ) -> Optional[pathlib.Path]:
     """Return an existing ordinary folder or Git worktree root, ``None`` for
     empty input, or raise ``WorkspaceRootError``. Git is optional, but an
-    existing repository must resolve to its worktree root, not a subdirectory.
-    Repo/data overlap and broken addresses never become workspace-less tasks.
+    existing repository must resolve to its worktree root, not a subdirectory:
+    the root Git names or another name of that same directory (#5153). The
+    folder keeps the spelling it was given. Repo/data overlap and broken
+    addresses never become workspace-less tasks.
 
     ``copy_source_area`` is the one folder of runtime data a worktree child's copy SOURCE may lie in: the
     scheduling work's own task drive. The child writes its copy outside runtime data (its destination keeps
@@ -153,8 +156,11 @@ def validate_workspace_root(
             reason = _git_root_probe_failure(res) if res is not None else failure
             raise WorkspaceRootError(f"workspace_root Git worktree could not be resolved: {reason}")
         return root
-    if git_root != root:
+    if not matches_git_root(root, git_root):
         raise WorkspaceRootError(f"workspace_root must be the git worktree root: {git_root}")
+    if str(git_root) != str(root):
+        _refuse_protected_overlap(git_root, system_repo_dir=system_repo_dir, drive_root=drive_root,
+                                  admitted=copy_source_area)
     if copy_source_area and folders_overlap(root, drive_root) == "inside":
         _refuse_foreign_git_store(root, system_repo_dir=system_repo_dir, drive_root=drive_root, area=copy_source_area)
     return root
@@ -199,6 +205,27 @@ def kept_path(path: pathlib.Path) -> pathlib.Path:
         if kept:
             return pathlib.Path(kept, *path.parts[len(path.parts) - depth:])
     return path
+
+
+def directory_file_id(path: pathlib.Path) -> tuple[int, int] | None:
+    """Current device and inode of an existing directory, not a persistent identity."""
+    try:
+        info = path.expanduser().stat()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return (info.st_dev, info.st_ino) if info.st_ino and stat.S_ISDIR(info.st_mode) else None
+
+
+def matches_git_root(workspace: pathlib.Path, toplevel: pathlib.Path) -> bool:
+    """Compare resolved paths for an admitted Git worktree or its read tools, not ancestor containment.
+
+    Path equality alone folds case on Windows even where the directory distinguishes it. Read the volume
+    only when the strings differ, and never treat missing file IDs as equal.
+    """
+    if str(workspace) == str(toplevel) or str(kept_path(workspace)) == str(toplevel):
+        return True
+    identity = directory_file_id(workspace)
+    return identity is not None and identity == directory_file_id(toplevel)
 
 
 def folders_overlap(folder: pathlib.Path, target: pathlib.Path) -> str:

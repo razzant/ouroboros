@@ -15,6 +15,7 @@ import pytest
 
 from tests import test_batch4_owner_controls_browser as b4
 from tests import test_ui_smoke_playwright as smoke
+from tests._owner_controls_model import ALPHA, BRAVO, _reply, _ScriptedModel
 
 pytestmark = [pytest.mark.ui_browser]
 direct_server_with_data = smoke.direct_server_with_data
@@ -27,7 +28,7 @@ def _keep_candidate(monkeypatch):
                         lambda *a, **k: {**original(*a, **k), 'OUROBOROS_DISABLE_MANAGED_UPDATES': '1'})
 
 
-class SleepModel(b4._ScriptedModel):
+class SleepModel(_ScriptedModel):
     def __init__(self, monkeypatch, mode):
         super().__init__(monkeypatch)
         self.mode = mode
@@ -47,7 +48,7 @@ class SleepModel(b4._ScriptedModel):
         elif main and marker == 'ALPHA' and ordinal == 2:
             self.resumed.set()
             self.finish.wait(90)
-        b4._reply(handler, payload, message, reason)
+        _reply(handler, payload, message, reason)
 
 
 def snapshot(root):
@@ -77,9 +78,9 @@ def test_sleep_lends_capacity_preserves_identity_and_owner_hold(direct_server_wi
     evidence = b4._evidence_dir(root, 'sleep-' + mode)
     model = SleepModel(monkeypatch, mode)
     server['stop_server']()
-    b4._seed_roots(root, (b4.ALPHA, b4.BRAVO))
+    b4._seed_roots(root, (ALPHA, BRAVO))
     server['start_server']()
-    b4._resume_after_app_stop(url, b4.ALPHA, b4.BRAVO)  # the seeded Quit holds both (owner S1)
+    b4._resume_after_app_stop(url, ALPHA, BRAVO)  # the seeded Quit holds both (owner S1)
     record = {'mode': mode}
     try:
         with sync_playwright() as pw:
@@ -89,21 +90,21 @@ def test_sleep_lends_capacity_preserves_identity_and_owner_hold(direct_server_wi
                 b4._open_chat(page, url)
                 # BRAVO actually finishes while ALPHA sleeps: lending capacity is
                 # distinguished from merely renaming the active task's phase.
-                b4._wait(lambda: b4._task(page, url, b4.BRAVO).get('status') == 'completed',
+                b4._wait(lambda: b4._task(page, url, BRAVO).get('status') == 'completed',
                          90, 'independent work completed while ALPHA sleeps')
                 assert model.main_calls('ALPHA') == 1
                 if mode == 'warm':
-                    parked = b4._wait(lambda: member(snapshot(root), b4.ALPHA, 'running').get('owner_wait'),
+                    parked = b4._wait(lambda: member(snapshot(root), ALPHA, 'running').get('owner_wait'),
                                       30, 'warm same-stack wait')
-                    before = member(snapshot(root), b4.ALPHA, 'running')
+                    before = member(snapshot(root), ALPHA, 'running')
                     assert parked['reason'] == 'sleep' and parked['sleep']['mode'] == 'warm'
-                    assert not member(snapshot(root), b4.ALPHA, 'pending')
+                    assert not member(snapshot(root), ALPHA, 'pending')
                     original_started = before['started_at']
                 else:
-                    parked = b4._wait(lambda: budget_pause_row(root, b4.ALPHA), 30, 'cold exact checkpoint')
-                    before = member(snapshot(root), b4.ALPHA, 'pending')
+                    parked = b4._wait(lambda: budget_pause_row(root, ALPHA), 30, 'cold exact checkpoint')
+                    before = member(snapshot(root), ALPHA, 'pending')
                     assert parked['reason'] == 'sleep' and parked['sleep']['mode'] == 'cold'
-                    assert before and not member(snapshot(root), b4.ALPHA, 'running')
+                    assert before and not member(snapshot(root), ALPHA, 'running')
                     original_started = parked['started_at']
                 record['parked'] = parked
                 record['original_started_at'] = original_started
@@ -118,18 +119,18 @@ def test_sleep_lends_capacity_preserves_identity_and_owner_hold(direct_server_wi
                 page.screenshot(path=str(evidence / '01-sleeping-capacity-released.png'))
 
                 if mode == 'warm':
-                    ack = page.request.post(url + f'/api/tasks/{b4.ALPHA}/pause',
+                    ack = page.request.post(url + f'/api/tasks/{ALPHA}/pause',
                                             data={'request_id': 'sleep-warm-owner-pause'})
                     assert ack.ok, ack.text()
                     record['hold_ack'] = ack.json()
-                    b4._wait(lambda: b4._fence(root, b4.ALPHA).get('state') == 'paused', 60, 'saved owner Pause')
+                    b4._wait(lambda: b4._fence(root, ALPHA).get('state') == 'paused', 60, 'saved owner Pause')
                 else:
                     page.locator('[data-nav-page="chat"]').click()
                     b4._restart_dialog(page, page.locator('[data-chat-command="restart"]'))
                     b4._owner_restart(page, url, root)
-                    b4._wait(lambda: b4._task(page, url, b4.ALPHA).get('reason_code') == 'owner_restart_hold',
+                    b4._wait(lambda: b4._task(page, url, ALPHA).get('reason_code') == 'owner_restart_hold',
                              30, 'cold sleep retained by owner Restart')
-                held = b4._task(page, url, b4.ALPHA)
+                held = b4._task(page, url, ALPHA)
                 record['held_task'] = held
                 assert held['status'] == 'scheduled'
                 checkpoint_started = held['budget_pause']['started_at']
@@ -140,7 +141,7 @@ def test_sleep_lends_capacity_preserves_identity_and_owner_hold(direct_server_wi
                 assert model.main_calls('ALPHA') == 1
 
                 # Existing HTTP typed-control route addresses the real mailbox.
-                wake = page.request.post(url + f'/api/tasks/{b4.ALPHA}/hurry',
+                wake = page.request.post(url + f'/api/tasks/{ALPHA}/hurry',
                                          data={'request_id': 'sleep-' + mode + '-hurry'})
                 assert wake.ok, wake.text()
                 record['wake_ack'] = wake.json()
@@ -153,11 +154,11 @@ def test_sleep_lends_capacity_preserves_identity_and_owner_hold(direct_server_wi
                 hold_label = 'Paused' if mode == 'warm' else 'Paused · Held after a restart'
                 expect(page.locator('.activity-row', has_text='Batch4 Alpha')).to_contain_text(hold_label, timeout=30_000)
                 page.screenshot(path=str(evidence / '02-ready-but-owner-held.png'))
-                trigger = page.locator(f'[data-act="task-control"][data-id="{b4.ALPHA}"]')
+                trigger = page.locator(f'[data-act="task-control"][data-id="{ALPHA}"]')
                 actions = b4._menu_action(page, trigger, 'resume')
                 assert actions == ['resume', 'stop_now']
                 assert model.resumed.wait(60), 'explicit owner Resume did not continue the same sleeper'
-                running = b4._wait(lambda: member(snapshot(root), b4.ALPHA, 'running'), 15, 'resumed task snapshot')
+                running = b4._wait(lambda: member(snapshot(root), ALPHA, 'running'), 15, 'resumed task snapshot')
                 record['resumed_snapshot'] = running
                 record['resumed_queue_api'] = b4._get(page, url, '/api/tasks?queue_only=1')
                 open_activity_fresh(page)
@@ -165,16 +166,16 @@ def test_sleep_lends_capacity_preserves_identity_and_owner_hold(direct_server_wi
                 expect(active).to_contain_text('Working', timeout=30_000)
                 expect(active).not_to_contain_text('sleep')
                 page.screenshot(path=str(evidence / '03-resumed-running-not-sleeping.png'))
-                assert running['id'] == b4.ALPHA and running['started_at'] == checkpoint_started
+                assert running['id'] == ALPHA and running['started_at'] == checkpoint_started
                 assert running['budget_paused_sec'] > 0, 'sleep interval was discarded'
                 model.finish.set()
                 done = b4._wait(lambda: (lambda r: r if r.get('status') == 'completed' else None)(
-                    b4._task(page, url, b4.ALPHA)), 90, 'same sleeper completed')
+                    b4._task(page, url, ALPHA)), 90, 'same sleeper completed')
                 record['done'] = done
-                assert done['root_task_id'] == b4.ALPHA
-                assert not load_task_result(root, b4.ALPHA).get('continued_by')
+                assert done['root_task_id'] == ALPHA
+                assert not load_task_result(root, ALPHA).get('continued_by')
                 page.locator('[data-nav-page="chat"]').click()
-                expect(b4._chip(page, b4.ALPHA)).to_have_text('Done', timeout=30_000)
+                expect(b4._chip(page, ALPHA)).to_have_text('Done', timeout=30_000)
                 page.screenshot(path=str(evidence / '04-same-task-finished.png'))
                 assert not errors
                 assert 'sleep' in sleep_label.lower(), 'Sleeping task displayed as: ' + sleep_label

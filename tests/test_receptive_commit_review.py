@@ -709,14 +709,17 @@ def test_a_held_collection_keeps_the_paid_wave_s_own_tests_fact(author, monkeypa
     settled, reference = _closed_uncollected_wave(a)
     from ouroboros.tools import commit_gate
 
-    assert _record(a, reference)["tests"] == {"policy": "run", "result": "passed", "proof": "candidate_bound"}
+    record = _record(a, reference)
+    passed = {"policy": "run", "result": "passed", "proof": "candidate_bound",
+              "tested": record["preflight_execution"]["tested"]}
+    assert record["tests"] == passed
     (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
     outcome = {}
     _join(_commit(a, outcome))
 
     assert outcome["result"].startswith("Review outcome returned before commit."), outcome["result"]
     assert commit_gate._review_tests_facts(a.ctx, True)["policy"] == "NOT_RUN", "the newer file is not the tested checkout"
-    assert _record(a, reference)["tests"] == {"policy": "run", "result": "passed", "proof": "candidate_bound"}
+    assert _record(a, reference)["tests"] == passed
     assert sorted(a.reviewer.rounds) == ["m1", "m2"]
 
 
@@ -734,7 +737,11 @@ def test_a_collection_that_runs_the_tests_records_them(author, monkeypatch):
     _join(_commit(a, collected))
 
     assert collected["result"].startswith("Review outcome returned before commit."), collected["result"]
-    assert _record(a, reference)["tests"] == {"policy": "run", "result": "passed", "proof": "candidate_bound"}
+    record = _record(a, reference)
+    tests = record["tests"]
+    assert tests == {"policy": "run", "result": "passed", "proof": "candidate_bound", "tested": {
+        **a.ctx._preflight_test_proof.tested_checkout, "worktree_vs_subject": "same_git_inputs"}}
+    assert record["preflight_execution"]["status"] == "not_run"  # the original seat still saw the skip
     assert sorted(a.reviewer.rounds) == ["m1", "m2"]
 
 
@@ -757,14 +764,48 @@ def test_the_exact_collection_returns_a_closed_wave_s_index_to_head_and_keeps_th
     assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n" and a.ctx._own_staging_tail is None
 
 
-def test_the_public_reference_collects_a_closed_wave_at_zero_and_a_refused_reference_undoes_nothing(author):
+@pytest.mark.parametrize("legacy", [False, True], ids=["current-binding", "legacy-binding"])
+def test_the_public_reference_collects_a_closed_wave_at_zero_and_a_refused_reference_undoes_nothing(author, monkeypatch, legacy):
     """``commit_reviewed(review_reference=...)`` over a closed wave whose ``value = 2`` is staged while the file holds
     ``value = 3``. A reference refused after it named the wave's record (an unknown seat to continue) undoes nothing and
     spends nothing; the plain reference then collects at $0 and returns only that wave's staging to HEAD."""
     a = author
     head = _git(a.repo, "rev-parse", "HEAD")
-    settled, reference = _closed_uncollected_wave(a)
-    (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+    with monkeypatch.context() as original:
+        if legacy:
+            from ouroboros.tools import review_subject
+
+            _git(a.repo, "config", "core.abbrev", "7")
+            _git(a.repo, "config", "diff.mnemonicPrefix", "false")
+            original.setattr(review_subject, "_GATE_PATCH_FLAGS", ())
+        settled, reference = _closed_uncollected_wave(a)
+    if legacy:
+        _git(a.repo, "config", "core.abbrev", "13")
+        _git(a.repo, "config", "diff.mnemonicPrefix", "true")
+        assert a.git._fingerprint_staged_diff(a.repo)["fingerprint"] != settled.pre_review_fingerprint
+        reviewed_tree = _git(a.repo, "write-tree")
+        reviewed_bytes = subprocess.check_output(
+            ["git", "cat-file", "blob", f"{reviewed_tree}:change.py"], cwd=a.repo)
+    path = a.repo / "change.py"
+    path.write_text("value = 3\n", encoding="utf-8")
+
+    if legacy:
+        newer_bytes = path.read_bytes()
+        lock = a.git._acquire_git_lock
+
+        def drift_under_lock(*args, **kwargs):
+            acquired = lock(*args, **kwargs)
+            _git(a.repo, "add", "change.py")  # this index change arrives after the first proof
+            return acquired
+
+        with monkeypatch.context() as changed, _parent(a):
+            changed.setattr(a.git, "_acquire_git_lock", drift_under_lock)
+            drifted = a.git._commit_reviewed(a.ctx, review_reference=reference)
+        assert "REVIEW_BINDING_BLOCKED" in drifted and _git(a.repo, "show", ":change.py") == "value = 3", drifted
+        path.write_bytes(reviewed_bytes)
+        _git(a.repo, "add", "change.py")
+        path.write_bytes(newer_bytes)
+        assert _git(a.repo, "write-tree") == reviewed_tree
 
     with _parent(a):
         refused = a.git._commit_reviewed(a.ctx, review_reference=reference,
@@ -862,6 +903,7 @@ def test_frozen_wave_rejoin_keeps_the_actual_uncertain_candidate(author, monkeyp
     Only the reviewer/model, publication and test runner use the fixture's stand-ins.
     """
     from ouroboros.mutation_attribution import capture_mutation_baseline
+    from ouroboros.tools.commit_gate import _readers_frozen
 
     a, outcome = author, {}
     (a.repo / "change.py").write_text("value = 1\n", encoding="utf-8")
@@ -889,6 +931,7 @@ def test_frozen_wave_rejoin_keeps_the_actual_uncertain_candidate(author, monkeyp
     write_owner_message(a.data, "Keep working from the saved review.", TASK)
     _join(first)
     assert "reviewers are still running" in outcome["first"], outcome["first"]
+    assert _readers_frozen(a.ctx, [load_state(a.data).attempts[-1]])
     uncertain = "selected with uncertain attribution: maybe.txt"
     assert (uncertain in outcome["first"]) is ("maybe.txt" in first_paths)
     entries, head = _git(a.repo, "ls-files", "-s", "-z"), _git(a.repo, "rev-parse", "HEAD")
@@ -1142,6 +1185,8 @@ def test_a_failed_checkout_preparation_reviews_live_once_and_its_rerun_collects_
     """The first call is a fresh synchronous wave on the live index, disclosed with the original cause; the same
     unchanged call then collects THAT settled wave at $0. An unconfirmed preparation is left as Git left it, and
     the rerun neither removes nor rebuilds it; a confirmed refusal leaves nothing."""
+    from ouroboros.tools import git_review_cycle
+
     a, calls, outcome, again = author, [], {}, {}
     _add_times_out(monkeypatch, calls, timeout=ends == "unconfirmed")
     a.reviewer.release()
@@ -1161,16 +1206,29 @@ def test_a_failed_checkout_preparation_reviews_live_once_and_its_rerun_collects_
         assert "invalid reference" in reason and "CheckoutPreparationUnconfirmed" not in reason
         assert kept == [] and locked == 0
     calls.clear()
-    _join(_commit(a, again))
+    real, path = git_review_cycle._receptive_wave, a.repo / "change.py"
+    def interleave(*args, **kwargs):
+        # The reusable PASS was already selected; transient index drift does not create a new reader or pending row.
+        saved = path.read_bytes()
+        path.write_bytes(b"value = 99\n")
+        _git(a.repo, "add", "change.py")
+        try:
+            return real(*args, **kwargs)
+        finally:
+            path.write_bytes(saved)
+            _git(a.repo, "add", "change.py")
+    with monkeypatch.context() as fault:
+        fault.setattr(git_review_cycle, "_receptive_wave", interleave)
+        _join(_commit(a, again))
     assert again["result"].startswith("Review outcome returned before commit."), again["result"]
     assert sorted(a.reviewer.rounds) == ["m1", "m2"], "the same call collects its result without another send"
     reference = json.loads(again["result"].split("\n", 1)[1])["review_reference"]
     assert reference["review_record_id"] == settled.review_record_id
     _collected_at_zero(a, reference, settled)
-    if ends == "unconfirmed":  # the rerun is refused from the left marker: no add, no removal
-        assert ["worktree", "add"] not in calls and ["worktree", "remove"] not in calls
+    assert ["worktree", "add"] not in calls and ["worktree", "remove"] not in calls
+    if ends == "unconfirmed":  # a collector never touches the left preparation
         assert _left_copies(a)[1] == 1 and (kept[0] / "repo.noindex").is_dir()
-    else:  # a confirmed refusal again removes only what that call made
+    else:  # the collection does not attempt even a confirmed refusal
         assert _left_copies(a) == ([], 0)
     assert _commit_count(a) == 1
 
@@ -1200,9 +1258,6 @@ def test_an_unconfirmed_checkout_preparation_of_a_frozen_subject_answers_the_too
     assert first.startswith("⚠️ TOOL_ERROR (review_change): isolated checkout could not be created: TimeoutExpired("), first
     assert "its end is not confirmed" in first and "folder present, .git present" in first
     assert "Git registration registered, locked (initializing)" in first and "no reviewer read it" in first
-    # The add never confirmed its end, so its own marker holds the copy; unlocking Git's lock alone would not free it.
-    assert ("the retirement pass keeps it while its checkout.json records file materialization whose end no wave "
-            "confirmed, whatever Git lists now") in first and "unlocks it" not in first
     assert a.reviewer.rounds == []
     calls.clear()
     _join(_produce(a, lambda: run("again")))
@@ -1213,6 +1268,7 @@ def test_an_unconfirmed_checkout_preparation_of_a_frozen_subject_answers_the_too
     assert ["worktree", "add"] not in calls and ["worktree", "remove"] not in calls
     kept, locked = _left_copies(a)
     assert len(kept) == 1 and (kept[0] / "repo.noindex").is_dir() and locked == 1
+    assert json.loads((kept[0] / "checkout.json").read_bytes())["materializing"] is True
 
 
 @pytest.mark.parametrize("marker", ["preparing", "unreadable", "finished", "markerless"])
@@ -1265,6 +1321,118 @@ def test_only_a_finished_or_markerless_checkout_isolates_its_wave_from_the_live_
     assert checkout.is_dir() and (record.read_bytes() if record.exists() else None) == kept
     assert next(row for row in load_state(a.data).attempts if row.attempt == left.attempt).phase == "late_wait"
     assert _commit_count(a) == 1
+
+
+@pytest.mark.parametrize("legacy_tree", ["pinned", "different", "same_after_fallback"])
+def test_overlap_depends_on_the_reserved_read_root_not_a_legacy_checkout(author, monkeypatch, legacy_tree):
+    """An old locked copy was not the live reader's root, even if it comes to match the index later."""
+    from contextlib import ExitStack
+
+    from ouroboros import review_state
+    from ouroboros.tools import commit_gate, git_review_cycle, parallel_review, review_subject
+
+    a = author
+    key = a.ctx._current_review_retry_key = "legacy-reader"
+    _git(a.repo, "add", "change.py")
+    checkout = review_subject.round_checkout_repo(a.ctx, key, TASK)
+    checkout.parent.mkdir(parents=True)
+    _git(a.repo, "worktree", "add", "--detach", str(checkout), "HEAD")
+    if legacy_tree == "pinned":
+        tree = _git(a.repo, "write-tree")
+        _git(checkout, "read-tree", "--reset", "-u", tree)
+    _git(a.repo, "worktree", "lock", "--reason", "keep legacy reader's copy", str(checkout))
+    monkeypatch.setattr(a.git, "_review_custody_pending", lambda *_: True)
+    reserved = []
+    monkeypatch.setattr(a.ctx, "_review_paid_stamp", SimpleNamespace(reserve=lambda: reserved.extend(
+        a.ctx._review_reserved_roster["multi_model_review"])), raising=False)
+    with ExitStack() as wave:
+        subject, note = git_review_cycle._receptive_wave(a.ctx, wave, review_only=True)
+        parallel_review._reserve_parallel_review_roster(a.ctx, {"row_plan": {"models": ["m1"],
+            "routes": ["api_chat"], "slot_ids": ["fixture"]}}, subject=subject)
+    assert bool(subject) == (legacy_tree == "pinned"), note
+    assert reserved and reserved[0]["operation_id"]
+    if legacy_tree == "same_after_fallback":
+        _git(checkout, "read-tree", "--reset", "-u", _git(a.repo, "write-tree"))
+    row = review_state.CommitAttemptRecord(task_id=TASK, tool_name="commit_reviewed", status="reviewing",
+        review_retry_key=key, triad_raw_results=reserved, ts="2026-01-01T00:00:00+00:00", commit_message="fixture",
+        attempt=1, repo_key=review_state.make_repo_key(a.repo), phase="review")
+    review_state.save_state(a.data, review_state.AdvisoryReviewState(attempts=[row]))
+    [saved] = review_state.load_state(a.data).attempts
+    assert commit_gate._readers_frozen(a.ctx, [saved]) == (legacy_tree == "pinned")
+
+
+@pytest.mark.parametrize("interruption", ["before-checkout", "failed-add", "fallback-parent-unreadable"])
+def test_a_transiently_restaged_checkout_is_not_dispatched_under_the_original_binding(author, monkeypatch, interruption):
+    from ouroboros.review_cycles import paid_review_pool
+    from ouroboros.review_state import AdvisoryReviewState
+    from ouroboros.tools import commit_gate, git_review_cycle, review_checkout, review_collection, review_subject
+    from ouroboros.tools.review_change_custody import recorded_commit_source
+
+    a, result = author, {}
+    real = git_review_cycle._receptive_wave
+    path = a.repo / "change.py"
+
+    def restage():
+        path.write_bytes(b"value = 42\n")
+        _git(a.repo, "add", "change.py")
+
+    def interleave(*args, **kwargs):
+        result["bound_tree"] = _git(a.repo, "write-tree")
+        original = path.read_bytes()
+        if interruption == "before-checkout":
+            restage()
+        try:
+            return real(*args, **kwargs)
+        finally:
+            path.write_bytes(original)
+            _git(a.repo, "add", "change.py")
+
+    a.reviewer.release()
+    git_checkout, git_bytes, writes = review_checkout._checkout_git, review_subject._git_bytes, []
+    def failing_add(root, args, **kwargs):
+        writes.append(args[:2])
+        if interruption != "before-checkout" and args[:2] == ["worktree", "add"]:
+            if interruption == "failed-add":
+                restage()
+            return subprocess.CompletedProcess(args, 128, b"", b"test: add refused before materialization")
+        return git_checkout(root, args, **kwargs)
+
+    def failing_parent(root, args, **kwargs):
+        if interruption == "fallback-parent-unreadable" and writes and args == ["rev-parse", "--verify", "-q", "HEAD^{commit}"]:
+            return 128, b"", "fixture: parent lookup unavailable"
+        return git_bytes(root, args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(review_checkout, "_checkout_git", failing_add)
+        fault.setattr(review_subject, "_git_bytes", failing_parent)
+        fault.setattr(git_review_cycle, "_receptive_wave", interleave)
+        _join(_commit(a, result))
+    assert writes == ([] if interruption == "before-checkout" else [["worktree", "add"]])
+    assert "frozen review subject could not be bound to the index" in result["result"], result
+    if interruption == "fallback-parent-unreadable":
+        assert "fixture: parent lookup unavailable" in result["result"], result
+    assert not a.reviewer.rounds and _commit_count(a) == 1
+    [row] = load_state(a.data).attempts
+    assert row.status == "blocked" and not row.paid and not row.late_result_pending
+    assert row.review_record_id and f"review_record_id: {row.review_record_id}" in result["result"].splitlines(), result
+    assert "review_reference" not in result["result"]
+    receipt = {"review_record_id": row.review_record_id}
+    record = _record(a, receipt)
+    assert record is not None, receipt
+    assert record["state"] == "settled" and record["verdict"]["aggregate"] == "NOT_DISPATCHED" and not record["rows"]
+    assert record["dispatch_refusal"]["kind"] == row.block_reason == "review_subject_binding_mismatch"
+    assert record["subject"]["tree_sha"] == result["bound_tree"]
+    assert row.pre_review_fingerprint and record["fingerprints"]["binding"] == row.pre_review_fingerprint
+    assert record["cost"] == {"usd": 0.0, "unknown": False} and paid_review_pool(a.ctx, TASK, "commit_reviewed")[0] == 0
+    reference = review_collection.reference_for(record, row)
+    with pytest.raises(ValueError, match="missing or no longer has its exact evidence"):
+        commit_gate.resolve_commit_review_reference(a.ctx, reference)
+    assert recorded_commit_source(a.ctx, reference, AdvisoryReviewState()) is None  # no authority after attempt eviction either
+    _join(_commit(a, result, key="retry"))
+    assert result["retry"].startswith("Review outcome returned before commit.") and sorted(a.reviewer.rounds) == ["m1", "m2"]
+    assert [text for _model, _root, text in a.reviewer.reads] == ["value = 2\n"] * 2
+    assert paid_review_pool(a.ctx, TASK, "commit_reviewed")[0] == 1 and _commit_count(a) == 1
+    assert _record(a, receipt) == record  # new wave, no rewrite of the refusal
 
 
 def test_a_late_settlement_after_another_call_touches_only_its_own_attempt(author):
@@ -1499,14 +1667,44 @@ def test_negative_without_frozen_custody_detection_another_candidate_gets_no_pan
     assert a.reviewer.rounds == ["m1"] and _commit_count(a) == 1, "B bought no review of its own"
 
 
-def test_an_exact_reissue_while_the_left_wave_runs_waits_receptively_and_collects(author):
+@pytest.mark.parametrize("pick", ["ordinary", "restaged", "legacy-binding"])
+def test_an_exact_reissue_while_the_left_wave_runs_waits_receptively_and_collects(author, monkeypatch, pick):
     """Re-issuing the same unchanged call before the notice is no poll: it rejoins the live
     wave, waits (hearing mail again) until it settles, and collects it at $0."""
+    from ouroboros.tools import git_review_cycle, review_subject
+
     a, outcome = author, {}
-    thread = _commit(a, outcome)
-    assert a.reviewer.sent["m1"].wait(60) and a.reviewer.preparing_m2.wait(60)
-    write_owner_message(a.data, "Status?", TASK)
-    _join(thread)
+    path = a.repo / "change.py"
+    candidate = path.read_bytes()  # The fixture writes native line endings and Git preserves them.
+    with monkeypatch.context() as original:
+        if pick == "legacy-binding":
+            # Buy a real old-format binding; the collection sees differently rendered Git metadata.
+            _git(a.repo, "config", "core.abbrev", "7")
+            _git(a.repo, "config", "diff.mnemonicPrefix", "false")
+            original.setattr(review_subject, "_GATE_PATCH_FLAGS", ())
+        thread = _commit(a, outcome)
+        assert a.reviewer.sent["m1"].wait(60) and a.reviewer.preparing_m2.wait(60)
+        write_owner_message(a.data, "Status?", TASK)
+        _join(thread)
+    old = load_state(a.data).attempts[-1]
+    if pick == "legacy-binding":
+        _git(a.repo, "config", "core.abbrev", "13")
+        _git(a.repo, "config", "diff.mnemonicPrefix", "true")
+        assert a.git._fingerprint_staged_diff(a.repo)["fingerprint"] != old.pre_review_fingerprint
+    if pick == "restaged":
+        real, checkout = git_review_cycle._receptive_wave, pathlib.Path(a.roots["m1"])
+        def interleave(*args, **kwargs):
+            path.write_bytes(b"value = 42\n")
+            _git(a.repo, "add", "change.py")
+            try:
+                entered = real(*args, **kwargs)
+                assert _git(checkout, "show", ":change.py") == "value = 2"
+                assert (checkout / "change.py").read_bytes() == candidate
+                return entered
+            finally:
+                path.write_bytes(candidate)
+                _git(a.repo, "add", "change.py")
+        monkeypatch.setattr(git_review_cycle, "_receptive_wave", interleave)
     _read_mail(a)
     again = {}
     rejoin = _commit(a, again)
@@ -1515,6 +1713,9 @@ def test_an_exact_reissue_while_the_left_wave_runs_waits_receptively_and_collect
     a.reviewer.release()
     _join(rejoin)
     assert again["result"].startswith("Review outcome returned before commit."), again["result"]
+    assert json.loads(again["result"].split("\n", 1)[1])["review_reference"]["review_record_id"] == old.review_record_id
+    [row] = [row for row in load_state(a.data).attempts if row.paid]
+    assert row.pre_review_fingerprint == old.pre_review_fingerprint and row.review_retry_key == old.review_retry_key
     assert sorted(a.reviewer.rounds) == ["m1", "m2"] and _commit_count(a) == 1
 
 

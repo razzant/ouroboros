@@ -30,7 +30,7 @@ from ouroboros.tool_call_log import (
     batch_member_not_started, batch_member_text, start_log_field, worker_phrase, worker_position,
 )
 from ouroboros.tool_capabilities import (
-    FOREGROUND_MUTATIVE_TOOLS, call_segments, legacy_pool_response,
+    FOREGROUND_MUTATIVE_TOOLS, call_segments, legacy_pool_response, load_tool_call_arguments,
     REVIEWED_MUTATIVE_TOOLS,
     STATEFUL_BROWSER_TOOLS,
     requested_result_view, routing_action_for_tool, completion_control_call, substantive_tool_calls,
@@ -38,7 +38,7 @@ from ouroboros.tool_capabilities import (
 from ouroboros.tool_policy import call_label, miss_form, miss_label
 from ouroboros.tool_result_delivery import (
     FitCandidate, delivery_notes, prepare_producer_sources, project_tool_result_batch, reader_text, render_result_view,
-    split_allowance, typed_result_facts, with_delivery_note, with_producer_source,
+    source_reader, split_allowance, typed_result_facts, with_delivery_note, with_producer_source,
 )
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, make_tool_result_record
 from ouroboros.tools.registry import ToolRegistry
@@ -254,11 +254,7 @@ def _tc_args(tc: Dict[str, Any]) -> Dict[str, Any]:
     """Best-effort parse of a tool call's JSON arguments (for timeout resolution)."""
     try:
         raw = (tc.get("function") or {}).get("arguments")
-        if isinstance(raw, dict):
-            return raw
-        if isinstance(raw, str) and raw.strip():
-            parsed = json.loads(raw)
-            return parsed if isinstance(parsed, dict) else {}
+        return raw if isinstance(raw, dict) else load_tool_call_arguments(raw)
     except (ValueError, TypeError, AttributeError, RecursionError):
         pass
     return {}
@@ -389,7 +385,7 @@ def _deliver_tool_results(
     rows, receipt = project_tool_result_batch(
         results, messages, list(tool_schemas or []),
         drive_root=pathlib.Path(ctx.drive_root), task_id=task_id_for_artifacts(ctx),
-        fit_candidate=complete_fit, policy="measured_frame",
+        fit_candidate=complete_fit, policy="measured_frame", reader_available=source_reader(ctx),
     )
     if receipt.get("status") != "complete":
         llm_trace.setdefault("tool_result_delivery", []).append({
@@ -602,12 +598,12 @@ def _execute_single_tool(
                   **start_log_field(invocation), **({"via": tc["via"]} if tc.get("via") else {})}
     from ouroboros.tools.tool_discovery import with_gateway_schema
     try:
-        args = json.loads(tc["function"]["arguments"] or "{}")
-    except (json.JSONDecodeError, ValueError, RecursionError) as e:
+        args = load_tool_call_arguments(tc["function"].get("arguments"))
+    except (TypeError, ValueError, RecursionError) as e:
         tool_result = with_gateway_schema(tools, fn_name, ToolResult(
             status="error", code="TOOL_ARG_ERROR",
             text=f"⚠️ TOOL_ARG_ERROR: Could not parse arguments for {miss_label(fn_name)}: {e}"
-            + miss_form(fn_name, "\n")), via=tc.get("via"))
+            + miss_form(fn_name, "\n")), via=tc.get("via"), argument_error=e)
         result = tool_result.text
         result_meta = _typed_result_metadata(fn_name, result, True, tool_result)
         trace_ref = {}
@@ -651,7 +647,7 @@ def _execute_single_tool(
             "tool_result": tool_result,
         }
 
-    args_for_log = sanitize_tool_args_for_log(fn_name, args if isinstance(args, dict) else {})
+    args_for_log = sanitize_tool_args_for_log(fn_name, args)
 
     # Drop any stale thread-local facts before dispatch so a path that runs no process of its own
     # cannot inherit a previous call's measurements.
@@ -869,9 +865,8 @@ def _make_timeout_result(
     args_for_log, hint = {}, ""
     raw_args: Dict[str, Any] = {}
     try:
-        args = json.loads(tc["function"]["arguments"] or "{}")
+        raw_args = load_tool_call_arguments(tc["function"].get("arguments"))
         hint = late_hint(getattr(tools, "_ctx", None), invocation)  # only for arguments dispatch can parse too
-        raw_args = args if isinstance(args, dict) else {}
         args_for_log = sanitize_tool_args_for_log(fn_name, raw_args)
     except Exception:
         pass
@@ -1011,7 +1006,7 @@ def _execute_with_timeout(
     view = issued[tool_call_id] if tool_call_id in issued else getattr(tool_ctx, "_last_context_observation", None)
     invocation["chronicle_lead_rule"] = (view or {}).get("chronicle_lead_rule")
     try:
-        arguments = json.loads(tc.get("function", {}).get("arguments") or "{}")
+        arguments = load_tool_call_arguments(tc.get("function", {}).get("arguments"))
     except (ValueError, TypeError, RecursionError):
         arguments = {"raw_arguments": tc.get("function", {}).get("arguments")}
     persist_dispatch_source(_tool_task_metadata(tools), drive_logs, task_id, invocation, fn_name, arguments)

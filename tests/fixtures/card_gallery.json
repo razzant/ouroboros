@@ -306,6 +306,17 @@
               },
               {
                 "group": "more",
+                "id": "aimlapi-key",
+                "inputType": "password",
+                "label": "AI/ML API Key",
+                "note": "AI/ML API chooses the provider for each request. This connection does not request zero data retention.",
+                "placeholder": "...",
+                "settingKey": "AIMLAPI_API_KEY",
+                "settingsInputId": "s-aimlapi-key",
+                "stateKey": "aimlapiKey"
+              },
+              {
+                "group": "more",
                 "id": "zai-key",
                 "inputType": "password",
                 "label": "Z.ai API Key (GLM)",
@@ -372,6 +383,11 @@
               }
             ],
             "providerProfiles": {
+              "aimlapi": {
+                "label": "AI/ML API",
+                "modelCopy": "AI/ML API-only setup detected. These defaults use anthropic/claude-sonnet-5.5 for main work and google/gemini-3.8-flash for the light lane.",
+                "providerCopy": "AI/ML API is present, so the next step prefills model ids from its catalog."
+              },
               "anthropic": {
                 "label": "Anthropic",
                 "modelCopy": "Anthropic-only setup detected. These defaults are explicit and official.",
@@ -841,6 +857,17 @@
               },
               {
                 "group": "more",
+                "id": "aimlapi-key",
+                "inputType": "password",
+                "label": "AI/ML API Key",
+                "note": "AI/ML API chooses the provider for each request. This connection does not request zero data retention.",
+                "placeholder": "...",
+                "settingKey": "AIMLAPI_API_KEY",
+                "settingsInputId": "s-aimlapi-key",
+                "stateKey": "aimlapiKey"
+              },
+              {
+                "group": "more",
                 "id": "zai-key",
                 "inputType": "password",
                 "label": "Z.ai API Key (GLM)",
@@ -907,6 +934,11 @@
               }
             ],
             "providerProfiles": {
+              "aimlapi": {
+                "label": "AI/ML API",
+                "modelCopy": "AI/ML API-only setup detected. These defaults use anthropic/claude-sonnet-5.5 for main work and google/gemini-3.8-flash for the light lane.",
+                "providerCopy": "AI/ML API is present, so the next step prefills model ids from its catalog."
+              },
               "anthropic": {
                 "label": "Anthropic",
                 "modelCopy": "Anthropic-only setup detected. These defaults are explicit and official.",
@@ -1667,6 +1699,17 @@
               },
               {
                 "group": "more",
+                "id": "aimlapi-key",
+                "inputType": "password",
+                "label": "AI/ML API Key",
+                "note": "AI/ML API chooses the provider for each request. This connection does not request zero data retention.",
+                "placeholder": "...",
+                "settingKey": "AIMLAPI_API_KEY",
+                "settingsInputId": "s-aimlapi-key",
+                "stateKey": "aimlapiKey"
+              },
+              {
+                "group": "more",
                 "id": "zai-key",
                 "inputType": "password",
                 "label": "Z.ai API Key (GLM)",
@@ -1735,6 +1778,7 @@
           },
           "deployment": null,
           "initialState": {
+            "aimlapiKey": "",
             "anthropicKey": "",
             "automaticModels": [
               "mainModel",
@@ -1778,6 +1822,7 @@
             "openrouterKey": "",
             "perTaskCostUsd": 50.0,
             "providerProfile": "openrouter",
+            "role_tiers_if_unchanged": "7a8ffe3f52c4d642c6894f97",
             "runtimeMode": "advanced",
             "safetyModel": "",
             "skillsRepoPath": "",
@@ -1998,6 +2043,17 @@
               },
               {
                 "group": "more",
+                "id": "aimlapi-key",
+                "inputType": "password",
+                "label": "AI/ML API Key",
+                "note": "AI/ML API chooses the provider for each request. This connection does not request zero data retention.",
+                "placeholder": "...",
+                "settingKey": "AIMLAPI_API_KEY",
+                "settingsInputId": "s-aimlapi-key",
+                "stateKey": "aimlapiKey"
+              },
+              {
+                "group": "more",
                 "id": "zai-key",
                 "inputType": "password",
                 "label": "Z.ai API Key (GLM)",
@@ -2066,6 +2122,7 @@
           },
           "deployment": null,
           "initialState": {
+            "aimlapiKey": "",
             "anthropicKey": "",
             "automaticModels": [
               "mainModel",
@@ -2109,6 +2166,7 @@
             "openrouterKey": "",
             "perTaskCostUsd": 50.0,
             "providerProfile": "openai-compatible",
+            "role_tiers_if_unchanged": "7a8ffe3f52c4d642c6894f97",
             "runtimeMode": "advanced",
             "safetyModel": "",
             "skillsRepoPath": "",

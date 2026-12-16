@@ -815,10 +815,7 @@ def test_a_file_dropped_on_the_bar_while_a_project_leaves_goes_to_the_room_shown
     try:
         page.goto(shell_ui["url"])
         page.wait_for_selector("#chat-messages .chat-message-reply")
-        page.evaluate("() => document.documentElement.style.setProperty('--project-panel-width', '900px')")
-        page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))", PROJECT)
-        page.wait_for_selector("#project-panel.open .chat-message-reply")
-        page.wait_for_timeout(600)
+        _dock_project(page, "900px")
         facts["drop"] = page.evaluate(EXIT_DROP, ["#project-panel-close", OTHER_PROJECT if follow else None])
     finally:
         record(f"room-bar-exit-drop-{'project' if follow else 'main'}-{shell_ui['engine']}", facts)
@@ -838,10 +835,10 @@ def test_a_file_dropped_on_the_bar_while_a_project_leaves_goes_to_the_room_shown
 # the point as a desktop's drag reaches it, then let go (or, with "leave", taken out of the window). While it is held and
 # after: the rooms whose field is lit and what the field says, which room the root names, how much of itself each part
 # shows (its own opacity times every box it lies in: 1 is untouched), the field's colour beside the soft crimson, the
-# ring round the composer, the Project's scrim, where the words stand against the field, the draft's visible box, a
-# staged reply and Send, the composer's own box and where the feed is scrolled to, whether the words are said small and
-# stand whole in their box, and, with `name`, where those words of theirs are drawn (the room's name: an ellipsis or a
-# clamp leaves them outside the words' box).
+# ring round the composer, the Project's scrim, where the words stand against the field, the draft's visible box and its
+# column, a staged reply, Send and the top of what the controls draw, the composer's own box and where the feed is
+# scrolled to, whether the words are said small and stand whole in their box, and, with `name`, where those words of
+# theirs are drawn (the room's name: an ellipsis or a clamp leaves them outside the words' box).
 WINDOW_DRAG = """async ([x, y, how, name]) => {
     const at = document.elementFromPoint(x, y), transfer = new DataTransfer();
     if (how === 'words') transfer.setData('text/plain', 'notes');
@@ -866,15 +863,19 @@ WINDOW_DRAG = """async ([x, y, how, name]) => {
         const room = lit[0] || rooms().find((r) => r.getClientRects().length && !r.closest('[inert]'));
         const field = room?.querySelector('.chat-field'), input = room?.querySelector('textarea'), hint = lit[0]?.querySelector('.chat-drop-hint');
         const words = input && getComputedStyle(input), quote = room?.querySelector('.chat-quote--composer');
+        const background = field && getComputedStyle(field).backgroundColor;
         return { lit: lit.map((r) => r.id), receives: document.documentElement.dataset.fileDrop || null,
             words: hint && getComputedStyle(hint).visibility === 'visible' ? hint.textContent : '', hint: hint ? box(hint) : null,
             named: hint ? drawn(hint, name) : null,
             fit: hint ? { small: hint.hasAttribute('data-wraps'), whole: hint.scrollWidth <= hint.clientWidth && hint.scrollHeight <= hint.clientHeight } : null,
-            field: field ? { shows: shows(field), lit: getComputedStyle(field).backgroundColor === soft, ...box(field) } : null,
+            field: field ? { shows: shows(field), lit: background === soft, background, soft, ...box(field) } : null,
             draft: input ? { value: input.value, shows: shows(input), scrolled: input.scrollTop,
                 top: input.getBoundingClientRect().top + (input.scrollTop ? 0 : parseFloat(words.paddingTop)),
                 line: input.getBoundingClientRect().top + parseFloat(words.paddingTop) + parseFloat(words.lineHeight) / 2 } : null,
             quote: quote ? quote.getBoundingClientRect().bottom : null,
+            column: room ? box(room.querySelector('.chat-text-box')) : null,
+            controls: room ? Math.min(...[...room.querySelectorAll('.chat-text-row :is(.chat-send-group, svg, .voice-status)')]
+                .filter((el) => !el.closest('.chat-text-box') && el.getClientRects().length).map((el) => el.getBoundingClientRect().top)) : null,
             send: room ? room.querySelector('.chat-send-group').getBoundingClientRect().left : null,
             sendEnd: room ? room.querySelector('.chat-send-group').getBoundingClientRect().right : null,
             composer: room ? room.querySelector('#chat-input-area, .chat-input-area').getBoundingClientRect().height : null,
@@ -885,9 +886,16 @@ WINDOW_DRAG = """async ([x, y, how, name]) => {
             scrim: getComputedStyle(document.querySelector('#project-panel-backdrop')).opacity }; };
     // The fade and the field's colour have run: 400 ms on a machine that draws on time. A slow one draws them late, so
     // the transitions themselves are waited for (a few seconds at most), and the picture is of where they end.
-    const settled = async () => { await new Promise((resolve) => setTimeout(resolve, 400));
-        for (const until = performance.now() + 5000; performance.now() < until && document.getAnimations().some(
-            (motion) => motion instanceof CSSTransition && motion.playState !== 'finished');) await new Promise(requestAnimationFrame); };
+    const settled = async () => {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        for (const until = performance.now() + 5000; performance.now() < until;) {
+            // A delayed frame can still show the old fill before WebKit lists the transitions.
+            await new Promise(requestAnimationFrame);
+            const field = document.querySelector('.drag-active .chat-field');
+            if (field && getComputedStyle(field).backgroundColor !== soft) continue;
+            if (!document.getAnimations().some(m => m instanceof CSSTransition && m.playState !== 'finished')) break;
+        }
+    };
     const taken = [fire('dragenter'), fire('dragover')];
     await settled();
     const held = picture();
@@ -994,7 +1002,8 @@ def test_with_two_rooms_on_screen_the_file_goes_to_the_room_under_the_pointer(sh
         held = seen["held"]
         assert all(seen["taken"]) and held["lit"] == [room] and held["receives"] == receives, (seen["at"], seen)
         assert held["words"] == f"Drop files to attach to {name}", ("with two rooms the words say no anywhere", seen)
-        assert held["field"]["lit"] and held["field"]["shows"] == 1, ("the receiving field lies in no softened box", seen)
+        assert held["field"]["lit"] and held["field"]["shows"] == 1, (
+            "the receiving field lights without dimming", seen["at"], held["field"], seen)
         assert seen["after"]["lit"] == [] and seen["after"]["scrim"] == "1", ("the end of the drag returns everything", seen)
     assert strip["held"]["scrim"] == "0" and panel["held"]["scrim"] == "1", ("the scrim lifts only while Main receives", facts)
     assert sidebar["staged"] == {"page-chat": 1, project: 1}, ("each drop is staged in the room that was lit", facts)
@@ -1046,17 +1055,17 @@ GERMAN_DICTIONARY = {"language": "de", "english": False, "entries": {
 SNAPSHOT_SIDEBAR, SNAPSHOT_PANEL = "426px", "559px"  # widths an owner saved: a wide sidebar, a Project wider than Main's strip
 
 
-@pytest.mark.parametrize("scene", ["tablet-draft", "two-rooms-draft", "two-rooms-draft-rtl", "translated"])
+@pytest.mark.parametrize("scene", ["two-rooms-draft", "two-rooms-draft-rtl", "translated"])
 def test_the_field_names_its_room_where_the_sentence_does_not_fit(shell_ui, scene):
     """Where the sentence does not fit what shows of the field, the field says compact words that still name the
-    room, drawn whole: beside a typed draft on a tablet whose owner keeps a wide sidebar (one small line); in Main's
-    strip beside a docked Project, with a draft in Main, in either writing direction (the panel covers the same side
-    of Main's field in both); and in an empty narrow field in a language whose sentence is long. Where the sentence
-    fits (a wide room, the same draft, the same language) the field says the sentence."""
+    room, drawn whole: in Main's strip beside a docked Project, 140 px of its field showing, with a draft in Main, in
+    either writing direction (the panel covers the same side of Main's field in both; the words' line beside a draft
+    runs past the draft's column, above the controls); and in an empty narrow field in a language whose sentence is
+    long. Where the sentence fits (a wide room, the same draft, the same language) the field says the sentence."""
     facts = {"engine": shell_ui["engine"], "scene": scene}
     translated, docked = scene == "translated", scene.startswith("two-rooms-draft")
     says, name = (GERMAN["compact"], GERMAN["name"]) if translated else ("Attach to Main", "Main")
-    sentence = GERMAN["sentence"] if translated else "Drop files to attach to Main" if docked else ANYWHERE + "Main"
+    sentence = GERMAN["sentence"] if translated else "Drop files to attach to Main"
     narrow = dict(width=1230, height=838, sidebar=SNAPSHOT_SIDEBAR) if docked else dict(width=820, height=1180, touch=True,
                                                                                     sidebar=SNAPSHOT_SIDEBAR)
     pages = []
@@ -1070,24 +1079,46 @@ def test_the_field_names_its_room_where_the_sentence_does_not_fit(shell_ui, scen
                 page.fill("#chat-input", "A draft")
             place = "#chat-messages"
             if docked:
+                # In RTL the content track ends before the window's right edge.
+                left, right = page.evaluate("""() => [
+                    document.querySelector('#page-chat .chat-field').getBoundingClientRect().left,
+                    document.querySelector('#content').getBoundingClientRect().right]""")
+                if room == "narrow":
+                    panel = f"{right - left - 140}px"
                 _dock_project(page, panel)
                 strip = page.evaluate(STRIP)
                 place, facts[f"{room}-edge"] = strip["at"], strip["edge"]
-            facts[room] = _window_drag(page, place, "leave", name)
+                facts[f"{room}-field-left"] = left
+            text = (says if room == "narrow" else sentence) if docked else name
+            facts[room] = _window_drag(page, place, "leave", text)
     finally:
         record(f"window-drop-names-room-{scene}-{shell_ui['engine']}", facts)
         for page in pages:
             page.close()
     narrow, wide = facts["narrow"]["held"], facts["wide"]["held"]
     assert narrow["lit"] == ["page-chat"] and wide["lit"] == ["page-chat"], ("the case: Main receives", facts)
+    if docked:
+        for key, held in (("narrow", narrow), ("wide", wide)):
+            edge, left = facts[f"{key}-edge"], facts[f"{key}-field-left"]
+            assert left < edge < held["field"]["right"] and left == pytest.approx(held["field"]["left"], abs=0.5), (
+                "the Project covers the right of Main's field", facts)
+            drag = facts[key]
+            assert drag["at"] == "project-panel-backdrop" and all(drag["taken"]) and held["receives"] == "main", (
+                "the drag hits Main's strip and Main receives", facts)
+        assert facts["narrow-edge"] - facts["narrow-field-left"] == pytest.approx(140, abs=0.5), (
+            "the case: exactly 140 px of Main's field shows", facts)
     assert wide["words"] == sentence and wide["fit"]["whole"] and _names(wide, facts.get("wide-edge")), (
         "where the sentence fits, the field says it", facts)
     assert narrow["hint"]["right"] - narrow["hint"]["left"] < wide["hint"]["right"] - wide["hint"]["left"], (
         "the case: less of the field shows", facts)
     assert narrow["words"] == says and narrow["fit"]["whole"], ("compact words where the sentence does not fit", facts)
     assert _names(narrow, facts.get("narrow-edge")), ("the room's name is drawn whole in what shows of the field", facts)
-    assert narrow["hint"]["right"] <= narrow["send"] + 0.5 or narrow["hint"]["left"] >= narrow["sendEnd"] - 0.5, (
-        "the words keep clear of Send, on whichever side it stands", facts)
+    if docked:
+        assert narrow["hint"]["left"] < narrow["column"]["left"] - 0.5 and narrow["hint"]["bottom"] <= narrow["controls"] + 0.5, (
+            "beside a draft the words' line runs past the draft's column, above the controls", facts)
+    else:
+        assert narrow["hint"]["right"] <= narrow["send"] + 0.5 or narrow["hint"]["left"] >= narrow["sendEnd"] - 0.5, (
+            "in an empty field the words keep clear of Send, on whichever side it stands", facts)
 
 
 def test_a_main_whose_field_cannot_show_its_words_gives_the_file_to_the_docked_project(shell_ui):
@@ -1216,6 +1247,113 @@ def test_a_typed_draft_stays_whole_under_the_words_of_a_file_drag(shell_ui):
     reply = facts["reply"]["held"]
     assert reply["quote"] and facts["line"]["held"]["quote"] is None, ("the case: a staged reply", facts)
     assert reply["hint"]["top"] >= reply["quote"] - 0.5, ("with a staged reply the words are below its quote", reply)
+
+
+# The dictation control as voice_controls.js draws it in a room's slot, by its classes, with an icon's box (these rooms
+# choose no engine, so the module leaves the slot empty): the mic and its engine chevron, or "Transcribing…" and Cancel.
+VOICE_FACE = """([room, face]) => { const slot = document.querySelector(`${room} .chat-voice-slot`);
+    const icon = '<svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="6"></circle></svg>';
+    const button = (kind, label) => `<button type="button" class="voice-btn ${kind}" aria-label="${label}">${icon}</button>`;
+    slot.hidden = false;
+    slot.dataset.voiceState = face;
+    slot.innerHTML = face === 'idle' ? button('voice-mic ui-hit-area', 'Dictate') + button('voice-chevron', 'Dictation engine')
+        : '<span class="voice-status" role="status">Transcribing…</span>' + button('voice-cancel', 'Cancel dictation'); }"""
+
+
+@pytest.mark.parametrize("scene", ["project-mic", "main-transcribing", "main-transcribing-rtl", "main-zoomed"])
+def test_beside_a_draft_the_words_line_runs_the_fields_inner_width(shell_ui, scene):
+    """Beside a typed draft the words of a file drag have a line of their own across the field's whole inner width,
+    above "+" and the controls at its end, so the draft's column does not decide how much of them shows (#5035): a
+    Project docked in a 760 px window beside the 426 px sidebar an owner saved, the dictation mic in its field, and Main
+    on a tablet beside that sidebar while its field says "Transcribing…", in either writing direction and at 150 % (the
+    same room in a window that much wider). The words name the room and are read whole, inside the field, above the
+    controls and the draft."""
+    facts = {"engine": shell_ui["engine"], "scene": scene}
+    project, zoomed = scene == "project-mic", scene == "main-zoomed"
+    window = dict(width=760, height=838) if project else dict(width=1230, height=1180) if zoomed else dict(
+        width=820, height=1180, touch=True)
+    page = _desk(shell_ui, sidebar=SNAPSHOT_SIDEBAR, projects=[PROJECT] if project else (), **window)
+    room = "page-chat"
+    try:
+        if scene.endswith("-rtl"):
+            page.evaluate("() => { document.documentElement.dir = 'rtl'; }")
+        if zoomed:
+            page.evaluate("() => { document.documentElement.style.zoom = '1.5'; }")
+        if project:
+            room = _dock_project(page, SNAPSHOT_PANEL)
+        page.fill(f"#{room} textarea", "A draft")
+        page.evaluate(VOICE_FACE, [f"#{room}", "idle" if project else "transcribing"])
+        place = "#project-panel .chat-messages" if project else "#chat-messages"
+        facts["drag"] = _window_drag(page, place, "leave", "this project" if project else "Main")
+    finally:
+        record(f"window-drop-inner-width-{scene}-{shell_ui['engine']}", facts)
+        page.close()
+    held = facts["drag"]["held"]
+    said = [ANYWHERE + "this project", "Drop files to attach to this project", "Attach to this project"] if project else [
+        ANYWHERE + "Main"]
+    assert held["lit"] == [room] and held["words"] in said and held["fit"]["whole"], ("the room's words, whole", facts)
+    # A Range's box under CSS zoom is not compared: the words standing whole in their box say the name is drawn.
+    assert zoomed or _names(held), ("the room's name is drawn whole", facts)
+    hint, column = held["hint"], held["column"]
+    assert hint["left"] < column["left"] - 0.5 and hint["right"] > column["right"] + 0.5, (
+        "the line runs past the draft's column on both sides: over \"+\" and the controls", facts)
+    assert held["field"]["left"] <= hint["left"] and hint["right"] <= held["field"]["right"], ("inside the field", facts)
+    assert hint["bottom"] <= held["controls"] + 0.5 and hint["bottom"] <= held["draft"]["top"] + 0.5, (
+        "above what the controls draw and above the draft", facts)
+
+
+@pytest.mark.parametrize("direction", ["ltr", "rtl"])
+def test_an_empty_field_whose_column_holds_no_words_says_them_across_its_row(shell_ui, direction):
+    """A Project docked in a 760 px window beside the 426 px sidebar an owner saved, its field empty while it says
+    "Transcribing…" with Cancel (a dictation still running): the placeholder's column is too narrow for even the compact
+    words, so a file held over the Project gives them the small line a typed draft gives them, across the text row above
+    "+" and the controls (#5035), in either writing direction. The words name the room and are read whole inside the
+    field; the composer's box and the transcript keep their places; let go, the file is staged in the Project alone."""
+    page = _desk(shell_ui, width=760, height=838, sidebar=SNAPSHOT_SIDEBAR, projects=[PROJECT])
+    facts = {"engine": shell_ui["engine"], "direction": direction}
+    try:
+        if direction == "rtl":
+            page.evaluate("() => { document.documentElement.dir = 'rtl'; }")
+        room = facts["room"] = _dock_project(page, SNAPSHOT_PANEL)
+        layout = """room => { const pane = document.getElementById(room);
+            const area = pane.querySelector('.chat-input-area'), input = pane.querySelector('textarea');
+            const box = input.getBoundingClientRect();
+            return { composer: area.getBoundingClientRect().height, scrolled: pane.querySelector('.chat-messages').scrollTop,
+                input: {width: box.width, height: box.height, sizing: input.dataset.sizing},
+                reserve: pane.style.getPropertyValue('--chat-composer-height'),
+                voice: pane.querySelector('.chat-voice-slot').dataset.voiceState,
+                receives: document.documentElement.dataset.fileDrop || null }; }"""
+        facts["before_voice"] = page.evaluate(layout, room)
+        page.evaluate(VOICE_FACE, [f"#{room}", "transcribing"])
+        facts["after_voice_dom"] = page.evaluate(layout, room)
+        # Let the width observer, textarea sizing and feed reflow run before the no-drag snapshot.
+        page.evaluate("""async () => {
+            for (let frame = 0; frame < 4; frame++) await new Promise(requestAnimationFrame); }""")
+        page.wait_for_function("""room => { const pane = document.getElementById(room);
+            return pane.style.getPropertyValue('--chat-composer-height') ===
+                `${pane.querySelector('.chat-input-area').offsetHeight}px`; }""", arg=room)
+        facts["rest"] = page.evaluate(layout, room)
+        facts["held"] = _window_drag(page, "#project-panel .chat-messages", "leave", "this project")
+        facts["drop"] = _window_drag(page, "#project-panel .chat-messages", "drop", "this project")
+    finally:
+        record(f"window-drop-empty-row-{direction}-{shell_ui['engine']}", facts)
+        page.close()
+    seen, rest = facts["held"], facts["rest"]
+    assert rest["voice"] == "transcribing" and rest["receives"] is None, ("the no-drag control", facts)
+    held = seen["held"]
+    assert all(seen["taken"]) and held["lit"] == [room] and held["receives"] == "project", ("the Project receives", facts)
+    assert held["draft"]["value"] == "", ("the case: an empty field", facts)
+    said = [ANYWHERE + "this project", "Drop files to attach to this project", "Attach to this project"]
+    assert held["words"] in said and held["fit"]["whole"] and _names(held), ("the room's words, whole", facts)
+    hint, column = held["hint"], held["column"]
+    assert hint["left"] < column["left"] - 0.5 and hint["right"] > column["right"] + 0.5, (
+        "the placeholder's column holds none of them: they run across the text row, over \"+\" and the controls", facts)
+    assert held["field"]["left"] <= hint["left"] and hint["right"] <= held["field"]["right"], ("inside the field", facts)
+    assert hint["bottom"] <= held["controls"] + 0.5, ("above what the controls draw", facts)
+    assert held["composer"] == rest["composer"] and held["scrolled"] == rest["scrolled"], (
+        "the composer's box and the transcript keep their places", facts)
+    assert facts["drop"]["held"]["lit"] == [room] and facts["drop"]["staged"] == {"page-chat": 0, room: 1}, (
+        "let go, the file is the Project's alone", facts)
 
 
 def test_a_real_file_drag_ends_at_a_frame_and_at_the_windows_edge(chromium_ui, tmp_path):
@@ -1356,16 +1494,22 @@ def test_a_rooms_open_sheets_soften_with_the_rest_and_the_room_still_takes_the_f
     is at full strength."""
     page = _desk(shell_ui)
     facts = {"engine": shell_ui["engine"]}
-    held = """async ([x, y, sheet]) => { const at = document.elementFromPoint(x, y), transfer = new DataTransfer();
+    held = """async ([x, y, sheet, softened]) => { const at = document.elementFromPoint(x, y), transfer = new DataTransfer();
         transfer.items.add(new File(['dropped'], 'dropped.txt', { type: 'text/plain' }));
         const fire = (type) => at.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer, clientX: x, clientY: y }));
-        const rest = (%s)(sheet);
+        const read = () => (%s)(sheet), rest = read();
         fire('dragenter'); fire('dragover');
         await new Promise((resolve) => setTimeout(resolve, 400));
-        const during = (%s)(sheet), lit = [...document.querySelectorAll('.drag-active')].map((area) => area.id);
+        // The sheet stays opaque. Its contents can still be fading on a slow frame.
+        let during = read();
+        for (const until = performance.now() + 5000; performance.now() < until && during?.holds.some(v => v !== softened);) {
+            await new Promise(requestAnimationFrame);
+            during = read();
+        }
+        const lit = [...document.querySelectorAll('.drag-active')].map((area) => area.id);
         fire('drop');
         return { rest, during, lit, receives_after: document.documentElement.dataset.fileDrop || null,
-            staged: document.querySelectorAll('#page-chat .attach-badge').length }; }""" % (SHEET, SHEET)
+            staged: document.querySelectorAll('#page-chat .attach-badge').length }; }""" % SHEET
     try:
         sidebar = page.evaluate(MIDDLE, "#primary-sidebar")
         # Open, its fade run.
@@ -1373,12 +1517,12 @@ def test_a_rooms_open_sheets_soften_with_the_rest_and_the_room_still_takes_the_f
         page.click("#chat-model-mode .chat-model-head")
         page.wait_for_function(opened, arg=".ui-popup.model-sheet")
         facts["modal"] = page.evaluate("() => document.querySelectorAll('dialog[open], [aria-modal=\"true\"]').length")
-        facts["model"] = page.evaluate(held, [*sidebar, ".ui-popup.model-sheet"])
+        facts["model"] = page.evaluate(held, [*sidebar, ".ui-popup.model-sheet", SOFTENED])
         page.keyboard.press("Escape")
         page.wait_for_selector(".ui-popup.model-sheet", state="detached")
         page.click("#page-chat #chat-plus")
         page.wait_for_function(opened, arg=".chat-plus-menu")
-        facts["plus"] = page.evaluate(held, [*sidebar, ".chat-plus-menu"])
+        facts["plus"] = page.evaluate(held, [*sidebar, ".chat-plus-menu", SOFTENED])
     finally:
         record(f"window-drop-open-sheets-{shell_ui['engine']}", facts)
         page.close()
@@ -1389,6 +1533,68 @@ def test_a_rooms_open_sheets_soften_with_the_rest_and_the_room_still_takes_the_f
         assert seen["lit"] == ["chat-input-area"], ("the room under its own sheet still takes the file", name, seen)
         assert seen["during"] == {"surface": 1, "holds": [SOFTENED]}, ("what it holds softens, its surface stays whole", name, seen)
         assert seen["receives_after"] is None and seen["staged"] == staged, ("let go, the file is the room's", name, seen)
+
+
+# An open "+" menu while a file is held at a point of the window and then taken out of it: at rest, held, held while
+# words arrive in the draft (dictated or pasted: two more lines) and after, the fields that are lit, Main's words and
+# their box, its field's box, the menu's box and how much of itself it shows.
+PLUS_DRAG = """async ([x, y]) => { const at = document.elementFromPoint(x, y), transfer = new DataTransfer();
+    transfer.items.add(new File(['dropped'], 'dropped.txt', { type: 'text/plain' }));
+    const fire = (type) => at.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer, clientX: x, clientY: y }));
+    const box = (el) => { const b = el?.getBoundingClientRect(); return b ? { left: b.left, top: b.top, bottom: b.bottom, right: b.right } : null; };
+    const settled = async () => { await new Promise((resolve) => setTimeout(resolve, 400));
+        for (const until = performance.now() + 5000; performance.now() < until && document.getAnimations().some(
+            (motion) => motion instanceof CSSTransition && motion.playState !== 'finished');) await new Promise(requestAnimationFrame); };
+    const picture = () => { const hint = document.querySelector('#page-chat .chat-drop-hint');
+        return { lit: [...document.querySelectorAll('.drag-active')].map((area) => area.id),
+            words: getComputedStyle(hint).visibility === 'visible' ? hint.textContent : '', hint: box(hint),
+            field: box(document.querySelector('#page-chat .chat-field')), menu: box(document.querySelector('.chat-plus-menu')),
+            sheet: (%s)('.chat-plus-menu') }; };
+    await settled();
+    const rest = picture();
+    fire('dragenter'); fire('dragover');
+    await settled();
+    const held = picture();
+    const input = document.querySelector('#page-chat textarea');
+    input.value += '\\nwith a second line\\nand a third';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    fire('dragover');
+    await settled();
+    const grown = picture();
+    fire('dragleave');
+    await settled();
+    return { rest, held, grown, after: picture() }; }""" % SHEET
+
+
+@pytest.mark.parametrize("window", [dict(width=820, height=1180, touch=True, sidebar=SNAPSHOT_SIDEBAR),
+                                    dict(width=1230, height=575)], ids=["tablet", "low-desk"])
+def test_an_open_plus_menu_stands_clear_of_the_words_a_file_drag_puts_above_a_draft(shell_ui, window):
+    """With a typed draft and the "+" menu open, a file held over the window lights the field, which rises by the
+    words' line above the draft (#5035). The menu stays open, softened as under any drag, and stands above that line
+    and the risen field, where "+" alone would leave it over them (a tablet beside the 426 px sidebar an owner saved,
+    a low desk window), also as words arriving meanwhile grow the draft under that line (a late dictation, a paste).
+    Taken out of the window, the light leaves and the menu is where "+" put it."""
+    page = _desk(shell_ui, **window)
+    facts = {"engine": shell_ui["engine"], "window": window}
+    try:
+        page.fill("#chat-input", "A draft")
+        page.click("#page-chat #chat-plus")
+        page.wait_for_function("""selector => { const sheet = document.querySelector(selector);
+            return Boolean(sheet) && getComputedStyle(sheet).opacity === '1'; }""", arg=".chat-plus-menu")
+        facts["drag"] = page.evaluate(PLUS_DRAG, page.evaluate(MIDDLE, "#primary-sidebar"))
+    finally:
+        record(f"window-drop-plus-menu-{window['width']}-{shell_ui['engine']}", facts)
+        page.close()
+    rest, held, grown, after = (facts["drag"][key] for key in ("rest", "held", "grown", "after"))
+    assert held["lit"] == ["chat-input-area"] and held["words"], ("the case: Main's field lights and says its words", facts)
+    assert rest["menu"]["bottom"] > held["hint"]["top"], ("the case: where \"+\" put it, the menu would cover the words", facts)
+    assert grown["lit"] == held["lit"] and grown["field"]["top"] < held["field"]["top"] - 0.5, (
+        "the case: the draft grew under the words while the file was held", facts)
+    for seen in (held, grown):
+        assert seen["menu"]["bottom"] <= seen["hint"]["top"] + 0.5 and seen["menu"]["bottom"] <= seen["field"]["top"] + 1, (
+            "held, the menu stands above the words and the risen field (a rounding pixel at most)", seen, facts)
+    assert held["sheet"] == {"surface": 1, "holds": [SOFTENED]}, ("it stays open, softened with the rest of the window", facts)
+    assert after["lit"] == [] and after["menu"] == rest["menu"], ("the drag over, the menu is where \"+\" put it", facts)
 
 
 # Presses that land in Main while a Project leaves it: the room and the control each click reached, and the socket's

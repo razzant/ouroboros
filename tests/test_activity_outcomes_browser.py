@@ -30,6 +30,7 @@ pytestmark = [pytest.mark.ui_browser]
 WEB = Path(__file__).resolve().parents[1] / "web"
 HTML = """<!doctype html><html lang="en" class="ouro-ui"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="/theme.js"></script>
 <link rel="stylesheet" href="/ui.css"><link rel="stylesheet" href="/style.css">
 <link rel="stylesheet" href="/model_wait.css"></head><body>
 <div class="dashboard-shell"><div class="dashboard-panels">
@@ -62,18 +63,321 @@ def _seed(root, monkeypatch):
         _store_task_result(env, task, text, usage, {"tool_calls": [], "reasoning_notes": []}, review_evidence={})
         workers.RUNNING[task_id] = {"task": task, "started_at": time.time() - 42, "attempt": 1}
     # A warm model sleep is a physical queue fact: the work projection must keep it beside the answer.
+    now = time.time()
+    workers.RUNNING["sleep-root"].update(started_at=now - 8 * 3600, sleep_parked_at=now - (8 * 3600 - 20 * 60))
     workers.RUNNING["sleep-root"]["owner_wait"] = {
         "state": "waiting", "reason": "sleep", "sleep": {"mode": "warm"}, "task_attempt": 1}
     child = {"id": "child-1", "type": "task", "chat_id": 1, "root_task_id": "failed-root",
              "parent_task_id": "failed-root", "delegation_role": "subagent", "title": "Collect figures"}
     write_task_result(root, "child-1", "running", root_task_id="failed-root", parent_task_id="failed-root",
                       delegation_role="subagent")
-    workers.RUNNING["child-1"] = {"task": child, "started_at": time.time() - 30, "attempt": 1}
+    # A resumed helper: 4 minutes since this clock's origin, the earlier runs' time carried into its execution clock.
+    workers.RUNNING["child-1"] = {"task": {**child, "_execution_consumed_sec": 2 * 3600 - 240},
+                                  "started_at": now - 240, "attempt": 1}
     write_task_result(root, "paused-root", "scheduled", root_task_id="paused-root", chat_id=1)
     workers.PENDING.append({"id": "paused-root", "type": "task", "chat_id": 1, "root_task_id": "paused-root",
                             "title": "Budget-paused draft", "_budget_pause": {"reason": "budget"}})
     assert queue.persist_queue_snapshot("activity outcome fixture")
     return queue, workers
+
+
+def _check_activity_reflow(browser, engine, url, evidence, set_clock, carried, api, posts):
+    """Press real controls while the last queue response changes the layout. All POSTs end at the test route."""
+    from playwright.sync_api import expect
+
+    stop = '[data-act="task-control"][data-id="child-1"]'
+    hurry = '.task-control-menu [data-task-control="hurry"]'
+    errors, details = [], []
+
+    def route_api(route):
+        if route.request.url.endswith('/api/tasks/child-1'):
+            details.append(route.request.url)
+        api(route)
+
+    def open_page(width, touch):
+        set_clock(0)
+        page = browser.new_page(viewport={"width": width, "height": 1600}, color_scheme="dark",
+                                has_touch=touch, is_mobile=touch)
+        page.on("pageerror", lambda exc: errors.append(str(exc)))
+        page.route("**/api/**", route_api)
+        page.goto(f"{url}?theme=dark")
+        page.wait_for_function("window.ready === true")
+        return page, page.locator(stop), page.locator("body > .task-control-menu")
+
+    def frames():
+        page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+
+    def box(locator):
+        return locator.bounding_box()
+
+    def point(locator, y_offset=None):
+        b = box(locator)
+        return b["x"] + b["width"] / 2, b["y"] + (b["height"] / 2 if y_offset is None else y_offset)
+
+    def beside(step):
+        expect(menu).to_be_visible()
+        t, m = box(trigger), box(menu)
+        assert 3 <= m["y"] - t["y"] - t["height"] <= 5, (engine, step, t, m)
+
+    def repaint(consumed=None, *, failed=False, before_queue_reply=None):
+        # Hold the queue *after* the sibling sections have painted: no later redraw may hide a stale position.
+        held = []
+        page.route("**/api/tasks?queue_only=1", lambda route: held.append(route), times=1)
+        if consumed is not None:
+            set_clock(consumed)
+        was = box(trigger)["y"]
+        page.evaluate("() => { window.pending = window.activity.refresh(); }")
+        page.wait_for_function("""() => [...document.querySelectorAll('[data-activity-section][aria-busy]')]
+            .map(section => section.dataset.activitySection).join() === 'queue'""")
+        frames()
+        assert len(held) == 1
+        if before_queue_reply:
+            before_queue_reply()
+        if failed:
+            held.pop().fulfill(status=503, json={"error": "offline"})
+        else:
+            api(held.pop())
+        page.evaluate("window.pending")
+        if not before_queue_reply:
+            frames()
+        moved = box(trigger)["y"] - was
+        if consumed is not None:
+            assert abs(moved) > 2, (engine, consumed, moved)
+        return moved
+
+    fit_js = """() => {
+        const menus = [...document.querySelectorAll('.task-control-menu')], menu = menus[0];
+        const trigger = document.querySelector('[data-act="task-control"][data-id="child-1"]');
+        const sub = trigger.closest('.activity-row').querySelector(':scope > .activity-sub');
+        const [m, t, w] = [menu, trigger, sub].map((el) => el.getBoundingClientRect());
+        const focus = document.activeElement;
+        const items = [...menu.querySelectorAll('.task-control-item')].map((item) => {
+            const r = item.getBoundingClientRect();
+            return item.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+        });
+        return {same: menus.length === 1 && menu.__menu === true && trigger.__anchor === true
+                    && trigger.getAttribute('aria-expanded') === 'true',
+                focus: focus.__focus === true && menu.contains(focus) && focus.dataset.taskControl === 'hurry',
+                // just below Stop…: MENU_GAP 4 with its top rounded to a whole pixel
+                gap: m.top - t.bottom >= 3 && m.top - t.bottom <= 5, items: items.every(Boolean),
+                inside: m.left >= 7.5 && m.right <= innerWidth - 7.5 && m.bottom <= innerHeight - 7.5,
+                place: t.left >= w.right - 0.5 && t.top < w.bottom ? 'beside'
+                    : t.top >= w.bottom - 0.5 ? 'stacked' : 'other',
+                top: t.top, rawGap: m.top - t.bottom};
+    }"""
+
+    # Exercise both sides of the row breakpoint. Same trigger, menu, focused item and hit targets throughout.
+    for width, place in ((390, "beside"), (360, "stacked")):
+        page, trigger, menu = open_page(width, True)
+        trigger.tap()
+        beside("opened")
+        labels = menu.locator("[data-task-control]").all_text_contents()
+        page.locator(hurry).focus()
+        page.evaluate("() => { document.activeElement.__focus = true;"
+                      " document.querySelector('body > .task-control-menu').__menu = true; }")
+        trigger.evaluate("el => { el.__anchor = true; }")
+        before = box(trigger)["y"]
+        for step in (None, carried, 0):
+            if step is not None:
+                repaint(step)
+            fit = page.evaluate(fit_js)
+            top, gap = fit.pop("top"), fit.pop("rawGap")
+            assert fit == {"same": True, "focus": True, "gap": True, "items": True,
+                           "inside": True, "place": place}, (engine, width, step, gap, fit)
+            assert menu.locator("[data-task-control]").all_text_contents() == labels
+            assert top > before + 1 if step else abs(top - before) < 0.5
+        page.screenshot(path=str(evidence / f"activity-menu-refit-{engine}-{width}.png"))
+        assert not posts and not errors, (posts, errors)
+        page.close()
+
+    def assert_hurry(release):
+        assert not posts, posts  # nothing sent until release
+        with page.expect_response(lambda response: response.url.endswith("/api/tasks?queue_only=1")):
+            release()
+        expect(menu).to_have_count(0)
+        expect(page.locator('[data-activity-section="queue"]')).not_to_have_attribute("aria-busy", "true")
+        assert [post["path"] for post in posts] == ["tasks/child-1/hurry"], posts
+        posts.clear()
+
+    page, trigger, menu = open_page(390, False)
+    trigger.click()
+    beside("opened")
+    page.mouse.move(*point(page.locator(hurry)))
+    page.mouse.down(button="right")
+    repaint(carried)
+    beside("right button does not pin the menu")
+    page.mouse.up(button="right")
+    for drag, consumed in ((True, 0), (False, carried)):
+        held = box(menu)
+        page.mouse.move(*point(page.locator(hurry)))
+        page.mouse.down()
+        page.evaluate("() => document.dispatchEvent(new PointerEvent('pointerup', {pointerId: 9999, isPrimary: true}))")
+        repaint(consumed)
+        assert box(menu) == held and not posts, (box(menu), held, posts)
+        if drag:
+            page.mouse.move(195, 4)
+            page.mouse.up()
+            frames()
+            beside("released outside")
+            assert not posts, posts
+        else:
+            assert_hurry(page.mouse.up)
+
+    # The button itself can also move before the menu opens. Only a press on the kept button should act.
+    details.clear()
+    page.mouse.move(*point(trigger, box(trigger)["height"] - 1))
+    page.mouse.down()
+    assert repaint(0) < -2
+    page.mouse.up()
+    beside("closed trigger moved during press")
+    page.keyboard.press("Escape")
+    expect(menu).to_have_count(0)
+    for dx, dy in ((-55, 0), (0, 4)):
+        x, y = point(trigger, box(trigger)["height"] - 1)
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x + dx, y + dy)
+        page.mouse.up()
+        frames()
+        expect(menu).to_have_count(0)
+    assert len(details) == 1 and not posts, (details, posts)
+
+    # The translation overlay can wrap the same status onto several more lines after a retry.
+    status = page.locator('[data-activity-section="queue"] .activity-read-status')
+    trigger.click()
+    beside("before failure")
+    repaint(failed=True)
+    expect(status).to_contain_text("Could not refresh")
+    english, height = status.text_content(), box(status)["height"]
+    beside("failed")
+    repaint()
+    expect(status).to_have_text("")
+    beside("recovered")
+    page.screenshot(path=str(evidence / f"activity-menu-press-{engine}-390.png"))
+    translated = ("Не удалось обновить. Показаны ранее загруженные значения; текущее состояние неизвестно и может "
+                  "отличаться от того, что происходит сейчас. Откройте раздел «Активность» снова, чтобы повторить попытку.")
+    page.evaluate("""async ([english, text]) => {
+        const i18n = await import('/modules/i18n.js');
+        i18n.setMissTransport(() => null);
+        i18n.applyPayload({language: 'ru', english: false, entries: {[english]: {text}}});
+    }""", [english, translated])
+    for repeated in (False, True):
+        moved = repaint(failed=True)
+        expect(status).to_have_text(translated)
+        assert box(status)["height"] > height + 2
+        assert abs(moved) < 0.5 if repeated else moved > 2
+        beside("translated failure")
+    page.screenshot(path=str(evidence / f"activity-menu-translated-{engine}-390.png"))
+
+    # Hold the detail read open, then fail the queue refresh. Force detail and menu placement to complete before
+    # the overlay gets its next frame, so an English-first position cannot pass by happening to translate early.
+    page.keyboard.press("Escape")
+    repaint()
+    held_detail = []
+    page.route("**/api/tasks/child-1", lambda route: held_detail.append(route), times=1)
+    with page.expect_request("**/api/tasks/child-1"):
+        trigger.click()
+    expect(menu).to_have_count(0)
+
+    def hold_frames():
+        page.evaluate("""() => {
+            const raf = window.requestAnimationFrame, frames = [];
+            window.requestAnimationFrame = fn => frames.push(fn);
+            window.releaseFrames = () => {
+                window.requestAnimationFrame = raf;
+                frames.forEach(fn => raf(fn));
+            };
+        }""")
+
+    repaint(failed=True, before_queue_reply=hold_frames)
+    try:
+        assert len(held_detail) == 1
+        api(held_detail.pop())
+        page.wait_for_function("() => document.querySelector('.task-control-menu') !== null", polling=25)
+        before_frame = status.text_content(), box(menu)["y"]
+    finally:
+        page.evaluate("() => window.releaseFrames()")
+    frames()
+    expect(status).to_have_text(translated)
+    assert before_frame[0] == translated and abs(box(menu)["y"] - before_frame[1]) < 0.5, before_frame
+    beside("opened before the translation overlay's frame")
+    assert not posts and not errors, (posts, errors)
+    page.close()
+
+    if engine != "chromium":  # only CDP can hold a real touch across a repaint in this fixture
+        return
+    page, trigger, menu = open_page(390, True)
+    cdp = page.context.new_cdp_session(page)
+    details.clear()
+
+    def down(x, y):
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x, "y": y, "id": 1}]})
+
+    def lift():
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+
+    def on_trigger(x, y):
+        return trigger.evaluate("(btn, [x, y]) => btn.contains(document.elementFromPoint(x, y))", [x, y])
+
+    # The browser enlarges a touch target beyond elementFromPoint. Aim into the gap between buttons, then
+    # let a failed read push Stop… under the finger. Check what the browser actually pressed before lifting.
+    page.evaluate("""() => addEventListener('pointerdown', event => {
+        window.pressedControl = event.target.closest('button')?.dataset.id || '';
+    }, true)""")
+    # The warning wraps differently across fonts. Measure the landing spot, then restore
+    # the gap before pressing. Stay in the upper part of Stop, clear of the next row.
+    assert repaint(failed=True) > 2
+    x, y = point(trigger, box(trigger)["height"] / 4)
+    assert repaint() < -2
+    assert not on_trigger(x, y)
+    down(x, y)
+    assert page.evaluate('window.pressedControl') == ''
+    assert repaint(failed=True) > 2 and on_trigger(x, y)
+    lift()
+    page.wait_for_function("() => !document.querySelector('[data-activity-section=queue][aria-busy]')")
+    frames()
+    expect(menu).to_have_count(0)
+    assert not details, details
+    repaint(carried)
+    down(*point(trigger, box(trigger)["height"] - 1))
+    assert page.evaluate('window.pressedControl') == 'child-1'
+    assert repaint(0) < -2
+    lift()
+    beside("opened by held tap")
+    expect(trigger).to_have_attribute("aria-expanded", "true")
+    assert len(details) == 1, details
+    down(*point(page.locator(hurry), 2))
+    assert repaint(carried) > 2
+    assert_hurry(lift)  # a premature refit can send Wrap up instead
+
+    # Model a browser's adjusted click separately from its raw touch hit: in a still menu, padding is allowed
+    # to land on the nearest command. Manually deliver a detail>0 event because CDP normally adjusts both hits.
+    pointer = {"pointerType": "touch", "pointerId": 15, "button": 0, "isPrimary": True}
+    trigger.tap()
+    beside("unchanged menu")
+    menu.dispatch_event("pointerdown", pointer)
+    menu.dispatch_event("pointerup", pointer)
+    assert_hurry(lambda: page.locator(hurry).dispatch_event("click", {"detail": 1}))
+
+    # Delay the click until the real 600 ms fallback has moved the menu. The old press cannot run a neighbour,
+    # but a new tap must still send precisely the intended Hurry up request.
+    trigger.tap()
+    beside("before delayed click")
+    before_refit = box(menu)
+    item = page.locator(hurry)
+    item.dispatch_event("pointerdown", pointer)
+    assert repaint(0) < -2 and box(menu) == before_refit
+    item.dispatch_event("pointerup", pointer)
+    page.wait_for_function("""top => document.querySelector('.task-control-menu').getBoundingClientRect().top < top - 2""",
+                           arg=before_refit["y"])
+    beside("after fallback moved the menu")
+    menu.locator('[data-task-control="stop_now"]').dispatch_event("click", {"detail": 1})
+    expect(menu).to_be_visible()
+    assert not posts, posts
+    assert_hurry(item.tap)
+    assert not errors, errors
+    cdp.detach()
+    page.close()
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
@@ -86,6 +390,9 @@ def test_activity_outcome_rows_and_their_controls_in_a_real_browser(tmp_path, mo
     from tests.test_chat_history_paging_browser import _seed_project_terminal_history, _TERMINAL_CASES
 
     queue_store, workers = _seed(tmp_path, monkeypatch)
+    # All viewports read the same clock, even on a slow browser host.
+    observed = workers.RUNNING["sleep-root"]["started_at"] + 8 * 3600
+    monkeypatch.setattr("ouroboros.queue_observation.time", SimpleNamespace(time=lambda: observed))
     posts = []
     reads = {"state": "complete", "queue": "ok"}
 
@@ -168,6 +475,43 @@ def test_activity_outcome_rows_and_their_controls_in_a_real_browser(tmp_path, mo
                     # The queue's own wait outranks the census's generic finalization.
                     expect(row("sleep-root").locator(".chat-live-phase-secondary")).to_have_text("Waiting")
                     expect(row("sleep-root")).to_contain_text("Sleeping until it is woken")
+                    # Both readings of the real queue, each way round, beside Stop… at every width: an 8 h
+                    # sleep that ran 20 min, and a helper 4 min into this run with 2 h counted in total. The
+                    # words are the formatter's own (pinned in web/tests/activity_elapsed_words.test.js).
+                    said = page.evaluate("""async (clocks) => {
+                        const {queueClockWords} = await import('/modules/activity_clock.js');
+                        return clocks.map(([wall, execution]) => queueClockWords(wall, execution)); }""",
+                                         [[8 * 3600, 20 * 60], [4 * 60, 2 * 3600]])
+                    expect(row("sleep-root").locator(".activity-sub")).to_contain_text(f"· {said[0]}")
+                    expect(row("child-1").locator(".activity-sub")).to_contain_text(f"· {said[1]}")
+                    # Each shown number and its unit (a no-break space, #5506) sits on one line, really drawn, inside the
+                    # row and clear of its buttons. A line may still break after a unit; only the pair is held together.
+                    geometry = page.evaluate(r"""(ids) => ids.map((id) => {
+                        const row = document.querySelector(`[data-act="task-control"][data-id="${id}"]`).closest('.activity-row');
+                        const sub = row.querySelector('.activity-sub'), [area, shell] = [sub, row].map((el) => el.getBoundingClientRect());
+                        const buttons = [...row.querySelectorAll('.activity-row-actions button')].map((b) => b.getBoundingClientRect());
+                        const meets = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+                        const pairs = [], walker = document.createTreeWalker(sub, NodeFilter.SHOW_TEXT);
+                        for (let node; (node = walker.nextNode());) for (const m of node.data.matchAll(/\d+\u00a0\p{L}+/gu)) {
+                            const range = document.createRange();
+                            range.setStart(node, m.index); range.setEnd(node, m.index + m[0].length);
+                            const rects = [...range.getClientRects()];
+                            pairs.push({text: m[0], oneLine: new Set(rects.map((r) => Math.round(r.top))).size === 1,
+                                drawn: rects.length > 0 && rects.every((r) => r.width > 0 && r.height > 0),
+                                inside: rects.every((r) => r.left >= area.left - 0.5 && r.right <= area.right + 0.5 && r.bottom <= area.bottom + 0.5),
+                                clear: !rects.some((r) => buttons.some((b) => meets(r, b)))});
+                        }
+                        return {pairs, clipped: sub.scrollWidth > sub.clientWidth || area.right > shell.right + 0.5};
+                    })""", ["sleep-root", "child-1"])
+                    good = {"oneLine": True, "drawn": True, "inside": True, "clear": True}
+                    assert geometry == [
+                        {"pairs": [{"text": "8\xa0h", **good}, {"text": "20\xa0min", **good}], "clipped": False},
+                        {"pairs": [{"text": "4\xa0min", **good}, {"text": "2\xa0h", **good}], "clipped": False},
+                    ], (theme, width, geometry)
+                    if os.environ.get("OUROBOROS_UI_EVIDENCE_DIR"):  # opt-in close frames of the two clock rows
+                        for task_id in ("sleep-root", "child-1"):
+                            row(task_id).screenshot(path=str(evidence / f"activity-clock-{task_id}-{engine}-{theme}-{width}.png"),
+                                                    animations="disabled")
                     # Its own row has no result yet: the child keeps its occupancy word.
                     expect(row("child-1").locator("[data-activity-phase]")).to_have_count(0)
                     expect(row("child-1")).to_contain_text("Working")
@@ -199,6 +543,17 @@ def test_activity_outcome_rows_and_their_controls_in_a_real_browser(tmp_path, mo
                     assert colours["stop"] == "btn btn-sm btn-default", colours
                     assert colours["overflow"] <= 0, colours
                     page.close()
+
+                carried = workers.RUNNING["child-1"]["task"]["_execution_consumed_sec"]
+
+                def child_clock(consumed):
+                    workers.RUNNING["child-1"]["task"]["_execution_consumed_sec"] = consumed
+                    assert queue_store.persist_queue_snapshot("helper clock re-worded")
+
+                try:
+                    _check_activity_reflow(browser, engine, url, evidence, child_clock, carried, api, posts)
+                finally:
+                    child_clock(carried)
 
                 page = browser.new_page(viewport={"width": 1200, "height": 620})
                 errors = []

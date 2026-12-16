@@ -309,12 +309,14 @@ def session_attempt_id(session_id: str) -> str:
     return "session-" + hashlib.sha256(str(session_id or "").strip().encode("utf-8")).hexdigest()[:24]
 
 
-def cost_snapshot(root, *, task_id="", root_task_id="", custody_root=None, allow_stale=False, review_wave_id=""):
+def cost_snapshot(root, *, task_id="", root_task_id="", custody_root=None, allow_stale=False, review_wave_id="",
+                  store_failures=None):
     """Observe custody BEFORE money, over addressed indexes; never replay history.
 
     Canonical custody and an explicitly bound execution store may differ. A
     missing/unreadable side is a coverage gap, not an empty set. This is not an
-    atomic fence against a new invocation starting after this observation.
+    atomic fence against a new invocation starting after this observation. The
+    receipt sweep can collect typed current-store failures apart from coverage.
     """
     from ouroboros import store
     from ouroboros.delegate_custody_current import task_snapshot
@@ -335,11 +337,13 @@ def cost_snapshot(root, *, task_id="", root_task_id="", custody_root=None, allow
                     snapshot["status"] = "unavailable"  # conflicting custody cannot close money
                 snapshot["runs"][rid] = entry
             snapshot["pending"].extend(view["pending"])
-        except store.StoreBusy:
-            log.debug("Cost custody busy for %s/%s", root_task_id, task_id)
-            snapshot["status"] = "unavailable"
-        except Exception:
-            log.warning("Cost custody unavailable for %s/%s", root_task_id, task_id, exc_info=True)
+        except Exception as exc:
+            if store_failures is not None and isinstance(exc, store.StoreError):
+                store_failures.append(exc)
+            if isinstance(exc, store.StoreBusy):
+                log.debug("Cost custody busy for %s/%s", root_task_id, task_id)
+            else:
+                log.warning("Cost custody unavailable for %s/%s", root_task_id, task_id, exc_info=True)
             snapshot["status"] = "unavailable"
     return snapshot
 
@@ -433,6 +437,24 @@ def disclosed_tokens(raw: Any) -> Optional[int]:
         return max(0, int(raw))
     except (TypeError, ValueError):
         return None
+
+
+def disclosed_input_split(raw: Any) -> Optional[Dict[str, Any]]:
+    """A harness's normalized input split (total, cache read, cache write), complete or ``None``: each count a
+    nonnegative integer or null, never repaired from partial evidence."""
+    keys = ("total_tokens", "cache_read_tokens", "cache_write_tokens")
+    if not isinstance(raw, dict) or set(raw) != set(keys):
+        return None
+    normalized: Dict[str, Any] = {}
+    for key in keys:
+        value = raw[key]
+        if value is None:
+            normalized[key] = None
+        elif isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        else:
+            normalized[key] = value
+    return normalized
 
 
 def is_terminal(detail: Dict[str, Any], terminal_states: frozenset[str]) -> bool:
