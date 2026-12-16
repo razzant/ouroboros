@@ -87,7 +87,7 @@ class StoryPrices:
 
 
 def story_block_chars(snapshot, key, emit, json_chars):
-    """Keep just two exact story totals: a tight fit can alternate its level and the owner-word probe."""
+    """Reuse the two most recent story keys without retaining a key for every level of the fit."""
     state = vars(snapshot)
     recent = state.get("_story_size", ())
     for index, (priced, chars) in enumerate(recent):
