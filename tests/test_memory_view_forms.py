@@ -76,6 +76,32 @@ def test_story_forms_draw_each_whole_record_once_per_listing(monkeypatch):
         assert rendered == Counter(entry["id"] for entry in addressed)
 
 
+def test_cold_story_form_prices_escape_the_shared_whole_once(monkeypatch):
+    import json
+
+    (page,) = syn.placed_pages(1, 0)
+    page["text"] += 'Quoted "text", path \\ and\t tab.\n' * 64
+    snapshot = syn.snapshot(story=[page])
+    whole = "\n".join(mv._page_lines(page))
+    escape = mv.json_chars
+    whole_scans = []
+
+    def price(text):
+        return mf.tokens_of(len(json.dumps(text, ensure_ascii=False)) - 2)
+
+    def count_escape(text):
+        if text == whole:
+            whole_scans.append(len(text))
+        return escape(text)
+
+    assert price(whole) > mf.tokens_of(len(whole))  # Raw character length cannot stand in for escaping here.
+    expected = tuple((step, page["id"], price(whole), price(mv._page_short(page, lead=step == "F5l")))
+                     for step in ("F5l", "F5"))
+    monkeypatch.setattr(mv, "json_chars", count_escape)
+    assert tuple(row for row in mf.degradable_elements(snapshot) if row[0] in ("F5l", "F5")) == expected
+    assert whole_scans == [len(whole)]
+
+
 def test_a_legacy_conversation_without_gist_facts_has_only_host_counts():
     both = syn.place_threads()[0]
     sentences = [task["line"].split("«")[1].split("»")[0] for room in both["rooms"] for task in room["tasks"]]

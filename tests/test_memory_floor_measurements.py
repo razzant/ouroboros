@@ -747,6 +747,80 @@ def test_story_runs_price_draws_with_accounts_tellings_and_retold_rooms():
     assert mv.story_chars(inactive) == mv.json_chars(mv.render_story(inactive))
 
 
+def test_holding_receipt_prices_partial_unread_conversation_as_drawn(monkeypatch):
+    """An F6w cut replaces only its unread words. Round the remaining whole rows as one joined unit."""
+    from collections import Counter
+
+    from ouroboros.memory_form_facts import holding_room
+
+    group = syn.conversation(1, words=3)
+    remote = group["rooms"][0]
+    words = remote["words"]
+    for n, (word, size) in enumerate(zip(words, (400, 104, 104))):
+        prefix = f'{word["head"]} "{n}" \\path '
+        line = prefix + "x" * (size - mv.json_chars(prefix))
+        word.update(line=line, text=line.removeprefix(word["head"] + " "), author="Sasha")
+        word["chars"] = len(word["text"])
+        assert mv.json_chars(line) == size
+    remote["facts"].update(mine=0, task_facts=0, chars=sum(word["chars"] for word in words))
+    snapshot = syn.snapshot(conversations=[group])
+    before = mv.snapshot_json(snapshot)
+    oracle = {}
+    whole_kind, folded_kind = "unread words in other conversations", "unread host facts"
+
+    # The first folded row also introduces a shared reader in the room header. Price legal views, not the fit walk.
+    for cut, whole_tokens in ((0, 154), (1, 53), (3, 0)):
+        folded, whole = words[:cut], words[cut:]
+        level = mv.FloorLevel((("F6w", tuple(word["id"] for word in folded)),)) if folded else mv.FULL_VIEW
+        emitted = {"conversation_row": [], "conversation_unread": []}
+        addresses = {kind: [] for kind in emitted}
+
+        def part(lines, kind="framing", sources=(), form="whole", room_id=None):
+            if kind in emitted:
+                assert room_id == remote["room_id"]
+                assert form == ("whole" if kind == "conversation_row" else "host_fact")
+                emitted[kind].extend(lines)
+                addresses[kind].extend(word["address"] for word in sources)
+            return lines
+
+        room = mv.render_room(snapshot, level, part=part)
+        assert emitted["conversation_row"] == [word["line"] for word in whole]
+        # Two 104-character escaped lines cost 53 together; rounding separately or appending LF costs 54.
+        assert mf.view_tokens("\n".join(emitted["conversation_row"])) == whole_tokens
+        assert len(emitted["conversation_unread"]) == bool(folded)
+        totals, readers = {}, {}
+        for kind, members, drawn in ((whole_kind, whole, "conversation_row"),
+                                     (folded_kind, folded, "conversation_unread")):
+            assert addresses[drawn] == [word["address"] for word in members]
+            if members:
+                reader = (f"memory_read(room_id='{remote['room_id']}', rows=true, "
+                          f"from='{members[0]['address']}', to='{members[-1]['address']}')")
+                text = "\n".join(emitted[drawn])
+                assert text in room
+                totals[kind] = mf.view_tokens(text)
+                readers[f"{kind}, {group['label']}: {reader}"] = totals[kind]
+        oracle[cut] = level, totals, readers
+
+    escaped, json_chars = Counter(), mv.json_chars
+    row_lines = [word["line"] for word in words]
+
+    def counted(text):
+        if text in row_lines:
+            escaped[text] += 1
+        return json_chars(text)
+
+    monkeypatch.setattr(mv, "json_chars", counted)
+    # Price only the two survivors first; the all-folded view adds no raw scans, and the full view adds one.
+    for step, cut in enumerate((1, 3, 0, 1)):
+        level, totals, readers = oracle[cut]
+        held = holding_room(snapshot, level)
+        assert held["tokens"] == totals
+        assert len(held["largest"]) == len(readers)
+        assert {reader: tokens for tokens, reader in held["largest"]} == readers
+        assert escaped == Counter(row_lines[1:] if step < 2 else row_lines)
+    assert mv.snapshot_json(snapshot) == before
+
+
 def test_a_level_names_a_whole_story_exactly_when_it_names_no_story_step():
     """``story_is_whole`` reads the level alone, as ``render_story`` does: of F7 its story quotes count, a room row's
     address and a note's do not. A level it calls whole draws the whole story's text; no text is drawn to learn it."""

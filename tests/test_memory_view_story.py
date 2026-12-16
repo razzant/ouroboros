@@ -16,11 +16,14 @@ import json
 import re
 from types import SimpleNamespace
 
+import pytest
+
 from ouroboros import chat_chain, chronicle_store
 from ouroboros import memory_inventory as mi
 from ouroboros import memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore
 from tests import _memory_inventory_shared as shared
+from tests import _memory_view_synthetic as syn
 
 MAIN = {"id": "turn0001", "chat_id": 1}
 KID = {"id": "kid00001", "chat_id": 1, "delegation_role": "subagent"}
@@ -492,3 +495,34 @@ def test_a_view_without_the_story_reads_its_own_rooms_pages_alone(tmp_path, monk
         own = mv._story_pages(store, label, units, room)
         assert own == [entry for entry in whole if entry["kind"] == "account" or entry["room_id"] == room] and own
         assert not [text for text in parsed if any(other in text for other in others)]
+
+
+@pytest.mark.parametrize("quotes,fixes,steps,error,match", [
+    ([None], [{}], (), AttributeError, "has no attribute 'get'"),
+    ([None], [], (), AttributeError, "has no attribute 'get'"),
+    ([], [{}], (), KeyError, "kind"),
+    ([None], [{}], ("F7",), KeyError, "kind"),
+    ([None], [], ("F7",), None, ""),
+    ([None], [{}], ("F5l",), KeyError, "kind"),
+    ([None], [], ("F5", "F7"), AttributeError, "has no attribute 'get'"),
+])
+def test_saved_story_quotes_and_fixes_are_read_in_form_order(quotes, fixes, steps, error, match):
+    from ouroboros.memory_form_facts import holding_room
+
+    page, = syn.placed_pages(1, 100)
+    page.update(quotes=quotes, fixes=fixes)
+    snapshot = mv.snapshot_from_json(mv.snapshot_json(syn.snapshot(story=[page])))
+    ident = page["id"]
+    level = mv.FloorLevel(tuple((step, (f"quote:{ident}:0" if step == "F7" else ident,)) for step in steps))
+    if error is None:
+        story = mv.render_story(snapshot, level)
+        assert ident in story and "- quote (" not in story
+        assert holding_room(snapshot, level)["tokens"]["pages without part"] > 0
+        assert mv.story_chars(snapshot, level) == mv.json_chars(story)
+        # The no-quote run may now be cached, but revealing the broken quote must still fail.
+        with pytest.raises(AttributeError, match="has no attribute 'get'"):
+            mv.story_chars(snapshot)
+    else:
+        for read in (mv.render_story, mv.story_chars, holding_room):
+            with pytest.raises(error, match=match):
+                read(snapshot, level)

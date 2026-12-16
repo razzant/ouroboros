@@ -154,9 +154,16 @@ def legacy_frontier(store: Any) -> Dict[str, Any]:
     under ``unknown`` the position is the chain end observed at activation. Empty before
     activation.
     """
-    frontier = capture_memo(store.data_root, "legacy_frontier", lambda: dict(store.scan_state().get("legacy_frontier") or {}))
-    # Only the frontier stays pinned. Each caller still owns its nested values, as after a fresh parse.
-    return deepcopy(frontier)
+    def read_frontier() -> Dict[str, Any]:
+        return dict(store.scan_state().get("legacy_frontier") or {})
+
+    frontier = capture_memo(store.data_root, "legacy_frontier", read_frontier)
+    try:
+        return deepcopy(frontier)
+    except RecursionError:
+        # JSON can decode deeper values than deepcopy can copy. Reparse the same pinned scan,
+        # rather than sharing mutable values or masking a failure in scan_state itself.
+        return read_frontier()
 
 
 def row_lineage(root: Any) -> Dict[str, Any]:

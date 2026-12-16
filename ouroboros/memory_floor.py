@@ -148,7 +148,18 @@ class _Elements:
     not kept (the snapshot holds what they are drawn from): ``floor_elements`` draws them again."""
 
     def __init__(self, listed: List[Tuple[str, str, str, str]], stages):
-        self.priced = tuple((step, ident, view_tokens(whole), view_tokens(short)) for step, ident, whole, short in listed)
+        priced, story_whole_prices = [], {}
+        for step, ident, whole, short in listed:
+            if step in ("F5l", "F5"):
+                # The listing keeps the shared whole string alive for both rungs; its identity needs no text hashing.
+                key = id(whole)
+                if key not in story_whole_prices:
+                    story_whole_prices[key] = view_tokens(whole)
+                whole_price = story_whole_prices[key]
+            else:
+                whole_price = view_tokens(whole)
+            priced.append((step, ident, whole_price, view_tokens(short)))
+        self.priced = tuple(priced)
         self.listed, self.ids, self.stages = tuple((step, ident) for step, ident, *_ in listed), {}, stages
         for step, ident in self.listed:
             self.ids.setdefault(step, []).append(ident)

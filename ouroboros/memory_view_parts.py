@@ -50,19 +50,32 @@ class StoryPrices:
     def lines(self, key, make):
         piece = ("story run", key)
         if piece not in self.pieces:
-            counted("view_pieces", key=(self.identity, piece))
-            self.pieces[piece] = sum(self.json_chars(line) + 2 for line in make())
+            self.pieces[piece] = self._measure_lines(piece, make)
         return self.pieces[piece]
+
+    def _measure_lines(self, piece, make):
+        counted("view_pieces", key=(self.identity, piece))
+        return sum(self.json_chars(line) + 2 for line in make())
 
     def quotes(self, entry, gone, *, short):
         return sum(self.lines(("quote", id(entry), n), lambda: [quote_line(quote)])
                    for n, quote in page_quotes(entry, gone, short=short))
 
+    def quoted_lines(self, key, make, entry, gone, *, short):
+        piece = ("story run", key)
+        if not short and entry.get("quotes") and piece not in self.pieces:
+            # A full page reads its body, selected quotes, then fixes. Let the first draw keep that order,
+            # but subtract the quote prices before caching the fixed run for other selections.
+            padded = self._measure_lines(piece, lambda: make(gone))
+            self.pieces[piece] = padded - self.quotes(entry, gone, short=False)
+            return padded
+        return self.lines(key, lambda: make(None)) + self.quotes(entry, gone, short=short)
+
     def put(self, key, make, _kind="framing", sources=(), form="whole", *, quotes=None):
         if quotes is None:
             self.total += self.lines(key, make)
         else:
-            self.total += self.lines(key, lambda: make(None)) + self.quotes(sources[0], quotes, short=form != "whole")
+            self.total += self.quoted_lines(key, make, sources[0], quotes, short=form != "whole")
 
 
 def story_block_chars(snapshot, key, emit, json_chars):

@@ -9,6 +9,7 @@ from ouroboros.memory_view_work import (works, folded_work_rows, task_line, task
                                         snapshot_works, work_folds, work_line)
 from ouroboros.memory_view_conversation_forms import folds
 from ouroboros.memory_view_parts import StoryPrices, story_record_form, story_record_lines
+from ouroboros.section_floor import tokens_of
 
 
 def _aggregate_source(source, room_id):
@@ -262,8 +263,6 @@ def memory_composition(snapshot, level):
     ``pieces`` supply section boundaries. No inventory of alternative rungs is priced here.
     Escaped characters add; tokens are rounded once per block, never per row.
     """
-    from ouroboros.memory_floor import tokens_of
-
     gone, room = dict(level.addressed), snapshot.room or {}
     hidden, _ = folded_work_rows(room, gone)
     work_sources = {rows[-1]["address"]: [row for row in rows if row["address"] in hidden]
@@ -585,16 +584,12 @@ def holding_room(snapshot, level):
     return cache[level.addressed]
 
 
-def _holding_tokens(chars):
-    return (chars + 5) // 4 if chars else 0
-
-
 def _holding_room(snapshot, level):
     """Disjoint source kinds; untold remote words retain their whole-text price under every form."""
     gone = {step: set(ids) for step, ids in level.addressed}
     totals, ready, without_lead, counts = {}, {}, {}, {}
     def price(text):
-        return _holding_tokens(mv.json_chars(text or ""))
+        return tokens_of(mv.json_chars(text or ""))
     def hold(kind, text, reader, *, label="", unmarked=0, tokens=None):
         tokens = price(text) if tokens is None else tokens
         if tokens:
@@ -694,7 +689,7 @@ def _hold_story(snapshot, gone, hold, held):
         padded = prices.lines(key, lambda: [mv._story_line(aggregated)])
         padded += sum(prices.quotes(e, quotes, short=True) for e in aggregated)
         hold("story lists", "", "memory_read(story=true, start=0)", label="older " + name,
-             unmarked=sum("lead_rule" not in e for e in aggregated), tokens=_holding_tokens(padded - 2))
+             unmarked=sum("lead_rule" not in e for e in aggregated), tokens=tokens_of(padded - 2))
     for entry in pages:
         ident, kind = entry["id"], entry.get("kind")
         if ident in grouped:
@@ -704,10 +699,9 @@ def _hold_story(snapshot, gone, hold, held):
             tokens = held(("account", id(entry)), lambda: "\n".join(mv._page_lines(entry)))
         else:
             short = form != "whole"
-            padded = prices.lines(("story record", id(entry), form), lambda: story_record_lines(entry, form, None,
-                                                                                               mv._page_lines, mv._page_short))
-            padded += prices.quotes(entry, quotes, short=short)
-            tokens = _holding_tokens(padded - (4 if short else 2))  # remove the trailing LF and, when short, the opening LF
+            padded = prices.quoted_lines(("story record", id(entry), form), lambda omit: story_record_lines(
+                entry, form, omit, mv._page_lines, mv._page_short), entry, quotes, short=short)
+            tokens = tokens_of(padded - (4 if short else 2))  # remove the trailing LF and, when short, the opening LF
         hold({"account": "accounts", "part": "parts", "telling": "tellings"}.get(kind, "pages without part"), "",
              f"memory_read(node_id='{ident}')", label=f"{entry.get('label', kind)} {ident}",
              unmarked=kind != "account" and "lead_rule" not in entry, tokens=tokens)
@@ -744,7 +738,7 @@ def _holding_pieces(entries, kind, pieces, label):
         if not text:
             continue
         chars += mv.json_chars(text) + (2 if chars else 0)
-        total = _holding_tokens(chars)
+        total = tokens_of(chars)
         tokens, priced = total - priced, total
         weight = sum(n for _reader, n in readers)
         used, through = 0, 0
@@ -758,7 +752,7 @@ def _holding_pieces(entries, kind, pieces, label):
 def _holding_unread(snapshot, words):
     """Unread rows cost their joined text, rounded once; one newly addressed row never re-escapes the others."""
     padded = sum(_kept(snapshot, ("holding unread row", id(word)), lambda: mv.json_chars(word["line"]) + 2) for word in words)
-    return _holding_tokens(max(0, padded - 2))
+    return tokens_of(max(0, padded - 2))
 
 
 def _hold_conversations(snapshot, gone, hold, price, counts):
