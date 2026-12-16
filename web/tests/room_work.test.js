@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { cardRowView, createRoomWork, hangUnderCapsules, latestRepresentedRoot, rowDetailLines, workCard } from '../modules/room_work.js';
+import { cardRowView, createRoomWork as mountRoomWork, hangUnderCapsules, latestRepresentedRoot, rowDetailLines, workCard } from '../modules/room_work.js';
 import { createTimelineAnchors } from '../modules/chat_render_batch.js';
+import { createHistoryReveal, protectedHistoryRows } from '../modules/chat_history_reveal.js';
+import { createChatHistoryPager } from '../modules/chat_history.js';
+import { createReviewPresentationController, reviewGroupFromHistoryRow } from '../modules/review_presentation.js';
+import { reconcileDelegatedItems } from '../modules/delegated_activity.js';
 import { markView } from '../modules/status_mark.js';
 import { desiredLiveCardPhase } from '../modules/task_phase_chip.js';
 import { emptyWorkState, reconcileWorkState, roomStatusView } from '../modules/work_status.js';
@@ -13,6 +17,13 @@ import { applyPayload, currentPayload, setMissTransport } from '../modules/i18n.
 import { createTaskEpisodes, namedFacts } from '../modules/task_episodes.js';
 import { SERVER_CASES, projection, room, work } from './work_fixture.js';
 const work_ = work;  // a test-local name where `work` is a mounted list
+
+function createRoomWork({ historyPager, surfaceRow, ...props }) {
+    return mountRoomWork({ ...props, historyReveal: props.historyReveal || (historyPager && createHistoryReveal({
+        pager: historyPager, feed: props.messagesDiv, reading: props.reading, records: props.liveCardRecords || new Map(),
+        present: () => props.page.isConnected && !props.page.hidden, surface: surfaceRow,
+    })) });
+}
 
 // The instance's work state for one room, from the works a test states (the server's shapes).
 // The current complete, supervisor-ready read over an open socket: the only one that proves a room has no work.
@@ -1691,6 +1702,193 @@ test('Back reads the page it left again, stays after a failed read and takes a f
     } finally { work?.destroy(); restoreDom(prior); }
 });
 
+for (const source of ['offline bubble', 'predecessor speech', 'changed predecessor speech', 'split Skill review', 'partly evicted Skill review']) test(`Back restores ${source} after history replaces its chain`, async () => {
+    const { prior, mount } = installDom();
+    const make = (cls, parent, tag = 'div') => {
+        const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+    };
+    const page = make('page', mount), header = make('chat-page-header', page);
+    const title = make('app-page-title-row', make('app-page-title-block', header));
+    const badge = make('status-badge thinking', make('app-page-actions ui-chrome-group', header));
+    const feed = make('chat-messages', page), records = new Map(), reads = [];
+    feed.clientHeight = feed.offsetHeight = 300; feed.scrollTop = 200;
+    Object.defineProperty(feed, 'scrollHeight', { get: () => 5000, set: () => {} });
+    feed.getBoundingClientRect = () => ({ top: 0, bottom: 300, width: 600, height: 300 });
+    const drawn = el => !el || el === feed || (!el.hidden && (el.parentElement?.tagName !== 'DETAILS' || el.parentElement.open)
+        && !(el.dataset.liveTimeline !== undefined && el.parentElement.dataset.expanded === '0')
+        && drawn(el.parentElement));
+    const matches = (el, selector) => selector.split(',').map(s => s.trim()).some(s => {
+        const key = /^\[data-([a-z-]+)\]$/.exec(s)?.[1]?.replace(/-([a-z])/g, (_, x) => x.toUpperCase());
+        return s === '[hidden]' ? el.hidden : key ? Object.hasOwn(el.dataset, key) : el.matches(s);
+    });
+    const box = (el, at, size, scrollParent) => {
+        el.closest = selector => { for (let p = el; p && p !== feed; p = p.parentElement) if (matches(p, selector)) return p; return null; };
+        const query = el.querySelectorAll.bind(el);
+        el.querySelectorAll = selector => selector.includes(',') ? query('*').filter(node => matches(node, selector)) : query(selector);
+        el.getBoundingClientRect = () => {
+            const top = at - feed.scrollTop - (scrollParent?.scrollTop || 0), height = drawn(el) ? size : 0;
+            return { top, bottom: top + height, width: 600, height };
+        };
+        return el;
+    };
+    const first = { history_id: 'chat:5' }, earlier = { history_id: 'chat:1' };
+    const middle = { history_id: 'chat:3' }, split = source === 'partly evicted Skill review';
+    const batch = (rows, cursor, next = null) => ({ messages: rows, page_cursor: cursor,
+        has_more: Boolean(next), next_cursor: next });
+    const p0 = batch([first], 'newest', 'before'), p1 = batch([split ? middle : earlier], 'older', split ? 'before-again' : null);
+    const p2 = batch([earlier], 'oldest');
+    const groupId = 'task:visual:alpha', offline = source === 'offline bubble', speech = source.includes('speech');
+    const changed = source === 'changed predecessor speech';
+    let passage, mounted, firstPaint = true, hydrates = 0, byPage = [];
+    function paint(rows) {
+        byPage.push(...rows);
+        if (offline) { passage = box(make('chat-bubble', feed), 223, 30); passage.dataset.historyId = first.history_id; return; }
+        if (!mounted) {
+            const root = box(make('chat-live-card', feed), 150, 160); root.dataset.taskId = 'visual';
+            root.dataset.expanded = firstPaint ? '1' : '0';
+            if (split) Object.assign(root.dataset, { historySource: 'chat', historyOffset: '1' });
+            mounted = { root, groupId: 'visual', items: [] }; records.set('visual', mounted);
+            if (speech) {
+                const shell = box(make('chat-live-card', feed), 0, 0);
+                shell.dataset.taskId = 'physical'; shell.dataset.episodeOf = 'visual'; shell.hidden = true;
+                const episode = box(make('chat-episode-history', root, 'details'), 182, 112);
+                episode.dataset.episodeTask = 'physical'; episode.open = firstPaint;
+                const team = box(make('chat-subagents', episode), 182, 112);
+                team.dataset.map = ''; team.dataset.subagentsFor = 'physical';
+                const child = box(make('chat-live-card subagent', team), 185, 140);
+                child.dataset.taskId = 'helper'; child.dataset.expanded = firstPaint ? '1' : '0';
+                const timeline = box(make('chat-live-timeline', child), 185, 140); timeline.dataset.liveTimeline = '';
+                passage = box(make('chat-live-line', timeline), 223, 30, timeline);
+                passage.dataset.liveLineKey = firstPaint ? 'initial-key' : 'rebuilt-key'; passage.dataset.historyId = earlier.history_id;
+                records.set('physical', { root: shell, groupId: 'physical', episodeDisclosure: episode, items: [] });
+                records.set('helper', { root: child, groupId: 'helper', parentGroupId: 'physical', isSubagent: true,
+                    timelineEl: timeline, items: [], _timelineDirty: !firstPaint });
+            } else {
+                const host = box(make('review-host', root), 185, 140), door = make('review-door', root, 'button');
+                mounted.reviewsHostEl = host;
+                mounted.reviewController = createReviewPresentationController({ host, summary: door,
+                    disclosure: { sectionExpanded: firstPaint, expandedGroups: new Set(firstPaint ? [groupId] : []) },
+                    onHydrate: () => { hydrates += 1; }, onDomWrite: mutate => {
+                        mutate(); // The DOM double cannot parse this nesting; project the actual renderer's keys and disclosure.
+                        const markup = host.innerHTML; host.replaceChildren();
+                        const group = box(make('review-group', host), 185, 140);
+                        group.dataset.reviewGroup = groupId;
+                        group.dataset.open = /data-review-group="[^"]+" data-open="1"/.test(markup) ? '1' : '0';
+                        group.hidden = group.dataset.open === '0' || /data-expanded="0"/.test(markup);
+                        const keys = [...markup.matchAll(/data-review-attempt="([^"]+)"/g)];
+                        keys.forEach(([, key], i) => {
+                            const at = split ? ({ 'chat:1': 185, 'chat:3': 223, 'chat:5': 263 })[key.split(':').slice(-2).join(':')]
+                                : keys.length === 2 && i === 0 ? 185 : 223;
+                            const attempt = box(make('review-attempt', group), at, 30);
+                            attempt.dataset.reviewAttempt = key;
+                            if (at === 223) passage = attempt;
+                        });
+                    },
+                });
+            }
+        }
+        if (speech) {
+            const helper = records.get('helper');
+            helper.items = [...byPage].reverse().map(row => {
+                const seq = row === earlier ? 1 : 2;
+                return { historyId: row.history_id, lineKey: seq === 1 ? passage.dataset.liveLineKey : 'continuation',
+                    activity: { task_id: 'helper', run_id: 'run', after_seq: seq - 1, through_seq: seq,
+                        source: { kind: 'run_events', read_through: seq, events: 1 },
+                        parts: [{ kind: 'message', actor: 'claude/a01', seq, last_seq: seq, delta: true, fragments: 1,
+                            text: seq === 1 ? 'First' : changed && !firstPaint ? ' and changed' : ' and last',
+                            speech: { key: 'utterance', op: 'fragment' } }] } };
+            });
+            if (!helper._timelineDirty) reconcileDelegatedItems(helper);
+        } else for (const row of rows) mounted.reviewController.update(reviewGroupFromHistoryRow({
+            system_type: 'skill_review', review_group: { id: groupId, surface: 'skill', skill: 'alpha',
+                presentation_owner_task_id: 'visual', attempts: [{ ...row, id: row.history_id, status: 'clean', ts: '2026-12-15T10:00:00Z',
+                    history_position: { source: 'chat', offset: Number(row.history_id.at(-1)) }, text: `Legacy text from ${row.history_id}` }] },
+        }));
+    }
+    const pager = createChatHistoryPager({
+        fetchPage(cursor, { around }) {
+            reads.push(around || cursor);
+            if (around) return { ...batch([], 'far'), anchor: { state: 'found', task_id: 'far' } };
+            if (offline && cursor === 'newest') throw new Error('offline');
+            return cursor === 'newest' ? p0 : ['oldest', 'before-again'].includes(cursor) ? p2 : p1;
+        },
+        applyPage(rows, descriptor) {
+            if (descriptor.direction !== 'around') paint(rows);
+            else records.set('far', { groupId: 'far', root: box(make('chat-live-card', feed), 3000, 100) });
+        },
+        releasePages(pages) {
+            if (offline || (split ? pager.pageOf(middle.history_id) || pager.pageOf(earlier.history_id)
+                : !pages.some(p => p.requestCursor === 'newest'))) return;
+            mounted.root.remove(); mounted.reviewController?.destroy(); records.delete('visual');
+            records.get('physical')?.root.remove(); records.delete('physical');
+            records.delete('helper');
+            firstPaint = false; mounted = null; byPage = [];
+        },
+        maxPages: split ? 2 : 3,
+        yieldBetweenPages: async () => {},
+    });
+    const reading = { stick: false, nearBottom: () => false, cancel() {}, scroll() {}, claim: () => () => true };
+    const historyReveal = createHistoryReveal({ pager, reading, feed, records, present: () => true,
+        expand: record => { record.root.dataset.expanded = '1'; }, surface(node) {
+            if (node?.dataset.liveTimeline !== undefined && speech) {
+                const helper = records.get('helper');
+                records.get('physical').episodeDisclosure.open = true;
+                helper.root.dataset.expanded = '1';
+                reconcileDelegatedItems(helper);
+                helper._timelineDirty = false;
+            }
+            return node;
+        } });
+    const anchors = createTimelineAnchors({ messagesDiv: feed, liveCardRecords: records });
+    let shade;
+    try {
+        pager.acceptRecent(p0);
+        if (!offline) await pager.older();
+        if (split) {
+            await pager.older();
+            assert.equal(pager.pageOf(first.history_id), null);
+            assert.ok(mounted.reviewController.groups.get(groupId).attempts.some(a => a.historyId === first.history_id));
+        }
+        const left = anchors.captureVisibleTimelineAnchor(null, { inPlace: false });
+        assert.strictEqual(left.node, passage);
+        if (speech) {
+            assert.equal(left.cardChain[0].taskId, 'helper');
+            assert.equal(left.cardChain.at(-1).taskId, 'visual');
+            assert.deepEqual(records.get('helper').items[0].delegatedView.parts.map(part => part.text), ['First and last']);
+            assert.ok(protectedHistoryRows(feed, records).has(first.history_id), 'visible speech protects the joined source');
+        }
+        shade = mountRoomWork({ page, statusBadge: badge, messagesDiv: feed, reading, historyReveal,
+            liveCardRecords: records, works: () => workState([running('far')], room('working')),
+            captureVisibleTimelineAnchor: anchors.captureVisibleTimelineAnchor,
+            restoreVisibleTimelineAnchor: anchors.restoreVisibleTimelineAnchor });
+        title.querySelector('.rw-trigger').click();
+        header.querySelector('.rw-main').click();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(pager.pageOf(first.history_id), null, 'the old page is not in the new chain');
+        assert.equal(feed.contains(left.node), offline, 'orphaned bubble versus actual card retirement');
+        page.querySelector('.rw-back').click();
+        await pager.whenIdle();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(reads, offline ? ['task:far'] : split ? ['before', 'before-again', 'task:far', 'older', 'oldest']
+            : ['before', 'task:far', 'newest', 'older']);
+        assert.equal(page.children.find(el => el.getAttribute('role') === 'status').textContent,
+            changed ? 'Returned to the nearest loaded place.' : 'Returned to where you were reading.');
+        if (changed) {
+            assert.equal(records.get('physical').episodeDisclosure.open, false, 'a changed line does not open the off-target disclosure');
+            return;
+        }
+        assert.equal(passage.getBoundingClientRect().top, 23);
+        if (speech) assert.ok(records.get('physical').episodeDisclosure.open, 'reopens the physical episode');
+        if (!offline && !speech) {
+            assert.equal(passage.dataset.reviewAttempt, left.reviewValue);
+            assert.deepEqual(mounted.reviewController.groups.get(groupId).attempts.map(a => a.summary),
+                ['Legacy text from chat:1', `Legacy text from ${split ? 'chat:3' : 'chat:5'}`]);
+            assert.equal(passage.closest('[data-review-group]').dataset.open, '1');
+            assert.equal(hydrates, 0, 'the saved attempts were not substituted by a detail read');
+        }
+    } finally { shade?.destroy(); mounted?.reviewController?.destroy(); restoreDom(prior); }
+});
+
 for (const asPanel of [false, true]) for (const [words, expected] of [
     [{ wakeSummary: 'Export fixed.' }, 'Export fixed.'],
     [{ wakeSummary: 'Export fixed.', suggestedName: 'Export fixed.' }, ''],
@@ -1848,8 +2046,9 @@ test('Back to a let-go card lands on its moved work\'s portal when the work fact
     // view changed), the neighbour.
     const after = (id) => ({ 'r-next': 'r-last' })[id], before = (id) => ({ 'r-next': 'r-root' })[id];
     // [saved, the census's work id of r-last (none: it ended, no snapshot lists it), the work id its portal kept, links, read, lands]
-    for (const [saved, workId, kept, episodes, read, lands] of [
+    for (const [saved, workId, kept, episodes, read, lands, pageHeld] of [
         ['r-root', 'r-root', '', undefined, 409, 'portal'], ['r-root', 'r-last', '', undefined, 409, 'neighbour'],
+        ['r-root', 'r-root', '', undefined, 409, 'portal', true],
         ['r-next', 'r-root', '', { predecessorOf: before }, 409, 'portal'], ['r-next', 'r-root', '', { successorOf: after }, 409, 'portal'],
         ['r-next', 'r-root', '', undefined, 409, 'neighbour'], ['r-root', '', 'r-root', undefined, 409, 'portal'],
         ['r-next', '', 'r-root', { predecessorOf: before }, 409, 'portal'], ['r-next', '', '', { successorOf: after }, 409, 'portal'],
@@ -1901,7 +2100,7 @@ test('Back to a let-go card lands on its moved work\'s portal when the work fact
             const listed = workId ? [work_({ activity_id: 'r-last', chat_id: 7, kind: 'managed_task', project_id: 'alpha' }, { work_id: workId })] : [];
             shade = createRoomWork({
                 page, statusBadge: badge, messagesDiv: messages, ws: { isConnected: () => true }, reading, episodes,
-                historyPager: { pageOf: () => (letGo ? null : 'replay:left'), revisit },
+                historyPager: { pageOf: () => (letGo && !pageHeld ? null : 'replay:left'), revisit },
                 captureVisibleTimelineAnchor: anchors.captureVisibleTimelineAnchor, restoreVisibleTimelineAnchor: anchors.restoreVisibleTimelineAnchor,
                 works: () => workState([running('r-far'), ...listed], room('working')),
                 liveCardRecords: records, pendingSubmissions: new Map(),

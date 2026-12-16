@@ -417,6 +417,14 @@ def test_a_message_before_a_recent_quota_of_card_rows_is_named_from_one_bounded_
         "named, and read only on screen: this read cannot place it relative to the bottom"
 
 
+def test_latest_arrival_search_ignores_the_older_byte_cap(room, narrow_recent, monkeypatch):
+    room.deliver("root answer", 5)
+    child_words(room, 3)
+    monkeypatch.setattr(history_paging, "_PAGE_BYTES", 1)
+    recent = room.read(n_human="1")
+    assert recent["window"]["latest_message"] == {"history_id": room.row_id("root answer"), "out_of_order": True}
+
+
 def test_a_room_whose_chat_holds_no_standalone_message_names_nothing(room, narrow_recent):
     child_words(room, 6)
     message_bus.log_chat("in", room.chat_id, 7, "owner asks", ts=ts(40))
@@ -628,7 +636,7 @@ def test_a_search_that_found_the_newest_message_is_not_continued(room, narrow_re
     recent = room.read(n_human="2")
     assert recent["window"]["latest_message"] == {"history_id": room.row_id("root answer"), "out_of_order": True}
     assert "latest_before" not in recent["window"]
-    monkeypatch.setattr(history_paging, "_READ_CEILING_ROWS", 1)
+    monkeypatch.setattr(history_paging, "_PAGE_ROWS", 1)  # shrink the page, not the frozen batch's allowance
     assert not any("latest_message" in page["window"] for page in follow(room, recent["next_cursor"]))
 
 

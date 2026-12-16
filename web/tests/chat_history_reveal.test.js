@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatHistoryPager } from '../modules/chat_history.js';
-import { createHistoryReveal } from '../modules/chat_history_reveal.js';
+import { createHistoryReveal, protectedHistoryRows } from '../modules/chat_history_reveal.js';
 import { installDomDouble } from './dom_double.js';
 
 const recent = { messages: [{ history_id: 'chat:900', text: 'now' }], page_cursor: 'replay:recent', next_cursor: 'before:899',
@@ -172,6 +172,30 @@ test('a landing is the task’s card, else its own row, and nothing when the pag
     assert.equal(await reveal.revisit('replay:here', () => true), false, 'a read that failed for now: try again');
     result = { status: 'error', error: { status: 409 } };
     assert.equal(await reveal.revisit('replay:here', () => true), 'gone', 'the room changed: that page is no longer there');
+});
+
+test('a visible card heading does not pin unrelated pages; a clipped row is protected if actually selected', () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div'), root = env.el('div', { className: 'chat-live-card',
+            dataset: { historySource: 'progress', historyOffset: '9' } });
+        const head = env.el('div'), timeline = env.el('div', { dataset: { liveTimeline: '1' } });
+        const hidden = env.el('div', { dataset: { historyId: 'progress:12' } });
+        const line = env.el('div', { dataset: { historyId: 'progress:13' } });
+        const rect = (node, top, bottom) => {
+            node.getBoundingClientRect = () => ({ top, bottom });
+            node.getClientRects = () => [node.getBoundingClientRect()];
+        };
+        env.doc.body.append(feed); feed.append(root); root.append(head, timeline); timeline.append(hidden, line);
+        rect(feed, 100, 400); rect(head, 120, 150); rect(timeline, 160, 300);
+        rect(hidden, 135, 155); rect(line, 200, 240);
+        const records = new Map([['child', { root, summaryButtonEl: head, historyIds: new Set(['progress:9', 'progress:12', 'progress:13']) }]]);
+        env.doc.getSelection = () => ({ isCollapsed: true });
+        assert.deepEqual([...protectedHistoryRows(feed, records)].sort(), ['progress:13', 'progress:9']);
+        env.doc.getSelection = () => ({ isCollapsed: false, rangeCount: 1,
+            getRangeAt: () => ({ intersectsNode: candidate => hidden === candidate }) });
+        assert.deepEqual([...protectedHistoryRows(feed, records)].sort(), ['progress:12', 'progress:13', 'progress:9']);
+    } finally { env.restore(); }
 });
 
 test('an exact reference cannot fall back to a task, portal, retained origin or folded repeat', async () => {

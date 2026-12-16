@@ -67,14 +67,14 @@ test('a failed read is one ordinary notice per episode while its room shows; the
     assert.equal(r.notices[1].disposed, true, 'left or covered: withdrawn');
     r.controls.showNotice();
     assert.equal(r.notices.length, 2, 'told once in this episode');
-    r.controls.render(snapshot, { complete: true });
+    r.controls.render({ ...snapshot, canOlder: false }, { complete: true });
     assert.equal(r.note().textContent, 'Beginning of saved history');
     r.controls.destroy();
 });
 
 test('an inexact return is plain news told once; its explanation stays at the edge while true; states never notify', () => {
     const r = noticeRig();
-    const snapshot = { initialized: true, canOlder: true };
+    const snapshot = { initialized: true, canOlder: false };
     r.controls.render(snapshot, { complete: true }, true);
     assert.deepEqual(r.notices.map(n => [n.text, n.kind]), [['Saved position could not be restored exactly.', 'approximate']]);
     r.notices[0].dispose();
@@ -142,6 +142,10 @@ test('history chrome shares one control and derives completeness from physical c
     assert.equal(controls.olderButton.textContent, 'Load more history');
     assert.deepEqual(messages.children.map((node) => node.className), ['chat-load-older']);
     assert.equal(messages.querySelector('.chat-load-newer'), null);
+    // Conversation is all here, but this gesture still owes the last portions of its narration.
+    controls.render({ ...snapshot, loading: 'older' }, { complete: true, gaps: false });
+    assert.equal(controls.olderButton.disabled, true);
+    assert.equal(messages.querySelector('.chat-load-older-note').hidden, true, 'no Beginning beside its own continuation');
     const exhausted = { ...snapshot, canOlder: false, canNewer: false, olderExhausted: true };
     assert.equal(controls.render(exhausted, { complete: false, gaps: true }).complete, false,
         'EOF cannot certify physical coverage');

@@ -94,6 +94,130 @@ def page(*rows, after="next"):
     return {"messages": list(rows), "profile_scope": PROFILE, "after_cursor": after}
 
 
+def test_history_walks_only_hidden_portions_of_the_current_batch(client):
+    async def walk():
+        session, view = client(PROJECT)
+        view.older, view.after = "first+/=", "arrival"
+        reply = view.reply = ("row:fixture", "Selected reply target")
+        responses = {
+            "first+/=": {**page(), "has_more": True, "next_cursor": "metadata", "continues_page": True},
+            "metadata": {**page(saved("card receipt", pos=50, system_type="task_summary"),
+                                saved("silent narration", pos=49, is_progress=True, narration=False)),
+                         "has_more": True, "next_cursor": "words", "continues_page": True},
+            "words": {**page(saved("Older visible words", pos=30)),
+                      "has_more": True, "next_cursor": "next-batch", "continues_page": True},
+            "next-batch": {**page(), "has_more": True, "next_cursor": "advanced"},
+        }
+
+        async def read(query):
+            assert query["mode"] == "older" and query["chat_id"] == str(PROJECT.chat_id)
+            return responses[query["cursor"]]
+
+        session.gateway.history = read
+        await session.history("")
+        assert [read["cursor"] for read in session.gateway.reads] == ["first+/=", "metadata", "words"]
+        text = "\n".join(line for line, _ in session.term.voices)
+        assert text.count("Earlier messages") == 1 and "Older visible words" in text
+        assert "card receipt" not in text and "silent narration" not in text
+        assert (view.older, view.after, view.reply) == ("next-batch", "arrival", reply)
+
+        await session.history("")
+        assert session.gateway.reads[-1]["cursor"] == "next-batch" and view.older == "advanced"
+        assert any("Run /history for the next batch." in line for line, _ in session.term.voices)
+
+    asyncio.run(walk())
+
+
+def test_history_escape_keeps_editor_reply_and_unread_cursor():
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.document import Document
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    async def walk():
+        with create_pipe_input() as keys, create_app_session(input=keys, output=DummyOutput()):
+            gateway = Gateway()
+            session = cli.Session(gateway, "")
+            session.rooms[PROJECT.chat_id] = session.view = view = cli.RoomView(PROJECT)
+            session.ws, session.ready, session.online, session.profile = object(), True, True, PROFILE
+            view.older, view.after = "first", "arrival"
+            reply = view.reply = ("row:fixture", "Selected reply target")
+            waiting, retried = asyncio.Event(), asyncio.Event()
+            late = asyncio.get_running_loop().create_future()
+
+            async def read(query):
+                assert query["mode"] == "older" and query["chat_id"] == str(PROJECT.chat_id)
+                if query["cursor"] == "first":
+                    return {**page(), "has_more": True, "next_cursor": "unread", "continues_page": True}
+                assert query["cursor"] == "unread"
+                if not waiting.is_set():
+                    waiting.set()
+                    return await asyncio.shield(late)  # a checked local read can outlive its cancelled waiter
+                retried.set()
+                return {**page(saved("Resumed transcript", pos=4)), "has_more": False}
+
+            gateway.history = read
+            session.term.open_room(view.chat)
+            editor = asyncio.create_task(session.term.run())
+            try:
+                keys.send_text("/history\r")
+                await asyncio.wait_for(waiting.wait(), 3)
+                walk_task = session.modal
+                buffer = session.term.session.default_buffer
+                draft = buffer.document = Document("Unsent draft", cursor_position=4)
+                keys.send_text("\x1b")
+                await asyncio.wait({walk_task}, timeout=3)
+                assert walk_task.cancelled(), "Escape must stop the read without waiting for its response"
+                late.set_result({**page(saved("Abandoned response", pos=5)), "has_more": False})
+                assert buffer.document == draft and view.reply == reply
+                assert (view.older, view.after) == ("unread", "arrival") and not session.sync_task
+                buffer.reset()  # explicitly replace the draft with the next command
+                keys.send_text("/history\r")
+                await asyncio.wait_for(retried.wait(), 3)
+                assert view.older == "" and view.reply == reply
+                assert [q["cursor"] for q in gateway.reads] == ["first", "unread", "unread"]
+            finally:
+                jobs = [task for task in (editor, session.modal) if task is not None]
+                for task in jobs:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*jobs, return_exceptions=True)
+
+    asyncio.run(walk())
+
+
+@pytest.mark.parametrize("interruption", ["failure", "cancel", "cycle", "connection-change"])
+def test_history_keeps_the_last_confirmed_cursor_when_an_older_walk_stops(client, interruption):
+    async def walk():
+        session, view = client(PROJECT)
+        view.older = "oldest-read"
+
+        async def read(query):
+            if query["cursor"] == "oldest-read":
+                return {**page(), "has_more": True, "next_cursor": "unread", "continues_page": True}
+            assert query["cursor"] == "unread"
+            if interruption == "failure":
+                raise wire.WireError("temporary error")
+            if interruption == "cancel":
+                raise asyncio.CancelledError
+            if interruption == "cycle":
+                return {**page(), "has_more": True, "next_cursor": "oldest-read", "continues_page": True}
+            session.ws = object()
+            return {**page(saved("Late words from the old connection", pos=4)), "has_more": False}
+
+        session.gateway.history = read
+        if interruption == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await session.history("")
+        else:
+            await session.history("")
+        assert [read["cursor"] for read in session.gateway.reads] == ["oldest-read", "unread"]
+        assert view.older == "unread"
+        assert not any("Late words" in line for line, _ in session.term.voices)
+
+    asyncio.run(walk())
+
+
 def test_task_card_metadata_is_not_transcript_but_terminal_incidents_are(client):
     async def walk():
         session, view = client(PROJECT)

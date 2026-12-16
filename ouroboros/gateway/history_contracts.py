@@ -264,6 +264,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     text: Required[str]
     role: Required[Literal["user", "assistant", "system"]]
     ts: Required[str]  # the stored row's time, the same string its live frame carried
+    reading_at: str  # overrides ts for merging chronological portions, never for display
     is_progress: Required[bool]
     system_type: Required[str]  # the row's kind; "" for an ordinary message
     task_id: Required[str]
@@ -452,6 +453,7 @@ class ChatHistoryResponse(TypedDict, total=False):
     has_more: Required[bool]
     next_before_ts: str  # legacy, no longer sent
     next_cursor: Required[Optional[str]]  # pass back as ?cursor= for the next older page
+    continues_page: bool  # present only as true when next_cursor continues this bounded older batch
     page_cursor: Optional[str]  # re-reads this same page
     after_cursor: str  # the newest page and every ``after`` read: pass back as ?cursor= for what arrived since
     repairs: List[ChatHistoryMessage]  # an ``after`` read asked ``repair=settled``: the rows the window holds of a task

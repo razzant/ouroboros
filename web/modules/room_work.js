@@ -22,7 +22,7 @@ import { bindContentButton, confirmAndSendRestart } from './chat_activity.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { createStartFailure, startFailureCause, startingStatus } from './host_starting_status.js';
 import { compareTimelineOrder } from './chat_timeline_order.js';
-import { createHistoryReveal } from './chat_history_reveal.js';
+import { anchorTaskId } from './chat_history_reveal.js';
 import { readBand } from './project_read_state.js';
 import { fmt, tr, tx } from './i18n.js';
 import { verifiedRunTitle, workTitle } from './task_episodes.js';
@@ -171,7 +171,7 @@ export function createRoomWork({
     pendingSubmissions: pending = new Map(), pendingSuggestedNames: names = new Map(),
     cancelRunFromCard = null, refreshHeaderControlState = async () => {},
     captureVisibleTimelineAnchor = () => null, restoreVisibleTimelineAnchor = () => false, hostReady = () => true, hostBoot = () => null,
-    historyPager = null, showLatest = null, search = null, surfaceRow = (node) => node,
+    historyReveal: history = null, showLatest = null, search = null,
     episodes: { predecessorOf = () => undefined, successorOf = () => undefined } = {},
 } = {}) {
     if (!page || !statusBadge || !messagesDiv) return null;
@@ -182,7 +182,8 @@ export function createRoomWork({
         for (const step of [predecessorOf, successorOf]) for (let at = step(id); at && !ids.has(at); at = step(at)) ids.add(at);
         return ids;
     };
-    const readingEpisodes = anchor => listOf(anchor?.cardChain).flatMap(link => link?.taskId ? [...chained(String(link.taskId))] : []);
+    const readingEpisodes = anchor => [anchorTaskId(anchor), ...listOf(anchor?.cardChain).map(link => link?.taskId)]
+        .flatMap(id => id ? [...chained(String(id))] : []);
     const doc = page.ownerDocument;
     const uid = `room-work-${(sequence += 1)}`;
     const scope = asPanel ? 'project' : 'main';
@@ -320,8 +321,6 @@ export function createRoomWork({
     let navigationIntent = 0;
     const expanded = new Set();  // keys whose details are open (cleared on close)
     const lookups = new Map();   // id -> what a press found for an unloaded row, and for which census facts (cleared on close)
-    const history = historyPager && createHistoryReveal({ pager: historyPager, reading, feed: messagesDiv, records,
-        present: () => !destroyed && !page.hidden && page.isConnected, surface: surfaceRow });
     const views = new Map();     // key -> painted row
     const detailNames = new Map();
     const detailReads = new Set();
@@ -1235,16 +1234,6 @@ export function createRoomWork({
         // The reader was following the present: Back is the return to it.
         if (place?.present && showLatest) { backAnchor = null; hideBack(); await showLatest(); return; }
         reading.cancel();
-        // The member card the reader was reading under a team's map shows again first (a later pick may have put it
-        // away), its notes open when a line of them was read (a page read again draws the card folded), so its line
-        // lands exactly.
-        const reshow = () => {
-            const link = anchor.cardChain?.[0], record = records.get(link?.taskId || '');
-            const card = link?.node?.isConnected ? link.node : record?.root;
-            if (!card?.isConnected || !card.matches?.('.chat-live-card.subagent')) return;
-            const notes = anchor.lineKey && record?.root === card ? record.timelineEl : null;
-            surfaceRow(notes && card.contains(notes) ? notes : card);
-        };
         // The work left went on in a Project after its page was let go: its portal here (its Project's, so a landing
         // opens and reads nothing under it) stands for the saved cards when the work facts tie it to them (a work's first
         // root or current episode, as the room's snapshot lists it or the portal kept it once listed, so also after that
@@ -1261,23 +1250,29 @@ export function createRoomWork({
             const card = found.size === 1 ? records.get([...found][0])?.root : null;
             return card?.dataset?.portal === '1' && drawnCard({ root: card }) ? card : null;
         };
-        // In that order: the passage itself, the work's own portal, the page left read again when it was let go, and only
-        // then a mere neighbour (also when that page cannot be read again: 409, a binding changed the room's view since).
-        const restore = (neighbours = true) => {
-            reshow();
-            return restoreVisibleTimelineAnchor(anchor, { exact: true }) ? 'exact'
-                : restoreVisibleTimelineAnchor(anchor, { cardOnly: true, work: portal, neighbours }) ? 'near' : '';
+        const exact = () => {
+            if (place?.exact?.() === false) return false; // a surviving key can now show different words
+            history?.prepareReturn(anchor, place?.review);
+            return restoreVisibleTimelineAnchor(anchor, { exact: true });
         };
-        let returned = restore(!(place?.cursor && history && place.held?.() === false));
-        if (!returned && place?.cursor && history) {  // the page the reader left was let go: read it again
+        // A mounted passage remains usable even when the pager replaced its chain; a proven moved-work portal
+        // remains a near landing whether or not that old chain is held. Other fallbacks follow a needed replay.
+        let returned = exact() ? 'exact' : '';
+        const moved = !returned && portal();
+        if (moved && restoreVisibleTimelineAnchor({ node: moved, offset: anchor.cardChain?.at(-1)?.offset ?? anchor.offset },
+            { cardOnly: true })) returned = 'near';
+        if (!returned && (place?.held?.() !== false && place?.exact?.() !== false)
+            && restoreVisibleTimelineAnchor(anchor, { cardOnly: true, neighbours: false })) returned = 'near';
+        if (!returned && place?.cursor && history) {
             const drawn = await history.revisit(place.cursor, () => intent === navigationIntent);
             if (drawn === null) return;
             if (drawn === false) {  // the read failed for now: Back stays for another try
                 live.textContent = 'The earlier reading place could not be read. Try again.';
                 return;
             }
-            returned = restore();  // drawn again (200), or refused for good ('gone'): what stays loaded
+            if (drawn === true && exact()) returned = 'exact';  // a changed view may leave only a near place
         }
+        if (!returned && restoreVisibleTimelineAnchor(anchor, { cardOnly: true, work: portal })) returned = 'near';
         reading.stick = false;
         reading.scroll();
         backAnchor = null;

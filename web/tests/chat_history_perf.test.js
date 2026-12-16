@@ -144,9 +144,24 @@ test('history lookup preserves alias and duplicate copies while only physical st
     rows.pop();
     assert.equal(historyIslandAtEdge(feed, new Set(['chat:revision', 'chat:other'])), false,
         'the alias finds the caption but does not replace its physical stamp in a mixed card');
+    assert.equal(historyIslandAtEdge(feed, new Set(['chat:first']), ids), true,
+        'a mixed card may straddle contiguous retained groups');
+    assert.equal(historyIslandAtEdge(feed, new Set(['chat:first']), new Set(['chat:first'])), false,
+        'a physically held but disconnected island does not certify the edge');
     assert.equal(historyIslandAtEdge(feed, new Set(['chat:missing'])), false);
     card.getBoundingClientRect = () => ({ bottom: 99 });
     assert.equal(historyIslandAtEdge(feed, ids), false, 'the island is entirely above the read edge');
+});
+
+test('an unexpanded card can mark a newer edge by its own saved placement without mounted lines', () => {
+    const card = {
+        dataset: { historySource: 'progress', historyOffset: '41' }, classList: new Set(['chat-live-card']),
+        querySelectorAll: () => [], getBoundingClientRect: () => ({ bottom: 190 }),
+    };
+    card.classList.contains = key => card.classList.has(key);
+    const feed = { children: [card], querySelectorAll: () => [], getBoundingClientRect: () => ({ top: 100, bottom: 200 }) };
+    assert.equal(historyIslandAtEdge(feed, new Set(['progress:41'])), true);
+    assert.equal(historyIslandAtEdge(feed, new Set(['progress:42'])), false, 'no inference from matching task or nearby position');
 });
 
 test('a newer wheel gesture pages only once its retained island reaches the edge', async t => {

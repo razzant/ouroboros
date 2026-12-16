@@ -484,7 +484,8 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
     if (!identity) return false;
     if (summary.waitEpisode) {  // the same one row per wait kind as live
         const { changed, index, moved } = foldWaitRow(record, summary, { ts, sourceTs: row.ts || '', earliest: true });
-        if (index === -1 || moved) sortBySource(record);
+        if (index === -1) placeLastBySource(record);
+        else if (moved) sortBySource(record);
         return changed;
     }
     // A child's lifecycle is one evolving status, just as it is live. Its
@@ -603,6 +604,7 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
             item.replyAddress = summary.replyAddress;
             item.replyRole = summary.replyRole;
         }
+        sortBySource(record);
     } else {
         if (anchoredCardRow) anchoredRecords?.add(record);
         record.items.push({
@@ -623,14 +625,45 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
                 : evolving && !isCardRow ? `terminal-${String(key).replace(/[^A-Za-z0-9_-]/g, '-')}`
                 : `history-${identity.replace(/[^A-Za-z0-9_-]/g, '-')}`,
         });
+        placeLastBySource(record);
     }
-    sortBySource(record);
     return true;
+}
+
+const sourceTimes = new WeakMap();
+function sourceTime(item) {
+    const raw = item.sourceTs || '', cached = sourceTimes.get(item);
+    if (cached?.raw === raw) return cached.time;
+    const time = Date.parse(raw);
+    if (typeof raw === 'string' && /(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw)) sourceTimes.set(item, { raw, time });
+    return time;
+}
+
+// On millisecond ties, an absent position compares equal even when two other positions differ. That legacy order is
+// not transitive. Only insert into a demonstrably ordered prefix with comparable ties; mixed or corrected lines keep
+// the old stable sort, immediately, since replay also reads the order while adopting child answers.
+function placeLastBySource(record) {
+    const { items } = record, end = items.length - 1;
+    const last = items[end], time = sourceTime(last);
+    const compareTie = (a, b) => Number.isSafeInteger(a.historyPosition?.offset)
+        && Number.isSafeInteger(b.historyPosition?.offset) ? compareHistoryPosition(a.historyPosition, b.historyPosition) : NaN;
+    if (!Number.isFinite(time)) return sortBySource(record);
+    let before = end, priorTime = -Infinity;
+    for (let i = 0; i < end; i += 1) {
+        const at = sourceTime(items[i]);
+        if (!Number.isFinite(at) || at < priorTime || (at === priorTime && !(compareTie(items[i - 1], items[i]) <= 0)))
+            return sortBySource(record);
+        const order = at - time || compareTie(items[i], last);
+        if (Number.isNaN(order)) return sortBySource(record);
+        if (order > 0 && before === end) before = i;
+        priorTime = at;
+    }
+    if (before < end) items.splice(before, 0, items.pop());
 }
 
 export function sortBySource(record) {
     record.items.sort((a, b) => {
-        const first = Date.parse(a.sourceTs || ''), second = Date.parse(b.sourceTs || '');
+        const first = sourceTime(a), second = sourceTime(b);
         return (Number.isFinite(first) && Number.isFinite(second) ? first - second : 0)
             || compareHistoryPosition(a.historyPosition, b.historyPosition);
     });
@@ -643,15 +676,15 @@ export const historyStamps = root => [['[data-history-id]', 'historyId'], ['[dat
 
 /** The mounted history stamps of `feed` by id, and which of the `due` ids (those not retained) hold a node that is
  * protected: read before any row leaves, all in one layout. */
-export function classifyHistoryStamps(feed, ids, retained) {
+export function classifyHistoryStamps(feed, ids, retained, protect) {
     const byId = new Map();
-    for (const [key, node] of historyStamps(feed)) {
+    const stamps = historyStamps(feed);
+    for (const [key, node] of stamps) {
         if (!byId.has(key)) byId.set(key, []);
         byId.get(key).push(node);
     }
     const due = new Set([...ids].filter(id => !retained.has(id)));
-    const held = new Set([...due].filter(id => (byId.get(id) || []).some(node => historyNodeIsProtected(node, feed))));
-    return { byId, due, held };
+    return { byId, due, held: protect(stamps) };
 }
 
 /** A page can leave the rendered window only outside reading, focus and selection. */

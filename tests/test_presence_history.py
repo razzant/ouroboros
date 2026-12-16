@@ -794,6 +794,77 @@ def test_reads_around_a_row_sharing_its_time_begin_a_chain_of_their_own(tmp_path
     assert {history_id: by_row[history_id] for history_id in by_task} == by_task
 
 
+def _imported_room(root, chat_rows, progress_rows=402):
+    """One place room holding imported earlier messages, so its chat reads in time order
+    (``history_chronology``), with ordinary progress rows beside them; imports stored newest first."""
+    def arrival(n):
+        return {"ts": (OLD + timedelta(minutes=n)).isoformat(), "direction": "in", "chat_id": BULK_CHAT,
+                "type": "place_arrival", "text": f"old {n}", "source": "presence:chat",
+                "client_message_id": f"old {n}", "task_id": f"turn-{n}", "place_id": "place",
+                "historical_import": {"version": 1, "authorship": "participant",
+                                      "received_at": "2026-10-26T09:00:00+00:00"}}
+
+    def narration(n):
+        return {"ts": (OLD + timedelta(minutes=10_000 + n)).isoformat(), "chat_id": BULK_CHAT,
+                "task_id": "root", "content": f"progress {n}"}
+
+    (root / "logs").mkdir(parents=True)
+    (root / "logs" / "chat.jsonl").write_text("".join(json.dumps(arrival(n)) + "\n"
+                                                for n in reversed(range(chat_rows))), encoding="utf-8")
+    (root / "logs" / "progress.jsonl").write_text("".join(json.dumps(narration(n)) + "\n"
+                                                  for n in range(progress_rows)), encoding="utf-8")
+    from ouroboros import dialogue_import
+    dialogue_import.cutover(root)
+    if dialogue_import.pending_segments(root):
+        assert dialogue_import.run_dialogue_import(root)["state"] == "done"
+
+
+@pytest.mark.parametrize(("chat_rows", "n_human"), [(2, 1), (5, 2)],
+                         ids=["parked-at-the-beginning", "parked-mid-conversation"])
+def test_a_progress_only_continuation_parked_chat_span_claims_no_key_coverage(tmp_path, chat_rows, n_human):
+    """The reported case: a room of two imported conversation rows and 402 progress rows read with
+    ``n_human=1, n_progress=201`` -- the first older portion reaches the conversation's beginning
+    owing one progress row, so its continuation delivers progress alone and parks chat at
+    ``[0, 0)``. That empty span must carry no ``keys``: ``from: null, to: null`` would read as the
+    whole imported conversation (CLIENT_CONTRACT "Rooms with imported history"). The spans that
+    hold rows still name their cuts and meet from the beginning to the present, every portion
+    replays byte for byte by its ``page_cursor``, and the parked cut sits mid-conversation when
+    chat still owes rows below it."""
+    from ouroboros.gateway import history
+    root = tmp_path / "data"
+    _imported_room(root, chat_rows)
+
+    def read(cursor=None):
+        return json.loads(history._assemble_history_response(root, BULK_CHAT, n_human, 201, cursor))
+
+    pages, cursor = [], None
+    while True:
+        assert len(pages) < 4, 'the last page must terminate the walk'
+        pages.append(read(cursor))
+        assert not pages[-1]["coverage"]["spans"]["chat"]["gaps"]
+        if not pages[-1]["has_more"]:
+            break
+        cursor = pages[-1]["next_cursor"]
+    spans = [page["coverage"]["spans"]["chat"] for page in pages]
+    assert len(pages) == (3 if chat_rows == 2 else 4) and pages[1].get("continues_page") is True
+    assert sum(1 for page in pages if page.get("continues_page")) == 1  # only the portion owing progress
+    assert sorted(str(row.get("text", "")) for page in pages for row in page["messages"]
+                  if str(row.get("text", "")).startswith("old ")) == [f"old {n}" for n in range(chat_rows)]
+    assert sorted(str(row.get("text", "")) for page in pages for row in page["messages"]
+                  if str(row.get("text", "")).startswith("progress ")) == sorted(
+        f"progress {n}" for n in range(402))
+    parked = [span for span in spans if span["from"] == span["to"]]
+    assert len(parked) == 1 and "keys" not in parked[0]  # an empty span names no cuts
+    assert (parked[0]["from"] == 0) == (chat_rows == 2)  # at the beginning, or above unread rows
+    keyed = sorted((span for span in spans if "keys" in span), key=lambda span: -span["from"])
+    assert keyed[0]["keys"]["to"] is None and keyed[-1]["keys"]["from"] is None  # present ... beginning
+    assert all(older["keys"]["to"] == newer["keys"]["from"] for newer, older in zip(keyed, keyed[1:]))
+    for page in pages:
+        again = read(page["page_cursor"])
+        assert again["messages"] == page["messages"] and again["coverage"] == page["coverage"]
+        assert (again["has_more"], again.get("continues_page")) == (page["has_more"], page.get("continues_page"))
+
+
 def test_the_last_time_ordered_page_names_the_beginning(tmp_path):
     """1,100 rows read 100 at a time: the tenth older page ends on the room's first row and says so
     (no press lands on an empty page), and the beginning closes the coverage at 0."""
@@ -928,7 +999,7 @@ def test_reentry_and_memory_read_imported_rows_as_history(room):
 def test_real_pages_name_their_coverage_cuts_by_row_key(tmp_path):
     """The public ``keys`` of a room with imported history (CLIENT_CONTRACT §5) on real pages. Rows sharing one
     time paged 200 at a time name each cut by the first frozen row above it: adjacent spans share their cut from
-    the beginning (``from: null``; an empty last page closes it) to the present (``to: null``) under one frozen
+    the beginning (``from: null``) to the present (``to: null``) under one frozen
     end, and replays answer as read. A page around a row exactly adjacent to the newest page names the newest
     page's lower cut as its upper one; one row further names a lower cut, a row neither page delivered. A newer
     live arrival freezes a later read later and continues the ``after`` cursor; an import resets it."""
@@ -945,8 +1016,9 @@ def test_real_pages_name_their_coverage_cuts_by_row_key(tmp_path):
         return _read(root, quota, around="task:" + by_id[expected[-newest_rank]]["task_id"])
     chain, recent = _chain(root, 200), _read(root, 20)
     spans = [keys(page) for page in chain]
-    assert [len(page["messages"]) for page in chain] == [200, 200, 0]
-    assert spans[-1]["from"] is None and spans[-1]["to"] == spans[1]["from"]
+    # Older reads probe the next frozen key even at an exact work boundary; no empty click at the end.
+    assert [len(page["messages"]) for page in chain] == [200, 200]
+    assert spans[-1]["from"] is None and not chain[-1]["has_more"] and _delivered(chain) == expected
     assert spans[0]["to"] is None and spans[1]["to"] == spans[0]["from"]
     assert len({span["frozen"] for span in spans}) == 1
     assert [_read(root, 200, page["page_cursor"])["coverage"] for page in chain] == [page["coverage"] for page in chain]
@@ -1359,6 +1431,56 @@ def test_a_page_around_a_row_inside_one_second_begins_its_chain_and_its_keys_com
     assert far["coverage"]["spans"]["chat"]["keys"]["to"][:2] == [SECOND.isoformat(), 726]
     assert _triple(far["coverage"]["spans"]["chat"]["keys"]["to"]) < _triple(cut)
     assert (again["messages"], again["coverage"]) == (near["messages"], near["coverage"])
+
+
+def test_workload_cuts_page_and_replay_a_time_tie_and_keep_the_anchor(room, monkeypatch):
+    from ouroboros.gateway import history_chronology, history_paging
+
+    group = [ordered(n, n) for n in reversed(range(30, 42))]
+    assert room.http.post("/presence/history", json=body(*group)).status_code == 200
+    monkeypatch.setattr(history_chronology, "_RECENT_WINDOW_ROWS", 3)
+    monkeypatch.setattr(history_paging, "_PAGE_ROWS", 4)
+    task = next(entry.row["task_id"] for entry in ds.iter_rows(room.root, "chat")
+                if entry.row["text"] == "message 35")
+    with history_client(room.root) as client:
+        loaded = _pages(client, n_human=5)
+        assert _texts(loaded) == [f"message {n}" for n in range(30, 42)]
+        assert [len(_texts([page])) for page in loaded] == [5, 4, 1, 2]
+        assert [page.get("continues_page") for page in loaded] == [None, True, None, None]
+        for newer, older in zip(loaded, loaded[1:]):
+            assert newer["coverage"]["spans"]["chat"]["keys"]["from"] == older["coverage"]["spans"]["chat"]["keys"]["to"]
+        anchor = client.get("/api/chat/history", params={"chat_id": CHAT, "around": f"task:{task}"}).json()
+        assert any(message["history_id"] == anchor["anchor"]["history_id"] and message["text"] == "message 35"
+                   for message in anchor["messages"])
+        for original in [anchor, *reversed(loaded)]:
+            again = client.get("/api/chat/history", params={"chat_id": CHAT, "cursor": original["page_cursor"]}).json()
+            assert (again["messages"], again["coverage"]) == (original["messages"], original["coverage"])
+            assert again.get("continues_page") == original.get("continues_page")
+
+
+def test_revised_time_ordered_row_reaches_the_exact_byte_limit_and_keeps_the_next_key(room, monkeypatch):
+    from ouroboros.gateway import history_chronology, history_paging
+
+    assert room.http.post("/presence/history", json=body(*(ordered(n, n) for n in (4, 3, 2, 1)))).status_code == 200
+    stored = {entry.row["text"]: entry for entry in ds.iter_rows(room.root, "chat")}
+    crossing = stored["message 2"]
+    revised = "é" * 3000
+    current = ds.revise_text(room.root, "chat", crossing.seq, revised)
+    exact = len(ds.encode(current).encode("utf-8")) + 1
+    assert crossing.length + stored["message 1"].length < exact
+    monkeypatch.setattr(history_chronology, "_RECENT_WINDOW_ROWS", 2)
+    monkeypatch.setattr(history_paging, "_PAGE_BYTES", exact)
+    with history_client(room.root) as client:
+        first, older, last = _pages(client, n_human=2)
+        assert [row["text"] for row in first["messages"]] == ["message 3", "message 4"]
+        assert [row["text"] for row in older["messages"]] == [revised]
+        assert [row["text"] for row in last["messages"]] == ["message 1"]
+        assert older["messages"][0]["history_position"]["offset"] == crossing.seq
+        assert older["coverage"]["spans"]["chat"]["keys"]["from"] == last["coverage"]["spans"]["chat"]["keys"]["to"]
+        assert older["continues_page"] is True and last["has_more"] is False
+        again = client.get("/api/chat/history", params={"chat_id": CHAT, "cursor": older["page_cursor"]}).json()
+        assert (again["messages"], again["coverage"], again["next_cursor"], again["continues_page"]) == (
+            older["messages"], older["coverage"], older["next_cursor"], True)
 
 
 def test_rows_without_a_source_order_keep_their_stored_position_before_ordered_ones(room):
