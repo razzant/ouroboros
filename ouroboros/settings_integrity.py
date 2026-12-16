@@ -392,9 +392,9 @@ def runtime_environ() -> dict[str, str]:
     env.pop("OUROBOROS_MANAGED_REPO_DIR", None)
     from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
 
-    live_record = _projection_record(env)
+    record = _projection_record(env)
     # This process's launch map, beneath its own mirror: the route overlay below rewrites the variable.
-    launch_tiers = operator_inputs(env, record=live_record, keys=frozenset({tiers})).get(tiers)
+    launch_tiers = operator_inputs(env, record=record, keys=frozenset({tiers})).get(tiers)
     snapshot = _TASK_SETTINGS.get()
     if snapshot is not None:
         for key in _projected_keys() | snapshot.settings.keys():
@@ -403,35 +403,32 @@ def runtime_environ() -> dict[str, str]:
                     env.pop(key, None)
                 else:
                     env[key] = snapshot.environ[key]
-        if live_record is not None:
+        if record is not None:
             # An immediate or restart setting's string takes no task overlay: the provenance of its launch input
             # follows the live generation, a next-task setting's the task's.
             live = {key for key in numeric_keys() if not _next_task_setting(key)}
             task = _projection_record(env) or {}
             merged = {k: v for k, v in task.items() if k not in live and k != _SHADOWED_CAP_INPUTS}
-            merged.update({k: live_record[k] for k in live if k in live_record})
-            shadows = {k: v for source, own in ((task, False), (live_record, True))
+            merged.update({k: record[k] for k in live if k in record})
+            shadows = {k: v for source, own in ((task, False), (record, True))
                        if isinstance(source.get(_SHADOWED_CAP_INPUTS), dict)
                        for k, v in source[_SHADOWED_CAP_INPUTS].items() if (k in live) is own}
             if shadows:
                 merged[_SHADOWED_CAP_INPUTS] = shadows
-            env[PROJECTED_SETTINGS_ENV] = json.dumps(merged, sort_keys=True)
+            record = merged
     from ouroboros.deployment_policy import effective_environ
     from ouroboros.route_choice import live_environ_overlay
 
     found = env.get(tiers)
     live_environ_overlay(env)  # a model call in a child (vision) uses the current model and key, never a cleared one
-    # The OpenAI SDK uses its default endpoint only when the variable is absent.
-    # Keep the effective blank inside Settings and omit it in the child's copy.
-    empty_endpoint = env.get("OPENAI_BASE_URL") == ""
-    if empty_endpoint:
+    # Keep the effective blank in Settings. The OpenAI SDK needs an absent variable to use its default.
+    if env.get("OPENAI_BASE_URL") == "":
         del env["OPENAI_BASE_URL"]
-    if live_record is not None:
+        if record is not None and "OPENAI_BASE_URL" in record:
+            record["OPENAI_BASE_URL"] = env_digest(None)
+    if record is not None:
         # The tier map's provenance follows the string the child gets, as the task and then the live route overlay
         # left it, beside the launch map this process started with.
-        record = _projection_record(env) or {}
-        if empty_endpoint and "OPENAI_BASE_URL" in record:
-            record["OPENAI_BASE_URL"] = env_digest(None)
         note_launch_input(record, tiers, env.get(tiers), launch_tiers)
         env[PROJECTED_SETTINGS_ENV] = json.dumps(record, sort_keys=True)
     elif env.get(tiers) != found:
