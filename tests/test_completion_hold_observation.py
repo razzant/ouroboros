@@ -1269,8 +1269,8 @@ def test_the_works_a_task_started_ride_a_due_notice_and_never_return_an_answer_a
 def test_the_notice_shows_this_works_own_words_and_names_the_whole_document(tmp_path, monkeypatch):
     """The ask shows the rows of this work's tree and no other row: the room, marked and context rows are named by the
     reader of the whole document with its count and size, also when the tree has no rows, when the merge into that
-    document drops or moves a row, and up to the last character of a page. Store gaps are shown as they are; own
-    words longer than a page are paged as that document is."""
+    document drops or moves a row, and at any length. Store gaps are shown as they are; own words longer than a page go
+    on in that document, where they lead it."""
     import re
 
     import ouroboros.owner_words as owner_words
@@ -1311,9 +1311,12 @@ def test_the_notice_shows_this_works_own_words_and_names_the_whole_document(tmp_
     frame = len(owner_words.render_owner_words(long(1), audience="reviewer", root_task_id="t")) - 1
     _words, notice = ask(long(DEFAULT_TOOL_RESULT_LIMIT - frame), long(DEFAULT_TOOL_RESULT_LIMIT - frame) + marked)
     assert "standing note" not in notice and "memory_read(owner_words=true), 6 row(s)" in notice, "a full page is whole"
-    words, notice = ask(long(DEFAULT_TOOL_RESULT_LIMIT * 2), long(DEFAULT_TOOL_RESULT_LIMIT * 2) + marked, [gap])
-    start = int(re.search(r"memory_read\(owner_words=true, start=(\d+)\)", notice).group(1))
-    assert "chars 0–" in notice and words[:start] in notice and gap in notice and "standing note" not in notice
+    for size in (DEFAULT_TOOL_RESULT_LIMIT - frame + 1, DEFAULT_TOOL_RESULT_LIMIT * 2):
+        for merged in (long(size) + marked, marked + long(size)):  # this work's words lead the document, or do not
+            words, notice = ask(long(size), merged, [gap])
+            start = int(re.search(r"memory_read\(owner_words=true, start=(\d+)\)", notice).group(1))
+            assert "chars 0–" in notice and gap in notice and "standing note" not in notice
+            assert start == 0 if merged[0] is marked[0] else words[:start] in notice and start > 10_000
 
 
 @pytest.mark.parametrize("level", ["observe", "full"])

@@ -405,24 +405,24 @@ def _bounded_ask_block(label: str, text: str, page: int, task_id: str, *, source
 def _work_words_lines(ctx: Any, page: int) -> list[str]:
     """My human's words for this work as its tree holds them (its opening, later words, its cards' answers, what it
     inherited). The rows in force for it that are not its ask (its room's, those marks point at, those held as
-    context) are named by the reader of the whole document, its count and size. Store gaps stay visible; own words
-    longer than a page are paged as that document is, which they lead."""
+    context) are named by the reader of the whole document, its count and size. Store gaps stay visible. Own words
+    longer than a page show their first page and go on in that document: where they lead it, else from its start."""
     from ouroboros.owner_words import _ctx_metadata, _tree_words, render_owner_words, work_words
     from ouroboros.tool_capabilities import result_window
 
     root = str(_ctx_metadata(ctx).get("root_task_id") or getattr(ctx, "task_id", "") or "")
     rows, absent, gaps = work_words(ctx)
-    # Same arguments as work_words_text, so a page here and memory_read(owner_words=true, start=N) index one exact string.
+    # Same arguments as work_words_text, so memory_read(owner_words=true, start=N) indexes this exact string.
     words = render_owner_words(rows, absent, audience="reviewer", root_task_id=root, gaps=gaps)
     if not rows:
         return [words] if words else []
     own = render_owner_words(_tree_words(ctx, read=True)[0], audience="reviewer", root_task_id=root)
-    if len(own) > page:
-        return [result_window("My human's words for this work", words, 0, page,
-                              lambda n: f"memory_read(owner_words=true, start={n})"), *gaps]
+    shown = own if len(own) <= page else result_window(
+        "My human's words for this work", own, 0, page,
+        lambda n: f"memory_read(owner_words=true, start={n if words.startswith(own[:n]) else 0})")
     if own == words:
-        return [own]
-    return [*([own] if own else []),
+        return [shown]
+    return [*([shown] if shown else []),
             "All rows in force for this work, with those that are not its ask (its room's, those marks point at, those "
             f"held as context): memory_read(owner_words=true), {len(rows)} row(s), {len(words):,} chars.", *gaps]
 
