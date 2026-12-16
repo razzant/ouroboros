@@ -1077,6 +1077,19 @@ def test_the_notice_offers_a_result_review_only_where_this_actor_can_ask_for_one
     assert "run a discriminating check (verify_and_record)" in notice and "deliver your complete answer now citing" in notice
 
 
+def _word_row(text, source="owner_mailbox", carrier="", minute=0, **extra):
+    return {"text": text, "source": source, "task_id": "t", "carrier": carrier or source, "ts": f"2026-12-15T22:{minute:02d}:00Z",
+            "ref": f"row:1@2026-12-15T22:{minute:02d}:00Z#{minute:012d}", **extra}
+
+
+def _owner_rows(monkeypatch, tree, merged=None, gaps=()):
+    """This work's tree rows and the merged list ``owner_words.work_words`` returns (the tree first, in place)."""
+    import ouroboros.owner_words as owner_words
+
+    monkeypatch.setattr(owner_words, "_tree_words", lambda ctx, *, read=False, also=(): (list(tree), None, {}))
+    monkeypatch.setattr(owner_words, "work_words", lambda ctx: (list(tree if merged is None else merged), "", list(gaps)))
+
+
 def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(tmp_path, monkeypatch):
     """The finish door leads with the ask from typed sources (never rows[0]) and offers its ways unranked:
     headless initial_text, stamped Main initial_user, delegated child with inherited owner words + own
@@ -1089,8 +1102,7 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
 
     tools, trace, _content = _nudge_case("pre_delivery_notice", tmp_path, monkeypatch)
     monkeypatch.setattr("ouroboros.config.get_task_review_mode", lambda: "auto")
-    monkeypatch.setattr(owner_words, "work_words_text",
-                        lambda ctx, *, audience="reviewer": f"## My human's words ({audience})\n[t1] keep the CLI flags")
+    _owner_rows(monkeypatch, [_word_row("keep the CLI flags")])
     monkeypatch.setattr(owner_words, "schedule_items", lambda ctx: [])
 
     # 1) Headless unstamped initial_text (+ separate expected_output, even as substring or over >15K opening).
@@ -1159,13 +1171,10 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
 
     # 7) Long ask (> DEFAULT_TOOL_RESULT_LIMIT): exact zero-gap seam with memory_read(owner_words=true, start=N)!
     page = DEFAULT_TOOL_RESULT_LIMIT
-    real_words = owner_words.render_owner_words(
-        [{"source": "initial_user", "text": " ".join(f"tok{i:04d}" for i in range(2600)), "ts": "2026-12-10T00:00:00Z", "ref": "row:1"}],
-        [], audience="reviewer", root_task_id="task-h",
-    )
-    assert len(real_words) > page
+    _owner_rows(monkeypatch, [_word_row(" ".join(f"tok{i:04d}" for i in range(2600)), "initial_user")])
     tools._ctx._owner_directives = [{"source": "initial_text", "content": "x" * (page + 1)}]
-    monkeypatch.setattr(owner_words, "work_words_text", lambda ctx, *, audience="reviewer": real_words if audience == "reviewer" else "WRONG_AUDIENCE")
+    real_words = owner_words.work_words_text(tools._ctx)  # the document memory_read(owner_words=true) pages
+    assert len(real_words) > page
     long_notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
     assert "opening of this conversation" in long_notice and "x" * (page + 1) not in long_notice
     import re
@@ -1177,8 +1186,7 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
 
     # 8) Store failure reading owner words keeps the in-memory assignment intact.
     tools._ctx._owner_directives = [{"source": "initial_text", "content": "Keep this assignment"}]
-    monkeypatch.setattr(owner_words, "work_words_text",
-                        lambda ctx, *, audience="reviewer": (_ for _ in ()).throw(OSError("store")))
+    monkeypatch.setattr(owner_words, "work_words", lambda ctx: (_ for _ in ()).throw(OSError("store")))
     degraded = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
     assert "Keep this assignment" in degraded and "My human's words could not be re-read here (OSError)" in degraded
 
@@ -1194,8 +1202,7 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
     assert "earlier pre-delivery notice above" in second_claim and "Keep this assignment" not in second_claim
     # Now new same-turn owner steering (both owner_mailbox and second place_confirmed) changes digest -> fresh ask!
     tools._ctx._red_check_noticed = False
-    monkeypatch.setattr(owner_words, "work_words_text",
-                        lambda ctx, *, audience="reviewer": "## My human's words\nAlso include row totals.")
+    _owner_rows(monkeypatch, [_word_row("Also include row totals.")])
     steered_claim = _claim_pre_delivery_notice(tools, tmp_path, "task-h", trace, receipt_rows=red_receipt)
     assert "Also include row totals." in steered_claim
     tools._ctx._red_check_noticed = False
@@ -1210,33 +1217,38 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
 
 
 def test_the_works_a_task_started_ride_a_due_notice_and_never_return_an_answer_alone(tmp_path, monkeypatch):
-    """The independent works this task started that still run or wait go on after it ends; the notice names them
-    (``objective_author``, one read of the published queue) beside facts that are due anyway, at either door, and
-    they alone neither return an answer nor latch a part. A work from the same owner row started by another task,
-    this task's own child and this task itself are not named."""
-    import ouroboros.owner_words as owner_words
+    """The notice names every independent work the published queue lists as started by this task (one read: a
+    scheduled work by its recorded origin, whoever edited its text since; any other by its objective's author), by id,
+    title and queue state, beside facts that are due anyway, at either door; they alone neither return an answer nor
+    latch a part. A work from the same owner row started by another task, this task's own child and this task itself
+    are not named."""
     from ouroboros.loop_nudges import _claim_pre_delivery_notice, _pre_delivery_facts
 
     tools, trace, content = _nudge_case("pre_delivery_notice", tmp_path, monkeypatch)
     monkeypatch.setattr("ouroboros.config.get_task_review_mode", lambda: "auto")
-    monkeypatch.setattr(owner_words, "work_words_text", lambda ctx, *, audience="reviewer": "")
+    _owner_rows(monkeypatch, [])
     origin = {"origin_message_ref": "msg-1"}
 
-    def row(task_id, author, title, **task):
-        meta = {**origin, **({"objective_author": {"kind": "task", "task_id": author}} if author else {})}
+    def row(task_id, author, title, origin_task_id="", **task):
+        meta = {**origin, **({"objective_author": {"kind": "task", "task_id": author}} if author else {}),
+                **({"origin_task_id": origin_task_id} if origin_task_id else {})}
         return {"id": task_id, "task": {"id": task_id, "title": title, "metadata": meta, **task}}
 
     (tmp_path / "state").mkdir()
     (tmp_path / "state" / "queue_snapshot.json").write_text(json.dumps({
         "running": [row("t", "", "this task", chat_id=1), row("r-own", "t", "Sound pass", project_id="p1"),
                     row("r-peer", "x", "Peer work", chat_id=1), row("c-child", "t", "Child", parent_task_id="t")],
-        "pending": [row("r-queued", "t", "Next scene", chat_id=1)],
+        "pending": [row("r-queued", "t", "Next scene", chat_id=1),
+                    row("f-mine", "x", "Check deploy", origin_task_id="t"),  # A's follow-up whose text B edited
+                    row("f-theirs", "t", "Their check", origin_task_id="x"),  # B's follow-up whose text A edited
+                    *(row(f"r-{i:02d}", "t", f"Batch {i}") for i in range(11))],
     }), encoding="utf-8")
 
     notice = _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0]
-    started = next(line for line in notice.split("\n") if line.startswith("Started by this task"))
-    assert started.index('r-own "Sound pass" (project=p1, running)') < started.index(
-        'r-queued "Next scene" (chat=1, scheduled)')
+    started = next(line for line in notice.split("\n") if line.startswith("Independent works this task started"))
+    assert started.index('r-own "Sound pass" (running)') < started.index('r-queued "Next scene" (scheduled)')
+    assert 'f-mine "Check deploy" (scheduled)' in started and "f-theirs" not in started
+    assert all(f"r-{i:02d}" in started for i in range(11)) and "more" not in started and "p1" not in started
     assert "r-peer" not in notice and "c-child" not in notice and '"this task"' not in notice
     assert notice.index(started) > notice.index("Ways forward"), "after the facts, before the closing line"
 
@@ -1253,10 +1265,10 @@ def test_the_works_a_task_started_ride_a_due_notice_and_never_return_an_answer_a
 
 
 def test_the_notice_shows_this_works_own_words_and_names_the_rest_by_its_exact_start(tmp_path, monkeypatch):
-    """The ask shows the rows of this work's tree as they lead the one document ``memory_read(owner_words=true)``
-    reads, and names the rest of it (room, marked and context rows) by size and the start of its first unshown
-    character. Where the tree's own rendering is not that document's start, or does not fit a page, the document's
-    first page stands as before."""
+    """The ask shows the rows of this work's tree, which lead the merged list in place, rendered as they lead the one
+    document ``memory_read(owner_words=true)`` pages (a later carrier's enrichment included), and names the rows after
+    them (room, marked and context rows) by count, size and the start of their first character. With no rows of its
+    own the work shows only that line; store gaps are shown as they are; own words longer than a page are paged."""
     import re
 
     import ouroboros.owner_words as owner_words
@@ -1268,32 +1280,41 @@ def test_the_notice_shows_this_works_own_words_and_names_the_rest_by_its_exact_s
     monkeypatch.setattr(owner_words, "schedule_items", lambda ctx: [])
     tools._ctx.task_id, tools._ctx._owner_directives = "t", []
 
-    def row(text, source, carrier, minute):
-        return {"text": text, "source": source, "task_id": "t", "carrier": carrier,
-                "ts": f"2026-12-15T22:{minute:02d}:00Z", "ref": f"row:1@2026-12-15T22:{minute:02d}:00Z#{minute:012d}"}
+    def ask(tree, merged=None, gaps=()):
+        _owner_rows(monkeypatch, tree, merged, gaps)
+        words = owner_words.work_words_text(tools._ctx)
+        notice = _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0]
+        found = re.search(r"memory_read\(owner_words=true, start=(\d+)\)", notice)
+        return words, notice, int(found.group(1)) if found else None
 
-    tree = [row("pick up every stopped Cursor task", "origin_message", "origin_message", 10),
-            row("I am going to sleep, finish it", "owner_mailbox", "owner_mailbox", 59)]
-    marked = [row(f"an October standing note {i}", "marked_message", "marked", i) for i in range(5)]
-    monkeypatch.setattr(owner_words, "_tree_words", lambda ctx, *, read=False, also=(): (tree, tmp_path, {}))
-    monkeypatch.setattr(owner_words, "work_words", lambda ctx: (tree + marked, "", []))
-    words = owner_words.work_words_text(tools._ctx)
+    opening = _word_row("pick up every stopped Cursor task", "origin_message", minute=10)
+    inherited = _word_row("keep the budget under 800", "owner_mailbox", "went to t-parent", minute=5)
+    late = _word_row("I am going to sleep, finish it", minute=59)
+    room_copy = {**opening, "carrier": "room", "attachments": [{"name": "log.txt", "mime": "text/plain", "size": 10}]}
+    marked = [_word_row(f"an October standing note {i}", "marked_message", "marked", minute=20 + i) for i in range(5)]
+    tree = [inherited, opening, late]
+    merged = owner_words._deduped(tree + [room_copy] + marked)  # the room's copy lends its files to the opening in place
+    assert merged[1]["attachments"] and len(merged) == 8
 
-    notice = _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0]
-    start = int(re.search(r"memory_read\(owner_words=true, start=(\d+)\)", notice).group(1))
-    assert words[:start] in notice and "finish it" in notice and "October standing note" not in notice
-    assert words[start:].startswith("\n\n") and f"{len(words) - start:,} chars" in notice
-    assert notice.index("finish it") < notice.index("Further words of my human") < notice.index("No confirmed check run")
+    words, notice, start = ask(tree, merged)
+    assert words[:start] in notice and "log.txt" in words[:start] and "finish it" in words[:start]
+    assert words[start:].startswith("\n\n[") and "standing note" not in notice, "the next row starts right after N"
+    assert "holds 5 more row(s)" in notice and f"{len(words) - start:,} chars" in notice
+    assert notice.index("finish it") < notice.index("Beyond this work's own rows") < notice.index("No confirmed check run")
 
-    first = dict(tree[0], reply_beside="(a later carrier's addition)")  # the first row as a later carrier left it
-    monkeypatch.setattr(owner_words, "work_words", lambda ctx: ([first, tree[1], *marked], "", []))
-    assert "October standing note 4" in _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0], "the page as before"
+    words, notice, start = ask([], marked)
+    assert start == 0 and "standing note" not in notice and "holds 5 more row(s)" in notice, "only this work's words"
 
-    long_tree = [row("w" * DEFAULT_TOOL_RESULT_LIMIT, "owner_mailbox", "owner_mailbox", 30)]
-    monkeypatch.setattr(owner_words, "_tree_words", lambda ctx, *, read=False, also=(): (long_tree, tmp_path, {}))
-    monkeypatch.setattr(owner_words, "work_words", lambda ctx: (long_tree + marked, "", []))
-    paged = _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0]
-    assert "Further words of my human" not in paged and "My human's words for this work\nchars 0–" in paged
+    gap = "Room rows could not be read now (OSError)."
+    words, notice, start = ask(tree, tree, [gap])
+    assert start is None and words in notice and gap in notice and "Beyond this work's own rows" not in notice
+    words, notice, start = ask(tree, merged, [gap])
+    assert words.endswith(gap) and gap in notice and "standing note" not in notice
+
+    long_tree = [_word_row(" ".join(f"tok{i:04d}" for i in range(DEFAULT_TOOL_RESULT_LIMIT // 8)), minute=30)]
+    words, notice, start = ask(long_tree, long_tree + marked, [gap])
+    assert "Beyond this work's own rows" not in notice and "My human's words for this work\nchars 0–" in notice
+    assert words[start - 40:start] in notice and words[start:start + 40] not in notice and gap in notice
 
 
 @pytest.mark.parametrize("level", ["observe", "full"])
