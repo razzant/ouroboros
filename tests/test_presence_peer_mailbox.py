@@ -166,12 +166,58 @@ def test_settled_presence_is_not_a_new_mailbox_target(tmp_path, status):
     a contract that withholds get_task_result keeps the bare fact, never a call dispatch would refuse."""
     tid = _inline(tmp_path)
     write_task_result(tmp_path, tid, status, result="settled")
-    lead = f"⚠️ TASK_NOT_ACTIVE: task {tid} is already {status}; the message was not delivered."
+    lead = (f"⚠️ TASK_NOT_ACTIVE: task {tid} is already {status}; the message was not delivered. Recorded about it: "
+            "no continuation is recorded (no Continue or retry).")
     assert _forward_to_worker(_ctx(tmp_path), tid, "no") == f"{lead} get_task_result(task_id={tid!r}) reads its result."
     withheld = _ctx(tmp_path)
     withheld.task_metadata = {"disabled_tools": ["get_task_result"]}
     assert _forward_to_worker(withheld, tid, "no") == lead
     assert drain_owner_entries(tmp_path, tid) == []
+
+
+def test_a_letter_to_ended_work_names_its_room_and_what_continues_it(tmp_path):
+    """Both directions: the refusal names the ended work's room by name and its recorded continuation with its state
+    (an admitted Continue and its status, the latest of a chain, one not admitted yet, a retry under another id, also
+    when that retry still runs and the sender cannot write to it); a same-id retry is no successor; a place's focus and
+    a helper outside its own tree, which hold no cross-focus catalogue, keep the bare refusal."""
+    from ouroboros.owner_continue import binding_sha
+    from ouroboros.projects_registry import create_project
+
+    def claim(predecessor, successor, state="admitted"):
+        binding = {"predecessor_task_id": predecessor, "successor_task_id": successor, "action_nonce": "press-0001-abc"}
+        return {"by": {}, "successor_task_id": successor, "action_nonce": "press-0001-abc", "binding": binding,
+                "binding_sha256": binding_sha(binding), "state": state}
+
+    chat = int(create_project(tmp_path, "cursor-room", name="Cursor room")["chat_id"])
+    write_task_result(tmp_path, "lead", "completed", chat_id=chat, title="Pick up Cursor tasks",
+                      retry_task_id="lead", continued_by=claim("lead", "lead-next"))
+    write_task_result(tmp_path, "lead-next", "running", chat_id=chat)
+    lead = "⚠️ TASK_NOT_ACTIVE: task lead is already completed; the message was not delivered."
+    named = ' Recorded about it: "Pick up Cursor tasks" in Project "Cursor room"; '
+    read = " get_task_result(task_id='lead') reads its result."
+    assert _forward_to_worker(_ctx(tmp_path), "lead", "no") == (
+        f"{lead}{named}Continue: task lead-next (running).{read}")
+    write_task_result(tmp_path, "lead-next", "completed", chat_id=chat, continued_by=claim("lead-next", "lead-3", "prepared"))
+    assert _forward_to_worker(_ctx(tmp_path), "lead", "no") == (
+        f"{lead}{named}Continue, latest of 2: task lead-3 (not admitted yet).{read}")
+    place = _ctx(tmp_path)
+    place.task_metadata = {"presence": {"binding_id": "1" * 32}}
+    assert _forward_to_worker(place, "lead", "no") == f"{lead}{read}"
+    for tree, facts in (("lead", f"{named}Continue, latest of 2: task lead-3 (not admitted yet)."), ("other", "")):
+        helper = _ctx(tmp_path, task_id="helper")  # a helper hears it of its own tree only
+        helper.task_metadata = {"parent_task_id": tree, "root_task_id": tree, "delegation_role": "subagent"}
+        assert _forward_to_worker(helper, "lead", "no") == f"{lead}{facts}{read}"
+    write_task_result(tmp_path, "old", "failed", chat_id=1, superseded_by="old-r", retry_task_id="old-r")
+    write_task_result(tmp_path, "old-r", "running", chat_id=1, supersedes_task_id="old", original_task_id="old",
+                      timeout_retry_from="old")
+    refused = _forward_to_worker(_ctx(tmp_path), "old", "no")
+    assert refused.startswith("⚠️ TASK_FORBIDDEN: task old is neither") and refused.endswith(
+        "inline Presence mailbox. Recorded about it: in Main; retried as task old-r (running).")
+    write_task_result(tmp_path, "old-r", "completed", chat_id=1, supersedes_task_id="old", original_task_id="old",
+                      timeout_retry_from="old")
+    assert "Recorded about it: in Main; retried as task old-r (completed). get_task_result(" in _forward_to_worker(
+        _ctx(tmp_path), "old", "no")
+    assert drain_owner_entries(tmp_path, "lead") == drain_owner_entries(tmp_path, "old") == []
 
 
 def test_cancellation_and_missing_sender_context_still_refuse(tmp_path, monkeypatch):
