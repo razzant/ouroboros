@@ -1743,6 +1743,8 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
     url = server["url"]
     selected = (tmp_path / "Field notes").resolve()
     selected.mkdir()
+    for index in range(12):
+        (selected / f"Field survey {index + 1:02}").mkdir()
     frames = producer_evidence_dir(tmp_path / "frames", f"project-picker-{theme}")
     with sync_api.sync_playwright() as pw:
         browser = _browser(pw, "chromium")
@@ -1773,6 +1775,7 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
             target = page.locator("[data-np-selected]")
             select = page.get_by_role("button", name="Select this folder", exact=True)
             at = page.locator("[data-np-path] strong")
+            directory_list = page.locator("[data-np-dirs]")
 
             def open_path(path):
                 address.fill(str(path))
@@ -1781,6 +1784,9 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
 
             def stage():
                 open_path(selected)
+                expect(page.get_by_role("button", name="Field survey 01", exact=True)).to_be_visible()
+                expect(directory_list).to_have_attribute("data-scroll-below", "")
+                expect(directory_list).not_to_have_attribute("data-scroll-above", "")
                 expect(target).to_have_text("No folder selected.")
                 select.click()
                 expect(target).to_have_text(f"Selected folder: {selected}")
@@ -1802,6 +1808,10 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
                 expect(page.get_by_role("button", name=selected.anchor, exact=True)).to_be_visible()
             page.screenshot(path=str(frames / "roots.png"))
             stage()
+            page.screenshot(path=str(frames / "new-project-dirs.png"))
+            directory_list.evaluate("el => { el.scrollTop = el.scrollHeight; }")
+            expect(directory_list).to_have_attribute("data-scroll-above", "")
+            expect(directory_list).not_to_have_attribute("data-scroll-below", "")
             open_path(selected.parent)
             expect(target).to_have_text(f"Selected folder: {selected}")
             expect(page.locator("[data-np-trust]")).to_be_in_viewport(ratio=1)

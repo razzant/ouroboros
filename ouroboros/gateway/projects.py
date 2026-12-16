@@ -553,7 +553,7 @@ def _list_project_dirs(raw: str) -> JSONResponse:
 
         from ouroboros.platform_drives import windows_drive_roots
         from ouroboros.platform_layer import IS_WINDOWS
-        from ouroboros.project_sources import project_folder_jail
+        from ouroboros.project_sources import project_folder_jail, within_project_folder_jail
 
         jail = project_folder_jail()
         home = _pathlib.Path.home().resolve()
@@ -575,7 +575,7 @@ def _list_project_dirs(raw: str) -> JSONResponse:
         except (OSError, RuntimeError, ValueError):
             return JSONResponse({"error": "path is not usable"}, status_code=400)
         # Check the resolved boundary before giving existence-dependent responses.
-        if jail is not None and not base.is_relative_to(jail):
+        if jail is not None and not within_project_folder_jail(base, jail):
             return JSONResponse({"error": "directory browsing is confined to the configured user files root"},
                                 status_code=400)
         if not base.exists():
@@ -593,7 +593,7 @@ def _list_project_dirs(raw: str) -> JSONResponse:
             try:
                 if child.name.startswith("."):
                     continue
-                if jail is not None and not child.resolve().is_relative_to(jail):
+                if jail is not None and not within_project_folder_jail(child.resolve(), jail):
                     continue
                 if not child.is_dir():
                     continue
@@ -601,7 +601,7 @@ def _list_project_dirs(raw: str) -> JSONResponse:
                     truncated = True
                     break
                 marker = child / ".git"
-                is_git = (jail is None or marker.resolve().is_relative_to(jail)) and marker.exists()
+                is_git = (jail is None or within_project_folder_jail(marker.resolve(), jail)) and marker.exists()
             except (OSError, RuntimeError):
                 continue
             entries.append({

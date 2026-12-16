@@ -194,6 +194,22 @@ def project_folder_jail() -> Optional[pathlib.Path]:
     return pathlib.Path(raw).expanduser().resolve() if raw else None
 
 
+def within_project_folder_jail(path: pathlib.Path, jail: pathlib.Path) -> bool:
+    """Check containment of resolved paths, including missing targets and file markers."""
+    if not path.is_relative_to(jail):
+        return False
+    depth = len(path.parts) - len(jail.parts)
+    ancestor = path.parents[depth - 1] if depth else path
+    if ancestor.parts == jail.parts:
+        return True
+
+    # Windows pathlib folds case even on volumes that distinguish these directories.
+    from ouroboros.workspace_admission import directory_file_id
+
+    identity = directory_file_id(ancestor)
+    return identity is not None and identity == directory_file_id(jail)
+
+
 def validate_attach_path(
     raw_path: Any, *, system_repo_dir: Any, drive_root: Any
 ) -> tuple[Optional[pathlib.Path], str]:
@@ -209,14 +225,14 @@ def validate_attach_path(
         return None, "path is required"
     try:
         path = pathlib.Path(text).expanduser()
-        if path.anchor and path == path.parent:
-            return None, "refusing to attach a drive or filesystem root; pick a project folder"
         jail = project_folder_jail()
         # Refuse paths outside the jail before strict resolution can report whether they exist.
-        if jail is not None and not path.resolve(strict=False).is_relative_to(jail):
+        if jail is not None and not within_project_folder_jail(path.resolve(strict=False), jail):
             return None, "path is outside the configured user files root"
+        if path.anchor and path == path.parent:
+            return None, "refusing to attach a drive or filesystem root; pick a project folder"
         resolved = path.resolve(strict=True)
-        if jail is not None and not resolved.is_relative_to(jail):
+        if jail is not None and not within_project_folder_jail(resolved, jail):
             return None, "path is outside the configured user files root"
         if resolved == resolved.parent:
             return None, "refusing to attach a drive or filesystem root; pick a project folder"

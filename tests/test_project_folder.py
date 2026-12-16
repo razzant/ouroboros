@@ -548,6 +548,66 @@ def test_http_create_and_rebind_accept_folders_inside_the_configured_jail(client
     assert get_project(data, project["id"])["working_dir"] == str(replacement)
 
 
+@pytest.mark.parametrize("sibling_id", [(1, 2), None])
+def test_configured_jail_rejects_case_sibling_by_directory_identity(client, data, tmp_path, monkeypatch, sibling_id):
+    from ouroboros import projects_registry, workspace_admission
+
+    jail = _folder(tmp_path, "allowed")
+    inside = jail / "inside"
+    child_link = jail / "child-link"
+    inside.mkdir()
+    child_link.mkdir()
+    marker = inside / ".git"
+    marker.touch()
+    sibling = jail.with_name("ALLOWED")
+    outside = sibling / "inside"
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
+
+    # Model Windows path equality on a case-sensitive directory without changing the host volume.
+    path_type = type(jail)
+    resolve = path_type.resolve
+    redirects = {child_link.parts: outside, marker.parts: outside / ".git"}
+
+    def resolve_case_sensitive(path, *args, **kwargs):
+        if path.parts[:len(sibling.parts)] == sibling.parts:
+            return path
+        return redirects.get(path.parts) or resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(path_type, "resolve", resolve_case_sensitive)
+    monkeypatch.setattr(path_type, "is_relative_to",
+                        lambda path, root: pathlib.PureWindowsPath(path).is_relative_to(pathlib.PureWindowsPath(root)))
+    directory_file_id = workspace_admission.directory_file_id
+
+    def case_sensitive_id(path):
+        if path.parts == sibling.parts:
+            return sibling_id
+        if path.parts == jail.parts:
+            return (1, 1)
+        return directory_file_id(path)
+
+    monkeypatch.setattr(workspace_admission, "directory_file_id", case_sensitive_id)
+    projects_registry.create_project(data, "room", name="Room")
+    endpoint = "/api/projects/room/folder"
+    before = client.get(endpoint).json()["folder"]
+    for candidate in (sibling, outside, sibling / "missing"):
+        listing = client.get("/api/fs/dirs", params={"path": str(candidate)})
+        assert listing.status_code == 400
+        assert listing.json()["error"] == "directory browsing is confined to the configured user files root"
+        create = client.post("/api/projects", json={"name": "Escape attempt", "path": str(candidate)})
+        repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(candidate)})
+        assert create.status_code == repair.status_code == 400
+        assert create.json()["error"] == repair.json()["error"] == "path is outside the configured user files root"
+    assert client.get(endpoint).json()["folder"] == before
+
+    listing = client.get("/api/fs/dirs").json()
+    assert listing["dirs"] == [{"name": "inside", "path": str(inside), "is_git": False}]
+    assert client.get("/api/fs/dirs", params={"path": str(inside)}).json()["path"] == str(inside)
+    marker.unlink()
+    rebound = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(inside)})
+    assert rebound.status_code == 200, rebound.text
+    assert rebound.json()["folder"]["folder"] == str(inside)
+
+
 def test_folder_listing_stops_at_the_first_eligible_directory_beyond_the_limit(client, tmp_path, monkeypatch):
     jail = _folder(tmp_path, "jail")
     monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))

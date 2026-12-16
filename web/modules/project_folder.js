@@ -13,6 +13,7 @@
 import { fmt, fmtInto } from './i18n.js';
 import { errorWords, setInlineStatus, setResult } from './ui_primitives.js';
 import { bindDialogFocus } from './ui_interactions.js';
+import { bindScrollFade } from './scroll_fade.js';
 import { showToast } from './toast.js';
 
 // What one look found, as a status sentence (ui.css .ui-status): its tone and its words.
@@ -43,10 +44,11 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
         </div>
         <div class="new-project-browser" data-np-listing>
             <div class="new-project-browser-path" data-np-path></div>
-            <div class="new-project-browser-list" data-np-dirs></div>
+            <div class="new-project-browser-list scroll-fade-y" data-np-dirs></div>
         </div>
         <p class="new-project-selected-target ui-field-help" data-np-selected role="status" aria-live="polite">No folder selected.</p>`;
     const [pathEl, listEl, selectedEl] = ['[data-np-path]', '[data-np-dirs]', '[data-np-selected]'].map((sel) => host.querySelector(sel));
+    const releaseFade = bindScrollFade(listEl);
     const address = host.querySelector('[data-np-address]');
     const openButton = host.querySelector('[data-np-open]');
     const listing = host.querySelector('[data-np-listing]');
@@ -144,7 +146,10 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
             if (!loaded && !loading) open('');
         },
         selected: () => selectedDir,
-        dispose() { disposed = true; },
+        dispose() {
+            disposed = true;
+            releaseFade();
+        },
     };
 }
 

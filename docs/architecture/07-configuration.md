@@ -144,7 +144,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_DESKTOP_BACKGROUND | unset | `1` when desktop launcher can run hidden |
 | OUROBOROS_EXTERNAL_HOST_UPDATE | unset | External-host installer supporting `--check` |
 | OUROBOROS_EXTERNAL_HOST_RESULT | unset | Launcher-verified artifact facts for one generation, not a persisted PASS |
-| OUROBOROS_USER_FILES_ROOT | "" | Env-only: `user_files` jail root (empty = `$HOME`) |
+| OUROBOROS_USER_FILES_ROOT | "" | Env-only: `user_files` jail root (empty = `$HOME`). When configured, Project folder browsing and attaching existing folders (New Project, Working folder, `manage_project_folder` choose) stay within the resolved root. |
 | OUROBOROS_CHROMIUM_SANDBOX | unset | `off` = admin Chromium sandbox opt-out (§6) |
 | OUROBOROS_OBSERVABILITY_KEEP_RAW | unset | Truthy persists raw observability payloads |
 | OUROBOROS_REVIEWER_SLOTS | (migrated) | Read once into `OUROBOROS_SUBAGENTS` reviewer rows; unreadable stays for owner (rollback: `before` in `state/review_migrations/<ts>-slots-to-pool.json`) |
