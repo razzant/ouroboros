@@ -1,0 +1,739 @@
+name: "Review copy eligibility and preservation"
+
+'on':
+  push:
+    branches: [qual/review-copy-20261216]
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: >-
+      github.repository == 'razzant/ouroboros' &&
+      github.event.created == true && github.run_attempt == 1
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, interpreter: shipped}
+          - {os: windows-latest, interpreter: setup-python}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 115
+    defaults:
+      run:
+        shell: bash
+    env:
+      PRODUCT_SHA: 'ee6ede8566bef026eb66ec8b320cf0d7d8934adb'
+      PRODUCT_TREE: '35e661a27f0af6961ae8b0b6a2c24d95f397b762'
+      TARGET_BASE: '34b7e587daa4de7a246e06ead33ae784bde1d97a'
+      QUAL_CASES: |
+        3 tests/test_review_checkout_retirement.py::test_a_direct_removal_reads_keep_under_its_task_custody_lock
+        3 tests/test_review_checkout_retirement.py::test_prune_and_free_agree_on_the_source_of_an_occupied_seat
+        2 tests/test_review_checkout_retirement.py::test_free_reads_the_registration_lock_of_a_finished_checkout_moved_outside_its_token
+        3 tests/test_review_checkout_retirement.py::test_a_checkout_a_review_may_still_read_stays
+        2 tests/test_review_checkout_retirement.py::test_checkout_of_a_deleted_subject_retires_only_after_review_custody_ends
+        2 tests/test_review_checkout_retirement.py::test_existing_broken_git_metadata_keeps_the_checkout_and_reports_the_git_error
+        9 tests/test_review_checkout_retirement.py::test_a_removal_git_began_and_ended_is_never_read_again_only_removed_again
+        2 tests/test_review_checkout_retirement.py::test_a_call_with_no_task_removes_only_the_failed_preparation_it_wrote
+        5 tests/test_review_checkout_retirement.py::test_a_measured_abnormal_add_releases_only_its_own_initializing_registration
+        3 tests/test_review_checkout_retirement.py::test_orphan_checkout_unknown_liveness_is_not_reported_as_live
+        6 tests/test_review_checkout_retirement.py::test_manual_stop_preserves_the_exact_checkout_writer_evidence
+        1 tests/test_review_checkout_retirement.py::test_a_late_storage_stop_keeps_the_unconfirmed_local_review_remover
+        1 tests/test_review_checkout_retirement.py::test_checkout_retirement_keeps_a_git_locked_checkout_until_its_registration_can_be_removed
+        3 tests/test_storage_free.py::test_free_preview_requires_review_checkout_ownership
+        4 tests/test_storage_free.py::test_free_holds_a_review_checkout_when_an_occupied_seat_loses_its_source
+        2 tests/test_storage_free.py::test_free_rechecks_a_previewed_review_checkout
+        1 tests/test_storage_free.py::test_leftover_groups_offer_only_proven_leftovers_and_the_run_frees_exactly_them
+        2 tests/test_storage_free.py::test_the_checkout_run_reads_the_review_state_once_and_unknown_custody_keeps_every_checkout
+        1 tests/test_storage_free.py::test_review_checkout_batch_preserves_results_before_and_at_stop
+        1 tests/test_work_domain_flows.py::test_a_checkout_registration_in_a_work_repository_is_read_confined_by_its_own_spelling[identical]
+        1 tests/test_work_domain_flows.py::test_a_checkout_registration_in_a_work_repository_is_read_confined_by_its_own_spelling[another_address]
+        1 tests/test_review_checkout_retirement.py::test_a_legacy_preparing_checkout_locked_initializing_stays
+        1 tests/test_review_checkout_retirement.py::test_a_legacy_unlocked_preparing_checkout_with_a_git_link_can_still_retire
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind the workflow carrier and detach at the reviewed product
+        id: bind
+        run: |
+          set -euo pipefail
+          for id in "$PRODUCT_SHA" "$PRODUCT_TREE" "$TARGET_BASE"; do
+            [[ "$id" =~ ^[0-9a-f]{40}$ ]]
+          done
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PRODUCT_SHA"
+          test "$(git diff --no-renames --name-status "$PRODUCT_SHA" HEAD)" = \
+            $'A\t.github/workflows/qual-review-copy.yml'
+          test "$(git rev-parse --verify "$TARGET_BASE^{commit}")" = "$TARGET_BASE"
+          test "$(git show -s --format=%P "$PRODUCT_SHA")" = "$TARGET_BASE"
+          test "$(git rev-parse "$PRODUCT_SHA^{tree}")" = "$PRODUCT_TREE"
+          git checkout --detach "$PRODUCT_SHA"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SHA"
+          test "$(git write-tree)" = "$PRODUCT_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          mkdir -p "$RUNNER_TEMP/qual-review-copy"
+          printf 'workflow=%s product=%s tree=%s base=%s run=%s attempt=%s os=%s\n' \
+            "$GITHUB_SHA" "$PRODUCT_SHA" "$PRODUCT_TREE" "$TARGET_BASE" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$RUNNER_OS" |
+            tee "$RUNNER_TEMP/qual-review-copy/binding.txt"
+
+      - name: Put Windows test temp on the work disk
+        if: ${{ runner.os == 'Windows' }}
+        run: |
+          printf 'TEMP=%s\nTMP=%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/setup-python-env
+        id: setup_python
+        with:
+          interpreter: ${{ matrix.interpreter }}
+          install-project: 'false'
+
+      - name: Qualify the exact checkout with synthetic inputs
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            qa_python="$PWD/.venv/Scripts/python.exe"
+          else
+            qa_python="$PWD/.venv/bin/python"
+          fi
+          test -x "$qa_python"
+          "$qa_python" - <<'PY'
+          from collections import Counter, defaultdict
+          import os
+          from pathlib import Path
+          import platform
+          import sqlite3
+          import subprocess as sp
+          import sys
+          sys.excepthook = lambda cls, _exc, _tb: print(
+              f"qualification harness failed ({cls.__name__}); see last recorded phase", file=sys.stderr)
+
+          import pytest
+          from tests.ci_verdicts import final, write_json
+
+          out = Path(os.environ["RUNNER_TEMP"]) / "qual-review-copy"
+          proof = {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version, "pytest": pytest.__version__}
+          assert Path(sys.prefix).resolve() == (Path(os.environ["GITHUB_WORKSPACE"]) / ".venv").resolve()
+          if os.environ["RUNNER_OS"] == "Linux":
+              assert Path(sys._base_executable).samefile(os.environ["OUROBOROS_CI_INTERPRETER"])
+          else:
+              assert os.environ["RUNNER_OS"] == "Windows" and sys.version_info[:2] == (3, 10)
+          print("Environment:", platform.system(), proof)
+          write_json(out / "proof.json", proof)
+          product, tree, base = (os.environ[k] for k in ("PRODUCT_SHA", "PRODUCT_TREE", "TARGET_BASE"))
+          event = {k: os.environ["GITHUB_" + k.upper()] for k in ("sha", "run_id", "run_attempt")}
+          assert sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == product
+          assert sp.check_output(["git", "write-tree"], text=True).strip() == tree
+          sp.run(["git", "diff", "--quiet", "--"], check=True)
+
+          def record(phase, **facts):
+              proof[phase] = facts
+              write_json(out / "proof.json", proof)
+
+          def covers(selector, node):
+              bare = node.split("[", 1)[0]
+              return node == selector or bare == selector or bare.startswith(selector + "::")
+
+          passed_phases = Counter({"setup": 1, "call": 1, "teardown": 1})
+
+          def run(phase, selectors, *, skips=(), marker=None, expected_count=None, required=(), counts=None):
+              assert len(selectors) == len(set(selectors)), phase
+              directory = out / phase
+              directory.mkdir()  # No stale evidence or retries.
+              listed = directory / "requested.txt"
+              listed.write_text("\n".join(selectors) + "\n", encoding="utf-8")
+              files = sorted({s.split("::", 1)[0] for s in selectors})
+              args = ["-m", marker] if marker else []  # Otherwise keep default live-lane exclusions.
+              record(phase, result="started", requested=selectors)
+              rc = sp.run([sys.executable, "-m", "pytest", *files, *args, "-q", "-n", "0",
+                           "--timeout=300", f"--ci-evidence-dir={directory}", f"--ci-listed={listed}"],
+                          stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode
+              try:
+                  data, error = final(directory)
+              except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                  record(phase, result="unproven", process_exit=rc, reason=type(exc).__name__)
+                  return False
+              env = data.get("environment")
+              reason = (error or
+                        ("wrong_run" if data.get("github") != event else "") or
+                        ("wrong_os" if not isinstance(env, dict) or
+                         env.get("platform") != os.environ["RUNNER_OS"] else ""))
+              if reason:
+                  record(phase, result="unproven", process_exit=rc, reason=reason)
+                  return False
+              selected = data.get("selected_nodeids")
+              if (not isinstance(selected, list) or not all(isinstance(n, str) for n in selected)
+                      or type(data.get("tests_collected")) is not int
+                      or type(data.get("session_exit_code")) is not int
+                      or not isinstance(data.get("collection_failures"), list)
+                      or not isinstance(data.get("collection_skips"), list)):
+                  record(phase, result="unproven", process_exit=rc, reason="invalid_session_facts")
+                  return False
+              rows = data["reports"]
+              phases = defaultdict(Counter)
+              for r in rows:
+                  if not r.get("is_subtest"):
+                      phases[r["nodeid"]][(r["phase"], r["outcome"], r.get("wasxfail") is not None)] += 1
+              passed = {n for n, p in phases.items()
+                        if p == Counter({(k, "passed", False): v for k, v in passed_phases.items()})}
+              missing_required = sorted(set(required) - passed)
+              skipped = {n for n, p in phases.items() if p in (
+                  Counter({("setup", "skipped", False): 1, ("teardown", "passed", False): 1}),
+                  Counter({("setup", "passed", False): 1, ("call", "skipped", False): 1,
+                           ("teardown", "passed", False): 1}),
+              )}
+              coverage_drift = {}
+              if counts is not None:
+                  assert set(counts) == set(selectors), phase
+                  for selector, expected in counts.items():
+                      observed = sum(covers(selector, node) for node in selected)
+                      if observed != expected:
+                          coverage_drift[selector] = [expected, observed]
+              missed = [s for s in selectors if s not in skips and not any(covers(s, n) for n in passed)]
+              ok = (rc == data["session_exit_code"] == 0 and bool(selected)
+                    and not coverage_drift and set(phases) == set(selected)
+                    and len(set(selected)) == len(selected) == data["tests_collected"]
+                    and (expected_count is None or len(selected) == expected_count)
+                    and not data["collection_failures"] and not data.get("collection_skips")
+                    and data.get("listed") == {"unmatched": []} and not data.get("worker_crash")
+                    and skipped == set(skips) and passed | skipped == set(selected)
+                    and all(any(covers(s, n) for s in selectors) for n in selected)
+                    and not missed and not missing_required and all(r["nodeid"] in phases and r["outcome"] == "passed" and r.get("wasxfail") is None
+                                           for r in rows if r.get("is_subtest")))
+              wanted = (*selectors, *required, *skips)
+              def label(n):
+                  return max((s for s in wanted if covers(s, n)), key=len, default="outside_selection")
+
+              bad = []
+              for n in dict.fromkeys([*selected, *phases]):
+                  if n in passed or (n in skipped and n in skips):
+                      continue
+                  seen = {name for name, _outcome, _xfail in phases[n]}
+                  bad.append({"check": label(n),
+                              "missing_phases": sorted({"setup", "call", "teardown"} - seen)})
+              errors = Counter((label(r["nodeid"]), r["phase"], r["outcome"],
+                                r.get("error_type") or "no_exception_type")
+                               for r in rows
+                               if r["outcome"] != "passed" or r.get("wasxfail") is not None)
+              listed = data.get("listed")
+              unmatched = listed.get("unmatched") if isinstance(listed, dict) else None
+              record(phase, result="passed" if ok else "failed", process_exit=rc, coverage_drift=coverage_drift,
+                     pytest_exit=data["session_exit_code"], selected=len(selected),
+                     collected=data["tests_collected"], passed=len(passed),
+                     expected_count=expected_count, duplicate_selection=len(selected) - len(set(selected)),
+                     collection_failed=len(data["collection_failures"]),
+                     collection_skipped=len(data["collection_skips"]),
+                     listed_valid=isinstance(unmatched, list),
+                     unmatched=[s for s in selectors if isinstance(unmatched, list) and s in unmatched],
+                     crash=bool(data.get("worker_crash")),
+                     skipped=[s for s in skips if s in skipped],
+                     unexpected_skips=len(skipped - set(skips)),
+                     missing_expected_skips=[s for s in skips if s not in skipped],
+                     missing=missed, missing_required=missing_required,
+                     incomplete_cases=len(bad), incomplete=bad[:20],
+                     errors=[[*key, count] for key, count in errors.most_common(20)])
+              return ok
+
+          cases = {}
+          for line in os.environ['QUAL_CASES'].splitlines():
+              if not line.strip(): continue
+              count, node = line.split(maxsplit=1)
+              assert count.isdecimal() and int(count) > 0
+              assert node.startswith('tests/') and '.py::' in node and node not in cases
+              cases[node] = int(count)
+          assert cases
+          windows = platform.system() == 'Windows'
+          skips = ('tests/test_work_domain_flows.py::test_a_checkout_registration_in_a_work_repository_is_read_confined_by_its_own_spelling[identical]', 'tests/test_work_domain_flows.py::test_a_checkout_registration_in_a_work_repository_is_read_confined_by_its_own_spelling[another_address]') if windows else ()
+          checks = [run('targeted', list(cases), skips=skips, counts=cases, expected_count=sum(cases.values()))]
+
+          if not windows:
+              from tests import test_reference_book_budgets as books
+
+              book_file = "tests/test_reference_book_budgets.py"
+              skipped_growth = [f"{book_file}::{name}" for name in (
+                  "test_a_change_does_not_grow_the_body_map",
+                  "test_a_change_does_not_grow_bible_or_the_prompts",
+                  "test_a_change_does_not_grow_first_request_low_max",
+                  "test_a_change_does_not_grow_first_request_nano",
+              )]
+              os.environ["OURO_SIZE_RATCHET_BASE_REF"] = base
+              os.environ["OURO_BOOK_GROWTH_MODE"] = "block"
+              checks.append(run("size", ["tests/test_smoke.py", "tests/test_repo_health_smoke.py", book_file],
+                                skips=skipped_growth, marker="size_ratchet", expected_count=11))
+              checks.append(run("structure_docs", [
+                  "tests/test_domain_manifest.py", "tests/test_domain_report.py",
+                  "tests/test_architecture_facts.py", "tests/test_generated_inventories.py",
+                  "tests/test_docs_sync.py",
+              ], required=["tests/test_docs_sync.py::test_architecture_component_map_covers_every_live_runtime_module"]))
+
+              # This remains a qual-branch push. Evaluate the four skipped rules
+              # separately with their production measurement/verdict functions.
+              repo = Path.cwd()
+              measures = {k: lambda ref, k=k: books.ruled_text_bytes(repo, k, ref)
+                          for k in books.RULED_TEXTS}
+              measures[books.BODY_MAP_TEXT] = lambda ref: books.body_map_bytes(repo, ref)
+              for mode in ("low", "max", "nano"):
+                  key = "first_request_" + mode
+                  measures[key] = lambda ref, key=key: books.first_request_bytes(repo, key, ref)
+              pairs = {}
+              for key, measure in measures.items():
+                  before, after = (books._measured(measure, ref) for ref in (base, ""))
+                  numeric = all(type(n) is int and n > 0 for n in (before, after))
+                  ok, _ = books.book_growth_verdict(key, before, after, "block")
+                  pairs[key] = [before, after, ok] if numeric else [None, None, False]
+              ok = all(row[2] for row in pairs.values())
+              record("paired_growth", result="passed" if ok else "failed", base_tip_bytes=pairs)
+              checks.append(ok)
+
+          assert sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == product
+          assert sp.check_output(["git", "write-tree"], text=True).strip() == tree
+          sp.run(["git", "diff", "--quiet", "--"], check=True)
+          record("complete", result="passed" if all(checks) else "failed")
+          for phase, facts in proof.items():
+              if isinstance(facts, dict):
+                  print(phase, facts["result"], facts.get("reason", ""),
+                        "pytest_exit=", facts.get("pytest_exit", facts.get("process_exit")))
+          sys.exit(0 if all(checks) else 1)
+          PY
+
+      - name: Install pinned Chromium and WebKit
+        id: browsers
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.setup_python.outcome == 'success' }}
+        timeout-minutes: 70
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: >-
+          "$GITHUB_WORKSPACE/.venv/bin/python" -I -S scripts/ci_browser_install.py
+          --pinned-node --pinned-chromium chromium webkit
+
+      - name: Test the two Storage client modules
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        run: node-standalone/bin/node --test web/tests/storage_free.test.js web/tests/storage_flow.test.js
+
+      - name: Check the Storage screen on synthetic replies
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        env:
+          OUROBOROS_RUN_UI_SMOKE: "1"
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/qual-review-copy"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SHA"
+          test "$(git write-tree)" = "$PRODUCT_TREE"
+          git diff --quiet HEAD --
+          qa_python="$GITHUB_WORKSPACE/.venv/bin/python"
+          test -x "$qa_python"
+          test -x "$PLAYWRIGHT_NODEJS_PATH"
+          test -d "$PLAYWRIGHT_BROWSERS_PATH"
+          test ! -e "$out/screen-raw"
+          git clone --quiet --no-hardlinks --no-checkout "$GITHUB_WORKSPACE" "$RUNNER_TEMP/review-copy-screen"
+          cd "$RUNNER_TEMP/review-copy-screen"
+          git checkout --quiet --detach "$PRODUCT_SHA"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SHA"
+          test "$(git write-tree)" = "$PRODUCT_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          screen=tests/test_qual_review_copy_browser.py
+          test ! -e "$screen"
+          printf '\n/%s\n' "$screen" >> .git/info/exclude
+          cat > "$screen" <<'SCREEN'
+          """Temporary visual witness for #5489; all Storage API replies are synthetic."""
+          from collections import Counter
+          import json
+          from urllib.parse import parse_qs, urlparse
+
+          import pytest
+          from playwright.sync_api import expect
+
+          from tests.test_emoji_free_browser import _browser, _open, _server
+          from tests.test_storage_manual_browser import STORAGE_API, VOLUME, _no_overflow
+          from tests.test_storage_payloads_browser import _dialog_fits, _show
+
+          direct_server_with_data = _server
+          pytestmark = pytest.mark.ui_browser
+
+          GROUP = "review_checkouts"
+          GROUP_WORDS = "Review copies no task owns"
+          REASON = "checkout_ownership_unproven"
+          WHY = "without proof the folder belongs to this review copy"
+
+
+          def checkout(name, reason, availability, **extra):
+              return {
+                  "id": f"checkout:{name}", "group": GROUP, "kind": "other", "name": name,
+                  "path": f"/synthetic/storage/state/review_checkouts/{name}",
+                  "task_id": None, "bytes": None, "bytes_complete": False,
+                  "eligible_after": None, "reason": reason, "outcome": None,
+                  "availability": availability, **extra,
+              }
+
+          PLAN, REPLACED, RETRY = "a00000000001", "a00000000002", "a00000000003"
+          OTHER_GROUP = "result_pins"
+          LOCK_REASON, LOCK_WHY = "checkout_git_locked", "locked by Git"
+          SOURCE_REASON = "unreadable_record"
+          SOURCE_WHY = "the review state could not be read"
+          OFFER = checkout("catalog-review-ready", "advanced_group", "saved_group")
+          HELD = checkout("catalog-review-replaced", REASON, "none", cause=REASON)
+          LOCKED = checkout("catalog-review-locked-" + "b" * 52, LOCK_REASON, "none", cause=LOCK_REASON)
+          REVIEWS = (OFFER, HELD, LOCKED)
+          OTHER = {
+              **checkout("catalog-sample-pins", "advanced_group", "saved_group"),
+              "id": "pins:catalog-sample", "group": OTHER_GROUP, "task_id": "catalog-sample",
+              "path": "/synthetic/storage/sample-pins",
+          }
+          SIZE, OTHER_SIZE = 1_200_000, 8_400_000
+
+
+          def capture(page, evidence, tag, focus):
+              focus.scroll_into_view_if_needed()
+              page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+              page.screenshot(path=str(evidence / f"d05-{tag}.png"))
+              if tag.endswith("-kept"):
+                  assert focus.evaluate("""node => {
+                      const rect = node.getBoundingClientRect();
+                      return rect.width > 0 && rect.height > 0 && rect.left >= -1 &&
+                          rect.right <= innerWidth + 1 && rect.top >= -1 && rect.bottom <= innerHeight + 1;
+                  }"""), tag
+
+          @pytest.mark.parametrize("engine", ["chromium", "webkit"])
+          def test_review_checkout_choices(direct_server_with_data, request, engine):
+              server = direct_server_with_data
+              idle = {
+                  "state": "idle", "plan": None, "version": None, "revision": 0,
+                  "operation": None, "started_at": None, "finished_at": None,
+                  "done": 0, "total": 0, "groups": [], "pool": None, "run": None, "error": None,
+              }
+              posts, unexpected, pages = [], [], []
+              state = idle
+
+              def sized(row, size, revision):
+                  return {**row, "bytes": size if revision else None, "bytes_complete": bool(revision)}
+
+              def excluded(plan, revision):
+                  if plan == PLAN:
+                      reviews = [sized(OFFER, SIZE, revision), HELD, LOCKED]
+                  else:
+                      # Simulate unreadable shared review state, with no separate seat home.
+                      reviews = [{**row, "reason": SOURCE_REASON, "availability": "none",
+                                  "cause": "review_state_unreadable"} for row in REVIEWS]
+                  return sorted([*reviews, sized(OTHER, OTHER_SIZE, revision)],
+                                key=lambda row: (row["reason"], row["id"]))
+
+              def group(key, row, *, in_use=0, unreadable=0):
+                  return {
+                      "id": key, "count": int(row is not None), "inside_wait": 0,
+                      "in_use": in_use, "unreadable": unreadable,
+                      "bytes": 0 if row is None else row["bytes"],
+                      "bytes_complete": row is None or row["bytes_complete"],
+                      "items": [{k: row[k] for k in ("id", "name", "bytes")}] if row else [],
+                  }
+
+              def ready(plan, revision=0):
+                  first = plan == PLAN
+                  counts = Counter(row["reason"] for row in excluded(plan, revision))
+                  return {
+                      **idle, "state": "ready", "plan": plan, "revision": revision,
+                      "version": f"{plan}.{revision}", "done": 2 if revision else 0,
+                      "total": 2 if revision else 0,
+                      "groups": [
+                          group(GROUP, sized(OFFER, SIZE, revision) if first else None,
+                                in_use=2 if first else 0, unreadable=0 if first else len(REVIEWS)),
+                          group(OTHER_GROUP, sized(OTHER, OTHER_SIZE, revision)),
+                      ],
+                      "pool": {
+                          "count": 0, "bytes": 0, "bytes_complete": True, "kinds": {},
+                          "manual": {"count": 0, "bytes": 0, "bytes_complete": True, "retained": 0},
+                          "excluded": [{"reason": reason, "count": count} for reason, count in sorted(counts.items())],
+                      },
+                  }
+
+              def envelope(**extra):
+                  return {"count": None, "counting": None, "error": None, "volume": VOLUME,
+                          "retention_days": 7, "removers": {}, "free": state, **extra}
+
+              def storage(route):
+                  nonlocal state
+                  req = route.request
+                  url = urlparse(req.url)
+                  method, path = req.method, url.path
+                  if (method, path) == ("GET", "/api/storage"):
+                      if state["state"] == "measuring":
+                          state = ready(PLAN, 1)
+                      return route.fulfill(json=envelope())
+                  if method == "POST" and path in {
+                      "/api/storage/free/preview", "/api/storage/free/measure", "/api/storage/free",
+                  }:
+                      body = req.post_data_json
+                      posts.append((path, body))
+                      if path.endswith("/preview") and body == {}:
+                          if state is idle:
+                              state = ready(PLAN)
+                          elif state["plan"] == REPLACED:
+                              state = ready(RETRY)
+                          else:
+                              unexpected.append((method, path))
+                              return route.abort()
+                          return route.fulfill(status=202, json=envelope(started=True))
+                      if path.endswith("/measure") and body == {"plan": PLAN} and state == ready(PLAN):
+                          state = {**state, "state": "measuring", "operation": "a00000000004", "total": 2}
+                          return route.fulfill(status=202, json=envelope(started=True, reason=""))
+                      if (path == "/api/storage/free" and body == {"plan": PLAN, "groups": [GROUP]}
+                              and state == ready(REPLACED)):
+                          return route.fulfill(status=202, json=envelope(started=False, reason="preview_outdated"))
+                  if (method, path) == ("GET", "/api/storage/free/items"):
+                      query = parse_qs(url.query)
+                      view = query.get("view", [""])[0]
+                      if view in {"pool", "excluded"} and query.get("cursor") == ["0"]:
+                          reason = ("preview_outdated" if query.get("plan") != [state["plan"]] or not state["plan"] else
+                                    "view_changed" if query.get("version") not in (None, [state["version"]]) else "")
+                          if reason:
+                              return route.fulfill(status=409, json={"error": reason, "reason_code": reason})
+                          rows = excluded(state["plan"], state["revision"]) if view == "excluded" else []
+                          if view == "excluded":
+                              pages.append(state["plan"])
+                          return route.fulfill(json={
+                              "plan": state["plan"], "view": view, "version": state["version"],
+                              "total": len(rows), "counts": dict(Counter(r["reason"] for r in rows)),
+                              "items": rows, "next_cursor": None,
+                          })
+                  unexpected.append((method, path))
+                  return route.abort()
+
+              with _browser(server, request, engine) as (page, evidence, errors):
+                  page.route(STORAGE_API, storage)
+                  _open(page, server["url"])
+                  page.locator('[data-nav-page="dashboard"]').click()
+                  page.locator('[data-dashboard-tab="storage"]').click()
+                  page.locator("[data-storage-door]").click()
+
+                  tray = page.locator("[data-storage-tray]")
+                  left = tray.locator('details[data-free-disclosure="left"]')
+                  summary = left.locator(":scope > summary")
+                  choose = tray.locator("[data-free-saved]")
+                  box = tray.locator(f'[data-free-group="{GROUP}"]')
+                  other = tray.locator(f'[data-free-group="{OTHER_GROUP}"]')
+                  go = tray.locator("[data-free-saved-go]")
+                  dialog = page.get_by_role("dialog", name="Free temporary space?")
+                  measure = tray.locator("[data-free-measure]")
+                  selected_text = "Free 1.2 MB"
+                  views = [(1000, 681, "light"), (1000, 681, "dark"),
+                           (390, 844, "light"), (390, 844, "dark")]
+
+                  kept_text = f"Kept · 1 {LOCK_WHY} · 1 {WHY}"
+                  saved_size = tray.locator(".storage-decision-row", has=page.locator("[data-free-saved]")).locator(".storage-decision-size")
+                  back = tray.get_by_role("button", name="Back", exact=True)
+                  rows = left.locator("[data-free-excluded]")
+                  expect(summary).to_have_text(kept_text)
+                  expect(choose).to_be_enabled()
+                  measure.click()
+                  expect(saved_size).to_have_text("9.6 MB", timeout=15_000)
+                  setup_posts = [("/api/storage/free/preview", {}),
+                                 ("/api/storage/free/measure", {"plan": PLAN})]
+
+                  def open_kept(title):
+                      expect(summary).to_be_visible()
+                      expect(summary).to_have_text(title)
+                      if left.get_attribute("open") is None:
+                          summary.click()
+                      expect(rows).to_have_count(4)
+                      expect(left.locator("input, [data-free-pick], [data-free-manual-pick]")).to_have_count(0)
+
+                  def row_for(item, reason, availability, why):
+                      row = rows.and_(left.locator(f'[data-free-excluded="{reason}"][data-availability="{availability}"]')
+                                      ).filter(has_text=item["name"])
+                      expect(row.locator(".storage-free-label")).to_have_text(item["name"])
+                      expect(row.locator(".storage-free-path")).to_have_text(item["path"])
+                      expect(row.locator(".storage-free-why:not(.storage-free-path)")).to_have_text(f"Other item · {why}")
+                      if availability == "none":
+                          expect(row.locator(".storage-free-size, input, button")).to_have_count(0)
+                      return row
+
+                  def open_details():
+                      go.click()
+                      expect(dialog.locator("[data-confirm-body]")).to_have_text(
+                          f"This removes 1.2 MB for good. Saved work goes too: {GROUP_WORDS}."
+                      )
+                      dialog.locator(".confirm-dialog-details > summary").click()
+                      row = dialog.locator(".confirm-dialog-details[open] .confirm-dialog-detail-row")
+                      expect(row).to_have_count(1)
+                      expect(row.locator("dt")).to_have_text(GROUP_WORDS)
+                      expect(row.locator("dd")).to_be_visible()
+                      expect(row.locator("dd")).to_have_text("1.2 MB · 1 copy")
+                      expect(dialog.get_by_role("button", name=selected_text, exact=True)).to_be_enabled()
+                      return row
+
+                  for width, height, theme in views:
+                      tag = f"{width}x{height}-{theme}"
+                      _show(page, width, height, theme)
+                      open_kept(kept_text)
+                      for item, reason, why, suffix in ((HELD, REASON, WHY, "ownership"), (LOCKED, LOCK_REASON, LOCK_WHY, "locked")):
+                          row = row_for(item, reason, "none", why)
+                          _no_overflow(page, f"Kept {tag} {suffix}")
+                          capture(page, evidence, f"{tag}-{suffix}-kept", row)
+                      saved_reason = "saved work: only its saved group can remove it"
+                      expect(row_for(OFFER, "advanced_group", "saved_group", saved_reason)
+                             .locator(".storage-free-size")).to_have_text("1.2 MB")
+                      expect(row_for(OTHER, "advanced_group", "saved_group", saved_reason)
+                             .locator(".storage-free-size")).to_have_text("8.4 MB")
+                      expect(tray.locator("[data-free-pick], [data-free-manual-pick]")).to_have_count(0)
+
+                      choose.click()
+                      expect(tray.get_by_role("checkbox")).to_have_count(2)
+                      expect(box).not_to_be_checked()
+                      expect(other).not_to_be_checked()
+                      expect(go).to_have_count(0)
+                      box.check()
+                      expect(other).not_to_be_checked()
+                      group_row = box.locator("xpath=..")
+                      expect(group_row.locator(".storage-free-size")).to_have_text("1.2 MB")
+                      expect(group_row.locator(".storage-free-why")).to_contain_text("2 stay. Choose Back to see Kept.")
+                      expect(go).to_have_text(selected_text)
+                      _no_overflow(page, f"Saved groups {tag}")
+                      capture(page, evidence, f"{tag}-selected", go)
+
+                      row = open_details()
+                      _dialog_fits(page, tag)
+                      capture(page, evidence, f"{tag}-confirm", row)
+                      dialog.get_by_role("button", name="Cancel", exact=True).click()
+                      expect(dialog).to_have_count(0)
+                      assert posts == setup_posts, "Cancel sent a Storage action"
+                      box.uncheck()
+                      expect(go).to_have_count(0)
+                      expect(back).to_have_attribute("data-free-saved-back", "")
+                      back.click()
+                      expect(back).to_have_count(0)
+                      expect(tray.locator("[data-free-group]")).to_have_count(0)
+                      expect(saved_size).to_have_text("9.6 MB")
+                      open_kept(kept_text)
+                      row_for(HELD, REASON, "none", WHY)
+                      row_for(LOCKED, LOCK_REASON, "none", LOCK_WHY)
+
+                  choose.click()
+                  box.check()
+                  open_details()
+                  assert posts == setup_posts, "opening the confirmation sent a Storage action"
+                  state = ready(REPLACED)  # Another client publishes a new plan while this dialog stands.
+                  with page.expect_response(lambda res: res.request.method == "POST"
+                                            and urlparse(res.url).path == "/api/storage/free") as observed:
+                      dialog.get_by_role("button", name=selected_text, exact=True).click()
+                  reply = observed.value
+                  notice = tray.locator('[data-i18n-fmt="storage.free.attempt"]')
+                  toast = page.locator(".toast-words").filter(has_text="Nothing was removed.")
+                  notice.wait_for(state="visible")
+                  (evidence / "d05-refusal.json").write_text(json.dumps({
+                      "http": reply.status, "started": reply.json().get("started"),
+                      "reason": reply.json().get("reason"), "sent_plan": reply.request.post_data_json["plan"],
+                      "current_plan": reply.json()["free"]["plan"],
+                      "notice": notice.inner_text(), "toast": toast.all_text_contents(),
+                  }, indent=2), encoding="utf-8")
+                  assert reply.status == 202 and reply.json()["started"] is False
+                  assert reply.json()["reason"] == "preview_outdated"
+                  assert reply.json()["free"]["plan"] == REPLACED
+                  expect(notice).to_have_text("Nothing was removed: the list you reviewed had changed.")
+                  expect(dialog).to_have_count(0)
+                  expect(tray.locator("[data-free-go], [data-free-saved-go]")).to_have_count(0)
+                  for width, height, theme in views:
+                      _show(page, width, height, theme)
+                      capture(page, evidence, f"{width}x{height}-{theme}-refused", notice)
+                  expect(go).to_have_count(0)
+                  removal = ("/api/storage/free", {"plan": PLAN, "groups": [GROUP]})
+                  assert posts == [*setup_posts, removal], "a refused Free was sent again"
+
+                  tray.get_by_role("button", name="Check again", exact=True).click()
+                  expect(notice).to_have_count(0)
+                  open_kept("Kept · 3 their task record could not be read")
+                  for item in REVIEWS:
+                      row_for(item, SOURCE_REASON, "none", SOURCE_WHY)
+                  assert RETRY in pages, "Kept did not read the fresh preview"
+                  lost = row_for(OFFER, SOURCE_REASON, "none", SOURCE_WHY)
+                  capture(page, evidence, "retry-kept", lost)
+                  choose.click()
+                  expect(box).to_have_count(0)
+                  expect(other).not_to_be_checked()
+                  expect(go).to_have_count(0)
+                  assert posts == [*setup_posts, removal, ("/api/storage/free/preview", {})]
+                  assert not unexpected, unexpected
+                  assert not errors.unexpected(), errors
+          SCREEN
+          git check-ignore -q "$screen"
+          test -z "$(git status --porcelain --untracked-files=all)"
+
+          rc=0
+          "$qa_python" -m pytest "${screen}::test_review_checkout_choices" -o addopts="" -m ui_browser -q -n 0 \
+            --timeout=300 --ci-evidence-dir="$out/screen-raw" >"$out/screen-raw.log" 2>&1 || rc=$?
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SHA"
+          test "$(git write-tree)" = "$PRODUCT_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          "$qa_python" - "$out" "$rc" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+          from collections import Counter
+          from tests.ci_verdicts import final, write_json
+
+          out, rc = Path(sys.argv[1]), int(sys.argv[2])
+          target = "tests/test_qual_review_copy_browser.py::test_review_checkout_choices"
+          expected = {f"{target}[{engine}]" for engine in ("chromium", "webkit")}
+          seen, selected, reason, frames = {}, [], "", {}
+          event = {k: os.environ["GITHUB_" + k.upper()] for k in ("sha", "run_id", "run_attempt")}
+          try:
+              data, reason = final(out / "screen-raw")
+              if not reason and (data.get("github") != event or data.get("environment", {}).get("platform") != "Linux"):
+                  reason = "wrong_run_or_os"
+              selected = data.get("selected_nodeids", [])
+              for row in data.get("reports", []):
+                  seen.setdefault(row["nodeid"], Counter())[
+                      (row["phase"], row["outcome"], row.get("wasxfail") is not None)
+                  ] += 1
+              for engine in ("chromium", "webkit"):
+                  directory = out / "screen-raw" / f"test_review_checkout_choices[{engine}]"
+                  pngs = list(directory.glob("d05-*.png"))
+                  frames[engine] = len(pngs)
+                  if not reason and (len(pngs) != 21 or any(p.stat().st_size == 0 for p in pngs)
+                                     or not (directory / "d05-refusal.json").is_file()):
+                      reason = f"incomplete_evidence_{engine}"
+              ok = (not reason and rc == data.get("session_exit_code") == 0
+                    and len(selected) == data["tests_collected"] == 2
+                    and set(selected) == set(seen) == expected
+                    and not data["collection_failures"] and not data["collection_skips"]
+                    and not data.get("worker_crash")
+                    and all(p == Counter({(s, "passed", False): 1 for s in ("setup", "call", "teardown")})
+                            for p in seen.values()))
+          except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+              ok, reason = False, type(exc).__name__
+          write_json(out / "screen-proof.json", {"passed": ok, "pytest_exit": rc,
+              "reason": reason or ("" if ok else "pytest_or_phase_coverage"), "frames": frames,
+              "github": event, "product": os.environ["PRODUCT_SHA"], "tree": os.environ["PRODUCT_TREE"],
+              "selected": len(selected or []), "engines_with_reports": sorted(
+                  n.removeprefix(target) for n in expected & seen.keys()),
+              "result": "passed" if ok else "failed_or_unproven"})
+          if not ok:
+              print("Screen proof failed:", reason or "pytest_or_phase_coverage", frames)
+              import re
+              for ln in (out / "screen-raw.log").read_text(errors="replace").splitlines():
+                  if re.match(r"^(FAILED |ERROR |E +(?:AssertionError|TimeoutError|Expected|Actual))",ln):
+                      print(ln[:200])
+          raise SystemExit(0 if ok else 1)
+          PY
+
+      - name: Retain qualification facts only
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qual-review-copy-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qual-review-copy/binding.txt
+            ${{ runner.temp }}/qual-review-copy/proof.json
+            ${{ runner.temp }}/qual-review-copy/screen-proof.json
+            ${{ runner.temp }}/qual-review-copy/screen-raw/*/d05-*.png
+            ${{ runner.temp }}/qual-review-copy/screen-raw/*/d05-refusal.json
+          retention-days: 7
+          if-no-files-found: error
