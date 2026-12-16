@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import config, platform_layer, server_control
+from ouroboros import config, platform_layer, server_control, settings_integrity
 from ouroboros import delegate_recovery as dr
 from ouroboros import process_custody as pc
 from ouroboros.delegate_restart_records import active_path
@@ -54,6 +54,8 @@ def direct_restart(tmp_path, monkeypatch):
         raise OSError("fixture exec failed")
 
     monkeypatch.setattr(dr, "os", SimpleNamespace(environ=case.env, getpid=lambda: case.current))
+    # The successor environment is now built here from the same parent process as the restart transaction.
+    monkeypatch.setattr(settings_integrity, "os", SimpleNamespace(environ=case.env))
     monkeypatch.setattr(server_control, "os", SimpleNamespace(environ=case.env, execvpe=execvpe, getpid=lambda: case.parent))
     monkeypatch.setattr(server_control, "sys", SimpleNamespace(executable="python", argv=["server.py"]))
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
