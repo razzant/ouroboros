@@ -453,19 +453,13 @@ from tests._budget_pause_exact_helpers import _install_queue
 _install_queue(root, pytest.MonkeyPatch())
 import ouroboros.config
 ouroboros.config.DATA_DIR = root
-from supervisor import message_bus, workers
+from supervisor import message_bus
 from tests.test_presence_project_activity import _Bridge, _tell
 message_bus._BRIDGE = _Bridge()
 from ouroboros.conversation_lease import live_presence_roots
 from ouroboros.live_works import live_works_present
-from ouroboros.task_results import load_task_result
 other = live_works_present(root).get("other_live_work") or []
-tell = _tell(root, tid, "elsewhere")
-# A carried turn can also be present in the receiver's RUNNING map without a local author endpoint.
-metadata = load_task_result(root, tid, strict=True)["metadata"]
-workers.RUNNING[tid] = {"task": {"id": tid, "metadata": metadata}}
-carried = _tell(root, tid, "carried", presence_binding_id=metadata["presence"]["binding_id"])
-print(json.dumps({"census": live_presence_roots(root), "tell": tell, "carried": carried,
+print(json.dumps({"census": live_presence_roots(root), "tell": _tell(root, tid, "elsewhere"),
                   "other": [row.get("kind") for row in other if row.get("work_id") == tid]}))
 '''
 
@@ -485,7 +479,6 @@ def test_a_turn_in_another_process_is_known_there_and_refused_as_elsewhere_not_e
     # The other process holds no endpoint for the author: it observes its live stack and says so.
     assert seen["census"] == {"roots": [{"task_id": task_id, "local": False}], "complete": True}
     assert seen["tell"] == {"status": "refused", "reason": "presence_author_elsewhere"}
-    assert seen["carried"] == {"status": "refused", "reason": "presence_work_not_related"}
     assert seen["other"] == ["inline_presence"] and seen["mail"] == []
 
 

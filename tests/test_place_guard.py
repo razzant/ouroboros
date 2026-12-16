@@ -113,8 +113,8 @@ def test_one_author_names_task_and_allows_current_or_idle(published_tool, places
     monkeypatch.setattr(guard.conversation_lease, "live_author", lambda key, **kw: authors.get(key, ""))
     refusal = guard.dispatch_refusal(ctx, name, {"room": "C2", "thread": "T"}, ext_tool=tool)
     assert "Task other is authoring this conversation" in refusal
-    assert "Nothing was sent" in refusal
-    assert "Once that turn releases the conversation, check whether a reply is still needed" in refusal
+    assert "This call sent nothing" in refusal
+    assert "releases the conversation" in refusal and "reread" in refusal and "latest messages" in refusal
     assert "tell_task" not in refusal and not getattr(ctx, "_place_message_calls", ())
     assert guard.dispatch_refusal(ctx, name, {"room": "C2", "thread": "else"}, ext_tool=tool) == ""
     ctx.task_id = "other"
