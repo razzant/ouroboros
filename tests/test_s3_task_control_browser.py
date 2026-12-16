@@ -655,14 +655,14 @@ def test_s3_activity_tab_dropdown_parity_and_no_chat_hurry(direct_server_with_da
     }
     """
 
-    def refresh_queue(page, row_present, runtime_sec=None):
-        """Activity reads its queue again (its tab shown once more) while the stub serves the work's row, with its
-        elapsed seconds set to ``runtime_sec`` when given, or none, and returns once that read is painted: the queue
-        section is no longer busy and says nothing (a failed read says "Could not refresh…" there)."""
-        reads = page.evaluate("""([present, runtime]) => {
-            if (runtime !== null) window.__s3Row.runtime_sec = runtime;
+    def refresh_queue(page, row_present, clocks=None):
+        """Activity reads its queue again (its tab shown once more) while the stub serves the work's row, its clock
+        fields updated from ``clocks`` when given, and returns once that read is painted: the queue section is no longer
+        busy and says nothing (a failed read says "Could not refresh…" there)."""
+        reads = page.evaluate("""([present, clocks]) => {
+            if (clocks !== null) Object.assign(window.__s3Row, clocks);
             window.__s3Running = present ? [window.__s3Row] : [];
-            return window.__s3QueueReads; }""", [row_present, runtime_sec])
+            return window.__s3QueueReads; }""", [row_present, clocks])
         page.evaluate("""() => window.dispatchEvent(new CustomEvent(
             'ouro:dashboard-subtab-shown', { detail: { tab: 'activity' } }))""")
         page.wait_for_function("""reads => window.__s3QueueReads > reads && !document.querySelector(
@@ -704,19 +704,26 @@ def test_s3_activity_tab_dropdown_parity_and_no_chat_hurry(direct_server_with_da
                 # A refresh that brings the same work keeps its row's nodes (#5073, kept_rows.js), said again
                 # unchanged or with its time run on (only the changed words are written), so the menu open on it
                 # stays, with its actions and the item the reader is on, while its row exists (DESIGN principle 6);
-                # nothing is sent.
+                # nothing is sent. Its one clock caption turns from a bare duration to both clocks (carried earlier
+                # runs) and back when they read the same again.
                 row_btn.evaluate("(node) => { node.__s3Anchor = true; }")
                 on = menu.locator('[data-task-control="hurry"]')
                 on.focus()
                 on.evaluate("(node) => { node.__s3Focus = true; }")
                 spent = page.locator('#dashboard-panel-activity .activity-row[data-row-key="act-1"] > .activity-sub')
-                for runtime, words in ((42, "42s"), (75, "1 min")):
-                    refresh_queue(page, True, runtime)
+                # Both clocks are said in the formatter's words (web/tests/activity_elapsed_words.test.js pins them).
+                both = page.evaluate("async () => (await import('/static/modules/activity_clock.js'))"
+                                     ".queueClockWords(240, 7200)")
+                for clocks, words in (({"runtime_sec": 42}, "42s"),
+                                      ({"started_at": 1_700_000_000, "runtime_sec": 240, "execution_sec": 7200}, both),
+                                      ({"runtime_sec": 75, "execution_sec": 75}, "1 min")):
+                    refresh_queue(page, True, clocks)
                     _scrolls_settled(page)  # frames for the trigger's observer: a replaced row would close the menu
                     assert spent.text_content().endswith(f" · {words}"), spent.text_content()
                     assert row_btn.evaluate("(node) => node.__s3Anchor === true"), "the refresh replaced the work's row"
                     assert row_btn.get_attribute("aria-expanded") == "true"
                     assert menu.is_visible() and _menu_labels(menu) == EXPECTED_ACTIONS
+                    _assert_menu_geometry(_menu_metrics(page, menu, row_btn), placement="below")  # still clear of Stop…
                     assert page.evaluate("() => document.activeElement?.__s3Focus === true"), "the refresh moved focus"
                     assert page.evaluate("() => window.__s3Calls.length") == 0
 
