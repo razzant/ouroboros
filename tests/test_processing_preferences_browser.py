@@ -50,14 +50,15 @@ def test_processing_settings_save_reopen_and_actor_reference(role_ui):
     assert 'Flex (override)' in main.locator('summary').text_content()
     roles.capture(page, 'processing-main-role-page')
     before = len(ui['posts'])
+    guards = ('OUROBOROS_MODEL', 'USE_LOCAL_MAIN', 'OUROBOROS_MODEL_ACCOUNTS', 'OUROBOROS_MODEL_PROCESSING_PREFERENCES')
+    conditions = {key: ui['settings']['_meta']['tokens'][key] for key in guards}
     assert press_editor_save(page).startswith('Saved')
     # Only what changed is written: Main's entry of the processing map, by the checker; the model is not sent again.
     # It stands on Main's whole binding as the page read it: the four tokens travel as the write's condition.
     [(path, body)] = ui['posts'][before:]
     assert path == '/api/owner/safety-model'
-    assert body.pop('if_unchanged').keys() == {'OUROBOROS_MODEL', 'USE_LOCAL_MAIN', 'OUROBOROS_MODEL_ACCOUNTS',
-                                               'OUROBOROS_MODEL_PROCESSING_PREFERENCES'}
-    assert body == {'settings': {'OUROBOROS_MODEL_PROCESSING_PREFERENCES': {'main': 'economy'}}}
+    assert body == {'role_options': 'main', 'if_unchanged': conditions,
+                    'settings': {'OUROBOROS_MODEL_PROCESSING_PREFERENCES': {'main': 'economy'}}}
     assert ui['settings']['OUROBOROS_MODEL'] == main_model
     page.reload()
     level = open_settings(page, "models/role/main")
@@ -96,9 +97,11 @@ def test_processing_settings_light_shows_its_draft_tier_and_only_saves_a_pick(ro
 
     def save(expected):
         before = len(ui['posts'])
+        guards = (light, 'USE_LOCAL_LIGHT', 'OUROBOROS_MODEL', 'USE_LOCAL_MAIN', key)
+        conditions = {name: meta['tokens'][name] for name in guards}
         assert press_editor_save(page).startswith('Saved')
         assert ui['posts'][before:] == [('/api/owner/safety-model', {
-            'settings': expected, 'if_unchanged': {name: meta['tokens'][name] for name in (light, key)},
+            'settings': expected, 'if_unchanged': conditions, **({'role_options': 'light'} if key in expected else {}),
         })]
 
     for route, value, words, frame in ((own_model, 'fast', 'Fast (from Models)', 'own-fast'),
@@ -119,7 +122,9 @@ def test_processing_settings_light_shows_its_draft_tier_and_only_saves_a_pick(ro
     select.select_option('')
     expect(summary).to_have_text('Route default (inherited)')
     roles.capture(page, 'processing-settings-light-default-before-save')
-    save({light: own_model, key: {'main': 'standard', 'light': ''}})
+    save({light: own_model, key: {'light': ''}})
+    assert ui['settings'][key] == {'main': 'standard', 'light': ''}
+    assert meta['role_options_saved'][key] == ['light']
 
 
 def test_onboarding_processing_draft_returns_and_reaches_finish(subscription_ui):

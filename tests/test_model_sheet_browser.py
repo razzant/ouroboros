@@ -1223,6 +1223,13 @@ def test_settings_main_model_save_stands_on_the_tier_shown_across_two_tabs(direc
         assert line.startswith("Not saved. Main's processing is Fast now, set on another device."), line
         assert not writes and path.read_bytes() == before, "nothing of the refused save is sent or stored"
 
+        # The refused draft and its old tier stay together until the owner discards it.
+        field = form.locator("[data-model-role-model]")
+        expect(field).to_have_value("gpt-next")
+        form.locator("[data-editor-discard]").click()
+        expect(field).to_have_value("gpt-test")
+        expect(form.locator("[data-model-role-processing]")).to_have_value("fast")
+        assert not writes and path.read_bytes() == before
         _type_model(form, "gpt-next")
         held = []
         first.route(checker, lambda route: held.append(route))
@@ -1289,13 +1296,19 @@ def test_settings_pinned_ultrafast_conflict_rereads_the_catalog_without_resubmit
         assert json.loads(writes[0]["if_unchanged"]["ultrafast"])[2:] == ["work", "initial-store", "work-old"]
         assert (True, "general") in reads
 
-        # Existing conflict recovery restores the saved form. Re-select the same pin: it no longer confirms Ultra.
-        form.locator("[data-model-role-account]").select_option("work")
-        form.locator("summary").click()
+        # The refused draft stays open, including the original pick. The refreshed catalog no longer confirms it.
+        expect(form.locator("[data-model-role-account]")).to_have_value("work")
+        expect(tier).to_be_visible()
+        expect(tier).to_have_value("ultrafast")
+        expect(form.locator("[data-editor-discard]")).to_be_visible()
         expect(tier.locator("option[value=fast]")).to_have_text("Fast")  # the new scope answered, not merely absent
         expect(tier.locator("option[value=ultrafast]")).to_have_text("Ultrafast · not confirmed")
         assert (True, "scoped") in reads
-        tier.select_option("ultrafast")
-        expect(dialog).to_contain_text("Not confirmed for gpt-test here")
-        dialog.get_by_role("button", name="Cancel").click()
-        assert len(writes) == 1, "only the refused save was sent"
+
+        def decline_new_terms(page):
+            expect(dialog).to_contain_text("Pinned account work")
+            expect(dialog).to_contain_text("Not confirmed for gpt-test here")
+            dialog.get_by_role("button", name="Cancel").click()
+
+        assert "not confirmed" in press_editor_save(page, answer=decline_new_terms).lower()
+        assert len(writes) == 1 and path.read_bytes() == before, "only the refused save was sent"
