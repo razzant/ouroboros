@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import signal
 import socket
@@ -597,12 +598,89 @@ time.sleep(600)
 _LAUNCHER = [sys.executable, "-I", "-S", str(REPO / "scripts" / "safe_test.py")]
 
 
+@pytest.mark.parametrize(("value", "available", "exit_code"), [
+    (None, 0, 0),
+    ("0", 0, 0),
+    ("", 0, 2),
+    ("-1", 0, 2),
+    ("7", 6, 2),
+    ("7", None, 2),
+    ("7", 7, 0),
+])
+def test_safe_test_checks_only_opted_in_scratch(tmp_path, monkeypatch, capsys, value, available, exit_code):
+    main = runpy.run_path(_LAUNCHER[-1])["main"]
+    key = "OUROBOROS_TEST_MIN_FREE_BYTES"
+    if value is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, value)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(sys, "argv", [_LAUNCHER[-1], "--temp-parent", str(scratch), "--", "test-command"])
+    probed, launches = [], []
+
+    def disk_usage(path):
+        probed.append(path)
+        assert path.parent == scratch.resolve() and not list(path.iterdir())
+        if available is None:
+            raise PermissionError("synthetic capacity read failure")
+        return SimpleNamespace(free=available)
+
+    def wait(argv, repo, env):
+        launches.append(argv)
+        assert key not in env
+        return 0
+
+    monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+    monkeypatch.setitem(main.__globals__, "_wait_owning", wait)
+    if exit_code:
+        with pytest.raises(SystemExit) as stopped:
+            main()
+        assert stopped.value.code == exit_code and not launches and not list(scratch.iterdir())
+        err = capsys.readouterr().err
+        if probed:
+            assert f"scratch {probed[0]}" in err and "required 7 bytes" in err
+            assert ("available unknown" if available is None else "available 6 bytes") in err
+        else:
+            assert key in err
+    else:
+        assert main() == 0 and len(launches) == 1
+    assert len(probed) == (value == "7")
+
+
 def _final_root(stderr):
     """Exactly one final line names the launcher's root, and it is the last one."""
     lines = stderr.splitlines()
     final = [line for line in lines if line.startswith(("SAFE_TEST_RETAINED ", "SAFE_TEST_RELEASED "))]
     assert len(final) == 1 and lines[-1] == final[0], stderr
     return final[0].split(" ", 1)
+
+
+@pytest.mark.parametrize("minimum", [1, 10**30], ids=["enough", "refuse-evidence"])
+def test_the_disk_floor_crosses_the_supervisor_process_boundary(tmp_path, monkeypatch, minimum):
+    # Give only stage one enough pretend scratch space. The fresh interpreter
+    # must receive the same minimum and check the real evidence volume itself.
+    boot = ("import runpy, shutil, sys, types; sys.argv.pop(0); "
+            "shutil.disk_usage = lambda path: types.SimpleNamespace(free=10**30); "
+            "runpy.run_path(sys.argv[0], run_name='__main__')")
+    monkeypatch.setenv("OUROBOROS_TEST_MIN_FREE_BYTES", str(minimum))
+    evidence, sentinel = tmp_path / "raw", tmp_path / "started"
+    result = run_in_group([*_LAUNCHER[:-1], "-c", boot, _LAUNCHER[-1], "--temp-parent", str(tmp_path),
+                           "--evidence-dir", str(evidence), "--", sys.executable, "-c",
+                           "import pathlib, sys; pathlib.Path(sys.argv[1]).touch()", str(sentinel)],
+                          cwd=REPO, timeout=60)
+    state, root = _final_root(result.stderr)
+    run, = evidence.iterdir()
+    record = json.loads((run / "result.json").read_text(encoding="utf-8"))
+    if minimum == 1:
+        assert result.returncode == 0 and sentinel.exists() and record["execution"] == "executed", result.stderr
+        assert state == "SAFE_TEST_RELEASED"
+    else:
+        assert result.returncode == 2 and not sentinel.exists() and record["execution"] == "not_run", result.stderr
+        assert "SAFE_TEST_DISK_SPACE evidence" in result.stderr and f"required {minimum} bytes" in result.stderr
+        assert not (run / "source").exists()
+        # Only the launcher's empty scratch existed, so the refusal released it like a green run.
+        assert state == "SAFE_TEST_RELEASED" and not Path(root).exists()
 
 
 def _recorded_tree(path, within=30.0):
