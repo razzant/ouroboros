@@ -1,7 +1,7 @@
 // What a read brings again is not written again: a row keeps its nodes by its key and only its changed words are put in,
 // so a reader's selection or focus in the rest outlives the read (DESIGN "A repaint keeps the reading place"), and words
 // the translation overlay rewrote in place are not put back in English. Costs' tables, period and rooms, Activity's sections,
-// the heads of Settings › Accounts and Models.
+// and the list headings on Settings › Accounts and keys and Settings › Models.
 import { restoreFocusWithoutReveal } from './scroll_fade.js';
 
 const written = new WeakMap();  // what was last written into a node
