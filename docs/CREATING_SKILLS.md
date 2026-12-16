@@ -2181,13 +2181,11 @@ this way, so its first named action needs no schema-enablement reconnect.
 loaded provider and its credential grants. Beta defaults off. No connection duration
 or per-call dollar limit exists; responses share the ordinary spending limit.
 
-`handler(host)` receives the `LiveHost` protocol in `contracts/live_conversation.py`. Additive `prepare_session(options)` (None on older hosts) returns a silent successor lease with async `run(consume)`/`close()` and `caught_up` (canonical arrivals delivered on adoption). Additive `ContextUpdate.respond` (default true; false delivers catch-up history without asking an answer). Providers opt in with `LiveSession.silent_context_updates=True` (absent: sequential renewal); `context_updates_carry_model_role=False`: an answer after a successor's seal earns one refit per renewal. Additive `take_mail_answer()` claims an unanswered durable mailbox delivery after cancellation; old hosts: false; returned mailbox rows still request an answer. Additive `take_mail_rows()` returns, once, what that waiter would have received (a fresh fit holds them; a native resume writes them before their pointer; old hosts: none). Additive `tool_requested(call)` records a provider's call as a host fact before its effect (old hosts: None); `record_fact(text)` records the call's own observations, such as a hearing gap (else `observe_context`).
-The host owns admission, current canonical history, ordinary context fitting, tools,
-mailbox, accounting and Stop. The feature owns call state, media, captions, languages
-and session renewal. It calls `session(consume, LiveOptions(...))`; every reopen
-refits current rows and schemas through the ordinary window ladder. Feature then owner
-instructions are in the fit. Known overflow the ladder cannot fit refuses
-with a typed sentence. Provider windows use the route's ordinary density
+`handler(host)` takes `LiveHost` (`contracts/live_conversation.py`). `prepare_session(options)` returns a silent lease with async `run(consume)`/`close()` and `caught_up` (arrivals delivered on adoption); older hosts return None. Use a wrapper from `opening_attempt()`, when available, as `await attempt(method, *args)` for prepare, refit or resume of the same unsent replacement. Discard it on adoption or returning to service. `ContextUpdate.respond=False` catches up silently (default true). Ahead prep requires `LiveSession.silent_context_updates=True`; `context_updates_carry_model_role=False` earns one refit per renewal for an answer after its seal. `take_mail_answer()` claims durable unanswered mail after cancellation (old hosts: false; returned rows still ask an answer). `take_mail_rows()` takes that read's rows once (fresh fits hold them; resume writes before their pointer; old hosts: none). `tool_requested(call)` records the engine's call before its effect (old hosts: None); `record_fact(text)` saves a call observation, such as a hearing gap (else `observe_context`).
+The host owns admission, context, history, tools, mailbox, accounting and Stop. The feature moves media,
+captions and languages and asks for renewals. `session(consume, LiveOptions(...))` fits current rows, schemas
+and feature then owner instructions at every open. An unserved lease yields to accepted End; bundled
+`connect_provider` checks again after adapter settings. Overflow refuses typed. Provider windows use ordinary density
 (cold 1.0); split text-input usage calibrates selected text only, never media. Estimator
 windows use raw chars/4 (Grok usage omits instructions, teaches no density) and renew before their line, except under
 the bundled call a `serves_past_window` session (Grok), whose reserve is live room, not a renewal point.
