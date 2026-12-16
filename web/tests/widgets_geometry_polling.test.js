@@ -983,6 +983,78 @@ for (const [extra, endBetween] of [[3, true], [2, false]]) {
     });
 }
 
+// A short CSS transition can finish between samples of getAnimations(), or the API can be absent.
+// The event pair still brackets a confirmed echo. A later transition cannot spend a second look.
+function transitionCue(frame, target, type, propertyName = 'height') {
+    frame.documentListeners.get(type)?.({ type, target, propertyName, pseudoElement: '' });
+}
+
+for (const afterHold of [false, true]) {
+    test(`a placed box whose motion was not sampled finishes ${afterHold ? 'after the stop' : 'before confirmation'}`, () => {
+        const panel = {};
+        const extra = afterHold ? 4 : 3;
+        let bottom = 240 - 2 * extra;
+        const frame = resizeHarness({ ...boardPage, initialHeight: 100, innerHeight: 100,
+            placed: [{ top: () => bottom - 20, height: 20 }] });
+        transitionCue(frame, panel, 'transitionstart');
+        bottom += extra;
+        frame.frame(240 - 2 * extra);
+        frame.flushFrame();
+        assert.equal(frame.messages.at(-1).echoed, extra);
+        bottom = 240;
+        frame.frame(240 - extra);
+        if (afterHold) {
+            frame.flushFrame();
+            assert.equal(frame.messages.at(-1).held, extra);
+        }
+        transitionCue(frame, panel, 'transitionend');
+        frame.flushFrame();
+        settleBoard(frame, 0);
+        assert.equal(frame.messages.at(-1).height, 240);
+        assert.equal(frame.messages.at(-1).held, undefined);
+        assert.equal(frame.overflowState().html.value, 'hidden');
+    });
+}
+
+test('only a transition spanning the stop can give a follower one last look', () => {
+    const panel = {};
+    const frame = resizeHarness({ ...boardFollower, innerHeight: 320 });
+    const end = (target, property) => {
+        transitionCue(frame, target, 'transitionend', property);
+        frame.flushFrame();
+        settleBoard(frame, 0);
+    };
+    transitionCue(frame, panel, 'transitionstart');
+    transitionCue(frame, panel, 'transitionstart', 'width');
+    settleBoard(frame, 0);
+    end({}, 'height');
+    end(panel, 'opacity');
+    assert.deepEqual(frame.messages.map(row => row.height), [336, 352, 352]);
+    end(panel, 'height');
+    assert.deepEqual(frame.messages.map(row => row.height), [336, 352, 352, 368, 368]);
+    end(panel, 'width');  // A second transition spanned the first stop too. Its look has already been spent.
+    transitionCue(frame, panel, 'transitionstart');
+    end(panel, 'height');
+    assert.equal(frame.messages.at(-1).height, 368);
+    assert.equal(frame.messages.at(-1).held, 16);
+});
+
+test('a cancelled transition drops its mark and one begun at a stop cannot reopen it', () => {
+    const panel = {};
+    const frame = resizeHarness({ ...boardFollower, innerHeight: 320 });
+    transitionCue(frame, panel, 'transitionstart');
+    frame.frame(336);
+    transitionCue(frame, panel, 'transitioncancel');
+    frame.flushFrame();
+    settleBoard(frame, 0);
+    transitionCue(frame, panel, 'transitionend');
+    transitionCue(frame, panel, 'transitionstart');
+    transitionCue(frame, panel, 'transitionend');
+    frame.flushFrame();
+    settleBoard(frame, 0);
+    assert.deepEqual(frame.messages.map(row => row.height), [336, 352, 352]);
+});
+
 test('a fade over before the first confirmation gives a follower no extra step', () => {
     let running = [{ playState: 'running', effect: { getTiming: () => ({ iterations: 1 }) } }];
     const frame = resizeHarness({ ...boardFollower, innerHeight: 320, animations: () => running });
@@ -2220,8 +2292,8 @@ test('what a board document places at its frame\'s bottom follows the frame, and
     // Only a board frame listens for its frame's resize, until it is disposed.
     assert.equal(margined.listeners.has('resize'), true);
     // and for what changes it with no change to the root's size: a transition or an animation ending, a loaded image.
-    assert.deepEqual([...margined.documentListeners.keys()].sort(), ['animationend', 'focusin', 'focusout', 'load', 'loadedmetadata', 'pointerout', 'pointerover', 'transitionend',
-        'visibilitychange']);
+    assert.deepEqual([...margined.documentListeners.keys()].sort(), ['animationend', 'focusin', 'focusout', 'load', 'loadedmetadata', 'pointerout', 'pointerover',
+        'transitioncancel', 'transitionend', 'transitionstart', 'visibilitychange']);
     margined.dispose();
     assert.equal(margined.listeners.has('resize'), false);
     assert.equal(margined.documentListeners.size, 0);
