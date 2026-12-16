@@ -28,9 +28,10 @@ import httpx
 from ouroboros import llm_ollama_guard as guard
 from ouroboros.deadline_utils import llm_transport_timeout_sec
 from ouroboros.llm_ollama_policy import (
-    completed_load as _completed, explicit_load_window, fits_load, load_frontier, load_statement, loaded_window,
+    completed_load as _completed, contradicted_density, density_statement_key, explicit_load_window, fits_load,
+    load_frontier, load_observation, load_statement,
     local_chat_model, optional_show_record, record_window, reply_context_for_current_server, settled_load, shown_manifest,
-    stamp_refusal_load as _stamp_refusal, thinking_mode_from_show, tools_from_show)
+    stamp_refusal_load as _stamp_refusal, thinking_mode_from_show, tools_from_show, withdraw_density)
 from ouroboros.llm_ollama_policy import native_target_key as _identity
 from ouroboros.llm_ollama_wire import (  # noqa: F401 - error classes are this module's public names
     OllamaIntegrityError, OllamaRouteUnsettledError, Reply, image_context, names_go_template, native_error_body, ollama_exposure,
@@ -105,14 +106,21 @@ def _remember(target, record):
 
 def _known(target, identity):
     from ouroboros import capability_evidence as ce
-    record = ce._read(ce.canonical_evidence_root()).get("native_protocols", {}).get(identity, {})
+    data = ce._read(ce.canonical_evidence_root())
+    record = data.get("native_protocols", {}).get(identity, {})
     target.pop("ollama_record", None)
+    target.pop("ollama_density_record", None)
+    target.pop("ollama_sizing_record", None)
+    target.pop("ollama_sizing_digest", None)
     target.pop("route_notice", None)
     if record.get("protocol") != "ollama":
         if record.get("replaced") == "ollama":
             target["route_notice"] = _replacement_notice(target)
         return False
     target["ollama_record"] = record
+    withdrawn = (data.get("main_windows", {}).get(identity.removeprefix("ollama:")) or {}).get("ollama_density_withdrawn")
+    if withdrawn and withdrawn == density_statement_key(record):
+        target["ollama_sizing_record"] = {}  # the native policy remains available, only its cached density is cold
     with _identity_lock:
         _rejected.pop(identity, None)
     return True
@@ -352,7 +360,9 @@ def _discover(target):
     if not recognized:
         return None
     load = ollama_load(ps, {target["resolved_model"]})
-    _remember(target, _model_record(shown, load.get("digest"), version, target["resolved_model"]))
+    record = _model_record(shown, load.get("digest"), version, target["resolved_model"])
+    _remember(target, record)
+    target["ollama_sizing_record"] = record  # this discovery did read the tag, even if not loaded
     return True
 
 
@@ -394,17 +404,25 @@ def _load_window(target, requested, *, sizing_only=False, leave=False, refresh_l
     version = yield from _current_version(target)
     if not version:
         raise OllamaRouteUnsettledError("Could not confirm the current Ollama version; request not sent")
-    target["ollama_load_frontier"] = load_frontier(target)
+    target["ollama_load_frontier"], withdrawn = load_frontier(target)
     _, ps = yield from _metadata(target, "/api/ps")
     if not isinstance((ps or {}).get("models"), list):
         raise OllamaRouteUnsettledError("Could not confirm the current Ollama model list; request not sent")
     _note_check(target, "ollama", version=version)  # this read found Ollama again, also after a check that did not
     same_version = record.get("version") == version
-    load = ollama_load(ps, {target["resolved_model"]})
-    loaded = loaded_window(ps, target)
-    digest = load.get("digest")
+    loaded, digest = load_observation(ps, target)
+    conflict = contradicted_density(target, loaded, digest)
+    if conflict:
+        withdraw_density(target, conflict)
+    retired = conflict or (withdrawn and withdrawn == density_statement_key(record))
     if sizing_only:
+        target.pop("ollama_density_record", None)
         target["ollama_sizing_digest"] = digest  # a forecast can reject stale /show facts without another read
+        if retired:
+            target.setdefault("ollama_sizing_record", {})  # a fresh discovery still owns its own /show
+    else:
+        target.pop("ollama_sizing_digest", None)  # the send has read its own load; no earlier sizing observation governs
+        target.pop("ollama_sizing_record", None)
     if sizing_only and not requested and same_version:
         return 0, loaded
     fresh = bool(record.get("shown_at") and _window_age(record["shown_at"]) < _CONFIRMED_TTL_SEC)
@@ -436,10 +454,10 @@ def _load_window(target, requested, *, sizing_only=False, leave=False, refresh_l
                 raise
             recognized = False
         if recognized:
-            record = updated
+            record = updated if shown is not None else {**updated, "local_model": None}
             target["ollama_tools_read"] = True
         else:
-            record = {**record, "tools": None}  # this send knows nothing of the tools: the catalogue goes
+            record = {**record, "tools": None, "local_model": None}  # neither omission nor density is confirmed
     window = explicit_load_window(requested, record.get("maximum"))
     if window is None:
         error = OllamaRouteUnsettledError(
@@ -449,6 +467,12 @@ def _load_window(target, requested, *, sizing_only=False, leave=False, refresh_l
         raise error
     target["ollama_thinking_mode"], target["ollama_tools"] = record.get("thinking_mode"), record.get("tools")
     target["ollama_selected"] = record.get("selected", "")
+    if not sizing_only:
+        # A retired /show can still supply wire policy. Only a new tag read can attest its tokenizer.
+        target["ollama_density_record"] = ({**record, "local_model": None}
+                                           if retired and not target["ollama_tools_read"] else record)
+    elif target["ollama_tools_read"]:
+        target["ollama_sizing_record"] = record
     return window, loaded
 
 
@@ -544,6 +568,7 @@ def _retire(target):
     from ouroboros import capability_evidence as ce
     from ouroboros.llm_ollama_policy import forget_load
     notice = _replacement_notice(target)
+    target.pop("ollama_density_record", None)
     if target.get("settings_test"):
         target.pop("ollama_record", None)
         return notice
@@ -593,25 +618,31 @@ def _http_error(response):
 
 def _read_window(client, target, manual=False):  # no cut: a closing /ps holds no engine
     if manual:
-        target["ollama_closing_frontier"] = load_frontier(target)
+        target["ollama_closing_frontier"], _ = load_frontier(target)
     try:
         with send_cut_scope(None):
             response = client.get(_url(target, "/api/ps"), timeout=2.0)
-        return loaded_window(_document(response, "GET", "/api/ps"), target)
+        window, digest = load_observation(_document(response, "GET", "/api/ps"), target)
     except (httpx.HTTPError, ValueError):
         return None
+    if conflict := contradicted_density(target, window, digest):
+        withdraw_density(target, conflict)
+    return window
 
 
 async def _read_window_async(client, target, manual=False):
+    from ouroboros._usage_wait import presend_off_loop
     if manual:
-        from ouroboros._usage_wait import presend_off_loop
-        target["ollama_closing_frontier"] = await presend_off_loop(load_frontier, target)
+        target["ollama_closing_frontier"], _ = await presend_off_loop(load_frontier, target)
     try:
         with send_cut_scope(None):
             response = await client.get(_url(target, "/api/ps"), timeout=2.0)
-        return loaded_window(_document(response, "GET", "/api/ps"), target)
+        window, digest = load_observation(_document(response, "GET", "/api/ps"), target)
     except (httpx.HTTPError, ValueError):
         return None
+    if conflict := contradicted_density(target, window, digest):
+        await presend_off_loop(withdraw_density, target, conflict)
+    return window
 
 
 def _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature, stream, response_format,
@@ -701,6 +732,7 @@ def _result(response, target, payload):
     msg = response["choices"][0]["message"]
     split_message_reasoning(msg)
     usage = dict(response["usage"])
+    usage.pop("_density_route_confirmed", None)  # consumed by physical settlement
     usage.update(response_finish_reason=response["choices"][0]["finish_reason"],
                  cached_tokens=usage.get("prompt_tokens_details", {}).get("cached_tokens"),
                  resolved_model=target.get("usage_model") or target["resolved_model"],
@@ -845,27 +877,41 @@ def _native_send(target, send, no_proxy, requested, window, previous_load, reque
     ``load`` the Auto load it goes out under. A queue wait reads the route again and any change holds the request but
     the one its own attempt made: cold when prepared, the model that attempt loaded before it gave way
     (``YieldedToOwnerTurn``) goes again under that load if it fits and the same manifest is named again."""
+    from ouroboros.density_identity import target_scope
     from ouroboros.model_concurrency import limit_physical_send
     thinking, manifest = target.get("ollama_thinking_mode"), target.get("ollama_selected", "")
+    prepared_digest = target["ollama_density_record"].get("digest")
     withheld = "tools_withheld" in (target.get("wire_layout") or {})
     load, sent = previous_load, False
+    density_confirmed = bool(request.density_scope)
 
     def confirm():  # /ps can still name the old runner; refresh locality before the queue binds a cut
-        nonlocal load
+        nonlocal load, density_confirmed
         with send_cut_scope(None), httpx.Client(**_client_options(target, no_proxy, 2.0)) as client:
             selected, loaded = _drive(_load_window(target, requested, refresh_locality=not withheld), _metadata_reader(client, target))
         own = sent and load == 0 and loaded and target.get("ollama_selected") == manifest != "" and fits_load(request, loaded)
         if selected != window or target.get("ollama_thinking_mode") != thinking or not window and load != loaded and not own:
             raise OllamaRouteUnsettledError("The model load changed while waiting; prepared request not sent")
         load = loaded
+        # A stable window and even a matching selected manifest do not erase a changed loaded digest.
+        current_digest = target["ollama_density_record"].get("digest")
+        density_confirmed = bool(request.density_scope and target_scope(target) == request.density_scope
+                                 and not (prepared_digest and current_digest and prepared_digest != current_digest))
 
-    def dispatch():
+    def start_send():
         nonlocal sent
         sent = True
         return send(load)
 
+    def observed(response):
+        response["usage"]["_density_route_confirmed"] = density_confirmed
+        return response
+
+    def dispatch():
+        return observed(start_send())
+
     async def dispatch_async():
-        return await dispatch()
+        return observed(await start_send())
 
     return limit_physical_send(target, dispatch_async if inspect.iscoroutinefunction(send) else dispatch, after_wait=confirm)
 

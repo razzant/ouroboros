@@ -790,6 +790,7 @@ def _attempt_request(
     if image_context is None:
         note_candidate_images(raw_sha256, payload)
     from ouroboros.provider_connections import PROVIDER_KINDS
+    from ouroboros.density_identity import target_scope
     from ouroboros.route_health import connection_revision_key
 
     measured = _exact_local_measurement(target, payload)
@@ -834,6 +835,7 @@ def _attempt_request(
             recipient_scope(target)),
             _sent_start(payload, layout.get("system_parts"))), target.get(DEPARTED_TARGET_KEY)),  # noted at dispatch
         route_is_loopback=is_loopback_base_url(target.get("base_url")),
+        density_scope=target_scope(target, model=payload.get("model") or ""),
         prompt_tokens_bounded_estimate=bounded_tokens,
         prompt_tokens_exact=measured.get("input_tokens"),
         context_window_tokens_exact=measured.get("context_window"),
@@ -1277,7 +1279,7 @@ def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptReques
     return _persist
 
 
-def _execute_candidate(request: AttemptRequest, send: Any, before_dispatch: Any) -> Any:
+def _execute_candidate(request: AttemptRequest, send: Any, before_dispatch: Any, *, extractor=None) -> Any:
     """Keep existing two-argument injected executors usable. A send that gave a local engine to a turn the owner
     awaits (``YieldedToOwnerTurn``, settled with no answer) goes again: the same prepared request as a new physical
     attempt behind that turn in the model's queue, past the same controls and its admission after a wait, spending no
@@ -1294,7 +1296,8 @@ def _execute_candidate(request: AttemptRequest, send: Any, before_dispatch: Any)
             try:
                 if "before_dispatch" not in inspect.signature(execute_physical_attempt).parameters:
                     return execute_physical_attempt(request, sent)
-                return execute_physical_attempt(request, sent, before_dispatch=prepared)
+                return execute_physical_attempt(request, sent, before_dispatch=prepared,
+                                                **({"extractor": extractor} if extractor is not None else {}))
             except YieldedToOwnerTurn as yielded:
                 capture = vars(yielded).get("physical_attempt_capture")  # its own settlement, as the ledger recorded it
                 if single_physical_send_active() or not attempt_end_known(capture, yielded) or caller_left():

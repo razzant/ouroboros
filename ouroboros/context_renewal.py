@@ -542,7 +542,8 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
             return False
         next_anchor = main_input_anchor(usage, plan)[0] if plan.window_basis != "estimator" else None
         lowest = (1.0 if plan.window_basis == "estimator" or next_anchor is not None else lowest_main_token_density(
-            canonical_evidence_root(), plan.route_fp, plan.model, view_kind=plan.view_kind))
+            canonical_evidence_root(), plan.route_fp, plan.model, view_kind=plan.view_kind,
+            tokenizer=getattr(plan, "density_scope", "")))
         if lowest is None:  # no witness can be read: nothing bounds that round's price
             return False
         return carried(rows, by=(next_anchor, lowest)) + reserve > capacity

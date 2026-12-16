@@ -62,11 +62,13 @@ class RealtimeTurn:
         realtime socket. Unknown evidence stays unknown; no model/window table.
         """
         from ouroboros.config import DATA_DIR
+        from ouroboros.density_identity import realtime_scope
         from ouroboros.response_limits import resolve_response_limit
 
         route = dict(provider=self.route.accounting_provider, model=self.model,
                      base_url=self.route.endpoint, use_local=False,
                      model_role="main", options={})
+        route["density_scope"] = realtime_scope(self.route, self.native_model)
         args = {key: route[key] for key in ("provider", "model", "base_url")}
         from ouroboros.capability_evidence import record_route_facts
         evidence = record_route_facts(DATA_DIR, **args, facts=self.catalog_model.facts)

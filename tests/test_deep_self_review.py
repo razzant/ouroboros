@@ -274,6 +274,32 @@ class TestRunSystemReview:
             "deep-session", "codex=gpt-5.6-sol", kind="agent_session", effort="xhigh", profile_id="prof-1", marked=False)))
         return "deep-session"
 
+    def test_session_governance_uses_its_own_window_not_the_local_main(self, system_ctx, monkeypatch):
+        from ouroboros import capability_evidence as ce, config, deep_self_review as dsr
+        from ouroboros.reviewer_slot_config import ConfiguredReviewerSlot
+
+        model = "codex=gpt-5.6-sol"
+        root = system_ctx.drive_root
+        ce.record_owner_ack(root, provider="agent_session", model=model, window_tokens=40_000)
+        monkeypatch.setattr(config, "DATA_DIR", root)
+        monkeypatch.setattr(config, "runtime_settings", lambda: {"USE_LOCAL_MAIN": True})
+        monkeypatch.setattr(ce, "_local_health_window", lambda _model: 16_384)
+        seen = []
+
+        class LayoutCaptured(Exception):
+            pass
+
+        def capture(*_args, usable_window_tokens, **_kwargs):
+            seen.append(usable_window_tokens)
+            raise LayoutCaptured
+
+        monkeypatch.setattr(dsr, "_retrieving_task", capture)
+        with pytest.raises(LayoutCaptured):  # stop at the actual brief input, before a session is prepared
+            dsr._run_retrieving_review(system_ctx.repo_dir, root, None, lambda _line: None,
+                                       ConfiguredReviewerSlot("deep-session", "agent_session", model),
+                                       task_id="layout-test", deadline_at="")
+        assert seen == [int(30_000 / 1.65)]
+
     @pytest.mark.parametrize("local", [False, True], ids=["remote", "local"])
     def test_a_bare_review_sends_mains_whole_binding(self, system_ctx, monkeypatch, local):
         """``/review`` with no reviewer named sends Main's model, local flag, account pin and

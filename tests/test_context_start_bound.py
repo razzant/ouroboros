@@ -38,7 +38,7 @@ def resolver(*windows, basis="estimator", calls=None):
         if calls is not None:
             calls.append((allow_fetch, bool(task.get("route_start_read")), bool(task.get("route_read_again"))))
         window = answers.pop(0) if len(answers) > 1 else answers[0]
-        return {"provider": "synthetic", "model": "synthetic"}, evidence(window, basis)
+        return {"provider": "synthetic", "model": "synthetic", "density_scope": "tokenizer-v1:endpoint:fixture"}, evidence(window, basis)
     return resolve
 
 
@@ -197,6 +197,7 @@ def test_the_bound_never_exceeds_the_fitted_minimum(tmp_path, monkeypatch, shape
     servers with long instructions (every map carries them); and a text route's
     question with no key (read without fetching, decided on the fit's own read)."""
     label, provider, facts = row
+    tokenizer = "tokenizer-v1:endpoint:gemini-start-fixture" if facts == "witness" else ""
     registry, keyless = None, facts == "keyless"
     monkeypatch.setattr(fit, "main_output_reserve_tokens", lambda **_kw: 16_384)
     evidence_root = tmp_path / "evidence"
@@ -208,9 +209,9 @@ def test_the_bound_never_exceeds_the_fitted_minimum(tmp_path, monkeypatch, shape
         path.parent.mkdir(parents=True)
         pairs = [_witness(0.8, 40_000, hours=5, fp="gemini_live-route"),
                  _witness(0.95, 400_000, hours=1, fp="gemini_live-route")]
-        path.write_text(json.dumps({"token_density": {"gemini_live": {"pairs": pairs}}}), encoding="utf-8")
+        path.write_text(json.dumps({"token_density": {tokenizer: {"pairs": pairs}}}), encoding="utf-8")
         assert ce.lowest_main_token_density(evidence_root, "gemini_live-route", "gemini_live",
-                                            view_kind="owner_turn") == pytest.approx(0.8)
+                                            view_kind="owner_turn", tokenizer=tokenizer) == pytest.approx(0.8)
     elif facts == "reversed":
         facts = None
         monkeypatch.setattr(context, "_connections", lambda *_a, **_kw: REVERSED)
@@ -226,6 +227,13 @@ def test_the_bound_never_exceeds_the_fitted_minimum(tmp_path, monkeypatch, shape
             if not bounded:
                 patch.setattr(bound, "refuse_before_capture", lambda *_a, **_kw: None)
             route = route_at(provider, facts, window)
+            if tokenizer:
+                resolved = route
+
+                def route(*args, **kwargs):
+                    fields, proof = resolved(*args, **kwargs)
+                    return {**fields, "density_scope": tokenizer}, proof
+
             return build(drive, fit.RouteQuestion({"id": "start"}, route) if keyless else route, mode=mode,
                          tool_registry=registry)
 
@@ -424,10 +432,15 @@ def test_a_provider_route_uses_the_lowest_fresh_witness_capped_at_one(drive, mon
     path.parent.mkdir(parents=True)
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: root)
     assert ce.lowest_main_token_density(root, "synthetic-route", "synthetic", view_kind="owner_turn") == 1.0  # no store
-    store = {"token_density": {"synthetic": {"pairs": [_witness(0.8, 40_000, hours=5), _witness(1.2, 400_000, hours=1)]}}}
+    tokenizer = "tokenizer-v1:endpoint:fixture"
+    foreign = [_witness(0.55, 40_000, hours=0)]
+    store = {"token_density": {
+        tokenizer: {"pairs": [_witness(0.8, 40_000, hours=5), _witness(1.2, 400_000, hours=1)]},
+        "tokenizer-v1:owned:foreign": {"pairs": foreign}, "synthetic": {"pairs": foreign},
+    }}
     path.write_text(json.dumps(store), encoding="utf-8")
-    assert ce.lowest_main_token_density(root, "synthetic-route", "synthetic", view_kind="owner_turn") == pytest.approx(0.8)
-    assert ce.resolve_main_token_density(root, "synthetic-route", "synthetic", view_kind="owner_turn")[0] == pytest.approx(1.2)
+    assert ce.lowest_main_token_density(root, "synthetic-route", "synthetic", view_kind="owner_turn", tokenizer=tokenizer) == pytest.approx(0.8)
+    assert ce.resolve_main_token_density(root, "synthetic-route", "synthetic", view_kind="owner_turn", tokenizer=tokenizer)[0] == pytest.approx(1.2)
 
     first = refused_by_bound(drive, monkeypatch)  # estimator basis: density 1.0
     frame = first.raw_input_tokens
