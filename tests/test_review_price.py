@@ -139,6 +139,45 @@ def test_a_plan_ask_has_its_own_price_and_never_moves_a_reviews(root):  # noqa: 
     assert review_price(root, "critic", LIGHT, category=PLAN_USAGE_CATEGORY) is None
 
 
+def test_credit_spend_without_a_final_bill_never_enters_the_measured_median(root):  # noqa: F811
+    from ouroboros.usage_accounting import record_subscription_session
+
+    selection = {"client": "review", "harnessId": "codex", "profileId": "profile", "payerId": "payer"}
+    light = "claudexor::codex=light"
+    unknown = {"creditAdmissions": [selection], "usageCost": {"cashKnowledge": "unknown"}}
+    exact = {"creditAdmissions": [selection], "usageCost": {"cashKnowledge": "exact", "cashUsd": 0.14}}
+    sessions = {"unpriced-session": [unknown], "partial-session": [exact, unknown],
+                "paid-session": [exact], "included": [{"usageCost": {"cashKnowledge": "unknown"}}]}
+    raw = {"unpriced-raw": None, "paid-exact": 0.37, "paid-zero": 0.0}
+    rows = []
+    for i, wave in enumerate([*raw, *sessions]):
+        rows += _attempt(i * 2, wave=wave, row="critic", model=MODEL, cost=0.42)
+        if wave in raw:
+            rows += _attempt(i * 2 + 1, wave=wave, row="critic", model=light, cost=raw[wave],
+                             provider="claudexor", credit_admissions=[selection], credit_operation_id=f"op-{i}")
+    write_journal(root, rows)
+    ledger_rows(root)
+    # Sessions are one-shot terminal rows, not three physical-attempt transitions.
+    for wave, execution in sessions.items():
+        record_subscription_session(wave, drive_root=root, route="codex", model=light, task_id="r", root_task_id="r",
+                                    category=REVIEW_USAGE_CATEGORY, review_wave_id=wave, review_slot_id="critic",
+                                    attempt_execution=execution)
+    with usage_store.read(root) as txn:
+        seats = {row["wave_id"]: row for row in txn.review_seat_costs("category=?", (REVIEW_USAGE_CATEGORY,), limit=20)}
+    assert {wave: row["priced"] for wave, row in seats.items()} == {
+        "included": 1, "paid-exact": 1, "paid-zero": 1, "paid-session": 1,
+        "unpriced-raw": 0, "unpriced-session": 0, "partial-session": 0,
+    }
+    # A known subtotal does not make an incomplete wave a measured sample.
+    assert {wave: row["usd"] for wave, row in seats.items()} == pytest.approx({
+        "included": 0.42, "paid-exact": 0.79, "paid-zero": 0.42, "paid-session": 0.56,
+        "unpriced-raw": 0.42, "unpriced-session": 0.42, "partial-session": 0.56,
+    })
+    price = review_price(root, "critic", MODEL)
+    assert price is not None and price.reviews == 4
+    assert (price.low, price.usd, price.high) == pytest.approx((0.42, 0.49, 0.79))
+
+
 def test_settings_prints_the_same_words(root, monkeypatch):  # noqa: F811
     from ouroboros.gateway import settings as settings_mod
     from ouroboros.review_price import SKILL_USAGE_CATEGORY, ReviewPrice
@@ -655,7 +694,8 @@ def _entry(usd=9.0, reviews=1, low=9.0, high=9.0):
     lambda table: "{",
     lambda table: "[]",
     lambda table: {**table, SCHEMA_VERSION_KEY: 1},  # an older selection's, which merged a round's purchases
-    lambda table: {**table, SCHEMA_VERSION_KEY: 3},
+    pytest.param(lambda table: {**table, SCHEMA_VERSION_KEY: 2, "prices": [_entry()]}, id="before-credit-selection"),
+    pytest.param(lambda table: {**table, SCHEMA_VERSION_KEY: rp._TABLE_SCHEMA + 1, "prices": [_entry()]}, id="future-schema"),
     lambda table: {**table, "category": PLAN_USAGE_CATEGORY},
     lambda table: {key: value for key, value in table.items() if key != "prices"} | {"rows": []},
     lambda table: {**table, "prices": {}},
@@ -681,7 +721,7 @@ def test_a_broken_foreign_or_future_publication_is_replaced_from_the_ledger(root
     _another_process()
     assert review_price(root, "critic", MODEL) == good
     landed = json.loads(path.read_text(encoding="utf-8"))
-    assert (landed[SCHEMA_VERSION_KEY], landed["category"]) == (2, REVIEW_USAGE_CATEGORY) and landed["prices"]
+    assert (landed[SCHEMA_VERSION_KEY], landed["category"]) == (rp._TABLE_SCHEMA, REVIEW_USAGE_CATEGORY) and landed["prices"]
     assert landed["published_at"] <= time.time()
 
 

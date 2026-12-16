@@ -30,7 +30,7 @@ import { accountRowFacts } from './harness_accounts.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { createStarterSkillsStep, starterDraftHasKey } from './onboarding_starter_skills.js';
 import { createConsciousnessStep } from './onboarding_consciousness.js';
-import { createSummaryStep } from './onboarding_summary.js';
+import { createSummaryStep, subscriptionQuotaNote } from './onboarding_summary.js';
 import { createConnectionsEditor } from './settings_connections.js';
 import { KIMI_CODE, kimiCodeSource } from './kimi_code_preset.js';
 import { PROVIDER_CARDS, createFlatKeyChoices, providerSettingsCard } from './settings_provider_cards.js';
@@ -896,8 +896,9 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             return `<div class="subscription-quota-row"><strong>${escapeHtml(facts.name)}</strong>
                 <span>${escapeHtml([row.location_refusal ? facts.badge.label : '', facts.quota.label].filter(Boolean).join(' · '))}</span></div>`;
         }).join('');
+        const note = subscriptionQuotaNote({ codex: state.agentsConnected.includes('codex'), fallback: Boolean(trim(state.fallbackModel)) });
         return `<div class="panel-card"><h3>Subscription quota</h3>${lines}
-            <p class="field-note">Compatible accounts rotate automatically. If the pool is exhausted, ${trim(state.fallbackModel) ? 'the Fallback models go first, then ' : ''}Ouroboros waits for the reset.</p>
+            <p class="field-note">${escapeHtml(note)}</p>
             </div>
         ${membershipQuotaHtml()}`;
     }

@@ -740,16 +740,23 @@ one `run_id` or an exclusive `runs` array and wakes on any selected run. Exact
 receipt incorporation alone ACKs a wake. An unknown-provider nanny hold may name
 several positively live leaves, without resending the lost cognitive request.
 
-Recovery schema 2 holds all run and pending-invocation bindings. Adoption reports
-adopted, deferred or refused per holder, restoring a settled wake alongside live
-and pending work. Saved cognition defers pending replay; other recovery first reads, never
-creating, the saved binding's accepted work (`delegate_accepted.py`; live and paused owners too;
-admitted apart from replay, a process Stop halting both) and binds it once: no STARTED is published
-outside the actor decision lock, and a run only its process holds records money only on that row.
-Automatic replay needs a plain miss and admitting-store receipt; explicit retry keeps its store rule.
-Recovered custody carries the original request time and cap separately from STARTED publication:
-review continuation and copy retention use that window, so late collection grants no fresh time.
-Root-direct recovery uses the same path.
+Recovery schema 2 (root-direct too) holds all run and pending bindings; adoption
+reports adopted/deferred/refused per holder, restoring settled wakes alongside live
+and pending work. Saved cognition defers replay. `delegate_accepted.py` looks up
+accepted work even for live/paused owners; lookup and replay are separate admissions,
+both subject to process Stop. Publish STARTED once under the actor lock; a run held
+only by its process accounts on that row. An unconfirmed credit-bearing START stays
+lookup-only. A fresh local credit START refused before worker handoff gets one more
+attempt to close local custody. If the lock or store is still busy, the sender cannot
+record non-dispatch. The invocation and its resources can then remain held indefinitely:
+a lookup cannot find a command that never left the host. A changed decision also holds it.
+A fresh credit start checks money outside the launch lock, then controls and the
+frozen cap inside. Contention retries these checks, never the start or the POST.
+Preparation leaves a second of headroom on a narrowing clock when possible;
+a cap that no longer fits is refused unsent, not shortened on the wire.
+Otherwise automatic replay needs a plain miss and admitting-store receipt;
+explicit retry retains its store rule. Review continuation and copy retention still
+use original request time and cap, not STARTED publication or late collection.
 Orphan protection and registration retention name exact handles, not every run of a
 reserved task. Stop reaches all owned runs and late pending starts; no new POST.
 Windows transfer needs observed parent exit 42 and measured parent/successor identity.

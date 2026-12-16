@@ -126,6 +126,17 @@ def room_after(window: list, newest: Dict[str, float], limit: float) -> tuple:
     return None, first
 
 
+def capture_dispatch_allowance(view: Any, root_task_id: str) -> Sequence[Any]:
+    """Capture the same rolling window in the send's book read; reduce after it closes."""
+    return _window_rows(view, time.time(), extra_roots=(root_task_id,))[1]
+
+
+def has_dispatch_allowance(captured: Sequence[Any]) -> bool:
+    limit = float(get_consciousness_daily_usd())
+    spent = float(_summary([row for _at, row in _decode_window(captured)])["settled_usd"])
+    return math.isfinite(limit) and 0 <= spent < limit
+
+
 def allowance_window(
     drive_root: Any = None, *, now: Optional[float] = None, allow_stale: bool = False, forecast: bool = False,
 ) -> Dict[str, Any]:

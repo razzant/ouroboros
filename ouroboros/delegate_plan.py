@@ -114,6 +114,8 @@ def _retain(root, entry, name, data, extension):
 
 def terminal_plan(entry, gateway, detail=None) -> dict:
     """Read exact engine artifacts; missing/malformed sources remain unverified."""
+    from ouroboros.delegate_custody_usage import summary_of
+
     receipt = {"plan_run_id": entry.run_id, "thread_id": entry.thread_id,
                "readiness": "unverified", "questions": [], "source_gaps": []}
     if gateway is None or not entry.ledger_root:
@@ -138,6 +140,7 @@ def terminal_plan(entry, gateway, detail=None) -> dict:
                     raise ValueError("unverified questions contract")
         except Exception as exc:
             receipt["source_gaps"].append(f"{name}:{type(exc).__name__}")
+    projection = None
     try:
         # Claudexor 4.5.0 schema/plan.ts owns readiness; consume its run projection.
         projection = detail if detail is not None else gateway.get_run(entry.run_id)
@@ -157,9 +160,22 @@ def terminal_plan(entry, gateway, detail=None) -> dict:
     if receipt["questions"]:
         receipt["reply_to"] = {"starter_task_id": entry.task_id, "run_id": entry.run_id,
             "plan_run_id": entry.run_id, "question_ids": [q["id"] for q in receipt["questions"]]}
-    receipt["note"] = ("These are terminal plan artifacts, not pending interactions. The starter may answer "
-        "with delegate_answer, escalate this reply_to, clarify with mode=plan and continue_from, or explicitly "
-        "implement with mode=agent and continue_from within the recorded authority ceiling.")
+    if not receipt.get("plan_sha256"):
+        summary = summary_of(projection) if isinstance(projection, dict) else {}
+        outcome = summary.get("outcomeFacts")
+        note = ""
+        if (summary.get("state") == "failed" and isinstance(outcome, dict)
+                and outcome.get("reason") == "cost_unverifiable"):
+            note = "The run failed: the engine could not verify the charge against the spending limit (cost_unverifiable). "
+        receipt["note"] = (note + "The frozen plan (final/plan.md) could not be retained. Implementation requires "
+            "that artifact even with override_plan_readiness. Any primary_output is separate evidence.")
+    else:
+        questions_note = ("The starter may answer the recorded questions with delegate_answer or escalate this reply_to. "
+                          if receipt.get("reply_to") else "")
+        receipt["note"] = ("This is a terminal plan receipt, not a pending interaction. " + questions_note +
+            "The starter may clarify with mode=plan and continue_from, or explicitly implement the matching frozen plan "
+            "with mode=agent and continue_from within the recorded authority ceiling. Open or unverified questions "
+            "require an explicit override_plan_readiness for implementation.")
     return receipt
 
 

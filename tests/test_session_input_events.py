@@ -187,32 +187,23 @@ def test_real_review_route_keeps_session_extraction_and_collection_separate(tmp_
 
 def test_review_chain_observation_is_per_run_not_final_chain_sum(tmp_path, monkeypatch):
     from ouroboros import delegate_custody_usage as dcu
-    from ouroboros.review_execution import AgentSessionReviewExecutor, ReviewAssignment, _combined_session_usage
+    from ouroboros.review_session_usage import session_usage_chain
     monkeypatch.setattr(dcu, "_EMITTED_SESSION_USAGE", {})
-    # The fold reads engine run details (summary and attempts), as review_execution passes them.
     first_detail, final_detail = terminal(), terminal({**SPLIT, "total_tokens": None})
     first, final = first_detail["summary"], final_detail["summary"]
-    _, _, combined = _combined_session_usage(custody, [first_detail], final_detail)
-    assert combined["inputTokens"] == 8  # existing actor aggregate stays unchanged
-    assert "inputTokenUsage" not in combined  # never attach final-run split to chain totals
-    parts = [session_usage_facts(run, requested_route="claude", summary=value)
-             for run, value in (("run-first", first), ("run-final", final))]
-    executor = AgentSessionReviewExecutor(ReviewAssignment(_agent_request(), _agent_slot(), custody_root=tmp_path))
-    def fake_session():
-        executor._run_id = "run-final"
-        executor._session_usage = {**session_usage_facts("run-final", summary=combined),
-                                   "session_usage_events": parts}
-    monkeypatch.setattr(executor, "_run_session", fake_session)
-    monkeypatch.setattr(executor, "_verdict_result", lambda **_: "verdict")
+    route = {"requested_route": "claude", "observed_attempt": None, "attempt_execution": None}
+    first_usage = session_usage_chain("run-first", **route, summary=first, previous=[])
+    chain = session_usage_chain("run-final", **route, summary=final, previous=[first_usage])
+    assert chain["prompt_tokens"] == 8
+    assert "input_token_usage" not in chain and "usage_scope" not in chain["claudexor"]
     rows = []
-    executor.usage_observer = rows.append
-    assert executor.execute() == "verdict"
+    dcu.observe_session_usage(rows.append, chain)
     assert [row["claudexor"]["run_id"] for row in rows] == ["run-first", "run-final"]
     assert [row["input_token_usage"] for row in rows] == [SPLIT, final["inputTokenUsage"]]
     for row in rows:
         persist_review(tmp_path, row)
     assert [row["input_token_usage"] for row in events(tmp_path)] == [SPLIT, final["inputTokenUsage"]]
-    executor.execute()
+    dcu.observe_session_usage(rows.append, chain)
     assert len(rows) == 2  # repeated extraction/collection never re-emits a native run
 
 
@@ -234,6 +225,8 @@ def test_actual_review_continuations_emit_each_run_once(tmp_path, monkeypatch, f
         result = get_run(self, run_id, **kwargs)
         result["summary"].update(inputTokenUsage=splits[run_id], inputTokens=4,
                                   outputTokens=142, cachedInputTokens=20484)
+        if final_failed and run_id == "run-2":
+            result["primaryOutput"]["text"] = "SUCCESSOR PARTIAL REVIEW NOTES"
         return result
     monkeypatch.setattr(FakeGateway, "get_run", detail)
 
@@ -255,10 +248,17 @@ def test_actual_review_continuations_emit_each_run_once(tmp_path, monkeypatch, f
         executor.restore_custody({"pending_invocation_id": checkpoints[0]})
         executor.usage_observer = usage.append
         if final_failed:
-            with pytest.raises(ClaudexorUnavailable):
+            with pytest.raises(ClaudexorUnavailable) as failure:
                 executor.execute()
+            assert failure.value.review_partial_output == "SUCCESSOR PARTIAL REVIEW NOTES"
+            chain = failure.value.delegated_usage
+            receipt = executor.failure_custody()
+            assert receipt["delegated_run_id"] == receipt["claudexor"]["run_id"] == "run-2"
+            assert receipt["cost"] == 3 and receipt["cost_final"] is True
         else:
             result = executor.execute()
+            chain = result.usage
+            assert result.message["delegated_run_id"] == "run-2" and result.message["session_transcript"] == "[]"
     assert [(request, key) for request, key in posts if "continueFrom" in request] == [({"continueFrom": "run-1"}, token)]
     assert FakeGateway.lookup_requests == [({"continueFrom": "run-1"}, token)]
     assert [row["claudexor"]["run_id"] for row in usage] == ["run-1", "run-2"]
@@ -267,6 +267,9 @@ def test_actual_review_continuations_emit_each_run_once(tmp_path, monkeypatch, f
         persist_review(tmp_path, row)
     assert len([row for row in events(tmp_path) if row["type"] == "llm_usage"]) == 2
     assert len([row for row in ledger_rows(tmp_path) if row["kind"] == "subscription_session"]) == 2
-    if not final_failed:
-        assert result.usage["prompt_tokens"] == 8
-        assert "input_token_usage" not in result.usage
+    assert (chain["prompt_tokens"], chain["cached_tokens"], chain["completion_tokens"]) == (8, 40968, 284)
+    assert "input_token_usage" not in chain and "usage_scope" not in chain["claudexor"]
+    assert chain["claudexor"]["run_id"] == "run-2"
+    assert chain["cost"] == chain["cost_disclosed_usd"] == 3
+    assert chain["cost_final"] is True and chain["cost_partial"] is False
+    assert [row["cost"] for row in usage] == [1, 2]

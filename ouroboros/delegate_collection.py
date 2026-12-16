@@ -211,6 +211,57 @@ def _collection_failure(entry, step, exc, failures) -> bool:
     return changed
 
 
+def retry_retained_review_bills(root, runs, *, on_settlement):
+    """Split the orphan pass before attach; the remaining runs keep their usual transport."""
+    remaining, outcomes = [], []
+    for entry in runs:
+        result = _retry_retained_review_money(root, entry)
+        if result is None:
+            remaining.append(entry)
+        else:
+            if result["settled"]:
+                on_settlement(root, entry)
+            outcomes.append({"run_id": entry.run_id, "task_id": entry.task_id, "action": "settle_attempted", **result,
+                             **c.output_disposition(entry)})
+    return remaining, outcomes
+
+
+def _retry_retained_review_money(root, entry) -> dict | None:
+    """Retry only a held review run's money, without collecting or acknowledging its answer."""
+    if not (entry.review_owned and not entry.settled and entry.terminal_source):
+        return None
+    from ouroboros.remote_stops import owed
+
+    if owed(entry):  # never take a persisted Stop's place in the orphan pass
+        return None
+    fresh = current.run(root, entry.run_id)
+    if (fresh is None or not fresh.review_owned or fresh.task_id != entry.task_id
+            or fresh.invocation_id != entry.invocation_id or not fresh.terminal_source):
+        return None
+    if fresh.settled:
+        return {"settled": True, "ledger_recorded": fresh.ledger_recorded, "retried": False}
+    ref = fresh.terminal_source
+    try:
+        if ref.get("task_id") not in (None, fresh.task_id):
+            raise ValueError("terminal source belongs to another task")
+        detail = _read_source(root, fresh, ref)
+        if (not isinstance(detail, dict) or not c.is_terminal(detail)
+                or c.names_another_run(detail, fresh.run_id)
+                or c.summary_of(detail).get("state") != fresh.terminal_state):
+            raise ValueError("terminal source belongs to another observation")
+    except (OSError, ValueError, RuntimeError) as exc:
+        # A transient source read must not turn an engine absence into a lost receipt.
+        log.debug("Retained review terminal unavailable for %s", fresh.run_id, exc_info=True)
+        return {"settled": False, "ledger_recorded": fresh.ledger_recorded, "retried": False,
+                "deferred": f"terminal_source:{type(exc).__name__}"}
+    if _content_withheld(detail):
+        return None  # the control read did not fetch the bill; the usual engine path can
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+
+    with usage_scope(UsageScope()):
+        return record_terminal_money(root, fresh, detail)
+
+
 def record_terminal_money(root, entry, detail: dict, *, failures=None) -> dict:
     """The old exact session accounting, without project retirement or output ACK."""
     from ouroboros.execution_domain import is_peer_ref

@@ -157,9 +157,9 @@ def build_review_usage_scope(
 ) -> UsageScope:
     """Resolve the usage scope a review wave or explicit continuation charges under.
 
-    The caps travel with their root (``usage_accounting._merge_scope``). A selected continuation is charged to
-    its recorded payer: with no scope of that same root it takes no ambient caps or group and never today's
-    default cap; the payer's own recorded cap and durable group govern it, none invented where none is recorded.
+    The caps and producer origin travel with their root (``usage_accounting._merge_scope``), not with the new
+    review category. A selected continuation is charged to its recorded payer, never the deciding root's
+    caps or group or today's default cap.
     """
     base_scope = current_usage_scope() or UsageScope()
     usage_meta = getattr(usage_ctx, "task_metadata", {}) if usage_ctx is not None else {}
@@ -173,7 +173,7 @@ def build_review_usage_scope(
     own_caps = bound_root == root_task_id or not (bound_root or continuing)
     parent = (str(parent_task_id or "") if explicit_payer
               else str(parent_task_id or usage_meta.get("parent_task_id") or base_scope.parent_task_id or ""))
-    budget_root = (
+    budget_root = drive_root if explicit_payer and not own_caps else (
         usage_meta.get("budget_drive_root")
         or getattr(usage_ctx, "budget_drive_root", "")
         or base_scope.drive_root
@@ -210,9 +210,12 @@ def build_review_usage_scope(
         global_limit_source=base_scope.global_limit_source,
         global_limit_revision=base_scope.global_limit_revision,
         root_limit_usd=root_limit,
+        consciousness_cause=base_scope.consciousness_cause if own_caps else "",
+        root_cost_ceiling_usd=base_scope.root_cost_ceiling_usd if own_caps else None,
         # A reviewer spends from its task's whole-work group, the original root's included.
         **({key: getattr(base_scope, key) for key in ("billing_group_id", "billing_group_limit_usd",
-            "billing_group_limit_source", "billing_group_limit_revision", "root_limit_source")} if own_caps else {}),
+            "billing_group_limit_source", "billing_group_limit_revision", "root_limit_source",
+            "root_limit_revision")} if own_caps else {}),
     )
 
 

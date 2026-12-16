@@ -5,7 +5,7 @@ facade depend on one acyclic owner. These types describe, not validate, JSON.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 try:
     from typing import Literal, NotRequired, TypedDict
@@ -80,3 +80,38 @@ class ClaudexorQuotaResponse(TypedDict):
     # A pre-unified roster: accounts `failed` with read_errors.accounts.code `account_model_unsupported`.
     read_errors: Dict[Literal["discovery", "accounts", "quota"], ClaudexorPassiveReadError]
     timings_ms: Dict[str, int]
+
+
+class ClaudexorAccountCredit(TypedDict):
+    """One login account's paid-continuation consent for this installation. ``payerId`` is the engine's opaque
+    subscriber-and-account id (never an address); ``enabled`` is the saved consent for this exact client, account
+    and payer, and ``revision`` changes with it. ``eligible``: a candidate paid reserve while the text window is
+    spent, not a promise about one model. ``reason``: a diagnostic code or null, never a quota."""
+
+    harnessId: str
+    profileId: str
+    mode: Literal["native_credits", "provider_managed"]
+    payerId: Optional[str]
+    payerLabel: Optional[str]
+    enabled: bool
+    revision: Optional[str]
+    eligible: bool
+    reason: Optional[str]
+
+
+class ClaudexorAccountCredits(TypedDict):
+    """Engine ``GET``/``PATCH /v2/account-credits`` for this installation's ``client``, relayed."""
+
+    client: str
+    accounts: List[ClaudexorAccountCredit]
+
+
+class ClaudexorAccountCreditsPatchRequest(TypedDict):
+    """``PATCH /api/owner/claudexor/account-credits``: exact account, payer and revision (also to revoke).
+    ``client`` is supplied by the host, never by the caller."""
+
+    harnessId: str
+    profileId: str
+    payerId: str
+    revision: str
+    enabled: bool

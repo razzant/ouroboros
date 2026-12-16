@@ -132,7 +132,11 @@ def read_review_producer_receipt(root: Any, task_id: str, operation_id: str) -> 
     for suffix in ("response", "error"):
         try:
             return suffix, read_call_payload(root, task_id=task_id, call_id=f"{operation_id}_{suffix}")
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
+            if getattr(exc, "call_manifest_present", False):
+                gap = OSError("The addressed review producer receipt has no readable body")
+                gap._evidence_read_contended = getattr(exc, "_evidence_read_contended", False)
+                raise gap from exc
             continue
     return None
 
@@ -307,7 +311,6 @@ def answer_awaits_its_prompt(root: Any, address: Mapping[str, Any], attempt: Any
     A row still the wave's early reservation (``parallel_review._reserved_actor_row``: its settlement never wrote the
     roster back) has no binding of its own: the ``attempt`` that reserved this operation on this seat binds it
     (``review_owner_custody.reservation_stands``), its own live wave included. The words wait for the saved prompt."""
-    from ouroboros.observability import read_call_payload
     from ouroboros.review_dispatch import recorded_binding_conflicts, recorded_invocation_tokens
     from ouroboros.review_operation import attempt_owner_controller, controller_state
     from ouroboros.review_owner_custody import reservation_stands
@@ -325,25 +328,23 @@ def answer_awaits_its_prompt(root: Any, address: Mapping[str, Any], attempt: Any
         for seat in _attempt_review_roster_rows(attempt))
     if life not in {"alive", "unknown"} and not (life == "local" and reserved):
         return False
-    for suffix in ("response", "error"):
-        try:
-            manifest, payload, _refs = read_call_payload(
-                root, task_id=address["task_id"] or "review", call_id=f"{operation}_{suffix}")
-        except FileNotFoundError:
-            continue
-        except (ValueError, KeyError, TypeError):
-            return False
-        outcome = payload.get("producer_outcome") if isinstance(payload, dict) else None
-        binding = manifest.get("review_operation_binding")
-        if (not manifest.get("producer_complete") or manifest.get("collection") == "attach_only_observation"
-                or not isinstance(outcome, dict) or not isinstance(binding, dict) or outcome.get("recovery_binding") != binding):
-            return False
-        bound = {key: value for key, value in binding.items() if key != "pending_invocation_id"}
-        return bool(
-            (outcome.get("operation_id"), outcome.get("slot_id"), bound.get("operation_id"), bound.get("slot_id"),
-             bound.get("task_id"), bound.get("surface")) == (
-                operation, slot_id, operation, slot_id, address["task_id"], address["surface"])
-            and all(not address.get(key) or bound.get(key) == address[key] for key in ("root_task_id", "review_contract"))
-            and (reserved or bool(recorded) and not recorded_binding_conflicts(recorded, bound))
-            and recorded_invocation_tokens(row) in (set(), {str(binding.get("pending_invocation_id") or "")}))
-    return False
+    try:
+        receipt = read_review_producer_receipt(root, address["task_id"] or "review", operation)
+    except (ValueError, KeyError, TypeError):
+        return False
+    if receipt is None:
+        return False
+    _, (manifest, payload, _refs) = receipt
+    outcome = payload.get("producer_outcome") if isinstance(payload, dict) else None
+    binding = manifest.get("review_operation_binding")
+    if (not manifest.get("producer_complete") or manifest.get("collection") == "attach_only_observation"
+            or not isinstance(outcome, dict) or not isinstance(binding, dict) or outcome.get("recovery_binding") != binding):
+        return False
+    bound = {key: value for key, value in binding.items() if key != "pending_invocation_id"}
+    return bool(
+        (outcome.get("operation_id"), outcome.get("slot_id"), bound.get("operation_id"), bound.get("slot_id"),
+         bound.get("task_id"), bound.get("surface")) == (
+            operation, slot_id, operation, slot_id, address["task_id"], address["surface"])
+        and all(not address.get(key) or bound.get(key) == address[key] for key in ("root_task_id", "review_contract"))
+        and (reserved or bool(recorded) and not recorded_binding_conflicts(recorded, bound))
+        and recorded_invocation_tokens(row) in (set(), {str(binding.get("pending_invocation_id") or "")}))

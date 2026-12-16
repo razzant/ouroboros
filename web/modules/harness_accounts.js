@@ -33,8 +33,10 @@ import {
     capabilityMarksReadFailedAt,
     claudexorPreparationLine,
     claudexorStatus,
+    datedQuotaBlock,
     facetReadState,
     familyLabel,
+    INCLUDED_USAGE_DENIED, quotaWindowCoversText, quotaWindowIsGeneral, undatedTextQuotaBlock,
     nextUpAccount,
     quotaConstraintFact,
     readsFor,
@@ -124,42 +126,31 @@ export function humanizeResetAt(resetsAt, nowMs = Date.now()) {
 }
 
 export function quotaSummary(snapshots, harnessId, subjectId = '',
-                             { quotaRead = READ_OK, nowMs = Date.now(), absences = [], account = null } = {}) {
-    // The exhausted window is SHOWN with its reset time, never hidden (Q2-б):
-    // hiding it would make the D28 fallback to API money unexplainable. What
-    // CHANGED is only the wording — the owner asked for the limit text to be
-    // compact and understandable, so "window exhausted — resets
-    // 2026-08-09T21:04:00Z" became "Limit reached · resets in 2h".
-    //
+                             { quotaRead = READ_OK, nowMs = Date.now(), absences = [], availabilityScope, account = null } = {}) {
+    // Keep a spent window and its known reset visible: they explain why a request may fall back.
     // `quotaRead` is the QUOTA facet's own provenance. A refused quota read is
     // not a zero and not a full window: it licenses no usage claim at all,
     // while the catalogue and account facets beside it stay authoritative.
     if (quotaRead !== READ_OK) {
         return { label: 'Limits not checked', exhausted: false, resetsAt: '', tone: 'muted' };
     }
-    const freshRowsFor = (wantedSubject) => (snapshots || []).filter((snap) => {
+    const own = (snapshots || []).filter((snap) => {
         const subject = snap?.subject || {};
         if (String(subject.harness || '') !== String(harnessId)) return false;
         // EXACT subject. A wildcard made one row report another subject's
         // exhausted window — red styling and all — as its own, and a null
         // subject (an unprofiled API-key route) belongs to no named row,
         // whatever that row's id.
-        if (String(subject.subject_id || '') !== String(wantedSubject)) return false;
-        // The RUNTIME ignores a stale reading ("an old reading must not block a lane",
-        // subagents.py `_exhausted_window`), so a card that paints one red is
-        // reporting a block that will not happen: the lane still dispatches. Same bar,
-        // same answer, on both sides of the glass.
-        return String(snap?.freshness || '') === 'fresh';
+        return String(subject.subject_id || '') === String(subjectId);
     });
-    const rows = freshRowsFor(subjectId);
+    // Only current windows provide the measured share. A separate engine verdict can carry a still-live dated block.
+    const rows = own.filter(snap => snap.freshness === 'fresh');
+    const undated = rows.map(snap => undatedTextQuotaBlock(snap, availabilityScope, nowMs)).filter(Boolean);
+    const denied = undated.some(block => block.denied);
+    const undatedBlock = denied || (!availabilityScope?.model && undated.length > 0);
     let worst = null;
-    // A fully used ratio without a valid future reset is non-blocking and shown as
-    // "availability not proven", unless an explicit active cooldown is in effect.
-    // The runtime's own bar, per snapshot: spent when a constraint is cooling down OR
-    // its window is fully used with a future reset — ANY constraint, not just the highest
-    // ratio. Reading exhaustion off `worst` alone hid a cooling constraint whenever
-    // some other window happened to report a larger used_ratio, and dropped it
-    // entirely when the cooling one reported no ratio at all.
+    // A full window with no live date or engine block proves no availability.
+    // Any blocking window counts, not only the one with the highest reported share.
     let exhausted = false;
     let unknown = false;
     let exhaustedResetsAt = '';
@@ -169,17 +160,12 @@ export function quotaSummary(snapshots, harnessId, subjectId = '',
             const used = constraint.used_ratio;
             const fact = quotaConstraintFact(constraint, nowMs);
             const spent = fact.exhausted;
-            const models = Array.isArray(constraint.applies_to_models)
-                ? constraint.applies_to_models.filter(Boolean) : [];
-            if (models.length) {
-                // A non-null applies_to_models is a PER-MODEL cap — the daemon
-                // schema's own words: "a model-specific cap never cools a
-                // different model on the same subject" (@claudexor/schema
-                // quota.ts). So it must never paint the whole account
-                // exhausted, and its ratio is not the account's bar: a spent
-                // scope becomes a compact note beside the account label.
+            // An image-only counter is no reading of the text share: a full one never paints the account spent.
+            if (!quotaWindowCoversText(constraint)) continue;
+            if (!quotaWindowIsGeneral(constraint)) {
+                // Model and prefix caps never paint the whole account or its bar as spent.
                 if (spent || fact.unknown) {
-                    const label = String(constraint.label || constraint.id || models.join(', '));
+                    const label = constraint.label || constraint.id || 'Model limit';
                     scopedSpent.push(`${label} ${spent ? 'spent' : 'availability not proven'}`);
                 }
                 continue;
@@ -197,12 +183,16 @@ export function quotaSummary(snapshots, harnessId, subjectId = '',
         }
     }
     const note = [...new Set(scopedSpent)].join(', ');
-    const resetsAt = exhausted ? (exhaustedResetsAt || worst?.resetsAt || '') : (worst?.resetsAt || '');
+    exhausted ||= undatedBlock;
+    const resetsAt = undatedBlock ? datedQuotaBlock(own.filter(row => row.subject?.credential_route === 'vendor_native'), nowMs)?.resets_at || ''
+        : (exhaustedResetsAt || worst?.resetsAt || '');
     const resets = humanizeResetAt(resetsAt, nowMs);
+    const percent = worst ? `${Math.min(100, Math.round(worst.used * 100))}% used` : '';
     let base = '';
-    if (exhausted) base = `Limit reached${resets ? ` · resets ${resets}` : ''}`;
+    if (denied && !resetsAt) base = [percent, INCLUDED_USAGE_DENIED].filter(Boolean).join(' · ');
+    else if (exhausted) base = `Limit reached${resets ? ` · resets ${resets}` : ''}`;
     else if (worst) {
-        base = `${Math.min(100, Math.round(worst.used * 100))}% used${resets ? ` · resets ${resets}` : ''}`;
+        base = `${percent}${resets ? ` · resets ${resets}` : ''}`;
         if (unknown) base += ' · availability not proven';
     }
     // Match typed gaps by the exact current subject only, as the windows are.
@@ -656,7 +646,7 @@ export function accountMetaParts(row, payload, { quotaRead = READ_OK, nowMs = Da
     if (row.enabled === false) parts.push({ text: 'Out of rotation' });
     const resources = resourceSummary(row, payload, { known: quotaRead === READ_OK, action });
     const quota = quotaSummary(payload?.quota || [], row.harness, row.profile_id,
-        { quotaRead, nowMs, absences: payload?.quota_absences || [], account: row });
+        { quotaRead, nowMs, absences: payload?.quota_absences, availabilityScope: payload?.availability_scope, account: row });
     if (resourceReadGap(action)) parts.push({ text: resources });
     else parts.push({ text: quota.label, tone: quota.exhausted ? 'warn' : '' }, { text: resources });
     const identity = row.identity || {};
@@ -1069,7 +1059,7 @@ export function accountRowFacts(row, payload,
         badge: verificationBadge(row, { known: accountsRead === READ_OK }),
         quota: quotaSummary(payload?.quota || [], row.harness, row.profile_id,
             { quotaRead: resourceReadGap(action) ? READ_FAILED : quotaRead,
-              nowMs, absences: payload?.quota_absences || [], account: row }),
+              nowMs, absences: payload?.quota_absences, availabilityScope: payload?.availability_scope, account: row }),
         name: accountName(row), meta: metaParts.map((part) => part.text).join(' · '), metaParts,
     };
 }
@@ -1234,7 +1224,7 @@ function paintRows(host, control) {
     paintAccountFamilies(host, groups.filter((group) => !state.family || group.harness === state.family)
         .map((group) => harnessFamilyMarkup(group, payload, { accountsRead, quotaRead, store: state.store,
             accountsUnsupported, mark: state.mark, missing: programMissing(group.harness) })).join(''), control);
-    state.resources?.mount(host, accountsUnsupported ? [] : accountRows(payload), payload, quotaRead);
+    state.resources?.mount(host, accountsUnsupported ? [] : accountRows(payload), payload, quotaRead, state.restart?.busy);
     host.querySelectorAll('[data-harness-login]').forEach((button) => {
         const command = button.dataset.loginCommand;
         bindAccountAction(button, command, () => {
@@ -1464,6 +1454,7 @@ export function refreshHarnessStatus() {
  * foreign ownership and repair remain behind Connect.
  */
 async function refreshHarnessStatusOnActivation() {
+    state.resources?.activate();
     // The showing inspects the programs at once: their rows never wait for slow discovery.
     const inspected = state.maintenance?.refresh({ fresh: true, checkLatest: true });
     const lifecycle = state.store.snapshot?.daemon?.state;
@@ -1491,15 +1482,15 @@ async function refreshHarnessStatusOnActivation() {
  * Mount the section. The exported destroy seam is an honest local detach, so
  * remount never waits on or invents daemon release proof.
  */
-export function initHarnessAccounts({ store = claudexorStatus, restartDeps = {}, family = '', path = '', mark = null, paintOverview = null } = {}) {
-    return _init(store, restartDeps, { family, path, mark, paintOverview });
+export function initHarnessAccounts({ store = claudexorStatus, restartDeps = {}, family = '', path = '', mark = null, paintOverview = null, onScreen } = {}) {
+    return _init(store, restartDeps, { family, path, mark, paintOverview, onScreen });
 }
 
 async function _init(store, restartDeps, page) {
     _destroy();
     Object.assign(state, { store, family: String(page.family || ''), mark: page.mark, paintOverview: page.paintOverview,
         path: String(page.path || `accounts/${page.family || ''}`) });
-    state.resources = createAccountResourcesController({ store });
+    state.resources = createAccountResourcesController({ store, onScreen: page.onScreen });
     clearNotices();
     state.wakeError = '';
     state.wakeBusy = false;
@@ -1545,6 +1536,11 @@ async function _init(store, restartDeps, page) {
     const onShown = (event) => (event?.detail?.path === state.path ? refreshHarnessStatusOnActivation() : undefined);
     globalThis.window?.addEventListener?.('ouro:settings-page-shown', onShown);
     state.disposers.push(() => globalThis.window?.removeEventListener?.('ouro:settings-page-shown', onShown));
+    // A window that stayed visible while another client changed its consent reports no visibility change. Its
+    // return to focus asks an open Codex panel to read consent again (a passive GET; no provider refresh).
+    const onFocus = () => { if (!document.hidden) state.resources?.activate(); };
+    globalThis.window?.addEventListener?.('focus', onFocus);
+    state.disposers.push(() => globalThis.window?.removeEventListener?.('focus', onFocus));
     state.initialized = true;
     // The first read must not wait for the poll interval: init runs while the
     // page may not be visible yet, and the panel would sit on "Checking

@@ -437,7 +437,7 @@ def _walk_fenced(tool_ctx: Any, usage: Dict[str, Any]) -> bool:
     from ouroboros.loop_transport import new_generation_after_unknown
 
     kind = str(usage.get("_last_llm_error_kind") or "")
-    return kind in ("deadline_exhausted", CODEX_CONTENT_POLICY_DENIED) or (
+    return kind in ("deadline_exhausted", CODEX_CONTENT_POLICY_DENIED, "host_dispatch_withheld") or (
         kind == "provider_outcome_unknown" and not new_generation_after_unknown(tool_ctx, usage))
 
 

@@ -870,11 +870,11 @@ def append_attempt(root: Any, task_id: str, attempt: Mapping[str, Any]) -> Dict[
 
 def _ask_panel_outcomes(ask: Dict[str, Any]) -> None:
     from ouroboros.review_ledger import panel_not_reached
-    from ouroboros.reviewer_slot_config import review_cost_facts
+    from ouroboros.review_session_usage import plan_seat_cash
 
     rows = ask.get("participants") or []
     for row in rows:
-        row.update(review_cost_facts(row.get("cost"), route=str(row.get("route") or ""), model=str(row.get("model") or "")))
+        row.update(plan_seat_cash(row, route=str(row.get("route") or ""), model=plan_request_model(row) or str(row.get("model") or "")))
     if "panel" in ask:
         ask["panel"]["not_reached"] = panel_not_reached(rows)
 
@@ -908,6 +908,13 @@ def participant_patch(participant: Mapping[str, Any], facts: Mapping[str, Any]) 
         if participant.get("settlement_deferred") and not facts.get("settlement_deferred"):
             return {}  # a pending/read-gap observation cannot retract the returned operation
     if not pending:
+        from ouroboros.review_session_usage import plan_seat_cash
+
+        if "cost" in facts:
+            cash = plan_seat_cash(facts, route=str(participant.get("route") or ""),
+                                  model=plan_request_model(participant), prior=participant)
+            facts = {**facts, "cost": cash["cost_usd"], "cost_kind": cash["cost_kind"],
+                     "cost_incomplete": cash["cost_usd"] is None and facts.get("cost_incomplete") is True}
         return {**facts, "settlement_deferred": False} if participant.get("settlement_deferred") else facts
     observed = {k: v for k, v in facts.items() if v or k not in _PARTICIPANT_ADDRESS}
     return observed if any(participant.get(k) != v for k, v in observed.items()) else {}
@@ -955,10 +962,11 @@ def update_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, fa
 
 _STOPPED_FACT_KEYS = ("reply", "parse_error", "error", "failure_code", "reset_at", "http_status", "transport_status",
                       "reported_cause", "failure_details", "answered_at", "reply_ref", "delegated_run_id", "response_ref",
-                      "earlier_report", "earlier_report_gap", "not_dispatched_reason", "review_controller", "unresolved", "cost",
+                      "earlier_report", "earlier_report_gap", "not_dispatched_reason", "review_controller", "unresolved", "cost", "cost_incomplete", "cost_kind", "cost_usd",
                       "model", "resolved_model", "reported_model", "execution", "executions", "prompt_ref", "operation_state",
                       "applied_profile", "auth_route_receipt", "profile_continuity_receipt", "room_read_coverage",
-                      "host_file_read_attestation", "capability_delta", "continuation_return_lost", "settlement_deferred")
+                      "host_file_read_attestation", "capability_delta", "continuation_return_lost", "settlement_deferred",
+                      "review_turn_id", "review_thread_receipt")
 
 
 def reopen_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, supersedes: str,

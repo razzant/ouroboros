@@ -136,7 +136,10 @@ export function initSettings(ctx = {}) {
         const at = path && !options.row && beside() ? levels.findIndex((level) => level.path === path) : -1;
         if (at >= 0) {
             if (levels.length > at + 1) closeLevels(at + 1);
-            else landLivePages(levels[at].el, null);  // it names no row: an earlier door's row, still on its way, is withdrawn
+            else {
+                landLivePages(levels[at].el, null);  // this door names no row
+                sectionLevels.cancelReveal();
+            }
             return true;
         }
         if (path === 'page:skills'
@@ -321,7 +324,7 @@ export function initSettings(ctx = {}) {
         // way to this level (live_pages.js).
         tellLive(opened ? 'opened' : 'returned');
         if (!quiet) {
-            if (level && !row) landLivePages(level.el, null);  // a door that names no row drops an earlier door's row
+            if (level && !row) { landLivePages(level.el, null); sectionLevels.cancelReveal(); }
             if (row && level) {
                 if (!landLivePages(level.el, () => revealRow(level, row))) revealRow(level, row);
             } else if (opened) {  // beside the home too: a keyboard reaches the page at once, and Back returns to the row
@@ -409,7 +412,7 @@ export function initSettings(ctx = {}) {
         // Settings opened from outside syncs its layers once its landing is known (openFromOutside's `enter`).
         if (event.detail?.page === 'settings' && (opening || event.detail.reveal)) return;
         syncLayers();
-        if (event.detail?.page !== 'settings') look();
+        if (event.detail?.page !== 'settings') { sectionLevels.cancelReveal(); look(); }
         else { announce(); ensurePage(); }
         tellLive('returned');
     };

@@ -485,6 +485,7 @@ def _prepare(ctx: Any, custody: Any, record: Dict[str, Any], roster: Roster, sea
 
     prompt = continuation_prompt(seat_id, target, offer["cause"], stop)
     body = {**copy.deepcopy(original), "prompt": prompt}
+    body.pop("creditApproval", None)  # a successor does not inherit the stopped run's grant
     body.pop("maxSeconds", None)
     if seconds is not None:
         body["maxSeconds"] = bounded_seconds(seconds, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
@@ -509,7 +510,7 @@ def _admit_new_generation(ctx: Any, custody: Any, roster: Roster,
     known-spend admission every review wave rides (``review_wave_budget_gate``: root and original-group fences,
     fail-open on an unknown) under its original payer's scope (``admit_continuation_starts``); a fence already reached
     refuses at $0. ``starts``: (seat, decision, model, max tokens, prompt chars). Admitted again where it is POSTed,
-    replays included (``continuation_send_admitted``); collecting a known run is never admitted."""
+    replays included (``review_start_submission``); collecting a known run needs no send admission."""
     from ouroboros.review_substrate import admit_continuation_starts
     from ouroboros.tools.review_helpers import review_wave_binding_fence
 
@@ -769,7 +770,7 @@ def _drop_replays(ctx: Any, superseded: set) -> None:
 
 
 def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[str, Any],
-                     record: Dict[str, Any], closes: Optional[datetime]) -> Optional[bool]:
+                     record: Dict[str, Any], closes: Optional[datetime], ctx: Any = None) -> Optional[bool]:
     """Write the successor's START_REQUESTED from the RECORDED body (first wins per token): True when written, False
     when an earlier call wrote it, ``None`` when ``closes`` (``_window_closes``, read before this call's steps) passed
     first, so nothing was written. The START records that instant (``generation_end_at``, where the executor admits
@@ -779,6 +780,7 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
     here is the choice's typed unsent refusal."""
     from ouroboros import delegate_custody as custody_module
     from ouroboros._usage_rows import REVIEW_ATTRIBUTION_KEYS
+    from ouroboros.claudexor_credit_dispatch import add_session_approval, native_credit_route
     from ouroboros.delegate_invocation import HANDOFF_UNSENT
     from ouroboros.deadline_utils import bounded_seconds
     from ouroboros.observability import read_blob_ref
@@ -788,6 +790,7 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
     if custody_module.invocation_record(custody, token):
         return False
     body = read_blob_ref(custody, decision["request_ref"], expected_kind="json")
+    body.pop("creditApproval", None)  # an older unprojected choice must not carry its predecessor's grant
     origin = custody_module.invocation_record(custody, str(decision.get("origin_invocation_id") or "")) or {}
     source = custody_module.invocation_record(custody, str(decision.get("predecessor_invocation_id") or "")) or origin
     restore = _readonly_restore(custody, record, body, origin, str(decision.get("decided_by_task") or task_id))
@@ -831,6 +834,14 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
             owned = bool(owned_id)
         elif workspace:
             prepare_workspace_use(custody, gateway, workspace, engine_facts(gateway), token, registry_preparation)
+        if native_credit_route(body.get("primaryHarness", ""), gateway):
+            from ouroboros.review_substrate import continuation_payer_scope
+            from ouroboros.usage_accounting import usage_scope
+
+            # Projection runs outside the selection locks. Only START freezes the new grant on this engine.
+            with usage_scope(continuation_payer_scope(ctx, custody, task_id=task_id, decision=decision,
+                                                      surface=str(decision["surface"]))):
+                add_session_approval(gateway, body, ctx=ctx)
         left = _seconds_left(closes)
         if left is not None and left <= 0:
             return None
@@ -1003,7 +1014,7 @@ def _project(ctx: Any, custody: Any, record: Dict[str, Any], roster: Roster,
     for seat_id, closes in fresh.items():
         decision = decisions[seat_id]
         transfer_checking_copy(custody, roster.task_id, str(decision["supersedes"]), str(decision["operation_id"]))
-        recorded_now = _start_requested(custody, roster.task_id, seat_id, decision, record, closes)
+        recorded_now = _start_requested(custody, roster.task_id, seat_id, decision, record, closes, ctx)
         now = roster.transition(seat_id, decision, lambda current, d=decision, b=bindings[seat_id], ended=recorded_now is None: (
             unsent_row(current, d, b, WINDOW_SPENT) if ended else continued_row(current, d, b)))  # ended: no START written
         if not kept_unsent(seat_id, now):

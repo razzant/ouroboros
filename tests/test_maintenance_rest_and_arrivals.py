@@ -53,7 +53,7 @@ def env(tmp_path, monkeypatch):
             calls.append(operation_id)
             if Gateway.continue_during_probe:
                 live.add("kid-ended")
-            return {"state": "cancelled", "dispatch": {"state": "unknown"}}
+            return {"id": "operation", "state": "cancelled", "dispatch": {"state": "unknown"}}
 
         def close(self):
             pass

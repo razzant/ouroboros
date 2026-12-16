@@ -1044,6 +1044,7 @@ class TaskModelWait:
             source, native_model = parse_claudexor_model("" if kwargs.get("use_local") else kwargs["model"])
         except ValueError:
             source, native_model = "", kwargs["model"]  # no configured non-generating access observer
+        engine = claudexor_engine_kwargs(kwargs["model"]) if source else {}
         route = getattr(error, "route", {}) or {}
         problem_context = (getattr(error, "problem", {}) or {}).get("context") or {}
         account_intent = kwargs.get("model_account_override")
@@ -1067,7 +1068,7 @@ class TaskModelWait:
                    error, model=kwargs["model"], use_local=bool(kwargs.get("use_local"))) else {}),
                # The tier this call captured before waiting, which its continuation pays (the picker's catalog price).
                "processing_preference": str(kwargs.get("processing_preference") or ""),
-               "credential_profile_id":"" if reason == "auth_quota" else str(route.get("credentialProfileId") or problem_context.get("credentialProfileId") or account_intent or ""),
+               "credential_profile_id": "" if reason == "auth_quota" else str(route.get("credentialProfileId") or problem_context.get("credentialProfileId") or account_intent or ""),
                "credential_harness": "", "reason": {route_health.API_KEY_AUTH: "auth", route_health.API_KEY_BILLING: "unavailable"}.get(reason, reason),
                "reset_at": str(getattr(error, "reset_at", "") or ""),
                "auto_continue": bool(source) and self.auto_continue.get(role, True), "state": "waiting",
@@ -1075,6 +1076,8 @@ class TaskModelWait:
                "worker_slot_held": self.worker_slot_held, "started_at": utc_now_iso()}
         if self.owner_id:
             row["model_wait_owner_id"] = self.owner_id
+        if source == "codex" and quota_wait and account_intent and not engine:
+            row["pinned_credential_profile_id"] = account_intent
         row.update({key: {**copy.deepcopy(value), "slot_id": slot_id} for key, value in self.row_facts.items()})
         if getattr(error, "account_rotation", None):
             row["account_rotation"] = copy.deepcopy(error.account_rotation)
@@ -1133,22 +1136,21 @@ class TaskModelWait:
                 if not passive and source and now >= next_check:
                     try:
                         if not row["credential_harness"]:
-                            sources = llm.claudexor_model_sources(**claudexor_engine_kwargs(kwargs["model"]))
-                            match = next((item for item in sources.get("sources", []) if item.get("id") == source), {})
-                            harness = str(match.get("credentialHarness") or "")
-                            if harness:
-                                row["credential_harness"] = harness
+                            sources = llm.claudexor_model_sources(**engine)
+                            if harness := next((item.get("credentialHarness") for item in sources.get("sources", [])
+                                                if item.get("id") == source), None):
+                                row["credential_harness"] = str(harness)
                                 self._publish(row)
                         with self.lock:
                             automatic = row["auto_continue"]
                         if automatic:
                             from ouroboros.llm_claudexor import catalog_admits_model
 
-                            catalog = llm.claudexor_model_catalog(source, account_intent or None, requested_model=native_model,
-                                                                 **claudexor_engine_kwargs(kwargs["model"]))
+                            catalog = llm.claudexor_model_catalog(source, account_intent or None,
+                                                                 requested_model=native_model, **engine)
                             if (catalog.get("source") == source
                                     and (not account_intent or catalog.get("credentialProfileId") == account_intent)
-                                    and not (unproven and not account_intent and catalog.get("credentialProfileId") == unproven)
+                                    and not (unproven and catalog.get("credentialProfileId") == unproven)
                                     and catalog_admits_model(catalog, native_model)):
                                 passive = "resource_available"
                     except ClaudexorUnavailable:
@@ -1468,15 +1470,18 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
         result[1]["ledger_attempt_ids"] = list(dict.fromkeys([*attempts, *result[1].get("ledger_attempt_ids", [])]))
         return result
 
-    def route_projection(values):
+    def route_projection(values, *, before_send=False):
         from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
 
         role = str(values.get("model_role") or "")
         account = values.get("model_account_override")
-        return {"role": role, "model": values["model"], "use_local": bool(values.get("use_local")),
-                **({"processing_preference": values.get("processing_preference")} if role == "safety" else {}),
-                "credential_profile_id": account if account is not None else model_role_option(
-                    MODEL_ACCOUNTS_KEY, role, model=values["model"], use_local=bool(values.get("use_local")))}
+        route = {"role": role, "model": values["model"], "use_local": bool(values.get("use_local")),
+                 **({"processing_preference": values.get("processing_preference")} if role == "safety" else {}),
+                 "credential_profile_id": account if account is not None else model_role_option(
+                     MODEL_ACCOUNTS_KEY, role, model=values["model"], use_local=bool(values.get("use_local")))}
+        if before_send and (control := values["model_poll_control"]()):
+            raise ModelWaitInterrupted(control, role=values["model_role"])
+        return route
 
     def begin_wait(context, receiver, error, values, attempts, quota_ids, *, check_api_key_refusal=False):
         error.model_role_route = route_projection(values)
@@ -1521,10 +1526,7 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
                 try:
                     with prepared_call_scope(preparation) as values:
                         values = with_control(context, values)
-                        route = route_projection(values)
-                        control = values["model_poll_control"]()
-                        if control:
-                            raise ModelWaitInterrupted(control, role=values["model_role"])
+                        route = route_projection(values, before_send=True)
                         result = await function(**{client_parameter: receiver, **values})
                         result[1]["model_role_route"] = route
                         return merged(result, attempts)
@@ -1554,10 +1556,7 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
             try:
                 with prepared_call_scope(preparation) as values:
                     values = with_control(context, values)
-                    route = route_projection(values)
-                    control = values["model_poll_control"]()
-                    if control:
-                        raise ModelWaitInterrupted(control, role=values["model_role"])
+                    route = route_projection(values, before_send=True)
                     result = function(**{client_parameter: receiver, **values})
                     if refusal := api_key_refusal(values, usage=result[1]):
                         raise refusal

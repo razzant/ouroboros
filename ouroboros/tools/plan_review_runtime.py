@@ -26,8 +26,11 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 from ouroboros.config import EFFORT_SCALE
 from ouroboros.deadline_utils import parse_deadline_ts, utc_now
 from ouroboros.llm import LLMClient
-from ouroboros.review_execution_projection import api_reply_model, plan_request_model, review_executions_from_actor_usage
+from ouroboros.review_execution_projection import (
+    api_reply_model, api_review_dispatch_evidence, plan_request_model, review_executions_from_actor_usage,
+)
 from ouroboros.review_records import reported_review_cost
+from ouroboros.review_session_usage import incomplete_review_cash, review_cost_facts, review_credit_observed
 from ouroboros.review_seat_outcome import UNREAD_OUTCOME, raise_review_read_contention, unread_outcome_actor
 from ouroboros.tools.registry import ToolContext, active_repo_dir_for
 from ouroboros.utils import utc_now_iso
@@ -295,7 +298,7 @@ def _reserved_address_only(ask: Mapping[str, Any], seat: Mapping[str, Any]) -> b
 
 
 def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str, Any], participant: Mapping[str, Any],
-                             *, usage_ctx: Any, unattended: bool = False) -> Optional[Dict[str, Any]]:
+                             *, usage_ctx: Any, unattended: bool = False, on_external_pending=None) -> Optional[Dict[str, Any]]:
     """Project a pending seat for collection without sending, using its original dispatch facts.
     An unreadable call leaves this seat owed, not its siblings; `StoreBusy` asks for another pass."""
     from types import SimpleNamespace
@@ -349,6 +352,10 @@ def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str,
             and _reserved_address_only(ask, participant) and controller_state(ask["dispatch_controller"]) != "dead"):
         return None  # without its outcome, a reserved address proves neither a send nor a loss while its dispatcher may live
     if state in {"in_flight", "pending_dispatch"} or (actor.get("late_result_pending") and state != "custody_lost"):
+        if on_external_pending is not None and (actor.get("usage") or {}).get("start_lookup") in {
+            "not_found", "unavailable", "found", "bound",
+        }:
+            on_external_pending(str(participant["operation_id"]))
         return None  # still running or deferred to its controller
     return _plan_row_from_actor(actor, slot)
 
@@ -377,6 +384,16 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
     if not text and not error and provenance.get("raw_transcript_gap"):  # beside its earlier report, kept as evidence
         error = f"the reply could not be read whole ({provenance['raw_transcript_gap']})"
     session = slot_is_session(slot) if slot is not None else False
+    route = "agent_session" if session else "api_chat"
+    request_model = str(getattr(slot, "model", "") or actor.get("model") or "")
+    sent = api_review_dispatch_evidence(usage, operation_state=actor.get("operation_state") or "")
+    observed = None if sent is False else {
+        "route": route, "provider": usage.get("provider"),
+        "physical_dispatch_observed": sent is True or bool(usage.get("delegated_run_id") or api_reply_model(usage)),
+    }
+    incomplete = incomplete_review_cash(usage)
+    cash = review_cost_facts(reported_review_cost(usage), route=route, model=request_model, observed=observed,
+                             incomplete=incomplete, credit_selected=sent is not False and review_credit_observed(usage))
     physical_attempt_state = str(
         usage.get("physical_attempt_state")
         or actor.get("physical_attempt_state")
@@ -397,12 +414,12 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
         # substrate ran, so duplicate-model plan rows stay distinguishable.
         "slot_id": str(actor.get("slot_id") or getattr(slot, "slot_id", "") or ""),
         "model": str(usage.get("resolved_model") or actor.get("model") or getattr(slot, "model", "") or ""),
-        "request_model": str(getattr(slot, "model", "") or actor.get("model") or ""),
+        "request_model": request_model,
         # The RESOLVED requested effort of this seat (never a provider-observed applied
         # effort: no telemetry carries one), and whether an envelope's order set it.
         "effort": str(getattr(slot, "effort", "") or ""),
         "declared_effort": str(getattr(slot, "declared_effort", "") or ""),
-        "route": "agent_session" if session else "api_chat",
+        "route": route,
         # Delivery-truthful provenance: a native tool-round actor discloses its
         # HOST-OBSERVED reads through its usage; a session whose journal was folded
         # over the room snapshot reads `harness_observed`, else unobserved; a
@@ -422,7 +439,7 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
         "ask_answer_framed": provenance.get("ask_answer_framed") is True,
         "tokens_in": usage.get("prompt_tokens", 0),
         "tokens_out": usage.get("completion_tokens", 0),
-        "cost": reported_review_cost(usage),
+        "cost": cash["cost_usd"], "cost_kind": cash["cost_kind"], "cost_incomplete": incomplete,
         # Presentation-only receipt from the actor's RETURNED usage. Requested
         # slot route/model, money, profile and raw telemetry never enter it.
         "executions": review_executions_from_actor_usage([actor]),
@@ -521,7 +538,7 @@ _PARTICIPANT_FACT_KEYS = ("recovery_binding", "operation_id", "operation_state",
 # Receipts the substrate produced for this seat (absent when it produced none): the applied
 # account, the engine's resolved model, the room-read coverage and the host's read attestation.
 _PARTICIPANT_RECEIPT_KEYS = ("applied_profile", "profile_continuity_receipt", "auth_route_receipt",
-                             "room_read_coverage", "host_file_read_attestation")
+                             "room_read_coverage", "host_file_read_attestation", "review_turn_id", "review_thread_receipt")
 
 
 def plan_participant_observation(row: Mapping[str, Any]) -> Dict[str, Any]:
@@ -531,13 +548,13 @@ def plan_participant_observation(row: Mapping[str, Any]) -> Dict[str, Any]:
         return {**{key: row[key] for key in ("operation_id", "operation_state", "late_result_pending", "error", "failure_code")},
                 "status": "pending", "unresolved": True}
     return {
-        "model": str(row.get("model") or ""), "cost": row.get("cost"),
+        "model": str(row.get("model") or ""), "cost": row.get("cost"), "cost_incomplete": row.get("cost_incomplete") is True,
         "error": str(row.get("error") or ""), "failure_code": str(row.get("failure_code") or ""),
         "reset_at": str(row.get("reset_at") or ""), "review_thread_id": str(row.get("review_thread_id") or ""),
         "prompt_ref": row.get("prompt_ref") or {}, "response_ref": row.get("response_ref") or {},
         **{k: v for k, v in plan_row_typed_facts(dict(row)).items() if k in _PARTICIPANT_FACT_KEYS},
         **{k: row[k] for k in _PARTICIPANT_RECEIPT_KEYS if row.get(k)},
-        **{k: row[k] for k in ("reported_model", "resolved_model", "executions") if k in row},
+        **{k: row[k] for k in ("reported_model", "resolved_model", "executions", "cost_kind") if k in row},
         **({"review_controller": dict(row["review_controller"])} if isinstance(row.get("review_controller"), dict) and row["review_controller"] else {}),
         "earlier_report": row.get("earlier_report") or "", "earlier_report_gap": row.get("earlier_report_gap") or "",
     }
@@ -638,13 +655,10 @@ def plan_panel_health_snapshot(slots: list) -> Optional[Dict[str, Dict[str, str]
     from ouroboros.subagents import delegated_run_shape, route_health
     from ouroboros.review_execution import ReviewRouteUnavailable, session_route_for_review_slot
 
-    if execution_domain() is None and not owned_daemon_provisioned():
-        return None
     evidence: Dict[str, Dict[str, str]] = {}
     by_route: Dict[tuple, tuple[str, str]] = {}
     gateway = None
     try:
-        gateway = native_gateway()  # the seats' engine: the domain's work engine, else the owned one
         for slot in session_slots:
             try:
                 route = session_route_for_review_slot(slot)
@@ -652,6 +666,12 @@ def plan_panel_health_snapshot(slots: list) -> Optional[Dict[str, Dict[str, str]
                 # Dispatch owns the typed refusal; unresolvable slots supply
                 # no health fact and cannot hide a sibling's actual evidence.
                 continue
+            if route.engine:
+                continue  # only that seat's executor may check its explicitly selected engine
+            if gateway is None:
+                if execution_domain() is None and not owned_daemon_provisioned():
+                    return None
+                gateway = native_gateway()  # this deployment's work engine or its owned one
             # The PIN is part of the subject, so it is part of the memo key: two
             # rows on the same harness+model but different accounts must never
             # share one verdict (a spent pin would otherwise be vouched for by a
@@ -664,7 +684,7 @@ def plan_panel_health_snapshot(slots: list) -> Optional[Dict[str, Dict[str, str]
             if key not in by_route:
                 by_route[key] = route_health(gateway, route.route_id, shape,
                                              route_model=route.model,
-                                             pinned_profile=pin)
+                                             pinned_profile=pin, for_dispatch=True)
             code = _structural_skip_code(*by_route[key])
             if code:
                 evidence[str(getattr(slot, "slot_id", "") or "")] = {
@@ -760,7 +780,8 @@ def effective_plan_slots(slots: list) -> list:
     return [apply_review_model_override(slot, waiter.overrides) for slot in slots] if waiter else list(slots)
 
 
-def plan_slot_fit(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional[dict] = None) -> tuple[list, list[dict]]:
+def plan_slot_fit(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional[dict] = None,
+                  packet_sizing: Optional[dict] = None) -> tuple[list, list[dict]]:
     """``(callable_slots, oversize_rows)`` for one ask fanned across mixed-window slots —
     the review organ's calibrated per-slot input caps
     (`review_synthesis.per_slot_input_token_limits`, Capability Evidence windows) against
@@ -776,11 +797,18 @@ def plan_slot_fit(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional
     # is that such a row is never fit-excluded — it retrieves with its own tools. Its inline
     # conversation is fitted only to an owner-asserted `reviewer:<slot>` window
     # (`plan_dialogue.dialogue_slot_inputs`); without one the host invents no window.
-    api_slots = [slot for slot in slots if not slot_retrieves(slot)]
-    api_models = [str(getattr(slot, "model", "") or "") for slot in api_slots]
-    limits = per_slot_input_token_limits(
-        api_models, output_reserve=PLAN_REVIEW_MAX_TOKENS, tokenizer_margin=155_000, slots=api_slots)
-    estimated = max(1, (max(0, int(prompt_chars)) + 3) // 4)  # utils.estimate_tokens on the packet
+    limits, unread = {}, []
+    for slot in slots:  # Dialogue and the final fit share one sizing observation for the same frozen row.
+        if slot_retrieves(slot):
+            continue
+        earlier, limit = (packet_sizing or {}).get(slot.slot_id, (None, 0))
+        if earlier == slot:
+            limits[str(slot.slot_id)] = limit
+        else:
+            unread.append(slot)
+    limits.update(per_slot_input_token_limits(
+        [str(getattr(slot, "model", "") or "") for slot in unread], output_reserve=PLAN_REVIEW_MAX_TOKENS,
+        tokenizer_margin=155_000, slots=unread))
     callable_slots, oversize = [], []
     for slot in slots:
         estimated = max(1, (int((slot_prompt_chars or {}).get(str(slot.slot_id), prompt_chars)) + 3) // 4)
@@ -802,11 +830,13 @@ def plan_slot_fit(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional
     return callable_slots, oversize
 
 
-def plan_fanout_inputs(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional[dict] = None) -> dict:
+def plan_fanout_inputs(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional[dict] = None,
+                       packet_sizing: Optional[dict] = None) -> dict:
     """One fresh fan-out: the lane health snapshot, then the fit of each live slot."""
     slots = effective_plan_slots(slots)
     health_evidence = plan_panel_health_snapshot(slots)
     live_slots, health_skip_rows = plan_health_skip_rows(slots, health_evidence)
-    callable_slots, oversize_rows = plan_slot_fit(live_slots, prompt_chars=prompt_chars, slot_prompt_chars=slot_prompt_chars)
+    callable_slots, oversize_rows = plan_slot_fit(live_slots, prompt_chars=prompt_chars,
+                                                 slot_prompt_chars=slot_prompt_chars, packet_sizing=packet_sizing)
     return {"callable_slots": callable_slots, "health_skip_rows": health_skip_rows,
             "oversize_rows": oversize_rows, "health_evidence": health_evidence}

@@ -30,10 +30,11 @@ def _catalog(profile="account-a", fingerprint="identity-a", window=872_000):
 def catalog(monkeypatch):
     from ouroboros.llm import LLMClient
 
-    current = {"value": _catalog(), "calls": []}
+    current = {"value": _catalog(), "calls": [], "dispatch": []}
 
-    def fetch(source, credential_profile_id=None, *, requested_model=None):
+    def fetch(source, credential_profile_id=None, *, requested_model=None, for_dispatch=False):
         current["calls"].append((source, credential_profile_id, requested_model))
+        current["dispatch"].append(for_dispatch)
         return copy.deepcopy(current["value"])
 
     monkeypatch.setattr(LLMClient, "claudexor_model_catalog", staticmethod(fetch), raising=False)
@@ -136,6 +137,7 @@ def test_auto_uses_largest_advertised_capacity_and_retains_provenance(tmp_path, 
     assert evidence.provenance == catalog["value"]["provenance"]
     assert evidence.ts == catalog["value"]["observedAt"]
     assert catalog["calls"] == [("test-source", None, "exact-model")]
+    assert catalog["dispatch"] == [False]
 
 
 def test_auto_capacity_uses_model_compatible_account_and_keeps_exact_binding(tmp_path, monkeypatch):
@@ -311,6 +313,7 @@ def test_a_resumed_turn_reads_the_conversations_fresh_record_and_asks_only_its_o
 
     seeded = _resolve(monkeypatch, tmp_path, pin=pin)[1]  # the build's own question recorded account-a
     assert len(catalog["calls"]) == 1 and seeded.account_fingerprint == "identity-a"
+    assert catalog["dispatch"] == [True]
     ctx = SimpleNamespace(active_model=MODEL, active_use_local=False, context_fit_plan=None)
 
     def resumed(route):
@@ -347,7 +350,8 @@ def test_a_receipt_rebind_reads_the_account_that_served_and_settles_on_it(tmp_pa
         catalog["value"]["observedAt"] = ce.utc_now_iso()
     calls = []
 
-    def fetch(source, credential_profile_id=None, *, requested_model=None):
+    def fetch(source, credential_profile_id=None, *, requested_model=None, for_dispatch=False):
+        assert (source, requested_model, for_dispatch) == ("test-source", "exact-model", True)
         calls.append(credential_profile_id)
         return (_catalog("account-b", "identity-b", 400_000) if not credential_profile_id
                 else _catalog(credential_profile_id, "identity-a", 1_000_000))
@@ -1210,7 +1214,8 @@ def test_light_uses_the_latest_observed_account_not_the_latest_window_after_cata
         answer(second_at - timedelta(minutes=1), "identity-x", maxOutputTokens=32_768)
         assert ce._store_path(tmp_path).read_bytes() == before
 
-    def unavailable(source, profile=None, *, requested_model=None):
+    def unavailable(source, profile=None, *, requested_model=None, for_dispatch=False):
+        assert for_dispatch is True
         catalog["calls"].append((source, profile, requested_model))
         raise TimeoutError("controlled catalog timeout")
 
@@ -1286,7 +1291,8 @@ def test_overlapping_catalog_replies_keep_three_independent_dates(tmp_path, monk
         latest = answer(late[0], "identity-x", **late[1])
     assert (latest.window_tokens, latest.ts) == (500_000, window_at.isoformat())
 
-    def unavailable(source, profile=None, *, requested_model=None):
+    def unavailable(source, profile=None, *, requested_model=None, for_dispatch=False):
+        assert for_dispatch is True
         catalog["calls"].append((source, profile, requested_model))
         raise TimeoutError("controlled catalog timeout")
 
@@ -1815,7 +1821,8 @@ def test_a_failed_read_of_the_served_account_keeps_the_receipt_rebinding(tmp_pat
               "accountFingerprint": "identity-a"}
     up = {"now": False}
 
-    def fetch(source, credential_profile_id=None, *, requested_model=None):
+    def fetch(source, credential_profile_id=None, *, requested_model=None, for_dispatch=False):
+        assert (source, requested_model, for_dispatch) == ("test-source", "exact-model", True)
         if not up["now"]:
             raise TimeoutError("controlled daemon timeout")
         return _catalog("account-a", "identity-a", 872_000)

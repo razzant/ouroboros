@@ -433,6 +433,7 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
                     transcript = [{"role": "system", "content": system_prompt}, *transcript[1:]]
                 slot_messages[sid] = [*transcript, {"role": "user", "content": contents[sid]}]
                 continued[sid] = True
+    packet_sizing = {}
     merged: Dict[str, Any] = {"slot_messages": {}, "slot_session_tasks": {}, "slot_prompt_chars": {}, "dialogue_delivery": {},
                               "continuation_restarted": {}, "request_policy": {}}
     limits = session_input_limits(slots)
@@ -446,6 +447,7 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
             output_contract=plan_packet.PLAN_REPLY_CONTRACT)
         for key in ("slot_messages", "slot_session_tasks", "slot_prompt_chars", "dialogue_delivery", "continuation_restarted"):
             merged[key].update(one.get(key) or {})
+        packet_sizing.update(one["packet_sizing"])
         merged["request_policy"] = one.get("request_policy") or merged["request_policy"]
     bound = pathlib.Path(body_candidate.descriptor(ctx)["path"]).resolve(strict=False) if body_candidate.is_bound(ctx) else None
     if bound is not None and bound != pathlib.Path(active_root):  # native seats read it from the request, not the live binding
@@ -455,7 +457,7 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
     for sid in merged["continuation_restarted"]:
         continued.pop(sid, None)
     fanout = plan_fanout_inputs(slots, prompt_chars=max([len(system_prompt) + len(c) for c in contents.values()] or [0]),
-                                slot_prompt_chars=merged["slot_prompt_chars"])
+                                slot_prompt_chars=merged["slot_prompt_chars"], packet_sizing=packet_sizing)
     reading = plan_delivery.reading_seats(record, participants)  # a writable seat still reading an earlier ask
     callable_slots = [slot for slot in fanout.get("callable_slots") or [] if str(slot.slot_id) not in reading]
     not_sendable = {str(row.get("slot_id") or ""): str(row.get("error") or "not sendable")
@@ -864,7 +866,11 @@ def _original_reply(root, task_id, ask, participant, row):
             saved = recorded_intention_seats(root, task_id, ask).get(participant["seat_id"], {})
             if answer := recorded_answer(root, task_id, participant, saved):
                 ref, raw = answer
-                facts = reply_facts_from_row({**row, "text": raw, "cost": saved.get("usd")})
+                # The source read also binds this ledger seat to the same operation; carry its exact
+                # classification together with the amount. A weaker saved price cannot eclipse a newer bill.
+                price = {"cost": saved.get("usd"), "cost_kind": "measured", "cost_incomplete": False} if (
+                    saved.get("cost_kind") == "measured" and saved.get("usd") is not None) else {}
+                facts = reply_facts_from_row({**row, **price, "text": raw})
                 if saved["status"] != "responded" or facts["status"] == "answered":
                     return ref, facts
     except (OSError, ValueError, *PLAN_CALL_READ_ERRORS) as exc:
@@ -1132,7 +1138,7 @@ def continue_participants(ctx: Any, record: Mapping[str, Any], selections: Any, 
 
 def collect_pending(ctx: Any, record: Mapping[str, Any], *, state_root: pathlib.Path, task_id: str,
                     unattended: bool = False, on_unavailable: Optional[Callable[[Exception], None]] = None,
-                    deferred: Optional[set] = None) -> Dict[str, Any]:
+                    deferred: Optional[set] = None, operations=None, on_external_pending=None) -> Dict[str, Any]:
     """Settle, at $0, every pending seat whose answer already exists — through the shared
     recorded-actor collector (``review_operation.collect_recorded_review_actor``, the skill
     review's precedent): the live join with the worker that still owns the seat, the settled
@@ -1149,10 +1155,13 @@ def collect_pending(ctx: Any, record: Mapping[str, Any], *, state_root: pathlib.
     current = dict(record)
     ledger_seats = {}
     for ask, participant in list(plan_record.pending_participants(record)):
+        if operations is not None and participant.get("operation_id") not in operations:
+            continue
         ask_id, retry_key, seat_id = ask["ask_id"], str(ask.get("retry_key") or ""), participant["seat_id"]
         row = None
         try:
-            row = collect_plan_participant(state_root, task_id, ask, participant, usage_ctx=ctx, unattended=unattended)
+            row = collect_plan_participant(state_root, task_id, ask, participant, usage_ctx=ctx, unattended=unattended,
+                                           on_external_pending=on_external_pending)
             needs_refusal = row is None or row.get("operation_state") == "custody_lost" or (
                 row.get("failure_code") == "plan_dispatch_controller_lost_before_checkpoint")
             refusal = {}

@@ -36,6 +36,7 @@ from ouroboros._usage_response import (
     provider_tool_work, refusal_body_conflicts, refusal_conflicts, reply_upstream, reported_price,
     stream_attempt_receipt, stream_shows_work, text_token_counts, update_snapshot, usage_from_response,
 )
+from ouroboros.credit_admission_evidence import HOST_USAGE_FIELDS, OPERATION, raw_fields
 from ouroboros.manual_pricing import stream_tier
 from ouroboros.provider_models import aimlapi_reply_meta
 
@@ -784,6 +785,9 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
                       estimate_cache_ttl: Optional[str] = None, token_source: Any = None) -> Dict[str, Any]:
     """Normalize reported usage before the monetary transaction; no live pricing I/O."""
     normalized = dict(usage or {})
+    credit = raw_fields(normalized, normalized.get(OPERATION)) if reservation.provider == "claudexor" else {}
+    for key in HOST_USAGE_FIELDS:
+        normalized.pop(key, None)  # only the engine adapter supplies validated raw admission evidence
     # Only this attempt's own host measurement (its reply or raised send) is timing; a usage dict's is no evidence.
     # Without a carrier there is nothing to bind, so the reservation's id is never read (as for a token witness).
     normalized.pop("duration_ms", None)
@@ -921,4 +925,5 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
             "price_source", "cost_invalid", "response_provider", "duration_ms", "ttft_ms",
             "cache_write_tokens_by_ttl", "cache_write_tokens_invalid")
            if key in normalized},
+        **credit,
     )

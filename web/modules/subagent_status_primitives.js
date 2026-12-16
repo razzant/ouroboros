@@ -5,7 +5,8 @@
 // this module only decides which positive/negative facts a card may honestly
 // claim.
 
-import { accountRows, familyLabel, nextUpAccount } from './claudexor_status_store.js';
+import { accountRows, applicableQuotaMeasurement, datedQuotaBlock, familyLabel, INCLUDED_USAGE_DENIED, nextUpAccount,
+    quotaConstraintFact, undatedFullTextWindow, undatedTextQuotaBlock } from './claudexor_status_store.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { translateString } from './i18n.js';
 import { agentEngineKey, agentShowsEngine, awayEngine, sameAgentEngineAs } from './agent_computer_field.js';
@@ -78,50 +79,23 @@ export function harnessMap(snapshot) {
         .map((harness) => [String(harness.id), harness]));
 }
 
-// The same field ranges as claudexor_observations._INSTANT. Date.parse rolls an
-// impossible day forward (Feb 29 of a non-leap year becomes Mar 1), so the day is
-// checked against its month here, as Python's datetime does.
-const INSTANT = /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
-
-/** A still-future engine instant in ms, else NaN: invalid timing is no live block. */
-function liveInstantMs(value, nowMs) {
-    const parts = INSTANT.exec(typeof value === 'string' ? value : '');
-    if (!parts) return NaN;
-    const [year, month, day] = parts.slice(1, 4).map(Number);
-    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
-    if (day > [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]) return NaN;
-    const at = Date.parse(value);
-    return at > nowMs ? at : NaN;
-}
-
-// One window that measured this request (finite ratio, every model, the kind):
-// evidence of an applicable observation, never a headroom policy.
-function applicableMeasurement(constraint, requestKind) {
-    if (!constraint || typeof constraint !== 'object') return false;
-    const ratio = constraint.used_ratio;
-    const models = constraint.applies_to_models;
-    const prefixes = Object.hasOwn(constraint, 'applies_to_model_prefixes') ? constraint.applies_to_model_prefixes : [];
-    const kinds = Object.hasOwn(constraint, 'applies_to_request_kinds') ? constraint.applies_to_request_kinds : ['text', 'image'];
-    return typeof ratio === 'number' && ratio >= 0 && ratio <= 1
-        && (models === undefined || models === null || (Array.isArray(models) && !models.length))
-        && Array.isArray(prefixes) && !prefixes.length && Array.isArray(kinds) && kinds.includes(requestKind);
-}
-
 // Simultaneous rows of ONE subject are constraints, never alternatives: a dated,
-// still-live engine block wins; available needs every row fresh and available,
-// no absence and one applicable measured window.
-function subjectQuotaVerdict(rows, absent, requestKind, nowMs) {
-    const blocks = rows.filter((row) => ['exhausted', 'cooldown'].includes(row.availability?.state)
-        && !Number.isNaN(liveInstantMs(row.availability.resets_at, nowMs)));
-    if (blocks.length) {
-        const earliest = blocks.reduce((first, row) => (Date.parse(row.availability.resets_at)
-            < Date.parse(first.availability.resets_at) ? row : first));
-        return { state: blocks.some((row) => row.availability.state === 'exhausted') ? 'exhausted' : 'cooldown',
-            resets_at: earliest.availability.resets_at };
+// still-live engine block wins, then a fresh undated block. An ambiguous full
+// window from a legacy engine cannot certify availability beside a lower one.
+function subjectQuotaVerdict(rows, absent, scope, nowMs) {
+    const dated = datedQuotaBlock(rows, nowMs);
+    if (dated) return dated;
+    const undated = rows.map(row => undatedTextQuotaBlock(row, scope, nowMs)).filter(Boolean);
+    if (undated.length) return { state: 'exhausted', resets_at: null, denied: undated.some(block => block.denied) };
+    if (!rows.length || absent || !rows.every(row => row.freshness === 'fresh' && row.availability?.state === 'available')) {
+        return { state: 'unknown', resets_at: null };
     }
-    if (rows.length && !absent && rows.every((row) => row.freshness === 'fresh' && row.availability?.state === 'available')
-        && rows.some((row) => Array.isArray(row.constraints)
-            && row.constraints.some((constraint) => applicableMeasurement(constraint, requestKind)))) {
+    const measured = rows.flatMap(row => Array.isArray(row.constraints) ? row.constraints : [])
+        .filter(window => applicableQuotaMeasurement(window, scope.requestKind));
+    if (scope.requestKind === 'text' && rows.some(row => row.subject.harness === 'codex'
+        && row.subject.credential_route === 'vendor_native' && row.subject.subject_id)
+        && measured.some(window => undatedFullTextWindow(window, nowMs))) return { state: 'unknown', resets_at: null };
+    if (measured.length && !measured.some(window => quotaConstraintFact(window, nowMs).unknown)) {
         return { state: 'available', resets_at: null };
     }
     return { state: 'unknown', resets_at: null };
@@ -146,9 +120,12 @@ export function routeQuotaFact(snapshot, harness, model, profileId = '', nowMs =
     const rows = subjectRows(snapshot?.quota);
     const absent = new Set(subjectRows(snapshot?.quota_absences).map(key));
     const verdicts = [...new Set([...rows.map(key), ...absent])]
-        .map((subject) => subjectQuotaVerdict(rows.filter((row) => key(row) === subject), absent.has(subject), requestKind, nowMs));
+        .map((subject) => subjectQuotaVerdict(rows.filter((row) => key(row) === subject), absent.has(subject), scope, nowMs));
     if (verdicts.some((verdict) => verdict.state === 'available')) return { known: true, exhausted: false, state: 'available', resets_at: null };
     if (!verdicts.length || verdicts.some((verdict) => verdict.state === 'unknown')) return unknown;
+    const undated = verdicts.filter(verdict => verdict.resets_at === null);
+    if (undated.length) return { known: true, exhausted: true, state: 'exhausted', resets_at: null,
+        ...(undated.every(verdict => !verdict.denied) ? { undated_window: true } : {}) };
     const earliest = verdicts.reduce((first, verdict) => (Date.parse(verdict.resets_at) < Date.parse(first.resets_at) ? verdict : first));
     return { known: true, exhausted: true, resets_at: earliest.resets_at,
         state: verdicts.some((verdict) => verdict.state === 'exhausted') ? 'exhausted' : 'cooldown' };
@@ -226,7 +203,9 @@ function sessionRouteAvailability(row, state, nowMs) {
     if (pin) {
         if (!state.quotaKnown) return verdict(NOT_CHECKED, `${harness} · pinned account ready; quota not checked`);
         const quota = routeQuotaFact(state.snapshot, harness, model, pin, nowMs);
-        if (quota.exhausted) return verdict(LIMIT, `${harness} · pinned account ${pin} limit reached`, { specific: true });
+        if (quota.exhausted) return quota.resets_at || quota.undated_window
+            ? verdict(LIMIT, `${harness} · pinned account ${pin} limit reached`, { specific: true })
+            : verdict(UNAVAILABLE, `${harness} · pinned account ${pin}: ${INCLUDED_USAGE_DENIED}`, { specific: true });
         if (!quota.known) return verdict(NOT_CHECKED, `${harness} · pinned account ready; quota availability not proven`);
         return verdict(AVAILABLE, `${harness} · available now`);
     }
@@ -264,7 +243,9 @@ function sessionRouteAvailability(row, state, nowMs) {
     const quotaSnapshot = attributed ? { ...state.snapshot, quota: carried(state.snapshot.quota),
         quota_absences: carried(state.snapshot.quota_absences) } : state.snapshot;
     const quota = routeQuotaFact(quotaSnapshot, harness, model, '', nowMs);
-    if (quota.exhausted) return verdict(LIMIT, `${harness} · all known accounts reached a limit`, { specific: true });
+    if (quota.exhausted) return quota.resets_at || quota.undated_window
+        ? verdict(LIMIT, `${harness} · all known accounts reached a limit`, { specific: true })
+        : verdict(UNAVAILABLE, `${harness} · no known account has included usage`, { specific: true });
     if (quota.known) return verdict(AVAILABLE, `${harness} · available now`);
     return verdict(NOT_CHECKED, `${harness} · live availability not checked`);
 }

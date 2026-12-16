@@ -70,7 +70,7 @@ test('a period shows each model\'s recorded cost by class, and tokens alone wher
     assert.ok(Math.abs(cheap.parts.reduce((sum, part) => sum + part.share, 0) - 1) < 1e-9);
     assert.match(shown.note, /share of the recorded cost, not the provider’s invoice lines/);
     assert.match(shown.note, /as recorded on 2026-11-12/);
-    assert.match(shown.note, /delegated subscription sessions are not listed here/);
+    assert.match(shown.note, /delegated subscription sessions are not included in the model breakdown/);
 });
 
 test('cache writes read by what they followed, in the fact\'s own words', () => {
@@ -332,6 +332,42 @@ test('an equal period answer keeps every node; a changed one writes only its own
     view = { ...structuredClone(VIEW), cache_writes: [] };
     await card.reload();
     assert.equal(host.querySelector('.costs-period-writes-host').children.length, 0, 'no write leaves no heading');
+});
+
+test('credit selections keep separate rows after a payer change and say nothing was confirmed charged', async (t) => {
+    setup(t);
+    const host = new NodeStub();
+    const rows = ['a', 'b'].map((letter) => ({ harness: 'codex', profile: 'work', payer: `${letter.repeat(58)}a12123`, admissions: 1 }));
+    let view = { available: true, models: [], account_credits: rows };
+    const card = mountCostPeriod(host, { load: async () => view });
+    await card.reload();
+    const table = () => host.querySelector('.costs-period-credits');
+    const body = () => [...table().querySelector('tbody').children];
+    const [first, second] = body();
+    assert.deepEqual(body().map((row) => row.children[0].textContent), ['codex · work · …aa12123', 'codex · work · …ba12123']);
+    assert.ok(host.textContent.includes('whether a charge occurred'));
+    assert.equal(host.querySelector('.costs-period-note').textContent, 'No entries in the model breakdown for this period.');
+    assert.equal(costPeriodPresentation(view).state, 'available');
+    assert.ok(!table().textContent.includes('Charge recorded'));
+    rows[1].admissions = 2;
+    rows.reverse();
+    await card.reload();
+    assert.equal(body()[0], second);
+    assert.equal(body()[1], first);
+    assert.equal(second.children[1].textContent, '2');
+    view = { available: false };
+    await card.reload();
+    assert.equal(table(), null);
+    assert.ok(host.textContent.includes('This period could not be read.'));
+});
+
+test('a distinct account uses six payer characters; a short payer identifier needs no abbreviation', () => {
+    const { credits } = costPeriodPresentation({ available: true, models: [], account_credits: [
+        { harness: 'codex', profile: 'a', payer: `${'d'.repeat(58)}a12123`, admissions: 1 },
+        { harness: 'codex', profile: 'b', payer: `${'e'.repeat(58)}a12123`, admissions: 1 },
+        { harness: 'codex', profile: 'a', payer: 'p-a', admissions: 1 },
+    ] });
+    assert.deepEqual(credits.map(({ account }) => account), ['codex · a · …a12123', 'codex · b · …a12123', 'codex · a · p-a']);
 });
 
 test('past twenty models one kept button shows the rest and fewer again', async (t) => {

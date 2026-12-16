@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional
 
 from ouroboros.tools.plan_review_runtime import slot_retrieves
 from ouroboros.utils import utc_now_iso
-from ouroboros.reviewer_slot_config import review_cost_facts
+from ouroboros.review_session_usage import plan_seat_cash
 
 if TYPE_CHECKING:  # the ask's own types; the adapter reads their fields and imports nothing from the tool at runtime
     from ouroboros.tools.plan_ask import Participant, PreparedAsk
@@ -46,6 +46,7 @@ def _ledger_seat(participant: Participant, facts: Mapping[str, Any]) -> Dict[str
     effective = {**{k: requested[k] for k in ("route", "model", "effort", "profile", "delivery")}, "verdict_method": "", "source": "requested"}
     if facts.get("applied_profile"):
         effective["profile_id"] = str(facts["applied_profile"])
+    cash = plan_seat_cash(facts, route=requested["route"], model=requested["model"])
     return {
         "seat_id": participant.seat_id, "subagent_id": requested["subagent_id"], "parts": [], "additional": not participant.owner_marked,
         "host_added": participant.host_added,
@@ -53,8 +54,7 @@ def _ledger_seat(participant: Participant, facts: Mapping[str, Any]) -> Dict[str
         **_model_facts(requested["route"], facts, status),
         "status": status, "operation_state": str(facts.get("operation_state") or ("settled" if status in {"responded", "parse_failure"} else status)),
         "answers": {}, "parts_answered": [], "coverage": "not_asked", "capability_delta": list(facts.get("capability_delta") or []),
-        "receipts": _seat_receipts(facts), "usd": facts.get("cost"),
-        **review_cost_facts(facts.get("cost"), route=requested["route"], model=requested["model"]),
+        "receipts": _seat_receipts(facts), "usd": cash["cost_usd"], **cash,
         "critical_count": 0, "raw_text": "", "brief_sha": "", "source_refs": [],
         "intention": {"objections": [o.get("id") for o in (facts.get("reply") or {}).get("objections") or []],
                       "withdrawn": [w.get("id") for w in (facts.get("reply") or {}).get("withdrawn") or []],
@@ -126,8 +126,7 @@ def write_intention_record(ctx: Any, prepared: PreparedAsk, facts_by_seat: Mappi
                "plan_ask": prepared.ask_id, "plan_revision": revision.get("n")},
         enforcement=RECORDED_REVIEW_AUTHORITY, mode=str(get_runtime_mode() or ""), panel=panel, rows=rows,
         verdict=_intention_verdict(rows), tests={"policy": "NOT_RUN", "result": ledger.UNKNOWN},
-        cost={"usd": round(sum(float(r["usd"]) for r in rows if isinstance(r.get("usd"), (int, float))), 6),
-              "unknown": any(not isinstance(r.get("usd"), (int, float)) for r in rows)},
+        cost=ledger.record_cost(rows),
         fingerprints={"review_contract": "", "binding": str(revision.get("content_sha256") or ""), "reuse_key": "",
                       "retry_key": prepared.retry_key})
     try:
@@ -248,16 +247,14 @@ def settle_ledger_seat(state_root: pathlib.Path, task_id: str, record_id: str, s
                 raise ledger.RecordUnchanged()  # an accepted reply wins over a concurrent, weaker observation
             if (status == "pending" or facts.get("continuation_return_lost")) and seat.get("status") != "pending":
                 raise ledger.RecordUnchanged()  # a same-operation terminal can win while the caller loses its return
-            usd = facts.get("cost", seat.get("usd"))
-            if usd is None and operation and operation == seat.get("operation_id") and seat.get("status") != "pending":
-                usd = seat.get("usd")  # a repeat without a measured amount does not retract the operation's known cost
-            seat.update(status=status, operation_state=str(facts.get("operation_state") or seat.get("operation_state") or ""), usd=usd)
+            cash = plan_seat_cash(facts, route=seat["requested"]["route"], model=seat["requested"]["model"], prior=seat)
+            seat.update(status=status, operation_state=str(facts.get("operation_state") or seat.get("operation_state") or ""),
+                        usd=cash["cost_usd"], **cash)
             # The operation, its typed stop facts and its run: what an explicit continuation is offered from.
             seat.update({key: facts[key] for key in ("operation_id", "failure_code", "reported_cause", "failure_details")
                          if facts.get(key)})
             if facts.get("delegated_run_id"):
                 seat["usage_ref"] = {"delegated_run_id": str(facts["delegated_run_id"])}
-            seat.update(review_cost_facts(seat.get("usd"), route=seat["requested"]["route"], model=seat["requested"]["model"]))
             seat.pop("reported_model", None)
             seat.update(_model_facts(seat["requested"]["route"], facts, status))
             if facts.get("capability_delta"):

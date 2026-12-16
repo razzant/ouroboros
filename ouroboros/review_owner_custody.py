@@ -152,7 +152,7 @@ def _settle_lost_rows(attempt: Any, outcomes: Dict[str, Dict[str, Any]], unread:
                 gaps += 1
             else:
                 lost += 1
-    if not attempt.paid:
+    if not attempt.paid and not attempt.late_result_pending:
         attempt.block_details = "The review owner process ended before the write-ahead paid stamp; no seat was sent."
     elif (kept or gaps) and not attempt.late_result_pending:  # "every worker was lost" no longer holds for this row
         attempt.block_details = (f"The review owner process was confirmed dead; {kept} seat(s) kept the outcome their "
@@ -185,8 +185,8 @@ def _close_opened_records(root: pathlib.Path, attempts: Iterable[Any]) -> None:
             log.warning("review record %s of a dead owner stays open", attempt.review_record_id, exc_info=True)
 
 
-def _recoverable_review_invocations(drive_root: pathlib.Path) -> Dict[str, str]:
-    """Unique durable delegated tokens keyed by their reserved operation."""
+def _recoverable_review_invocations(drive_root: pathlib.Path) -> Dict[str, Set[str]]:
+    """Durable delegated tokens keyed by their reserved operation; ambiguity is not absence."""
     from ouroboros import delegate_custody
     from ouroboros.delegate_custody_current import snapshot
 
@@ -208,11 +208,96 @@ def _recoverable_review_invocations(drive_root: pathlib.Path) -> Dict[str, str]:
             in {"multi_model_review", "scope_review"}
         ):
             candidates.setdefault(operation_id, set()).add(token)
-    return {
-        operation_id: next(iter(tokens))
-        for operation_id, tokens in candidates.items()
-        if len(tokens) == 1
-    }
+    return candidates
+
+
+def _prepaid_start_owner_matches(start, attempt):
+    session = attempt.review_owner_session_id
+    return bool(session) and start.get("review_prepaid_owner") == {"pid": attempt.review_owner_pid, "session": session}
+
+
+def _prepaid_checks(root, attempts, candidates):
+    """Read an exact START and producer off-lock, including when the roster checkpoint never landed."""
+    from ouroboros.delegate_custody import invocation_record
+    from ouroboros.delegate_invocation import operation_record
+    from ouroboros.review_dispatch import recorded_invocation_tokens
+    from ouroboros.review_pause import _left_rows
+    from ouroboros.review_seat_outcome import read_review_producer_receipt
+    from ouroboros.review_state_custody import _review_roster_row_is_pending
+    from ouroboros.review_state_records import _prepaid_credit_token
+
+    checked = {}
+    for attempt in attempts:
+        if attempt.paid:
+            continue
+        for surface, slot_id, row in _left_rows(attempt):
+            op = row.get("operation_id")
+            if not op or not _review_roster_row_is_pending(row):
+                continue
+            try:
+                token = _prepaid_credit_token(row)
+                open_tokens = candidates.get(op, set())
+                if not token:
+                    if len(open_tokens) == 1:
+                        token = next(iter(open_tokens))
+                        start = invocation_record(root, token) or {}
+                    elif not open_tokens:  # an earlier closure may have outlived its roster write
+                        start = operation_record(root, op, slot_id) or {}
+                        token = str(start.get("invocation_id") or "")
+                    else:
+                        continue
+                    if (not token or not _prepaid_start_owner_matches(start, attempt)
+                            or start.get("state") != ("pending" if open_tokens else "failed_definite")):
+                        continue
+                if (open_tokens and open_tokens != {token}) or recorded_invocation_tokens(row) - {token}:
+                    continue
+                if read_review_producer_receipt(root, attempt.task_id, op) is None:
+                    checked[(attempt.task_id, op, slot_id)] = (surface, token)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+                log.debug("Review seat %s keeps custody: unreadable START or producer", op, exc_info=True)
+    return checked
+
+
+def _close_prepaid_start(root, checks, attempt, row):
+    """Under the re-read unpaid reservation, close only its own pristine START under the existing actor lock."""
+    from ouroboros import delegate_custody as custody, store
+    from ouroboros.review_dispatch import recorded_invocation_tokens
+    from ouroboros.review_session_custody import fresh_credit_start_matches
+    from ouroboros.review_state_records import _PREPAID_UNSENT, _prepaid_credit_token
+
+    task_id, op = attempt.task_id, row.get("operation_id")
+    slot_id = str(row.get("slot_id") or row.get("slot") or "")
+    seat = checks.get((task_id, op, slot_id))
+    if not seat or row.get("delegated_run_id"):
+        return False
+    surface, token = seat
+    binding = dict(task_id=task_id, surface=surface, slot_id=slot_id, operation_id=op, root_task_id=attempt.root_task_id)
+    try:
+        ref = row.get("response_ref") or {}
+        # A wait-only receipt uses a different call address. An addressed producer ref stays held even if its manifest is gone.
+        if (ref and ref.get("call_id") in (None, "", f"{op}_response", f"{op}_error")
+                or row.get("physical_dispatch_observed")
+                or any((row.get(key) or {}).get("delegated_run_id") for key in ("usage", "usage_ref"))
+                or recorded_invocation_tokens(row) - {token}
+                or row.get("prepaid_credit_checkpoint") not in (None, "", token)):
+            return False
+        with custody.actor_decision_lock(root, task_id, wait=False), store.acquisition_budget(0):
+            start = custody.invocation_record(root, token) or {}
+            if not fresh_credit_start_matches(start, binding):
+                return False
+            if ("review_prepaid_owner" in start or _prepaid_credit_token(row) != token) and not (
+                    _prepaid_start_owner_matches(start, attempt)):
+                return False
+            if start.get("state") == "failed_definite":  # recover a committed close whose roster write failed
+                with store.open_store(root, write=False) as txn:
+                    failure = (txn.get_row("custody_refused", token) or {}).get("failure") or {}
+                return failure.get("type") == custody.START_UNSENT and failure.get("reason") == _PREPAID_UNSENT
+            return start.get("state") == "pending" and custody.emit(root, custody.START_UNSENT, {
+                **binding, "invocation_id": token, "reason": _PREPAID_UNSENT, "definite": True,
+            })
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+        log.debug("Review checkpoint %s keeps custody: unsent close unconfirmed", token, exc_info=True)
+        return False
 
 
 @contextmanager
@@ -233,6 +318,7 @@ def _reconcile_review_owners(
 ) -> Dict[str, Any]:
     """Discover once per death batch, then mutate only the current locked state."""
     from ouroboros import review_state
+    from ouroboros.delegate_custody_current import defer_outbox
 
     def eligible_pids(state: Any) -> set[int]:
         return {
@@ -254,13 +340,15 @@ def _reconcile_review_owners(
 
     # Archive I/O must not hold the review-state lock. A concurrent checkpoint
     # or late result owns its current row; never write this earlier view back.
-    recoverable = _recoverable_review_invocations(root)
+    candidates = _recoverable_review_invocations(root)
     retained, unread = _retained_outcomes(root, owned)
-    with _locked_review_state(root) as state:
+    prepaid = _prepaid_checks(root, owned, candidates)
+    with defer_outbox(), _locked_review_state(root) as state:
         stamp = review_state._utc_now()
         reconciled = state.reconcile_process_local_review_custody_after_owner_loss(
-            now_ts=stamp, recoverable_invocations=recoverable,
+            now_ts=stamp, recoverable_invocations={op: next(iter(tokens)) for op, tokens in candidates.items() if len(tokens) == 1},
             confirmed_dead_owner_pids=dead_pids & eligible_pids(state),
+            close_prepaid=lambda attempt, row: _close_prepaid_start(root, prepaid, attempt, row),
         )
         for attempt in reconciled:
             _settle_lost_rows(attempt, retained, unread)

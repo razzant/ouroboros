@@ -5,8 +5,8 @@ reviewer one, and a seat's verdict extraction can add a separate Light call. The
 each physical attempt with its wave (``review_wave_id``) and its row (``review_slot_id``), so
 the price of one review by a row is the median, over that row's recent waves on its current
 model, of what the seat cost in one wave — every attempt summed (``usage_store.review_seat_costs``) — with how many reviews it
-covers and their range. No history is "cost unknown", never a one-call estimate. A session row
-spends a seat and time, not money; callers say so before asking for a price.
+covers and their range. No history is "cost unknown", never a one-call estimate. A subscription
+row normally spends a seat and time; an observed credit selection without a bill makes the sample incomplete.
 
 A successful read of the ledger is published beside it (``state/review_price_table.<category>.json``) as the
 answers alone, one per (row, model) of the selection, and any process of the installation reads that for half
@@ -46,9 +46,8 @@ COST_UNKNOWN = "cost unknown"
 RECENT_REVIEWS = 20
 _SCAN_LIMIT = 5000
 _TABLE_TTL_SEC = 1800.0
-# The published table's own version: 2 since a change wave's legacy retry-key seats left the selection, so a table an
-# older selection published (its round's purchases merged into one sample) is no table; the ledger keeps every row.
-_TABLE_SCHEMA = 2
+# The published table's own version changes with sample eligibility; the ledger keeps every row.
+_TABLE_SCHEMA = 3
 
 
 @dataclass(frozen=True)

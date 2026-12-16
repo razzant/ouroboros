@@ -641,6 +641,9 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
                                       retry_after_sec=extract_retry_after_sec(exc) if exc.retryable else None)
     if getattr(exc, "code", "") == "model_outcome_unknown":
         return LlmErrorClassification("provider_outcome_unknown", False)
+    if getattr(exc, "code", "") == "credit_dispatch_not_admitted":
+        kind = "host_dispatch_withheld" if getattr(exc, "credit_withheld_before_create", False) else "provider_error"
+        return LlmErrorClassification(kind, False, status_code, exc.code)
     if getattr(exc, "tool_exchange_refused", False):  # a local chat template refused the tool exchange (local_role_order)
         return LlmErrorClassification("bad_request", False, _exception_status_code(exc), "tool_exchange_refused")
     if codex_content_policy_denial(exc):
@@ -697,14 +700,10 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     # Named codes and numeric auth/quota codes are typed authority. Only a
     # numeric code that maps to generic bad_request defers to the semantic body
     # classifiers below, which can distinguish output/context failures.
-    generic_numeric_bad_request = (
-        provider_kind == "bad_request" and provider_code == "400"
-    )
-    if provider_kind and not generic_numeric_bad_request:
+    if provider_kind and (provider_code, provider_kind) != ("400", "bad_request"):
         return LlmErrorClassification(provider_kind, False, status_code, provider_code)
-    if provider_code.lower() in _RETRYABLE_PROVIDER_CODES:
-        return LlmErrorClassification("provider_transient", True, status_code, provider_code, retry_after_sec=retry_after)
-    if status_code == 429 or (not status_code and _is_rate_limit_text(low)):
+    if (provider_code.lower() in _RETRYABLE_PROVIDER_CODES or status_code == 429
+            or (not status_code and _is_rate_limit_text(low))):
         return LlmErrorClassification("provider_transient", True, status_code, provider_code, retry_after_sec=retry_after)
     if size := size_refusal(answer, status_code, printed=safe):  # size evidence outranks output words on the same answer
         return LlmErrorClassification("context_overflow", False, status_code, size[1] or provider_code, basis=size[0], said=size[2:])
@@ -809,8 +808,8 @@ def _record_llm_call_error(
             "route": dict(getattr(error, "route", {}) or {}), "outcome": "unknown",
             "request_ref": ctx.request_ref.get("manifest_ref") if ctx.request_ref else None,
             **({"processing_refusal_conflict": True} if tier_conflict else {}),
-            **({"retain_partial_reply": True} if getattr(error, "retain_partial_reply", False) else {}),
-            **({"same_operation_recoverable": True} if getattr(error, "same_operation_recoverable", False) else {}),
+            **{flag: True for flag in ("retain_partial_reply", "same_operation_recoverable", "new_generation_forbidden")
+               if getattr(error, flag, False)},
         }
     elif (isinstance(ctx.accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)
           and classification.kind != "transport_unavailable"):
@@ -1005,7 +1004,7 @@ def provider_no_call_source(accumulated_usage: Dict[str, Any], deadline_exhauste
     if (same_route_refusal(accumulated_usage, compare_output_limit=compare_output_limit)
             or acting.get("stream_403_display_kind") == "content_filter"
             or (acting.get("failure_code") == "content_filter" and 403 in (acting.get("status_code"), acting.get("provider_body_status_code")))
-            or str(accumulated_usage.get("_last_llm_error_kind") or "") == CODEX_CONTENT_POLICY_DENIED):
+            or str(accumulated_usage.get("_last_llm_error_kind") or "") in (CODEX_CONTENT_POLICY_DENIED, "host_dispatch_withheld")):
         return "same_route_refusal_no_resend", False  # a salvage call is another send of the refused request
     if TIMEOUT_REPEAT_KEY in accumulated_usage: return "timeout_repeat_spent_no_resend", True  # its repeat answered nothing
     if not deadline_exhausted and bool(accumulated_usage.get(RETRY_WALL_EXHAUSTED_KEY)):

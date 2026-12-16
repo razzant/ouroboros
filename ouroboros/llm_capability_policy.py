@@ -92,7 +92,8 @@ def read_optional_operations(read) -> list:
 
 
 def model_catalog(source: str, credential_profile_id: str | None = None, *,
-                  requested_model: str | None = None, timeout_sec: float | None = None, engine: str = "") -> dict:
+                  requested_model: str | None = None, timeout_sec: float | None = None, engine: str = "",
+                  for_dispatch: bool = False) -> dict:
     """Metadata-only transport under one connect, negotiation and read budget; the capability
     evidence owner interprets the envelope. An elapsed budget reads nothing more. ``engine`` names
     the remote engine whose catalog answers (``remote_engines``), "" the owned one. An operation catalog
@@ -121,6 +122,13 @@ def model_catalog(source: str, credential_profile_id: str | None = None, *,
             if operation_query_supported(operations, method="GET", path="/v2/model-sources/:id/models",
                                          name="includeAdmission", value="true"):
                 hint["include_admission"] = True
+                if for_dispatch and not engine:
+                    from ouroboros.claudexor_credit_dispatch import approval_for_send
+
+                    approval = approval_for_send(gateway, source, requested_model, credential_profile_id or "",
+                        operations=operations, require_eligible=True, timeout_sec=budget().get("timeout_sec", 3.0))
+                    if approval is not None:
+                        hint["credit_client"] = approval["client"]
         return gateway.list_source_models(source, credential_profile_id, **hint, **budget())
     finally:
         gateway.close()

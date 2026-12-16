@@ -523,6 +523,7 @@ def test_a_first_interrupted_ask_continues_as_a_new_turn_of_its_own_thread_in_th
     prior = answered["prior_operations"][0]
     assert prior["failure_code"] == "vendor_limit" and prior["resolved_model"] == "old-physical-model"
     assert prior["cost"] == stopped["cost"] and prior.get("response_ref") == stopped.get("response_ref")
+    assert prior["cost_incomplete"] is stopped["cost_incomplete"]
     assert prior["executions"] == stopped["executions"]
     if reply_ref := prior.get("reply_ref"):
         assert plan_record.read_reply_source(h.drive, "task-1", ask["ask_id"], "s2", role="response", part="",

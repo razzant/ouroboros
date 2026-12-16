@@ -6,9 +6,10 @@ import hashlib
 import json
 import logging
 import pathlib
+import time
 from contextlib import ExitStack
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Mapping, NamedTuple, Optional, Tuple
 
 from ouroboros import delegate_custody as custody
 
@@ -16,6 +17,168 @@ log = logging.getLogger(__name__)
 
 PENDING_START_RETRY = ("Use delegate_start(retry_of=pending_invocation_id, prompt='') for this request. "
                        "After a Resume risk decision it can only look up the start. A plain call starts a new run.")
+
+
+# Claudexor's own schema bound on maxSeconds (packages/schema/src/control.ts).
+_CLAUDEXOR_MAX_SECONDS = 604_800
+
+class MaxSecondsBound(NamedTuple):
+    """One decided ``maxSeconds``: the seconds, HOW they were decided
+    (``delegate_registration_policy.CAP_BASIS_*``), or the typed refusal."""
+
+    seconds: int
+    basis: str
+    refusal_code: str = ""
+    refusal_detail: str = ""
+
+
+def bounded_max_seconds(ctx: Any, requested: Optional[int], *, handoff_reserve: int = 0) -> MaxSecondsBound:
+    """Narrow-only: the delegated run may never outlive the nanny's own deadline
+    or its finite lifetime, and the decision is RECORDED beside the number.
+
+    A caller must ask ``deadline_expired`` FIRST: an expired deadline cannot
+    produce an honest bound at all. Less than one second of deadline or of
+    lifetime is refused typed (``task_deadline_too_close`` /
+    ``task_lifetime_exhausted``): ``int()`` would truncate it to 0, which the
+    fallback branch read as "no bound" and answered with hours of delegated
+    work. An explicit ask is ``requested`` unless the deadline, the lifetime or
+    the engine's schema bound narrowed it (each named); an omitted ask derives
+    from the tighter of deadline and lifetime, else no cap (``seconds`` 0).
+    A fresh paid body may leave one wire quantum before the final admission;
+    this narrows the body, never gives the host another second of authority.
+    """
+    from ouroboros.config import resolve_task_execution_timeout_sec
+    from ouroboros.deadline_utils import deadline_remaining_sec, has_deadline
+    from ouroboros.delegate_registration_policy import (
+        CAP_BASIS_DEADLINE_DERIVED, CAP_BASIS_LIFETIME_DERIVED, CAP_BASIS_REQUESTED,
+        CAP_BASIS_REQUESTED_CLAMPED_DEADLINE, CAP_BASIS_REQUESTED_CLAMPED_LIFETIME,
+        CAP_BASIS_REQUESTED_CLAMPED_SCHEMA, CAP_BASIS_UNBOUNDED,
+    )
+
+    try:
+        asked = max(0, int(requested)) if requested is not None else 0
+    except (TypeError, ValueError):
+        asked = 0
+    deadline_left: Optional[float] = None
+    if has_deadline(ctx):
+        deadline_left = float(deadline_remaining_sec(ctx))
+        if deadline_left < 1.0:
+            return MaxSecondsBound(0, "", "task_deadline_too_close",
+                                   "Less than one second of this task's deadline remains: no delegated run "
+                                   "can be started under it. Finalize with what you have.")
+    # Seconds of the task's FINITE execution bound still unspent (``None`` = unlimited):
+    # the narrower of its API/CLI ``execution_timeout_sec`` and the global ceiling (#939).
+    # Cumulative EXECUTION time decides, never a reset clock: the live model-wait
+    # owner's window (offset plus elapsed minus the quota union minus the budget-paused
+    # carrier) when this task's is bound, else the same arithmetic over the
+    # original ``task_started_at`` and the paused carrier the resume handed over
+    # (quota waits unknown here count as execution — the narrower direction).
+    # No recorded start uses the operation-bounded ceiling; a failed clock read
+    # is a typed unknown-lifetime refusal, never a fresh finite window.
+    metadata = getattr(ctx, "task_metadata", None)
+    metadata = metadata if isinstance(metadata, dict) else {}
+    lifetime_left: Optional[float] = resolve_task_execution_timeout_sec(metadata)
+    if lifetime_left is not None:
+        try:
+            from ouroboros.model_wait import current_model_wait, execution_elapsed_seconds
+
+            waiter = current_model_wait()
+            remaining = None
+            if (waiter is not None
+                    and str(getattr(waiter, "task_id", "") or "") == str(getattr(ctx, "task_id", "") or "")):
+                remaining = waiter.execution_window_remaining()
+            started = getattr(ctx, "task_started_at", None)
+            if remaining is not None:
+                lifetime_left = float(remaining)
+            elif started:
+                paused = getattr(ctx, "_budget_paused_sec", None)
+                if paused is None:
+                    paused = (getattr(ctx, "budget_pause_resume", None) or {}).get("paused_duration_sec")
+                executed = execution_elapsed_seconds(
+                    {"_execution_consumed_sec": metadata.get("_execution_consumed_sec"),
+                     "started_at": float(started), "budget_paused_sec": float(paused or 0.0),
+                     "model_wait_quota_clock": {}}, time.time())
+                lifetime_left = max(0.0, float(lifetime_left) - executed)
+            else:
+                lifetime_left = float(lifetime_left)
+        except Exception:
+            return MaxSecondsBound(0, "", "task_lifetime_unknown",
+                                   "This task's remaining finite lifetime could not be established; no delegated run started.")
+    if lifetime_left is not None and lifetime_left < 1.0:
+        return MaxSecondsBound(0, "", "task_lifetime_exhausted",
+                               "This task's finite lifetime is spent (cumulative execution time, the "
+                               "paused interval excluded): no delegated run can be started. Finalize.")
+    if handoff_reserve:
+        if deadline_left is not None:
+            deadline_left = max(1.0, deadline_left - handoff_reserve)
+        if lifetime_left is not None:
+            lifetime_left = max(1.0, lifetime_left - handoff_reserve)
+    if asked > 0:
+        seconds, basis = asked, CAP_BASIS_REQUESTED
+        if deadline_left is not None and int(deadline_left) < seconds:
+            seconds, basis = int(deadline_left), CAP_BASIS_REQUESTED_CLAMPED_DEADLINE
+        if lifetime_left is not None and int(lifetime_left) < seconds:
+            seconds, basis = int(lifetime_left), CAP_BASIS_REQUESTED_CLAMPED_LIFETIME
+        if seconds > _CLAUDEXOR_MAX_SECONDS:
+            # Clamp HERE too, not only on the fallback below: `max_seconds` is a model-supplied
+            # tool argument with no maximum in its schema (control.ts `.max(604_800)`).
+            seconds, basis = _CLAUDEXOR_MAX_SECONDS, CAP_BASIS_REQUESTED_CLAMPED_SCHEMA
+        return MaxSecondsBound(max(1, seconds), basis)
+    candidates = []
+    if deadline_left is not None:
+        candidates.append((int(deadline_left), CAP_BASIS_DEADLINE_DERIVED))
+    if lifetime_left is not None:
+        candidates.append((int(lifetime_left), CAP_BASIS_LIFETIME_DERIVED))
+    if candidates:
+        seconds, basis = min(candidates, key=lambda item: item[0])
+        return MaxSecondsBound(max(1, min(_CLAUDEXOR_MAX_SECONDS, seconds)), basis)
+    # Neither a deadline nor a finite lifetime: no cap. `maxSeconds` is omitted, which the pinned
+    # engine reads as its run clock off; Stop, money and custody (the start row plus reconciliation) remain.
+    return MaxSecondsBound(0, CAP_BASIS_UNBOUNDED)
+
+
+def freeze_start_cap(ctx, gateway, request, requested, initial):
+    from ouroboros.claudexor_credit_dispatch import add_session_approval
+
+    add_session_approval(gateway, request, ctx=ctx)
+    cap = min((initial, _current_start_cap(ctx, requested, handoff_reserve=int("creditApproval" in request))),
+              key=lambda bound: bound.seconds or float("inf"))
+    if cap.seconds:
+        request["maxSeconds"] = cap.seconds
+    return cap.seconds, cap.basis
+
+
+def _current_start_cap(ctx, requested, *, frozen=None, handoff_reserve=0):
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    bound = bounded_max_seconds(ctx, requested, handoff_reserve=handoff_reserve)
+    if bound.refusal_code:
+        raise ClaudexorUnavailable(bound.refusal_code, bound.refusal_detail)
+    if frozen is not None and bound.seconds and (not frozen or frozen > bound.seconds):
+        raise ClaudexorUnavailable("task_start_cap_changed", "The recorded run cap no longer fits this task's "
+                                   "remaining time. Nothing was sent; a new start must take a fresh bound.")
+    return bound
+
+
+def admit_credited_start(ctx, request, requested, frozen):
+    from ouroboros._usage_wait import retry_presend
+    from ouroboros.claudexor_credit_dispatch import require_paid_dispatch
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+    from ouroboros.owner_pause import _caller_context, _start_phase, launch_admission
+    from ouroboros.store import physical_acquisition
+
+    def admit():
+        # A money read reserves nothing. Repeat it after contention, outside the launch lock and
+        # with its usual acquisition policy, before rechecking the controls and the frozen cap.
+        with physical_acquisition():
+            require_paid_dispatch(request, ctx=ctx)
+        with launch_admission(ctx, dispatch=True, wait=False):
+            _current_start_cap(ctx, requested, frozen=frozen)
+
+    try:
+        retry_presend(admit, check=False, controls=_caller_context(ctx))
+    except PhysicalDispatchInterrupted as exc:
+        raise _start_phase(exc, ctx)
 
 
 def claim_refusal_fields(refusal: Dict[str, Any], replay_token: str, recorded: Any = None) -> Tuple[str, str, Dict[str, Any]]:

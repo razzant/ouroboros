@@ -16,7 +16,6 @@ import hashlib
 import json
 import copy
 import logging
-import math
 from dataclasses import asdict
 from datetime import datetime
 from typing import Any, Dict, List, TYPE_CHECKING
@@ -433,27 +432,6 @@ def _pool_facts(recorded: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def _seat_cost(seat: Dict[str, Any]) -> Dict[str, Any]:
-    """One seat's cost on the card: a measured ``usd`` amount, a ``subscription`` seat or ``unknown``.
-    The seat's ``cost_kind`` (``measured`` | ``subscription`` | ``unknown``) and ``cost_usd`` decide;
-    a seat recorded without them shows the money it reported (``usd``)."""
-    kind = str(seat.get("cost_kind") or "")
-    if kind == "subscription":
-        return {"kind": "subscription", "usd": None}
-    value = seat.get("cost_usd") if kind or "cost_usd" in seat else seat.get("usd")
-    if kind != "unknown" and isinstance(value, (int, float)) and not isinstance(value, bool) \
-            and math.isfinite(value) and value >= 0:
-        return {"kind": "usd", "usd": float(value)}
-    return {"kind": "unknown", "usd": None}
-
-
-def _wave_cost(costs: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """The wave total over its priced seats, and how many seats each kind of cost has."""
-    priced = [cost["usd"] for cost in costs if cost["kind"] == "usd"]
-    return {"usd": round(sum(priced), 6) if priced else None,
-            "seats": {kind: sum(1 for cost in costs if cost["kind"] == kind) for kind in ("usd", "subscription", "unknown")}}
-
-
 def _doctrine_panel(record: Dict[str, Any]) -> Dict[str, Any]:
     """Pass the author-check facts through. A record without them stays unchanged."""
     decision = record.get("author_decision")
@@ -555,6 +533,7 @@ def ledger_record_panel(record: Dict[str, Any]) -> Dict[str, Any]:
     adviser, never counted) and ``cost``, and the panel its wave ``cost``."""
     from ouroboros.review_execution_projection import commit_preflight_fact, commit_preflight_words
     from ouroboros.review_ledger import LEDGER_SUBDIR
+    from ouroboros.review_session_usage import review_wave_cost, seat_operation_cost
 
     verdict = record.get("verdict") if isinstance(record.get("verdict"), dict) else {}
     seats = [seat for seat in record.get("rows") or [] if isinstance(seat, dict)]
@@ -571,7 +550,7 @@ def ledger_record_panel(record: Dict[str, Any]) -> Dict[str, Any]:
     facts.update(_pool_facts(recorded))
     # A preflight seats one named row, ticked or not, and owes no reason: never a pool panel.
     pooled = str(record.get("surface") or "") != "preflight" and ("pool" in facts or "strictness" in facts)
-    costs = [_seat_cost(seat) for seat in seats] if pooled else []
+    costs = [seat_operation_cost(seat) for seat in seats] if pooled else []
     for actor, seat, cost in zip(actors, seats, costs):
         actor.update(additional=bool(seat.get("additional")), cost=cost)
     aggregate, record_id = str(verdict.get("aggregate") or "UNKNOWN").upper(), str(record.get("record_id") or "")
@@ -595,7 +574,7 @@ def ledger_record_panel(record: Dict[str, Any]) -> Dict[str, Any]:
         **({"preflight": commit_preflight_fact(record), "preflight_detail": commit_preflight_words(record)}
            if record.get("surface") == "commit_gate" else {}),
         **({"panel_answers": answers} if answers else {}),
-        **({"cost": _wave_cost(costs)} if pooled else {}),
+        **({"cost": review_wave_cost(seats, costs)} if pooled else {}),
         **_wave_failures_panel(verdict),
         **_doctrine_panel(record),
         **_landed_panel(record),

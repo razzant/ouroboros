@@ -996,7 +996,7 @@ def _cached_evidence(record: Dict[str, Any], fp: str, model: str, provider: str,
 
 
 def _claudexor_metadata_evidence(model: str, base_url: str, headers: Any,
-                                options: Any, *, evidence_root=None, record: bool = True) -> CapabilityEvidence:
+                                options: Any, *, evidence_root=None, record: bool = True, for_dispatch: bool = False) -> CapabilityEvidence:
     """Resolve advertised capacity on the catalog's actual account, never CLI policy.
 
     Auto discovery may select an account, but does not pin the subsequent operation.
@@ -1015,7 +1015,7 @@ def _claudexor_metadata_evidence(model: str, base_url: str, headers: Any,
     requested_profile = str(options.get("credential_profile_id") or "")
     counted("catalog_calls", key=(source, requested_profile, native_model))
     catalog = LLMClient.claudexor_model_catalog(source, requested_profile or None,
-                                              requested_model=native_model, **claudexor_engine_kwargs(model))
+        requested_model=native_model, **claudexor_engine_kwargs(model), **({"for_dispatch": True} if for_dispatch else {}))
     profile = str(catalog.get("credentialProfileId") or "")
     fingerprint = str(catalog.get("accountFingerprint") or "")
     observed = str(catalog.get("observedAt") or "")
@@ -1146,7 +1146,7 @@ def _probe_window(
     target: Optional[dict] = None,
     api_key: Optional[str] = None,
     serving_window: Optional[int] = None,
-    catalog_window: Optional[CapabilityEvidence] = None,
+    catalog_window: Optional[CapabilityEvidence] = None, for_dispatch: bool = False, refresh_cached_quota: bool = False,
 ) -> Tuple[CapabilityEvidence, str]:
     """Resolve Capability Evidence for a route, using the cache unless ``force``; with the fact of this call's
     own metadata read: ``answered``, ``failed`` (the failure of the attempt, also when a prior record is kept), or
@@ -1174,6 +1174,7 @@ def _probe_window(
         ), instance_id=getattr(window, "instance_id", "")), "answered" if window > 0 else ""
 
     from ouroboros.kimi_code import is_kimi_code, metadata_cache_key
+    from ouroboros.provider_models import parse_model_route
     from ouroboros.server_window import ollama_window_request, private_host, read_bound_metadata_window, read_metadata_window, read_ollama_window
     from ouroboros.llm_ollama import OllamaRouteUnsettledError, OllamaUpgradeRequired
     cache_key = metadata_cache_key(fp, target, model)
@@ -1200,7 +1201,13 @@ def _probe_window(
     if subscription and not account_bound and str((cached or {}).get("status") or "") in _KNOWN_STATUS:
         # Model-only legacy evidence cannot certify any subscription account.
         cached = None
-    if cached and not force and not (native and allow_fetch):
+    # A quota refusal says nothing about capacity once this live read can consider credits.
+    failure_facts = (cached or {}).get("route_facts")
+    refresh_quota = (refresh_cached_quota and allow_fetch and for_dispatch and subscription and
+        account_options.get("source_id") == "codex" and isinstance(failure_facts, dict) and
+        failure_facts.get("catalog_quota_refused") is True and
+        (route := parse_model_route(model, use_local=False)).kind == "claudexor" and route.valid and not route.connection)
+    if cached and not (force or refresh_quota or (native and allow_fetch)):
         age = _probe_age(cached)
         ttl = _CONFIRMED_TTL_SEC if cached.get("status") == STATUS_CONFIRMED else _FAILED_TTL_SEC
         if age <= ttl:
@@ -1216,15 +1223,21 @@ def _probe_window(
 
     if subscription:
         try:
-            ev = _claudexor_metadata_evidence(model, base_url, headers, options, evidence_root=drive_root)
+            ev = _claudexor_metadata_evidence(model, base_url, headers, options, evidence_root=drive_root,
+                                              **({"for_dispatch": True} if for_dispatch else {}))
         except Exception as exc:
             # Prior evidence may survive only on this exact account binding, as it was: the failed attempt is
             # this call's fact, never a new dated row. Catalog/auth failures never authorize a probe or fallback.
             if cached and str(cached.get("status") or "") in _KNOWN_STATUS:
                 return _cached_evidence(cached, fp, model, provider, stale=True,
                                         detail="kept prior account evidence (catalog unavailable)"), "failed"
+            from ouroboros.gateways.claudexor import ClaudexorUnavailable
+            from ouroboros.model_wait import model_wait_reason
+
+            quota_refused = isinstance(exc, ClaudexorUnavailable) and model_wait_reason(exc, caller_reason=False) == "quota"
             ev = CapabilityEvidence(0, STATUS_FAILED, SOURCE_NONE, fp, model, provider, ts=utc_now_iso(),
-                                    detail=f"model catalog unavailable: {type(exc).__name__}")
+                                    detail=f"model catalog unavailable: {type(exc).__name__}",
+                                    route_facts={"catalog_quota_refused": True} if quota_refused else {})
             _store_evidence(drive_root, "probes", fp, ev.to_json())
             return ev, "failed"
         _store_evidence(drive_root, "probes", ev.route_fp, ev.to_json())

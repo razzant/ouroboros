@@ -568,13 +568,13 @@ export const HOME_ROWS = [
     { id: 'home:computer', group: 'System', name: 'Host computer', was: ['This computer'], to: 'computer', glyph: 'monitor', aliases: ['Advanced', 'About', 'Network', 'Startup'], reads: ['settings', 'autostart'] },
 ];
 
-// Doors search offers to pages no home row opens (settings_home.js searchEntries): the list of the forms skills
-// registered, which stood under Advanced as "Extension Settings" (a page of Extensions over Skills now), and the
-// new Kimi Code key behind Accounts and keys › More providers, saying where it lives.
+// Search doors to pages a home row does not open directly (settings_home.js searchEntries).
 export const SEARCH_DOORS = [
     { id: 'door:skill', name: 'Skill settings', to: 'skills:skill', glyph: 'skills', aliases: ['Extension Settings', 'Advanced', 'Settings of skills'] },
     { id: 'door:kimi-code', name: 'Kimi Code', where: 'Accounts and keys › More providers', to: 'accounts/key/new/kimi-code', glyph: 'key',
         aliases: ['Kimi Code membership key', 'More providers'] },
+    { id: 'door:codex-credits', name: 'Codex credits', where: 'Accounts and keys › Codex › More on an account', to: 'accounts/codex',
+        glyph: 'key', aliases: ['Allow credits', 'Turn off credits', 'Credits after included usage'] },
 ];
 
 /** A page's rows in order; `fold` true or false keeps only the rows behind (or before) the page's fold. */

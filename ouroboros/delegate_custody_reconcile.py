@@ -374,10 +374,14 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
                          "ensure_owned_gateway for the admitted sweep, attach_only_gateway otherwise")
     # Registration duty is real work only for a retire-ELIGIBLE project:
     # a deferred one must not spin the daemon up.
+    from ouroboros.delegate_collection import retry_retained_review_bills
     from ouroboros.delegate_continuation import still_continuable
     from ouroboros.delegate_custody_current import held_runs, owed_registrations
     from ouroboros.execution_domain import engine_factory, engine_groups, registration_engine
 
+    outcomes = []
+    if pending is not None:  # orphan maintenance, not Stop or a task's terminal-release boundary
+        runs, outcomes = retry_retained_review_bills(drive_root, runs, on_settlement=_mark_root_cost)
     # Owned registrations and unsettled runs are HELD rows: one indexed read. A registration is a
     # project id on one engine: the same id on another engine is another registration.
     snapshot = list(held_runs(drive_root).values())
@@ -405,7 +409,6 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
                        or (pending is not None and (room_owed(drive_root, row) or disposal_owed(drive_root, row)))),
                      *(row for row in owed_rows
                        if (registration_engine(row), str(row.get("project_id") or "")) not in unsettled_projects)]
-    outcomes: List[Dict[str, Any]] = []
     for ref, (bound_runs, bound_pending, bound_registrations, bound_watched) in engine_groups(
             runs, pending or [], registrations, watched or []):
         outcomes.extend(_reconcile_engine(
@@ -610,7 +613,7 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
         return _custody()._reconcile_one(drive_root, gateway, held, deliberate_terminal=deliberate_terminal)
     if looked["reason"] in NO_REPLAY:
         return looked
-    if record.get("resume_decisions"):
+    if record.get("resume_decisions") or "creditApproval" in body:
         return {**looked, "task_id": task_id, "invocation_id": invocation_id,
                 "action": "invocation_retained", "reason": LOOKUP_ONLY}
     retained = {"invocation_id": invocation_id, "task_id": task_id, "action": "invocation_retained", "lookup": looked["lookup"]}
@@ -865,17 +868,26 @@ def _run_stop_facts(cancelled: Dict[str, Any]) -> Dict[str, Any]:
     return {**remote, "control_refused": True} if cancelled.get("fault_reason") == _custody().CANCEL_REJECTED_RUN_STILL_LIVE else remote
 
 
+def _claimed_verdict_cancels(custody: RunCustody, deliberate_terminal: str, *, recovered: bool) -> bool:
+    """The kill boundary's inline verdict (before it writes the result).
+
+    Only cancellation speaks for a panel (#1006). For a recovered run,
+    interruption names the already bound run; an earlier finish cannot.
+    """
+    from ouroboros.task_results import STATUS_CANCELLED, STATUS_INTERRUPTED
+
+    return (deliberate_terminal == STATUS_CANCELLED if custody.review_owned else
+            deliberate_terminal in (STATUS_INTERRUPTED, STATUS_CANCELLED) if recovered else bool(deliberate_terminal))
+
+
 def _verdict_cancels_run(drive_root: Any, custody: RunCustody, deliberate_terminal: str) -> bool:
     from ouroboros.remote_stops import owed
-    from ouroboros.task_results import STATUS_CANCELLED, STATUS_INTERRUPTED
 
     if custody.settled:
         return False
     recovered = getattr(custody, "resume_start_state", None) is not None
-    claimed = (deliberate_terminal == STATUS_CANCELLED if custody.review_owned else
-               deliberate_terminal in (STATUS_INTERRUPTED, STATUS_CANCELLED) if recovered else bool(deliberate_terminal))
-    return claimed or owed(custody) or _owner_terminal_is_deliberate(
-        drive_root, custody.task_id, cancellation_only=recovered or custody.review_owned)
+    return (_claimed_verdict_cancels(custody, deliberate_terminal, recovered=recovered) or owed(custody)
+            or _owner_terminal_is_deliberate(drive_root, custody.task_id, cancellation_only=recovered or custody.review_owned))
 
 
 def note_remote_stop_intent(custody: Any) -> str:
@@ -898,25 +910,12 @@ def _reconcile_one(drive_root: Any, gateway: Any, custody: RunCustody, *,
     from ouroboros.delegate_resume import observe_bound_state, recovered_cancel_detail
     from ouroboros.execution_domain import is_peer_ref, recorded_ref
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
-    from ouroboros.task_results import STATUS_CANCELLED, STATUS_INTERRUPTED
+    from ouroboros.remote_stops import PANIC_STOP_UNCONFIRMED
 
     c = _custody()
     review_owned = custody.review_owned
-    # The caller's claimed verdict speaks for a review panel's run only when it is
-    # the cancellation itself. `STATUS_CANCELLED` is the exact literal the two kill
-    # boundaries pass here (supervisor/cancel_publication.py and
-    # supervisor/task_lifecycle.py); every other host bound — deadline, reap, an
-    # ordinary finished task — is not a verdict about the reviewer (issue #1006).
     recovered = getattr(custody, "resume_start_state", None) is not None
-    if review_owned:
-        claimed_verdict_cancels = deliberate_terminal == STATUS_CANCELLED
-    elif recovered:
-        # This interruption names an already bound run. An earlier finish cannot speak for a later discovery.
-        claimed_verdict_cancels = deliberate_terminal in (STATUS_INTERRUPTED, STATUS_CANCELLED)
-    else:
-        claimed_verdict_cancels = bool(deliberate_terminal)
-    from ouroboros.remote_stops import PANIC_STOP_UNCONFIRMED
-
+    claimed_verdict_cancels = _claimed_verdict_cancels(custody, deliberate_terminal, recovered=recovered)
     # Emergency Stop's durable intent for a remote run (``remote_stops``) is a verdict.
     panic_intent = (custody.containment_fault or {}).get("reason") == PANIC_STOP_UNCONFIRMED
     claimed_verdict_cancels = claimed_verdict_cancels or panic_intent

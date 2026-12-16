@@ -23,7 +23,7 @@ import functools
 import json
 import logging
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, NamedTuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from ouroboros import delegate_custody as custody
 from ouroboros import delegate_progress as progress
@@ -114,8 +114,12 @@ from ouroboros.delegate_shared import (  # noqa: F401
 )
 from ouroboros.engine_facts import engine_pool_line
 from ouroboros.delegate_continuation import NO_CONTINUATION, payload_predecessor, start_binding
+from ouroboros.delegate_plan import bind_start, plan_facts
 from ouroboros.delegate_pending import RETRY_INPUTS_UNVERIFIED, check_replay_inputs, handoff_check
-from ouroboros.delegate_start_claims import claimed_start_request
+from ouroboros.delegate_start_claims import (
+    _CLAUDEXOR_MAX_SECONDS as _CLAUDEXOR_MAX_SECONDS, MaxSecondsBound as MaxSecondsBound,
+    admit_credited_start, bounded_max_seconds, claimed_start_request, freeze_start_cap,
+)
 # The C1 integration seam: mutation authority, execution snapshots, retry binding, terminal patch capture.
 from ouroboros.tools.delegate_integration import (  # noqa: F401
     _CAPTURE_DELEGATED_SNAPSHOT,
@@ -150,9 +154,6 @@ from ouroboros.delegate_containment import (  # noqa: E402
     home_nested_under_operator_home,  # noqa: F401  (leaf reads it through _delegate() at call time)
 )
 from ouroboros.delegate_containment import granted_shape, halt_breached  # noqa: E402
-# Claudexor's own schema bound on maxSeconds (packages/schema/src/control.ts).
-_CLAUDEXOR_MAX_SECONDS = 604_800
-
 # The process-local memo of the durable custody rows (the authority lives in the module
 # above); re-bound here because sibling code and tests name it on this surface.
 _CUSTODY = custody._CUSTODY
@@ -378,7 +379,7 @@ def _start_route_refusal(ctx, gateway, route, authority, retry_token, beside):
     from ouroboros.subagents import family_refusal_detail, resolve_subagent_executor, route_health, route_refusal_detail
 
     unavailable, reset_at = route_health(gateway, route.route_id, authority, route_model=route.model,
-                                         pinned_profile=route.profile_id)
+                                         pinned_profile=route.profile_id, for_dispatch=not retry_token, ctx=ctx)
     resolution = resolve_subagent_executor("harness", route=route, unavailable_reason=unavailable, reset_at=reset_at)
     if not resolution.blocked:
         return None
@@ -407,7 +408,6 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
     from ouroboros.execution_domain import start_engine
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.subagents import delegated_execution_workspace_root, delegated_run_shape, resolve_subagent_executor
-    from ouroboros.delegate_plan import bind_start, plan_facts
     text = str(prompt or "")
     selector_root = str(root or "").strip()
     continuation_token, prior, argument_refusal = _start_argument_refusal(
@@ -416,18 +416,12 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
         return _replace_tool_result(argument_refusal, meta_updates={"operation_outcome": "completed_no_effect"})
     retry_token = str(retry_of or "").strip()
     recovering, seconds_basis = bool(retry_token), ""
-    if not recovering:
-        # Decided BEFORE the daemon is touched: a spent lifetime or a sub-second
-        # deadline is a definite no-run, and the basis rides both custody rows.
-        bound = bounded_max_seconds(ctx, max_seconds)
-        if bound.refusal_code:
-            return _fail("delegate_start", bound.refusal_code, bound.refusal_detail, definitely_unrun=True)
-        seconds, seconds_basis = bound.seconds, bound.basis
+    if not recovering and (bound := bounded_max_seconds(ctx, max_seconds)).refusal_code:
+        return _fail("delegate_start", bound.refusal_code, bound.refusal_detail, definitely_unrun=True)
     drive = custody.custody_root(ctx)
     owned_project_id, project_persistent, readonly_root, registration_resolution = "", False, "", None
     invocation_id = snapshot_id = baseline_sha = target_root = authority_source = key = ""
     binding_fingerprint, held, beside, service, request_body = "", None, {}, None, None
-    processing_info: Dict[str, Any] = {}
     linked_sources, replay_evidence = {}, None
     resource_ref, directory_options, continuation, documents, inputs = {}, {}, NO_CONTINUATION, NO_DOCUMENTS, NO_INPUTS
     if recovering:  # the owned recorded request is validated before any fingerprint (#1614)
@@ -487,9 +481,8 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
         snapshot, snap_error = None, None
         if not recovering:
             preparation, run_binding = (ceiling_authority if authority.mode == "plan" else authority), ""
-            if payload_auth is not None:
-                record_auth = payload_auth
-            else:
+            record_auth = payload_auth
+            if record_auth is None:
                 record_auth, root_error = _mutation_authority(ctx, preparation)
                 if root_error:
                     return root_error
@@ -584,11 +577,9 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                 # a carrier preference is not proof of retained rows. Plan continuations aren't ASK turns.
                 continuation = bind_continuation_memory(ctx, drive, continuation, authority, run_binding,
                     execution_root or scope_root, inputs.selection_note, _named_notes[0], memory, linked_sources)
-                prompt = continuation.prompt
-            else:
-                prompt = start_prompt
-            request_body = _start_request(ctx, route, authority, scope_root, prompt,
-                                          seconds, instructions, execution_root, continuation=continuation.request, ephemeral=ephemeral, service_roots=service.roots,
+                start_prompt = continuation.prompt
+            request_body = _start_request(ctx, route, authority, scope_root, start_prompt,
+                                          0, instructions, execution_root, continuation=continuation.request, ephemeral=ephemeral, service_roots=service.roots,
                                           directory_options=directory_options)
             request_body, processing_info = _processing_start_request({**request_body, **documents.request, **host_sources}, actor, gateway, route)
             if not continuation.facts:
@@ -601,6 +592,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             continuation = bind_start(gateway, request_body, route, invocation_id, continuation, authority,
                                       ceiling_authority, actor_facts, target_root, root if snapshot else "")
             ttl_info = _prompt_cache_ttl_request(request_body, route, gateway, drive, continuation_token)
+            seconds, seconds_basis = freeze_start_cap(ctx, gateway, request_body, max_seconds, bound)
             history_facts["access"] = request_body["access"]
             key = custody.idempotency_key(getattr(ctx, "task_id", ""), route.route_id,
                                           authority.access, authority.mode, authority.isolation,
@@ -641,6 +633,8 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             nonlocal start_attempted
             if replay_evidence:
                 check_replay_inputs(ctx, replay_evidence)
+            if not recovering and "creditApproval" in request_body:
+                admit_credited_start(ctx, request_body, max_seconds, seconds)
             start_attempted = True  # The durable request is not physical submission.
             remote_retry = recovering and getattr(gateway, "stages_workspace", False)
             return gateway.start_run(request_body, idempotency_key=invocation_id, **(
@@ -655,8 +649,6 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                          **service_gap_fact(beside),
                          **_retire_orphaned_registration(ctx, gateway, owned_project_id, project_persistent=project_persistent, history_facts=history_facts,
                              definite_refusal=False, reason="queued_without_run_id", invocation_id=invocation_id))
-    except StartHeld as exc:
-        return _held_start(str(exc), invocation_id, beside)
     except BaseException as exc:
         registry_preparation.close()
         return _settle_failed_start(
@@ -895,6 +887,12 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.remote_deadline import start_proven_unrun
 
+    # BUSY/UNREADABLE from a fresh local credited START mean no worker that could send it exists.
+    # A recovery, a changed decision, or a failure after entering transport proves no such thing.
+    held = isinstance(exc, StartHeld)
+    if held and (recovering or start_attempted or not requested or str(exc) not in {START_BUSY, START_UNREADABLE}
+                 or "creditApproval" not in (request_body or {})):
+        return _held_start(str(exc), invocation_id, beside)
     read_info: Dict[str, Any] = {}  # what the accepted-start read saw (``read_out``): a lookup, a binding elsewhere
     remote_definite = (start_attempted and getattr(gateway, "stages_workspace", False)
                        and start_proven_unrun(exc, recovering=recovering))
@@ -924,6 +922,8 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
         drive_root, member = custody.custody_root(ctx), str(ctx.task_id)
         definite = (close_sent_refusal(drive_root, member, invocation_id, code, history_facts) if sent
                     else close_unsent_start(drive_root, member, invocation_id, code))
+    if held and not definite:
+        return _held_start(code, invocation_id, beside)  # no cleanup until the unsent closure lands
     try:
         cleanup = _retire_orphaned_registration(  # a sent refusal's own row is its one outcome: no second failure row
             ctx, gateway, owned_project_id, project_persistent=project_persistent,
@@ -943,116 +943,9 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
     fate = ({"definitely_unrun": True, **({"workspace_unprepared": True} if folder else {})} if definite else
             {"pending_invocation_id": invocation_id, "retry_hint": _RETRY_HINT, **{key: read_info[key] for key in APART if key in read_info},
              **service_gap_fact(beside)} if invocation_id else {})
-    return _fail("delegate_start", code, " ".join(filter(None, (str(exc), apart_note(read_info)))), executor="blocked",
+    detail = "The start was refused before submission and its request was closed. A new invocation may be used." if held else str(exc)
+    return _fail("delegate_start", code, " ".join(filter(None, (detail, apart_note(read_info)))), executor="blocked",
                  reset_at=getattr(exc, "reset_at", ""), **fate, **cleanup)
-
-
-class MaxSecondsBound(NamedTuple):
-    """One decided ``maxSeconds``: the seconds, HOW they were decided
-    (``delegate_registration_policy.CAP_BASIS_*``), or the typed refusal."""
-
-    seconds: int
-    basis: str
-    refusal_code: str = ""
-    refusal_detail: str = ""
-
-
-def bounded_max_seconds(ctx: ToolContext, requested: Optional[int]) -> MaxSecondsBound:
-    """Narrow-only: the delegated run may never outlive the nanny's own deadline
-    or its finite lifetime, and the decision is RECORDED beside the number.
-
-    A caller must ask ``deadline_expired`` FIRST: an expired deadline cannot
-    produce an honest bound at all. Less than one second of deadline or of
-    lifetime is refused typed (``task_deadline_too_close`` /
-    ``task_lifetime_exhausted``): ``int()`` would truncate it to 0, which the
-    fallback branch read as "no bound" and answered with hours of delegated
-    work. An explicit ask is ``requested`` unless the deadline, the lifetime or
-    the engine's schema bound narrowed it (each named); an omitted ask derives
-    from the tighter of deadline and lifetime, else no cap (``seconds`` 0).
-    """
-    from ouroboros.config import resolve_task_execution_timeout_sec
-    from ouroboros.deadline_utils import deadline_remaining_sec, has_deadline
-    from ouroboros.delegate_registration_policy import (
-        CAP_BASIS_DEADLINE_DERIVED, CAP_BASIS_LIFETIME_DERIVED, CAP_BASIS_REQUESTED,
-        CAP_BASIS_REQUESTED_CLAMPED_DEADLINE, CAP_BASIS_REQUESTED_CLAMPED_LIFETIME,
-        CAP_BASIS_REQUESTED_CLAMPED_SCHEMA, CAP_BASIS_UNBOUNDED,
-    )
-
-    try:
-        asked = max(0, int(requested)) if requested is not None else 0
-    except (TypeError, ValueError):
-        asked = 0
-    deadline_left: Optional[float] = None
-    if has_deadline(ctx):
-        deadline_left = float(deadline_remaining_sec(ctx))
-        if deadline_left < 1.0:
-            return MaxSecondsBound(0, "", "task_deadline_too_close",
-                                   "Less than one second of this task's deadline remains: no delegated run "
-                                   "can be started under it. Finalize with what you have.")
-    # Seconds of the task's FINITE execution bound still unspent (``None`` = unlimited):
-    # the narrower of its API/CLI ``execution_timeout_sec`` and the global ceiling (#939).
-    # Cumulative EXECUTION time decides, never a reset clock: the live model-wait
-    # owner's window (offset plus elapsed minus the quota union minus the budget-paused
-    # carrier) when this task's is bound, else the same arithmetic over the
-    # original ``task_started_at`` and the paused carrier the resume handed over
-    # (quota waits unknown here count as execution — the narrower direction).
-    # No recorded start uses the operation-bounded ceiling; a failed clock read
-    # is a typed unknown-lifetime refusal, never a fresh finite window.
-    metadata = getattr(ctx, "task_metadata", None)
-    metadata = metadata if isinstance(metadata, dict) else {}
-    lifetime_left: Optional[float] = resolve_task_execution_timeout_sec(metadata)
-    if lifetime_left is not None:
-        try:
-            from ouroboros.model_wait import current_model_wait, execution_elapsed_seconds
-
-            waiter = current_model_wait()
-            remaining = None
-            if (waiter is not None
-                    and str(getattr(waiter, "task_id", "") or "") == str(getattr(ctx, "task_id", "") or "")):
-                remaining = waiter.execution_window_remaining()
-            started = getattr(ctx, "task_started_at", None)
-            if remaining is not None:
-                lifetime_left = float(remaining)
-            elif started:
-                paused = getattr(ctx, "_budget_paused_sec", None)
-                if paused is None:
-                    paused = (getattr(ctx, "budget_pause_resume", None) or {}).get("paused_duration_sec")
-                executed = execution_elapsed_seconds(
-                    {"_execution_consumed_sec": metadata.get("_execution_consumed_sec"),
-                     "started_at": float(started), "budget_paused_sec": float(paused or 0.0),
-                     "model_wait_quota_clock": {}}, time.time())
-                lifetime_left = max(0.0, float(lifetime_left) - executed)
-            else:
-                lifetime_left = float(lifetime_left)
-        except Exception:
-            return MaxSecondsBound(0, "", "task_lifetime_unknown",
-                                   "This task's remaining finite lifetime could not be established; no delegated run started.")
-    if lifetime_left is not None and lifetime_left < 1.0:
-        return MaxSecondsBound(0, "", "task_lifetime_exhausted",
-                               "This task's finite lifetime is spent (cumulative execution time, the "
-                               "paused interval excluded): no delegated run can be started. Finalize.")
-    if asked > 0:
-        seconds, basis = asked, CAP_BASIS_REQUESTED
-        if deadline_left is not None and int(deadline_left) < seconds:
-            seconds, basis = int(deadline_left), CAP_BASIS_REQUESTED_CLAMPED_DEADLINE
-        if lifetime_left is not None and int(lifetime_left) < seconds:
-            seconds, basis = int(lifetime_left), CAP_BASIS_REQUESTED_CLAMPED_LIFETIME
-        if seconds > _CLAUDEXOR_MAX_SECONDS:
-            # Clamp HERE too, not only on the fallback below: `max_seconds` is a model-supplied
-            # tool argument with no maximum in its schema (control.ts `.max(604_800)`).
-            seconds, basis = _CLAUDEXOR_MAX_SECONDS, CAP_BASIS_REQUESTED_CLAMPED_SCHEMA
-        return MaxSecondsBound(max(1, seconds), basis)
-    candidates = []
-    if deadline_left is not None:
-        candidates.append((int(deadline_left), CAP_BASIS_DEADLINE_DERIVED))
-    if lifetime_left is not None:
-        candidates.append((int(lifetime_left), CAP_BASIS_LIFETIME_DERIVED))
-    if candidates:
-        seconds, basis = min(candidates, key=lambda item: item[0])
-        return MaxSecondsBound(max(1, min(_CLAUDEXOR_MAX_SECONDS, seconds)), basis)
-    # Neither a deadline nor a finite lifetime: no cap. `maxSeconds` is omitted, which the pinned
-    # engine reads as its run clock off; Stop, money and custody (the start row plus reconciliation) remain.
-    return MaxSecondsBound(0, CAP_BASIS_UNBOUNDED)
 
 
 def _halt_breached_run(ctx: ToolContext, gateway: Any, entry: _RunCustody,

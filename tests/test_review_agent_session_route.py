@@ -750,9 +750,13 @@ def test_pre_dispatch_admission_preserves_the_pool_code(tmp_path, fake_route, mo
     from ouroboros.gateways.claudexor import ClaudexorSubscriptionWindowExhausted
     from ouroboros.review_execution import AgentSessionReviewExecutor, ReviewAssignment
 
-    monkeypatch.setattr(
-        subagents, "route_health",
-        lambda gateway, route_id, shape, *, route_model="", pinned_profile="": ("credential_pool_exhausted", ""))
+    def health_reply(reply):
+        def route_health(gateway, route_id, shape, *, route_model="", pinned_profile="", for_dispatch):
+            assert for_dispatch is True
+            return reply
+        return route_health
+
+    monkeypatch.setattr(subagents, "route_health", health_reply(("credential_pool_exhausted", "")))
     executor = AgentSessionReviewExecutor(
         ReviewAssignment(request=_agent_request(), slot=_agent_slot(),
                          call_id="c-pool", call_type="scope_review",
@@ -765,9 +769,7 @@ def test_pre_dispatch_admission_preserves_the_pool_code(tmp_path, fake_route, mo
     assert pool.value.reset_at == ""
 
     # Dated, reason-empty shape (the ordinary spent window): unchanged path.
-    monkeypatch.setattr(
-        subagents, "route_health",
-        lambda gateway, route_id, shape, *, route_model="", pinned_profile="": ("", "2030-03-03T00:00:00Z"))
+    monkeypatch.setattr(subagents, "route_health", health_reply(("", "2030-03-03T00:00:00Z")))
     custody._CUSTODY.clear()
     executor = AgentSessionReviewExecutor(
         ReviewAssignment(request=_agent_request(), slot=_agent_slot(),

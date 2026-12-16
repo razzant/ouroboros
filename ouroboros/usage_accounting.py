@@ -537,10 +537,9 @@ def usage_breakdown(
     result["_ledger_high_water_seq"] = marker
     if joined is not None:
         result = with_cost_coverage(result, joined)
-        result["by_task"] = {tid: with_cost_coverage(bucket, joined, task_id=tid)
-                             for tid, bucket in result["by_task"].items()}
-        result["by_root"] = {rid: with_cost_coverage(bucket, joined, root_task_id=rid)
-                             for rid, bucket in result["by_root"].items()}
+        for field, owner_key in (("by_task", "task_id"), ("by_root", "root_task_id")):
+            result[field] = {owner: with_cost_coverage(bucket, joined, **{owner_key: owner})
+                             for owner, bucket in result[field].items()}
     return result
 
 
@@ -554,14 +553,13 @@ def usage_writer_snapshot(
     with usage_store.read(root, allow_stale=allow_stale) as txn:
         top, openrouter, marker = txn.bucket("global"), txn.bucket("provider", "openrouter"), txn.marker()
         degraded = usage_store.integrity_degraded(root)
-    by_provider = {"openrouter": openrouter.render_breakdown()} if openrouter.rows else {}
-    for bucket in by_provider.values():
-        if degraded:
-            _with_integrity(bucket, True)
+    provider = openrouter.render_breakdown() if openrouter.rows else None
+    if provider is not None and degraded:
+        _with_integrity(provider, True)
     return {
         **_with_integrity(top.render_breakdown(), degraded),
         "_ledger_high_water_seq": marker,
-        "by_provider": by_provider,
+        "by_provider": {"openrouter": provider} if provider is not None else {},
         "_usage_projection": _with_integrity(_with_limit(top.render_summary(), None), degraded),
     }
 
@@ -893,7 +891,6 @@ def record_subscription_session(
         raise UsageAccountingError("subscription session requires a stable session_id and route")
     bound = _CURRENT_SCOPE.get() or UsageScope()
     root = _drive_root(drive_root or bound.drive_root)
-    identity = hashlib.sha256(stable_id.encode("utf-8")).hexdigest()
     from ouroboros.delegate_custody_usage import disclosed_cost, disclosed_input_split, session_attempt_id
     attempt_id = session_attempt_id(stable_id)
     from ouroboros.usage_admission import settlement_billing_fields
@@ -903,8 +900,7 @@ def record_subscription_session(
     real_root = str(root_task_id or (bound.root_task_id if not task_id else "") or real_task)
     billing = settlement_billing_fields(root, real_task, real_root)
     split = disclosed_input_split(input_token_usage) or {}  # empty: no complete split was reported
-    cost = provider_cost_value(spend_usd)
-    cash = disclosed_cost({"spendUsd": cost, "spendEstimated": spend_estimated}, attempt_execution=attempt_execution)
+    cash = disclosed_cost({"spendUsd": spend_usd, "spendEstimated": spend_estimated}, attempt_execution=attempt_execution)
     cost, spend_estimated = cash["cost_usd"], cash["cost_estimated"]
     attribution = {"review_skill": review_skill, "review_wave_id": review_wave_id, "review_slot_id": review_slot_id}
     row = {
@@ -940,7 +936,7 @@ def record_subscription_session(
         # Empty profile/access means the engine reported none.
         "credential_profile_id": str(credential_profile_id or ""),
         "access_profile": str(access_profile or ""),
-        "session_id_sha256": identity,
+        "session_id_sha256": hashlib.sha256(stable_id.encode("utf-8")).hexdigest(),
         "run_id": stable_id,
         **({"effort_resolution": copy.deepcopy(effort_resolution)} if isinstance(effort_resolution, dict) else {}),
         # Present only when the harness reported a complete, valid object.
@@ -1205,6 +1201,7 @@ def bind_provider_generation(generation_id: str, *, reservation: Optional[Attemp
 def _retain_physical_failure(reservation, *, exc=None, response=None, request=None):
     """Failure source is durable before a caller can retry or replace its capture.
     With ``exc`` only once the answer path ended: ``ended_unbound_model_request`` reads that."""
+    from ouroboros.credit_admission_evidence import failure_fields
     from ouroboros.openrouter_cost import generation_evidence, http_error_generations, unbound_response_generations
 
     payload = None
@@ -1218,19 +1215,22 @@ def _retain_physical_failure(reservation, *, exc=None, response=None, request=No
                     bind_provider_generation(generation_id, reservation=reservation)
             except Exception:
                 log.exception("Failed to bind provider generation: %s", reservation.attempt_id)
-        facts = physical_failure_evidence(reservation.drive_root, reservation.attempt_id, payload=payload, exc=exc, response=response)
+        aid = reservation.attempt_id
+        facts = physical_failure_evidence(reservation.drive_root, aid, payload=payload, exc=exc, response=response)
+        evidence = failure_fields(exc, aid)
         if facts is not None:
-            evidence = {"physical_failure": facts}
+            evidence["physical_failure"] = facts
             if openrouter_http_400(request, exc, payload):
                 evidence["transport_outcome"] = HTTP_REFUSED
+        if evidence:
             with _locked(reservation.drive_root) as view:
-                row = view.attempt(reservation.attempt_id)
-                if http_ids:
+                row = view.attempt(aid)
+                if facts is not None and http_ids:
                     evidence.update(generation_evidence(row, *http_ids))
                     binding = evidence.get("provider_receipt_binding", row.get("provider_receipt_binding") or {})
                     if binding.get("conflict"):
                         exc.http_generation_conflict = True
-                view.record_evidence(reservation.attempt_id, evidence, expected_revision=row["revision"])
+                view.record_evidence(aid, evidence, expected_revision=row["revision"])
         if exc is None:
             from ouroboros.route_health import observe_attempt_outcome
             observe_attempt_outcome(reservation, accepted=facts is None, payload=payload, facts=facts, connection_profile=getattr(request, "connection_profile", ""))

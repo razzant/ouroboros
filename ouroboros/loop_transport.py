@@ -188,8 +188,8 @@ def new_generation_after_unknown(ctx: Any, accumulated_usage: Optional[Dict[str,
     pending = usage.get("_pending_transport_outcome") or {}
     return bool(ctx is not None and getattr(ctx, "task_id", "")
                 and not isinstance(usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)
-                and not (pending.get("same_operation_recoverable") or pending.get("processing_refusal_conflict")
-                         or pending.get("retain_partial_reply")))
+                and not any(pending.get(key) for key in ("same_operation_recoverable", "processing_refusal_conflict",
+                                                       "retain_partial_reply", "new_generation_forbidden")))
 
 
 def append_unknown_recovery_input(messages: list, accumulated_usage: dict, previous: Dict[str, Any], *,
@@ -358,8 +358,8 @@ def fallback_chain_allowed(
         return False
     if primary_refusal_wait(ctx, last_error_kind) or capacity_refusal(usage) or engine_unanswered(usage):
         return False  # a chosen wait on the primary; the install's own full queue or silent daemon is no model failure
-    if str(usage.get("_last_llm_provider_code") or "") == LinkedRowsWithheld.code:
-        return False  # the host withheld its own stale request after a queue wait: no model failed
+    if last_error_kind == "host_dispatch_withheld" or str(usage.get("_last_llm_provider_code") or "") == LinkedRowsWithheld.code:
+        return False  # the host withheld the request locally: no model failed
     if getattr(ctx, "route_wait_on_primary", False) and (
             last_error_kind in ("transport_unavailable", "provider_outcome_unknown", "content_filter")
             or last_error_kind in PRIMARY_ACCESS_WAIT_REASONS or usage.get("_last_llm_resource_refusal")):

@@ -189,5 +189,5 @@ def test_unresolvable_slot_keeps_its_dispatch_refusal_without_hiding_sibling_hea
         session_route_for_review_slot(slots[0])
     assert plan_panel_health_snapshot(slots) == {
         "good": {"failure_code": "subscription_window_exhausted", "reset_at": _SPENT[1]}}
-    assert asked == [("codex", "gpt-6-astra", "selected-account")]
+    assert asked == [("codex", "gpt-6-astra", "selected-account", True)]
     assert session_route_for_review_slot(slots[1]).effort == "high"

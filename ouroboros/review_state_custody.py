@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import os
 import pathlib
 from typing import Any, Callable, Dict, List, TYPE_CHECKING
 
@@ -181,19 +182,11 @@ def checkpoint_pending_review_invocation(
     operation_id: str,
     invocation_id: str,
 ) -> None:
-    """Bind one delegated start token to its pre-reserved commit-review row.
+    """Bind the token to one exact reserved slot, never rewriting another seat or any verdict.
 
-    The existing advisory-review state remains the only ledger.  This narrow
-    locked patch is deliberately stricter than a whole-attempt merge: triad and
-    scope start concurrently, so each may update only its exact reserved row
-    and may never overwrite the other surface's token. A commit or review-only
-    action may already have finished while its reserved reviewer is starting.
-    Its logical status does not revoke that physical operation's custody; the
-    paid attempt, retry key and exact in-flight slot below are the authority.
-    This checkpoint records no verdict and never changes the commit status.
-    A busy review-state lock is waited out (``SEAT_LAUNCH_LOCK_WAIT_SEC``): the binding is
-    bookkeeping before a paid start. Only a reserved row that cannot take this token refuses,
-    as ``ReservedReviewSlotRefused`` naming why.
+    A paid worker may outlive its logical review action. Before payment only a fresh,
+    credit-bearing START of this process's live reservation can bind: the checkpoint
+    does not charge a wave or authorize transport. Busy state locks are waited out.
     """
     expected = {
         "review_retry_key": str(review_retry_key or ""),
@@ -207,18 +200,16 @@ def checkpoint_pending_review_invocation(
     if expected["surface"] not in {"multi_model_review", "scope_review"}:
         raise ReservedReviewSlotRefused(f"unsupported commit-review surface {surface!r}")
 
-    def _mutate(state: AdvisoryReviewState) -> None:
+    credit_root = ""
+
+    def _mutate(state: AdvisoryReviewState):
         current = state.latest_attempt_for(
             repo_key=repo_key,
             tool_name=tool_name,
             task_id=task_id,
             attempt=int(attempt or 0),
         )
-        if (
-            current is None
-            or not current.paid
-            or current.review_retry_key != expected["review_retry_key"]
-        ):
+        if current is None or current.review_retry_key != expected["review_retry_key"]:
             raise ReservedReviewSlotRefused("reserved commit-review attempt is unavailable")
         if expected["surface"] == "multi_model_review":
             rows = current.triad_raw_results
@@ -238,22 +229,34 @@ def checkpoint_pending_review_invocation(
         if str(row.get("operation_id") or "") != expected["operation_id"]:
             raise ReservedReviewSlotRefused("reserved commit-review operation identity changed")
         row_state = str(row.get("operation_state") or "")
-        if row_state == "pending_dispatch" and _left_before_launch_still_sends(expected["operation_id"]):
-            # The author left only its own wait before this seat's first launch (its drain recorded it
-            # pending_dispatch); it still sends, and this start makes it in flight. Read with the row,
-            # under its lock: the drain may record the row while this start waits for that lock.
-            row["operation_state"] = "in_flight"
-        elif row_state != "in_flight":  # a Pause preparation never sends; a settled or lost row stays closed
+        wait_only = row_state == "pending_dispatch" and _left_before_launch_still_sends(expected["operation_id"])
+        if row_state != "in_flight" and not wait_only:
             raise ReservedReviewSlotRefused("reserved commit-review operation is not in flight")
         prior = str(row.get("pending_invocation_id") or "")
         if prior and prior != expected["invocation_id"]:
             raise ReservedReviewSlotRefused("reserved commit-review invocation identity changed")
+        if not current.paid:
+            live = current.status == "reviewing" or (wait_only and current.late_result_pending)
+            if not live or current.review_owner_pid != os.getpid():
+                raise ReservedReviewSlotRefused("reserved commit-review attempt is unavailable")
+            if not credit_root or credit_root != current.root_task_id:
+                return _rs().ReviewStateMutation(False, changed=False)
+            row["prepaid_credit_checkpoint"] = expected["invocation_id"]
+        row["operation_state"] = "in_flight"  # an exact wait-only departure never fenced the first launch
         row["pending_invocation_id"] = expected["invocation_id"]
         row["late_result_pending"] = True
         current.late_result_pending = True
         current.updated_ts = _rs()._utc_now()
 
-    _rs().update_state(pathlib.Path(drive_root), _mutate, lock_timeout_sec=SEAT_LAUNCH_LOCK_WAIT_SEC)
+    update = functools.partial(_rs().update_state, pathlib.Path(drive_root), _mutate,
+                               lock_timeout_sec=SEAT_LAUNCH_LOCK_WAIT_SEC)
+    if update() is False:
+        from ouroboros.review_session_custody import fresh_credit_checkpoint_root
+
+        # Resolve the raw START outside the review-state lock; recheck the slot on write.
+        credit_root = fresh_credit_checkpoint_root(task_id, expected)
+        if not credit_root or update() is False:
+            raise ReservedReviewSlotRefused("reserved commit-review attempt is unavailable")
 
 
 def mark_review_attempt_paid(
@@ -265,6 +268,7 @@ def mark_review_attempt_paid(
     patch adds only ``paid``, never a status, roster or late-result change, so a first send after its
     author left still stamps the wave's own row. A missing row or another round refuses the send.
     """
+    from ouroboros.physical_attempt_context import check_review_stamp_control
     from ouroboros.review_owner_custody import stamp_paid_review_owner
 
     def _mutate(state: AdvisoryReviewState) -> Any:
@@ -274,6 +278,7 @@ def mark_review_attempt_paid(
             raise ReservedReviewSlotRefused("reserved review attempt is unavailable for its paid dispatch")
         if current.paid:
             return _rs().ReviewStateMutation(None, changed=False)
+        check_review_stamp_control()  # After locking and loading the exact wave; before mutating it.
         current.paid = True
         stamp_paid_review_owner(current, paid=True)
         current.updated_ts = _rs()._utc_now()

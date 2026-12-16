@@ -3426,9 +3426,9 @@ Change, the limits; where a first state is to come its copy says Start also begi
 «Models, agents and reviewers» disclosure names exactly the assignments the one atomic Finish saves, each role
 whole, including deep self-review; it opens itself only when a note under the card starts asking to check them.
 Reviewers remain editable with the same controls as Settings. A subscription-only Budget step leads with quota/reset facts and keeps
-optional API spending fields collapsed. "No API key" never claims unlimited free
-work or that paid provider credits were enabled. When a subscription serves a model, Summary says
-what an exhausted quota does: a set Fallback is tried first, then the work waits for the reset.
+optional API limits collapsed. "No API key" promises neither free work nor enabled credits.
+Budget and Summary explain Auto: included quota, then supported and permitted Codex credits
+for the same model, then Fallback if set and a reset wait. Kimi keeps its own wording.
 
 Consciousness is its own step only before a first state exists, on a new data root or after an owner Reset (owner
 decision 2026-11-20): one large switch of the wizard's two choices, its positions in Dashboard › Consciousness

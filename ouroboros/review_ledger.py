@@ -725,10 +725,7 @@ def answer_keys(parts: Iterable[str]) -> tuple:
     question alone, every other seat both change-wave questions (one it was not asked
     stays ``not_asked``)."""
     asked = tuple(parts)
-    for part in SINGLE_QUESTION_PARTS:
-        if part in asked:
-            return (part,)
-    return PARTS
+    return next(((part,) for part in SINGLE_QUESTION_PARTS if part in asked), PARTS)
 
 
 def single_question_part(rows: Iterable[Dict[str, Any]]) -> str:
@@ -964,8 +961,7 @@ def _legacy_change_answer(raw: Dict[str, Any], answered: bool, status: str) -> D
     typed_critical = [i for i in (raw.get("critical_findings") or []) if isinstance(i, dict)]
     failed = [i for i in (raw.get("parsed_items") or []) if isinstance(i, dict)
               and str(i.get("verdict") or "").upper() == "FAIL"]
-    tagged_critical = [i for i in failed if str(i.get("severity") or "").lower() == "critical"]
-    critical = len(typed_critical or tagged_critical)
+    critical = len(typed_critical) or sum(str(i.get("severity") or "").lower() == "critical" for i in failed)
     return {"status": ANSWER_RESPONDED if answered else status, "verdict": (VERDICT_FAIL if critical else VERDICT_PASS) if answered else "",
             "findings": typed_critical or failed, "critical": critical, "coverage": "n/a"}
 
@@ -974,6 +970,7 @@ def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
     """One answer onto its seat; ``_apply_execution`` always follows with what ran, its model and cost kind."""
     from ouroboros.helper_receipt import service_gap_fact  # a start's failed preparation: kept past an outcome-less end
     from ouroboros.review_records import TYPED_FAILURE_FACT_KEYS, review_failure_facts
+    from ouroboros.review_session_usage import incomplete_review_cash
 
     outcome = raw.get("outcome") or {}
     status = str(outcome.get("status") or raw.get("status") or seat["status"])
@@ -989,9 +986,7 @@ def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
             and (named := api_reply_model(usage))):
         seat.update(reported_model=named, observed_model=named)
     answers = outcome.get("answers") or (raw.get("answers") if isinstance(raw.get("answers"), dict) else {})
-    for part in answer_keys(seat["parts"]):
-        if part not in seat["parts"]:
-            continue
+    for part in seat["parts"]:
         given = answers.get(part)
         if isinstance(given, dict):
             seat["answers"][part] = {**_blank_answer(part, ANSWER_UNANSWERED), **given}
@@ -1003,7 +998,8 @@ def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
     gap = service_gap_fact(raw) or service_gap_fact(outcome) or service_gap_fact(usage.get("review_source_delivery")) or service_gap_fact(seat)
     seat.update(status=status,
                 parts_answered=[p for p in seat["parts"] if seat["answers"][p]["status"] == ANSWER_RESPONDED],
-                usd=raw.get("cost_usd"),  # reported money and operation completion are separate facts
+                usd=None if (incomplete := incomplete_review_cash(usage)) else raw.get("cost_usd"),
+                cost_kind="unknown" if incomplete else "",  # reset on every new answer
                 raw_text=str(raw.get("raw_text") or (raw.get("error") if not answered else "") or ""),
                 critical_count=sum(int(seat["answers"][p].get("critical") or 0) for p in seat["parts"]),
                 operation_state=str(raw.get("operation_state") or ("settled" if answered else status)))
@@ -1022,8 +1018,8 @@ def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
             seat["reported_cause"] = cause
     coverage = raw.get("coverage")
     if isinstance(coverage, dict):
-        seat["coverage"] = str(coverage.get("status") or coverage.get("state") or "unobserved")
-    elif coverage or answered:
+        coverage = coverage.get("status") or coverage.get("state") or "unobserved"
+    if coverage or answered:
         seat["coverage"] = str(coverage or "unobserved")
     if raw.get("capability_delta"):
         seat["capability_delta"] = list(raw["capability_delta"])
@@ -1051,11 +1047,13 @@ def _apply_execution(seat: Dict[str, Any], executions: Dict[str, Any], since_ts:
             seat["capability_delta"] = list(execution["capability_delta"])
         if effective.get("physical_dispatch_observed") is True:
             seat["physical_dispatch_observed"] = True
+        if seat.get("usd") == execution.get("cost_usd") and execution.get("cost_kind") in {"measured", "unknown"}:
+            seat["cost_kind"] = execution["cost_kind"]  # this operation's classified amount, including zero or a gap
         if _answered(seat):
             if execution.get("reported_model"):
                 seat["reported_model"] = execution["reported_model"]
             seat["observed_model"] = ledger_seat_model(seat) or UNKNOWN
-    seat.update(review_cost_facts(seat.get("usd"), route=requested["route"], model=requested["model"], observed=seat["effective"]))
+    seat.update(review_cost_facts(seat.get("usd"), route=requested["route"], model=requested["model"], observed=seat["effective"], recorded_kind=seat.get("cost_kind", "")))
 
 
 def build_rows(facts: Dict[str, Any]) -> List[Dict[str, Any]]:

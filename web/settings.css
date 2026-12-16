@@ -895,6 +895,13 @@ html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-needs-more
     margin-top: var(--space-1);
 }
 
+/* Credits after included usage: the reset section's own parts, only spaced as notes under a control. */
+.resource-credits > .resource-age,
+.resource-credits > .resource-message { margin-top: var(--space-3); }
+.resource-credits > .resource-offer { padding-top: 0; }
+.resource-credits .resource-offer > div { min-width: 0; overflow-wrap: anywhere; }
+.resource-credits a { text-decoration: underline; white-space: normal; }
+
 .resource-reset-offer + .resource-reset-offer {
     border-top: 1px solid var(--divider);
     padding-top: var(--space-3);

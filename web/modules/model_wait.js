@@ -2,6 +2,7 @@
 // application of an action; this view only preserves and presents those facts.
 import { APP_SETTINGS_ORIGIN, fetchJson, fetchTaskDetailStrict, jsonPost } from './api_client.js';
 import { claudexorStatus } from './claudexor_status_store.js';
+import { resourceSettingsRow } from './account_resources.js';
 import { startLogin } from './harness_accounts.js';
 import { createModelRolesEditor, MODEL_ACCOUNTS_KEY, modelRolesHost, parseModelSource } from './model_roles.js';
 import { API_PROVIDER_CREDENTIAL_KEYS, apiProviderLabel, MODEL_PROCESSING_PREFERENCES_KEY } from './route_editor_primitives.js';
@@ -21,6 +22,14 @@ export function connectionSettingsPath(connectionId = '') {
     const kind = at > 0 ? raw.slice(0, at) : raw;
     const name = at > 0 ? raw.slice(at + 1) : '';
     return kind ? keyPath(kind, name) : '';
+}
+
+function quotaSettings(row) {
+    if (row.reason !== 'quota' || (row.access_reason ?? row.reason) !== 'quota'
+        || row.availability_observation === 'unavailable' || row.managed === true || !row.credential_harness
+        || !parseModelSource(row.model).source.startsWith('subscription:')) return null;
+    return { path: `accounts/${encodeURIComponent(row.credential_harness)}`,
+        row: row.pinned_credential_profile_id ? resourceSettingsRow(row.pinned_credential_profile_id) : '' };
 }
 
 /** Only the provider credential fields and the connection list; no other setting reaches the picker draft. */
@@ -766,8 +775,15 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
         node.querySelector('[data-wait-retry]').addEventListener('click', () => { void submit(taskId, view, 'retry'); });
         node.querySelector('[data-wait-persist]').addEventListener('change', () => { onDomWrite(() => paint(taskId)); });
         node.querySelector('[data-wait-repeat]').addEventListener('click', () => { void submit(taskId, view, '', {}, true); });
-        node.querySelector('[data-wait-settings]').addEventListener('click', () => {
-            void openSettings(connectionSettingsPath(view.row.connection) || 'accounts');
+        node.querySelector('[data-wait-settings]').addEventListener('click', event => {
+            const row = view.row;
+            const current = () => !destroyed && node.isConnected && row === view.row
+                && (node.getClientRects?.().length ?? 1) > 0;
+            if (!current()) return;
+            const target = quotaSettings(row);
+            const apiPath = connectionSettingsPath(row.connection);
+            void openSettings(apiPath || target?.path || 'accounts', { row: apiPath ? '' : target?.row || '',
+                current, opener: event.currentTarget });
         });
         node.querySelector('[data-wait-login]').addEventListener('click', async () => {
             // The sign-in card lives on the provider's own page, so that page is the one opened.

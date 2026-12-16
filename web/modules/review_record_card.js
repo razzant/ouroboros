@@ -223,15 +223,17 @@ export function seatCostText(cost) {
     return cost?.kind === 'usd' && cost.usd !== null && Number.isFinite(usd) ? usdText(usd) : 'cost unknown';
 }
 
-/** The wave total over its priced seats, naming the seats that total cannot include. */
+/** The wave's known charges, naming seats whose full price is unknown. */
 export function waveTotalText(cost) {
     const seats = cost?.seats && typeof cost.seats === 'object' ? cost.seats : {};
     const [priced, subscription, unknown] = [count(seats.usd), count(seats.subscription), count(seats.unknown)];
     const total = Number(cost?.usd);
-    const money = priced && cost.usd !== null && Number.isFinite(total)
-        ? `${usdText(total)}${unknown ? ' for the priced seats' : ''}` : (unknown ? 'cost unknown' : '');
+    const partial = cost?.partial === true;
+    const hasSubtotal = (priced || partial) && cost.usd !== null && Number.isFinite(total);
+    const money = hasSubtotal ? `${usdText(total)}${partial ? ' in known charges' : unknown ? ' for the priced seats' : ''}`
+        : (unknown ? 'cost unknown' : '');
     const parts = [money, subscription ? `${plural(subscription, 'seat')} on a subscription` : '',
-        priced && unknown ? `${plural(unknown, 'seat')} cost unknown` : ''].filter(Boolean);
+        hasSubtotal && unknown ? `${plural(unknown, 'seat')} cost unknown` : ''].filter(Boolean);
     return parts.length ? `Wave total: ${parts.join(' · ')}` : '';
 }
 

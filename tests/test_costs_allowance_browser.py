@@ -363,7 +363,7 @@ def test_the_allowance_says_its_spend_hold_and_room_in_each_state(direct_server_
             # 1. Room left: the server's own window, the unpriced call said, no condition line; last, the model its
             # wake-ups think with (this server's Main, the slot left empty), in every state but Off.
             normal = dict(spent="$13", of="of $20", left="$7 left", share="62.0%", reached=False,
-                          note="Not counted: 1 calls without a known price")
+                          note="For 1 usage record without a complete price, only known amounts count.")
             model = "Model: mock-model (Main model)."
             each("normal", lambda page: (meter_says(page, **normal),
                                          expect(page.locator(".costs-allowance-line")).to_have_text([model])))

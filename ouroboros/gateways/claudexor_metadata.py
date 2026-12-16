@@ -15,6 +15,7 @@ import threading
 from concurrent.futures import Future, TimeoutError
 
 STORE_IDENTITY = {"X-Claudexor-Store-Identity": "1"}  # opt-in ``storeId``: handshake, run start, thread turn
+ACCOUNT_CREDITS_DETAIL = {"X-Claudexor-Account-Credits": "1"}  # response fields only; never an approval
 _lock = threading.Lock()
 _generations = {}  # descriptor path -> [generation key, handshake body, catalog future]
 

@@ -430,13 +430,13 @@ class _ProviderRoutingMixin:
 
     @staticmethod
     def claudexor_model_catalog(source: str, credential_profile_id: str | None = None, *,
-                               requested_model: str | None = None, engine: str = "") -> dict:
+                               requested_model: str | None = None, engine: str = "", for_dispatch: bool = False) -> dict:
         """Read the model route's catalog on its engine (``engine``: a remote one, "" the owned one);
         evidence interpretation stays with its caller."""
         from ouroboros.llm_claudexor import model_catalog
 
-        hint = {"requested_model": requested_model} if requested_model is not None else {}
-        return model_catalog(source, credential_profile_id, **hint, **({"engine": engine} if engine else {}))
+        return model_catalog(source, credential_profile_id, **({"requested_model": requested_model} if requested_model is not None else {}),
+                             **({"engine": engine} if engine else {}), **({"for_dispatch": True} if for_dispatch else {}))
 
     @classmethod
     def supports_response_format(cls, model: str, *, use_local: bool = False) -> bool:

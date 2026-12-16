@@ -318,11 +318,13 @@ def subscription_ui():
                 headless=True, executable_path=os.environ.get("OUROBOROS_UI_BROWSER_EXECUTABLE") or None,
                 args=json.loads(os.environ.get("OUROBOROS_UI_BROWSER_ARGS") or "[]"))
             try:
-                def new_page(**options):
+                def new_page(*, context=None, **options):
                     # A caller may ask for its own viewport or a touch context.
-                    page = browser.new_page(**{"viewport": {"width": 1360, "height": 900},
-                                               "has_touch": os.environ.get("OUROBOROS_UI_HAS_TOUCH") == "1",
-                                               **options})
+                    if context is None:
+                        context = browser.new_context(**{"viewport": {"width": 1360, "height": 900},
+                                                         "has_touch": os.environ.get("OUROBOROS_UI_HAS_TOUCH") == "1",
+                                                         **options})
+                    page = context.new_page()
                     page.route_web_socket('**/ws', lambda ws: ws.send(json.dumps({"type": "heartbeat"})))
                     page.route("**/api/**", respond)
                     # Every error of every page counts unless the test declares a page it navigates
@@ -1918,9 +1920,19 @@ def test_unfinished_fallback_and_paid_neighbour_survive_a_subscription_main(subs
     capture(page, 'unfinished-fallback-kept-under-subscription-main')
     models.nth(1).fill('gpt-reserve')
     expect(page.locator('#next-btn')).to_be_enabled()
-    walk(page, 'models', 'summary')
+    walk(page, 'models', 'budget')
+    budget = page.locator('.panel-card').filter(has=page.get_by_role('heading', name='Subscription quota', exact=True))
+    budget_note = budget.locator('.field-note')
+    expect(budget_note).to_be_visible()
+    quota_note = budget_note.inner_text().strip()
+    assert quota_note
+    budget_note.scroll_into_view_if_needed()
+    capture(page, 'unfinished-fallback-budget')
+    walk(page, 'budget', 'summary')
     expect(page.locator('[data-summary-part="choices"]')).to_contain_text('Codex · gpt-test')
-    expect(page.locator('[data-summary-part="limits"]')).to_contain_text('Tries the Fallback, then waits for the reset')
+    summary_quota = page.locator('[data-summary-part="limits"] .summary-kv').filter(
+        has=page.get_by_text('When quota runs out', exact=True)).locator('span')
+    expect(summary_quota).to_have_text(quota_note)
     roles = summary_roles(page)
     expect(roles('Light')).to_contain_text('Uses Main')
     expect(roles('Fallback')).to_contain_text('Codex · gpt-reserve')

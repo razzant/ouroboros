@@ -24,16 +24,19 @@ two-phase admission.
 
 from __future__ import annotations
 
-import contextlib
-import contextvars
 import logging
 import threading
-from typing import Any, Callable, Iterator
+from typing import Any, Callable
+
+from ouroboros.physical_attempt_context import (
+    ReviewStampControlRefused,
+    bind_api_review_paid_stamp as bind_api_review_paid_stamp,
+    bound_api_review_paid_stamp,
+    check_review_stamp_control,
+    invoke_review_paid_stamp as invoke_review_paid_stamp,
+)
 
 log = logging.getLogger(__name__)
-_BOUND_API_PAID_STAMP: contextvars.ContextVar[Any] = contextvars.ContextVar(
-    "ouroboros_review_api_paid_stamp", default=None,
-)
 
 # Identity prefixes for the configured reviewer surfaces. A surface that fans
 # rows out registers its prefix here rather than spelling one inline, so
@@ -84,42 +87,37 @@ class ReviewPaidStamp:
 
     def __call__(self) -> None:
         with self._lock:
+            check_review_stamp_control()
             if self.fired:
                 if self.fail_closed and self._failure is not None:
                     raise RuntimeError(str(self._failure)) from self._failure
                 return
             try:
                 self._write()
-            except Exception as exc:
-                self._failure = exc
-                raise
-            finally:
+            except ReviewStampControlRefused:
+                raise  # No paid write; this seat's expired authority does not govern the others.
+            except BaseException as exc:
                 self.fired = True
+                if isinstance(exc, Exception):
+                    self._failure = exc
+                raise
+            self.fired = True
 
 
-def invoke_review_paid_stamp(stamp: Any) -> None:
-    """Invoke one captured write-ahead stamp; a strict (fail-closed) stamp propagates."""
-    if not callable(stamp):
-        return
-    try:
-        stamp()
-    except Exception:
-        if bool(getattr(stamp, "fail_closed", False)):
-            raise
-        log.debug("review paid dispatch stamp failed (fail-open)", exc_info=True)
-
-
-def invoke_late_review_paid_stamp(stamp: Any) -> bool:
+def invoke_late_review_paid_stamp(stamp: Any, *, error: BaseException | None = None) -> bool:
     """Stamp a send that already failed after dispatch; True when a strict stamp failed.
 
     Only a transport that crossed the boundary without usage accounting's canonical
-    marker (a compatibility or test adapter) reaches this; the canonical lane stamps
-    before its claim. That send happened, so its own exception, with its capture and
+    marker (a compatibility or test adapter) reaches this. A transport that owns its
+    creating handoff stamps at that boundary, not on a ledger claim whose release
+    may have failed. For the fallback, the send's own exception, with its capture and
     attempt ids, stays the failure the caller raises for the retry rail, the native
     cache and the failed-send observer (#1652). A strict stamp's failure is logged
     here, never raised. The stamp keeps the failure for the canonical pre-send
     marker; this fallback neither grants dispatch nor changes the retry policy.
     """
+    if getattr(error, "review_stamp_at_handoff", False):
+        return False
     try:
         invoke_review_paid_stamp(stamp)
     except Exception:
@@ -127,16 +125,6 @@ def invoke_late_review_paid_stamp(stamp: Any) -> bool:
                     exc_info=True)
         return True
     return False
-
-
-@contextlib.contextmanager
-def bind_api_review_paid_stamp(stamp: Any) -> Iterator[None]:
-    """Bind one API review stamp until a canonical physical dispatch occurs."""
-    token = _BOUND_API_PAID_STAMP.set(stamp)
-    try:
-        yield
-    finally:
-        _BOUND_API_PAID_STAMP.reset(token)
 
 
 def invoke_bound_api_review_paid_stamp(
@@ -150,7 +138,7 @@ def invoke_bound_api_review_paid_stamp(
     ``None`` retains the historical unconditional helper behavior for direct
     callers.
     """
-    stamp = _BOUND_API_PAID_STAMP.get()
+    stamp = bound_api_review_paid_stamp()
     if fail_closed is not None and bool(getattr(stamp, "fail_closed", False)) != fail_closed:
         return
     invoke_review_paid_stamp(stamp)
