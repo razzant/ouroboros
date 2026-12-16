@@ -29,7 +29,7 @@ jobs:
       - name: Verify keyless startup and settings projection on Linux
         run: |
           git rev-parse HEAD
-          git diff --exit-code 44dfaaa0666ccd7bd610331c710fbb6987558c17 HEAD -- tests ouroboros supervisor web
+          git diff --exit-code 20d808288b4945e08c7c66fe6c5fda19dd079c04 HEAD -- tests ouroboros supervisor web
           python -I -S scripts/safe_test.py --timeout 940 -- env OUROBOROS_E2E_DEEP=mock python -m pytest -p no:cacheprovider -o addopts="" -q --tb=short \
             tests/system_e2e/test_system_scenarios.py::test_s3_poisoned_parent_credentials_never_reach_the_server_tree \
             tests/system_e2e/test_system_scenarios.py::test_f21_projected_provider_family_credentials_default_empty
@@ -41,6 +41,8 @@ jobs:
           OUROBOROS_RUN_UI_SMOKE: "1"
         run: |
           xvfb-run -a python -I -S scripts/safe_test.py --timeout 1580 -- python -m pytest -p no:cacheprovider -o addopts="" -m ui_browser -v --tb=short --timeout=240 \
+            tests/test_ui_document_reader_browser.py::test_project_room_reader_survives_reload_and_closes_with_its_room \
+            tests/test_card_model_browser.py::test_a_receipt_arriving_with_the_sheet_open_moves_nothing_and_a_long_ordinary_name_yields \
             tests/test_settings_fallback_draft_browser.py \
             tests/test_processing_preferences_browser.py \
             tests/test_account_catalog_browser.py \
@@ -50,3 +52,14 @@ jobs:
             tests/test_onboarding_connections_browser.py::test_first_run_named_servers_keep_routes_and_credentials_in_settings \
             tests/test_model_sheet_browser.py::test_settings_pinned_ultrafast_conflict_rereads_the_catalog_without_resubmitting \
             tests/test_settings_skill_keys_browser.py::test_skill_keys_save_locally_without_echo_or_changing_running_work
+
+      - name: Repeat both opening measurements in fresh processes
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+          OUROBOROS_RUN_UI_SMOKE: "1"
+        run: |
+          for pass in 2 3; do
+            echo "Independent opening check $pass"
+            xvfb-run -a python -I -S scripts/safe_test.py --timeout 480 -- python -m pytest -p no:cacheprovider -o addopts="" -m ui_browser -v --tb=short --timeout=210 tests/test_ui_document_reader_browser.py::test_project_room_reader_survives_reload_and_closes_with_its_room tests/test_card_model_browser.py::test_a_receipt_arriving_with_the_sheet_open_moves_nothing_and_a_long_ordinary_name_yields
+          done
