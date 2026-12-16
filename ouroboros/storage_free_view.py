@@ -75,7 +75,8 @@ class StorageFreeEntry(TypedDict):
 # A typed reason and how many items it holds, for what a pool leaves out and what a run kept.
 class StorageFreeKept(TypedDict):
     reason: str  # results_pending | in_use | busy | unreadable_record | capture_unproven | unproven_excluded_inputs
-    # | owner_keep | changed | retained_evidence | undeclared_environment | advanced_group | payload_offer | restart | other
+    # | owner_keep | changed | checkout_ownership_unproven | checkout_git_locked | retained_evidence | undeclared_environment
+    # | advanced_group | payload_offer | restart | other
     # ``results_pending`` also carries raw_evidence_uncustodied and artifact_source_missing;
     # their exact causes remain in each outcome's ``cause`` field.
     count: int

@@ -2310,12 +2310,12 @@ def _seat(root: Path, task_id: str, operation: str, *, area: bool = False, marke
     return home
 
 
-def _legacy_review_checkouts(subject: Path, entries):
+def _legacy_review_checkouts(subject: Path, entries, *, leaf="repo"):
     """Before checkout.json each review copy was still a registered, detached Git worktree."""
     _init_repo(subject)
     for entry in entries:
         entry.mkdir(parents=True)
-        world_git(subject, "worktree", "add", "--detach", str(entry / "repo"), "HEAD")
+        world_git(subject, "worktree", "add", "--detach", str(entry / leaf), "HEAD")
 
 
 def _leftovers(root: Path, wtroot: Path):
@@ -2520,20 +2520,134 @@ def test_the_checkout_run_reads_the_review_state_once_and_unknown_custody_keeps_
     assert listed.count(b"detached") == (0 if state == "readable" else len(entries))
 
 
-def test_free_leaves_unlinked_files_at_a_previewed_review_checkout(tmp_path):
-    root = tmp_path / "data"
+@pytest.mark.parametrize("leaf, source_kind", [("repo", "workspace"), ("repo.noindex", "git_tree"),
+                                               ("repo.noindex", "directory")])
+def test_free_preview_requires_review_checkout_ownership(tmp_path, monkeypatch, leaf, source_kind):
+    from ouroboros import worktree_removal
+    from ouroboros.tools import review_checkout
+
+    root, subject = tmp_path / "data", tmp_path / "review-subject"
+    base = root / "state" / "review_checkouts"
+    ready, stale, broken, lent, locked = (base / name for name in ("ready", "stale", "broken", "lent", "locked"))
+    _legacy_review_checkouts(subject, (ready, stale, broken, lent, locked), leaf=leaf)
+    world_git(subject, "worktree", "lock", "--reason", "retained by Git", str(locked / leaf))
+    if leaf == "repo":  # the existing initializing exception for a finished markerless legacy copy
+        world_git(subject, "worktree", "lock", "--reason", "initializing", str(ready / leaf))
+    worktree_removal.worktree_admin_path(stale / leaf).rename(tmp_path / "detached-admin")
+    (worktree_removal.worktree_admin_path(broken / leaf) / "gitdir").unlink()
+
+    record = _seat(root, "seat-live", "op-live", area=True) / "checking.json"
+    marker = json.loads(record.read_text(encoding="utf-8"))
+    marker["source"] = {"kind": source_kind, "root": str(lent / leaf)}
+    record.write_text(json.dumps(marker), encoding="utf-8")
+
+    plain = base / "plain" / leaf / "private.txt"
+    plain.parent.mkdir(parents=True)
+    plain.write_bytes(b"ordinary file")
+    top = base / "ordinary-token" / "private.txt"
+    top.parent.mkdir()
+    top.write_bytes(b"ordinary token content")
+    empty = base / "empty"
+    empty.mkdir()
+    owner = _owner({"seat-live": True}, offered=("review_checkouts",))
+    spawned = _fake_sizer(monkeypatch)
+
+    def no_git_or_walk(*_args, **_kwargs):
+        pytest.fail("the preview reads only addressed review-checkout metadata")
+
+    with monkeypatch.context() as reads:
+        reads.setattr(worktree_removal, "_registry_entries", no_git_or_walk)
+        reads.setattr(review_checkout, "_git_run", no_git_or_walk)
+        reads.setattr(review_checkout, "_git_bytes", no_git_or_walk)
+        view = _preview(owner, root, tmp_path)
+
+    assert view["state"] == "ready"
+    group = _group(view, "review_checkouts")
+    assert group["count"] == 2
+    assert {item["id"] for item in group["items"]} == {"checkout:ready", "checkout:empty"}
+    [sizer] = spawned
+    measured = [Path(json.loads(line)).resolve() for line in sizer._paths.decode("ascii").splitlines()]
+    assert sorted(measured) == sorted([ready.resolve(), empty.resolve()])
+    sizes = {item["id"]: item["bytes"] for item in group["items"]}
+    assert sizes["checkout:ready"] > 0 and sizes["checkout:empty"] == 0
+    assert (group["bytes"], group["bytes_complete"]) == (sizes["checkout:ready"], True)
+    # Excluded from ordinary removal includes copies available through their saved group.
+    rows = owner.items(root, view["plan"], "excluded", 0, 20, None)["items"]
+    saved = ("saved_group", "advanced_group", None)
+    unproven = ("none", "checkout_ownership_unproven", "checkout_ownership_unproven")
+    assert len(rows) == 8
+    assert {item["id"]: (item["availability"], item["reason"], item.get("cause")) for item in rows} == {
+        "checkout:ready": saved, "checkout:empty": saved, "checkout:lent": ("none", "in_use", "seat_checking"),
+        "checkout:locked": ("none", "checkout_git_locked", "checkout_git_locked"),
+        "checkout:stale": unproven, "checkout:broken": unproven,
+        "checkout:plain": unproven, "checkout:ordinary-token": unproven,
+    }
+    run = _run(owner, root, tmp_path, groups=("review_checkouts",))["run"]
+    assert (run["removed"], run["failed"], run["kept"]) == (2, 0, [])
+    assert not ready.exists() and not empty.exists()
+    assert all((entry / leaf / ".git").is_file() for entry in (stale, broken, lent, locked))
+    assert plain.read_bytes() == b"ordinary file" and top.read_bytes() == b"ordinary token content"
+
+
+@pytest.mark.parametrize("fault", ["missing_root", "unreadable"])
+@pytest.mark.parametrize("when, area_leaf", [("preview", "area.noindex"), ("run", "area")])
+def test_free_holds_a_review_checkout_when_an_occupied_seat_loses_its_source(tmp_path, monkeypatch, fault, when, area_leaf):
+    root, subject = tmp_path / "data", tmp_path / "review-subject"
     entry = root / "state" / "review_checkouts" / "orphan"
-    _legacy_review_checkouts(tmp_path / "review-subject", [entry])
+    _legacy_review_checkouts(subject, [entry])
+    home = _seat(root, "seat-live", "op-live", marker=False)
+    record = home / "checking.json"
+    owner = _owner({"seat-live": True}, offered=("review_checkouts",))
+    # The same home is unreadable but has no checking area yet; it does not block a normal legacy offer.
+    first = _preview(owner, root, tmp_path, measure=False)
+    assert _group(first, "review_checkouts")["count"] == 1
+    (home / area_leaf).mkdir()
+    source = {"kind": "workspace", **({"root": str(entry / "repo")} if fault == "unreadable" else {})}
+    record.write_text(json.dumps({"schema": 1, "task_id": "seat-live", "source": source}), encoding="utf-8")
+    if fault == "unreadable":
+        read_text = Path.read_text
+
+        def fail_read(path, *args, **kwargs):
+            if path == record:
+                raise OSError("seat custody read failed")
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", fail_read)
+    if when == "preview":
+        view = _preview(_owner({"seat-live": True}, offered=("review_checkouts",)), root, tmp_path, measure=False)
+        group = _group(view, "review_checkouts")
+        assert (group["count"], group["unreadable"], group["items"]) == (0, 1, [])
+    else:
+        run = _run(owner, root, tmp_path, groups=("review_checkouts",))["run"]
+        assert (run["removed"], run["failed"]) == (0, 0)
+        assert run["kept"] == [{"reason": "unreadable_record", "count": 1,
+                                "causes": [{"cause": "review_state_unreadable", "count": 1}]}]
+    assert (entry / "repo" / ".git").is_file() and (home / area_leaf).is_dir()
+    assert b"detached" in world_git(subject, "worktree", "list", "--porcelain").splitlines()
+
+
+@pytest.mark.parametrize("change", ["unlinked_files", "git_lock"])
+def test_free_rechecks_a_previewed_review_checkout(tmp_path, change):
+    root = tmp_path / "data"
+    subject = tmp_path / "review-subject"
+    entry = root / "state" / "review_checkouts" / "orphan"
+    _legacy_review_checkouts(subject, [entry])
     owner = _owner({}, offered=("review_checkouts",))
     assert _group(_preview(owner, root, tmp_path, measure=False), "review_checkouts")["count"] == 1
     checkout = entry / "repo"
-    checkout.rename(tmp_path / "displaced")
-    checkout.mkdir()
-    other = checkout / "f.txt"
-    other.write_bytes(b"unrelated")
+    if change == "git_lock":
+        world_git(subject, "worktree", "lock", str(checkout))
+        reason, kept_file = "checkout_git_locked", checkout / ".git"
+    else:
+        checkout.rename(tmp_path / "displaced")
+        checkout.mkdir()
+        reason, kept_file = "checkout_ownership_unproven", checkout / "f.txt"
+        kept_file.write_bytes(b"unrelated")
+    before = kept_file.read_bytes()
     run = _run(owner, root, tmp_path, groups=("review_checkouts",))["run"]
-    assert (run["removed"], run["failed"]) == (0, 1)
-    assert other.read_bytes() == b"unrelated"
+    assert (run["removed"], run["failed"]) == (0, 0)
+    assert run["kept"] == [{"reason": reason, "count": 1}]
+    assert kept_file.read_bytes() == before
 
 
 def test_lost_checkout_unregister_uses_the_free_owner_after_files_are_gone(tmp_path, monkeypatch):

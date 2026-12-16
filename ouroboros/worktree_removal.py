@@ -158,6 +158,20 @@ def worktree_gitdir(path: Path, *, work: bool = False) -> Path:
     return path / name
 
 
+def addressed_worktree_lock(admin: Path) -> Optional[str]:
+    """Read the lock of an already bound admin entry: no file means unlocked, empty content means no reason."""
+    from ouroboros import work_domain
+
+    path = admin / "locked"
+    work = work_domain.is_work(admin)
+    if work != work_domain.is_work(path) or work and not work_domain.identity(path):
+        raise ValueError("Git worktree lock is outside its domain")
+    try:
+        return _worktree_field(path, work=work).strip(" \t\r\n\v\f") or None
+    except FileNotFoundError:
+        return ""
+
+
 def worktree_admin_path(worktree: Path, *, work: bool = False) -> Path:
     """Compare a forward pointer by its registry's address without ever following its final admin entry."""
     from ouroboros import work_domain
@@ -167,6 +181,24 @@ def worktree_admin_path(worktree: Path, *, work: bool = False) -> Path:
     if not admin.name or admin.name == ".." or bool(spelling) != work:
         raise ValueError(f"Git worktree admin directory is outside its registry: {worktree}")
     return (Path(spelling) if work else admin.parent.resolve(strict=False)) / admin.name
+
+
+def worktree_linked_common(worktree: Path) -> Path:
+    """Read the addressed worktree's common-directory pointer, without asking Git."""
+    from ouroboros import work_domain
+
+    work = work_domain.is_work(worktree)
+    if work and not work_domain.identity(worktree):
+        raise ValueError(f"Git in the work domain names this registration at another address: {worktree}")
+    admin = worktree_admin_path(worktree, work=work)
+    field = admin / "commondir"
+    if (work != work_domain.is_work(field) or work and not work_domain.identity(field) or
+            not stat.S_ISDIR(work_domain.lstat(admin).st_mode)):
+        raise ValueError(f"Git worktree admin directory is not readable in its domain: {worktree}")
+    name = _worktree_field(field, work=work)
+    if not name or work != work_domain.is_work(admin / name):
+        raise ValueError(f"Git worktree common directory is outside its domain: {worktree}")
+    return work_domain.settle(admin / name, identical=True)
 
 
 def directory_identity(path: Path) -> list:
@@ -201,12 +233,15 @@ def _registry_entries(registry: Path, work: bool) -> List[Tuple[Path, str]]:
         return []
 
 
-def worktree_registration_identity(common: Path, worktree: Path) -> list:
+def worktree_registration_identity(common: Path, worktree: Path, *, linked_only: bool = False,
+                                   recorded_admin: Optional[Path] = None) -> list:
     """Bind a signed-off preparation to its exact admin entry, even before Git writes the forward link or after Git
     removed the entry a stale one names. An entry Git itself never lists (a file such as ``.DS_Store``, a folder
     without a readable ``gitdir``) is skipped; a link there, or a ``gitdir`` that is a link, a special file or too long
     to read, is evidence this cannot read and raises. A work-domain repository is read through the confined descent
-    and compared by spelling, which needs the container to spell both as the service does (else it raises)."""
+    and compared by spelling, which needs the container to spell both as the service does (else it raises).
+    With ``linked_only`` only the addressed forward and back links count. ``recorded_admin`` reads only that entry
+    and accepts a matching backlink without a forward link. Neither addressed mode lists the registry."""
     from ouroboros import work_domain
 
     work = bool(work_domain.work_spelling(common))
@@ -219,7 +254,8 @@ def worktree_registration_identity(common: Path, worktree: Path) -> list:
 
     def backlink(admin: Path) -> Optional[Path]:  # None: no gitdir Git can read, so Git lists this entry nowhere
         link = admin / "gitdir"
-        if admin.parent != registry or (work != work_domain.is_work(link)) or (work and not work_domain.identity(link)):
+        if (admin.parent != registry or admin.name == ".." or work != work_domain.is_work(link) or
+                work and not work_domain.identity(link)):
             raise ValueError(f"Git worktree admin directory is outside its registry: {worktree}")
         try:
             if not stat.S_ISDIR(work_domain.lstat(admin).st_mode):
@@ -235,12 +271,16 @@ def worktree_registration_identity(common: Path, worktree: Path) -> list:
         raise ValueError(f"Git worktree registry is outside its domain: {worktree}")
     spelling = work_domain.work_spelling(worktree)
     expected = Path(posixpath.join(spelling, ".git")) if spelling else worktree.resolve(strict=False) / ".git"
+    if recorded_admin is not None:
+        return directory_identity(recorded_admin) if backlink(recorded_admin) == expected else []
     try:
         admin = worktree_admin_path(worktree, work=work)
         target = backlink(admin)
     except FileNotFoundError:  # no forward link yet
         admin, target = None, None
     if target is None:
+        if linked_only:
+            return []
         matches = []
         for entry, kind in _registry_entries(registry, work):
             if kind == "link":
