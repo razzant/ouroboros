@@ -666,5 +666,6 @@ def test_an_end_during_an_admitted_first_fit_never_opens_the_engine(host_world, 
         assert (words, usage) == call_ending('finished', 'ok', opened=False)
         assert state['detail'] == 'Call ended before it started.' and not state.get('action')
     else:
-        assert opens == [False] and host._session_opened
+        assert opens == [False] and not host._session_opened  # transport opened, but End prevented adoption
+        assert 'session_open_at' in host.timing
         assert (words, usage) == call_ending('finished', 'ok', opened=True)

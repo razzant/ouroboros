@@ -7,6 +7,7 @@ import contextvars
 _WAIT_BUDGET = contextvars.ContextVar("current_store_wait_budget", default=None)
 _ADMISSION_NO_WAIT = contextvars.ContextVar("current_store_admission_no_wait", default=False)
 _PUBLISHED_ONLY = contextvars.ContextVar("current_store_published_only", default=False)
+_PUBLISHED_USAGE_ONLY = contextvars.ContextVar("published_usage_only", default=False)
 
 
 @contextlib.contextmanager
@@ -59,3 +60,17 @@ def published_transactions():
         yield
     finally:
         _PUBLISHED_ONLY.reset(token)
+
+
+def published_usage_reads():
+    return _PUBLISHED_USAGE_ONLY.get()
+
+
+@contextlib.contextmanager
+def inspect_published_usage():
+    """A caller admitting an effect must read already published money, including nested binding reads."""
+    token = _PUBLISHED_USAGE_ONLY.set(True)
+    try:
+        yield
+    finally:
+        _PUBLISHED_USAGE_ONLY.reset(token)

@@ -148,11 +148,18 @@ def test_usage_read_contention_rechecks_controls_and_money_before_an_effect(host
     assert not any(probes)
 
 
-@pytest.mark.parametrize("reason,rollback", [("unknown", True), ("contention", False), ("contention", None)])
-def test_uncertain_usage_read_is_not_retried(host_world, monkeypatch, reason, rollback):
+@pytest.mark.parametrize("reason,rollback,retry", [
+    ("contention", True, True), ("permission", True, False), ("kernel_refused", True, False),
+    ("unknown", True, False), ("contention", False, False), ("contention", None, False),
+])
+def test_usage_read_retries_only_classified_contention_with_proven_rollback(host_world, monkeypatch, reason, rollback, retry):
+    import errno
+
     from ouroboros import live_usage, usage_accounting
 
-    error = usage_accounting.UsageLockUnavailable("unavailable ledger", reason=reason)
+    # The Windows name tier can classify a probe during unlink as contention with EACCES. A denied
+    # directory or refused kernel lock can report the same errno without that classification.
+    error = usage_accounting.UsageLockUnavailable("unavailable ledger", reason=reason, error_number=errno.EACCES)
     if rollback is not None:
         error.rollback_confirmed = rollback
     attempts = []
@@ -163,6 +170,10 @@ def test_uncertain_usage_read_is_not_retried(host_world, monkeypatch, reason, ro
             raise error
 
     monkeypatch.setattr(live_usage, "check_live_budget", unavailable)
-    with pytest.raises(usage_accounting.UsageLockUnavailable) as seen:
+    if retry:
         asyncio.run(host_world.host.check())
-    assert seen.value is error and len(attempts) == 1
+        assert len(attempts) == 2
+    else:
+        with pytest.raises(usage_accounting.UsageLockUnavailable) as seen:
+            asyncio.run(host_world.host.check())
+        assert seen.value is error and len(attempts) == 1
