@@ -190,9 +190,6 @@ class Service(Notices, Authority):
         session_id = str(session_id or "").strip()
         if program not in c.PROGRAMS or not session_id:
             return {"status": c.FAILED, "error": "give (program, session_id) or correlation_id"}
-        if earlier is not None and program == "cursor":
-            return {"status": c.FAILED, "error": "Cursor keeps only a chat's latest turn here: there is nothing "
-                                                 "before it to read"}
         if record and not self._same_room(ctx, record):
             # A letter is read in the room that sent it (its work, or that room's later reader); elsewhere only its
             # state, never its answer or the chat's turns by way of the letter's reference.

@@ -19,8 +19,12 @@ review holds none since Blocking left the product (#3418).
 """
 from __future__ import annotations
 
+import json
+import logging
 import re
-from typing import Any, Dict
+from typing import Any, Dict, List
+
+log = logging.getLogger(__name__)
 
 FACTS_NOTED_CONTROL = "delivery_facts_noted"
 FACTS_NOTED_LINE = "Your next answer is delivered as written, so make it the whole answer."
@@ -398,14 +402,39 @@ def _bounded_ask_block(label: str, text: str, page: int, task_id: str, *, source
     return f"{label} ({len(text):,} chars; exceeds one page — read {reader})."
 
 
+def _work_words_lines(ctx: Any, page: int) -> list[str]:
+    """My human's words for this work as its tree holds them (its opening, later words, its cards' answers, what it
+    inherited). The rows in force for it that are not its ask (its room's, those marks point at, those held as
+    context) are named by the reader of the whole document, its count and size. Store gaps stay visible. Own words
+    longer than a page show their first page and go on in that document: where they lead it, else from its start."""
+    from ouroboros.owner_words import _ctx_metadata, _tree_words, render_owner_words, work_words
+    from ouroboros.tool_capabilities import result_window
+
+    root = str(_ctx_metadata(ctx).get("root_task_id") or getattr(ctx, "task_id", "") or "")
+    rows, absent, gaps = work_words(ctx)
+    # Same arguments as work_words_text, so memory_read(owner_words=true, start=N) indexes this exact string.
+    words = render_owner_words(rows, absent, audience="reviewer", root_task_id=root, gaps=gaps)
+    if not rows:
+        return [words] if words else []
+    own = render_owner_words(_tree_words(ctx, read=True)[0], audience="reviewer", root_task_id=root)
+    shown = own if len(own) <= page else result_window(
+        "My human's words for this work", own, 0, page,
+        lambda n: f"memory_read(owner_words=true, start={n if words.startswith(own[:n]) else 0})")
+    if own == words:
+        return [shown]
+    return [*([shown] if shown else []),
+            "All rows in force for this work, with those that are not its ask (its room's, those marks point at, those "
+            f"held as context): memory_read(owner_words=true), {len(rows)} row(s), {len(words):,} chars.", *gaps]
+
+
 def ask_as_given_with_digest(ctx: Any, *, prev_ask_sha256: str = "") -> tuple[list[str], str]:
     """Re-read the ask beside the finish-door facts (owner 10.12, 3A) for every focus kind, returning
     ``(lines, digest)``. Deduplicates within one turn only when the ask digest is unchanged, so later
     same-turn steering always reaches the finish door."""
     import hashlib
-    from ouroboros.owner_words import render_schedule_text, schedule_items, work_words_text
+    from ouroboros.owner_words import render_schedule_text, schedule_items
     from ouroboros.task_results import resolve_ctx_lineage
-    from ouroboros.tool_capabilities import DEFAULT_TOOL_RESULT_LIMIT, result_window
+    from ouroboros.tool_capabilities import DEFAULT_TOOL_RESULT_LIMIT
 
     page = DEFAULT_TOOL_RESULT_LIMIT
     task_id = str(getattr(ctx, "task_id", "") or "")
@@ -451,11 +480,7 @@ def ask_as_given_with_digest(ctx: Any, *, prev_ask_sha256: str = "") -> tuple[li
     except Exception as exc:
         lines.append(f"Schedule text could not be re-read here ({type(exc).__name__}).")
     try:
-        # Use the default ("reviewer") rendering so page 1 and memory_read(owner_words=true, start=N) index one exact string.
-        words = work_words_text(ctx)
-        if words:
-            lines.append(words if len(words) <= page else result_window(
-                "My human's words for this work", words, 0, page, lambda n: f"memory_read(owner_words=true, start={n})"))
+        lines += _work_words_lines(ctx, page)
     except Exception as exc:
         lines.append(f"My human's words could not be re-read here ({type(exc).__name__}); they remain in the conversation.")
     digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
@@ -464,8 +489,28 @@ def ask_as_given_with_digest(ctx: Any, *, prev_ask_sha256: str = "") -> tuple[li
     return lines, digest
 
 
-def ask_as_given_lines(ctx: Any, *, already_shown: bool = False, prev_ask_sha256: str = "") -> list[str]:
-    """Return finish-door ask lines (compatibility wrapper around ``ask_as_given_with_digest``)."""
-    if already_shown and not prev_ask_sha256:
-        return ["The ask as given stands in the earlier pre-delivery notice above."]
-    return ask_as_given_with_digest(ctx, prev_ask_sha256=prev_ask_sha256)[0]
+def started_roots_lines(ctx: Any, task_id: str) -> List[str]:
+    """The independent works the published queue lists as started by this task, as one line: a scheduled work by its
+    recorded origin (``origin_task_id``, none for a schedule no task made; a later edit changes only its text's
+    author), any other by its drafted objective's author (``objective_author``). Children are named by their own line;
+    an unreadable queue: none."""
+    from ouroboros.queue_observation import load_queue_document
+    from ouroboros.task_reads import queue_task_rows
+    from ouroboros.tool_access import canonical_data_root
+
+    try:
+        listed: Dict[str, str] = {}
+        for root_id, (status, task) in queue_task_rows(load_queue_document(canonical_data_root(ctx))):
+            meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+            author = meta.get("objective_author") if isinstance(meta.get("objective_author"), dict) else {}
+            starter = meta.get("origin_task_id") or (
+                author.get("task_id") if author.get("kind") == "task" and not meta.get("schedule_id") else "")
+            if (root_id and root_id != task_id and root_id not in listed and not task.get("parent_task_id")
+                    and str(starter or "") == task_id):
+                title = str(task.get("title") or task.get("suggested_name") or "").strip() or "(untitled)"
+                listed[root_id] = f"{root_id} {json.dumps(title, ensure_ascii=False)} ({status})"
+    except Exception:
+        log.debug("pre-delivery notice: the queue is unreadable for started works", exc_info=True)
+        return []
+    return [f"Works this task started that the queue still lists: {'; '.join(listed.values())}; what they send to this "
+            "task after it ends does not reach it."] if listed else []
