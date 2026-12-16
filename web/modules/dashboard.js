@@ -438,7 +438,11 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
             header.querySelector('.section-lead-page').appendChild(node);
             paint();
         },
-        pressedAgain: () => { level = false; paint(); },
+        pressedAgain() {
+            if (level) places?.take();  // the same-page sidebar press can hide the pane before its scroll's frame
+            level = false;
+            paint();
+        },
         capture() {
             const tab = state.dashboardActiveSubtab, opened = level;
             const label = DASHBOARD_TABS.find((item) => item.value === tab)?.label;

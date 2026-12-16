@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { cardRowView, createRoomWork, hangUnderCapsules, latestRepresentedRoot, rowDetailLines, workCard } from '../modules/room_work.js';
+import { cardRowView, createRoomWork as mountRoomWork, hangUnderCapsules, latestRepresentedRoot, rowDetailLines, workCard } from '../modules/room_work.js';
 import { createTimelineAnchors } from '../modules/chat_render_batch.js';
+import { createHistoryReveal, protectedHistoryRows } from '../modules/chat_history_reveal.js';
+import { createChatHistoryPager } from '../modules/chat_history.js';
+import { createReviewHydrator, createReviewPresentationController, planReviewGroupFromTaskDetail, reviewGroupFromHistoryRow } from '../modules/review_presentation.js';
+import { reconcileDelegatedItems } from '../modules/delegated_activity.js';
+import { buildTimelineItemHtml } from '../modules/chat_activity.js';
 import { markView } from '../modules/status_mark.js';
 import { desiredLiveCardPhase } from '../modules/task_phase_chip.js';
 import { emptyWorkState, reconcileWorkState, roomStatusView } from '../modules/work_status.js';
@@ -13,6 +18,13 @@ import { applyPayload, currentPayload, setMissTransport } from '../modules/i18n.
 import { createTaskEpisodes, namedFacts } from '../modules/task_episodes.js';
 import { SERVER_CASES, projection, room, work } from './work_fixture.js';
 const work_ = work;  // a test-local name where `work` is a mounted list
+
+function createRoomWork({ historyPager, surfaceRow, ...props }) {
+    return mountRoomWork({ ...props, historyReveal: props.historyReveal || (historyPager && createHistoryReveal({
+        pager: historyPager, feed: props.messagesDiv, reading: props.reading, records: props.liveCardRecords || new Map(),
+        present: () => props.page.isConnected && !props.page.hidden, surface: surfaceRow,
+    })) });
+}
 
 // The instance's work state for one room, from the works a test states (the server's shapes).
 // The current complete, supervisor-ready read over an open socket: the only one that proves a room has no work.
@@ -1691,6 +1703,412 @@ test('Back reads the page it left again, stays after a failed read and takes a f
     } finally { work?.destroy(); restoreDom(prior); }
 });
 
+for (const source of ['offline bubble', 'predecessor speech', 'changed predecessor speech', 'standalone helper speech', 'predecessor full output',
+    'split Skill review', 'partly evicted Skill review', 'retired Skill attempt', 'pending Plan details',
+    'superseded Plan details']) test(`Back restores ${source} after history replaces its chain`, async () => {
+    const { prior, mount } = installDom();
+    const make = (cls, parent, tag = 'div') => {
+        const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+    };
+    const page = make('page', mount), header = make('chat-page-header', page);
+    const title = make('app-page-title-row', make('app-page-title-block', header));
+    const badge = make('status-badge thinking', make('app-page-actions ui-chrome-group', header));
+    const feed = make('chat-messages', page), records = new Map(), reads = [];
+    feed.clientHeight = feed.offsetHeight = 300; feed.scrollTop = 200;
+    Object.defineProperty(feed, 'scrollHeight', { get: () => 5000, set: () => {} });
+    feed.getBoundingClientRect = () => ({ top: 0, bottom: 300, width: 600, height: 300 });
+    const drawn = el => !el || el === feed || (!el.hidden && (el.parentElement?.tagName !== 'DETAILS' || el.parentElement.open)
+        && !(el.dataset.liveTimeline !== undefined && el.parentElement.dataset.expanded === '0')
+        && drawn(el.parentElement));
+    const matches = (el, selector) => selector.split(',').map(s => s.trim()).some(s => {
+        const key = /^\[data-([a-z-]+)\]$/.exec(s)?.[1]?.replace(/-([a-z])/g, (_, x) => x.toUpperCase());
+        return s === '[hidden]' ? el.hidden : key ? Object.hasOwn(el.dataset, key) : el.matches(s);
+    });
+    const box = (el, at, size, scrollParent) => {
+        el.closest = selector => { for (let p = el; p && p !== feed; p = p.parentElement) if (matches(p, selector)) return p; return null; };
+        const query = el.querySelectorAll.bind(el);
+        el.querySelectorAll = selector => selector.includes(',') ? query('*').filter(node => matches(node, selector)) : query(selector);
+        el.getBoundingClientRect = () => {
+            const top = at - feed.scrollTop - (scrollParent?.scrollTop || 0), height = drawn(el) ? size : 0;
+            return { top, bottom: top + height, width: 600, height };
+        };
+        return el;
+    };
+    const first = { history_id: 'chat:5' }, earlier = { history_id: 'chat:1' }, middle = { history_id: 'chat:3' };
+    const retired = source === 'retired Skill attempt', split = retired || source === 'partly evicted Skill review';
+    const plan = source.endsWith('Plan details'), cancelled = source === 'superseded Plan details';
+    const batch = (rows, cursor, next = null) => ({ messages: rows, page_cursor: cursor,
+        has_more: Boolean(next), next_cursor: next });
+    const seed = batch([{ history_id: 'chat:7' }], 'recent-separate', 'before-newest');
+    const p0 = batch([first], 'newest', 'before'), p1 = batch([split ? middle : earlier], 'older', split ? 'before-again' : null);
+    const p2 = batch([earlier], 'oldest');
+    const groupId = plan ? 'plan:visual' : 'task:visual:alpha', offline = source === 'offline bubble', speech = source.includes('speech');
+    const full = source === 'predecessor full output', notes = speech || full;
+    const changed = source === 'changed predecessor speech';
+    const standalone = source === 'standalone helper speech';
+    let shownFromMap = 0, openedDirectly = 0;
+    let passage, mounted, firstPaint = true, hydrates = 0, byPage = [], current = true, resolveDetail;
+    const revision = 'a'.repeat(64), fingerprint = 'b'.repeat(64);
+    const fullWords = 'Exact fetched output beyond the preview';
+    const detail = { task_id: 'visual', plan_review_state: { current_attempt: { fingerprint, status: 'closed' },
+        waves: [{ request_fingerprint: fingerprint, cycle_index: 1, aggregate: 'GREEN', closed: true }] } };
+    const hydrator = createReviewHydrator({
+        fetchDetail() {
+            hydrates += 1;
+            return firstPaint ? detail : new Promise(resolve => { resolveDetail = resolve; });
+        },
+        applyDetail(_id, result) { return Boolean(mounted?.reviewController.update(planReviewGroupFromTaskDetail(result))); },
+    });
+    function drawNotes(record) {
+        // Mount the relevant descendants from the real Notes formatter. The DOM double cannot parse nested HTML.
+        const item = record.items[0];
+        if (!item) return;
+        const markup = buildTimelineItemHtml(item, record);
+        passage.dataset.expanded = /data-expanded="1"/.test(markup) ? '1' : '0';
+        passage.replaceChildren();
+        if (full) {
+            if (markup.includes('chat-live-line-body-full')) {
+                const output = box(make('chat-live-line-body-full', passage), 230, 70);
+                output.textContent = markup.includes(fullWords) ? fullWords : 'different output';
+            }
+            return;
+        }
+        const body = make('chat-delegated-activity', passage);
+        if (markup.includes('chat-delegated-events')) make('chat-delegated-events', body).textContent = 'Observed tool event';
+        if (markup.includes('chat-delegated-source')) make('chat-delegated-source', body, 'a');
+        if (markup.includes('chat-delegated-thinking')) make('chat-delegated-thinking', body, 'details').open = false;
+    }
+    function paint(rows, pageCursor) {
+        if (retired && pageCursor === seed.page_cursor) return;
+        byPage.push(...rows);
+        if (offline) { passage = box(make('chat-bubble', feed), 223, 30); passage.dataset.historyId = first.history_id; return; }
+        if (!mounted) {
+            const root = box(make('chat-live-card', feed), 150, 160); root.dataset.taskId = 'visual';
+            root.dataset.expanded = firstPaint ? '1' : '0';
+            if (split || plan) Object.assign(root.dataset, { historySource: 'chat', historyOffset: plan ? '5' : '1' });
+            mounted = { root, groupId: 'visual', items: [] }; records.set('visual', mounted);
+            if (notes) {
+                // The cold page may bring the helper's rows but none of its parent's (A5).
+                const foundParent = !standalone || firstPaint;
+                let home = feed;
+                if (foundParent) {
+                    const shell = box(make('chat-live-card', feed), 0, 0);
+                    shell.dataset.taskId = 'physical'; shell.dataset.episodeOf = 'visual'; shell.hidden = true;
+                    const episode = box(make('chat-episode-history', root, 'details'), 182, 112);
+                    episode.dataset.episodeTask = 'physical'; episode.open = firstPaint;
+                    home = box(make('chat-subagents', episode), 182, 112);
+                    home.dataset.map = ''; home.dataset.subagentsFor = 'physical';
+                    records.set('physical', { root: shell, groupId: 'physical', episodeDisclosure: episode, items: [] });
+                }
+                const child = box(make('chat-live-card subagent', home), 185, 140);
+                child.dataset.taskId = 'helper'; child.dataset.expanded = firstPaint ? '1' : '0';
+                const timeline = box(make('chat-live-timeline', child), 185, 140); timeline.dataset.liveTimeline = '';
+                passage = box(make('chat-live-line', timeline), 223, 30, timeline);
+                passage.dataset.liveLineKey = firstPaint ? 'initial-key' : 'rebuilt-key'; passage.dataset.historyId = earlier.history_id;
+                const find = passage.querySelector.bind(passage);
+                passage.querySelector = selector => find(selector.replace(':scope > ', ''));
+                if (!foundParent) passage.remove(); // a collapsed helper's timeline paint is deferred
+                records.set('helper', { root: child, groupId: 'helper', parentGroupId: 'physical', isSubagent: true,
+                    timelineEl: timeline, items: [], expandedLineKeys: new Set(firstPaint ? [passage.dataset.liveLineKey] : []),
+                    _timelineDirty: !firstPaint });
+            } else {
+                const host = box(make('review-host', root), 185, 140), door = make('review-door', root, 'button');
+                mounted.reviewsHostEl = host;
+                mounted.reviewController = createReviewPresentationController({ host, summary: door,
+                    disclosure: { sectionExpanded: firstPaint, expandedGroups: new Set(firstPaint ? [groupId] : []) },
+                    onHydrate: () => { hydrates += 1; }, onDomWrite: mutate => {
+                        mutate(); // The DOM double cannot parse this nesting; project the actual renderer's keys and disclosure.
+                        const markup = host.innerHTML; host.replaceChildren();
+                        const group = box(make('review-group', host), 185, 140);
+                        group.dataset.reviewGroup = groupId;
+                        group.dataset.open = /data-review-group="[^"]+" data-open="1"/.test(markup) ? '1' : '0';
+                        group.hidden = group.dataset.open === '0' || /data-expanded="0"/.test(markup);
+                        const keys = [...markup.matchAll(/data-review-attempt="([^"]+)"/g)];
+                        keys.forEach(([, key], i) => {
+                            const at = retired ? ({ 'chat:1': 185, 'chat:3': 263, 'chat:5': 223 })[key.split(':').slice(-2).join(':')]
+                                : split ? ({ 'chat:1': 185, 'chat:3': 223, 'chat:5': 263 })[key.split(':').slice(-2).join(':')]
+                                : keys.length === 2 && i === 0 ? 185 : 223;
+                            const attempt = box(make('review-attempt', group), at, 30);
+                            attempt.dataset.reviewAttempt = key;
+                            if (at === 223) passage = attempt;
+                        });
+                    },
+                });
+            }
+        }
+        if (full) {
+            const helper = records.get('helper');
+            helper.items = byPage.includes(earlier) ? [{ historyId: earlier.history_id, lineKey: passage.dataset.liveLineKey,
+                body: 'Preview', truncated: true, fullRef: 'child-result', fetchedFull: firstPaint ? fullWords : '' }] : [];
+            drawNotes(helper);
+        } else if (speech) {
+            const helper = records.get('helper');
+            helper.items = [...byPage].reverse().map(row => {
+                const seq = row === earlier ? 1 : 4;
+                const technical = seq === 1 && { count: 1, seqs: [[3, 3]], recent: [{ seq: 3, label: 'Observed tool event' }] };
+                return { historyId: row.history_id, lineKey: seq === 1 ? passage.dataset.liveLineKey : 'continuation',
+                    activity: { task_id: 'helper', run_id: 'run', after_seq: seq - 1, through_seq: technical ? 3 : seq,
+                        technical, source: { kind: 'run_events', read_through: technical ? 3 : seq, events: technical ? 3 : 1,
+                            ref: { root: 'artifact_store', kind: 'task_source', sha256: revision, size: 18,
+                                path: `source_handles/delegated_activity/slice-${seq}.json` } },
+                        parts: [{ kind: 'message', actor: 'claude/a01', seq, last_seq: seq, delta: true, fragments: 1,
+                            text: seq === 1 ? 'First' : changed && !firstPaint ? ' and changed' : ' and last', speech: { key: 'utterance', op: 'fragment' } },
+                        ...(technical ? [{ kind: 'thinking', actor: 'claude/a01', seq: 2, last_seq: 2, text: 'Recorded thought' }] : [])] } };
+            });
+            if (!helper._timelineDirty) { reconcileDelegatedItems(helper); drawNotes(helper); }
+        } else if (plan) {
+            if (rows.includes(first)) void hydrator.hydrate('visual', revision);
+        } else for (const row of rows) mounted.reviewController.update(reviewGroupFromHistoryRow({
+            system_type: 'skill_review', review_group: { id: groupId, surface: 'skill', skill: 'alpha',
+                presentation_owner_task_id: 'visual', attempts: [{ ...row, id: row.history_id, status: 'clean', ts: '2026-12-15T10:00:00Z',
+                    history_position: { source: 'chat', offset: Number(row.history_id.at(-1)) }, text: `Legacy text from ${row.history_id}` }] },
+        }, pageCursor));
+    }
+    const pager = createChatHistoryPager({
+        fetchPage(cursor, { around }) {
+            reads.push(around || cursor);
+            if (around) return { ...batch([], 'far'), anchor: { state: 'found', task_id: 'far' } };
+            if (offline && cursor === 'newest') throw new Error('offline');
+            return ['newest', 'before-newest'].includes(cursor) ? p0 : ['oldest', 'before-again'].includes(cursor) ? p2 : p1;
+        },
+        applyPage(rows, descriptor) {
+            if (descriptor.direction !== 'around') paint(rows, descriptor.requestCursor);
+            else records.set('far', { groupId: 'far', root: box(make('chat-live-card', feed), 3000, 100) });
+        },
+        releasePages(pages) {
+            if (offline || (split ? [first, middle, earlier].some(row => pager.pageOf(row.history_id))
+                : !pages.some(p => p.requestCursor === 'newest'))) return;
+            mounted.root.remove(); mounted.reviewController?.destroy(); records.delete('visual');
+            if (plan) hydrator.invalidateApplied('visual'); // the card owner's per-task disposal seam
+            records.get('physical')?.root.remove(); records.delete('physical');
+            if (standalone) records.get('helper')?.root.remove();
+            records.delete('helper');
+            firstPaint = false; mounted = null; byPage = [];
+        },
+        maxPages: split ? 2 : 3,
+        yieldBetweenPages: async () => {},
+    });
+    const reading = { stick: false, nearBottom: () => false, cancel() {}, scroll() {}, claim: () => () => current };
+    const historyReveal = createHistoryReveal({ pager, reading, feed, records, present: () => true,
+        expand(record) {
+            record.root.dataset.expanded = '1';
+            if (record.groupId === 'helper') {
+                openedDirectly++;
+                if (!record.timelineEl.contains(passage)) record.timelineEl.append(passage);
+                record._timelineDirty = false;
+                drawNotes(record);
+            }
+        },
+        expandLine(record, key) {
+            record.expandedLineKeys.add(key); drawNotes(record);
+            if (full && !record.items[0].fetchedFull) return new Promise(resolve => {
+                resolveDetail = () => { record.items[0].fetchedFull = fullWords; drawNotes(record); resolve(); };
+            });
+        },
+        readReview: (id, missing) => (hydrator.pending?.(id) || (missing ? hydrator.hydrate(id) : null)),
+        reviewReady: hydrator.ready,
+        surface(node) {
+            if (node?.dataset.liveTimeline !== undefined && notes) {
+                const helper = records.get('helper');
+                const parent = records.get('physical');
+                if (!parent) return node; // task map has no instance for an unparented helper
+                shownFromMap++;
+                parent.episodeDisclosure.open = true;
+                helper.root.dataset.expanded = '1';
+                reconcileDelegatedItems(helper);
+                helper._timelineDirty = false;
+                drawNotes(helper);
+            }
+            return node;
+        } });
+    const anchors = createTimelineAnchors({ messagesDiv: feed, liveCardRecords: records });
+    let shade;
+    try {
+        pager.acceptRecent(retired ? seed : p0);
+        if (retired) await pager.older();
+        if (!offline) await pager.older();
+        if (split) {
+            await pager.older();
+            assert.equal(pager.pageOf(first.history_id), null);
+            assert.ok(mounted.reviewController.groups.get(groupId).attempts.some(a => a.historyId === first.history_id));
+        }
+        if (full) passage.querySelector('.chat-live-line-body-full').scrollTop = 27;
+        const left = anchors.captureVisibleTimelineAnchor(null, { inPlace: false });
+        assert.strictEqual(left.node, passage);
+        if (speech) {
+            assert.equal(left.cardChain[0].taskId, 'helper');
+            assert.equal(left.cardChain.at(-1).taskId, 'visual');
+            assert.deepEqual(records.get('helper').items[0].delegatedView.parts.map(part => part.text), ['First and last', 'Recorded thought']);
+            assert.ok(protectedHistoryRows(feed, records).has(first.history_id), 'visible speech protects the joined source');
+            assert.ok(passage.querySelector('.chat-delegated-events'));
+            passage.querySelector('.chat-delegated-thinking').open = true;
+        }
+        shade = mountRoomWork({ page, statusBadge: badge, messagesDiv: feed, reading, historyReveal,
+            liveCardRecords: records, works: () => workState([running('far')], room('working')),
+            captureVisibleTimelineAnchor: anchors.captureVisibleTimelineAnchor,
+            restoreVisibleTimelineAnchor: anchors.restoreVisibleTimelineAnchor });
+        title.querySelector('.rw-trigger').click();
+        header.querySelector('.rw-main').click();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(pager.pageOf(first.history_id), null, 'the old page is not in the new chain');
+        assert.equal(feed.contains(left.node), offline, 'orphaned bubble versus actual card retirement');
+        page.querySelector('.rw-back').click();
+        await pager.whenIdle();
+        await new Promise(resolve => setImmediate(resolve));
+        if (full) {
+            assert.equal(page.querySelector('.rw-back').hidden, false, 'the original full output is not mounted yet');
+            assert.equal(passage.querySelector('.chat-live-line-body-full'), null);
+            assert.equal(typeof resolveDetail, 'function', 'Back starts the necessary full-output read');
+            resolveDetail(); resolveDetail = null;
+            await new Promise(resolve => setImmediate(resolve));
+        }
+        if (plan) {
+            assert.equal(hydrates, 2, 'one original and one cold review detail read');
+            assert.equal(page.querySelector('.rw-back').hidden, false, 'the detail has not reached the mounted Review yet');
+            assert.notEqual(page.children.find(el => el.getAttribute('role') === 'status').textContent, 'Returned to where you were reading.');
+            if (cancelled) current = false;
+            resolveDetail(detail);
+            await new Promise(resolve => setImmediate(resolve));
+            assert.equal(hydrates, 2, 'Back joined the replayed revision rather than starting a second read');
+            if (cancelled) {
+                assert.equal(passage.closest('[data-review-group]').dataset.open, '0', 'a superseded Back does not open the newly hydrated Review');
+                assert.notEqual(page.children.find(el => el.getAttribute('role') === 'status').textContent, 'Returned to where you were reading.');
+                return;
+            }
+        }
+        assert.deepEqual(reads, offline ? ['task:far'] : plan || full ? ['before', 'task:far', plan ? 'newest' : 'older']
+            : retired ? ['before-newest', 'before', 'before-again', 'task:far', 'newest']
+            : split ? ['before', 'before-again', 'task:far', 'older', 'oldest']
+            : ['before', 'task:far', 'newest', 'older']);
+        assert.equal(page.children.find(el => el.getAttribute('role') === 'status').textContent,
+            changed ? 'Returned to the nearest loaded place.' : 'Returned to where you were reading.');
+        if (changed) {
+            assert.equal(records.get('physical').episodeDisclosure.open, false, 'a changed line does not open the off-target disclosure');
+            return;
+        }
+        assert.equal(passage.getBoundingClientRect().top, 23);
+        if (speech) {
+            if (standalone) {
+                assert.equal(records.has('physical'), false, 'does not mint the missing parent');
+                assert.equal(records.get('helper').root.parentElement, feed, 'the recovered helper stands on its own');
+                assert.equal(records.get('visual').root.dataset.expanded, '0', 'leaves the unrelated card closed');
+            } else assert.ok(records.get('physical').episodeDisclosure.open, 'reopens the physical episode');
+            assert.deepEqual([shownFromMap, openedDirectly], standalone ? [0, 1] : [1, 0], 'one owner opens the card');
+            assert.equal(passage.dataset.expanded, '1', 'the rebuilt Notes line itself is expanded');
+            assert.ok(passage.querySelector('.chat-delegated-events'), 'the expanded technical event is mounted');
+            assert.ok(passage.querySelector('.chat-delegated-source'), 'the expanded source link is mounted');
+            assert.equal(passage.querySelector('.chat-delegated-thinking').open, true, 'the originally opened native details are restored');
+        }
+        if (full) {
+            const output = passage.querySelector('.chat-live-line-body-full');
+            assert.equal(output.textContent, fullWords);
+            assert.equal(output.scrollTop, 27, 'Back settled the original scroll offset inside the full output');
+        }
+        if (!offline && !notes) {
+            assert.equal(passage.dataset.reviewAttempt, left.reviewValue);
+            if (retired) assert.deepEqual(mounted.reviewController.groups.get(groupId).attempts.map(a => a.historyId), ['chat:5']);
+            else if (!plan) assert.deepEqual(mounted.reviewController.groups.get(groupId).attempts.map(a => a.summary),
+                ['Legacy text from chat:1', `Legacy text from ${split ? 'chat:3' : 'chat:5'}`]);
+            assert.equal(passage.closest('[data-review-group]').dataset.open, '1');
+            if (!plan) assert.equal(hydrates, 0, 'the saved attempts were not substituted by a detail read');
+        }
+    } finally { resolveDetail?.(null); shade?.destroy(); mounted?.reviewController?.destroy(); hydrator.clear(); restoreDom(prior); }
+});
+
+test('Back reopens a nested helper at the page that still held its collapsed heading', async () => {
+    const { prior, mount } = installDom();
+    const make = (cls, parent, tag = 'div') => {
+        const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+    };
+    const page = make('page', mount), header = make('chat-page-header', page);
+    const title = make('app-page-title-row', make('app-page-title-block', header));
+    const badge = make('status-badge thinking', make('app-page-actions ui-chrome-group', header));
+    const feed = make('chat-messages', page), records = new Map(), reads = [];
+    feed.clientHeight = feed.offsetHeight = 300; feed.scrollHeight = 5000;
+    feed.getBoundingClientRect = () => ({ top: 0, bottom: 300, height: 300, width: 600 });
+    const size = { parent: [970, 150], helper: [1023, 55], sibling: [1700, 50], far: [3000, 100] };
+    const box = (el, at, height) => {
+        el.getBoundingClientRect = () => ({ top: at - feed.scrollTop, bottom: at - feed.scrollTop + height, height, width: 600 });
+        const query = el.querySelectorAll.bind(el), matches = el.matches.bind(el);
+        el.matches = selector => selector === '[data-live-summary-button]' ? 'liveSummaryButton' in el.dataset : matches(selector);
+        el.querySelectorAll = selector => selector.includes(',') ? query('*').filter(child =>
+            selector.split(',').some(part => child.matches(part))) : query(selector);
+        el.closest = selector => { for (let p = el; p && p !== feed; p = p.parentElement) if (p.matches(selector)) return p; return null; };
+        return el;
+    };
+    const row = (task_id, history_id) => ({ task_id, history_id });
+    const batch = (page_cursor, messages, next_cursor = null) => ({ page_cursor, messages, next_cursor, has_more: Boolean(next_cursor) });
+    const newest = row('helper', 'progress:120'), surviving = row('helper', 'progress:110');
+    const p0 = batch('newest', [newest], 'before-helper');
+    const p1 = batch('older-helper', [row('parent', 'chat:11'), surviving], 'before-sibling');
+    const p2 = batch('older-sibling', [row('sibling', 'chat:7')]);
+    const far = { ...batch('far', [row('far', 'chat:520')]), anchor: { state: 'found', task_id: 'far' } };
+    const savedPages = Object.fromEntries([p0, p1, p2, far].map(data => [data.page_cursor, data.messages]));
+    const pager = createChatHistoryPager({
+        maxPages: 2,
+        fetchPage(cursor, { around }) {
+            reads.push(around || cursor);
+            return around ? far : ['before-helper', 'older-helper'].includes(cursor) ? p1 : p2;
+        },
+        applyPage(rows) {
+            for (const { history_id: id, task_id: taskId } of rows) {
+                let record = records.get(taskId);
+                const isSubagent = taskId === 'helper', parent = isSubagent && records.get('parent')?.root;
+                if (!record) {
+                    const root = box(make(isSubagent ? 'chat-live-card subagent' : 'chat-live-card', parent || feed), ...size[taskId]);
+                    const [historySource, historyOffset] = id.split(':');
+                    Object.assign(root.dataset, { taskId, expanded: '0', historySource, historyOffset });
+                    record = { root, groupId: taskId, isSubagent, historyIds: new Set(), items: [] };
+                    if (isSubagent) {
+                        record.summaryButtonEl = box(make('helper-heading', root, 'button'), size.helper[0], 27);
+                        record.summaryButtonEl.dataset.liveSummaryButton = '';
+                    }
+                    records.set(taskId, record);
+                } else if (parent && record.root.parentElement !== parent) parent.appendChild(record.root);
+                record.historyIds.add(id);
+            }
+        },
+        isPageProtected: (_page, ids, sample) => [...(sample.ids ??= protectedHistoryRows(feed, records))].some(id => ids.has(id)),
+        releasePages(pages) {
+            for (const { requestCursor } of pages) for (const { task_id, history_id } of savedPages[requestCursor]) {
+                const record = records.get(task_id);
+                if (record?.historyIds.delete(history_id) && !record.historyIds.size) { record.root.remove(); records.delete(task_id); }
+            }
+        },
+    });
+    const reading = { stick: false, nearBottom: () => false, cancel() {}, scroll() {}, claim: () => () => true };
+    const anchors = createTimelineAnchors({ messagesDiv: feed, liveCardRecords: records });
+    let shade;
+    try {
+        pager.acceptRecent(p0);
+        const child = records.get('helper');
+        await pager.older(); await pager.older();
+        assert.strictEqual(child.root.parentElement, records.get('parent').root, 'the standalone helper was nested');
+        assert.equal(child.root.dataset.historyOffset, '120', 'nesting left its original placement stamp');
+        assert.equal(pager.pageOf(newest.history_id), null);
+        assert.deepEqual([...child.historyIds], [surviving.history_id]);
+        feed.scrollTop = 1000;
+        const left = anchors.captureVisibleTimelineAnchor(null, { inPlace: false });
+        assert.strictEqual(left.node, child.summaryButtonEl);
+        assert.ok(protectedHistoryRows(feed, records).has(surviving.history_id));
+        shade = createRoomWork({ page, statusBadge: badge, messagesDiv: feed, reading, historyPager: pager,
+            liveCardRecords: records, works: () => workState([running('far')], room('working')), ...anchors });
+        title.querySelector('.rw-trigger').click();
+        header.querySelector('.rw-main').click();
+        await new Promise(resolve => setImmediate(resolve));
+        pager.trim(); // the reader reached the far work and no longer protects the old heading
+        assert.equal(child.root.isConnected, false, 'the old helper has actually been let go');
+        page.querySelector('.rw-back').click();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(reads, ['before-helper', 'before-sibling', 'task:far', 'older-helper']);
+        assert.equal(page.children.find(el => el.getAttribute('role') === 'status').textContent, 'Returned to where you were reading.');
+        const restored = records.get('helper');
+        assert.notEqual(restored, child);
+        assert.equal(restored.root.dataset.expanded, '0');
+        assert.equal(restored.summaryButtonEl.getBoundingClientRect().top, left.offset);
+    } finally { shade?.destroy(); pager.destroy(); restoreDom(prior); }
+});
+
 for (const asPanel of [false, true]) for (const [words, expected] of [
     [{ wakeSummary: 'Export fixed.' }, 'Export fixed.'],
     [{ wakeSummary: 'Export fixed.', suggestedName: 'Export fixed.' }, ''],
@@ -1848,8 +2266,9 @@ test('Back to a let-go card lands on its moved work\'s portal when the work fact
     // view changed), the neighbour.
     const after = (id) => ({ 'r-next': 'r-last' })[id], before = (id) => ({ 'r-next': 'r-root' })[id];
     // [saved, the census's work id of r-last (none: it ended, no snapshot lists it), the work id its portal kept, links, read, lands]
-    for (const [saved, workId, kept, episodes, read, lands] of [
+    for (const [saved, workId, kept, episodes, read, lands, pageHeld] of [
         ['r-root', 'r-root', '', undefined, 409, 'portal'], ['r-root', 'r-last', '', undefined, 409, 'neighbour'],
+        ['r-root', 'r-root', '', undefined, 409, 'portal', true],
         ['r-next', 'r-root', '', { predecessorOf: before }, 409, 'portal'], ['r-next', 'r-root', '', { successorOf: after }, 409, 'portal'],
         ['r-next', 'r-root', '', undefined, 409, 'neighbour'], ['r-root', '', 'r-root', undefined, 409, 'portal'],
         ['r-next', '', 'r-root', { predecessorOf: before }, 409, 'portal'], ['r-next', '', '', { successorOf: after }, 409, 'portal'],
@@ -1885,6 +2304,9 @@ test('Back to a let-go card lands on its moved work\'s portal when the work fact
             portal.dataset.portal = '1';
             const records = new Map([[saved, savedCard], ['r-far', card('r-far', 3800, 200)], ['r-last', portal]]
                 .map(([id, root]) => [id, { root, groupId: id }]));
+            const ownSource = `progress:${saved === 'r-root' ? 12 : 34}`;
+            const savedRecord = records.get(saved);
+            savedRecord.historyIds = new Set([ownSource]);
             if (kept) records.get('r-last').portalWork = kept;
             const anchors = createTimelineAnchors({ messagesDiv: messages, liveCardRecords: records });
             const revisits = [];
@@ -1893,7 +2315,7 @@ test('Back to a let-go card lands on its moved work\'s portal when the work fact
                 revisits.push(cursor);
                 if (read !== 200) return { status: 'error', error: { status: read } };
                 messages.insertBefore(savedCard, neighbour);  // the page read again draws the card left
-                records.set(saved, { root: savedCard, groupId: saved });
+                records.set(saved, savedRecord);
                 letGo = false;
                 return { status: 'applied' };
             };
@@ -1901,7 +2323,8 @@ test('Back to a let-go card lands on its moved work\'s portal when the work fact
             const listed = workId ? [work_({ activity_id: 'r-last', chat_id: 7, kind: 'managed_task', project_id: 'alpha' }, { work_id: workId })] : [];
             shade = createRoomWork({
                 page, statusBadge: badge, messagesDiv: messages, ws: { isConnected: () => true }, reading, episodes,
-                historyPager: { pageOf: () => (letGo ? null : 'replay:left'), revisit },
+                historyPager: { pageOf: (id) => id === ownSource && (!letGo || pageHeld) ? 'replay:left'
+                    : id === neighbour.dataset.historyId ? 'replay:neighbour' : null, revisit },
                 captureVisibleTimelineAnchor: anchors.captureVisibleTimelineAnchor, restoreVisibleTimelineAnchor: anchors.restoreVisibleTimelineAnchor,
                 works: () => workState([running('r-far'), ...listed], room('working')),
                 liveCardRecords: records, pendingSubmissions: new Map(),

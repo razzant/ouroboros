@@ -67,14 +67,14 @@ test('a failed read is one ordinary notice per episode while its room shows; the
     assert.equal(r.notices[1].disposed, true, 'left or covered: withdrawn');
     r.controls.showNotice();
     assert.equal(r.notices.length, 2, 'told once in this episode');
-    r.controls.render(snapshot, { complete: true });
+    r.controls.render({ ...snapshot, canOlder: false }, { complete: true });
     assert.equal(r.note().textContent, 'Beginning of saved history');
     r.controls.destroy();
 });
 
 test('an inexact return is plain news told once; its explanation stays at the edge while true; states never notify', () => {
     const r = noticeRig();
-    const snapshot = { initialized: true, canOlder: true };
+    const snapshot = { initialized: true, canOlder: false };
     r.controls.render(snapshot, { complete: true }, true);
     assert.deepEqual(r.notices.map(n => [n.text, n.kind]), [['Saved position could not be restored exactly.', 'approximate']]);
     r.notices[0].dispose();
@@ -142,6 +142,10 @@ test('history chrome shares one control and derives completeness from physical c
     assert.equal(controls.olderButton.textContent, 'Load more history');
     assert.deepEqual(messages.children.map((node) => node.className), ['chat-load-older']);
     assert.equal(messages.querySelector('.chat-load-newer'), null);
+    // Conversation is all here, but this gesture still owes the last portions of its narration.
+    controls.render({ ...snapshot, loading: 'older' }, { complete: true, gaps: false });
+    assert.equal(controls.olderButton.disabled, true);
+    assert.equal(messages.querySelector('.chat-load-older-note').hidden, true, 'no Beginning beside its own continuation');
     const exhausted = { ...snapshot, canOlder: false, canNewer: false, olderExhausted: true };
     assert.equal(controls.render(exhausted, { complete: false, gaps: true }).complete, false,
         'EOF cannot certify physical coverage');
@@ -428,7 +432,10 @@ test('chat.js wires the replay flag around the replay and keeps live callsites i
     assert.ok(flagUp !== -1);
     // (search from flagUp: the earlier `let … = false;` declaration also matches)
     const replaySection = chatSource.slice(flagUp, chatSource.indexOf('_historyReplayActive = false;', flagUp));
-    assert.match(replaySection, /withStableViewport\(\(\) => \{/);
+    assert.match(replaySection, /batch\(\(\) => \{/);
+    // The viewport now wraps both the replay batch and its final typing geometry.
+    const status = readFileSync(new URL('../modules/chat_status.js', import.meta.url), 'utf8');
+    assert.match(status, /function withHistoryRoomUpdate\(write\)[\s\S]*withStableViewport\(\(\) => \{[\s\S]*value = write\(\)[\s\S]*paintChatStatus\(\)/);
     assert.match(replaySection, /messages\.forEach\(learnSubagentLineage\);/);
     assert.doesNotMatch(replaySection, /await /);
     // Both finished-transition paths share settleLiveCard; the task-bound
@@ -1186,4 +1193,39 @@ test('transient sending and routing notes step to the next message only when the
     nextRow.y = 2002;
     assert.equal(anchors.restoreVisibleTimelineAnchor(anchorAtTop), true);
     assert.equal(nextRow.getBoundingClientRect().top - feed.getBoundingClientRect().top, 34, 'following row stays at +34 px');
+});
+
+// A Project work's portal in Main (work_portal.js): the card itself and its visible head are the reader's place there, so
+// they return exactly; a line or Review the Project room holds is not Main's to return to.
+test('a Project work portal in Main returns exactly as the place itself; its lines stay refused', () => {
+    for (const head of [true, false]) {
+        const feed = layoutNode({ height: 800, scroll: 5000 });
+        const records = new Map();
+        const anchors = createTimelineAnchors({ messagesDiv: feed, liveCardRecords: records, band: () => ({ top: 88, bottom: 750 }) });
+        const card = layoutNode({ classes: ['chat-live-card'], data: { 'data-task-id': 'portal-1', 'data-portal': '1' }, y: 1700, height: 300, parent: feed });
+        // The card crosses the band top at 88; the title, when shown, starts below it at 100.
+        layoutNode({ data: { 'data-live-title': '' }, y: 190, height: head ? 40 : 0, parent: card });
+        layoutNode({ classes: ['chat-live-line'], data: { 'data-live-line-key': 'line-1' }, y: 220, height: 0, parent: card });
+        layoutNode({ classes: ['chat-bubble'], data: { 'data-history-id': 'row:after' }, y: 2100, height: 120, parent: feed });
+        records.set('portal-1', { groupId: 'portal-1', root: card, items: [{ lineKey: 'line-1' }] });
+        feed.scrollTop = 1790;
+        const saved = anchors.serializeTimelineAnchor();
+        assert.equal(saved.lineKey ? 'line' : saved.anchorRole ? 'head' : 'card', head ? 'head' : 'card', 'its own visible part is the place');
+        feed.scrollTop = 0;
+        assert.equal(anchors.restoreVisibleTimelineAnchor(saved, { exact: true }), true, `${head ? 'head' : 'card'}: exact`);
+        assert.equal(feed.scrollTop, 1790, 'back where it was read');
+    }
+    const feed = layoutNode({ height: 800, scroll: 5000 });
+    const records = new Map();
+    const anchors = createTimelineAnchors({ messagesDiv: feed, liveCardRecords: records, band: () => ({ top: 88, bottom: 750 }) });
+    const card = layoutNode({ classes: ['chat-live-card'], data: { 'data-task-id': 'portal-1' }, y: 1700, height: 300, parent: feed });
+    layoutNode({ data: { 'data-live-title': '' }, y: 170, height: 40, parent: card });
+    layoutNode({ classes: ['chat-live-line'], data: { 'data-live-line-key': 'line-1' }, y: 230, height: 40, parent: card });
+    records.set('portal-1', { groupId: 'portal-1', root: card, items: [{ lineKey: 'line-1' }] });
+    feed.scrollTop = 1790;
+    const saved = anchors.serializeTimelineAnchor();
+    assert.equal(saved.lineKey, 'line-1');
+    card.attrs['data-portal'] = '1';
+    assert.equal(anchors.restoreVisibleTimelineAnchor(saved, { exact: true }), false, 'a line the Project room holds is no exact place in Main');
+    assert.equal(anchors.restoreVisibleTimelineAnchor(saved, { cardOnly: true }), true, 'the card itself is still the nearest place');
 });

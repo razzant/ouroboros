@@ -119,12 +119,17 @@ test('a page shown in place of another, and a Dashboard tab in place of another,
     const content = new NodeStub(); content.id = 'content'; mount.append(content);
     const seen = [];
     let dashboard = null;
-    const open = () => ['logs', 'costs'].filter((name) => !dashboard.page.querySelector(`#dashboard-panel-${name}`).hidden);
+    const open = () => ['logs', 'costs', 'activity'].filter((name) => !dashboard.page.querySelector(`#dashboard-panel-${name}`).hidden);
     dashboard = initDashboard({ state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' },
-        places: { take: () => { if (dashboard) seen.push(open()); } } });
+        places: { take: () => { if (dashboard) seen.push([dashboard.page.dataset.sectionView, open()]); } } });
     try {
         dashboard.activateTab('costs');
-        assert.deepEqual([seen, open()], [[['logs']], ['costs']], 'a Dashboard tab: read while the tab going still shows');
+        assert.deepEqual([seen, open()], [[['auto', ['logs']]], ['costs']], 'a Dashboard tab: read while the tab going still shows');
+        dashboard.activateTab('activity');
+        seen.length = 0;
+        dashboard.pressedAgain();  // a sidebar press keeps the same page, so app.js does not flush it
+        assert.deepEqual(seen, [['page', ['activity']]], 'take Activity’s pending scroll while its pane still shows');
+        assert.equal(dashboard.page.dataset.sectionView, 'auto', 'one column returns to the list');
     } finally { dashboard.destroy(); }
 });
 
