@@ -1,0 +1,172 @@
+name: Call opening and End witness
+on:
+  push:
+    branches: [qa/call-budget-witness-v2]
+permissions:
+  contents: read
+env:
+  EXPECTED_TREE: '21913b3ee5a6601aaeff31de4d4d8d81df1bcf02'
+  EXPECTED_BASE: '25c82581e1891e8c6c202094567d7d7a715eb301'
+  SKILL_059: '25c82581e1891e8c6c202094567d7d7a715eb301'
+  GIT_TERMINAL_PROMPT: '0'
+  GIT_NO_REPLACE_OBJECTS: '1'
+  GIT_LFS_SKIP_SMUDGE: '1'
+
+jobs:
+  witness:
+    if: >-
+      github.repository == 'razzant/ouroboros' && github.event_name == 'push' &&
+      github.ref == 'refs/heads/qa/call-budget-witness-v2' &&
+      github.event.created && !github.event.deleted &&
+      github.event.before == '0000000000000000000000000000000000000000' &&
+      github.event.after == github.sha && github.run_attempt == 1
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require a GitHub-hosted runner
+        run: '[[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          fetch-tags: false
+          persist-credentials: false
+          lfs: false
+          submodules: false
+
+      - name: Verify the wrapper and check out the exact product tree
+        run: |
+          set -euo pipefail
+          workflow=.github/workflows/qa-call-budget-witness-v2.yml
+          product=$(git rev-parse --verify 'HEAD^1')
+          base=$(git rev-parse --verify "$product^1")
+          [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/$workflow@$GITHUB_REF" ]]
+          [[ "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-list --parents -n 1 HEAD)" == "$GITHUB_SHA $product" ]]
+          [[ "$(git diff --name-status --no-renames "$product" HEAD)" == $'A\t'"$workflow" ]]
+          [[ "$(git ls-tree HEAD -- "$workflow" | cut -d ' ' -f1)" == 100644 ]]
+          [[ "$(git rev-list --parents -n 1 "$product")" == "$product $base" ]]
+          [[ "$base" == "$EXPECTED_BASE" ]]
+          [[ "$(git rev-parse "$product^{tree}")" == "$EXPECTED_TREE" ]]
+          git diff --quiet "$base" "$product" -- .github/ pyproject.toml uv.lock requirements-runtime.lock \
+            scripts/download_python_standalone.sh scripts/download_python_standalone.ps1
+          git diff --check "$base" "$product"
+          if ! git cat-file -e "$SKILL_059^{commit}"; then
+            git -c credential.helper= fetch --depth=1 --no-tags --no-recurse-submodules \
+              https://github.com/razzant/ouroboros.git "$SKILL_059"
+          fi
+          git show "$SKILL_059:skills/live_conversation/SKILL.md" | grep -Fx 'version: 0.1.59'
+          git show "$product:skills/live_conversation/SKILL.md" | grep -Fx 'version: 0.1.60'
+          git checkout --quiet --detach "$product"
+          [[ "$(git write-tree)" == "$EXPECTED_TREE" && -z "$(git status --porcelain --untracked-files=all)" ]]
+          printf 'wrapper=%s product=%s base=%s tree=%s\n' "$GITHUB_SHA" "$product" "$base" "$EXPECTED_TREE"
+          printf 'QA_PRODUCT=%s\nQA_BASE=%s\n' "$product" "$base" >> "$GITHUB_ENV"
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          version: '0.13.13'
+          enable-cache: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        if: runner.os == 'Linux'
+        with:
+          node-version: '24.24.0'
+
+      - name: Install pinned CPython and locked dependencies
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            scratch=$(mktemp -d "$(cygpath -au "$RUNNER_TEMP")/call.XXXXXX")
+            scratch=$(cygpath -am "$scratch")
+            export QA_PYTHON_DEST="$scratch/python"
+            pwsh -NoProfile -Command '& ./scripts/download_python_standalone.ps1 -Dest $env:QA_PYTHON_DEST -InterpreterOnly'
+            interpreter="$scratch/python/python.exe"
+            py="$scratch/venv/Scripts/python.exe"
+          else
+            scratch=$(mktemp -d "$RUNNER_TEMP/call.XXXXXX")
+            PYTHON_STANDALONE_DEST="$scratch/python" PYTHON_STANDALONE_INTERPRETER_ONLY=1 \
+              bash scripts/download_python_standalone.sh
+            interpreter="$scratch/python/bin/python3"
+            py="$scratch/venv/bin/python"
+            [[ "$(node --version)" == v24.24.0 ]]
+          fi
+          UV_PROJECT_ENVIRONMENT="$scratch/venv" UV_PYTHON_DOWNLOADS=never \
+            uv sync --locked --extra browser --group dev --no-install-project --python "$interpreter"
+          "$py" -I -B -c 'import platform, sqlite3, sys, pytest; assert sys.prefix != sys.base_prefix and platform.python_implementation() == "CPython" and platform.python_version() == "3.12.15"; print(sys.executable, platform.python_version(), "SQLite", sqlite3.sqlite_version, "pytest", pytest.__version__)'
+          [[ "$(git write-tree)" == "$EXPECTED_TREE" && -z "$(git status --porcelain --untracked-files=all)" ]]
+          printf 'QA_TMP=%s\nQA_PY=%s\n' "$scratch" "$py" >> "$GITHUB_ENV"
+
+      - name: Run focused synthetic witnesses
+        run: |
+          set -euo pipefail
+          export MSYS2_ARG_CONV_EXCL='*'
+          witness() {
+            local lane=$1; shift
+            local log="$QA_TMP/$lane.log"
+            "$QA_PY" -I -S scripts/safe_test.py --temp-parent "$QA_TMP" \
+              --evidence-dir "$QA_TMP/evidence" --timeout 900 -- "$QA_PY" -B -m pytest \
+              -o addopts= -o xfail_strict=true -p no:cacheprovider -vv --color=no \
+              --tb=short --show-capture=no --timeout=150 "$@" 2>&1 | tee "$log"
+            if grep -Eq '^SAFE_TEST_(ERROR|EVIDENCE_(FALLBACK|INCOMPLETE)|RETENTION|RETAINED) |[1-9][0-9]* (skipped|xfailed|xpassed)([ ,=]|$)' "$log"; then return 1; fi
+            if [[ "$lane" != size ]] && grep -Eq '[1-9][0-9]* deselected([ ,=/]|$)' "$log"; then return 1; fi
+            grep -q '^SAFE_TEST_EVIDENCE ' "$log"
+            grep -q '^SAFE_TEST_RELEASED ' "$log"
+          }
+          edge=tests/test_live_edge_settlement.py
+          stack=tests/test_live_stack_preparation.py
+          settle=tests/test_live_host_settlement.py
+          joined=tests/test_live_host_joined.py
+          skill=tests/test_builtin_skill_source.py
+          reseed="$skill::test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits"
+          witness calls -m 'not (integration or browser or ui_browser or ui_browser_docker or portable_detail or skill_smoke or size_ratchet)' \
+            tests/test_live_conversation_tool_refit.py::test_ending_tool_withholds_overflow_without_cutting_off_the_goodbye \
+            tests/test_live_conversation_tool_refit.py::test_queued_end_call_preserves_goodbye_while_tool_refit_is_pending \
+            tests/test_live_window_observations.py::test_acceptance_belongs_to_the_account_the_connector_opened \
+            tests/test_live_edge_settlement.py::test_a_late_candidate_refusal_after_a_real_loss_leaves_one_fresh_fit \
+            tests/test_live_edge_settlement.py::test_a_settlement_latches_after_its_fact_is_recorded_and_a_cancelled_fact_is_told_again \
+            tests/test_live_held_notes.py::test_a_row_unheard_while_its_opening_was_fitted_is_fitted_again_never_sent \
+            tests/test_live_call_languages_handoff.py::test_an_unanswered_language_update_switches_now_and_the_fresh_connection_holds_result_and_list \
+            tests/test_live_call_languages_handoff.py::test_gemini_languages_recorded_while_a_native_resume_opens_wait_and_cost_no_reconnection \
+            tests/test_gemini_live_window_refusal.py::test_the_owner_ends_or_stops_while_a_successor_is_still_preparing \
+            tests/test_live_prepared_connection.py tests/test_live_session_credentials.py \
+            tests/test_live_host_control_wait.py tests/test_live_host_budget.py tests/test_live_contracts.py \
+            tests/test_live_edge_settlement.py::test_an_expired_unopened_replacement_does_not_expire_a_new_native_resume \
+            tests/test_live_edge_settlement.py::test_one_predicate_keeps_a_wedged_incumbents_switch_on_every_settlement_path \
+            tests/test_live_call_edge.py::test_a_renewal_asked_while_a_refused_fit_is_settled_is_not_left_without_a_candidate \
+            tests/test_live_call_edge.py::test_a_failed_candidate_is_settled_unless_the_incumbent_cannot_serve \
+            "$edge::test_an_ahead_refit_keeps_the_wait_only_until_its_attempt_reaches_transport" \
+            tests/test_live_call_languages_handoff.py::test_a_preopen_failure_keeps_the_wait_only_for_the_same_language_handoff \
+            "$edge::test_a_promised_catalogue_is_asked_again_after_the_next_answer_and_told_once" \
+            "$edge::test_a_settled_candidates_code_reaches_its_cleanup_row" \
+            "$stack::test_owner_end_withdraws_sequential_replacement_before_adoption" \
+            "$stack::test_owner_end_joins_preparation_and_closes_both_sockets" \
+            "$settle::test_end_before_first_grok_adoption_settles_under_the_call_scope" \
+            "$settle::test_a_cancelled_close_keeps_its_own_failed_write_as_evidence" \
+            "$joined::test_feature_renewal_joins_cancelled_real_mailbox" \
+            "$joined::test_extension_cancellation_drains_the_call_and_preserves_the_primary_outcome" \
+            tests/test_live_fit_refused.py::test_an_end_during_an_admitted_first_fit_never_opens_the_engine \
+            tests/test_live_conversation_driver.py::test_end_call_is_silent_and_waits_until_goodbye_audio_was_played \
+            tests/test_usage_lock_continuity.py::test_interactive_window_expiry_is_typed_and_never_quota_wait \
+            tests/test_live_tool_terminal_batch.py::test_a_call_tools_own_start_check_is_its_own_settlement \
+            "$skill::test_a_bundled_skill_payload_changes_only_with_its_version" \
+            "$reseed[False-live_conversation-$SKILL_059-0.1.59]" "$reseed[True-live_conversation-$SKILL_059-0.1.59]"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            git diff --name-only --diff-filter=AM -z "$QA_BASE" "$QA_PRODUCT" -- '*.py' > "$QA_TMP/lint-paths"
+            mapfile -d '' -t paths < "$QA_TMP/lint-paths"
+            (( ${#paths[@]} > 0 ))
+            "$QA_PY" -I -B -m ruff check --no-cache --select F -- "${paths[@]}"
+            witness structure tests/test_docs_sync.py tests/test_domain_manifest.py \
+              tests/test_architecture_facts.py::test_every_frozen_contract_row_is_reachable_from_its_owner_file \
+              tests/test_generated_inventories.py::test_every_frozen_contract_reference_resolves
+            unset GITHUB_EVENT_NAME  # Explicit pairwise comparison, not a release-branch push.
+            OURO_SIZE_RATCHET_BASE_REF="$QA_BASE" OURO_BOOK_GROWTH_MODE=block witness size -m size_ratchet \
+              tests/test_smoke.py tests/test_reference_book_budgets.py tests/test_repo_health_smoke.py
+          fi
+          [[ "$(git rev-parse HEAD)" == "$QA_PRODUCT" && "$(git write-tree)" == "$EXPECTED_TREE" ]]
+          [[ -z "$(git status --porcelain --untracked-files=all)" ]]
