@@ -324,7 +324,11 @@ def _check_activity_reflow(browser, engine, url, evidence, set_clock, carried, a
     page.evaluate("""() => addEventListener('pointerdown', event => {
         window.pressedControl = event.target.closest('button')?.dataset.id || '';
     }, true)""")
-    x, y = point(trigger, box(trigger)["height"] + 20)
+    # The warning wraps differently across fonts. Measure the landing spot, then restore
+    # the gap before pressing. Stay in the upper part of Stop, clear of the next row.
+    assert repaint(failed=True) > 2
+    x, y = point(trigger, box(trigger)["height"] / 4)
+    assert repaint() < -2
     assert not on_trigger(x, y)
     down(x, y)
     assert page.evaluate('window.pressedControl') == ''
