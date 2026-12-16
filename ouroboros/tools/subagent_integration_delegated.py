@@ -26,7 +26,9 @@ from ouroboros.delegate_named_evidence import (
 from ouroboros.runtime_mode_policy import protected_paths_in
 from ouroboros.workspace_copies import protected_apply_refusal, protected_write_admitted
 from ouroboros.tool_capabilities import ACTING_SUBAGENT_MODE
-from ouroboros.workspace_patch_rules import declared_capture_paths, format_patch_exclusions, unapplied_file_rows
+from ouroboros.workspace_patch_rules import (
+    declared_capture_paths, format_patch_exclusions, recovery_path_apply_refusal, unapplied_file_rows,
+)
 from ouroboros.tools.patch_staging import (
     apply_and_stage, apply_failure_detail, apply_failure_receipt, index_entries, sparse_absent, staged_postimage,
     staging_receipt, target_root_facts,
@@ -611,10 +613,12 @@ def _locked_apply(
     ctx: ToolContext, target: pathlib.Path, patch_path: pathlib.Path,
     ordered_touched: List[str], baseline_sha: str, *, file_changes=None, file_baseline=None,
     admission_check=None, three_way: bool = False, baseline_entries=None, observe_completion=False,
+    locked_preflight: Callable[[], str] | None = None,
 ) -> Dict[str, Any]:
     """Apply one captured patch under the repo git lock — mechanics only.
 
     Returns admission/read facts and the mutation facts from ``apply_and_stage``.
+    A locked preflight may refuse before preparation or apply; its caller owns any apply intent.
     Only an observed staging success can carry a receipt-only retry's postimage.
     """
     from ouroboros.tools.git import _acquire_git_lock, _release_git_lock
@@ -633,6 +637,8 @@ def _locked_apply(
         result["lock_error"] = f"{type(exc).__name__}: {exc}"
         return result
     try:
+        if locked_preflight and (refusal := locked_preflight()):
+            return {**result, "preflight_refusal": refusal}
         # DRIFT IS PROVEN, NOT INFERRED. `git apply` relocates hunks by offset, so a
         # target that moved since the snapshot can still take the patch — at a
         # shifted position, silently. Under the same lock that serializes the
@@ -1078,13 +1084,13 @@ def _integrate_git_capture(ctx, entry, decision, reason, manifest, cap_dir, orph
 
     patch_touched, parse_error = (_si()._patch_touched_paths(patch_path, target)
                                   if patch_path.exists() else (set(), ""))
-    patch_touched.update(row["path"] for row in file_changes)
     if parse_error:
         return (
             f"⚠️ INTEGRATE_PATCH_UNREADABLE: cannot parse run {rid}'s captured patch "
             f"(git apply --numstat failed): {parse_error[:300]}"
         )
-    ordered_touched = sorted(patch_touched)
+    apply_paths = patch_touched | {row["path"] for row in file_changes}
+    ordered_touched = sorted(apply_paths)
     runtime_mode = _si()._integration_runtime_mode(ctx)
     target_is_body = (source_is_system_repo(target, system_repo_dir_for(ctx))
                       if orphan_of else _si()._target_is_system_repo(ctx))
@@ -1113,28 +1119,34 @@ def _integrate_git_capture(ctx, entry, decision, reason, manifest, cap_dir, orph
                                        admission_refusal, _dispose)
     if admission_result is not None:
         return admission_result
-    # CR1-3, owed-before-sent: the durable apply-intent row lands BEFORE the tree
-    # can be mutated. Without it, a crash between `git apply` and the disposition
-    # row replays as "never applied", and a later reject records a false rejection
-    # over a modified, staged tree. An unlanded intent row refuses the mutation
-    # outright (same doctrine as record_start_requested).
-    from uuid import uuid4
-    # The intent names its author, the one task whose verdict row a receipt-only retry may read.
-    if not custody.record_patch_apply_started(drive, entry, target_root=str(target), apply_idempotency_key=uuid4().hex,
-                                              applied_by_task_id=task_id_for_artifacts(ctx)):
-        return (
-            f"⚠️ INTEGRATE_INTENT_UNWRITTEN: the durable apply-intent row for run "
-            f"{rid} could not be written, so a crash mid-apply would leave the "
-            "tree state unaccountable. Refusing to mutate; fix the drive/event "
-            "log and retry. Nothing was changed."
-        )
-    from ouroboros.headless import begin_native_capture_update
-    try:
-        begin_native_capture_update(drive, entry)
-    except Exception as exc:
-        custody.record_patch_apply_resolved(drive, entry, reason="native_capture_unavailable")
-        _native_effect(drive, entry, {"proc": None})
-        return f"⚠️ INTEGRATE_NATIVE_CAPTURE_UNAVAILABLE: {exc}. No target files changed."
+    has_recovery = any(unapplied_file_rows(manifest))
+
+    def begin_apply():
+        if has_recovery and (refusal := recovery_path_apply_refusal(target, manifest, apply_paths)):
+            return refusal
+        # The intent precedes any effect so a crash cannot authorize a false rejection.
+        # Its author names the verdict a receipt-only retry may read.
+        from uuid import uuid4
+
+        if not custody.record_patch_apply_started(drive, entry, target_root=str(target), apply_idempotency_key=uuid4().hex,
+                                                  applied_by_task_id=task_id_for_artifacts(ctx)):
+            return (
+                f"⚠️ INTEGRATE_INTENT_UNWRITTEN: the durable apply-intent row for run "
+                f"{rid} could not be written, so a crash mid-apply would leave the "
+                "tree state unaccountable. Refusing to mutate; fix the drive/event "
+                "log and retry. Nothing was changed."
+            )
+        from ouroboros.headless import begin_native_capture_update
+        try:
+            begin_native_capture_update(drive, entry)
+        except Exception as exc:
+            custody.record_patch_apply_resolved(drive, entry, reason="native_capture_unavailable")
+            _native_effect(drive, entry, {"proc": None})
+            return f"⚠️ INTEGRATE_NATIVE_CAPTURE_UNAVAILABLE: {exc}. No target files changed."
+        return ""
+
+    if not has_recovery and (refusal := begin_apply()):
+        return refusal
     file_options = {}
     if file_changes:
         from ouroboros.subagent_worktrees import find_execution_snapshot
@@ -1142,7 +1154,10 @@ def _integrate_git_capture(ctx, entry, decision, reason, manifest, cap_dir, orph
         file_options = {"file_changes": file_changes, "file_baseline": snapshot.get("file_baseline") or {}}
     outcome = _si()._locked_apply(
         ctx, target, patch_path, ordered_touched, entry.baseline_sha, baseline_entries=manifest.get("baseline_entries"),
-        admission_check=admission_refusal, observe_completion=True, **file_options)
+        admission_check=admission_refusal, observe_completion=True,
+        locked_preflight=begin_apply if has_recovery else None, **file_options)
+    if refusal := outcome.get("preflight_refusal"):
+        return refusal
     staging_failure, reverted = apply_failure_detail(outcome), outcome.get("reverted", False)
     reached = outcome.get("transfer_reached") is True
     if staging_failure and reached and not reverted:
@@ -1165,16 +1180,18 @@ def _integrate_git_capture(ctx, entry, decision, reason, manifest, cap_dir, orph
             f"{format_patch_exclusions(manifest, file_changes, 'incomplete')}\nDetails: {staging_failure}"
         )
         return apply_failure_receipt(ctx, text, target, ordered_touched, reached=reached, disposition_recorded=False)
-    native_gap = _native_effect(drive, entry, outcome)  # failure keeps the debt, never changes the effect
-    if outcome.get("admission_refusal"):
-        custody.record_patch_apply_resolved(drive, entry, reason="authority_changed")
-        return outcome["admission_refusal"]
     if outcome.get("lock_error"):
-        custody.record_patch_apply_resolved(drive, entry, reason="lock_error")
+        if not has_recovery:  # only that path recorded an intent before acquiring the lock
+            _native_effect(drive, entry, outcome)
+            custody.record_patch_apply_resolved(drive, entry, reason="lock_error")
         return (
             f"⚠️ INTEGRATE_NOT_STARTED: run {rid} into {target}: the target is busy "
             f"({outcome['lock_error']}). Retry later."
         )
+    native_gap = _native_effect(drive, entry, outcome)  # failure keeps the debt, never changes the effect
+    if outcome.get("admission_refusal"):
+        custody.record_patch_apply_resolved(drive, entry, reason="authority_changed")
+        return outcome["admission_refusal"]
     if refusal := outcome.get("not_started"):
         custody.record_patch_apply_resolved(drive, entry, reason="apply_not_started")
         text = (f"⚠️ INTEGRATE_NOT_STARTED: run {rid} into {target}: {refusal}. "
