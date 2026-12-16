@@ -3,8 +3,9 @@
 
 import { fetchJson, isStoreMigrating, readStateJson } from './api_client.js';
 import { setInlineStatus } from './ui_helpers.js';
+import { bindOptionPress } from './ui_interactions.js';
 import { errorWords, escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
-import { fmt, tr } from './i18n.js';
+import { fmt, tr, translateNow } from './i18n.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { taskCancelPending } from './log_events.js';
 import { waitingModel } from './project_activity.js';
@@ -684,13 +685,12 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         section.drawn = value;
     }
 
-    // An open menu's Stop… moved by what a draw or a status line above it said (a row re-worded, a failed read's
-    // sentence come or gone) is placed beside it again once both are written, never between them (DESIGN principle 6).
-    const refitMenu = () => refitTaskControlMenu(mount);
+    // Only the queue has task menus. Measure after both the rows and the status above them are in place.
     const redraw = (section, index) => {
-        if (!destroyed && section.drawn) { draw(index, section.drawn, false); refitMenu(); }
+        if (destroyed || !section.drawn) return;
+        draw(index, section.drawn, false);
+        refitTaskControlMenu(section.root);
     };
-
 
     async function refresh({ confirmedState } = {}) {
         if (destroyed) return;
@@ -702,11 +702,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             root.setAttribute('aria-busy', 'true');
             if (!drawn) setInlineStatus(status, 'Loading…');
         });
-        refitMenu();
-        // One read per endpoint. Each section paints from its own reads as they settle — the queue from its rows
-        // and the accepted state, Background from the state and the kept services, Scheduled from its list — so no
-        // section waits for a read it does not consume: a slow schedules or kept read never holds the queue's rows
-        // (and the control rights their buttons carry) for state a Resume has already accepted.
+        // Share one read per endpoint. A Resume's queue and controls must not wait for schedules or kept services.
         stateRead = confirmedState ? Promise.resolve(confirmedState) : readStateJson();
         // This view renders only the queue; queue_only skips the whole task-results scan server-side (v6.9x P2).
         const queueRead = getJson('/api/tasks?queue_only=1');
@@ -748,8 +744,10 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                         ? 'Could not refresh. Previously loaded values shown; current state is unknown. Reopen Activity to try again.'
                         : 'Could not load. Current state is unknown. Reopen Activity to try again.', 'error');
                 }
+                // A pending task detail can open its menu before the translation overlay's next frame.
+                if (index === 0) translateNow(status);
             } finally {
-                refitMenu();
+                refitTaskControlMenu(root);
             }
         };
         await Promise.all(reads.map(async (read, index) => {
@@ -759,11 +757,8 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         }));
     }
 
-    // A Resume's confirmation is the state read its own refresh performs (`readStateJson`): the ONE accepted
-    // state — no second GET beside the repaint — and none of the unrelated sections' reads prolongs a pending
-    // Resume (that read's own lifetime bounds it). The queue repaints from that same accepted state as soon as
-    // its own rows arrive, so both doors — a work's controls from `lastCensus`, a row button's repainted
-    // dataset — read what the fresh snapshot said, never the state before the press.
+    // The same bounded state read confirms Resume and supplies the work controls and row buttons on repaint.
+    // No second GET; the queue can paint as soon as its own rows arrive.
     const resumeSettled = () => {
         refresh();
         return stateRead;
@@ -787,10 +782,8 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         return outcome;
     }
 
-    mount.addEventListener('click', async (event) => {
-        if (destroyed || openTaskReference(event)) return;
-        const btn = event.target.closest('[data-act]');
-        if (!btn || busy || btn.dataset.act === 'schedule-text') return;
+    async function activate(btn) {
+        if (!btn || destroyed || busy || btn.dataset.act === 'schedule-text') return;
         const act = btn.dataset.act;
         const id = btn.dataset.id || '';
         if (act === 'bg-open') { openDashboardTab?.('consciousness'); return; }
@@ -801,6 +794,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             return;
         }
         if (act === 'task-control') {
+            if (btn.disabled || !btn.getClientRects().length) return;
             const hasHelperAttempt = Object.hasOwn(btn.dataset, 'helperExpiredAttempt');
             const helperAttempt = hasHelperAttempt ? Number(btn.dataset.helperExpiredAttempt) : null;
             const canStopHelper = (requireAnchor = true) => !destroyed && mount.isConnected !== false
@@ -964,7 +958,16 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             if (!confirming && !switching) btn.disabled = false;
             if (shouldRefresh && !destroyed) await refresh({ confirmedState });
         }
-    });
+    }
+
+    // A longer caption can move Stop… during a press. Keep the original trigger, not the one now under a tap.
+    const onClick = (event) => {
+        if (destroyed || openTaskReference(event)) return;
+        const btn = event.target.closest('[data-act]');
+        if (btn?.dataset.act !== 'task-control') return activate(btn);
+    };
+    mount.addEventListener('click', onClick);
+    const unbindTaskPress = bindOptionPress(mount, '[data-act="task-control"]', activate);
 
     // Its row chosen or the Dashboard shown (a visit sends no tab event, as Costs' return): once the navigation settles, as
     // a jump names its page right after the visit, Activity reads if its panel has a box (it is the page in front; one
@@ -983,6 +986,8 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
     return { refresh, destroy() {
         destroyed = true;
         switchReads.abort();
+        unbindTaskPress();
+        mount.removeEventListener('click', onClick);
         lastQueue = null;
         lastCensus = lastHelperCensus = null;
         lastCloseOffers = new Map();

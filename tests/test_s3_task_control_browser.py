@@ -711,11 +711,11 @@ def test_s3_activity_tab_dropdown_parity_and_no_chat_hurry(direct_server_with_da
                 on.focus()
                 on.evaluate("(node) => { node.__s3Focus = true; }")
                 spent = page.locator('#dashboard-panel-activity .activity-row[data-row-key="act-1"] > .activity-sub')
+                # Both clocks are said in the formatter's words (web/tests/activity_elapsed_words.test.js pins them).
+                both = page.evaluate("async () => (await import('/static/modules/activity_clock.js'))"
+                                     ".queueClockWords(240, 7200)")
                 for clocks, words in (({"runtime_sec": 42}, "42s"),
-                                      # Each shown duration keeps its number and unit together with a no-break
-                                      # space (#5506), only while both clocks are said.
-                                      ({"started_at": 1_700_000_000, "runtime_sec": 240, "execution_sec": 7200},
-                                       "4\xa0min elapsed · 2\xa0h counted as execution, including earlier runs"),
+                                      ({"started_at": 1_700_000_000, "runtime_sec": 240, "execution_sec": 7200}, both),
                                       ({"runtime_sec": 75, "execution_sec": 75}, "1 min")):
                     refresh_queue(page, True, clocks)
                     _scrolls_settled(page)  # frames for the trigger's observer: a replaced row would close the menu

@@ -56,6 +56,7 @@ def test_activity_renders_the_real_gateway_members_without_inventing_unknowns(tm
     # Activity, workRowView, memberState and controls remain production JS.
     script = """
 import { initActivity } from './modules/activity.js';
+import { queueClockWords } from './modules/activity_clock.js';
 import { setup } from './tests/dashboard_dom_fixture.js';
 let raw = '';
 for await (const chunk of process.stdin) raw += chunk;
@@ -69,21 +70,22 @@ const activity = initActivity({mount, ws});
 try {
     await activity.refresh();
     const rows = mount.querySelector('[data-activity-section="queue"]').querySelectorAll('.activity-row');
-    process.stdout.write(JSON.stringify(Object.fromEntries(rows.map(row => {
+    process.stdout.write(JSON.stringify({said: queueClockWords(600, 1920), rows: Object.fromEntries(rows.map(row => {
         const button = row.querySelector('button');
         return [button.dataset.id, {text: row.textContent, resume: button.dataset.resume === '1'}];
-    }))));
+    }))}));
 } finally {activity.destroy(); cleanup.reverse().forEach(f => f());}
 """
     rendered = subprocess.run([NODE_BIN, "--input-type=module", "-e", script],
                               input=json.dumps({"state": body, "queue": queue_body}),
                               text=True, encoding="utf-8", capture_output=True, cwd=WEB_ROOT, timeout=30)
     assert rendered.returncode == 0, rendered.stderr
-    rows = json.loads(rendered.stdout)
+    out = json.loads(rendered.stdout)
+    rows = out["rows"]
     assert set(rows) == set(members)
-    # The same real queue read times 10 minutes since the origin and 32, with the 30 carried, against the execution
-    # budget. Each shown duration keeps its number and unit together (a no-break space, #5506).
-    assert "· 10\xa0min elapsed · 32\xa0min counted as execution, including earlier runs" in rows["warm-sleeper"]["text"]
+    # 10 minutes elapsed, 2 counted here plus 30 carried. Only the formatter test pins the full sentence.
+    assert "10\xa0min" in out["said"] and "32\xa0min" in out["said"]
+    assert f"· {out['said']}" in rows["warm-sleeper"]["text"], (out["said"], rows["warm-sleeper"])
     # A row without a recorded start says no time, though its carried execution is 10 minutes; a queued one none.
     for task in ("warm-author", "child-new"):
         assert not _CLOCK.search(rows[task]["text"]), rows[task]
