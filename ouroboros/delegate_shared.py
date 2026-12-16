@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import pathlib
+from dataclasses import dataclass, field
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from ouroboros import delegate_custody as custody
@@ -36,6 +37,19 @@ from ouroboros.tools.tool_result import (
 )
 
 log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class SubagentSelectionError(ValueError):
+    """Typed scheduling/start refusal, safe to project directly to a tool result."""
+
+    code: str
+    detail: str
+    facts: Mapping[str, Any] = field(default_factory=dict)  # typed refusal facts, e.g. per-entry results
+
+    def __str__(self) -> str:
+        return f"{self.code}: {self.detail}"
+
 
 # The two host classes the owner's rule leaves for this family (ARCHITECTURE
 # §"Tool capability and execution": a refusal is recorded as a refusal, and a
@@ -79,6 +93,11 @@ _AGENT_FAULT_REASONS = frozenset({
     "payload_binding_mismatch",
     "payload_selector_incomplete",
     "payload_selector_unresolved",
+    # Persistent beside continue_from (a continuation keeps its run's mode), an explicit effort or plan mode, and
+    # words that are not my human's. A row's own lock stays a substrate refusal.
+    "persistent_continuation_conflict",
+    "persistent_selector_conflict",
+    "persistent_words_unverified",
     "retry_prompt_mismatch",
     "retry_selector_conflict",
     "run_selector_conflict",
