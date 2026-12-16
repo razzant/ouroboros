@@ -1,4 +1,4 @@
-"""Reuse verified evidence parts inside one bounded, physical-root-keyed read or write scope."""
+"""Order packed reads and reuse verified evidence parts in a bounded, physical-root-keyed scope."""
 from __future__ import annotations
 
 import collections
@@ -81,7 +81,7 @@ class PackedReadOrder:
             for position, warm in hints(views):
                 self._order(position, warm)
         if not self.after_packed:
-            self.reading_loose = False
+            self.reading_loose = self.hinted = False
             for position, node in self.late_checkpoints:
                 self._order(position, node)
             self.late_checkpoints.clear()
@@ -183,7 +183,7 @@ class PackedPartReplay:
             if self.pack_stamp(name) != stamp:
                 return None
             if cached is not None:
-                return cached  # cache entry was decoded and verified at this selected position
+                return cached if len(cached) == size else None
             with confined_directory(self.anchor, self.child_parts) as child:
                 if child.revision()[:2] != self.child_id:
                     return None
@@ -254,31 +254,37 @@ class LooseViewHintBatch:
 
 
 class PartCache:
-    """The parts one scope already read, newest kept, bounded by ``PART_CACHE_BYTES``; ``packed_only`` keeps only
-    parts whose root holds no loose copy, the ones a read decodes from a pack."""
+    """One bounded LRU of (bytes, taskless proof) entries; ``packed_only`` skips parts with a loose whole copy.
+
+    Only a verified taskless read or a direct shared placement earns taskless reuse. Warming and refilling
+    a pack member do not establish this on their own.
+    """
 
     def __init__(self, limit: int, packed_only: bool = False, replay: Optional[PackedPartReplay] = None) -> None:
         self.limit, self.size, self.parts, self.packed_only = limit, 0, collections.OrderedDict(), packed_only
         self.replay = replay
 
-    def get(self, key: tuple) -> Optional[bytes]:
-        raw = self.parts.get(key)
-        if raw is not None:
-            self.parts.move_to_end(key)
-        return raw
+    def get(self, key: tuple, *, taskless: bool = False) -> Optional[bytes]:
+        entry = self.parts.get(key)
+        if entry is None or (taskless and not entry[1]):
+            return None
+        self.parts.move_to_end(key)
+        return entry[0]
 
-    def put(self, key: tuple, raw: bytes) -> None:
+    def put(self, key: tuple, raw: bytes, *, taskless: bool = False) -> None:
         if len(raw) > self.raw_budget:
             return
-        self.size += len(raw) - len(self.parts.pop(key, b""))  # a part offered again replaces its copy, newest
-        self.parts[key] = raw
+        old, was_taskless = self.parts.pop(key, (b"", False))
+        self.size += len(raw) - len(old)
+        self.parts[key] = (raw, taskless or was_taskless)
         self.trim()
 
     def move(self, source: tuple, target: tuple) -> None:
-        """Demand just verified the warmed placement. Re-key the same bytes without charging them twice."""
-        raw = self.parts.pop(source)
-        self.size -= len(self.parts.pop(target, b""))
-        self.parts[target] = raw
+        """Move verified warm bytes without giving them stronger provenance than the target already had."""
+        raw, _ = self.parts.pop(source)
+        old, taskless = self.parts.pop(target, (b"", False))
+        self.size -= len(old)
+        self.parts[target] = (raw, taskless)
 
     @property
     def raw_budget(self) -> int:
@@ -287,12 +293,12 @@ class PartCache:
     def trim(self) -> None:
         budget = self.raw_budget
         while self.parts and self.size > budget:
-            _, old = self.parts.popitem(last=False)
+            _key, (old, _taskless) = self.parts.popitem(last=False)
             self.size -= len(old)
 
-    def offer(self, root: Any, sha256: str, raw: bytes) -> None:
+    def offer(self, root: Any, sha256: str, raw: bytes, *, place: Optional[str] = None, taskless: bool) -> None:
         if not (self.packed_only and (pathlib.Path(root) / "observability" / "blobs" / f"{sha256}.json.gz").is_file()):
-            self.put((os.path.realpath(root), sha256), raw)
+            self.put((place if place is not None else os.path.realpath(root), sha256), raw, taskless=taskless)
 
 
 # Nested scopes join the outer walk; no bytes or admission decisions outlive it.
@@ -311,11 +317,3 @@ def part_cache_scope(*, packed_only: bool = False, replay: Optional[PackedPartRe
         yield
     finally:
         active_part_cache.reset(token)
-
-
-def remember_part(root: Any, sha256: str, raw: bytes) -> None:
-    """Offer bytes verified at ``root`` to the current scope: a view reassembled there later need not decode them.
-    Keyed by root, so one root's bytes never answer a check of another's."""
-    cache = active_part_cache.get()
-    if cache is not None:
-        cache.offer(root, sha256, raw)

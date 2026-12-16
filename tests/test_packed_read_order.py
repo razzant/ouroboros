@@ -150,6 +150,40 @@ def test_a_view_skeleton_still_follows_its_packed_parts(tmp_path):
     assert [walk.order.take(walk._position, lambda _: ())[0]["key"] for _ in range(2)] == ["part", "skeleton"]
 
 
+def test_new_drain_orders_known_checkpoints_and_hints_each_loose_batch(tmp_path, monkeypatch):
+    walk = source_retention.RetentionWalk(tmp_path, tmp_path, {})
+    seen, hinted = [], []
+
+    def queue(key, offset=None, kind="blob"):
+        walk.order.enqueue({"key": key, "ref": {"kind": "json", "key": key}, "task_id": "task", "kind": kind,
+                            "carrier": "call_request",
+                            "position": ("pack", offset) if offset is not None else ()})
+
+    def consume(node, _data):
+        seen.append(node["key"])
+        if node["key"] == "two":
+            queue("late", 20, "source")
+        elif node["key"] == "late":
+            queue("three")
+
+    def hints(_root, loose, *_args, **_kwargs):
+        hinted.extend(ref["key"] for _, ref in loose)
+        return ()
+
+    walk._position = lambda node: node["position"]
+    walk._read_source = lambda node: (None, None)
+    walk._blob = walk._source = consume
+    monkeypatch.setattr(packs, "loose_view_part_hints", hints)
+    queue("one")
+    walk.drain()
+    queue("low", 0, "source")
+    queue("high", 40)
+    queue("two")
+    walk.drain()
+    assert seen == ["one", "low", "high", "two", "late", "three"]
+    assert hinted == ["one", "two", "three"]
+
+
 def test_two_carriers_of_one_member_read_it_once(root, tmp_path, monkeypatch):
     task, child, calls = _packed_task(root)
     # The same blob, reached through a second carrier (a shared part), sorts next to its first read.
@@ -194,13 +228,16 @@ def test_a_part_cached_for_one_root_never_answers_for_another(root, tmp_path):
     digest = token_digests(packs.read_loose_gzip(packs.shared_placement_path(root, ref["sha256"])))[0]
     lost = root / "observability" / "blobs" / f"{digest}.json.gz"
     raw = packs.read_loose_gzip(lost)
+    _blob(other, raw)
     lost.unlink()
     whole = {**ref, "path": ""}
     with packs.part_cache_scope():
-        packs.remember_part(other, digest, raw)
+        assert packs.shared_part_reader(other)(digest) == raw
         with pytest.raises(FileNotFoundError):
             packs.blob_bytes(root, whole)
-        packs.remember_part(root, digest, raw)
+        _blob(root, raw)
+        assert packs.shared_part_reader(root)(digest) == raw
+        lost.unlink()
         assert packs.blob_bytes(root, whole)
 
 
@@ -251,13 +288,16 @@ def test_members_sharing_an_offset_are_each_read_as_themselves(root, tmp_path):
 
 
 def test_a_part_offered_again_is_counted_once():
-    """A part offered again replaces its copy: the bound counts its bytes once and evicts nothing that fits."""
+    """Promotion of a part's provenance neither doubles its charge nor drops known taskless proof on a later offer."""
     cache = PartCache(10)
-    cache.put(("root", "a"), b"12345")
-    cache.put(("root", "b"), b"1234")
-    cache.put(("root", "a"), b"12345")
-    assert cache.size == sum(len(raw) for raw in cache.parts.values()) == 9
-    assert (cache.get(("root", "a")), cache.get(("root", "b"))) == (b"12345", b"1234")
+    part, neighbor = ("root", "a"), ("root", "b")
+    cache.put(part, b"12345")
+    cache.put(neighbor, b"1234")
+    assert cache.get(part, taskless=True) is None
+    cache.put(part, b"12345", taskless=True)
+    cache.put(part, b"12345")
+    assert cache.size == sum(len(raw) for raw, _ in cache.parts.values()) == 9
+    assert (cache.get(part, taskless=True), cache.get(neighbor)) == (b"12345", b"1234")
 
 
 def test_a_response_two_carriers_read_apart_is_counted_once_by_the_part_cache(root, tmp_path, monkeypatch):
@@ -278,10 +318,10 @@ def test_a_response_two_carriers_read_apart_is_counted_once_by_the_part_cache(ro
                          payload={"response_ref": carried})
     offers, put = [], PartCache.put
 
-    def accounted(cache, key, raw):
+    def accounted(cache, key, raw, **kwargs):
         offers.append(key in cache.parts)
-        put(cache, key, raw)
-        assert cache.size == sum(len(part) for part in cache.parts.values()), (cache.size, offers)
+        put(cache, key, raw, **kwargs)
+        assert cache.size == sum(len(part) for part, _ in cache.parts.values()), (cache.size, offers)
 
     monkeypatch.setattr(PartCache, "put", accounted)
     _proven(_walk(root, child, task))
@@ -449,12 +489,17 @@ def _seed_legacy_view(parent, child, messages, index):
 
 
 @pytest.mark.parametrize("with_declared_parts", [False, True])
-def test_unlisted_parts_of_many_loose_views_get_one_ordered_sweep(root, monkeypatch, with_declared_parts):
+@pytest.mark.parametrize("first_child_only", [False, True])
+def test_unlisted_parts_of_many_loose_views_get_one_ordered_sweep(root, monkeypatch, with_declared_parts, first_child_only):
     messages, parts, _ = _legacy_parent_parts(root, wide=True)
     task = "unlisted-walk"
     child = headless.prepare_task_drive(root, task, "empty")
+    new = {"role": "user", "content": "Unlisted new turn beside the producer"}
+    new_digest = hashlib.sha256(obs._json_bytes(new)).hexdigest()
     for number in range(4):
         ordered = list(reversed(messages)) if number % 2 == 0 else messages[1:] + messages[:1]
+        if first_child_only and number == 0:
+            ordered.insert(0, new)
         obs.persist_call(child, task_id=task, call_id=f"llm_{number}_request", call_type="llm_request",
                          payload={"messages": ordered + ([{"content": "child only"}] if number == 3 else []),
                                   "fixture": number})
@@ -468,7 +513,8 @@ def test_unlisted_parts_of_many_loose_views_get_one_ordered_sweep(root, monkeypa
         path = obs.call_manifest_path(child, task, f"llm_{number}_request")
         manifest = json.loads(path.read_bytes())
         manifest["shared_parts"] = [part for part in manifest.get("shared_parts", [])
-                                    if part["sha256"] not in archived or part["sha256"] in declared]
+                                    if part["sha256"] != new_digest
+                                    and (part["sha256"] not in archived or part["sha256"] in declared)]
         if number == 0:
             assert {part["sha256"] for part in manifest["shared_parts"]} == declared
         path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -476,12 +522,16 @@ def test_unlisted_parts_of_many_loose_views_get_one_ordered_sweep(root, monkeypa
         skeleton = packs.shared_placement_path(child, ref["sha256"])
         if number == 0:
             # The first demanded view visits each generation from the largest member to the smallest.
-            assert token_digests(packs.read_loose_gzip(skeleton)) == [part["sha256"] for part in reversed(parts)]
+            assert token_digests(packs.read_loose_gzip(skeleton)) == (
+                ([new_digest] if first_child_only else []) + [part["sha256"] for part in reversed(parts)])
         checks.append((ref, packs.blob_bytes(child, ref, task_id=task)))
-        if number % 2 == 0:  # a parent splice and a fresh destination/_carry_parts are both exercised
+        if number % 2 == 0 and not (first_child_only and number == 0):
             destination = packs.shared_placement_path(root, ref["sha256"])
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(skeleton.read_bytes())
+        elif number == 0:
+            assert not packs.shared_placement_path(root, ref["sha256"]).exists()
+            assert packs.read_position(root, sha256=new_digest, kind="json", task_id=task) is None
 
     reads = count_packed_reads(monkeypatch)
     decoding = count_decoding(monkeypatch)
@@ -490,20 +540,60 @@ def test_unlisted_parts_of_many_loose_views_get_one_ordered_sweep(root, monkeypa
     assert len(reads) == len(parts) and set(reads.values()) == {1}, reads
     extent = sum(row["raw_total"] for _, row in packs.list_sidecars(root))
     assert decoding["decoded"] == extent, decoding
+    release_pack_readers(root)
     for ref, raw in checks:
         assert packs.blob_bytes(root, {**ref, "path": ""}, task_id=task) == raw
 
 
-def test_incomplete_skeleton_does_not_prefetch_a_later_view_before_ascending_demand(root, monkeypatch):
+@pytest.mark.parametrize("miss", ["complete", "incomplete", "legacy_fault", "busy", "no_index", "own_sidecar"])
+def test_only_a_confirmed_part_miss_lets_later_hints_run(root, monkeypatch, miss):
+    from ouroboros import store
+
+    task = "part-miss"
+    child = headless.prepare_task_drive(root, task, "empty")
+    first, last = (legacy.member(obs._json_bytes({"content": text})) for text in ("child only", "archived"))
+    for part in (first, last):
+        _blob(child, part["data"])
+    pack, sidecar = legacy.write_pack(root, task, 1, [last])
+    if miss != "no_index":
+        legacy.index(root, pack, sidecar)
+    if miss in {"incomplete", "legacy_fault"}:
+        key = "sidecar_error_names" if miss == "incomplete" else "sidecar_errors"
+        value = "older.members.json" if miss == "incomplete" else "evidence_corrupt: unreadable sidecar older.members.json"
+        with packs.open_index(root, write=True) as conn:
+            conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, json.dumps([value])))
+    if miss == "own_sidecar":
+        (pack.parent / packs.sidecar_name(task, 1)).write_bytes(b"unreadable own generation")
+    opens, open_index = [], packs.open_index
+
+    def counted(where, **kwargs):
+        opens.append((where, kwargs))
+        if miss == "busy":
+            raise store.StoreBusy("busy synthetic index", reason="contention")
+        return open_index(where, **kwargs)
+
+    monkeypatch.setattr(packs, "open_index", counted)
+    reads = count_packed_reads(monkeypatch)
+    with packs.part_cache_scope(packed_only=True, replay=PackedPartReplay(root, child)):
+        _read_part_hints(root, task, [first["sha256"], last["sha256"]])
+    assert reads == ({(pack.name, 0): 1} if miss == "complete" else {}), reads
+    assert opens == ([(root, {"wait_sec": 0, "observe": False})]
+                     if miss not in {"no_index", "own_sidecar"} else []), opens
+    assert not (pack.parent / packs.DAMAGED_MARK).exists()
+
+
+@pytest.mark.parametrize("unresolved", ["oversize", "no_twin"])
+def test_incomplete_skeleton_does_not_prefetch_a_later_view_before_ascending_demand(root, monkeypatch, unresolved):
     messages, parts, paths = _legacy_parent_parts(root, wide=True)
     task = "oversize-skeleton"
     child = headless.prepare_task_drive(root, task, "empty")
-    for part in parts[::2]:
+    for part in parts[::2] if unresolved == "oversize" else parts[2::2]:
         _blob(child, part["data"])
-    views = [_seed_legacy_view(root, child, messages[:4:2], "x" * packs.READ_CHUNK),
+    views = [_seed_legacy_view(root, child, messages[:4:2], "x" * packs.READ_CHUNK if unresolved == "oversize" else 0),
              _seed_legacy_view(root, child, messages[4::2], 1)]
     first, second = (packs.shared_placement_path(root, ref["sha256"]) for ref, _ in views)
-    assert len(packs.read_loose_gzip(first)) > packs.READ_CHUNK > len(packs.read_loose_gzip(second))
+    assert (len(packs.read_loose_gzip(first)) > packs.READ_CHUNK) == (unresolved == "oversize")
+    assert len(packs.read_loose_gzip(second)) < packs.READ_CHUNK
     pack = paths[0]
     sidecar = next(row for _, row in packs.list_sidecars(root) if row["generation"] == 1)
     offsets = [member["offset"] for member in sidecar["members"][1:]]
@@ -517,7 +607,8 @@ def test_incomplete_skeleton_does_not_prefetch_a_later_view_before_ascending_dem
         assert packs.blob_bytes(root, {**ref, "path": ""}, task_id=task) == raw
 
 
-def test_a_late_first_use_joins_the_sweep_after_many_small_skeletons(root, monkeypatch):
+@pytest.mark.parametrize("old_index", [False, True])
+def test_a_late_first_use_joins_the_sweep_after_many_small_skeletons(root, monkeypatch, old_index):
     task = "late-unlisted-part"
     child = headless.prepare_task_drive(root, task, "empty")
     low, high = {"content": "a" * (384 << 10)}, {"content": "b" * (385 << 10)}
@@ -525,6 +616,11 @@ def test_a_late_first_use_joins_the_sweep_after_many_small_skeletons(root, monke
     demand = legacy.member(b"p" * (386 << 10), kind="txt")
     pack, sidecar = legacy.write_pack(root, "earlier", 1, [*parts, demand])
     legacy.index(root, pack, sidecar)
+    if old_index:
+        with packs.open_index(root, write=True) as conn:
+            conn.execute("DROP TABLE xz_frames")
+        # A legacy one-stream pack large enough to ask the index whether it has any frame starts.
+        monkeypatch.setattr(packs, "XZ_FRAME_BYTES", sidecar["raw_total"] - 1)
     for part in parts:
         _blob(child, part["data"])  # cheap reloads, but only after the parent has independently verified its member
     views = [_seed_legacy_view(root, child, [message], f"{n}:" + "x" * (64 << 10))
@@ -543,6 +639,7 @@ def test_a_late_first_use_joins_the_sweep_after_many_small_skeletons(root, monke
     # Capping the sum of raw skeleton bytes at the cache limit sees only high. Demand for low then rewinds.
     assert decoding["starts"] == 1, decoding
     assert list(reads.items()) == [((pack.name, offset), 1) for offset in offsets], reads
+    assert not (packs.packs_dir(root) / packs.DAMAGED_MARK).exists()
     for ref, raw in views:
         assert packs.blob_bytes(root, {**ref, "path": ""}, task_id=task) == raw
     assert packs.blob_bytes(root, demand_ref, task_id=task) == demand["data"]
@@ -701,8 +798,9 @@ def test_reloaded_part_skips_gzip_within_a_drain_but_not_placement_lookup(root, 
     monkeypatch.setattr(packs, "open_index", open_catalog)
     for expected in (1, 2):
         with packs.part_cache_scope(packed_only=True, replay=replay):
+            read = packs.shared_part_reader(root, task_id=task)
             for _ in range(2):
-                assert packs.shared_part_bytes(root, part["sha256"], task_id=task) == part["data"]
+                assert read(part["sha256"]) == part["data"]
             assert len(gzip_opens) == expected
             assert index_opens == [True] * (2 * expected)  # even a cached reload needs the selected placement
     assert reads == {(pack.name, 0): 1}
@@ -807,7 +905,7 @@ def test_queued_hint_does_not_decode_a_part_that_demand_has_cached(root, monkeyp
         (_, warm), = packs.packed_part_hints(root, task, {part["sha256"]}, check_open=lambda: None)
         stored = obs.write_blob_bytes(root, part["data"], task_id=task)
         assert not pathlib.Path(stored["path"]).exists()
-        assert packs.shared_part_bytes(root, part["sha256"], task_id=task) == part["data"]
+        assert packs.shared_part_reader(root, task_id=task)(part["sha256"]) == part["data"]
         warm()
     assert not reads, reads  # no XZ witness exists; only the ordinary root/digest cache can cancel the hint
 
@@ -822,6 +920,10 @@ def test_direct_warm_moves_only_when_demand_selects_the_foreign_pack(root, monke
     _blob(child, part["data"])
     pack, sidecar = legacy.write_pack(root, "foreign", 1, [part])
     legacy.index(root, pack, sidecar)
+    view = tokenize({"messages": [message]}, obs._json_bytes)
+    digest, size = view.whole_digest()
+    obs._store_bodies(root, task, {obs.call_body_name(digest, "json", shared=True): view.skeleton})
+    container_ref = obs._blob_ref(root, digest, "json", size, task, shared=True)
     reads, catalog, open_index = count_packed_reads(monkeypatch), [], packs.open_index
 
     def counted(*args, **kwargs):
@@ -834,22 +936,26 @@ def test_direct_warm_moves_only_when_demand_selects_the_foreign_pack(root, monke
         cache = packs.active_part_cache.get()
         key = (str(root.resolve()), part["sha256"])
         assert cache.get(key) is None and cache.size == part["size"]
+        read = packs.shared_part_reader(root, task_id=task)
         if consumer == "record":
             assert packs.blob_bytes(root, ref, task_id=task, _part="record") == part["data"]
         elif consumer == "carry":
+            assert read(part["sha256"]) == part["data"]
             walk = source_retention.RetentionWalk(root, child, {})
-            skeleton = tokenize({"messages": [message]}, obs._json_bytes).skeleton
-            assert walk._carry_parts(skeleton, task) == 0  # the parent pack, not the child gzip, proved custody
+            assert walk._carry_parts(view.skeleton, task) == 0  # the parent pack, not the child gzip, proved custody
             assert (part["sha256"], "json") in walk.parent_proven
         else:
-            assert packs.shared_part_bytes(root, part["sha256"], task_id=task) == part["data"]
+            assert read(part["sha256"]) == part["data"]
         assert cache.get(key) == part["data"] and cache.size == part["size"]
         for _ in range(3):
-            assert packs.shared_part_bytes(root, part["sha256"], task_id=task) == part["data"]
-    assert catalog == [False, True] and reads == {(pack.name, 0): 1}
+            assert read(part["sha256"]) == part["data"]
+            assert obs.container_blob_bytes(root, container_ref) == view.whole()
+    assert catalog == [False, True] + [True] * (consumer == "carry")  # each fresh check still selects its placement
+    assert reads == {(pack.name, 0): 1}
 
 
-def test_changed_pack_cannot_consume_a_direct_warm_or_prove_custody(root, monkeypatch):
+@pytest.mark.parametrize("promoted", [False, True])
+def test_changed_pack_cannot_consume_a_direct_warm_or_prove_custody(root, monkeypatch, promoted):
     task = "stale-warm"
     child = headless.prepare_task_drive(root, task, "empty")
     part = legacy.member(b'{"value":1}')
@@ -859,12 +965,38 @@ def test_changed_pack_cannot_consume_a_direct_warm_or_prove_custody(root, monkey
     reads = count_packed_reads(monkeypatch)
     with packs.part_cache_scope(packed_only=True, replay=PackedPartReplay(root, child)):
         _read_part_hints(root, task, {part["sha256"]})
+        read = packs.shared_part_reader(root, task_id=task)
+        if promoted:
+            assert read(part["sha256"]) == part["data"]
         release_pack_readers(root)
         pack.write_bytes(b"changed XZ stream")
         with pytest.raises(packs.EvidenceCorrupt):
-            packs.shared_part_bytes(root, part["sha256"], task_id=task)
-        assert packs.active_part_cache.get().get((str(root.resolve()), part["sha256"])) is None
+            packs.blob_bytes(root, {**part, "encoding": "gzip"}, task_id=task, _part="check")
+        if not promoted:
+            with pytest.raises(packs.EvidenceCorrupt):
+                read(part["sha256"])
+            assert packs.active_part_cache.get().get((str(root.resolve()), part["sha256"])) is None
     assert sum(reads.values()) >= 2
+
+
+def test_a_loose_splice_resolves_its_cache_root_once(root, monkeypatch):
+    messages = [{"content": str(n)} for n in range(4)]
+    ref, whole = _seed_legacy_view(root, root, messages, 0)
+    realpath, paths = packs.os.path.realpath, []
+
+    def observed(path, *args, **kwargs):
+        if pathlib.Path(path) == root:
+            paths.append(path)
+        return realpath(path, *args, **kwargs)
+
+    with packs.part_cache_scope():
+        read = packs.shared_part_reader(root)
+        for message in messages:
+            raw = obs._json_bytes(message)
+            assert read(_blob(root, raw)["sha256"]) == raw
+        monkeypatch.setattr(packs.os.path, "realpath", observed)
+        assert packs.blob_bytes(root, {**ref, "path": ""}) == whole
+    assert paths == [root]
 
 
 @pytest.mark.parametrize("contended", [False, True])
@@ -945,6 +1077,148 @@ def test_container_fallback_keeps_its_full_part_budget(root, monkeypatch):
     assert len(reads) == len(parts) and set(reads.values()) == {1}, reads
     manifest = obs.read_call_manifest_ref(root, entry["manifest_ref"], task_id=task)
     assert obs.read_blob_ref(root, manifest["full_payload_ref"], task_id=task) == payload
+
+
+def test_sqlite_views_reuse_evicted_parts_from_the_selected_shared_index(root, monkeypatch):
+    task = "sqlite-evicted-parts"
+    child = headless.prepare_task_drive(root, task, "empty")
+    messages = [{"content": str(n) * ((8 << 10) + n)} for n in range(3)]
+    parts = [legacy.member(obs._json_bytes(message)) for message in messages]
+    pack, sidecar = legacy.write_pack(root, "earlier", 1, parts)
+    legacy.index(root, pack, sidecar)
+    for part in parts:
+        _blob(child, part["data"])
+    limit = 16 << 10
+    assert max(part["size"] for part in parts) < limit < sum(part["size"] for part in parts)
+    monkeypatch.setattr(evidence_part_cache, "PART_CACHE_BYTES", limit)
+    reads = count_packed_reads(monkeypatch)
+    state = {"status": "complete", "promoted_ref_count": 0, "pending_refs": [], "unavailable_refs": []}
+    with source_retention.retention_walk(root, child, state) as walk:
+        for pos in range(2):
+            view = tokenize({"messages": messages, "view": pos}, obs._json_bytes)
+            digest, size = view.whole_digest()
+            name = obs.call_body_name(digest, "json", shared=True)
+            obs._store_bodies(child, task, {name: view.skeleton})
+            ref = obs._blob_ref(child, digest, "json", size, task, shared=True)
+            walk.reference(ref, task, "call_request")
+            walk.drain()
+    _proven(state)
+    with packs.part_cache_scope(packed_only=True, replay=walk._packed_replay):
+        def no_own_sidecars(*_args, **_kwargs):
+            pytest.fail("a SQLite splice fell back through a task-specific sidecar")
+
+        monkeypatch.setattr(packs, "_own_placements", no_own_sidecars)
+        assert obs.container_blob_bytes(root, ref) == view.whole()
+    assert reads == {(pack.name, row["offset"]): 1 for row in sidecar["members"]}, reads
+
+
+@pytest.mark.parametrize("fitting", [False, True])
+def test_container_carry_keeps_direct_index_bytes_for_repeated_tokens(root, monkeypatch, fitting):
+    task = "unlisted-container-parts"
+    child = headless.prepare_task_drive(root, task, "empty")
+    messages = [{"content": str(n) * ((8 << 10) + n)} for n in range(3)]
+    parts = [legacy.member(obs._json_bytes(message)) for message in messages]
+    pack, sidecar = legacy.write_pack(root, "earlier", 1, parts)
+    legacy.index(root, pack, sidecar)
+    for part in parts:
+        _blob(child, part["data"])
+    limit = (64 if fitting else 16) << 10
+    monkeypatch.setattr(evidence_part_cache, "PART_CACHE_BYTES", limit)
+    views = []
+    for pos in range(2):
+        view = tokenize({"messages": [*messages, messages[-1]], "view": pos}, obs._json_bytes)
+        digest, size = view.whole_digest()
+        obs._store_bodies(child, task, {obs.call_body_name(digest, "json", shared=True): view.skeleton})
+        views.append((obs._blob_ref(child, digest, "json", size, task, shared=True), view.whole()))
+
+    reads, opens, open_index = count_packed_reads(monkeypatch), [], packs.open_index
+
+    def counted(where, **kwargs):
+        if where == root and kwargs.get("observe", True):
+            opens.append(where)
+        return open_index(where, **kwargs)
+
+    monkeypatch.setattr(packs, "open_index", counted)
+    _drain_views(root, child, task, (ref for ref, _ in views))
+    # Two absent destination bodies, three carry checks, then (only when evicted) four fallback lookups per view.
+    assert len(opens) == (5 if fitting else 13), opens
+    assert reads == {(pack.name, row["offset"]): 1 for row in sidecar["members"]}, reads
+    release_pack_readers(root)
+    for ref, raw in views:
+        assert obs.container_blob_bytes(root, ref) == raw
+
+
+@pytest.mark.parametrize("prior_read", ["carry", "warm-carry", "loose-splice", "declared"])
+def test_own_sidecar_bytes_do_not_answer_a_taskless_sqlite_lookup(root, monkeypatch, prior_read):
+    task = "sidecar-only-carry"
+    child = headless.prepare_task_drive(root, task, "empty")
+    message = {"content": "Only a task's sidecar locates this part"}
+    part = legacy.member(obs._json_bytes(message))
+    pack, _ = legacy.write_pack(root, task, 1, [part])  # this task can find its own pack, but there is no shared index
+    if prior_read == "warm-carry":
+        _blob(child, part["data"])  # a real loose twin makes the speculative warm reachable
+    view = tokenize({"messages": [message]}, obs._json_bytes)
+    digest, size = view.whole_digest()
+    obs._store_bodies(root, task, {obs.call_body_name(digest, "json", shared=True): view.skeleton})
+    ref = obs._blob_ref(root, digest, "json", size, task, shared=True)
+    state = {"status": "complete", "promoted_ref_count": 0, "pending_refs": [], "unavailable_refs": []}
+    walk = source_retention.RetentionWalk(root, child, state)
+    reads = count_packed_reads(monkeypatch)
+    with packs.part_cache_scope(packed_only=True, replay=PackedPartReplay(root, child)):
+        cache, key = packs.active_part_cache.get(), (str(root.resolve()), part["sha256"])
+        if prior_read == "warm-carry":
+            _read_part_hints(root, task, [part["sha256"]])
+            assert reads == {(pack.name, 0): 1}
+            assert cache.get(key) is None and cache.size == part["size"]
+        if prior_read in {"carry", "warm-carry"}:
+            assert walk._carry_parts(view.skeleton, task, rows=True) == 0
+            assert (part["sha256"], "json") in walk.parent_proven
+        elif prior_read == "loose-splice":
+            loose, whole = _seed_legacy_view(root, root, [message], 0)
+            assert packs.blob_bytes(root, loose, task_id=task) == whole
+        else:
+            declared = obs._blob_ref(root, part["sha256"], "json", part["size"], task)
+            walk.reference(declared, task, "response_ref")
+            walk.drain()
+            _proven(state)
+        if prior_read != "carry":
+            assert cache.get(key) == part["data"] and cache.size == part["size"]
+        assert reads == {(pack.name, 0): 1}  # in the warm case the carry selected the already decoded member
+        with pytest.raises(packs.EvidenceUnavailable):
+            obs.container_blob_bytes(root, ref)
+
+
+@pytest.mark.parametrize("sqlite_splice", [False, True])
+def test_next_drain_preserves_the_forward_sweep_from_the_actual_decoder_cursor(root, monkeypatch, sqlite_splice):
+    task = "between-sweeps"
+    child = headless.prepare_task_drive(root, task, "empty")
+    messages = [{"content": str(n) * ((384 << 10) + n)} for n in range(4)]
+    parts = [legacy.member(obs._json_bytes(message)) for message in messages]
+    pack, sidecar = legacy.write_pack(root, "earlier", 1, parts)
+    legacy.index(root, pack, sidecar)
+    assert not sidecar.get("xz_frames")
+    offsets = [row["offset"] for row in sidecar["members"]]
+    assert [row["sha256"] for row in sidecar["members"]] == [part["sha256"] for part in parts]
+    refs = [obs._blob_ref(root, part["sha256"], "json", part["size"], task) for part in parts[:3]]
+    payload = {"messages": [messages[3]]}
+    ref = obs.write_shared_blob(root, payload, {parts[3]["sha256"]: parts[3]}, task_id=task)
+    reads, decoding = count_packed_reads(monkeypatch), count_decoding(monkeypatch)
+    state = {"status": "complete", "promoted_ref_count": 0, "pending_refs": [], "unavailable_refs": []}
+    with source_retention.retention_walk(root, child, state) as walk:
+        walk.reference(refs[1], task, "call_request")  # B sets the scheduler's frontier
+        if sqlite_splice:
+            walk.reference(ref, task, "call_request")  # D is decoded inside the SQLite splice, outside the sweep
+        walk.drain()
+        walk.reference(refs[0], task, "call_request")
+        walk.reference(refs[2], task, "call_request")
+        walk.drain()
+    _proven(state)
+    order = (1, 3, 0, 2) if sqlite_splice else (1, 2, 0)
+    assert list(reads.items()) == [((pack.name, offsets[n]), 1) for n in order], reads
+    assert decoding["starts"] == 2, decoding  # unconditionally clearing the frontier also fails the order control
+    for part, part_ref in zip(parts, refs):
+        assert packs.blob_bytes(root, part_ref) == part["data"]
+    assert obs.container_blob_bytes(root, ref) == obs._json_bytes(payload)
 
 
 def test_plain_parent_whole_does_not_warm_the_producers_skeleton(root, monkeypatch):

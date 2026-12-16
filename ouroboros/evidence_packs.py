@@ -27,7 +27,6 @@ from ouroboros.evidence_part_cache import (
     PART_CACHE_BYTES as PART_CACHE_BYTES,
     active_part_cache,
     part_cache_scope as part_cache_scope,
-    remember_part as remember_part,
 )
 from ouroboros.evidence_xz import ORIGIN, READ_CHUNK, frame_at, frame_map, verified_bytes
 from ouroboros.evidence_xz import EvidenceCorrupt as EvidenceCorrupt
@@ -219,6 +218,14 @@ def _reader(path: pathlib.Path) -> _PackReader:
                 _evicted = _READERS.pop(next(iter(_READERS)))  # release outside the cache lock
             reader = _READERS[key] = _PackReader(path)
     return reader
+
+
+def pack_reader_position(path: str) -> tuple:
+    """Use an idle cached decoder's actual cursor; never open a pack or wait for a decode to finish."""
+    with _READERS_LOCK:
+        reader = _READERS.get(path)
+    position = reader.position_if_idle() if reader is not None else None
+    return () if position is None else (path, position)
 
 
 def member_bytes(pack_path: pathlib.Path, member: Dict[str, Any], *, anchor: Any = None, witnessed=None,
@@ -541,7 +548,12 @@ def _add_indexed_frames(conn: sqlite3.Connection, rows: list) -> None:
         if (not row["offset"] or type(raw_total) is not int or raw_total <= XZ_FRAME_BYTES
                 or type(packed_total) is not int):
             continue
-        frame = conn.execute(_FRAME_SQL, (row["task_id"], row["generation"], row["offset"])).fetchone()
+        try:
+            frame = conn.execute(_FRAME_SQL, (row["task_id"], row["generation"], row["offset"])).fetchone()
+        except sqlite3.OperationalError as exc:
+            if str(exc) == "no such table: xz_frames":
+                return  # valid older schema 2: placements are known, and all reads start at the origin
+            raise
         if frame and all(type(n) is int for n in frame):
             raw, packed = frame
             if 0 < raw < raw_total and raw <= row["offset"] and 0 < packed < packed_total:
@@ -723,12 +735,16 @@ def _promotion_member(cache, root, task_id, pack, member, *, part="check", hint=
     key = (replay.key(root, task_id, pack, member) if type(size) is int and 0 < size <= cache.limit else None)
     if key is None:
         return member_bytes(pack, member), False
-    warm_key = ("warm", key)
     if not hint and expected_size in (-1, size):
-        if (warm := cache.get(warm_key)) is not None and replay.reloaded(key, warm) is not None:
-            cache.move(warm_key, (os.path.realpath(root), member["sha256"]))
-            return warm, False
-        if part == "check":
+        ordinary_key = (str(replay.anchor), member["sha256"])
+        warm_key = ("warm", key)
+        warm = cache.get(warm_key)
+        resident = cache.get(ordinary_key) if warm is None else warm
+        if resident is not None and replay.reloaded(key, resident) is not None:
+            if warm is not None:
+                cache.move(warm_key, ordinary_key)
+            return resident, False  # only directly verified bytes live at the ordinary key
+        if part in ("check", "carry"):
             refill_key = ("refill", key)
             refill = cache.get(refill_key)
             if (raw := replay.reloaded(key, refill)) is not None:
@@ -742,7 +758,7 @@ def _promotion_member(cache, root, task_id, pack, member, *, part="check", hint=
                        _hint_opener=(lambda: replay.open_pack(pack.name)[0]) if hint else None)
     if witnessed and expected_size in (-1, size) and replay.remember(key, witnessed[0], cache.limit):
         if hint:
-            cache.put(warm_key, raw)
+            cache.put(("warm", key), raw)
         cache.trim()
     return raw, False
 
@@ -754,7 +770,7 @@ def _loose_view_digests(cache, root, views, proven, *, demand, identity, check_o
     position, node = demand
     prefix = _queued_pack_prefix(root, position, **identity(node)) if node is not None else 0
     remaining = max(cache.limit, min(prefix, XZ_FRAME_BYTES))
-    limit, digests = cache.limit // 2048, set()
+    limit, digests = cache.limit // 2048, {}
     eligible = (ref for owner, ref in islice(views, limit) if owner == cache.replay.task and ref.get("kind") == "json")
     while batch := tuple(islice(eligible, HINT_BATCH_VIEWS)):
         names = {sha for ref in batch if isinstance(sha := ref.get("sha256"), str) and len(sha) == 64}
@@ -774,7 +790,7 @@ def _loose_view_digests(cache, root, views, proven, *, demand, identity, check_o
             remaining -= len(skeleton)
             for digest in token_digests(skeleton):
                 if (digest, "json") not in proven:
-                    digests.add(digest)
+                    digests[digest] = None  # unique, in the order the splice will first need them
                 if len(digests) == limit:
                     return digests
             del skeleton
@@ -812,18 +828,18 @@ def packed_part_hints(root, task_id, digests, *, check_open):
     if not digests or cache is None or cache.replay is None or not cache.replay.matches(root, task_id):
         return
     replay = cache.replay
-    place = os.path.realpath(root)
-    missing = {digest for digest in digests if cache.get((place, digest)) is None and replay.has_loose_part(digest)
-               and not (root / "observability" / "blobs" / f"{digest}.json.gz").is_file()
-               and not shared_placement_path(root, digest).is_file()}
-    if missing and (task := obs._call_task(task_id)):
+    place = str(replay.anchor)
+    placements = {digest: None for digest in digests if cache.get((place, digest)) is None
+                  and not (root / "observability" / "blobs" / f"{digest}.json.gz").is_file()
+                  and not shared_placement_path(root, digest).is_file()}
+    if placements and (task := obs._call_task(task_id)):
         container = tss.call_container_path(root, task)
         try:
             container.lstat()
         except (FileNotFoundError, NotADirectoryError):
             container = None
         if container is not None:
-            pending = iter(sorted(missing))
+            pending = iter(tuple(placements))
             while batch := tuple(islice(pending, HINT_BATCH_VIEWS)):
                 check_open()
                 names = {obs.call_body_name(digest, "json", shared=shared): digest
@@ -831,40 +847,50 @@ def packed_part_hints(root, task_id, digests, *, check_open):
                 held = tss.active_source_path_hints(root, task, names, container_path=container)
                 if held is None:
                     return  # demand, not a hint, handles a container that cannot answer now
-                missing.difference_update(names[name] for name in held)
-    if not missing:
+                for name in held:
+                    placements.pop(names[name], None)
+    if not placements:
         return
-    placements = []
+    missing, confirmed_misses = set(placements), set()
     for name in _task_sidecar_names(root, task_id):
         check_open()
         try:
             owner, generation, blobs, _, frames = _own_members(directory / name, task_id)
         except SidecarCorrupt:
-            continue
+            break  # the index alone cannot prove a miss across an unreadable own sidecar
         if owner != task_id:
             continue
         pack = directory / pack_name(owner, generation)
         for digest in missing.copy():
             if (span := blobs.get((digest, "json"))) is not None:
                 offset, size = span
-                placements.append((pack, _with_frame({"sha256": digest, "offset": offset, "size": size,
-                                                       "task_id": owner, "generation": generation}, frames)))
+                placements[digest] = (pack, _with_frame({"sha256": digest, "offset": offset, "size": size,
+                                                          "task_id": owner, "generation": generation}, frames))
                 missing.remove(digest)
         if not missing:
             break
-    if missing and (directory / INDEX_NAME).is_file():
-        pending = iter(sorted(missing))
-        while batch := tuple(islice(pending, HINT_BATCH_VIEWS)):
-            check_open()
-            try:
-                with store.acquisition_budget(0), open_index(root, wait_sec=0, observe=False) as conn:
-                    rows = [dict(row) for digest in batch
-                            if (row := conn.execute(_MEMBER_SQL, (digest, "json", "", 0)).fetchone()) is not None]
-                    with contextlib.suppress(sqlite3.Error):  # old indexes may omit frame hints
+    else:
+        if (directory / INDEX_NAME).is_file():  # an absent index in a packs directory cannot answer shared lookups
+            pending = (digest for digest in placements if digest in missing)
+            while batch := tuple(islice(pending, HINT_BATCH_VIEWS)):
+                check_open()
+                try:
+                    with store.acquisition_budget(0), open_index(root, wait_sec=0, observe=False) as conn:
+                        rows = [dict(row) for digest in batch
+                                if (row := conn.execute(_MEMBER_SQL, (digest, "json", "", 0)).fetchone()) is not None]
                         _add_indexed_frames(conn, rows)
-            except (store.StoreError, sqlite3.Error, OSError, ValueError):
-                break  # no polling a catalog that cannot answer now
-            placements.extend((directory / row["pack"], row) for row in rows)
+                        misses = set(batch).difference(row["sha256"] for row in rows)
+                        if misses:
+                            faults = dict(conn.execute(index_retry.FAULT_SQL))
+                            complete = (json.loads(faults.get("sidecar_errors", "[]")) == []
+                                        and index_retry.recorded_names(faults) == [])
+                except (store.StoreError, sqlite3.Error, OSError, ValueError):
+                    break  # a failed batch and all unasked digests stay unresolved
+                placements.update((row["sha256"], (directory / row["pack"], row)) for row in rows)
+                if misses:
+                    if not complete:
+                        break
+                    confirmed_misses.update(misses)
     failed_packs = set()
 
     def warm(pack, row, key):
@@ -881,27 +907,38 @@ def packed_part_hints(root, task_id, digests, *, check_open):
             # A later member could make the decoder walk the same failed prefix again. Only demand may retry.
             failed_packs.add(pack)
 
-    for pack, row in placements:
+    for digest, located in placements.items():
         check_open()
-        if (type(row["offset"]) is int and row["offset"] >= 0 and type(row["size"]) is int
-                and 0 < row["size"] <= cache.limit and pack.name == pack_name(row["task_id"], row["generation"])
-                and (key := replay.key(root, task_id, pack, row)) is not None and replay.stamp_for(key) is None):
+        if located is None:
+            if digest in confirmed_misses:
+                continue  # e.g. a new message held only beside its producer cannot advance this decoder
+            break  # the next splice can still open an earlier member than a later warm
+        pack, row = located
+        if (type(row["offset"]) is not int or row["offset"] < 0 or type(row["size"]) is not int
+                or not 0 < row["size"] <= cache.limit or pack.name != pack_name(row["task_id"], row["generation"])
+                or (key := replay.key(root, task_id, pack, row)) is None):
+            break
+        if not replay.has_loose_part(digest):
+            break  # without a refill, warming later parts can put the decoder past this demand
+        if replay.stamp_for(key) is None:
             yield (str(pack), row["offset"]), partial(warm, pack, row, key)
 
 
-def shared_part_bytes(root, digest, *, max_bytes=None, admit=None, task_id=None):
-    """Resolve one splice token; a walk may reuse an independently verified, still-selected pack member."""
-    cache = active_part_cache.get()
-    if cache is not None:
-        raw = cache.get((os.path.realpath(root), digest))
-        if raw is not None:
+def shared_part_reader(root, *, max_bytes=None, admit=None, task_id=None, inside_container=False):
+    """Resolve one splice's tokens at one physical root. A container miss keeps the task for replay
+    but not lookup: consult loose bytes and the shared index without reopening the container."""
+    cache = active_part_cache.get() if admit is None else None
+    place = os.path.realpath(root) if cache is not None else None
+    lookup_task = None if inside_container else task_id
+
+    def part(digest: str) -> bytes:
+        if cache is not None and (raw := cache.get((place, digest), taskless=not lookup_task)) is not None:
             return raw
-    reused = []
-    raw = blob_bytes(root, {"sha256": digest, "kind": "json", "encoding": "gzip"}, expected_kind="json",
-                     max_bytes=max_bytes, admit=admit, task_id=task_id, _part="check", _witness_reused=reused)
-    if cache is not None and not reused:
-        cache.offer(root, digest, raw)
-    return raw
+        return blob_bytes(root, {"sha256": digest, "kind": "json", "encoding": "gzip"}, expected_kind="json",
+                          max_bytes=max_bytes, admit=admit, task_id=lookup_task, _part="check", _part_place=place,
+                          _replay_task=task_id if inside_container else None)
+
+    return part
 
 
 def _shared_whole(root: pathlib.Path, sha256: str, size: int, max_bytes: Optional[int],
@@ -919,9 +956,7 @@ def _shared_whole(root: pathlib.Path, sha256: str, size: int, max_bytes: Optiona
     if admit is not None:
         admit(placement)
 
-    def part(digest: str) -> bytes:
-        return shared_part_bytes(root, digest, max_bytes=max_bytes, admit=admit, task_id=task_id)
-
+    part = shared_part_reader(root, max_bytes=max_bytes, admit=admit, task_id=task_id)
     with gzip.open(placement, "rb") as handle:  # the bound holds the whole: a token may outgrow the element it names
         raw = splice_chunks(iter(lambda: handle.read(1 << 20), b""), part, limit=max_bytes,
                             context=f"view {sha256[:12]}")
@@ -932,7 +967,8 @@ def _shared_whole(root: pathlib.Path, sha256: str, size: int, max_bytes: Optiona
 
 def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_bytes: Optional[int] = None,
                admit: Optional[Callable[[pathlib.Path], None]] = None, task_id: Optional[str] = None,
-               _part: Literal["", "record", "check"] = "", _witness_reused: Optional[list[bool]] = None) -> bytes:
+               _part: Literal["", "record", "check", "carry"] = "", _witness_reused: Optional[list[bool]] = None,
+               _replay_task: Optional[str] = None, _part_place: Optional[str] = None) -> bytes:
     """Verified bytes, cheapest place first, in two phases over every admissible root (``_blob_roots``):
     first the loose file, a view's skeleton placement spliced with its parts and, when the caller or the ref
     (``ref["task_id"]``) names the owning task (a cost hint, never a proof of absence), that task's private call
@@ -945,8 +981,9 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
     ``admit`` (optional) sees each loose, placement, call container or pack file before it is opened; what it
     raises propagates, so a refusal never becomes a miss, corruption or fallback. A read a pack answered
     counts once as the measured window's ``packed_reads`` (``context_timing.counted``). Promotion names an
-    actual part: ``record`` accepts only verified pack bytes; ``check`` can also refill from the child
-    after reselecting and restamping the pack. A refill never seeds the ordinary cache."""
+    actual part: ``record`` accepts only verified pack bytes; ``check`` and ``carry`` can also refill from the child
+    after reselecting and restamping the pack. Only direct shared bytes are cached for taskless splices;
+    a refill stays placement-bound. A carry offers new cache bytes only from the shared index."""
     from ouroboros.context_timing import counted
 
     root = pathlib.Path(root)
@@ -956,13 +993,32 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
     if max_bytes is not None and size > max_bytes:
         raise ValueError("blob exceeds byte limit")
     task_id = task_id or ref.get("task_id") or None  # before the view's parts and the call container ask for it
-    cache = active_part_cache.get() if _part and kind == "json" and admit is None and task_id else None
+    replay_task = task_id or _replay_task
+    cache = active_part_cache.get() if _part and kind == "json" and admit is None else None
     failure: Optional[Exception] = None
     unknown: Optional[Exception] = None  # first copy I/O failure, not proof of corrupt bytes
     unavailable: Optional[EvidenceUnavailable] = None
     contended = False
     copy = ""  # only a known pack placement can give a copy verdict; a loose miss cannot
     roots = _blob_roots(root, ref, sha256, kind)
+    nested_refused = False
+
+    def admit_nested(path):
+        nonlocal nested_refused
+        try:
+            admit(path)
+        except Exception:
+            nested_refused = True
+            raise
+
+    nested_admit = admit_nested if admit is not None else None
+
+    def verified_part(raw, *, taskless):
+        if cache is not None and (indexed or _part != "carry"):
+            place = _part_place if candidate == root else None
+            cache.offer(candidate, sha256, raw, place=place, taskless=taskless)
+        return raw
+
     try:
         for indexed, candidate in [*((False, each) for each in roots), *((True, each) for each in roots)]:
             if not indexed:
@@ -972,7 +1028,7 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
                 try:
                     raw = read_loose_gzip(loose, max_bytes)
                     if size in (-1, len(raw)) and hashlib.sha256(raw).hexdigest() == sha256:
-                        return raw
+                        return verified_part(raw, taskless=True)
                     failure = EvidenceCorrupt("evidence_corrupt: observability blob ref failed size or sha256 verification")
                 except FileNotFoundError as exc:
                     failure = failure or exc
@@ -982,23 +1038,12 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
                     unknown = unknown or exc
                     contended |= evidence_read_contended(exc)
                 if kind == "json":
-                    shared_refused = False
-
-                    def admit_shared(path):
-                        nonlocal shared_refused
-                        try:
-                            admit(path)
-                        except Exception:
-                            shared_refused = True
-                            raise
-
                     try:
-                        raw = _shared_whole(candidate, sha256, size, max_bytes,
-                                            admit_shared if admit is not None else None, task_id)
+                        raw = _shared_whole(candidate, sha256, size, max_bytes, nested_admit, task_id)
                         if raw is not None:
-                            return raw
+                            return verified_part(raw, taskless=not task_id)
                     except (ValueError, OSError, EOFError, zlib.error, sqlite3.Error) as exc:
-                        if shared_refused:
+                        if nested_refused:
                             raise
                         contended |= evidence_read_contended(exc)
                         if isinstance(exc, EvidenceUnavailable):
@@ -1010,24 +1055,13 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
                 if task_id:  # the task's private call container, before any pack
                     from ouroboros.observability import container_blob_bytes
 
-                    container_refused = False
-
-                    def admit_container(path):
-                        nonlocal container_refused
-                        try:
-                            admit(path)
-                        except Exception:
-                            container_refused = True
-                            raise
-
                     try:
                         raw = container_blob_bytes(candidate, ref, expected_kind=expected_kind, max_bytes=max_bytes,
-                                                   admit=admit_container if admit is not None else None,
-                                                   task_id=task_id)
+                                                   admit=nested_admit, task_id=task_id)
                         if raw is not None:
-                            return raw
+                            return verified_part(raw, taskless=False)
                     except (ValueError, OSError, sqlite3.Error) as exc:
-                        if container_refused:
+                        if nested_refused:
                             raise
                         contended |= evidence_read_contended(exc)
                         if isinstance(exc, EvidenceUnavailable):
@@ -1075,7 +1109,7 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
                     try:
                         if max_bytes is not None and int(located[1]["size"]) > max_bytes:
                             raise ValueError("blob exceeds byte limit")  # this copy's record: the next copy may answer
-                        raw, reused = (_promotion_member(cache, candidate, task_id, *located, part=_part, expected_size=size)
+                        raw, reused = (_promotion_member(cache, candidate, replay_task, *located, part=_part, expected_size=size)
                                        if cache is not None and cache.replay is not None else (member_bytes(*located), False))
                     except EvidenceUnavailable as exc:
                         unavailable = unavailable or exc
@@ -1090,8 +1124,11 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
                     else:  # the verified digest, not this placement, now answers the ref
                         if size not in (-1, len(raw)):
                             raise EvidenceCorrupt(f"evidence_corrupt: packed blob {sha256[:12]} size differs from its ref")
-                        if reused and _witness_reused is not None:
-                            _witness_reused.append(True)
+                        if reused:
+                            if _witness_reused is not None:
+                                _witness_reused.append(True)
+                        else:
+                            verified_part(raw, taskless=indexed)
                         counted("packed_reads")
                         return raw
                 after = (located[1]["task_id"], located[1]["generation"]) if indexed and placements and located else ()

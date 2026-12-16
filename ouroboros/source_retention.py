@@ -616,8 +616,6 @@ class RetentionWalk:
             with packs.part_cache_scope(), store.acquisition_budget(0):
                 part = carrier == "response_ref" and ref["kind"] == "json"
                 whole = packs.blob_bytes(self.parent, {**ref, "path": ""}, task_id=task, _part="record" if part else "")
-                if part:  # the parent's own part, for the views after it
-                    packs.remember_part(self.parent, ref["sha256"], whole)
                 return whole == raw
 
         def verified_destination():
@@ -708,7 +706,7 @@ class RetentionWalk:
             try:
                 with store.acquisition_budget(0):  # a probe never waits: what it cannot prove now is carried
                     refilled = []
-                    packs.blob_bytes(self.parent, part, expected_kind="json", task_id=task, _part="check",
+                    packs.blob_bytes(self.parent, part, expected_kind="json", task_id=task, _part="carry",
                                      _witness_reused=refilled)
                 if not refilled:
                     self.parent_proven.add((digest, "json"))
@@ -824,6 +822,8 @@ class RetentionWalk:
             with suppress(OSError):
                 if packs.packs_dir(self.parent).is_dir():
                     self._packed_replay = PackedPartReplay(self.parent, self.child)
+        if self.order.pending and self.order.swept_to:  # nested splices can move the decoder outside the sweep
+            self.order.swept_to = packs.pack_reader_position(self.order.swept_to[0])
         with packs.part_cache_scope(packed_only=True, replay=self._packed_replay):
             self._drain()
 
@@ -854,7 +854,7 @@ class RetentionWalk:
             yield from packs.loose_view_part_hints(self.parent, loose, self.parent_proven,
                                                   demand=largest, identity=self._pack_identity, check_open=_check_open)
 
-        self.order.hinted = False
+        self.order.reading_loose = self.order.hinted = False
         while self.order.pending:
             _check_open()
             node, position = self.order.take(self._position, hints)
@@ -869,9 +869,6 @@ class RetentionWalk:
                 else:  # any other claim is checked by its own read, as if no carrier came before it
                     data, _source = self._read_source(node)
                     held = (member, node, data) if member is not None else None
-                    if node["kind"] == "blob" and node["carrier"] == "response_ref" and node["ref"]["kind"] == "json":
-                        # Under the root that physically held these bytes (``_read_source`` names the root it tried).
-                        packs.remember_part(pathlib.Path(*data[1].parts[:-3]), node["ref"]["sha256"], data[0])
             except packs.EvidenceUnavailable as exc:
                 self._owe(node, exc)  # where the bytes lie cannot be learned now: never an unavailable source
                 continue

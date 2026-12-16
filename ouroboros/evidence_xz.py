@@ -126,6 +126,15 @@ class PackReader:
         with self._lock:
             self._close()
 
+    def position_if_idle(self) -> int | None:
+        if self._lock.acquire(blocking=False):
+            try:
+                if (cursor := self._stream) is not None:
+                    return cursor.frame[0] + cursor.stream.tell()
+            finally:
+                self._lock.release()
+        return None
+
     def read_at(self, offset, size, sink, *, frame=ORIGIN):
         self._read(offset, frame, lambda stream, start: read_from(stream, start, size, sink, self.path.name))
 
