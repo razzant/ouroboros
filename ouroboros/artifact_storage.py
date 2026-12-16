@@ -14,6 +14,7 @@ names this module's exception)."""
 from __future__ import annotations
 
 import contextlib
+import errno
 import logging
 import os
 import pathlib
@@ -27,7 +28,8 @@ from hashlib import sha256
 from typing import Any, Callable, Dict, Optional
 
 from ouroboros.platform_file_rename import publish_exclusive, rename_exclusive
-from ouroboros.temp_sweep import atomic_temp_path as temporary_sibling, is_atomic_temp
+from ouroboros.temp_sweep import atomic_temp_path as temporary_sibling
+from ouroboros.temp_sweep import is_atomic_temp
 from ouroboros.utils import file_identity
 
 log = logging.getLogger(__name__)
@@ -374,6 +376,112 @@ class ArtifactIdentityError(OSError):
         self.source_path, self.source_stamp = source_path, source_stamp
 
 
+_NO_SPACE = frozenset(code for code in (errno.ENOSPC, getattr(errno, "EDQUOT", None)) if code is not None)
+
+
+class CopySpaceError(OSError):
+    """A copy's destination refused space, would cross the floor, or could not be measured; keep any OS errno."""
+
+    def __init__(self, detail: str, code: Optional[int] = None) -> None:
+        super().__init__(detail)
+        self.errno = code
+
+
+class FreeSpaceFloor:
+    """Sample the destination before each new file, between bounded batches of data, and before publishing the
+    completed copy. A sample reserves nothing. A floor of 0 skips probes, but still names destination space errors."""
+
+    def __init__(self, directory: Any, floor: int, note: str = "") -> None:
+        self.directory, self.floor, self.note = pathlib.Path(directory), floor, note
+        self.remaining = 0
+
+    def check(self, pending: int = 0) -> None:
+        """Refuse unless ``pending`` more bytes of data still leave the floor free, on a fresh sample."""
+        if self.floor <= 0:
+            return
+        try:
+            free = shutil.disk_usage(self.directory).free
+        except OSError as exc:
+            raise CopySpaceError(f"the free space at {self.directory} could not be read to keep its {self.floor}-byte "
+                                 f"floor ({exc}){self.note}", exc.errno) from exc
+        if free - pending < self.floor:
+            step = f"the next data write needs up to {pending} bytes; " if pending else ""
+            raise CopySpaceError(f"{self.directory} has {free} bytes free; {step}"
+                                 f"{self.floor + pending - free} bytes short of its {self.floor}-byte floor{self.note}")
+        self.remaining = min(free - self.floor, _COPY_CHUNK)
+
+    def refusal(self, exc: OSError) -> Optional[CopySpaceError]:
+        """Interpret an error from a known destination operation only, never a source read or spool."""
+        if isinstance(exc, CopySpaceError) or exc.errno not in _NO_SPACE:
+            return None
+        detail = f"{self.directory}: the destination rejected the copy ({exc.strerror or exc})"
+        if self.floor > 0:
+            try:
+                free = shutil.disk_usage(self.directory).free
+            except OSError:
+                detail += "; free space could not be read"
+            else:
+                detail += f"; the volume reports {free} bytes free"
+                if free < self.floor:
+                    detail += f", {self.floor - free} bytes below its {self.floor}-byte floor"
+        return CopySpaceError(f"{detail}; additional space needed is unknown{self.note}", exc.errno)
+
+    @contextlib.contextmanager
+    def destination(self):
+        try:
+            yield
+        except OSError as exc:
+            if (refusal := self.refusal(exc)) is not None:
+                raise refusal from exc
+            raise
+
+    @contextlib.contextmanager
+    def open_new(self, path: pathlib.Path):
+        """Open and close the destination separately so source failures cannot be attributed to it."""
+        with self.destination():
+            handle = path.open("xb")
+        try:
+            yield handle
+        except BaseException:
+            try:
+                handle.close()
+            except OSError:
+                log.warning("Could not close failed copy at %s", path, exc_info=True)
+            raise
+        else:
+            with self.destination():
+                handle.close()
+
+
+class _GuardedWrites:
+    """Meter forward-only writes to a fresh file; a seek advances the offset without charging a hole."""
+
+    def __init__(self, handle: Any, guard: FreeSpaceFloor) -> None:
+        self.handle, self.guard = handle, guard
+        self.offset = self.charged_end = 0
+
+    def seek(self, offset: int, whence: int) -> int:
+        self.offset = self.handle.seek(offset, whence)
+        return self.offset
+
+    def write(self, data: Any) -> int:
+        if not data:
+            return 0
+        guard = self.guard
+        # With forward-only writes, only the last charged block can overlap this write.
+        first = max(self.offset // _BLOCK, self.charged_end)
+        end = self.offset + len(data)
+        block_end = (end + _BLOCK - 1) // _BLOCK
+        need = (block_end - first) * _BLOCK
+        if need and need > guard.remaining:
+            self.handle.flush()  # buffered bytes must be visible in the fresh sample
+            guard.check(need)
+        written = self.handle.write(data)
+        guard.remaining -= need
+        self.offset, self.charged_end = end, block_end
+        return written
+
+
 def _write_sparse_chunk(sink, chunk: bytes) -> bool:
     """Write a chunk to a new file, skipping runs of zero blocks. True ends in a hole."""
     if _ZERO_BLOCK not in chunk and chunk != _ZERO_BLOCK[:len(chunk)]:
@@ -405,29 +513,40 @@ def _write_sparse_chunk(sink, chunk: bytes) -> bool:
 
 
 class _SparseFileSink:
-    def __init__(self, handle):
-        self.handle = handle
+    def __init__(self, handle, guard: Optional[FreeSpaceFloor]):
+        self.guard = guard
+        self.handle = _GuardedWrites(handle, guard) if guard is not None and guard.floor else handle
         self.name = handle.name
         self.trailing_hole = False
 
     def write(self, chunk: bytes) -> int:
-        self.trailing_hole = _write_sparse_chunk(self.handle, chunk)
+        try:
+            if os.name == "posix":
+                self.trailing_hole = _write_sparse_chunk(self.handle, chunk)
+            else:
+                return self.handle.write(chunk)
+        except OSError as exc:
+            if self.guard is not None and (refusal := self.guard.refusal(exc)) is not None:
+                raise refusal from exc
+            raise
         return len(chunk)
 
 
 @contextlib.contextmanager
-def sparse_file_sink(handle):
+def sparse_file_sink(handle, guard: Optional[FreeSpaceFloor] = None):
     """Write logical bytes to a fresh, empty binary file, skipping zero blocks on POSIX.
 
-    The caller owns the file and publishes it only after this context exits successfully.
+    The caller owns the file. Guarded callers check before open/clone and again after close and verification,
+    before publishing; this sink meters only data, not holes or a clone's shared blocks.
     """
-    if os.name != "posix":
+    if os.name != "posix" and guard is None:
         yield handle
         return
-    sink = _SparseFileSink(handle)
+    sink = _SparseFileSink(handle, guard)
     yield sink
     if sink.trailing_hole:
-        handle.truncate()  # seeking through the last hole leaves EOF at the last write
+        with guard.destination() if guard is not None else nullcontext():
+            handle.truncate()  # seeking through the last hole leaves EOF at the last write
 
 
 def stream_artifact_file(path: Any, sink: Any = None, *, expected: Any = None) -> Dict[str, Any]:
@@ -476,7 +595,8 @@ def stream_artifact_file(path: Any, sink: Any = None, *, expected: Any = None) -
 
 
 def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any = None, clone: bool = True,
-                       mode: Optional[int] = None, exclusive: bool = False) -> Dict[str, Any]:
+                       mode: Optional[int] = None, exclusive: bool = False,
+                       guard: Optional[FreeSpaceFloor] = None) -> Dict[str, Any]:
     """Publish a verified file copy atomically; preserve any prior bytes on failure. Inside a
     ``task_custody.publication_fence`` a closed generation starts no copy. A block-sharing clone
     (``artifact_storage``) is taken where the filesystem gives one, its own bytes verified; else streamed
@@ -486,20 +606,24 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
     source's; a clone keeps only harmless flags and extended attributes (compression included), as
     ``clone_or_copy2``'s does, since an immutable or append-only source is never cloned. ``exclusive`` gives the copy
     ``destination`` only while no entry has it (``FileExistsError`` otherwise: ``publish_exclusive``). A volume with
-    neither replaces as every copy did before, promising no writer its file; a folder result is never placed on one."""
+    neither replaces as every copy did before, promising no writer its file; a folder result is never placed on one.
+    A ``guard`` keeps its free-space floor before the copy, under its streamed data and after it, a clone's too."""
     source_path, destination = (pathlib.Path(source) if isinstance(source, (str, os.PathLike)) else None), pathlib.Path(destination)
     if source_path is not None and not destination.is_symlink() and source_path.resolve(strict=False) == destination.resolve(strict=False):
         return stream_artifact_file(source, expected=expected)
     from ouroboros.task_custody import fence_publication  # task_custody imports this module (record_compression)
 
     fence_publication()
-    destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = temporary_sibling(destination)  # the atomic signature the temp sweep reaps after a hard kill
     from ouroboros.store import is_sqlite_file, is_wal_index  # a store file streams: a clone opens and closes it
 
     owned = None
     failed = False
     try:
+        with guard.destination() if guard is not None else nullcontext():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+        if guard is not None:
+            guard.check()
         if (clone and source_path is not None and not is_sqlite_file(source_path) and not is_wal_index(source_path)
                 and clone_file(source_path, temporary)):
             owned = temporary.lstat()
@@ -510,19 +634,22 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
                 stream_artifact_file(source_path, expected=expected)
                 raise
         else:
-            with temporary.open("xb") as sink:
+            with (guard.open_new(temporary) if guard is not None else temporary.open("xb")) as sink:
                 owned = os.fstat(sink.fileno())
-                with sparse_file_sink(sink) as output:
+                with sparse_file_sink(sink, guard) as output:
                     measured = stream_artifact_file(source, output, expected=expected)
-        if mode is not None:
-            os.chmod(temporary, mode)  # a clone carries the source's mode; the clone seam set its own times
-        elif source_path is not None:
+        if mode is None and source_path is not None:
             shutil.copystat(source_path, temporary)
-        if exclusive and sys.platform == "win32" and not temporary.stat().st_mode & stat.S_IWRITE:
-            # A hard link shares the read-only attribute. Use no-replace rename so cleanup needn't change it.
-            rename_exclusive(temporary, destination)
-        elif not exclusive or publish_exclusive(temporary, destination):
-            temporary.replace(destination)
+        with guard.destination() if guard is not None else nullcontext():
+            if mode is not None:
+                os.chmod(temporary, mode)  # a clone carries the source's mode; the clone seam set its own times
+            if guard is not None:
+                guard.check()
+            if exclusive and sys.platform == "win32" and not temporary.stat().st_mode & stat.S_IWRITE:
+                # A hard link shares the read-only attribute. Use no-replace rename so cleanup needn't change it.
+                rename_exclusive(temporary, destination)
+            elif not exclusive or publish_exclusive(temporary, destination):
+                temporary.replace(destination)
         return measured
     except BaseException:
         failed = True

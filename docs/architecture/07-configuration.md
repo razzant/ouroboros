@@ -212,6 +212,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_CLAUDEXOR_QUOTA_REFRESH_TIMEOUT_SEC | 90 | Quota-refresh POST ceiling (1-90) |
 | OUROBOROS_BUNDLE_DIR | unset | Env-only: bundle root for child Node/ripgrep discovery and autostart |
 | OUROBOROS_GIT | unset | Env-only: absolute path of selected Git (`git_selection.py`) |
+| OUROBOROS_HELPER_INPUT_RESERVE_BYTES | unset | Env-only: local helper input copy floor, bytes (0 off; DELEGATED_ADMISSION §3b) |
 | OUROBOROS_BG_WAKEUP_MIN | 900 | Min `set_next_wakeup` step (s), re-read per alarm |
 | OUROBOROS_BG_WAKEUP_MAX | 14400 | Max wake step (s; named time beyond kept; `runtime_limits.WAKE_DEFAULT_SEC` warms prefix cache) |
 | OUROBOROS_CONSCIOUSNESS_AUTONOMY | act | `observe`/`act`/`full`: `act` excludes own code/prompts, evolution, restart and settings; `full` adds evolution (`consciousness_authority.py`) |
