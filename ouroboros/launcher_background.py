@@ -915,20 +915,11 @@ def request_panic_consciousness_start(port: int, confirm_fn, send_stdin) -> dict
 
 
 class DesktopApi(DesktopHostingApproval):
-    """Alerts, shell facts, emergency stop, hosting approval and folder picking. A page feature-detects each method per call: a launcher
+    """Alerts, shell facts, emergency stop, hosting approval. A page feature-detects each method per call: a launcher
     built before one of them simply lacks it (the page then falls back and says so, DESIGN §9)."""
 
     _background = None  # set by the inheriting MainApi; a leading underscore keeps it off the bridge
     _shell_facts = {}  # installed seed and loaded source, supplied by launcher.MainApi
-
-    if sys.platform == "win32":
-        def pick_project_folder(self) -> dict:
-            """Return the path chosen in the Windows dialog for the Project form to save."""
-            from webview import FOLDER_DIALOG
-
-            paths = self._background.window.create_file_dialog(
-                FOLDER_DIALOG, directory=str(pathlib.Path.home()), allow_multiple=False)
-            return {"path": paths[0] if paths else None}
 
     def panic_stop(self) -> dict:
         """Independent desktop emergency door; no server or reconnect dependency. ``stopping`` with ``persisted``

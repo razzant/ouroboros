@@ -1020,7 +1020,8 @@ def test_update_project_provenance_fields_and_tombstone(tmp_path):
 
 # --- fs/dirs confinement ------------------------------------------------------------
 
-def test_api_fs_dirs_confined_to_home(tmp_path, monkeypatch):
+@pytest.mark.parametrize("jailed", [False, True])
+def test_api_fs_dirs_starts_at_home_or_jail_and_browses_above_home(tmp_path, monkeypatch, jailed):
     import asyncio
     import json
 
@@ -1034,25 +1035,51 @@ def test_api_fs_dirs_confined_to_home(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: home))
-    # Home itself works, and the honesty marker is present (not silently truncated).
-    resp = asyncio.run(api_fs_dirs(_Req()))
-    payload = json.loads(resp.body)
-    assert payload["path"] == str(pathlib.Path.home().resolve())
-    assert payload["parent"] == ""
-    assert "truncated" in payload and isinstance(payload["truncated"], bool)
-    # Outside-home is refused — and NEVER leaks existence (triad r4: the same
-    # confined 400 for an existing and a nonexistent outside path, no 404 oracle).
-    outside = tmp_path.resolve()
-    assert outside.is_dir() and not outside.is_relative_to(pathlib.Path.home().resolve())
-    resp2 = asyncio.run(api_fs_dirs(_Req(str(outside))))
-    payload2 = json.loads(resp2.body)
-    assert resp2.status_code == 400 and "confined" in payload2["error"]
-    resp3 = asyncio.run(api_fs_dirs(_Req(str(outside / "not-created"))))
-    payload3 = json.loads(resp3.body)
-    assert resp3.status_code == 400 and payload3 == payload2
-    # Inside-home nonexistent still gets an honest 404.
-    resp4 = asyncio.run(api_fs_dirs(_Req(str(pathlib.Path.home() / "no-such-dir-xyz-404"))))
-    assert resp4.status_code == 404
+    jail = tmp_path / "jail"
+    jail.mkdir()
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+    if jailed:
+        monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
+    start = (jail if jailed else home).resolve()
+    target = start / "project"
+    target.mkdir()
+
+    def browse(path=""):
+        response = asyncio.run(api_fs_dirs(_Req(path)))
+        return response.status_code, json.loads(response.body)
+
+    status, payload = browse()
+    assert status == 200 and payload["path"] == str(start)
+    assert payload["selectable"] is jailed
+    assert payload["parent"] == ("" if jailed else str(tmp_path.resolve()))
+    assert payload["dirs"] == [{"name": "project", "path": str(target), "is_git": False}]
+    assert payload["truncated"] is False
+    assert browse(str(target))[1]["selectable"] is True
+    assert browse(str(start / "not-created"))[0] == 404
+    if jailed:
+        # Existing and missing paths outside the jail get the same answer.
+        outside = browse(str(tmp_path))
+        assert outside[0] == 400 and "confined" in outside[1]["error"]
+        assert browse(str(tmp_path / "not-created")) == outside
+        link = jail / "outside-link"
+        try:
+            link.symlink_to(home, target_is_directory=True)
+        except OSError:
+            return  # Windows may require Developer Mode or elevation.
+        assert browse(str(link)) == outside
+        assert browse()[1]["dirs"] == payload["dirs"]
+    else:
+        assert browse(payload["parent"])[1]["selectable"] is True
+        root = str(tmp_path.anchor)
+        status, at_root = browse(root)
+        assert status == 200 and at_root["selectable"] is False
+        if os.name == "nt":
+            assert at_root["parent"] == "/"
+            status, drives = browse(at_root["parent"])
+            assert status == 200 and drives["path"] == "" and drives["selectable"] is False
+            assert root.casefold() in {entry["path"].casefold() for entry in drives["dirs"]}
+        else:
+            assert at_root["parent"] == ""
 
 
 @pytest.mark.parametrize("init_git", [False, True])

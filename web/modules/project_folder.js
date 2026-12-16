@@ -24,27 +24,35 @@ const STATES = {
     none: ['muted', 'No folder. Tasks in this project work in their own temporary area.'],
 };
 // The two changes, named as the New Project dialog names the same two sources, each with the line said under it.
+export const EXISTING_FOLDER_HELP = 'A folder on the Ouroboros server. Git is optional.';
 const CHOICES = {
     clear: ['No folder', 'Tasks work in their own temporary area. Nothing creates a folder for this project until you choose one.'],
-    choose: ['Existing folder…', 'A folder on this computer; Git is optional.'],
+    choose: ['Existing folder…', EXISTING_FOLDER_HELP],
 };
 
-/** The two Project dialogs stage one folder here. Windows desktop can use the native picker; other clients
- *  browse the server's home with Select this folder. show() opens the home listing when first needed and
- *  dispose() drops late results. The caller owns validation, disclosure and saving the staged path. */
+/** The two Project dialogs browse server folders here. Navigation and pasted paths only open a listing;
+ *  Select this folder stages the choice. The caller owns disclosure and saving it. */
 export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
     host.innerHTML = `
-        <button type="button" class="btn btn-default" data-np-native hidden>Choose folder…</button>
-        <div class="new-project-browser" data-np-listing hidden>
+        <div class="new-project-browser-address">
+            <label class="ui-field">
+                <span>Folder path</span>
+                <input type="text" class="files-modal-input ui-control" data-np-address spellcheck="false" autocapitalize="off" autocomplete="off">
+            </label>
+            <button type="button" class="btn btn-default" data-np-open>Open folder</button>
+        </div>
+        <div class="new-project-browser" data-np-listing>
             <div class="new-project-browser-path" data-np-path></div>
             <div class="new-project-browser-list" data-np-dirs></div>
         </div>
         <p class="new-project-selected-target ui-field-help" data-np-selected role="status" aria-live="polite">No folder selected.</p>`;
     const [pathEl, listEl, selectedEl] = ['[data-np-path]', '[data-np-dirs]', '[data-np-selected]'].map((sel) => host.querySelector(sel));
-    const nativeButton = host.querySelector('[data-np-native]');
+    const address = host.querySelector('[data-np-address]');
+    const openButton = host.querySelector('[data-np-open]');
     const listing = host.querySelector('[data-np-listing]');
     let selectedDir = '';
-    let currentDir = '';
+    let loaded = false;
+    let loading = false;
     let request = 0;
     let disposed = false;
     function selectFolder(path) {
@@ -52,43 +60,43 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
         fmtInto(selectedEl, 'Selected folder: {path}', { path });
         onSelect?.(path);
     }
-    nativeButton.addEventListener('click', async () => {
-        if (nativeButton.getAttribute('aria-disabled') === 'true') return;
-        nativeButton.setAttribute('aria-disabled', 'true');
-        onError?.(null);
-        try {
-            const result = await window.pywebview.api.pick_project_folder();
-            if (disposed) return;
-            if (typeof result?.path === 'string' && result.path) selectFolder(result.path);
-            else if (result?.path !== null) throw new Error('Invalid folder dialog response');
-        } catch (e) {
-            if (!disposed) onError?.({ text: "Couldn't open the folder picker. Try choosing a folder again.",
-                tone: 'danger', details: errorWords(e).details });
-        } finally {
-            nativeButton.removeAttribute('aria-disabled');
-        }
+    const openAddress = () => { if (address.value.trim()) open(address.value.trim()); };
+    openButton.disabled = true;
+    openButton.addEventListener('click', openAddress);
+    address.addEventListener('input', () => { openButton.disabled = !address.value.trim(); });
+    address.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
+        event.preventDefault();
+        openAddress();
     });
     async function open(path) {
         const mine = ++request;
-        listEl.textContent = 'Loading…';
+        loading = true;
+        listing.setAttribute('aria-busy', 'true');
+        onError?.(null);
+        if (!loaded) listEl.textContent = 'Loading…';
         try {
             const data = await apiClient.fsDirs(path);
             if (disposed || mine !== request) return;
-            currentDir = data.path;
+            loaded = true;
+            const restoreFocus = listing.contains(document.activeElement);
             pathEl.textContent = '';
             const cur = document.createElement('strong');
-            cur.textContent = data.path;
+            if (data.path) cur.textContent = data.path;
+            else fmtInto(cur, 'Drives');
             pathEl.appendChild(cur);
-            const select = document.createElement('button');
-            select.type = 'button';
-            select.className = 'btn btn-sm ' + (selectedDir === data.path ? 'btn-primary' : 'btn-default');
-            select.textContent = selectedDir === data.path ? 'Selected ✓' : 'Select this folder';
-            select.addEventListener('click', () => {
-                select.classList.replace('btn-default', 'btn-primary');
-                select.textContent = 'Selected ✓';
-                selectFolder(data.path);
-            });
-            pathEl.appendChild(select);
+            if (data.path && data.selectable !== false) {
+                const select = document.createElement('button');
+                select.type = 'button';
+                select.className = 'btn btn-sm ' + (selectedDir === data.path ? 'btn-primary' : 'btn-default');
+                select.textContent = selectedDir === data.path ? 'Selected ✓' : 'Select this folder';
+                select.addEventListener('click', () => {
+                    select.classList.replace('btn-default', 'btn-primary');
+                    select.textContent = 'Selected ✓';
+                    selectFolder(data.path);
+                });
+                pathEl.appendChild(select);
+            }
             listEl.textContent = '';
             if (data.parent) {
                 const up = document.createElement('button');
@@ -119,18 +127,21 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
                 more.textContent = '(more folders exist — showing the first 500)';
                 listEl.appendChild(more);
             }
+            if (restoreFocus) (pathEl.querySelector('button') || listEl.querySelector('button') || address).focus();
         } catch (e) {
             if (disposed || mine !== request) return;
-            listEl.textContent = '';
+            if (!loaded) listEl.textContent = '';
             onError?.(errorWords(e));
+        } finally {
+            if (!disposed && mine === request) {
+                loading = false;
+                listing.removeAttribute('aria-busy');
+            }
         }
     }
     return {
         show() {
-            const native = typeof window.pywebview?.api?.pick_project_folder === 'function';
-            nativeButton.hidden = !native;
-            listing.hidden = native;
-            if (!native && !currentDir) open('');
+            if (!loaded && !loading) open('');
         },
         selected: () => selectedDir,
         dispose() { disposed = true; },
@@ -204,13 +215,13 @@ export function openProjectFolderDialog({ apiClient, project }) {
                         <div class="ui-field-help" data-pf-help hidden></div>
                     </fieldset>
                     <div data-pf-browser hidden></div>
-                    <p class="new-project-trust-note" data-pf-trust hidden>
-                        The agent gets <strong>read, write and shell</strong> in this folder when working on this project's tasks.
-                    </p>
                     <div class="new-project-field project-folder-effects" data-pf-effects data-i18n-skip hidden></div>
                     <div class="new-project-error ui-result" data-pf-error role="alert"></div>
                 </div>
                 <div class="ui-modal-actions">
+                    <p class="new-project-trust-note" data-pf-trust hidden>
+                        The agent gets <strong>read, write and shell</strong> in this folder when working on this project's tasks.
+                    </p>
                     <button type="button" class="btn btn-default" data-pf-cancel>Close</button>
                     <button type="button" class="btn" data-primary data-pf-save hidden disabled>Save</button>
                 </div>

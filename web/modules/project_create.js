@@ -9,7 +9,7 @@
 // its Working folder… dialog (project_folder.js), whose folder browser this dialog shares.
 import { openConfirmDialog } from './confirm_dialog.js';
 import { fmt, translateNow } from './i18n.js';
-import { mountFolderBrowser, openProjectFolderDialog } from './project_folder.js';
+import { EXISTING_FOLDER_HELP, mountFolderBrowser, openProjectFolderDialog } from './project_folder.js';
 import { createStatusMark, paintStatusMark } from './status_mark.js';
 import { errorWords, setResult } from './ui_primitives.js';
 import { bindDialogFocus, bindMenu } from './ui_interactions.js';
@@ -20,7 +20,7 @@ const PROJECT_NAME_MAX = 80;
 const SOURCES = [
     ['fileless', 'No folder', 'A chat and research project with no folder of its own: tasks work in their own temporary area.'],
     ['genesis', 'New folder', 'A new folder with a fresh Git repository, under the projects folder.'],
-    ['attach', 'Existing folder…', 'A folder on this computer; Git is optional.'],
+    ['attach', 'Existing folder…', EXISTING_FOLDER_HELP],
     ['clone', 'Clone from Git…', 'A copy of a repository, cloned from its Git URL.'],
 ];
 // A failure's owner words: a typed refusal says what to do; anything else is errorWords' (the raw text in Details).
@@ -67,12 +67,12 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
                             <input class="files-modal-input ui-control" data-np-giturl name="project-git-url" type="text" placeholder="https://github.com/user/repo.git or git@github.com:user/repo.git">
                         </label>
                     </div>
-                    <p class="new-project-trust-note" data-np-trust hidden>
-                        The agent gets <strong>read, write and shell</strong> in this folder when working on this project's tasks.
-                    </p>
                     <div class="new-project-error ui-result" data-np-error role="alert"></div>
                 </div>
                 <div class="ui-modal-actions">
+                    <p class="new-project-trust-note" data-np-trust hidden>
+                        The agent gets <strong>read, write and shell</strong> in this folder when working on this project's tasks.
+                    </p>
                     <button type="button" class="btn btn-default" data-np-cancel>Cancel</button>
                     <button type="button" class="btn" data-primary data-np-create>Create project</button>
                 </div>

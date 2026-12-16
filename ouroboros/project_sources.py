@@ -188,12 +188,19 @@ def apply_folder(entry: dict, key: str, value: Any, *, chosen: bool, drive_root:
         entry["routing_generation"] = int(entry.get("routing_generation") or 0) + 1
 
 
+def project_folder_jail() -> Optional[pathlib.Path]:
+    """The configured boundary for browsing and attaching Project folders."""
+    raw = (os.environ.get("OUROBOROS_USER_FILES_ROOT") or "").strip()
+    return pathlib.Path(raw).expanduser().resolve() if raw else None
+
+
 def validate_attach_path(
     raw_path: Any, *, system_repo_dir: Any, drive_root: Any
 ) -> tuple[Optional[pathlib.Path], str]:
     """Validate an owner folder for attach. Checks run on the RESOLVED realpath
     (symlinks followed) so a symlink cannot smuggle the home root or repo/data in:
-    must exist, be a directory, not be the home root itself, not overlap the
+    must exist, be a directory, stay inside a configured user-files root,
+    be below a filesystem root and not be home itself, not overlap the
     Ouroboros system repo or data drive, and not be a host-managed temporary copy
     (refused here, before ``init_git`` or a registry row). Ordinary directories need no Git;
     ``init_git`` remains an explicit optional operation. Returns (resolved, error)."""
@@ -201,10 +208,21 @@ def validate_attach_path(
     if not text:
         return None, "path is required"
     try:
-        resolved = pathlib.Path(text).expanduser().resolve(strict=True)
+        path = pathlib.Path(text).expanduser()
+        if path.anchor and path == path.parent:
+            return None, "refusing to attach a drive or filesystem root; pick a project folder"
+        jail = project_folder_jail()
+        # Refuse paths outside the jail before strict resolution can report whether they exist.
+        if jail is not None and not path.resolve(strict=False).is_relative_to(jail):
+            return None, "path is outside the configured user files root"
+        resolved = path.resolve(strict=True)
+        if jail is not None and not resolved.is_relative_to(jail):
+            return None, "path is outside the configured user files root"
+        if resolved == resolved.parent:
+            return None, "refusing to attach a drive or filesystem root; pick a project folder"
     except FileNotFoundError:
         return None, f"path does not exist: {text}"
-    except (OSError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         return None, f"path is not usable: {type(exc).__name__}: {exc}"
     if not resolved.is_dir():
         return None, f"path is not a directory: {text}"

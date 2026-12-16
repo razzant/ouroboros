@@ -69,7 +69,6 @@ the same thing sit together: when your diff adds a row, read its neighbours.
 | Check status | `chat-quiz-check btn btn-sm btn-default` | modules/quiz_submission.js | 1 |
 | Checking what happened… | `btn btn-default btn-sm` | modules/storage_free.js | 1 |
 | Choose files… | `btn btn-default btn-sm` | modules/storage_free.js | 1 |
-| Choose folder… | `btn btn-default` | modules/project_folder.js | 1 |
 | Choose groups… | `btn btn-default btn-sm` | modules/storage_free.js | 1 |
 | Choose none | `btn btn-ghost btn-sm` | modules/storage_free.js | 2 |
 | Circles | `consciousness-inline-link ui-hit-area` | modules/connector_places.js | 1 |
@@ -224,6 +223,7 @@ the same thing sit together: when your diff adds a row, read its neighbours.
 | [icon] Open Consciousness | `costs-meter-action` | modules/costs.js | 1 |
 | Open conversation | `btn btn-default btn-sm` | modules/place_sheet.js | 1 |
 | Open externally | `btn btn-default` | modules/files.js | 1 |
+| Open folder | `btn btn-default` | modules/project_folder.js | 1 |
 | Open in Main ↗ | `consciousness-inline-link ui-hit-area` | modules/task_reference.js | 1 |
 | Open in new tab | `(no class)` | modules/chat_media.js | 1 |
 | [icon] Open in Widgets | `costs-meter-action costs-widget-open` | modules/costs_widgets.js | 1 |

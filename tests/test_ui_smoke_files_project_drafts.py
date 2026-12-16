@@ -1737,75 +1737,106 @@ def test_project_sources_keep_selected_target(direct_server_with_data, engine): 
 
 
 @pytest.mark.parametrize("theme", ["dark", "light"])
-def test_project_dialogs_stage_native_windows_folder(direct_server_with_data, theme):  # noqa: F811
+def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp_path, theme):  # noqa: F811
     sync_api = pytest.importorskip("playwright.sync_api")
-    selected = r"D:\Projects\Field notes"
+    server = direct_server_with_data
+    url = server["url"]
+    selected = (tmp_path / "Field notes").resolve()
+    selected.mkdir()
+    frames = producer_evidence_dir(tmp_path / "frames", f"project-picker-{theme}")
     with sync_api.sync_playwright() as pw:
         browser = _browser(pw, "chromium")
         try:
-            page = browser.new_page(viewport={"width": 2560, "height": 1369}, color_scheme=theme)
+            viewport = {"width": 1280, "height": 900} if theme == "dark" else {"width": 390, "height": 844}
+            page = browser.new_page(viewport=viewport, color_scheme=theme)
             page.add_init_script(f"localStorage.setItem('ouroboros.theme', {json.dumps(theme)})")
             errors, failed = record_console_errors(page), record_failed_loads(page)
-            page.goto(direct_server_with_data["url"], wait_until="domcontentloaded")
-            page.wait_for_selector("#nav-projects-add")
-            page.evaluate("""async path => {
+            writes = []
+            page.on("request", lambda req: writes.append(req.post_data_json) if req.method == "POST"
+                    and urlparse(req.url).path in {"/api/projects", "/api/projects/repair/folder"} else None)
+            assert page.request.post(f"{url}/api/projects", data={
+                "id": "repair", "name": "Repair", "no_folder": True,
+            }).ok
+            page.goto(url, wait_until="domcontentloaded")
+            page.wait_for_selector("#nav-projects-add", state="attached")
+            page.evaluate("""async () => {
+                const { apiClient } = await import('/static/modules/api_client.js');
                 const { openNewProjectDialog } = await import('/static/modules/project_create.js');
                 const { openProjectFolderDialog } = await import('/static/modules/project_folder.js');
-                window.sent = [];
-                window.folderReplies = [{path: null}, {path}, new Error('Dialog failed'), {path: null}, {path}];
-                window.pywebview = {api: {pick_project_folder: async () => {
-                    const reply = window.folderReplies.shift();
-                    if (reply instanceof Error) throw reply;
-                    return reply;
-                }}};
-                const apiClient = {
-                    fsDirs: async () => { window.sent.push('unexpected listing'); throw Error('Unexpected listing'); },
-                    projectCreate: async payload => { window.sent.push(payload); return {project: {id: 'field'}}; },
-                    projectFolder: async () => ({folder: {
-                        state: 'none', actions: ['choose'], expected: 'folder-basis',
-                        work: {observed: true, kept: 0, moved: [], moved_total: 0},
-                    }}),
-                    projectFolderChange: async (id, payload) => { window.sent.push({id, ...payload}); },
-                };
                 window.openNewProject = () => { openNewProjectDialog({apiClient}); };
-                window.openWorkingFolder = () => { openProjectFolderDialog({apiClient, project: {id: 'field', name: 'Field notes'}}); };
-            }""", selected)
+                window.openWorkingFolder = () => {
+                    openProjectFolderDialog({apiClient, project: {id: 'repair', name: 'Repair'}});
+                };
+            }""")
+            expect = sync_api.expect
+            address = page.get_by_role("textbox", name="Folder path")
+            target = page.locator("[data-np-selected]")
+            select = page.get_by_role("button", name="Select this folder", exact=True)
+            at = page.locator("[data-np-path] strong")
+
+            def open_path(path):
+                address.fill(str(path))
+                address.press("Enter")
+                expect(at).to_have_text(str(path))
+
+            def stage():
+                open_path(selected)
+                expect(target).to_have_text("No folder selected.")
+                select.click()
+                expect(target).to_have_text(f"Selected folder: {selected}")
+                expect(target).to_have_attribute("data-i18n-fmt", "Selected folder: {path}")
+
             page.evaluate("window.openNewProject()")
             page.locator("[data-np-name]").fill("Field notes")
             page.locator('input[name="np-source"][value="attach"]').check()
-            pick = page.get_by_role("button", name="Choose folder…")
-            target = page.locator("[data-np-selected]")
-            pick.click()
-            sync_api.expect(target).to_have_text("No folder selected.")
-            pick.click()
-            sync_api.expect(target).to_have_text(f"Selected folder: {selected}")
-            pick.click()
-            sync_api.expect(page.locator("[data-np-error]")).to_contain_text("Try choosing a folder again.")
-            pick.click()
-            sync_api.expect(page.locator("[data-np-error]")).to_be_empty()
-            sync_api.expect(target).to_have_text(f"Selected folder: {selected}")
-            # The translation overlay must not collect the rendered local path.
-            sync_api.expect(target).to_have_attribute("data-i18n-fmt", "Selected folder: {path}")
-            assert page.evaluate("window.sent") == []
-            _capture(page, f"windows-project-create-{theme}")
-            page.locator("[data-np-create]").click()
-            sync_api.expect(page.locator(".new-project-dialog")).to_have_count(0)
-            created = {"name": "Field notes", "path": selected, "init_git": False}
-            assert page.evaluate("window.sent") == [created]
+            expect(page.locator("[data-np-help]")).to_contain_text("on the Ouroboros server")
+            start = page.request.get(f"{url}/api/fs/dirs").json()
+            expect(at).to_have_text(start["path"])
+            page.get_by_role("button", name=".. (up)", exact=True).click()
+            expect(at).to_have_text(start["parent"])
+            open_path(selected.anchor)
+            expect(select).to_have_count(0)
+            if os.name == "nt":
+                page.get_by_role("button", name=".. (up)", exact=True).click()
+                expect(at).to_have_text("Drives")
+                expect(page.get_by_role("button", name=selected.anchor, exact=True)).to_be_visible()
+            page.screenshot(path=str(frames / "roots.png"))
+            stage()
+            open_path(selected.parent)
+            expect(target).to_have_text(f"Selected folder: {selected}")
+            expect(page.locator("[data-np-trust]")).to_be_in_viewport(ratio=1)
+            assert writes == []
+            page.screenshot(path=str(frames / "new-project.png"))
+            with page.expect_response(lambda resp: resp.request.method == "POST" and urlparse(resp.url).path == "/api/projects") as sent:
+                page.locator("[data-np-create]").click()
+            assert sent.value.ok, sent.value.text()
+            assert sent.value.json()["project"]["working_dir"] == str(selected)
+            expect(page.locator(".new-project-dialog")).to_have_count(0)
+            assert writes == [{"name": "Field notes", "path": str(selected), "init_git": False}]
 
             page.evaluate("window.openWorkingFolder()")
             save = page.locator("[data-pf-save]")
-            sync_api.expect(save).to_be_disabled()
-            pick.click()
-            sync_api.expect(save).to_be_enabled()
-            sync_api.expect(target).to_have_text(f"Selected folder: {selected}")
-            assert page.evaluate("window.sent") == [created]
-            _capture(page, f"windows-project-working-folder-{theme}")
-            save.click()
-            sync_api.expect(page.locator(".project-folder-dialog")).to_have_count(0)
-            assert page.evaluate("window.sent") == [
-                created, {"id": "field", "action": "choose", "expected": "folder-basis", "path": selected},
-            ]
+            expect(address).to_be_visible()
+            expect(page.locator("[data-pf-help]")).to_contain_text("on the Ouroboros server")
+            expect(save).to_be_disabled()
+            stage()
+            expect(save).to_be_enabled()
+            expect(page.locator("[data-pf-trust]")).to_be_in_viewport(ratio=1)
+            page.screenshot(path=str(frames / "working-folder.png"))
+            page.locator("[data-pf-cancel]").click()
+            expect(page.locator(".project-folder-dialog")).to_have_count(0)
+            assert len(writes) == 1
+            assert not page.request.get(f"{url}/api/projects/repair/folder").json()["folder"]["folder"]
+
+            page.evaluate("window.openWorkingFolder()")
+            stage()
+            with page.expect_response(lambda resp: resp.request.method == "POST"
+                                      and urlparse(resp.url).path == "/api/projects/repair/folder") as sent:
+                save.click()
+            assert sent.value.ok, sent.value.text()
+            assert sent.value.json()["folder"]["folder"] == str(selected)
+            expect(page.locator(".project-folder-dialog")).to_have_count(0)
+            assert len(writes) == 2 and writes[-1]["path"] == str(selected)
             assert not unexpected_console_errors(errors, failed)
         finally:
             browser.close()

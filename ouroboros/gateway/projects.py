@@ -542,52 +542,86 @@ def _broadcast_projects_changed(project_id: str, chat_id: Any) -> None:
 
 
 async def api_fs_dirs(request: Request) -> JSONResponse:
-    """GET /api/fs/dirs?path= — owner-facing SERVER-SIDE directory browser for the
-    New Project attach picker (works in web/Docker where no native dialog exists).
-    Lists DIRECTORIES only, confined to the owner's home tree (the same boundary the
-    agent's user_files root uses), never file contents. Defaults to home."""
+    """List server directories for both Project folder forms."""
+    raw = str(request.query_params.get("path") or "").strip()
+    return await run_in_threadpool(_list_project_dirs, raw)
+
+
+def _list_project_dirs(raw: str) -> JSONResponse:
     try:
         import pathlib as _pathlib
 
-        from ouroboros.tool_access import path_is_relative_to
+        from ouroboros.platform_drives import windows_drive_roots
+        from ouroboros.platform_layer import IS_WINDOWS
+        from ouroboros.project_sources import project_folder_jail
 
-        home = _pathlib.Path.home().resolve(strict=False)
-        raw = str(request.query_params.get("path") or "").strip() or str(home)
-        # Confinement is checked BEFORE any existence-dependent response (triad r4:
-        # a strict resolve + 404 first made this an existence oracle for arbitrary
-        # host paths — outside-home must always get the same confined error).
-        base = _pathlib.Path(raw).expanduser().resolve(strict=False)
-        if base != home and not path_is_relative_to(base, home):
-            return JSONResponse({"error": "directory browsing is confined to the home tree"}, status_code=400)
+        jail = project_folder_jail()
+        home = _pathlib.Path.home().resolve()
+        start = jail if jail is not None else home
+        # "/" is the address of the drive list on Windows. The list has no folder of its own.
+        if IS_WINDOWS and raw == "/" and jail is None:
+            return JSONResponse({
+                "path": "", "parent": "", "home": str(start), "selectable": False,
+                "dirs": [{"name": drive, "path": drive, "is_git": False} for drive in windows_drive_roots()],
+                "truncated": False,
+            })
+        try:
+            if "\x00" in raw:
+                raise ValueError("embedded null character in path")
+            path = _pathlib.Path(raw).expanduser() if raw else start
+            if IS_WINDOWS and path.drive and not path.root and path == path.parent:
+                path = _pathlib.Path(path.drive + "\\")  # C: is the drive's root in the browser.
+            base = path.resolve()
+        except (OSError, RuntimeError, ValueError):
+            return JSONResponse({"error": "path is not usable"}, status_code=400)
+        # Check the resolved boundary before giving existence-dependent responses.
+        if jail is not None and not base.is_relative_to(jail):
+            return JSONResponse({"error": "directory browsing is confined to the configured user files root"},
+                                status_code=400)
         if not base.exists():
-            return JSONResponse({"error": f"path does not exist: {raw}"}, status_code=404)
+            return JSONResponse({"error": f"path does not exist: {raw or base}"}, status_code=404)
         if not base.is_dir():
-            return JSONResponse({"error": f"not a directory: {raw}"}, status_code=400)
+            return JSONResponse({"error": f"not a directory: {raw or base}"}, status_code=400)
         entries = []
+        limit = 500
+        truncated = False
         try:
             children = sorted(base.iterdir(), key=lambda p: p.name.casefold())
         except PermissionError:
             return JSONResponse({"error": f"permission denied: {base}"}, status_code=403)
         for child in children:
             try:
-                if not child.is_dir() or child.name.startswith("."):
+                if child.name.startswith("."):
                     continue
-            except OSError:
+                if jail is not None and not child.resolve().is_relative_to(jail):
+                    continue
+                if not child.is_dir():
+                    continue
+                if len(entries) == limit:
+                    truncated = True
+                    break
+                marker = child / ".git"
+                is_git = (jail is None or marker.resolve().is_relative_to(jail)) and marker.exists()
+            except (OSError, RuntimeError):
                 continue
             entries.append({
                 "name": child.name,
                 "path": str(child),
-                "is_git": (child / ".git").exists(),
+                "is_git": is_git,
             })
-        # base is confined to the home tree, so its parent is home or inside home.
-        parent = str(base.parent) if base != home else ""
+        if base == jail:
+            parent = ""
+        elif base != base.parent:
+            parent = str(base.parent)
+        else:
+            parent = "/" if IS_WINDOWS else ""
         return JSONResponse({
             "path": str(base),
             "parent": parent,
-            "home": str(home),
-            "dirs": entries[:500],
-            # No-silent-truncation honesty: a >500-child dir tells the UI more exist.
-            "truncated": len(entries) > 500,
+            "home": str(start),
+            "selectable": base != base.parent and base != home,
+            "dirs": entries,
+            "truncated": truncated,
         })
     except Exception as exc:
         return json_exception(exc)

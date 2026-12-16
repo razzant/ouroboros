@@ -11157,8 +11157,17 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
 /* The Git choice's name reads like the folder choices above it; its help line stays the field's help. */
 .new-project-attach .local-toggle { color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); }
 
+.new-project-browser-address {
+    display: flex;
+    align-items: flex-end;
+    gap: var(--space-2);
+    margin-bottom: var(--space-2);
+}
+.new-project-browser-address > label { flex: 1; min-width: 0; }
+.new-project-browser-address > button { flex: 0 0 auto; }
+
 .new-project-browser {
-    border: 1px solid var(--divider);
+    background: var(--surface-tray);
     border-radius: var(--radius-inner);
     margin-bottom: var(--space-2);
     overflow: hidden;
@@ -11170,7 +11179,6 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     justify-content: space-between;
     gap: 8px;
     padding: 6px 10px;
-    border-bottom: 1px solid var(--divider);
     font-size: 12px;
     line-height: var(--line-meta);
 }
@@ -11181,7 +11189,10 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
 .new-project-browser-list {
     display: flex;
     flex-direction: column;
+    max-block-size: min(8rem, 16dvh);
+    overflow-y: auto;
 }
+.new-project-browser-list > * { flex: 0 0 auto; }
 
 .new-project-dir-row {
     text-align: left;
@@ -11211,6 +11222,7 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
 /* A warning on a row whose body cannot show it (DESIGN principle 3): the warning's tint in light, a neutral body with
    the warning's words on dark; no outline. */
 .new-project-trust-note {
+    flex: 0 0 100%;
     padding: var(--space-2) var(--space-3);
     border-radius: var(--radius-inner);
     background: var(--status-warn-bg);

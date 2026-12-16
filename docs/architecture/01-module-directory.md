@@ -407,7 +407,7 @@ ouroboros/ — agent core and shared runtime (§6)
   startup_migrations.py, startup_task_files.py — inherited-state import/repair, addressed file recovery (§2)
   verified_download.py — digest-verified cached downloads
   node_runtime.py — Node health probes, pinned Node (§6)
-  platform_layer.py, platform_win32_abi.py, platform_darwin_abi.py, platform_file_rename.py, platform_process_target.py, platform_tcp_owner.py, process_identity.py, host_memory.py — OS locks/processes/memory, rename, native ABI, birth tokens (Platform substrate)
+  platform_layer.py, platform_win32_abi.py, platform_darwin_abi.py, platform_drives.py, platform_file_rename.py, platform_process_target.py, platform_tcp_owner.py, process_identity.py, host_memory.py — OS locks/processes/memory, drive letters, rename, native ABI, birth tokens (Platform substrate)
   presence_admission.py, presence_context.py, presence_message_facts.py, presence_authority.py, presence_capabilities.py, presence_bindings.py — event→place resolution, FOCUS context/facts; frozen readers of old ceilings/bindings (§12)
   place_intake.py, place_reply.py, place_projection.py, places_migration.py, presence_runner.py, presence_continuation.py, presence_observations.py, presence_delivery.py, presence_history.py, presence_recovery.py, presence_owner_contact.py, presence_carrier.py, presence_executions.py — model-free attention, automatic reply Silent/Safety boundary, views/import, focus turn execution/recovery/waiters (§12)
   places.py, place_words_history.py, conversation_lease.py, own_sends.py — place/circle store (removed words kept), conversation leases, own sends (§12)

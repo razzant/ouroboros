@@ -240,7 +240,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/projects/{project_id}/delete` | |
 | GET | `/api/projects/{project_id}/folder` | |
 | POST | `/api/projects/{project_id}/folder` | |
-| GET | `/api/fs/dirs` | |
+| GET | `/api/fs/dirs` | Project folder listings from server home through filesystem roots, or within the configured user-files root. |
 | GET | `/api/chat/history` | |
 | GET | `/api/chat/archive` | |
 | GET | `/api/chat/search` | |

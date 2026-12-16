@@ -496,6 +496,100 @@ def client(data, monkeypatch):
         yield test_client
 
 
+def test_create_and_rebind_refuse_roots_and_jail_escapes_before_mutating(client, data, tmp_path, monkeypatch):
+    from ouroboros import project_sources, projects_registry
+
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+    monkeypatch.setattr(project_sources, "attach_snapshot_init", lambda *_a, **_kw: pytest.fail("Git was initialized"))
+    projects_registry.create_project(data, "room", name="Room")
+    endpoint = "/api/projects/room/folder"
+    before = client.get(endpoint).json()["folder"]
+    paths = [tmp_path.anchor, str(pathlib.Path(tmp_path.anchor) / "..")]
+    if os.name == "nt":
+        paths.append(tmp_path.drive)
+    for path in paths:
+        create = client.post("/api/projects", json={"name": "Root attempt", "path": path, "init_git": True})
+        assert create.status_code == 400 and "filesystem root" in create.json()["error"]
+        repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": path})
+        assert repair.status_code == 400 and "filesystem root" in repair.json()["error"]
+    jail = _folder(tmp_path, "jail")
+    outside = _folder(tmp_path, "outside")
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
+    for path in (outside, outside / "missing"):
+        create = client.post("/api/projects", json={"name": "Escape attempt", "path": str(path), "init_git": True})
+        repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(path)})
+        assert create.status_code == repair.status_code == 400
+        assert create.json()["error"] == repair.json()["error"] == "path is outside the configured user files root"
+    assert client.get(endpoint).json()["folder"] == before
+    assert not _events(data)
+
+
+def test_http_create_and_rebind_accept_folders_inside_the_configured_jail(client, data, tmp_path, monkeypatch):
+    from ouroboros.projects_registry import get_project
+
+    jail = _folder(tmp_path, "jail")
+    initial = _folder(jail, "initial")
+    replacement = _folder(jail, "replacement")
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
+
+    created = client.post("/api/projects", json={"name": "In jail", "path": str(initial)})
+    assert created.status_code == 200, created.text
+    project = created.json()["project"]
+    assert project["working_dir"] == str(initial)
+    assert get_project(data, project["id"])["working_dir"] == str(initial)
+
+    initial.rmdir()
+    endpoint = f"/api/projects/{project['id']}/folder"
+    before = client.get(endpoint).json()["folder"]
+    assert before["state"] == "missing"
+    rebound = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(replacement)})
+    assert rebound.status_code == 200, rebound.text
+    assert rebound.json()["folder"]["folder"] == str(replacement)
+    assert get_project(data, project["id"])["working_dir"] == str(replacement)
+
+
+def test_folder_listing_stops_at_the_first_eligible_directory_beyond_the_limit(client, tmp_path, monkeypatch):
+    jail = _folder(tmp_path, "jail")
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
+    (jail / ".hidden").mkdir()
+    (jail / "000-file").touch()
+    names = [f"folder-{i:03}" for i in range(500)]
+    for name in reversed(names):
+        (jail / name).mkdir()
+    (jail / names[0] / ".git").touch()
+    exact = client.get("/api/fs/dirs").json()
+    assert exact["truncated"] is False
+
+    (jail / "folder-500").mkdir()
+    (jail / "folder-501").mkdir()
+    path_type = type(jail)
+    resolve = path_type.resolve
+    expected_stop = jail / "folder-500" / ".git"
+    later = jail / "folder-501"
+
+    def bounded_resolve(path, *args, **kwargs):
+        if path == expected_stop or path == later:
+            pytest.fail(f"Unexpected filesystem probe: {path}")
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(path_type, "resolve", bounded_resolve)
+    response = client.get("/api/fs/dirs")
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["truncated"] is True
+    assert result["dirs"] == exact["dirs"]
+    assert [row["name"] for row in result["dirs"]] == names
+    assert result["dirs"][0]["is_git"] is True
+
+
+@pytest.mark.parametrize("path", ["~ouroboros_no_such_test_user/docs", "invalid\x00folder"])
+def test_folder_listing_rejects_invalid_paths(client, monkeypatch, path):
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+    response = client.get("/api/fs/dirs", params={"path": path})
+    assert response.status_code == 400
+    assert response.json()["error"]
+
+
 def test_the_new_project_dialogs_no_folder_is_recorded_and_an_older_client_keeps_provisioning(client, data):
     from ouroboros.projects_registry import get_project
 
