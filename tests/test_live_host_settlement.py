@@ -80,7 +80,15 @@ def test_connected_samples_share_watermark_and_settle_before_close_ends(host_wor
     async def run():
         with ua.usage_scope(ua.UsageScope(drive_root=host.ctx.drive_root, task_id=host.ctx.task_id,
                                          global_limit_usd=.06 if ending == 'budget' else None)):
-            await host.session(consume, LiveOptions())
+            try:
+                await host.session(consume, LiveOptions())
+            except asyncio.CancelledError:
+                # Stop releases the wire before its last receipt settles. Join this connection
+                # before asyncio.run tears down the loop, keeping the host for the next one.
+                assert host_world.sessions[-1].closed
+                connection, = host._connection_tasks
+                await connection
+                raise
     expected = {'stop': (asyncio.CancelledError, None), 'budget': (RealtimeSetupError, 'budget_exhausted'),
                 'close_error': (RuntimeError, 'fixture close failed'),
                 'write_error': (RuntimeError, 'ledger write failed')}
