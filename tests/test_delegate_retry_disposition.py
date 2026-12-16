@@ -1241,6 +1241,8 @@ def test_git_apply_keeps_its_typed_effect_when_native_and_verdict_file_writes_fa
     monkeypatch.setattr(integration, "_locked_apply", lambda *a, **kw: applies.append(a[1]) or apply(*a, **kw))
     monkeypatch.setattr("ouroboros.tools.patch_verdict.task_artifact_dir_path",
                         lambda *_a, **_k: (_ for _ in ()).throw(OSError("artifact folder unavailable")))
+    monkeypatch.setattr("ouroboros.tools.subagent_integration_delegated.recovery_path_apply_refusal",
+                        lambda *_: pytest.fail("a patch without recovery rows entered the recovery check"))
     first = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, reason="apply")
     assert (first.status, first.code) == ("blocked", "INTEGRATION_BLOCKED") and (target / changed_path).read_text() == expected, first.text
     facts = {key: first.meta[key] for key in ("target_files_changed", "files_changed", "unindexed",
@@ -1250,6 +1252,7 @@ def test_git_apply_keeps_its_typed_effect_when_native_and_verdict_file_writes_fa
     assert Path(first.meta["target_root"]).resolve() == target.resolve()
     assert "records this apply without changing a file" in first.text, first.text
     key = run(custody.custody_root(ctx), entry.run_id).patch_apply_key
+
     for healthy in (False, True):  # a repeated native failure keeps the intent; a later write only appends
         custody._CUSTODY.clear()
         unavailable[0] = not healthy
@@ -1489,6 +1492,166 @@ def test_legacy_backslash_recovery_lives_beside_published_patch(tmp_path, monkey
         assert result.status == "ok" and recovery["name"] in result.text, result.text
         assert disposed == ("applied" if decision == "apply" else "rejected")
         assert blob.read_bytes() == b"literal\x00file"
+
+
+def _retry_disjoint_recovery_receipt(ctx, drive, target, rid, monkeypatch):
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.tools import subagent_integration as integration
+    from ouroboros.tools import subagent_integration_delegated as delegated
+    from tests._workspace_git import RECOVERY_LITERAL, recovery_target_state
+
+    guard = delegated.recovery_path_apply_refusal
+    checked = []
+
+    def check_recovery(root, saved, paths):
+        checked.append((root, [row["path"] for row in saved["untracked_excluded"]], set(paths)))
+        return guard(root, saved, paths)
+
+    def native_unavailable(*_args):
+        raise OSError("native journal unavailable")
+
+    with monkeypatch.context() as first_call:
+        first_call.setattr(delegated, "recovery_path_apply_refusal", check_recovery)
+        first_call.setattr("ouroboros.headless.record_native_capture_effect", native_unavailable)
+        first = call(ctx, "integrate_delegated_patch", run_id=rid, reason="apply with recovery")
+
+    assert checked == [(target, [RECOVERY_LITERAL], {"code.txt", "same/path"})]
+    assert (first.status, first.code) == ("blocked", "INTEGRATION_BLOCKED"), first.text
+    assert first.meta["target_files_changed"] is True and first.meta["disposition_recorded"] is False
+    assert first.meta["native_capture_effect"] == "unknown"
+    after_apply = recovery_target_state(target)
+    custody._CUSTODY.clear()
+    pending = run(drive, rid)
+    assert pending.patch_apply_pending and pending.patch_apply_key and not pending.patch_disposed
+
+    def no_fresh_apply(*_args, **_kwargs):
+        pytest.fail("a receipt-only retry entered the fresh Git apply path")
+
+    monkeypatch.setattr(delegated, "recovery_path_apply_refusal", no_fresh_apply)
+    monkeypatch.setattr(integration, "_locked_apply", no_fresh_apply)
+    result = call(copy(ctx), "integrate_delegated_patch", run_id=rid, reason="retry only")
+    assert result.status == "ok" and result.meta["disposition_recorded"] is True, result.text
+    assert recovery_target_state(target) == after_apply
+    custody._CUSTODY.clear()
+    settled = run(drive, rid)
+    assert not settled.patch_apply_pending and settled.patch_apply_key == pending.patch_apply_key
+    rows = [row for row in custody.custody_rows(drive)
+            if row.get("run_id") == rid and row["type"] == custody.PATCH_DISPOSED]
+    assert [(row["disposition"], row["reason"], row["apply_idempotency_key"]) for row in rows] == [
+        ("applied", "apply with recovery", pending.patch_apply_key),
+    ]
+    return result
+
+
+@pytest.mark.skipif(os.name == "nt", reason="literal backslash is a POSIX filename")
+@pytest.mark.parametrize("case", [
+    "exact", "disjoint", "disjoint_receipt_retry", "alias", "distinct", "hardlink", "unverifiable", "regular_parent",
+    "restored_alias", "ambiguous_disjoint", "ambiguous_overlap",
+])
+def test_delegated_saved_recovery_path_cannot_also_be_applied(tmp_path, monkeypatch, case):
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.subagent_worktrees import _update_record, provision_execution_snapshot
+    from tests._workspace_git import (
+        RECOVERY_BYTES, RECOVERY_LITERAL, RECOVERY_READER_REFUSALS, git, prepare_recovery_reader_target,
+        recovery_reader_target, recovery_target_state, restore_recovery_at_git_lock, saved_recovery_capture,
+    )
+
+    receipt_retry = case == "disjoint_receipt_retry"
+    if receipt_retry:
+        case = "disjoint"
+    code_only = case == "ambiguous_disjoint"
+    ctx = retry_context(tmp_path, monkeypatch, chain=("retry-a",), fixed_ownership_clock=True)
+    target, indexed = recovery_reader_target(tmp_path / "git-target", case)
+    ctx.workspace_root = target
+    drive = custody.custody_root(ctx)
+    handle = provision_execution_snapshot(target_root=target, task_id=ctx.task_id, snapshot_id="old-copy")
+    _update_record(handle.path, lambda row: {**row, "file_baseline": {}}, op="test")
+    entry = durable_run(ctx, execution_root=handle.path, snapshot_id=handle.snapshot_id,
+                        baseline_sha=handle.baseline_sha, authority_source="external_workspace_root",
+                        resource_ref={}, access="workspace_write")
+    rid = entry.run_id
+    folder = custody.delegated_capture_dir(drive, entry.task_id, custody.capture_key(entry))
+    _, manifest = saved_recovery_capture(
+        Path(handle.path), folder, overlap=not code_only and case not in {"disjoint", "unverifiable", "regular_parent"},
+        indexed=indexed, regular_parent=case == "regular_parent", code_only=code_only)
+    if case == "regular_parent":
+        assert manifest["untracked_excluded"][0]["path"] == r"out/a\b"
+    saved_manifest = (folder / "workspace_patch.json").read_bytes()
+    assert custody.record_patch_captured(
+        drive, entry, status=manifest["status"], sha256=manifest["sha256"], patch_size=manifest["patch_size"],
+        capture_dir=str(folder), manifest_sha256=hashlib.sha256(saved_manifest).hexdigest(),
+    )
+    custody._CUSTODY.clear()
+    recovery = manifest["untracked_excluded"][0]["unapplied_postimage"]["name"]
+    prepare_recovery_reader_target(target, indexed, case, monkeypatch)
+    refusal = RECOVERY_READER_REFUSALS.get(case)
+    git(target, "apply", "--check", str(folder / "workspace.patch"))
+    before = recovery_target_state(target)
+    if case == "exact":  # A busy first attempt has no intent to resolve. Retry this very capture below.
+        def busy(_ctx, *, repo_dir):
+            assert repo_dir == target
+            raise TimeoutError("test Git lock held")
+
+        def unexpected(*_args, **_kwargs):
+            pytest.fail("a busy target reached recovery validation or native capture publication")
+
+        with monkeypatch.context() as held:
+            held.setattr("ouroboros.tools.git._acquire_git_lock", busy)
+            held.setattr("ouroboros.tools.subagent_integration_delegated.recovery_path_apply_refusal", unexpected)
+            held.setattr("ouroboros.headless.begin_native_capture_update", unexpected)
+            held.setattr("ouroboros.headless.record_native_capture_effect", unexpected)
+            blocked = call(ctx, "integrate_delegated_patch", run_id=rid)
+        assert blocked.status != "ok" and "INTEGRATE_NOT_STARTED" in blocked.text, blocked.text
+        assert "test Git lock held" in blocked.text and "Retry later" in blocked.text
+        assert recovery_target_state(target) == before
+        custody._CUSTODY.clear()
+        # Retaining named evidence is independent of applying it.
+        apply_events = (custody.PATCH_APPLY_STARTED, custody.PATCH_APPLY_RESOLVED, custody.PATCH_DISPOSED)
+        assert not any(r.get("run_id") == rid and r["type"] in apply_events for r in custody.custody_rows(drive))
+        row = run(drive, rid)
+        assert row.patch_captured and not (row.patch_apply_pending or row.patch_disposed)
+    if case == "restored_alias":
+        parked = restore_recovery_at_git_lock(target, indexed, monkeypatch)
+    if receipt_retry:
+        result = _retry_disjoint_recovery_receipt(ctx, drive, target, rid, monkeypatch)
+    else:
+        result = call(ctx, "integrate_delegated_patch", run_id=rid)
+    if case == "restored_alias":
+        assert not parked.exists(), "the preimage was restored at the real target Git lock"
+    if refusal:
+        assert result.status != "ok" and refusal in result.text, result.text
+        assert "workspace.patch" in result.text and "workspace_patch.json" in result.text
+        assert ("injected target directory listing failure" if case == "unverifiable" else repr(indexed)) in result.text
+        assert recovery_target_state(target) == before
+        row = run(drive, rid)
+        assert row.patch_captured and not (row.patch_apply_pending or row.patch_disposed)
+        assert not any(row["run_id"] == rid and row["type"] in (custody.PATCH_APPLY_STARTED, custody.PATCH_DISPOSED)
+                       for row in custody.custody_rows(drive))
+        rejected = call(ctx, "integrate_delegated_patch", run_id=rid, decision="reject")
+        assert rejected.status == "ok" and recovery in rejected.text, rejected.text
+        assert run(drive, rid).patch_disposed == "rejected"
+        assert recovery_target_state(target) == before
+    else:
+        assert result.status == "ok" and result.meta["target_files_changed"] is (not receipt_retry), result.text
+        assert run(drive, rid).patch_disposed == "applied"
+        assert git(target, "show", ":code.txt") == (target / "code.txt").read_bytes() == b"after\n"
+        if code_only:
+            assert git(target, "diff", "--cached", "--name-only", "-z") == b"code.txt\0"
+            assert git(target, "show", f":{indexed}") == before[0][indexed]
+            assert (target / "backup.bin").samefile(target / indexed)
+        else:
+            assert git(target, "show", ":same/path") == (target / "same/path").read_bytes() == b"portable\n"
+        if not code_only and indexed == RECOVERY_LITERAL:
+            assert git(target, "show", f":{RECOVERY_LITERAL}") == before[0][RECOVERY_LITERAL]
+        elif not code_only:
+            assert not (target / indexed).exists()
+            assert indexed.encode() not in git(target, "ls-files", "-z").split(b"\0")
+        assert (target / RECOVERY_LITERAL).read_bytes() == before[0][RECOVERY_LITERAL]
+        if case == "regular_parent":
+            assert git(target, "show", ":out") == (target / "out").read_bytes() == before[0]["out"] == b"owner file\n"
+
+    assert (folder / "workspace_patch.json").read_bytes() == saved_manifest
+    assert (folder / recovery).read_bytes() == RECOVERY_BYTES
 
 
 @pytest.mark.parametrize("kind", ["clean", "recovery_only", "mixed"])
