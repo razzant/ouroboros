@@ -633,7 +633,7 @@ export function nextUpAccount(payload, harness) {
     return null;
 }
 
-export function accountLoginOutcome(payload, harness, profileId = '') {
+export function accountLoginOutcome(payload, harness, profileId = '', { requireCurrent = false } = {}) {
     // The account-status truth the login verify-race re-check reads, for the
     // row of THIS harness+profile: 'passed' when it shows a login (vendor-
     // verified or the daemon's local-store verdict), 'refused' when Google
@@ -641,6 +641,7 @@ export function accountLoginOutcome(payload, harness, profileId = '') {
     const row = accountRows(payload).find((r) =>
         r.harness === String(harness || '')
         && String(r.profile_id || '') === String(profileId || ''));
+    if (requireCurrent && row?.status?.stale === true) return '';
     if (String(row?.status?.verification || '') === 'passed') return 'passed';
     return row?.location_refusal ? 'refused' : '';
 }
@@ -1235,6 +1236,8 @@ export function createClaudexorStatusStore({
         get reads() { return reads(); },
         get catalogKnown() { return facetKnown(facet(FACET_CATALOG)); },
         get accountsKnown() { return facetKnown(facet(FACET_ACCOUNTS)); },
+        get hasAccountRoster() { return observations.hasAccountRoster(); },
+        accountRosterEdit: observations.accountRosterEdit,
         // The engine answered with the retired pre-unified account model (this
         // read, never a held snapshot behind a dead request).
         get accountsUnsupported() {
@@ -1395,20 +1398,21 @@ export function boundedStatusRefresh(store, { includeModels = true, beatMs = 200
  * sub-second probe. An absent or unread payload answers the honest generic:
  * this caller IS mid-check, it just has no phase evidence yet.
  */
-export function claudexorPreparationLine(payload, { installing = '' } = {}) {
+export function claudexorPreparationLine(payload, { installing = '' } = {}, format = preparationEnglish) {
     const daemon = payload?.daemon || {};
     const runtime = daemon.runtime || {};
     const state = String(runtime.state || '');
+    const checking = () => format('Checking Claudexor…');
     if (daemon.ownership_problem) {
         // Checked before EVERY positive phase claim: ensure_running refuses a
         // foreign daemon home, so neither an install nor a start proceeds on
         // this payload however the runtime projection reads — the accounts
         // panel carries the ownership sentence itself.
-        return 'Checking Claudexor…';
+        return checking();
     }
     if (state === 'installing') {
-        const version = runtime.target_version ? ` ${runtime.target_version}` : '';
-        return `Installing Claudexor${version}…`;
+        return runtime.target_version ? format('Installing Claudexor {version}…', { version: runtime.target_version })
+            : format('Installing Claudexor…');
     }
     if (state === 'ready' && String(daemon.state || '') === 'stale') {
         // POSITIVE knowledge only: 'stale' is the producer's own "installed,
@@ -1417,9 +1421,14 @@ export function claudexorPreparationLine(payload, { installing = '' } = {}) {
         // preserving the runtime projection, so anything but 'stale' falls to
         // the generic — never a "Starting…" claim about an engine that may
         // already be serving.
-        return 'Starting the Claudexor daemon…';
+        return format('Starting the Claudexor daemon…');
     }
     // A sign-in whose program was read absent may install it first, on the engine's own host (its control is
     // loopback-only); nothing says it is installing yet: the engine may first ask for an account's name.
-    return installing ? `Connecting ${installing}; if it is still missing where Claudexor runs, it is installed first…` : 'Checking Claudexor…';
+    return installing ? format('Connecting {program}; if it is still missing where Claudexor runs, it is installed first…', { program: installing })
+        : checking();
 }
+
+// Ordinary consumers supply English to the DOM overlay; the login card formats before writing its volatile slot.
+const preparationEnglish = (text, values = {}) => Object.entries(values)
+    .reduce((line, [key, value]) => line.replace(`{${key}}`, () => value), text);

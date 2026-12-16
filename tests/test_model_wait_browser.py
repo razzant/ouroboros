@@ -511,6 +511,44 @@ def test_proven_authentication_opens_the_exact_profiles_sign_in(waiting_ui):
     capture(page, 'waiting-access-auth-accounts')
 
 
+def test_remote_authentication_opens_the_named_engine_without_local_login(waiting_ui):
+    ui, page = waiting_ui, waiting_ui['page']
+    engine, store = 'build-box', 'fixture-remote-store'
+    connection = {'name': engine, 'ssh_host': 'build-box.example', 'trusted': True}
+    ui['settings'].update(OUROBOROS_ENGINE_CONNECTIONS=[connection],
+                          OUROBOROS_ENGINE_TRUST={engine: {'store': store, 'principal': 'fixture-principal'}})
+    page.route('**/api/engine-connections', lambda route: route.fulfill(json={
+        'connections': [{**connection, 'observation': {'state': 'connected', 'store': store},
+                         'owed_stops': {'runs': 0, 'starts': 0}}], 'stop_ledger_read': True,
+    }))
+    page.route(f'**/api/engine-connections/{engine}/catalog', lambda route: route.fulfill(json={
+        'name': engine, 'state': 'connected', 'store_id': store, 'sources': [], 'harnesses': ['codex'],
+        'accounts_state': 'ok', 'accounts': [{'harness_id': 'codex', 'profile_id': 'work',
+                                            'enabled': True, 'verification': 'failed'}],
+    }))
+
+    # The local subscription fixture already lists Codex gpt-test and the same work profile.
+    row = ui['rows']['light-wait']
+    row.update(revision=2, reason='auth', access_reason='auth', worker_slot_held=False,
+               requires_owner_action=True, model=f'claudexor@{engine}::codex=gpt-test')
+    ui['emit'](row)
+    auth = page.locator('[data-wait-id="light-wait"]')
+    auth.get_by_text('Sign-in required', exact=True).wait_for()
+    button = auth.locator('[data-wait-login]')
+    button.scroll_into_view_if_needed()
+    label = button.inner_text()
+    capture(page, 'waiting-access-remote-auth')
+    button.click()
+
+    destination = settings_page(page, f'engines/{engine}')
+    destination.locator('[data-computer-harness="codex"]').filter(has_text='work').wait_for(timeout=10_000)
+    assert top_path(page) == f'engines/{engine}'
+    capture(page, 'waiting-access-remote-auth-engine')
+    assert label == 'Remote sign-in'
+    assert ui['logins'] == []
+    assert page.locator('[data-login-card]').count() == 0
+
+
 def test_direct_api_wait_never_offers_subscription_login_or_auto_rotation(waiting_ui):
     ui, page = waiting_ui, waiting_ui['page']
     ui['rows']['light-wait'].update(revision=2, reason='auth', model='openai::primary-test', source='',

@@ -6,6 +6,8 @@
 // it). The login card applies the second; the Add-account prompt applies the
 // first. Both are pure and node-tested without a DOM.
 
+import { fmt } from './i18n.js';
+
 export function normalizeProfileName(raw) {
     // The ENGINE's registration contract is the authority: a profile id must
     // match ^[a-z0-9][a-z0-9_-]{0,63}$ (Claudexor profile-registration slug).
@@ -30,12 +32,11 @@ export function profileNameSubmission(raw) {
     const normalized = normalizeProfileName(typed);
     if (!normalized) {
         return { profile: '', normalized: '',
-            note: 'Enter a name that starts with a lowercase letter or digit — '
-                + 'letters, digits, "-" and "_", at most 64 characters.' };
+            note: fmt('Enter a name that starts with a lowercase letter or digit — letters, digits, "-" and "_", at most 64 characters.') };
     }
     if (normalized !== typed) {
         return { profile: '', normalized,
-            note: `"${typed}" will be saved as "${normalized}" — edit the name or press the button again to continue.` };
+            note: fmt('"{typed}" will be saved as "{normalized}" — edit the name or press the button again to continue.', { typed, normalized }) };
     }
     return { profile: normalized, normalized, note: '' };
 }

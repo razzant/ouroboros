@@ -55,11 +55,18 @@ function interactiveHost() {
             if (!marker || !this.innerHTML.includes(marker)) return null;
             return {
                 open: false,
-                addEventListener(type, callback) { listeners.set(`${selector}:${type}`, callback); },
+                addEventListener(type, callback) {
+                    listeners.set(`${selector}:${type}`, type === 'input' ? value => {
+                        this.value = value;
+                        callback({ target: this });
+                    } : callback);
+                },
             };
         },
         querySelectorAll: () => [],
         click(selector) { listeners.get(`${selector}:click`)?.({ preventDefault() {} }); },
+        input(selector, value) { listeners.get(`${selector}:input`)?.(value); },
+        key(selector, key) { listeners.get(`${selector}:keydown`)?.({ key, preventDefault() {} }); },
     };
 }
 
@@ -438,7 +445,7 @@ test('beside Google\'s refusal the engine\'s whole sentence stays the job\'s rec
         const active = { harness: 'agy', profile: 'abroad', startedAtMs: 0, error: '', confirming: false, verdict,
             envelope: { job: { state: 'failed', profileId: 'abroad', outcome: { reason: verdict.reason }, ...more, message } } };
         const html = loginCardHtml(active, 999999, { refused: true });
-        const record = html.match(/<details class="harness-advanced" data-login-engine-said><summary>Earlier sign-in details<\/summary><p>([^<]*)<\/p><\/details>/);
+        const record = html.match(/<details class="harness-advanced" data-login-engine-said><summary>Earlier sign-in details<\/summary><p data-i18n-skip>([^<]*)<\/p><\/details>/);
         assert.ok(record && record[1].includes(advice), `kept whole, collapsed: ${html}`);
         assert.ok(!html.replace(record[0], '').includes(advice) && !html.includes('data-login-detail'), html);
         assert.ok(!html.includes('data-login-external-terminal'), 'nor offered as an action');
@@ -450,8 +457,8 @@ test('beside Google\'s refusal the engine\'s whole sentence stays the job\'s rec
     // The card's own sentence about losing contact with its job advises nothing: it stays in view.
     const lost = { harness: 'agy', profile: 'abroad', startedAtMs: 0, error: '', confirming: false,
         envelope: { job: { state: 'running', profileId: 'abroad' } }, verdict: { kind: 'unconfirmed',
-            reason: 'job_poll_lost_contact', detail: 'Lost contact with the sign-in job — the sign-in may still have completed.' } };
-    assert.match(loginCardHtml(lost, 999999, { refused: true }), /data-login-detail>Lost contact with the sign-in job/);
+            reason: 'job_poll_lost_contact' } };
+    assert.match(loginCardHtml(lost, 999999, { refused: true }), /data-login-detail data-i18n-fmt>/);
 });
 
 test('beside Google\'s refusal a card no longer following its job offers none of its last instructions; Close stays (#793)', () => {
@@ -460,8 +467,7 @@ test('beside Google\'s refusal a card no longer following its job offers none of
         deviceCode: { flow: 'oauth_url_input', verificationUrl: 'https://accounts.google.com/o/oauth2/auth', userCode: '' } };
     const base = { harness: 'agy', profile: 'abroad', startedAtMs: 1, error: '', confirming: false };
     // The card lost contact with its job while holding that link, or the job behind a terminal command is gone.
-    const lost = { ...base, envelope: waiting, verdict: { kind: 'unconfirmed', reason: 'job_poll_lost_contact',
-        detail: 'Lost contact with the sign-in job — the sign-in may still have completed.' } };
+    const lost = { ...base, envelope: waiting, verdict: { kind: 'unconfirmed', reason: 'job_poll_lost_contact' } };
     const gone = { ...base, transport: 'client_pty', attachCommand: 'claudexor setup attach job-abroad', absent: true,
         envelope: { job: { state: 'running', profileId: 'abroad' } }, verdict: { kind: 'unavailable', reason: 'job_absent' } };
     const offers = ['data-open-signin', 'data-copy-signin-link', 'data-code-entry', 'data-login-external-command',
@@ -948,13 +954,16 @@ test('lost contact after an unproven Close is the unconfirmed verdict, never the
 test('a sign-in the card lost contact with keeps its link until a later read types Google\'s refusal; Close still cancels it (#793)', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     let status = AGY_NOT_RUN;
-    const store = createClaudexorStatusStore({ doc: quietDoc, fetchImpl: async () => json(200, agyPayload({ abroad: status })) });
+    let accountsRead = 'ok';
+    const store = createClaudexorStatusStore({ doc: quietDoc, fetchImpl: async () =>
+        json(200, agyPayload({ abroad: status }, { ...READS_OK, accounts: accountsRead })) });
     const host = interactiveHost();
-    const seen = { down: false, deletes: 0 };
+    const seen = { down: false, deletes: 0, inputs: 0 };
     const ctl = createLoginCardController({ host, store, fetchImpl: async (url, init = {}) => {
         if (url === '/api/claudexor/login' && init.method === 'POST') {
             return json(200, { job_id: 'job-abroad', job: { state: 'running', profileId: 'abroad' } });
         }
+        if (url.endsWith('/input')) { seen.inputs += 1; return json(200, {}); }
         if (init.method === 'DELETE') { seen.deletes += 1; return json(200, { job: { state: 'cancelled', profileId: 'abroad' } }); }
         if (seen.down) return json(503, { error: 'daemon down' });
         return json(200, { job: { state: 'waiting_for_input', phase: 'awaiting_user', profileId: 'abroad' },
@@ -965,21 +974,93 @@ test('a sign-in the card lost contact with keeps its link until a later read typ
     await ctl.start('agy', 'abroad');
     t.mock.timers.tick(3000);
     await flush();
+    status = AGY_REFUSED;
+    await store.refresh({ afterCurrent: true }); // Earlier roster fact cannot describe this job's later loss of contact.
+    accountsRead = 'failed';
     seen.down = true;
     for (let i = 0; i < 12; i += 1) { t.mock.timers.tick(30000); await flush(); }
     assert.ok(host.innerHTML.includes('Lost contact with the sign-in job'), host.innerHTML);
-    assert.ok(host.innerHTML.includes('data-open-signin') && host.innerHTML.includes('data-code-entry'), 'no refusal yet: kept as before');
-    status = AGY_REFUSED;
+    assert.equal(accountLoginOutcome(store.snapshot, 'agy', 'abroad'), 'refused', 'the roster still carries the earlier refusal');
+    assert.ok(host.innerHTML.includes('data-open-signin') && host.innerHTML.includes('data-code-entry'), 'no refusal after give-up: usable steps stay');
+    host.input('[data-login-code-input]', 'synthetic-code');
+    accountsRead = 'ok';
     await store.refresh({ afterCurrent: true });
     await flush();
     assert.ok(!host.innerHTML.includes('data-open-signin') && !host.innerHTML.includes('data-code-entry'), host.innerHTML);
     assert.ok(host.innerHTML.includes(UNCONFIRMED_ROW_TEXT) && host.innerHTML.includes(LOCATION_UNAVAILABLE_SIGNIN_NOTE), host.innerHTML);
+    host.click('[data-login-code-submit]'); // The fake keeps the old listener even after its control is gone.
+    assert.equal(seen.inputs, 0);
     host.click('[data-login-dismiss]');
     await flush();
     await flush();
     assert.equal(seen.deletes, 1, 'Close still cancels the job the card no longer follows');
     assert.equal(host.innerHTML, '');
 });
+
+for (const code of ['', 'setup_input_already_submitted', 'setup_input_not_applicable']) {
+    test(`manual OAuth input after lost contact follows the same ordinary job (${code || 'accepted'})`,
+        t => checkOAuthInputAfterLostContact(t, code));
+}
+
+async function checkOAuthInputAfterLostContact(t, code) {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let state = 'down';
+    let reply;
+    let reads = 0;
+    let creates = 0;
+    const codePath = '/api/claudexor/login/job-oauth/input';
+    const inputs = [];
+    const host = interactiveHost();
+    const ctl = createLoginCardController({ host, store: null, fetchImpl: async (url, init = {}) => {
+        if (url === '/api/claudexor/login') {
+            creates += 1;
+            return json(200, { job_id: 'job-oauth', job: { state: 'waiting_for_input' },
+                deviceCode: { flow: 'oauth_url_input', verificationUrl: 'https://example.test/sign-in' } });
+        }
+        if (url === codePath) {
+            inputs.push([init.method, JSON.parse(init.body)]);
+            return new Promise(resolve => { reply = resolve; });
+        }
+        assert.equal(url, '/api/claudexor/login/job-oauth');
+        assert.equal(init.method, undefined);
+        reads += 1;
+        return state === 'down' ? json(503, {}) : json(200, { job: { state } });
+    } });
+    t.after(() => ctl.detach());
+    await ctl.start('claude', '');
+    const field = '[data-login-code-input]';
+    const button = '[data-login-code-submit]';
+    host.input(field, 'synthetic-code');
+    host.click(button);
+    for (let i = 0; i < 12; i += 1) { t.mock.timers.tick(30000); await flush(); }
+    assert.equal(reads, JOB_POLL_GIVE_UP_FAILURES);
+    assert.equal(ctl.active.verdict.reason, 'job_poll_lost_contact');
+    assert.match(host.innerHTML, /data-login-code-submit disabled/);
+    reply(json(503, { error: 'temporary input refusal' }));
+    await flush();
+    assert.match(host.innerHTML, /temporary input refusal/);
+    assert.match(host.innerHTML, /data-login-code-submit>/, 'settling the in-flight input re-enables Submit');
+    t.mock.timers.tick(30000);
+    await flush();
+    assert.equal(reads, JOB_POLL_GIVE_UP_FAILURES, 'a refusal does not restart polling');
+    host.key(field, 'Enter');
+    host.click(button);
+    assert.deepEqual(inputs, Array(2).fill(['POST', { value: 'synthetic-code' }]), 'one request per intentional submission to the old job');
+    state = 'succeeded';
+    reply(code ? json(409, { code }) : json(200, {}));
+    await flush();
+    assert.match(host.innerHTML, /data-login-code-submit disabled/);
+    assert.equal(ctl.active.inputBusy, false);
+    assert.equal(ctl.active.inputSent, true);
+    host.key(field, 'Enter');
+    assert.equal(inputs.length, 2, 'no new POST after an irrevocable input reply');
+    t.mock.timers.tick(0);
+    await flush();
+    assert.equal(creates, 1);
+    assert.equal(reads, JOB_POLL_GIVE_UP_FAILURES + 1);
+    assert.equal(ctl.active.verdict.kind, 'success');
+    assert.doesNotMatch(host.innerHTML, /data-login-code-submit/);
+}
 
 test('a terminal command whose job is gone is withdrawn once a later read types Google\'s refusal; another account keeps its own (#793)', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -1387,8 +1468,9 @@ test('a repeated start shares the operation, and the latest press answers its vi
     });
     let created = 0;
     let cancels = 0;
+    const host = fakeHost();
     const ctl = createLoginCardController({
-        host: fakeHost(), store,
+        host, store,
         fetchImpl: async (url, init = {}) => {
             if (url === '/api/claudexor/login' && init.method === 'POST') {
                 created += 1;
@@ -1404,20 +1486,26 @@ test('a repeated start shares the operation, and the latest press answers its vi
         },
     });
     const views = [];
-    const view = (name) => (paint) => { paint(); views.push(name); };
+    const show = (name, expected = /data-login-state\b/) => (node) => {
+        assert.equal(node, host, 'show receives the card host');
+        assert.match(node.innerHTML, expected, `${name} sees the already painted card`);
+        views.push(name);
+    };
     // The opening card already stands while the create is pending: a second press is answered at once.
-    const first = ctl.start('codex', '', '', view('first'));
+    const first = ctl.start('codex', '', '', show('first'));
     await flush();
     assert.deepEqual(views, ['first']);
-    assert.equal(ctl.start('codex', '', '', view('again')), first);
+    assert.equal(ctl.start('codex', '', '', show('again')), first);
     assert.deepEqual(views, ['first', 'again']);
     releaseCreate();
     await first;
     assert.equal(created, 1);
     // A restart waits for the open sign-in to stop; the press repeated meanwhile answers its refusal.
-    const restart = ctl.start('codex', '', '', view('restart'));
+    const restart = ctl.start('codex', '', '', show('restart'));
     await flush();
-    assert.equal(ctl.start('codex', '', '', view('latest')), restart);
+    const refusal = /Could not cancel the active sign-in/;
+    assert.equal(ctl.start('codex', '', '', show('latest', refusal)), restart);
+    assert.deepEqual(views, ['first', 'again'], 'nothing is shown while release is pending');
     releaseCancel();
     await restart;
     assert.deepEqual(views, ['first', 'again', 'latest'], 'one answer, for the latest press');
@@ -2037,9 +2125,9 @@ test('create-400 on an EMPTY family becomes the name-the-account face, and its s
     assert.equal(ctl.active.needsProfile.message, ENGINE_SAID,
         'the card holds the engine sentence untouched');
     // That refusal is the family's ordinary first step: said calmly, the engine's own sentence kept under Details.
-    assert.match(host.innerHTML, /data-login-name-lead>[^<]+ keeps each account under its own name\.</);
+    assert.match(host.innerHTML, /data-login-name-lead[^>]*>[^<]+ keeps each account under its own name\./);
     assert.doesNotMatch(host.innerHTML, /data-tone="error"/, 'an ordinary first step is not an error');
-    assert.match(host.innerHTML, /<details class="harness-advanced" data-login-engine-said><summary>Details<\/summary><p>[^<]*has no default credential store/);
+    assert.match(host.innerHTML, /<details class="ui-disclosure" data-login-engine-said>.*<p data-i18n-skip>[^<]*has no default credential store/);
     assert.match(host.innerHTML, /data-profile-name-input/);
     assert.match(host.innerHTML, /data-profile-name-submit/);
     assert.ok(!host.innerHTML.includes('data-login-retry'),

@@ -5,6 +5,8 @@
 // the job's lifecycle and the card's markup belong to harness_login_cards.js, which the Providers tab and the
 // onboarding wizard share.
 
+import { fmt } from './i18n.js';
+
 const TERMINAL_TRANSPORT_ERRORS = new Set(['terminal_transport_unavailable', 'terminal_transport_unsupported',
     'terminal_transport_probe_failed', 'terminal_transport_failed']);
 
@@ -54,7 +56,7 @@ function durableTerminalTransportError(active) {
 const requiredActionsOf = (active) => (Array.isArray(active?.requiredActions) ? active.requiredActions : []);
 
 export function externalTerminalActionAvailable(active) {
-    if (!active || active.transport === 'client_pty' || active.attachCommand) return false;
+    if (!active || active.observed || active.transport === 'client_pty' || active.attachCommand) return false;
     const problemCode = String(active.problemCode || '');
     if (TERMINAL_TRANSPORT_ERRORS.has(problemCode)) return requiredActionsOf(active).includes('use_external_terminal');
     return Boolean(durableTerminalTransportError(active));
@@ -99,8 +101,19 @@ export function loginInputSupport(envelope) {
     return deviceCodeDisclosure(envelope)?.flow === 'oauth_url_input';
 }
 
+export const loginPollContactLost = (active) => !active.observed && active.verdict?.kind === 'unconfirmed'
+    && active.verdict.reason === 'job_poll_lost_contact';
+
+// Only the ordinary card keeps an actionable last disclosure after losing contact. A followed card
+// withdraws its steps on uncertainty and needs a matching snapshot before it can offer input again.
+export function loginCodeAvailable(active, refused) {
+    return !refused && !active.absent && !active.confirming && (!active.verdict || loginPollContactLost(active))
+        && loginCardFace(active) === 'device' && loginInputSupport(active.envelope)
+        && !jobStateSummary(active.envelope).terminal;
+}
+
 export function failureText(reason) {
-    return `Sign-in failed — ${String(reason || 'unknown reason').replace(/_/g, ' ')}.`;
+    return fmt('Sign-in failed — {reason}.', { reason: reason ? String(reason).replace(/_/g, ' ') : fmt('unknown reason') });
 }
 
 // A bounded re-check that RAN OUT is not a failure. The verdict it re-checks
