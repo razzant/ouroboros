@@ -41,9 +41,8 @@ def test_the_witnessed_document_is_the_one_the_scope_captured(monkeypatch):
     from ouroboros import provider_connections, route_choice
 
     stamp = ("/app/settings.json", 7, 1, 10, 100)  # _document_stamp: path, dev, ino, mtime_ns, size
-    signature = tuple(None for _ in route_choice._SIGNATURE_KEYS)
+    signature = route_choice._route_input_signature()
     effective = {"OUROBOROS_MODEL": "openai::x"}
-    monkeypatch.setattr(route_choice, "_read_source", lambda: {})
     monkeypatch.setattr(route_choice, "_document_stamp", lambda: stamp)
     monkeypatch.setattr(route_choice, "_VIEW", (stamp, signature, effective, dict(effective)))
     identities = [("/app/settings.json", 1, 10, 100)]

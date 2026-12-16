@@ -494,7 +494,7 @@ sys.exit(server.main())
 ])
 def test_direct_transfer_uses_platform_process_primitive(monkeypatch, tmp_path, platform, failure):
     """Windows must bypass CRT exec; POSIX keeps exec and its spawn fallback."""
-    from ouroboros import config, platform_layer, server_control, process_custody
+    from ouroboros import config, platform_layer, server_control, process_custody, settings_integrity
 
     class Transferred(BaseException):
         pass
@@ -533,6 +533,7 @@ def test_direct_transfer_uses_platform_process_primitive(monkeypatch, tmp_path, 
     monkeypatch.setattr(server_control, "IS_WINDOWS", platform == "nt", raising=False)
     monkeypatch.setattr(server_control, "os", SimpleNamespace(
         name=platform, environ=environment, execvpe=execvpe))
+    monkeypatch.setattr(settings_integrity, "os", server_control.os)  # one parent environment for the handoff
     monkeypatch.setattr(server_control, "sys", SimpleNamespace(executable="python", argv=argv))
     monkeypatch.setattr(config, "load_settings", lambda: {})
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)

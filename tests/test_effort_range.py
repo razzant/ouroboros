@@ -1126,7 +1126,76 @@ def test_the_generic_save_accepts_a_tier_per_key_and_refuses_anything_else(monke
     assert saved.status_code == 200, saved.text
     stored = json.loads(settings_path.read_text(encoding="utf-8"))
     assert (stored["OUROBOROS_EFFORT_TASK"], stored["OUROBOROS_EFFORT_MAX"]) == ("ultra", "high")
-    assert effort_range(stored) == {"min": "low", "recommended": "ultra", "max": "high"}
+    assert stored[scales.EFFORT_FORMAT_KEY] == 1 and "OUROBOROS_EFFORT_MIN" not in stored
+    expected = {"min": "low", "recommended": "ultra", "max": "high"}
+    assert effort_range(stored) == effort_range(cfg.load_settings()) == expected
+    monkeypatch.setenv("OUROBOROS_EFFORT_MIN", "medium")
+    assert effort_range(cfg.load_settings()) == {**expected, "min": "medium"}
+    # Unmarked documents retain the earlier widening around the primary.
+    settings_path.write_text(json.dumps({"OUROBOROS_EFFORT_TASK": "ultra", "OUROBOROS_EFFORT_MAX": "high"}), encoding="utf-8")
+    assert effort_range(cfg.load_settings()) == {"min": "medium", "recommended": "ultra", "max": "ultra"}
+
+
+@pytest.mark.parametrize("primary,bound,old,absent", [
+    ("ultra", "OUROBOROS_EFFORT_MAX", "high", "OUROBOROS_EFFORT_MIN"),
+    ("none", "OUROBOROS_EFFORT_MIN", "low", "OUROBOROS_EFFORT_MAX"),
+])
+def test_saving_only_the_primary_keeps_the_effective_legacy_bound(monkeypatch, tmp_path, primary, bound, old, absent):
+    from starlette.testclient import TestClient
+
+    from ouroboros import config
+    from tests.test_owner_settings_write_seam import _settings_app
+
+    _env(monkeypatch)
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    choice = {"OUROBOROS_EFFORT_TASK": primary}
+    path.write_text(json.dumps({**choice, bound: old}), encoding="utf-8")
+    before = config.load_settings()
+    assert before[bound] == primary
+    reply = TestClient(_settings_app(monkeypatch, path)).post("/api/settings", json=choice)
+    assert reply.status_code == 200, reply.text
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved[scales.EFFORT_FORMAT_KEY] == 1 and absent not in saved
+    assert saved[bound] == primary and effort_range(config.load_settings()) == effort_range(before)
+
+
+@pytest.mark.parametrize("stored", [{}, {"OUROBOROS_EFFORT_TASK": ""}], ids=["missing", "blank"])
+def test_converting_a_bound_keeps_the_primary_inherited_across_launches(monkeypatch, tmp_path, stored):
+    from starlette.testclient import TestClient
+
+    from ouroboros import config
+    from tests.test_owner_settings_write_seam import _settings_app
+
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    path.write_text(json.dumps(stored), encoding="utf-8")
+    _env(monkeypatch, OUROBOROS_EFFORT_TASK="HIGH")
+    config.apply_settings_to_env(config.load_settings())
+    reply = TestClient(_settings_app(monkeypatch, path)).post("/api/settings", json={"OUROBOROS_EFFORT_MIN": "none"})
+    assert reply.status_code == 200, reply.text
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved.get("OUROBOROS_EFFORT_TASK") == stored.get("OUROBOROS_EFFORT_TASK")
+    _env(monkeypatch, OUROBOROS_EFFORT_TASK="ultra")
+    assert effort_range(config.load_settings()) == {"min": "none", "recommended": "ultra", "max": "high"}
+
+
+def test_an_invalid_inherited_bound_cannot_reconnect_the_primary_to_the_other_bound(monkeypatch, tmp_path):
+    from ouroboros import config
+    from ouroboros.composer_cognition import main_cognition
+
+    _env(monkeypatch, OUROBOROS_EFFORT_MIN="unknown")
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    saved = {scales.EFFORT_FORMAT_KEY: 1, "OUROBOROS_EFFORT_TASK": "ultra", "OUROBOROS_EFFORT_MAX": "high"}
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    loaded = config.load_settings()
+    assert effort_range(loaded) == main_cognition(loaded)["effort_range"] == {
+        "min": "low", "recommended": "ultra", "max": "high"}
+    assert json.loads(path.read_text(encoding="utf-8")) == saved
 
 
 def test_the_endpoint_is_indexed_mirrored_and_owner_only_for_the_browser(monkeypatch):

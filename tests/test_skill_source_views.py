@@ -68,7 +68,7 @@ def test_settings_folder_follows_current_path_with_a_saved_list(tmp_path, monkey
     extra = write_skill(tmp_path / "extra", "extra_skill").parent
     rows, _ = sources.with_added_source([], kind="local", path=str(extra), name="Extra", trust="review")
     if saved_folder:
-        rows.append({"id": sources.LOCAL_ID, "name": "Private", "kind": "local", "path": str(old),
+        rows.append({"id": sources.LOCAL_ID, "name": "Private", "kind": "local", "path": str(old.resolve()),
                      "trust": "trusted", "confirmed": False})
     monkeypatch.setenv(sources.SOURCES_SETTING, json.dumps(rows))
     monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", str(new))
@@ -79,8 +79,13 @@ def test_settings_folder_follows_current_path_with_a_saved_list(tmp_path, monkey
     effective = sources.load_sources(dict(os.environ))
     linked = sources.source_by_id(effective, sources.LOCAL_ID)
     assert linked["path"] == str(new)
+    assert (linked["trust"], linked["confirmed"]) == ("review", True)
     if saved_folder:
-        assert (linked["name"], linked["trust"], linked["confirmed"]) == ("Private", "trusted", False)
+        assert linked["name"] == "Private"
+        # Returning to the saved origin recovers its own choices. A different folder keeps only the name.
+        original = sources.load_sources({**os.environ, sources.FOLDER_SETTING: str(old)})
+        prior = sources.source_by_id(original, sources.LOCAL_ID)
+        assert (prior["name"], prior["trust"], prior["confirmed"]) == ("Private", "trusted", False)
     assert {s.name for s in loader.discover_skills(drive, repo_path=str(old))} == {"old_skill", "extra_skill"}
     monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", "")
     assert {s.name for s in loader.discover_skills(drive)} == {"extra_skill"}

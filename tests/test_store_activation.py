@@ -36,7 +36,6 @@ def _wire_git_ops(monkeypatch, repo: pathlib.Path, root: pathlib.Path) -> None:
 
     monkeypatch.setattr(git_ops, "REPO_DIR", repo, raising=False)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", root, raising=False)
-    monkeypatch.setattr(git_ops, "git_capture", lambda cmd: (0, git(repo, *cmd[1:]), ""))
 
 
 # ---- the predicate ---------------------------------------------------------------------------

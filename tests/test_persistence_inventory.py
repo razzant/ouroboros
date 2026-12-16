@@ -68,7 +68,7 @@ TOP_LEVEL = frozenset({
     "state", "logs", "memory", "skills", "task_results", "observability",
     "locks", "archive", "settings.json", "uploads", "services", "artifacts",
     "task_drives", "tmp_scripts", "playwright-browsers", "cache", "tmp",
-    "projects", "task_trees",
+    "projects", "task_trees", "secrets",
 })
 
 # Chains whose sub-root the AST cannot reach even through constants, returned
