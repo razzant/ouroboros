@@ -788,7 +788,7 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
             if not form:
                 rows("replies of completed works", "told", lambda w: w["line"], lambda w: w["id"] not in words)
             if form < 2:
-                rows("host notices in other conversations", "host", lambda w: w["line"])
+                rows("host notices in other conversations", "host")
             elif form < 4:
                 for remote in group["rooms"]:
                     if host_words := data["rooms"][remote["room_id"]]["host"]:
@@ -796,7 +796,9 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
                         add("host notices in other conversations",
                             price(f"{host_n} host notice{'' if host_n == 1 else 's'}; memory_read(room_id='{remote['room_id']}', rows=true)"),
                             _rows_reader(remote["room_id"], host_words))
-            rows("owner words in other rooms", "owner", lambda w: conv.owner_pointer(w) if w["id"] in owners else w["line"])
+            # The source index already read every row id; only an F7 selection needs to test it again here.
+            owner_form = (lambda w: conv.owner_pointer(w) if w["id"] in owners else w["line"]) if owners else None
+            rows("owner words in other rooms", "owner", owner_form)
             if not form:  # a reaction is no word form (``_kind``): the whole form prints each one's fact line
                 rows("reactions in other conversations", "fixed", lambda w: w["line"], lambda w: w.get("kind") == "place_fact")
             for remote in group["rooms"]:

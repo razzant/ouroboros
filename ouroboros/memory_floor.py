@@ -406,9 +406,16 @@ def story_measure(story: Iterable[Mapping[str, Any]], status: Optional[Mapping[s
                                      story=story, legacy_blocks=dict(status or {}), fallback_refusals=tuple(refusals))
     tokens, unfolded = tokens_of(mv.story_chars(snapshot)), unfolded_pages(snapshot)
     prices = StoryPrices(snapshot, mv.json_chars)
-    # Accounts need their own lines without the told summary; legacy records have their own rendering.
-    drawn = {str(entry["id"]): (drawn_tokens(entry) if entry.get("kind") in ("account", "legacy")
-                                else _whole_record_tokens(prices, entry)) for entry in story if not entry.get("told_by")}
+    drawn = {}
+    for entry in story:
+        if entry.get("told_by"):
+            continue
+        ident, kind = str(entry["id"]), entry.get("kind")
+        if kind == "legacy":
+            padded = prices.lines(legacy.retold_key(entry), lambda: [legacy.retold_record(entry)])
+            drawn[ident] = tokens_of(padded - 2)  # The run already includes its final LF, unlike the directory entry.
+        else:  # An account's own price excludes its told summary.
+            drawn[ident] = drawn_tokens(entry) if kind == "account" else _whole_record_tokens(prices, entry)
     return {"tokens": tokens, "unfolded": unfolded, "drawn": drawn}
 
 

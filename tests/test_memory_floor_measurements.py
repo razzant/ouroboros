@@ -912,6 +912,63 @@ def test_holding_receipt_reuses_whole_untold_lengths_across_conversation_forms(m
     assert scans == joined * 2
 
 
+def test_holding_receipt_reuses_whole_host_and_owner_lengths_but_prices_f7_pointer(monkeypatch):
+    from ouroboros.memory_form_facts import holding_room
+
+    group = syn.place(1, [("host", "System", "", 1)] * 2 + [("human", "Owner", "", 1)] * 2)
+    room = group["rooms"][0]
+    words = room["words"]
+    for i, word in enumerate(words):
+        text = f'Keep "example {i}" \\path\nnext line.'
+        word.update(owner_side=i >= 2, line=f'{word["head"]} {text}', chars=len(text))
+    snapshot = syn.snapshot(conversations=[group])
+    shortened = ("F6g", (group["key"],))
+    levels = (mv.FULL_VIEW, mv.FloorLevel((shortened,)),
+              mv.FloorLevel((shortened, ("F7", (words[2]["id"],)))))
+    before = mv.snapshot_json(snapshot)
+    full = [word["line"] for word in words]
+    pointer = f'{words[2]["head"]} (words, {words[2]["chars"]} chars)'
+    host_kind, owner_kind = "host notices in other conversations", "owner words in other rooms"
+    oracle = []
+    for level, lines in zip(levels, (full, full, [*full[:2], pointer, full[3]])):
+        shown = []
+
+        def part(text, kind="framing", sources=(), form="whole", room_id=None):
+            if kind == "conversation_row":
+                assert room_id == room["room_id"]
+                shown.extend(zip(text, (word["address"] for word in sources), [form] * len(text)))
+            return text
+
+        mv.render_room(snapshot, level, part=part)
+        assert shown == [(line, word["address"], "address" if line == pointer else "whole")
+                         for line, word in zip(lines, words)]
+        totals, readers = {}, {}
+        for kind, left in ((host_kind, 0), (owner_kind, 2)):
+            totals[kind] = mf.view_tokens("\n".join(lines[left:left + 2]))
+            reader = (f"memory_read(room_id='{room['room_id']}', rows=true, "
+                      f"from='{words[left]['address']}', to='{words[left + 1]['address']}')")
+            readers[f"{kind}, {group['label']}: {reader}"] = totals[kind]
+        oracle.append((totals, readers))
+
+    joined = ["\n".join(full[:2]), "\n".join(full[2:]), "\n".join((pointer, full[3]))]
+    json_chars, scans = mv.json_chars, []
+
+    def counted(text):
+        if text in joined:
+            scans.append(text)
+        return json_chars(text)
+
+    monkeypatch.setattr(mv, "json_chars", counted)
+    for i, (level, (totals, readers)) in enumerate(zip(levels, oracle)):
+        held = holding_room(snapshot, level)
+        assert held["tokens"] == totals
+        assert held["counts"] == {owner_kind: {"conversations": 1}}
+        assert len(held["largest"]) == len(readers)
+        assert {reader: tokens for tokens, reader in held["largest"]} == readers
+        assert scans == (joined[:2] if i < 2 else joined)
+    assert mv.snapshot_json(snapshot) == before
+
+
 def test_a_level_names_a_whole_story_exactly_when_it_names_no_story_step():
     """``story_is_whole`` reads the level alone, as ``render_story`` does: of F7 its story quotes count, a room row's
     address and a note's do not. A level it calls whole draws the whole story's text; no text is drawn to learn it."""

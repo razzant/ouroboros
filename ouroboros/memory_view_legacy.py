@@ -122,6 +122,12 @@ def room_pointer(entries: List[Dict[str, Any]]) -> str:
     return "\n".join(map(_room_line, _tellings(entries)))
 
 
+def retold_key(entry: Mapping[str, Any], *, counted: bool = False) -> tuple[str, int, str]:
+    """A legacy run's price key, shared by the story and the directory's full-view price."""
+    form = "count" if counted else "gap" if entry.get("gap") else "whole" if entry.get("text") else "address"
+    return ("legacy", id(entry), form)
+
+
 def retold_runs(retold: List[Dict[str, Any]], rooms: Any, put) -> None:
     """The retold records in story order under their headings (``HEADINGS``: a transfer's after the helper's); in a
     room the floor took, its helper retelling and its transfers are each one line where their first record stood."""
@@ -130,15 +136,14 @@ def retold_runs(retold: List[Dict[str, Any]], rooms: Any, put) -> None:
     heading = None
     for entry in retold:
         if entry.get("gap") or str(entry["room_id"]) not in rooms:
-            sources = [entry]
-            form = "gap" if entry.get("gap") else "whole" if entry.get("text") else "address"
+            sources, key = [entry], retold_key(entry)
         elif entry["id"] in firsts:
-            sources, form = firsts[entry["id"]], "count"
+            sources, key = firsts[entry["id"]], retold_key(entry, counted=True)
         else:
             continue
         moved = bool(entry.get("transfer"))
         if moved is not heading:
             put(("legacy heading", moved), lambda: ["", HEADINGS[moved]])
             heading = moved
-        put(("legacy", id(entry), form), lambda: [_room_line(sources) if form == "count" else retold_record(entry)],
-            "legacy", sources, form)
+        form = key[2]
+        put(key, lambda: [_room_line(sources) if form == "count" else retold_record(entry)], "legacy", sources, form)

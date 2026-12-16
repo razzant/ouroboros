@@ -619,17 +619,20 @@ def test_story_measure_matches_rendered_prices_without_reformatting_cold_pages(m
     account = dict(pages[0], kind="account", id="account-001", selection="chosen-001")
     told = dict(pages[0], id="held-001", told_by=account["id"])
     del told["text"]  # Only the account's aggregate, not the held record's own display, is read.
-    old = dict(pages[0], kind="legacy", id="legacy-001", text="Old words.\nStill here.")
+    old = dict(pages[0], kind="legacy", id="legacy-001", text='Old "words".\nStill here. \\')
     gap = dict(old, id="legacy-gap", gap="source unreadable")
+    address = dict(old, id="legacy-address", text="", transfer=True, provenance="Imported from its author")
+    retellings = [old, gap, address]
     ordinary = [*pages, part, telling]
-    story = [old, gap, *ordinary, account, told]
+    story = [*retellings, *ordinary, account, told]
 
     snapshot = syn.snapshot(story=story)
     snapshot.legacy_blocks.update(accounts=1, accounts_shown=1, tellings=1)
     rendered = mv.render_story(snapshot)
     assert "1 story records told through this account" in rendered
+    assert all(f"memory_read(node_id='{entry['id']}')" in rendered for entry in (gap, address))
     drawn = {entry["id"]: mf.view_tokens("\n".join(mv._page_lines(entry))) for entry in [*ordinary, account]}
-    drawn.update({entry["id"]: mf.view_tokens(legacy.retold_record(entry)) for entry in (old, gap)})
+    drawn.update({entry["id"]: mf.view_tokens(legacy.retold_record(entry)) for entry in retellings})
     assert {entry["id"]: mf.drawn_tokens(entry) for entry in story} == {**drawn, told["id"]: 0}
     page_tokens = sum(drawn[page["id"]] for page in pages)
 
@@ -640,9 +643,17 @@ def test_story_measure_matches_rendered_prices_without_reformatting_cold_pages(m
             formatted.append(entry["id"])
         return page_lines(entry, *args, **kwargs)
 
+    retold, retold_record = [], legacy.retold_record
+
+    def count_retold(entry):
+        retold.append(entry["id"])
+        return retold_record(entry)
+
     monkeypatch.setattr(mv, "_page_lines", count_format)
+    monkeypatch.setattr(legacy, "retold_record", count_retold)
     assert mf.story_measure(iter(story), snapshot.legacy_blocks) == {
         "tokens": mf.view_tokens(rendered), "drawn": drawn,
         "unfolded": {"pages": 2, "tokens": page_tokens, "rooms": [["Main", page_tokens, 2]]},
     }
     assert formatted == [entry["id"] for entry in ordinary]
+    assert retold == [entry["id"] for entry in retellings]
