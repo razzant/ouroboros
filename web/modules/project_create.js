@@ -1,8 +1,7 @@
 // New Project dialog + project row actions (v6.59.0, Phase 3).
 //
 // One modal, four sources (quiz-approved UX): file-less | genesis (fresh managed
-// folder) | attach an existing folder (server-side directory browser — works in
-// web/Docker where no native picker exists; optional init_git attach-snapshot)
+// folder) | attach an existing folder (shared picker; optional init_git attach-snapshot)
 // | clone a git URL (server-side, typed auth_required). The dialog carries the
 // honest trust line: attaching gives the agent write+shell in that folder
 // (notification model — attaching IS the grant; no second confirmation).
@@ -86,8 +85,8 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
         const setError = (result) => setResult(q('[data-np-error]'), typeof result === 'string' ? { text: result, tone: 'danger' } : result || {});
         const browser = mountFolderBrowser(q('[data-np-browser]'), {
             apiClient,
-            onSelect: () => { q('[data-np-trust]').hidden = false; },
-            onError: (e) => setError(failureWords(e)),
+            onSelect: () => { setError(''); syncSource(); },
+            onError: setError,
         });
 
         function syncSource() {
@@ -98,7 +97,7 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
             q('[data-np-trust]').hidden = !(
                 (source === 'attach' && browser.selected()) || source === 'clone' || source === 'genesis'
             );
-            if (source === 'attach' && !browser.current()) browser.open('');
+            if (source === 'attach') browser.show();
         }
         backdrop.querySelectorAll('input[name="np-source"]').forEach((radio) => {
             radio.addEventListener('change', syncSource);
@@ -123,7 +122,7 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
             if (source === 'fileless') payload.no_folder = true;  // the choice the dialog shows, never a default behind it
             if (source === 'genesis') payload.with_workspace = true;
             if (source === 'attach') {
-                if (!browser.selected()) { setError('Pick a folder to attach (Select this folder).'); return; }
+                if (!browser.selected()) { setError('Choose a folder to attach.'); return; }
                 payload.path = browser.selected();
                 payload.init_git = Boolean(q('[data-np-initgit]').checked);
             }

@@ -1020,7 +1020,7 @@ def test_update_project_provenance_fields_and_tombstone(tmp_path):
 
 # --- fs/dirs confinement ------------------------------------------------------------
 
-def test_api_fs_dirs_confined_to_home(tmp_path):
+def test_api_fs_dirs_confined_to_home(tmp_path, monkeypatch):
     import asyncio
     import json
 
@@ -1030,6 +1030,10 @@ def test_api_fs_dirs_confined_to_home(tmp_path):
         def __init__(self, path=""):
             self.query_params = {"path": path} if path else {}
 
+    # Windows temp directories may themselves be under the user's home.
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: home))
     # Home itself works, and the honesty marker is present (not silently truncated).
     resp = asyncio.run(api_fs_dirs(_Req()))
     payload = json.loads(resp.body)
@@ -1038,12 +1042,14 @@ def test_api_fs_dirs_confined_to_home(tmp_path):
     assert "truncated" in payload and isinstance(payload["truncated"], bool)
     # Outside-home is refused — and NEVER leaks existence (triad r4: the same
     # confined 400 for an existing and a nonexistent outside path, no 404 oracle).
-    resp2 = asyncio.run(api_fs_dirs(_Req("/etc")))
+    outside = tmp_path.resolve()
+    assert outside.is_dir() and not outside.is_relative_to(pathlib.Path.home().resolve())
+    resp2 = asyncio.run(api_fs_dirs(_Req(str(outside))))
     payload2 = json.loads(resp2.body)
     assert resp2.status_code == 400 and "confined" in payload2["error"]
-    resp3 = asyncio.run(api_fs_dirs(_Req("/definitely-not-a-real-dir-xyz")))
+    resp3 = asyncio.run(api_fs_dirs(_Req(str(outside / "not-created"))))
     payload3 = json.loads(resp3.body)
-    assert resp3.status_code == 400 and "confined" in payload3["error"]
+    assert resp3.status_code == 400 and payload3 == payload2
     # Inside-home nonexistent still gets an honest 404.
     resp4 = asyncio.run(api_fs_dirs(_Req(str(pathlib.Path.home() / "no-such-dir-xyz-404"))))
     assert resp4.status_code == 404

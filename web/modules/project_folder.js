@@ -10,7 +10,7 @@
  * the project that has not restarted since takes the new default at its next start. A change sends the read's
  * `expected` back, so a choice that moved meanwhile is read again, never overwritten.
  */
-import { fmt } from './i18n.js';
+import { fmt, fmtInto } from './i18n.js';
 import { errorWords, setInlineStatus, setResult } from './ui_primitives.js';
 import { bindDialogFocus } from './ui_interactions.js';
 import { showToast } from './toast.js';
@@ -29,23 +29,45 @@ const CHOICES = {
     choose: ['Existing folder…', 'A folder on this computer; Git is optional.'],
 };
 
-/** The server-side folder browser (it works in web and Docker, where no native picker exists), in `host`: the open
- *  folder with Select this folder, its subfolders, and under them the line that says what is selected. `onSelect`
- *  hears a selection and `onError` a failed read; `open(path)` reads a folder ('' is home), `current()` answers the
- *  folder last read ('' before one was, so a failed first read can be asked again), `selected()` the selection ('' for
- *  none), and `dispose()` drops answers still under way. */
+/** The two Project dialogs stage one folder here. Windows desktop can use the native picker; other clients
+ *  browse the server's home with Select this folder. show() opens the home listing when first needed and
+ *  dispose() drops late results. The caller owns validation, disclosure and saving the staged path. */
 export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
     host.innerHTML = `
-        <div class="new-project-browser">
+        <button type="button" class="btn btn-default" data-np-native hidden>Choose folder…</button>
+        <div class="new-project-browser" data-np-listing hidden>
             <div class="new-project-browser-path" data-np-path></div>
             <div class="new-project-browser-list" data-np-dirs></div>
         </div>
         <p class="new-project-selected-target ui-field-help" data-np-selected role="status" aria-live="polite">No folder selected.</p>`;
     const [pathEl, listEl, selectedEl] = ['[data-np-path]', '[data-np-dirs]', '[data-np-selected]'].map((sel) => host.querySelector(sel));
+    const nativeButton = host.querySelector('[data-np-native]');
+    const listing = host.querySelector('[data-np-listing]');
     let selectedDir = '';
     let currentDir = '';
     let request = 0;
     let disposed = false;
+    function selectFolder(path) {
+        selectedDir = path;
+        fmtInto(selectedEl, 'Selected folder: {path}', { path });
+        onSelect?.(path);
+    }
+    nativeButton.addEventListener('click', async () => {
+        if (nativeButton.getAttribute('aria-disabled') === 'true') return;
+        nativeButton.setAttribute('aria-disabled', 'true');
+        onError?.(null);
+        try {
+            const result = await window.pywebview.api.pick_project_folder();
+            if (disposed) return;
+            if (typeof result?.path === 'string' && result.path) selectFolder(result.path);
+            else if (result?.path !== null) throw new Error('Invalid folder dialog response');
+        } catch (e) {
+            if (!disposed) onError?.({ text: "Couldn't open the folder picker. Try choosing a folder again.",
+                tone: 'danger', details: errorWords(e).details });
+        } finally {
+            nativeButton.removeAttribute('aria-disabled');
+        }
+    });
     async function open(path) {
         const mine = ++request;
         listEl.textContent = 'Loading…';
@@ -62,11 +84,9 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
             select.className = 'btn btn-sm ' + (selectedDir === data.path ? 'btn-primary' : 'btn-default');
             select.textContent = selectedDir === data.path ? 'Selected ✓' : 'Select this folder';
             select.addEventListener('click', () => {
-                selectedDir = data.path;
-                selectedEl.textContent = `Selected folder: ${selectedDir}`;
                 select.classList.replace('btn-default', 'btn-primary');
                 select.textContent = 'Selected ✓';
-                onSelect?.(selectedDir);
+                selectFolder(data.path);
             });
             pathEl.appendChild(select);
             listEl.textContent = '';
@@ -102,10 +122,19 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
         } catch (e) {
             if (disposed || mine !== request) return;
             listEl.textContent = '';
-            onError?.(e);
+            onError?.(errorWords(e));
         }
     }
-    return { open, current: () => currentDir, selected: () => selectedDir, dispose() { disposed = true; } };
+    return {
+        show() {
+            const native = typeof window.pywebview?.api?.pick_project_folder === 'function';
+            nativeButton.hidden = !native;
+            listing.hidden = native;
+            if (!native && !currentDir) open('');
+        },
+        selected: () => selectedDir,
+        dispose() { disposed = true; },
+    };
 }
 
 /** What saving `action` means for the project's work, one sentence a line: what is kept, what moves and where. */
@@ -198,7 +227,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
         const browser = mountFolderBrowser(q('[data-pf-browser]'), {
             apiClient,
             onSelect: () => { setError(null); sync(); },
-            onError: (e) => setError(errorWords(e)),
+            onError: setError,
         });
 
         function sync() {
@@ -208,7 +237,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
             help.hidden = !help.textContent;
             q('[data-pf-browser]').hidden = !choosing;
             q('[data-pf-trust]').hidden = !(choosing && browser.selected());
-            if (choosing && !browser.current()) browser.open('');  // home, the first time Existing folder… shows
+            if (choosing) browser.show();
             const lines = action && view ? folderEffects(view, action, choosing ? browser.selected() : '') : [];
             const effects = q('[data-pf-effects]');
             effects.replaceChildren(...lines.map((line) => {
