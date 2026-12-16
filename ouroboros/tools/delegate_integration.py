@@ -30,8 +30,9 @@ from ouroboros.headless_status import (
     ARTIFACT_STATUS_READY_WITH_CHANGES,
 )
 from ouroboros.helper_receipt import (
-    NO_RECORD, PREPARED, build as build_receipt, recorded_beside, render as render_receipt, service_gap_fact, start_facts)
+    NO_RECORD, PREPARED, build as build_receipt, recorded_beside, recorded_start_metadata, render as render_receipt, service_gap_fact, start_facts)
 from ouroboros.configured_subagents import SESSION_ACCESS_PROFILES
+from ouroboros.persistent_reasoning import sent_fact
 from ouroboros.tools.tool_result import ToolResult
 from ouroboros.tools.registry import ToolContext, active_repo_dir_for
 from ouroboros.utils import resolve_path_allow_missing
@@ -171,9 +172,8 @@ def _retry_binding_refusal(record: Dict[str, Any], retry_token: str) -> Optional
     from ouroboros.delegate_directory import is_in_place_run
     if is_in_place_run(record) and record.get("target_root") and str(record.get("execution_root") or "") == str(record["target_root"]):
         return None  # recorded in place by its starter's choice: the replay works there again
-    snapshot_id = str(record.get("snapshot_id") or "")
-    baseline_sha = str(record.get("baseline_sha") or "")
-    target_root = str(record.get("target_root") or "")
+    snapshot_id, baseline_sha, target_root = (
+        str(record.get(key) or "") for key in ("snapshot_id", "baseline_sha", "target_root"))
     if snapshot_id and str(record.get("execution_root") or "") and baseline_sha and target_root:
         return None
     return _fail(
@@ -215,7 +215,7 @@ def _validated_invocation(drive: Any, retry_token: str, task_id: str,
     if record["state"] == "started":  # what is saved of it, its binding told apart where not shown to be this start's
         saved = saved_start(drive, retry_token, run := record["run_id"])
         said = apart_note({**saved, "run_id": run}) or " ".join(filter(None, (known_end(None, saved), wait_words(run))))
-        facts = {**saved, **recorded_beside(record)}  # each may repeat its service_gap: one key
+        facts = {**saved, **recorded_beside(record), **recorded_start_metadata(record)}
         if isinstance(selected := record.get("input_files"), list):
             facts["input_files"] = selected
         return None, _fail("delegate_start", "invocation_already_started", "That invocation is already bound in "
@@ -273,14 +273,14 @@ def _accepted_retry(drive: Any, retry_token: str, record: Dict[str, Any], lineag
         return None
     finally:
         gateway.close()
-    beside = recorded_beside(record)
     if held is None:
         return None if read["reason"] not in NO_REPLAY else _fail(
             "delegate_start", read["reason"],
             "The engine answered for this start, but no run could be bound to it now, so nothing was re-sent: "
             "its outcome stays unknown and the invocation pending. This is no evidence that it started nothing.",
-            retry_of=retry_token, pending_invocation_id=retry_token, lookup=read, **service_gap_fact(beside))
-    return _accepted_result(held, read, retry_token, record.get("request"), record.get("input_files"), lineage, beside)
+            retry_of=retry_token, pending_invocation_id=retry_token, lookup=read, **service_gap_fact(record))
+    return _accepted_result(held, read, retry_token, record.get("request"), record.get("input_files"), lineage,
+                            {**recorded_beside(record), **sent_fact(record.get("request"), recorded=record)})
 
 
 def accepted_refused_start(drive: Any, gateway: Any, invocation_id: str, error: BaseException,
@@ -331,7 +331,8 @@ def _accepted_result(held: Any, read: Dict[str, Any], invocation_id: str, reques
         "recovered_without_start": True, "custody_durable": True, "route": held.route_id, "model": held.model,
         "effort": held.effort or "", "access": held.access, "mode": held.mode, "isolation": held.isolation or "envelope",
         "root": held.execution_root or str(scope.get("root") or ""), "note": f"{note}\n{render_receipt(build_receipt(facts))}", **ended,
-        "lookup": {key: value for key, value in read.items() if key not in APART}, **beside,
+        "lookup": {key: value for key, value in read.items() if key not in APART},
+        **sent_fact(request, recorded=recorded), **beside,
         **({"input_files": rows} if isinstance(rows, list) else {}),
     })
 
@@ -361,6 +362,7 @@ class _RetryBinding(NamedTuple):
     input_files: Optional[List[Dict[str, Any]]]  # the original selection receipt, never reread or recopied
     row_processing: Optional[str]  # the configured row's own tier as recorded; None on a row that recorded none
     beside: Dict[str, Any]  # what the original start recorded beside its request (``helper_receipt.recorded_beside``)
+    persistent: Dict[str, Any]  # the original compact mode receipt, not recalculated from this retry's actor
     registration_workspace: Optional[str] = None  # the start's recorded workspace fact; None on an older row
     source_evidence: Optional[Dict[str, Any]] = None
 
@@ -428,11 +430,9 @@ def _resolve_retry_invocation(ctx: ToolContext, drive: pathlib.Path, retry_token
                                   delegated=bool(execution.get("delegated")),
                                   investigation=record.get("authority_source") == INVESTIGATION_AUTHORITY)
     scope_root = str(scope.get("root") or "")
-    # Claudexor 3.8.1+ separates stable project identity (scope.root) from
-    # the one-shot execution snapshot.  Retry still replays the stored body
-    # byte-for-byte, but host custody/capture must keep naming the snapshot.
-    # On the strict 3.8.0 wire workspaceRoot is absent and scope.root remains
-    # the execution root, so this is byte-compatible with the legacy shape.
+    # Claudexor 3.8.1+ separates stable project identity (scope.root) from the one-shot execution snapshot.
+    # Retry replays the stored body byte-for-byte; custody and capture still name the snapshot.
+    # On the strict 3.8.0 wire workspaceRoot is absent and scope.root remains the execution root.
     root = str((record.get("execution_root") if request_body.get("_thread_id") else "")
                or execution.get("workspaceRoot") or scope_root)
     project_id = str(record.get("project_id") or "")
@@ -514,6 +514,7 @@ def _resolve_retry_invocation(ctx: ToolContext, drive: pathlib.Path, retry_token
         input_files=deepcopy(record["input_files"]) if isinstance(record.get("input_files"), list) else None,
         row_processing=record["row_processing"] if isinstance(record.get("row_processing"), str) else None,
         beside=deepcopy(recorded_beside(record)),
+        persistent=sent_fact(request_body, recorded=record),
         registration_workspace=record.get("registration_workspace"),
         source_evidence=replay_input_evidence(record),
     ), None

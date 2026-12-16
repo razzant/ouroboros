@@ -228,11 +228,11 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     use_local_model: NotRequired[bool]
     coordinator_billing: NotRequired[str]  # Recorded subscription, measured or unknown; replay never infers it.
     coordinator_provenance: NotRequired[str]
-    # The effort decision at dispatch (a session row: its leaf's): level, the parent's request, source
-    # auto|pin|model_name|cyber. Empty/absent = unknown, no chip.
+    # Dispatch effort (a session row: its leaf's), not native proof. Persistent is a mode with no ranked
+    # level or effort chip; an empty or absent level otherwise conveys no known level.
     effort_level: NotRequired[str]
     effort_requested: NotRequired[str]  # The parent's request when it made one.
-    effort_source: NotRequired[str]  # auto | pin | model_name | cyber.
+    effort_source: NotRequired[str]  # auto | pin | model_name | cyber | persistent.
     # Latest observed progress actor, NOT terminal evidence or current liveness. Own task_id/task_attempt/run_id/
     # attempt_id, harness_id, phase, revision; optional model has explicit model_source (requested or observed).
     executor_observation: NotRequired[Dict[str, Any]]

@@ -303,7 +303,7 @@ ouroboros/ — agent core and shared runtime (§6)
   nanny_pacing.py — round/cost/token anchors (no reset on coordination) (§6 Supervision)
   delegate_interactions.py, delegate_shared.py — live nanny input (`waiting_on_user`, validated `_delegate_answer`, capability-gated `_delegate_message`); `_owned_run` control (§6 Delegated subagents)
   route_spec.py — neutral route/effort normalization
-  configured_subagents.py, subagent_runtime.py — `OUROBOROS_SUBAGENTS` SSOT; task-start snapshots, exact `subagent_id` selection (§6 Delegated subagents)
+  configured_subagents.py, subagent_runtime.py, persistent_reasoning.py — `OUROBOROS_SUBAGENTS` SSOT; task-start snapshots, exact `subagent_id` selection, my human's one-task Persistent mode (§6 Delegated subagents)
   subagent_route_health.py, claudexor_observations.py, subagent_inspection.py, route_inspection.py, subscription_census.py, main_room_state.py — route health, passive observations, actor/route inspection, census (PASSIVE_QUOTA_READ), live Main-room state facts for non-owner-Main roots
   subagent_work_order.py, delegated_owner_projection.py, subagent_bootstrap.py, delegate_start_instructions.py — owner words whole, each body once a request; host pre-start, stable instructions (appendix hashed apart) (§6)
   delegate_supervision.py, delegate_cut_mail.py — nanny sleep and owed wakes (§6 Supervision)

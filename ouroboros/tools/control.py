@@ -176,24 +176,24 @@ _START_CHOICE_PARAMS = {
 # Facts SYSTEM holds in every mode, Nano included, stay there: the depth cap ("Depth bounds how DEEP delegation
 # goes") and "Runtime `data/` is never a `write_surface`"; genesis as the deliverable also has its own carriers.
 _SCHEDULE_SUBAGENT_DESCRIPTION = (
-    "one objective; read the handoff (task_id). Writes own knowledge notes, memory marks, "
+    "One objective; read the handoff (task_id). Writes own knowledge notes, memory marks, "
     "chronicle drafts; no commits, tool self-grants or identity/scratchpad. "
     # The default child reads; only a write_surface value below makes it acting. Both words stay in this lead,
     # which is all a custom projection without parameter prose shows of that choice.
     "Default native READ-ONLY: repo/data/history, web/browser; no other writes or shell/review/runtime/skills. "
     "workspace_root: existing folder (default yours; omit for genesis). "
-    f"Owner picks computer. input_files: read-only file/git_range ({STAGED_INDEX}). "
-    "ACTING write_surface: self_worktree (Git worktree root) isolates eligible files, even uncommitted "
-    "(integrate_subagent_patch); "
-    "external_workspace shares writes (write_root, else workspace_root, else new Git tree; both set must match); "
+    f"Owner picks computer. input_files: read-only file/git_range {STAGED_INDEX}. "
+    "ACTING write_surface: self_worktree (Git worktree root) isolates eligible files, uncommitted too (integrate_subagent_patch); "
+    "external_workspace shares writes: write_root, else workspace_root (match if both), else new Git tree. "
     "genesis: own empty durable Git repo. Private harness snapshots: integrate_delegated_patch. "
-    "Non-acting sessions keep configured access in private evidence-only copies; access='readonly' forces read-only. "
+    "Non-acting sessions: configured access, private evidence-only copies; access='readonly' forces read-only. "
     # The input choice stays here for the same reason: the ordinary choice first, then the deliberate exception.
     "Omit input_sources: share room context or inherit declared (blind starts only). "
-    "Shared session start or Continue can carry eligible linked sources' full words. "
-    "knowledge_notes even declared: first session start=whole, API=knowledge_read addresses; reselect; []/omit=none. "
-    "Cyber children inherit bounded review/skill/runtime tools. Same-round starts run concurrently. "
-    "Either input: cold parallel starts may pay a full prefix write. "
+    "Shared session starts/Continue may carry whole eligible linked rows. "
+    "First session start: persistent=owner's verbatim opt-in; whole knowledge_notes even declared. "
+    "API: knowledge_read addresses. Reselect; []/omit for none. "
+    "Cyber children inherit bounded review/skill/runtime tools. Same-round starts run concurrently; "
+    "either input may pay a full cold prefix write. "
     "Native children message any task in-tree; name interim reports, recipients and when to stop. "
     "Continue: delegate_start(subagent_id=id, continue_from=run_id, prompt=''); work may repeat."
 )

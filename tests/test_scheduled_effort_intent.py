@@ -72,7 +72,7 @@ def runtime(tmp_path, monkeypatch, _rebind_runtime_roots_between_tests):
 
 
 def _event(runtime, monkeypatch, *, effort=_OMITTED, pin="", kind="api_model",
-           target="openai/effort-fixture-model", work="high", **fields):
+           target="openai/effort-fixture-model", work="high", said="", **fields):
     from ouroboros.tools.control_scheduling import _schedule_task
     from ouroboros.tools.registry import ToolContext
     from tests._shared import configure_test_subagent
@@ -81,6 +81,8 @@ def _event(runtime, monkeypatch, *, effort=_OMITTED, pin="", kind="api_model",
     parent = ToolContext(repo_dir=runtime.repo, drive_root=runtime.drive, task_id="parent",
                          task_depth=0, current_chat_id=7, task_metadata={"root_task_id": "parent"})
     parent.active_model, parent.active_effort, parent.active_use_local = "openai/parent", work, False
+    if said:  # my human's message that reached the scheduling run
+        parent._owner_directives = [{"source": "initial_user", "content": said}]
     kwargs = {} if effort is _OMITTED else {"effort": effort}
     reply = _schedule_task(parent, subagent_id=sid, objective="Inspect this source",
                            expected_output="One finding", memory_mode="empty", **kwargs, **fields)
@@ -270,6 +272,54 @@ def test_first_session_body_uses_the_leaf_choice_and_keeps_nanny_effort(runtime,
     assert body["effort"] == actor["route"].effort == "ultra"
     assert actor["row_effort"] == ""
     assert actor["effort_fact"] == dispatch.effort_fact
+
+
+def test_a_persistent_childs_automatic_first_start_sends_the_mode_and_keeps_nanny_effort(runtime, monkeypatch):
+    """My human's words, verified when the child is scheduled, cross admission and a restored queue as its intent;
+    dispatch decides Persistent for the leaf alone; the host's automatic first start sends the mode with the words'
+    basis and no ordinary level, while the nanny keeps its own level."""
+    from ouroboros import claudexor_daemon, subagent_runtime, subagents
+    from ouroboros import persistent_reasoning as persistent
+    from ouroboros.agent_dispatch import _initial_effort_for, resolve_dispatch_axes
+    from ouroboros.delegate_shared import delegate_result
+    from ouroboros.subagent_bootstrap import bootstrap_before_context
+    from ouroboros.tools import delegate
+    from ouroboros.tools.registry import ToolContext
+
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(subagents, "route_health", lambda *_a, **_kw: ("", ""))
+    words = "run it in Persistent mode"
+    _, event = _event(runtime, monkeypatch, kind="agent_session", target="claude=route-a",
+                      said=f"This one is hard: {words}, please.", persistent=words)
+    intent = event["persistent"]
+    assert intent["origin"] == "scheduled" and intent["basis"]["source"] == "initial_user", intent
+    _admit(runtime, event)
+    task = _restore(runtime)
+    assert task["persistent"] == task["metadata"]["persistent"] == intent
+    dispatch = resolve_dispatch_axes(task)
+    assert dispatch.executor == "harness"
+    assert dispatch.effort_fact == persistent.persistent_fact("scheduled", intent["basis"])
+    assert _initial_effort_for(task, "task") == dispatch.effort == "high"  # the nanny's own level, not the mode
+    seen = []
+
+    def start(ctx, prompt, *_args, **_kwargs):
+        actor, refusal = subagent_runtime.prepare_delegate_start_actor(
+            ctx, runtime.repo, recovering=False, invocation_id="",
+            work_order_fingerprint="fixture", authority_fingerprint="fixture")
+        assert refusal is None
+        body = delegate._start_request(ctx, actor["route"], subagents.delegated_run_shape(False),
+                                       str(runtime.repo), prompt, 60, "")
+        seen.append((actor, delegate._processing_start_request(body, actor, None, actor["route"])[0]))
+        return delegate_result({"status": "started", "run_id": "synthetic-first-start"})
+
+    monkeypatch.setattr(delegate, "_delegate_start", start)
+    ctx = ToolContext(repo_dir=runtime.repo, drive_root=Path(task["child_drive_root"]),
+                      task_id=task["id"], task_metadata=task["metadata"])
+    result = json.loads(bootstrap_before_context(ctx, task, dispatch))
+    assert result["status"] == "configured_session_started" and len(seen) == 1, result
+    actor, body = seen[0]
+    assert (body["reasoningMode"], body["strictModel"]) == ("persistent", True) and "effort" not in body
+    assert actor["effort_fact"] == dispatch.effort_fact and actor["route"].effort == actor["row_effort"] == ""
 
 
 def test_real_result_writers_and_canonical_copyback_keep_the_scheduled_fact(runtime, monkeypatch):
