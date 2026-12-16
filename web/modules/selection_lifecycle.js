@@ -125,6 +125,8 @@ function restoreTextControlCaret(active, caret) {
     }
 }
 
+const selectedRanges = selection => Array.from({ length: selection?.rangeCount || 0 }, (_, i) => selection.getRangeAt(i));
+
 /** The focus, caret and selection a move of mounted nodes would lose, kept to give back after it. Reading the
  * selection lays the page out in Chromium: a write that moves nothing keeps nothing. */
 export function keepSelection(doc) {
@@ -132,7 +134,7 @@ export function keepSelection(doc) {
     const caret = textControlCaret(active);
     const selection = caret ? null : doc?.getSelection?.();
     // Sample the native selection once for the whole write. Reading it between card draws forces layout.
-    const liveRanges = Array.from({ length: selection?.rangeCount || 0 }, (_, i) => selection.getRangeAt(i));
+    const liveRanges = selectedRanges(selection);
     const ranges = liveRanges.map(range => [range.startContainer, range.startOffset, range.endContainer, range.endOffset]);
     const endpoints = ranges.length === 1 && selection.anchorNode && selection.focusNode
         ? [selection.anchorNode, selection.anchorOffset, selection.focusNode, selection.focusOffset] : null;
@@ -140,11 +142,14 @@ export function keepSelection(doc) {
 }
 
 const intactRange = ([start, , end]) => start.isConnected && end.isConnected;
-export function restoreSelection(doc, scope, { active, caret, selection, ranges, endpoints }, partial = false) {
+export function restoreSelection(doc, scope, saved, partial = false) {
+    const { active, caret, selection, ranges, endpoints } = saved;
     if (active && scope.contains?.(active) && doc.activeElement !== active) restoreFocusWithoutReveal(active);
     if (caret) restoreTextControlCaret(active, caret);
     const connected = partial ? ranges.filter(intactRange) : ranges.every(intactRange) ? ranges : [];
     if (!connected.length) return;
+    // Moving a selected node can collapse the old ranges. Restoration installs new ones.
+    saved.liveRanges = null;
     if (endpoints && typeof selection.setBaseAndExtent === 'function') return selection.setBaseAndExtent(...endpoints);
     selection.removeAllRanges();
     for (const [start, from, end, to] of connected) {
@@ -155,9 +160,10 @@ export function restoreSelection(doc, scope, { active, caret, selection, ranges,
 
 /** A focus or noncollapsed range in this scope, including a retained room selection. A range can cross a row without
  * either endpoint being inside it. Test against the mounted nodes before writing, without reading their geometry. */
-export function heldWithin(scope, { active, liveRanges }, retained) {
+export function heldWithin(scope, saved, retained) {
+    const { active } = saved;
     const focused = active && scope.contains(active) ? active : null;
-    const ranges = liveRanges.filter(range => !range.collapsed);
+    const ranges = (saved.liveRanges ??= selectedRanges(saved.selection)).filter(range => !range.collapsed);
     for (const [start, from, end, to] of (retained || []).filter(intactRange)) {
         const range = scope.ownerDocument.createRange();
         range.setStart(start, from); range.setEnd(end, to);
