@@ -30,6 +30,7 @@ from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ord
                                     form_counts, holding_room, NormalizedLevels, Selection, supersedes, WorkPrices, restore,
                                     ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS)
 from ouroboros.memory_form_facts import forms_text, holding_lines, telling_emergency, physical_floor
+from ouroboros.memory_view_parts import StoryPrices
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
 from ouroboros.chat_chain import parse_address
 from ouroboros.context_layout import INDEX_STEPS, WHOLE_OR_OUTLINE_STEPS
@@ -148,14 +149,14 @@ class _Elements:
     not kept (the snapshot holds what they are drawn from): ``floor_elements`` draws them again."""
 
     def __init__(self, listed: List[Tuple[str, str, str, str]], stages):
-        priced, story_whole_prices = [], {}
+        priced, whole_prices = [], {}
         for step, ident, whole, short in listed:
-            if step in ("F5l", "F5"):
-                # The listing keeps the shared whole string alive for both rungs; its identity needs no text hashing.
+            if step in ("F5l", "F5", "F6g", "F6a"):
+                # The listing keeps shared strings alive across rungs; identity needs no text hashing.
                 key = id(whole)
-                if key not in story_whole_prices:
-                    story_whole_prices[key] = view_tokens(whole)
-                whole_price = story_whole_prices[key]
+                if key not in whole_prices:
+                    whole_prices[key] = view_tokens(whole)
+                whole_price = whole_prices[key]
             else:
                 whole_price = view_tokens(whole)
             priced.append((step, ident, whole_price, view_tokens(short)))
@@ -411,10 +412,17 @@ def unfolded_pages(snapshot: Optional[mv.MemoryViewSnapshot]) -> Dict[str, Any]:
     """My story's pages no part or account holds yet, from the captured snapshot alone: how many, their tokens and
     ``rooms`` as ``[label, tokens, pages]``, the room holding most of them first (where they pile up)."""
     rooms: Dict[str, List[Any]] = {}
-    for entry in snapshot.story if snapshot else ():
+    if snapshot is None:
+        return {"pages": 0, "tokens": 0, "rooms": []}
+    prices = StoryPrices(snapshot, mv.json_chars)
+    for entry in snapshot.story:
         if entry.get("kind") == "page" and not entry.get("told_by"):
             room = rooms.setdefault(str(entry.get("room_id")), [str(entry.get("label") or entry.get("room_id")), 0, 0])
-            room[1] += drawn_tokens(entry)
+            # Use the full story run with every quote, independent of the last fit's F7 choices.
+            padded = prices.quoted_lines(("story record", id(entry), "whole"),
+                                         lambda omit, quote_sink=None: mv._page_lines(entry, omit, quote_sink=quote_sink),
+                                         entry, (), short=False)
+            room[1] += tokens_of(padded - 2)  # Strip each record's final LF and round before adding it to the room.
             room[2] += 1
     ranked = sorted(rooms.values(), key=lambda room: (-room[1], room[0]))
     return {"pages": sum(room[2] for room in ranked), "tokens": sum(room[1] for room in ranked), "rooms": ranked}

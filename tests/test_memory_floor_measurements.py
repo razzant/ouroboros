@@ -859,6 +859,59 @@ def test_holding_receipt_prices_partial_unread_conversation_as_drawn(monkeypatch
     assert mv.snapshot_json(snapshot) == before
 
 
+@pytest.mark.parametrize("first", [0, 1, 2], ids=["full-first", "F6g-first", "F6a-first"])
+def test_holding_receipt_reuses_whole_untold_lengths_across_conversation_forms(monkeypatch, first):
+    from ouroboros.memory_form_facts import holding_room
+
+    group = syn.place(1, [("human", "Sasha", "", 1)] * 2)
+    primary = group["rooms"][0]
+    blank, secondary, other_blank, newline_only = [syn.conversation(i, words=n)["rooms"][0]
+                                                  for i, n in ((2, 1), (3, 1), (4, 1), (5, 2))]
+    group["rooms"] = [primary, blank, secondary, other_blank, newline_only]
+    for room, sizes in ((primary, (113, 116)), (secondary, (115,)), (blank, (0,)),
+                        (other_blank, (0,)), (newline_only, (0, 0))):
+        for word, size in zip(room["words"], sizes):
+            prefix = f'{word["head"]} "цитата" \\path\n\0'
+            line = prefix + "x" * (size - mv.json_chars(prefix)) if size else ""
+            text = line.removeprefix(word["head"] + " ")
+            word.update(rank=1, line=line, text=text, chars=len(text))
+            assert mv.json_chars(line) == size
+    # A receipt's bounds are by captured position even when presentation order differs.
+    primary["words"].reverse()
+    snapshot = syn.snapshot(conversations=[group])
+    before = mv.snapshot_json(snapshot)
+    priced_rooms = (primary, secondary, newline_only)
+    joined = ["\n".join(word["line"] for word in room["words"]) for room in priced_rooms]
+    prefixes = [mf.view_tokens("\n".join(joined[:n])) for n in (1, 2, 3)]
+    # 231, 348, 352 escaped chars: dropping LFs or rounding each room alone gives different prices.
+    assert prefixes == [59, 88, 89]
+    kind = "untold in other conversations"
+    largest = []
+    for room, price, previous in zip(priced_rooms, prefixes, (0, *prefixes[:-1])):
+        ordered = sorted(room["words"], key=lambda w: w["pos"])
+        largest.append([price - previous, f"{kind}, {group['label']}: memory_read(room_id='{room['room_id']}', "
+                        f"rows=true, from='{ordered[0]['address']}', to='{ordered[-1]['address']}')"])
+
+    json_chars, scans = mv.json_chars, []
+
+    def counted(text):
+        if text in joined:
+            scans.append(text)
+        return json_chars(text)
+
+    monkeypatch.setattr(mv, "json_chars", counted)
+    levels = [mv.FULL_VIEW, mv.FloorLevel((("F6g", ("all:" + group["key"],)),)),
+              mv.FloorLevel((("F6a", (group["key"],)),))]
+    for current in (first, (first + 1) % 3, (first + 2) % 3, first):
+        held = holding_room(snapshot, levels[current])
+        assert held == {"tokens": {kind: prefixes[-1]}, "without_lead": {}, "largest": largest,
+                        "counts": {kind: {"conversations": 1, "counted_rows": 7 if current else 0}}}
+        assert scans == joined  # The former path re-escapes all three pieces on the next form.
+    assert mv.snapshot_json(snapshot) == before
+    assert holding_room(dataclasses.replace(snapshot), levels[first]) == holding_room(snapshot, levels[first])
+    assert scans == joined * 2
+
+
 def test_a_level_names_a_whole_story_exactly_when_it_names_no_story_step():
     """``story_is_whole`` reads the level alone, as ``render_story`` does: of F7 its story quotes count, a room row's
     address and a note's do not. A level it calls whole draws the whole story's text; no text is drawn to learn it."""

@@ -102,6 +102,36 @@ def test_cold_story_form_prices_escape_the_shared_whole_once(monkeypatch):
     assert whole_scans == [len(whole)]
 
 
+def test_cold_conversation_form_prices_escape_the_shared_whole_once(monkeypatch):
+    import json
+
+    from ouroboros.memory_forms import list_elements
+
+    group = syn.conversation(9, notes=1)
+    group["rooms"][0]["notes"][0]["text"] = 'Quoted "text", path \\ and\t tab.\n' * 64
+    snapshot = syn.snapshot(conversations=[group])
+    forms = [row for row in list_elements(snapshot) if row[0] in ("F6g", "F6a")]
+    assert {row[:2] for row in forms} == {
+        ("F6g", "all:" + group["key"]), ("F6g", "last:" + group["key"]), ("F6a", group["key"]),
+    }
+    whole = forms[0][2]
+    escape, whole_scans = mv.json_chars, []
+
+    def price(text):
+        return mf.tokens_of(len(json.dumps(text, ensure_ascii=False)) - 2)
+
+    def count_escape(text):
+        if text == whole:
+            whole_scans.append(len(text))
+        return escape(text)
+
+    assert price(whole) > mf.tokens_of(len(whole))
+    expected = tuple((step, ident, price(full), price(short)) for step, ident, full, short in forms)
+    monkeypatch.setattr(mv, "json_chars", count_escape)
+    assert tuple(row for row in mf.degradable_elements(snapshot) if row[0] in ("F6g", "F6a")) == expected
+    assert whole_scans == [len(whole)]
+
+
 def test_a_legacy_conversation_without_gist_facts_has_only_host_counts():
     both = syn.place_threads()[0]
     sentences = [task["line"].split("«")[1].split("»")[0] for room in both["rooms"] for task in room["tasks"]]

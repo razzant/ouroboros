@@ -548,3 +548,52 @@ def test_a_whole_story_record_reads_its_body_before_quotes_and_fixes():
     for read in (mv.render_story, mv.story_chars, holding_room):
         with pytest.raises(KeyError, match="text"):
             read(snapshot)
+
+
+@pytest.mark.parametrize("field,broken,match", [
+    ("quotes", [None], "has no attribute 'get'"),
+    ("text", None, "has no attribute 'strip'"),
+])
+def test_floor_listing_keeps_quote_and_lead_predicate_order(field, broken, match):
+    from ouroboros.memory_forms import list_elements
+
+    page, = syn.placed_pages(1, 100)
+    if field == "quotes":
+        del page["text"]  # F7 inspects the quote before either listing asks for the body.
+    else:
+        page["told_by"] = "a-teller"  # F5l checks the text before this exclusion.
+    page[field] = broken
+    with pytest.raises(AttributeError, match=match):
+        list_elements(syn.snapshot(story=[page]))
+
+
+def test_unfolded_pages_price_each_full_record_including_quotes_omitted_by_the_fit(monkeypatch):
+    from ouroboros import memory_floor as mf
+
+    page, = syn.placed_pages(1, 100)
+    quoted = syn.said(0, "human", "Measure this quote exactly.")
+    page.update(text='A path \\ and a "quote".\nA second line.',
+                quotes=[{"speaker": "human", "address": quoted["address"], "text": quoted["line"]}])
+    # At 1 mod 4, rounding each record separately differs from rounding their combined escaped length.
+    page["text"] += "x" * ((1 - mv.json_chars("\n".join(mv._page_lines(page)))) % 4)
+    sibling = dict(page, id="page-001", quotes=[dict(page["quotes"][0])])
+    snapshot = syn.snapshot(story=[page, sibling])
+    full = ["\n".join(mv._page_lines(entry)) for entry in snapshot.story]
+    tokens = sum(mf.view_tokens(text) for text in full)
+    assert tokens != mf.tokens_of(sum(map(mv.json_chars, full)))
+    level = mv.FloorLevel((("F7", (f"quote:{page['id']}:0",)),))
+    assert mv.story_chars(snapshot, level) < mv.story_chars(syn.snapshot(story=[page, sibling]))
+
+    escape, scanned = mv.json_chars, []
+
+    def count_escape(text):
+        scanned.append(text)
+        return escape(text)
+
+    monkeypatch.setattr(mv, "json_chars", count_escape)
+    expected = {"pages": 2, "tokens": tokens, "rooms": [["Main", tokens, 2]]}
+    assert mf.unfolded_pages(snapshot) == expected
+    assert scanned == [mv.page_quote_lines(page)[0]]
+    scanned.clear()
+    assert mf.unfolded_pages(snapshot) == expected
+    assert not scanned

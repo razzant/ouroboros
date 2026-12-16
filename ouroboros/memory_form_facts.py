@@ -728,16 +728,16 @@ def _rows_reader(room_id, rows=(), *, bounds=None):
 
 
 def _holding_pieces(entries, kind, pieces, label):
-    """Keep the joined form's price, including newline/rounding, while naming its source readers.
+    """Price escaped lengths as one joined form, including newlines and rounding, while naming its source readers.
 
     A shared count or gist can cover several rooms. Its existing price is divided
     among those readers; the category total never grows from splitting the unit.
     """
     chars, priced = 0, 0
-    for text, readers in pieces:
-        if not text:
+    for size, readers in pieces:
+        if not size:
             continue
-        chars += mv.json_chars(text) + (2 if chars else 0)
+        chars += size + (2 if chars else 0)
         total = tokens_of(chars)
         tokens, priced = total - priced, total
         weight = sum(n for _reader, n in readers)
@@ -769,14 +769,22 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
             entries = []
             def add(kind, tokens, source, label=group["label"], unmarked=0):
                 entries.append((kind, tokens, source, label, unmarked))
-            def rows(kind, source_kind, render, include=lambda w: True):
+            def rows(kind, source_kind, render=None, include=None):
                 pieces = []
                 for remote in group["rooms"]:
-                    kept = [w for w in data["rooms"][remote["room_id"]][source_kind] if include(w)]
+                    room_id = remote["room_id"]
+                    source = data["rooms"][room_id][source_kind]
+                    kept = source if include is None else [w for w in source if include(w)]
                     if kept:
-                        pieces.append(("\n".join(render(w) for w in kept), [(_rows_reader(remote["room_id"], kept), 1)]))
+                        def joined_chars():
+                            return mv.json_chars("\n".join(render(w) if render is not None else w["line"] for w in kept))
+                        # Unfiltered whole lines have the same escaped size in every form. Rounding still belongs to
+                        # the ordered group, so keep each room's numeric length, not its tokens or joined text.
+                        size = (_kept(snapshot, ("holding whole rows", group["key"], room_id, source_kind), joined_chars)
+                                if render is None and include is None else joined_chars())
+                        pieces.append((size, [(_rows_reader(room_id, kept), 1)]))
                 _holding_pieces(entries, kind, pieces, group["label"])
-            rows("untold in other conversations", "untold", lambda w: w["line"])
+            rows("untold in other conversations", "untold")
             if not form:
                 rows("replies of completed works", "told", lambda w: w["line"], lambda w: w["id"] not in words)
             if form < 2:
@@ -816,7 +824,8 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
                 readers = [(_rows_reader(r["room_id"], data["rooms"][r["room_id"]]["unread"]),
                             len(data["rooms"][r["room_id"]]["unread"])) for r in group["rooms"]
                            if r.get("overheard") and data["rooms"][r["room_id"]]["unread"]]
-                _holding_pieces(entries, "unread host facts", [(conv._overheard_line(group, data), readers)], group["label"])
+                if line := conv._overheard_line(group, data):
+                    _holding_pieces(entries, "unread host facts", [(mv.json_chars(line), readers)], group["label"])
             if form < 4:
                 gists = (data["gists"][-1:] if form == 3 else data["gists"]) if form else conv._visible_gists(group, data, words)
                 lines = conv._gist_lines(group, gists=gists, replies=data["replies"] if form else None)
@@ -826,8 +835,8 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
                     # the capture found it in (the chat in its address only where a view recorded no room).
                     own = gist.get("room_id") or gist["address"].partition("@")[0].removeprefix("row:")
                     spans = (form and data["reply_rooms"].get(work)) or [(own, gist["address"], gist["address"])]
-                    pieces.append((line, [(_rows_reader(room, bounds=(first, last)), 1)
-                                          for room, first, last in spans]))
+                    pieces.append((mv.json_chars(line), [(_rows_reader(room, bounds=(first, last)), 1)
+                                                        for room, first, last in spans]))
                 _holding_pieces(entries, "work gists", pieces, group["label"])
             if not form:
                 for remote in group["rooms"]:
