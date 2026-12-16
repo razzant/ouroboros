@@ -1126,7 +1126,14 @@ def test_the_generic_save_accepts_a_tier_per_key_and_refuses_anything_else(monke
     assert saved.status_code == 200, saved.text
     stored = json.loads(settings_path.read_text(encoding="utf-8"))
     assert (stored["OUROBOROS_EFFORT_TASK"], stored["OUROBOROS_EFFORT_MAX"]) == ("ultra", "high")
-    assert effort_range(stored) == {"min": "low", "recommended": "ultra", "max": "high"}
+    assert stored[scales.EFFORT_FORMAT_KEY] == 1 and "OUROBOROS_EFFORT_MIN" not in stored
+    expected = {"min": "low", "recommended": "ultra", "max": "high"}
+    assert effort_range(stored) == effort_range(cfg.load_settings()) == expected
+    monkeypatch.setenv("OUROBOROS_EFFORT_MIN", "medium")
+    assert effort_range(cfg.load_settings()) == {**expected, "min": "medium"}
+    # Unmarked documents retain the earlier widening around the primary.
+    settings_path.write_text(json.dumps({"OUROBOROS_EFFORT_TASK": "ultra", "OUROBOROS_EFFORT_MAX": "high"}), encoding="utf-8")
+    assert effort_range(cfg.load_settings()) == {"min": "medium", "recommended": "ultra", "max": "ultra"}
 
 
 def test_the_endpoint_is_indexed_mirrored_and_owner_only_for_the_browser(monkeypatch):
