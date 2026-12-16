@@ -27,12 +27,14 @@ def _status_root(ctx: ToolContext) -> pathlib.Path:
 
 
 def ended_work_facts(ctx: ToolContext, task_id: str, data: dict | None = None) -> str:
-    """What is recorded about an ended work a letter cannot reach, as one sentence: its name and room by the room rule
-    now, and what continues it (the latest admitted Continue and its status, or one not admitted yet; its retry under
-    another id and its status), or that no continuation is recorded. ``data`` is its effective record when already
-    read; a work counts as ended when that record has a final status or is its retry's. Empty for a work not ended or
-    unread, and for a focus with no cross-focus catalogue (a place's; a helper's outside its own tree): the refusal
-    stands without it."""
+    """What is recorded about an ended work a letter cannot reach, as one sentence: its name, its room (by the room
+    rule now, else its recorded chat; none for the hidden chat), and each recorded continuation in turn (a Continue, a
+    Presence retry, a retry under another id) by the id its own record lives under, with that record's status, or that
+    it has no record yet; else
+    that no continuation is recorded. ``data`` is its effective record when already read; a work counts as ended when
+    that record has a final status or is its retry's. Empty for a work not ended or unread, when any read fails, and
+    for a focus with no cross-focus catalogue (a place's; a helper's outside its own tree): the refusal stands
+    without it."""
     try:
         return _ended_work_facts(ctx, task_id, data)
     except Exception:
@@ -41,51 +43,45 @@ def ended_work_facts(ctx: ToolContext, task_id: str, data: dict | None = None) -
 
 
 def _ended_work_facts(ctx: ToolContext, task_id: str, data: dict | None) -> str:
+    from ouroboros.dialogue_store import OWNER_ROOMS
     from ouroboros.owner_continue import WORK_CHAIN_MAX_HOPS, continued_by_binding
+    from ouroboros.projects_registry import project_chat_for_task_tree, project_thread_name, task_presentation_name
     from ouroboros.task_status import FINAL_STATUSES, load_effective_task_result
     from ouroboros.task_results import resolve_ctx_lineage
     from ouroboros.tool_access_roots import scoped_read_actor
 
+    def read(tid: str) -> dict:
+        return load_effective_task_result(root, tid, materialize_artifacts=False)
+
     root, actor = _status_root(ctx), scoped_read_actor(ctx)
     if actor in {"place", "unverified_place"}:
         return ""
-    data = load_effective_task_result(root, task_id) if data is None else data
+    data = read(task_id) if data is None else data
     attempt = str(data.get("task_id") or task_id)  # the effective record is its retry's (``effective_task_result``)
     if not data or attempt == task_id and str(data.get("status") or "") not in FINAL_STATUSES:
         return ""
     if actor == "child" and resolve_ctx_lineage(ctx).get("root_task_id") != (data.get("root_task_id") or task_id):
         return ""
-    try:  # its name as the owner's receipts give it; its room by the room rule now, else its recorded Project
-        from ouroboros.dialogue_store import OWNER_ROOMS
-        from ouroboros.projects_registry import project_chat_for_task_tree, project_thread_name, task_presentation_snapshot
-
-        shown = task_presentation_snapshot(root, task_id, result=data, fallback="")
-        chat = project_chat_for_task_tree(root, task_id, data.get("parent_task_id", ""), data.get("root_task_id", ""),
-                                          strict=True)
-        project = (project_thread_name(root, chat) if chat else None) or (
-            shown["project_name"] if shown["project_id"] else None)
-        chat = data.get("chat_id")
-        room = (f'in Project "{project}"' if project else "in Main"
-                if type(chat) is int and OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1] else f"in chat {chat}" if chat else "")
-        named = " ".join(part for part in (f'"{shown["task_name"]}"' if shown["task_name"] else "", room) if part)
-    except Exception:
-        named = "its room cannot be read now"
+    project_chat = project_chat_for_task_tree(root, task_id, data.get("parent_task_id", ""),
+                                              data.get("root_task_id", ""), strict=True)
+    project, chat = project_thread_name(root, project_chat) if project_chat else None, data.get("chat_id")
+    room = (f'in Project "{project}"' if project else "in Main"
+            if type(chat) is int and OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1] else f"in chat {chat}" if chat else "")
+    name = task_presentation_name(data, fallback="")
+    where = " ".join(part for part in (f'"{name}"' if name else "", room) if part)
     facts = [f"retried as task {attempt} ({data.get('status') or 'unknown'})"] if attempt != task_id else []
-    chain, current, latest = [], data, ""
-    while ((successor := continued_by_binding(current).get("successor_task_id")) and successor not in chain
-           and len(chain) < WORK_CHAIN_MAX_HOPS):
-        chain.append(successor)
-        if current["continued_by"].get("state") != "admitted":
-            latest = f"task {successor} (not admitted yet)"
+    current, seen = data, {task_id, attempt}
+    while current and len(seen) <= WORK_CHAIN_MAX_HOPS:
+        successor = continued_by_binding(current).get("successor_task_id")
+        successor, kind = (successor, "Continue") if successor else (str(current.get("presence_retry_next") or ""), "retry")
+        if not successor or successor in seen:
             break
-        try:
-            current = load_effective_task_result(root, successor)
-        except Exception:
-            current = {}
-        latest = f"task {successor} ({current.get('status') or 'status unknown'})"
-    if latest:
-        facts.append(("Continue: " if len(chain) == 1 else f"Continue, latest of {len(chain)}: ") + latest)
-    return " Recorded about it: " + "; ".join([*([named] if named else []), *(facts or [
+        current = read(successor)
+        living = str(current.get("task_id") or successor)  # a successor retried under another id lives there
+        seen |= {successor, living}
+        facts.append(f"{kind}: task {successor}" + (f", retried as task {living}" if living != successor else "") + (
+            f" ({current.get('status') or 'unknown'})" if current else " (no record of it yet)"))
+    return " Recorded about it: " + "; ".join([*([where] if where else []), *(facts or [
         "no continuation is recorded (no Continue or retry)"])]) + "."
 
 

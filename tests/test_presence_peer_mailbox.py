@@ -176,10 +176,13 @@ def test_settled_presence_is_not_a_new_mailbox_target(tmp_path, status):
 
 
 def test_a_letter_to_ended_work_names_its_room_and_what_continues_it(tmp_path):
-    """Both directions: the refusal names the ended work's room by name and its recorded continuation with its state
-    (an admitted Continue and its status, the latest of a chain, one not admitted yet, a retry under another id, also
-    when that retry still runs and the sender cannot write to it); a same-id retry is no successor; a place's focus and
-    a helper outside its own tree, which hold no cross-focus catalogue, keep the bare refusal."""
+    """Both directions: the refusal names the ended work's room (by the room rule, else its recorded chat; none for
+    the hidden chat, and never a Project from a bare scope id) and each recorded continuation with the successor's own
+    status under the id that record lives under (a successor retried elsewhere), whatever the predecessor's lagging mark
+    says, or that it has no record yet (a Continue, a Presence retry,
+    a retry under another id, also when that retry still runs and the sender cannot write to it); a same-id retry is
+    no successor; a place's focus and a helper outside its own tree, which hold no cross-focus catalogue, keep the
+    bare refusal."""
     from ouroboros.owner_continue import binding_sha
     from ouroboros.projects_registry import create_project
 
@@ -190,23 +193,37 @@ def test_a_letter_to_ended_work_names_its_room_and_what_continues_it(tmp_path):
 
     chat = int(create_project(tmp_path, "cursor-room", name="Cursor room")["chat_id"])
     write_task_result(tmp_path, "lead", "completed", chat_id=chat, title="Pick up Cursor tasks",
-                      retry_task_id="lead", continued_by=claim("lead", "lead-next"))
+                      retry_task_id="lead", continued_by=claim("lead", "lead-next", "bound"))  # the mark lags
     write_task_result(tmp_path, "lead-next", "running", chat_id=chat)
     lead = "⚠️ TASK_NOT_ACTIVE: task lead is already completed; the message was not delivered."
     named = ' Recorded about it: "Pick up Cursor tasks" in Project "Cursor room"; '
     read = " get_task_result(task_id='lead') reads its result."
     assert _forward_to_worker(_ctx(tmp_path), "lead", "no") == (
         f"{lead}{named}Continue: task lead-next (running).{read}")
-    write_task_result(tmp_path, "lead-next", "completed", chat_id=chat, continued_by=claim("lead-next", "lead-3", "prepared"))
-    assert _forward_to_worker(_ctx(tmp_path), "lead", "no") == (
-        f"{lead}{named}Continue, latest of 2: task lead-3 (not admitted yet).{read}")
+    write_task_result(tmp_path, "lead-next", "completed", chat_id=chat, continued_by=claim("lead-next", "lead-3"))
+    chain = f"{named}Continue: task lead-next (completed); Continue: task lead-3 (no record of it yet)."
+    assert _forward_to_worker(_ctx(tmp_path), "lead", "no") == f"{lead}{chain}{read}"
     place = _ctx(tmp_path)
     place.task_metadata = {"presence": {"binding_id": "1" * 32}}
     assert _forward_to_worker(place, "lead", "no") == f"{lead}{read}"
-    for tree, facts in (("lead", f"{named}Continue, latest of 2: task lead-3 (not admitted yet)."), ("other", "")):
+    for tree, facts in (("lead", chain), ("other", "")):
         helper = _ctx(tmp_path, task_id="helper")  # a helper hears it of its own tree only
         helper.task_metadata = {"parent_task_id": tree, "root_task_id": tree, "delegation_role": "subagent"}
         assert _forward_to_worker(helper, "lead", "no") == f"{lead}{facts}{read}"
+    write_task_result(tmp_path, "p2", "completed", chat_id=1, continued_by=claim("p2", "nx"))
+    write_task_result(tmp_path, "nx", "failed", chat_id=1, superseded_by="nx-r", retry_task_id="nx-r")
+    write_task_result(tmp_path, "nx-r", "running", chat_id=1, supersedes_task_id="nx", original_task_id="nx",
+                      timeout_retry_from="nx")
+    assert "Recorded about it: in Main; Continue: task nx, retried as task nx-r (running). get_task_result(" in (
+        _forward_to_worker(_ctx(tmp_path), "p2", "no"))
+    write_task_result(tmp_path, "api", "completed", chat_id=0, project_id="proj_0a1b2c", title="Headless run")
+    assert _forward_to_worker(_ctx(tmp_path), "api", "no").startswith(
+        "⚠️ TASK_NOT_ACTIVE: task api is already completed; the message was not delivered. Recorded about it: "
+        '"Headless run"; no continuation is recorded (no Continue or retry). get_task_result(')
+    write_task_result(tmp_path, "turn", "failed", chat_id=1, presence_retry_next="turn-r")
+    write_task_result(tmp_path, "turn-r", "completed", chat_id=1)
+    assert "Recorded about it: in Main; retry: task turn-r (completed). get_task_result(" in _forward_to_worker(
+        _ctx(tmp_path), "turn", "no")
     write_task_result(tmp_path, "old", "failed", chat_id=1, superseded_by="old-r", retry_task_id="old-r")
     write_task_result(tmp_path, "old-r", "running", chat_id=1, supersedes_task_id="old", original_task_id="old",
                       timeout_retry_from="old")

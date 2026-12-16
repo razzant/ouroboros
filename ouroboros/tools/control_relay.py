@@ -103,11 +103,10 @@ def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, sum
         from ouroboros.tools.core_task_mail import ENDED_TARGET_REASONS, ended_work_facts
 
         facts = ended_work_facts(ctx, target) if reason in ENDED_TARGET_REASONS else ""
-    if status in {"rejected", "needs_manual_target"} and not handed:
-        return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
-            text=f"TELL_REJECTED: {target}: {reason}. Nothing was delivered.{facts}", meta={"reason_code": reason}))
-    if status in {"rejected", "needs_manual_target"}:  # two outcomes: the handover stands, only the note failed
-        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
+        if not handed:
+            return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
+                text=f"TELL_REJECTED: {target}: {reason}. Nothing was delivered.{facts}", meta={"reason_code": reason}))
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",  # the handover stands
             text=f"{handed} Its separate note was not delivered: TELL_REJECTED: {target}: {reason}.{facts}",
             meta={"reason_code": reason, "arrival_handed": True}))
     return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
