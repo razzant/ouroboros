@@ -25,6 +25,7 @@ def settings_client(install, monkeypatch):
     monkeypatch.setattr(settings, "_start_supervisor_if_needed_for_request", lambda *a, **kw: False)
     install.write_text(json.dumps({"OPENROUTER_API_KEY": "fixture-router", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"}))
     app = Starlette(routes=[
+        Route("/api/settings", settings.api_settings_get, methods=["GET"]),
         Route("/api/settings", settings.api_settings_post, methods=["POST"]),
         Route("/api/owner/safety-model", safety_settings.api_owner_safety_model, methods=["POST"]),
     ])
@@ -84,6 +85,62 @@ def test_catalog_owner_endpoint_uses_same_roster_judgement(settings_client):
     assert accepted.status_code == 200 and accepted.json() == {"ok": True, "changes": ROSTER_CHANGED}
     stored = json.loads(json.loads(path.read_text())["OUROBOROS_SUBAGENTS"])
     assert stored["items"][0]["rechecks_flags"] is True
+
+
+@pytest.mark.parametrize(("slot", "lane"), [("vision", {}), ("consciousness", {"USE_LOCAL_CONSCIOUSNESS": False})])
+def test_role_route_and_options_are_one_guarded_owner_write(settings_client, slot, lane):
+    from ouroboros.config import load_settings
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, model_role_option
+    from ouroboros.route_choice import following_route
+
+    client, path = settings_client
+    key = f"OUROBOROS_MODEL_{slot.upper()}"
+    model, windows = "anthropic::claude-new", MODEL_CONTEXT_WINDOWS_KEY
+    url = "/api/owner/safety-model"
+    saved = {**json.loads(path.read_text()), key: "openai::gpt-old", **dict.fromkeys(lane, True),
+             MODEL_ACCOUNTS_KEY: {"light": "studio-01"}, MODEL_PROCESSING_PREFERENCES_KEY: {"light": "standard"},
+             windows: {"light": 64000}, "OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE": "10m"}
+    path.write_text(json.dumps(saved))
+    patch = {key: model, **lane, windows: {"light": 64000, slot: 32000}}
+
+    def read_tokens():
+        response = client.get("/api/settings")
+        assert response.status_code == 200, response.json()
+        tokens = response.json()["_meta"]["tokens"]
+        return {name: tokens[name] for name in (*patch, MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY)}
+
+    old = read_tokens()
+    assert client.post(url, json={"settings": patch}).status_code == 409
+    # An independent write between the browser's read and combined Save changes the same map.
+    raced = {"light": 48000, slot: 40000}
+    conditions = {windows: old[windows]}
+    before = path.read_bytes()
+    generic = client.post("/api/settings", json={windows: raced, "if_unchanged": conditions})
+    assert generic.status_code == 400 and "owner-controlled" in generic.json()["error"]
+    assert path.read_bytes() == before
+    rival = client.post(url, json={"settings": {windows: raced}, "if_unchanged": conditions})
+    assert rival.status_code == 200, rival.json()
+    before = path.read_bytes()
+    refused = client.post(url, json={"settings": patch, "if_unchanged": old})
+    assert refused.status_code == 409 and refused.json()["code"] == "settings_changed_elsewhere"
+    assert refused.json()["saved"] is False and path.read_bytes() == before
+    assert following_route(slot, read=load_settings().get) == (saved[key], bool(lane))
+    # The existing placement check still applies when a new route is a companion to the option map.
+    tokens = read_tokens()
+    remote = client.post(url, json={"settings": {**patch, key: "claudexor@lab::codex=gpt-test"}, "if_unchanged": tokens})
+    assert remote.status_code == 400 and remote.json()["code"] == "remote_route_role_invalid"
+    assert path.read_bytes() == before
+    assert client.post(url, json={"settings": {**patch, "TOTAL_BUDGET": 55}, "if_unchanged": tokens}).status_code == 400
+
+    accepted = client.post(url, json={"settings": {**patch, windows: {**raced, slot: 32000}}, "if_unchanged": tokens})
+    assert accepted.status_code == 200, accepted.json()
+    assert {key, windows} <= accepted.json()["changes"].keys()
+    actual = load_settings()
+    assert following_route(slot, read=actual.get) == (model, False)
+    assert [model_role_option(windows, role, settings=actual) for role in ("light", slot)] == [48000, 32000]
+    assert model_role_option(MODEL_ACCOUNTS_KEY, "light", settings=actual) == "studio-01"
+    assert model_role_option(MODEL_PROCESSING_PREFERENCES_KEY, "light", settings=actual) == "standard"
+    assert json.loads(path.read_text())["OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE"] == "10m"
 
 
 @pytest.mark.parametrize("unconfirmed", [None, False, "true"])

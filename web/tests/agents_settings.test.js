@@ -9,7 +9,7 @@ import { forgetSettingRows, readSettings } from '../modules/settings_controls.js
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { HAND_WRITTEN, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { agentName, parseAvailableSubagentsSetting, rosterResult } from '../modules/subagents_settings.js';
-import { createAgentModelCatalog } from '../modules/agent_model_catalog.js';
+import { createAgentModelCatalog, legacySessionAnswered } from '../modules/agent_model_catalog.js';
 import { modelCatalog } from '../modules/model_catalog_store.js';
 import { claudexorStatus } from '../modules/claudexor_status_store.js';
 import { recheckDraft, recheckSaved } from '../modules/safety_recheck.js';
@@ -279,6 +279,43 @@ test('a sign-in renews the list\'s session verdicts, never its source descriptor
     catalog.refresh({ list: true });
     await settle();
     assert.deepEqual(asked.slice(1).sort(), ['harness_id=agy', 'provider_id=openrouter', 'view=sources']);
+});
+
+test('a legacy core\'s one session list: a general retry reads it again only while it has not answered; a retry for an account change always does', () => {
+    let reads = 0, answered = false;
+    const row = session('s', 'codex=gpt-5.4');
+    const catalog = createAgentModelCatalog({ state: { providers: [], modelSources: [] }, saved: true, rows: () => [row],
+        apiCatalogAllowed: () => true, supportsScopes: () => false, readLegacySessions: () => { reads += 1; },
+        legacyAnswered: () => answered, changed() {}, adoptSources() {} });
+    catalog.read(row);
+    catalog.read(row);
+    assert.equal(reads, 1, 'asked once');
+    catalog.read(row, 'unanswered');
+    assert.equal(reads, 2, 'a list that has not answered, or failed, is read again');
+    answered = true;
+    catalog.read(row, 'unanswered');
+    assert.equal(reads, 2, 'a list that answered stays on a general retry');
+    catalog.read(row, true);
+    assert.equal(reads, 3, 'an account change reads it again');
+});
+
+test('Setup retries a partial legacy session catalog for the chosen account, not its answered sibling', () => {
+    const work = session('w', 'codex=gpt-work'), personal = session('p', 'codex=gpt-personal');
+    work.route.credential_profile_id = 'work'; personal.route.credential_profile_id = 'personal';
+    const failed = { credentialProfileId: 'personal', problem: { message: 'Catalog unavailable' } };
+    const harness = { models: [], model_catalog: { partial: true, accounts: [failed, { credentialProfileId: 'work', catalog: { models: [] } }] } };
+    let reads = 0;
+    const catalog = createAgentModelCatalog({ state: { providers: [], modelSources: [] }, saved: false, readApiCatalog() {},
+        rows: () => [work, personal], apiCatalogAllowed: () => true, supportsScopes: () => false, readLegacySessions: () => { reads++; },
+        legacyAnswered: ({ route }) => legacySessionAnswered(harness, route, true), changed() {}, adoptSources() {} });
+    catalog.read(personal);
+    catalog.open(work); catalog.read(work, 'unanswered');
+    assert.equal(reads, 1, 'an empty successful answer needs no retry');
+    catalog.open(personal); catalog.read(personal, 'unanswered');
+    assert.equal(reads, 3, 'both explicit retry paths reach the unresolved account');
+    failed.catalog = { models: [] };
+    catalog.open(personal);
+    assert.equal(reads, 3, 'after a successful empty answer it no longer retries');
 });
 
 test('a legacy core: the list follows the one catalogue read — a failed refresh hides the price, a new one brings it back', async (t) => {
@@ -995,6 +1032,62 @@ test('a page that is left keeps its unsaved form for the next opening; Remove as
     assert.deepEqual(fresh.heads(), ['reviewer', 'recheck']);
 });
 
+// #4998: a read that redraws an agent's page gives the caret back to the control that held it on that agent's page:
+// Remove stays Remove (pressed, it asks and saves nothing), Duplicate stays Duplicate (pressed, it copies the agent as
+// read last), a question that is open keeps the caret, and an agent that is gone takes it nowhere.
+test('a read that redraws an agent\'s page gives the caret back to the control that held it, never to Save', async (t) => {
+    const answers = [];
+    const page = await open(t, 'agents/scout', { answers });
+    const reply = page.env.routes.get('/api/settings');
+    const focused = () => globalThis.document.activeElement;
+    const press = (node = focused()) => node.fire('click', { target: node });
+    // The page is shown again; its read is answered once the reader is on `control` and the list changed elsewhere.
+    const later = async (control, elsewhere) => {
+        let release;
+        const held = new Promise((resolve) => { release = resolve; });
+        page.env.routes.set('/api/settings', async (url, init = {}) => { if (init.method !== 'POST') await held; return reply(url, init); });
+        await page.shown();
+        elsewhere();
+        page.server.version += 1;
+        const before = page.container.querySelector(control);
+        before.focus();
+        release();
+        await settle();
+        page.env.routes.set('/api/settings', reply);
+        return before;
+    };
+    const remove = await later('[data-editor-remove]', () => { page.server.agent('reviewer').recommended_use = 'Edited elsewhere'; });
+    assert.notEqual(focused(), remove, 'the page was drawn anew');
+    assert.ok(page.container.contains(focused()) && focused().hasAttribute('data-editor-remove'), 'Remove holds the caret again');
+    let choose;
+    answers.push(new Promise((resolve) => { choose = resolve; }));
+    const pressing = press();
+    await settle();
+    const question = new NodeStub('button');
+    question.focus();
+    await page.shown();
+    assert.equal(focused(), question, 'a read never takes the caret from an open question');
+    choose(false);
+    globalThis.document.activeElement = globalThis.document.body;  // the question closes, and the Remove it came from is gone
+    await pressing;
+    await settle();
+    assert.equal(page.asked.at(-1)?.title, 'Remove gpt-6-luna?');
+    assert.deepEqual([page.server.posts.length, page.opened], [0, []], 'No saves nothing and stays');
+    assert.ok(page.container.contains(focused()) && focused().hasAttribute('data-editor-remove'), 'the caret is back on Remove');
+
+    await later('[data-subagent-duplicate]', () => { page.server.agent('scout').recommended_use = 'Edited elsewhere'; });
+    assert.ok(page.container.contains(focused()) && focused().hasAttribute('data-subagent-duplicate'));
+    await press();
+    await settle();
+    assert.deepEqual([page.server.posts.length, page.opened], [0, ['agents/new']]);
+    const copy = await open(t, 'agents/new', { env: page.env, server: page.server });  // left open: a draft it kept would seed the next new agent
+    assert.equal(words(copy.container.querySelector('[data-subagent-field="recommended_use"]')), 'Edited elsewhere', 'the copy is of the agent as read last');
+
+    await later('[data-editor-remove]', () => { page.server.roster.items = page.server.roster.items.filter((item) => item.subagent_id !== 'scout'); });
+    assert.match(page.container.textContent, /This agent is no longer on the list\./);
+    assert.equal(page.container.contains(focused()), false, 'an agent that is gone takes the caret nowhere');
+});
+
 test('a new agent is an unsaved form whose on/off is a field of it; its Save adds it and returns to the list', async (t) => {
     const page = await open(t, 'agents/new');
     const field = (name) => page.container.querySelector(`[data-subagent-field="${name}"]`);
@@ -1089,7 +1182,7 @@ test('Subagents may change files is a strip over the stored spelling: Auto is th
     assert.equal(row.querySelector('[data-setting-result]').textContent, 'Saved · applies to new tasks · was Auto · Undo');
     await fold.fire('click', { target: option('Auto') });
     await settle();
-    assert.deepEqual(page.server.generic[1], { OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS: '' }, 'Auto is stored as nothing');
+    assert.deepEqual(page.server.generic[1], { OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS: '' }, 'the server authors the Auto choice');
     assert.equal(row.querySelector('[data-setting-result]').textContent, 'Saved · applies to new tasks · was On · Undo');
     // A value written long ago in another spelling reads as the same choice.
     page.server.plain.OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS = 'off';

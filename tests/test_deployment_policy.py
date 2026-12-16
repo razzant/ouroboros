@@ -707,6 +707,65 @@ def _settings_app(install, monkeypatch):
 
 
 @pytest.mark.parametrize("managed", [True, False])
+@pytest.mark.parametrize("key", ["OUROBOROS_UPDATE_CHANNEL", "OPENAI_COMPATIBLE_BASE_URL", "OUROBOROS_CONNECTIONS"])
+def test_unset_judges_the_document_that_lands(install, monkeypatch, booted, managed, key):
+    from ouroboros import composer_cognition, config, review_pool_receipts
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.settings_launch_inputs import list_layer_key
+
+    list_marker = list_layer_key("OUROBOROS_CONNECTIONS")
+    if key == "OUROBOROS_UPDATE_CHANNEL":
+        document, launch, route = {key: "qa"}, None, None
+    elif key == "OPENAI_COMPATIBLE_BASE_URL":
+        document, launch, route = {**DEDICATED_PAIR, "OPENAI_BASE_URL": "https://legacy.invalid/v1"}, None, COMPATIBLE
+    else:
+        row = {"kind": "openai", "name": "safety", "api_key": "fixture-saved-key"}
+        document, launch, route = {key: [row], list_marker: False}, [dict(row, api_key="fixture-launch-key")], FALLBACK
+    if launch is not None:
+        monkeypatch.setenv(key, json.dumps(launch))
+    if route:
+        document["OUROBOROS_MODEL_SAFETY"] = route
+    use_undo_receipt = not managed and not route
+    if use_undo_receipt:
+        document.pop(key)  # make a real scalar choice over omission, then Undo with its receipt
+    write_document(install, {**document, "TOTAL_BUDGET": 50})
+    if managed:
+        manage(install, monkeypatch, {"version": 1, **({"safety": {"checker": {"model": route}}} if route else {})})
+    booted()
+    effects = []
+    monkeypatch.setattr(review_pool_receipts, "persist_write_receipts", lambda *_a: effects.append("receipt"))
+    monkeypatch.setattr(composer_cognition, "preserve_project_cognition", lambda *_a, **_k: effects.append("cognition"))
+    with TestClient(_settings_app(install, monkeypatch)) as client:
+        if use_undo_receipt:
+            saved = client.post("/api/settings", json={key: "qa"})
+            assert saved.status_code == 200, saved.text
+            change = saved.json()["changes"][key]
+            assert change["old_absent"] and config.load_settings()[key] == "qa"
+            token = change["token"]
+            effects.clear()
+        else:
+            token = client.get("/api/settings").json()["_meta"]["tokens"][key]
+        before = install.path.read_bytes()
+        answer = client.post("/api/settings", json={"unset": [key], "if_unchanged": {key: token}})
+    if managed:
+        assert answer.status_code == 403 and answer.json()["code"] == "managed_by_deployment", answer.text
+        assert answer.json()["saved"] is False and install.path.read_bytes() == before
+        assert effects == []
+    else:
+        assert answer.status_code == 200, answer.text
+        assert key not in stored(install) and list_marker not in stored(install)
+        assert effects == ["receipt", "cognition"]
+    if not route:
+        assert config.load_settings()[key] == ("qa" if managed else "stable")
+    else:
+        target = resolve_target(route)
+        if route == COMPATIBLE:
+            assert target["base_url"] == ("https://organization.invalid/v1" if managed else "https://legacy.invalid/v1")
+        else:
+            assert target["api_key"] == ("fixture-saved-key" if managed else "fixture-launch-key")
+
+
+@pytest.mark.parametrize("managed", [True, False])
 @pytest.mark.parametrize("pair", ["legacy", "dedicated"])
 def test_settings_fix_exactly_the_fields_a_built_in_checker_reads(install, monkeypatch, managed, pair):
     """A built-in compatible checker reads one pair (``provider_models.compatible_endpoint``). Settings names those

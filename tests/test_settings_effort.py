@@ -380,7 +380,7 @@ def test_apply_settings_clears_task_review_restores_default_and_ignores_retired_
 # apply_settings_to_env propagation
 # ---------------------------------------------------------------------------
 
-def test_apply_settings_to_env_includes_effort_keys(monkeypatch, tmp_path):
+def test_apply_settings_to_env_includes_effort_keys(monkeypatch):
     """apply_settings_to_env propagates all effort keys."""
     settings = {
         "OUROBOROS_EFFORT_TASK": "low",
@@ -427,14 +427,30 @@ def test_apply_settings_to_env_includes_effort_keys(monkeypatch, tmp_path):
               "OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS", "OUROBOROS_RETURN_REASONING"):
         os.environ.pop(k, None)
 
-    import ouroboros.config as cfg
 
-    settings_path = tmp_path / "settings.json"
-    settings_path.write_text(json.dumps({"OUROBOROS_RETURN_REASONING": True}), encoding="utf-8")
-    monkeypatch.setattr(cfg, "SETTINGS_PATH", settings_path, raising=True)
-    monkeypatch.setenv("OUROBOROS_RETURN_REASONING", "")
+def test_independent_blank_reasoning_input_is_not_a_projected_blank(monkeypatch, tmp_path):
+    from ouroboros import config, settings_integrity
+    from ouroboros.settings_launch_inputs import PROJECTED_SETTINGS_ENV, set_process_shadows
 
-    loaded = cfg.load_settings()
-    assert loaded["OUROBOROS_RETURN_REASONING"] == ""
-    cfg.apply_settings_to_env(loaded)
-    assert os.environ.get("OUROBOROS_RETURN_REASONING") == ""
+    key = "OUROBOROS_RETURN_REASONING"
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({key: True}), encoding="utf-8")
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    monkeypatch.setattr("ouroboros.settings_launch_inputs._process_shadows", {})
+    monkeypatch.setenv(PROJECTED_SETTINGS_ENV, "{}")
+    monkeypatch.delenv(key, raising=False)
+
+    apply_settings_to_env({key: ""})
+    assert os.environ[key] == ""
+    assert config.load_settings()[key] is True
+    assert key not in settings_integrity.successor_settings_environ()  # the matching mirror names no launch input
+
+    # Simulate independent process entry: the same text bytes now come from the operator,
+    # with neither a projection digest for this key nor this generation's private shadow.
+    monkeypatch.setenv(PROJECTED_SETTINGS_ENV, "{}")
+    set_process_shadows({})
+    monkeypatch.setenv(key, "")
+    loaded = config.load_settings()
+    assert loaded[key] == ""
+    apply_settings_to_env(loaded)
+    assert settings_integrity.runtime_setting(key) == ""

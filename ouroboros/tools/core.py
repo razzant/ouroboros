@@ -318,12 +318,9 @@ def _data_write(
         _skill_target = _data_skill_target(write_path, pathlib.Path(ctx.drive_root))
         explicit_skill_target = _skill_target.target_path if _skill_target is not None else None
         p = explicit_skill_target if explicit_skill_target is not None else ctx.drive_path(write_path)
-    # Defense-in-depth: settings.json is owner-only. Use inode-aware matching
-    # for symlinks/hardlinks/case-insensitive APFS/NTFS, with a fallback for
-    # not-yet-existing case variants.
     from ouroboros import config as _cfg
+    from ouroboros.settings_launch_inputs import settings_control_path
     target_path = pathlib.Path(p)
-    settings_path = pathlib.Path(_cfg.SETTINGS_PATH)
     data_root = (
         _resolved_binding.state_drive_root
         if _resolved_binding is not None
@@ -380,20 +377,9 @@ def _data_write(
         )
     if not cyber and (peer_state := peer_state_refusal(ctx, write=True)(lexical_target, target_path)):
         return peer_state
-    matches = False
-    try:
-        if target_path.exists() and settings_path.exists():
-            matches = target_path.samefile(settings_path)
-    except OSError:
-        matches = False
-    if not matches:
-        try:
-            same_parent = target_path.parent.resolve() == settings_path.parent.resolve()
-        except OSError:
-            same_parent = False
-        if same_parent and target_path.name.lower() == settings_path.name.lower():
-            matches = True
-    if matches and not cyber:
+    if not cyber and (owner_path := settings_control_path(target_path, _cfg.SETTINGS_PATH)) is not None:
+        if owner_path != pathlib.Path(_cfg.SETTINGS_PATH).expanduser():
+            return f"⚠️ DATA_WRITE_BLOCKED: {owner_path.name} is owner-edited control-plane state."
         return (
             "⚠️ DATA_WRITE_BLOCKED: settings.json is the canonical owner-edited file. Tool-level writes must route "
             "through /api/settings, declaring headers X-Ouroboros-Actor: ouroboros and X-Ouroboros-Task-Id: <your "
@@ -620,6 +606,15 @@ def _write_file(
     ), "")
     if protected_block:
         return protected_block
+    if normalized not in {"runtime_data", "skill_payload"}:  # those writes use _data_write's guard
+        from ouroboros.config import SETTINGS_PATH, get_runtime_mode
+        from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
+        from ouroboros.settings_launch_inputs import settings_control_path
+
+        if not mode_has_unrestricted_agency(get_runtime_mode()):
+            for item in binding_items:
+                if (owner_path := settings_control_path(item.target_path, SETTINGS_PATH)) is not None:
+                    return f"⚠️ WRITE_FILE_BLOCKED: {owner_path.name} is owner-edited control-plane state."
     if normalized in {"active_workspace", "system_repo"}:
         from ouroboros.tools.git import _repo_write
 

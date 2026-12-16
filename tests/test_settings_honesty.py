@@ -14,43 +14,11 @@ import json
 
 
 import pytest
-from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
-
-@pytest.fixture
-def isolated_settings(tmp_path, monkeypatch):
-    from ouroboros import config as cfg
-
-    data_dir = tmp_path / "data"
-    data_dir.mkdir()
-    settings_path = data_dir / "settings.json"
-    monkeypatch.setattr(cfg, "DATA_DIR", data_dir, raising=True)
-    monkeypatch.setattr(cfg, "SETTINGS_PATH", settings_path, raising=True)
-    cfg.reset_runtime_mode_baseline_for_tests()
-    from ouroboros import server_process
-    monkeypatch.setattr(server_process, "_applied_restart_settings", {
-        key: cfg.SETTINGS_DEFAULTS[key] for key in (
-            "OUROBOROS_SERVER_HOST", "OUROBOROS_HOST_SERVICE_PORT", "OUROBOROS_UI_DIR",
-            "OUROBOROS_SKILLS_REPO_PATH")})
-    yield settings_path
-    cfg.reset_runtime_mode_baseline_for_tests()
-
-
-def _settings_app(monkeypatch, settings_path):
-    from ouroboros.gateway import settings as settings_mod
-
-    monkeypatch.setattr(settings_mod, "apply_runtime_provider_defaults", lambda s: (s, False, []))
-    monkeypatch.setattr(settings_mod, "_start_supervisor_if_needed_for_request",
-                        lambda *_a, **_k: False)
-    monkeypatch.setattr(settings_mod, "_apply_settings_to_env", lambda *_a, **_k: None)
-    monkeypatch.setattr(settings_mod, "_apply_settings_save_side_effects", lambda *_a, **_k: None)
-    app = Starlette(routes=[
-        Route("/api/settings", endpoint=settings_mod.api_settings_post, methods=["POST"])])
-    app.state.drive_root = settings_path.parent
-    app.state.repo_dir = settings_path.parent
-    return app
+from tests._settings_http import isolated_settings as isolated_settings
+from tests._settings_http import settings_app as _settings_app
 
 
 def _save(monkeypatch, isolated_settings, payload):
@@ -263,13 +231,28 @@ def test_failed_task_start_reload_is_disclosed_loudly(monkeypatch):
     ``except: pass`` — the task then ran on the previous task's env while the
     save UI promised "applies from the next task"."""
     from ouroboros import subagent_runtime
+    from ouroboros.settings_integrity import (
+        PROJECTED_SETTINGS_ENV, SETTINGS_ENV_LOCK, env_digest, set_process_shadows, skill_environ, task_settings_scope,
+    )
+
+    region = "MINIMAX_REGION"
+    monkeypatch.delenv(subagent_runtime.SUBAGENTS_SETTING, raising=False)
+    monkeypatch.setenv(region, "global_en")
+    monkeypatch.setenv(PROJECTED_SETTINGS_ENV, json.dumps({region: env_digest("global_en")}))
+    set_process_shadows({region: "CN_ZH"})
 
     def _boom():
+        with SETTINGS_ENV_LOCK:
+            set_process_shadows({})  # a later projection must not change the paired fallback capture
         raise RuntimeError("settings.json unreadable")
 
     monkeypatch.setattr(subagent_runtime, "apply_task_start_settings", _boom)
     events, emit = _live_log_collector()
-    subagent_runtime.apply_task_start_settings_or_disclose("task-9", emit)
+    previous = subagent_runtime.apply_task_start_settings_or_disclose("task-9", emit)
+    assert previous.settings[region] == previous.environ[region] == "global_en"
+    assert subagent_runtime.SUBAGENTS_SETTING not in previous.settings
+    with task_settings_scope(previous):
+        assert skill_environ()[region] == "CN_ZH"
 
     assert len(events) == 1
     event = events[0]

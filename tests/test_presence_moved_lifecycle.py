@@ -713,7 +713,7 @@ def _model_frames(turn, tid):
     """A turn's first Main call, started and seen going out: the loop sends these only after the turn's re-entry."""
     turn.put({"type": "main_llm_call_state", "task_id": tid, "llm_call_id": "c1", "phase": "started"})
     turn.put({"type": "main_llm_call_state", "task_id": tid, "llm_call_id": "c1", "phase": "observed",
-              "model_activity": {"phase": "awaiting_response"}})
+              "model_activity": {"phase": "awaiting_response"}, "dispatch_evidence": "started"})
 
 
 def _through_a_project_slot(root, task, frames, put=None):

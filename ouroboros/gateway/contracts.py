@@ -887,10 +887,11 @@ class SettingsMeta(SettingsNetworkMeta, SettingsTiming, total=False):  # `_meta`
     available_subagents: AvailableSubagentsSettingsMeta
     policy_state: SettingsPolicyState
     restart_state: SettingsRestartState  # Component application and source uncertainty.
-    connections: list[Dict[str, Any]]  # every API connection as the picker shows it, with its opaque ``revision`` (owner_settings): {kind, name, label, builtin, enabled, configured, source, id, display, revision?}
+    connections: list[Dict[str, Any]]  # API connection projections with opaque dispatch ``revision`` and Settings ``edit_revision`` (owner_settings).
     main_connection_choice: list[str]  # the connections an unauthored Main waits to be chosen among (server_runtime)
     retained_tier: RetainedTier  # only while a retired global tier is kept: what a role's page fills on its route
     role_tiers_saved: Literal[True]  # displayed map is on disk, including {}, without a retired global tier beside it
+    role_options_saved: dict[str, list[str]]  # displayed entries verified against storage; presence advertises scoped saves
     known_spend_gaps: list[str]  # display labels of groups with unknown prices (pricing.spend_coverage), e.g. model roles, Web search or Agents
     partly_counted_spend: list[Dict[str, str]]  # {name, condition}: counted only under a price condition (the same), e.g. off_peak_usd or usd
 
@@ -1066,6 +1067,8 @@ class ProviderTestRequest(TypedDict):
     connection: NotRequired[str]  # a named connection of ``provider_id``; absent = the built-in one
     # The built-in compatible pair under test; absent = the historical resolution (its Clear blanks both addresses).
     api_key_setting: NotRequired[Literal["OPENAI_COMPATIBLE_API_KEY", "OPENAI_API_KEY"]]
+    connection_edit: NotRequired[str]  # the edit revision of the saved connection the draft was drawn from
+    draft_only: NotRequired[bool]  # a named Add draft, never an overlay on a saved connection
 
 
 class ProviderTestResponse(TypedDict):

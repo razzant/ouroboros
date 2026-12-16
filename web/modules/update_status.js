@@ -156,12 +156,28 @@ export function verifiedUpdatePlan(preflight) {
 // The retained attempt's before/after samples as labelled rows of its Last attempt (owner 25.10: A). Only a number
 // is a measurement: a zero says so, never an absent value, and a value the sample did not record leaves its row out
 // (the raw record under the rows keeps its null). Sizes and durations read as the other Dashboard tabs write them
-// (storage_format.js). Peak RSS keeps its word; lifetime CPU time and one interval's share are separate rows; the
-// dispatch time runs from acceptance to the first model call, not to an answer. Each side is one recorded sample:
-// history, never a verdict about the update.
+// (storage_format.js). Peak RSS keeps its word; lifetime CPU time and one interval's share are separate rows. The
+// first model call names each wait it has: from the message's acceptance (a boot wait included) where measured, else
+// why not, and the handler's own; a sample from before that (no owner_wait_sec) holds the handler's alone; never an
+// answer's time. Each side is one recorded sample: history, never a verdict about the update.
 const measured = (value, format) => (typeof value === 'number' ? format(value) : '');
 const overrunWords = (overruns) => (overruns && typeof overruns === 'object' ? Object.entries(overruns)
     .map(([duty, count]) => `${duty.replace(/[-_]/g, ' ')} ×${count}`).join(', ') || 'none' : '');
+
+function firstCallWords(direct) {
+    const task = direct?.task_id ? [`task ${direct.task_id}`] : [];
+    if (direct?.dispatch === 'response_only') return ['Response confirmed, send time unknown', ...task].join(' · ');
+    const seconds = direct?.seconds;
+    const handler = Number.isFinite(seconds) && seconds >= 0 ? durationLabel(seconds) : '';
+    if (!handler) return '';
+    const wait = direct.owner_wait_sec;
+    const owner = !direct.resumed && Number.isFinite(wait) && wait >= seconds ? durationLabel(wait) : '';
+    const from = !('owner_wait_sec' in direct) ? [] : [owner ? `${owner} from acceptance`
+        : direct.resumed ? 'resumed turn, wait from acceptance not measured' : 'wait from acceptance unknown'];
+    return [...from, `handler ${handler}`,
+        ...(direct.dispatch === 'unobserved_call_start' ? ["send not observed, timed to the call's start"] : []),
+        ...(direct.dispatch === 'engine_dispatch_observed' ? ['to observed engine dispatch start'] : []), ...task].join(' · ');
+}
 
 function utcOffset(date) {
     const minutes = -date.getTimezoneOffset();
@@ -172,7 +188,6 @@ function utcOffset(date) {
 
 function sampleRows(sample) {
     if (!sample) return [{ label: 'Sample', value: 'unobserved' }];
-    const direct = sample.direct_message_first_dispatch;
     const when = attemptTime(sample.observed_at);
     const percent = measured(sample.cpu_percent, (value) => `${value.toFixed(1)} %`);
     const interval = measured(sample.cpu_interval_seconds, durationLabel);
@@ -186,8 +201,7 @@ function sampleRows(sample) {
         { label: 'CPU share, sample interval',
             value: percent || interval ? `${percent || 'unobserved'} over ${interval || 'unobserved'}` : '' },
         { label: 'Duty overruns', value: overrunWords(sample.duty_overruns) },
-        { label: 'Direct message to first model call', value: typeof direct?.seconds === 'number'
-            ? `${durationLabel(direct.seconds)} from acceptance${direct.task_id ? ` · task ${direct.task_id}` : ''}` : '' },
+        { label: 'Direct message to first model call', value: firstCallWords(sample.direct_message_first_dispatch) },
     ].filter((row) => row.value);
 }
 

@@ -9,10 +9,11 @@ import { SAFETY_MODEL_KEYS } from '../modules/consciousness_api.js';
 import { applyMcpSettings, collectMcpSettings, refreshStatus } from '../modules/mcp_settings.js';
 import { MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, fallbackBody, fallbackEntries, roleBody, routeWords,
     writeModelKeys } from '../modules/model_roles.js';
+import { FALLBACK_KEYS, fallbackEntryOnly, fallbackState } from '../modules/model_role_values.js';
 import { GENERIC_HARNESS_MARK, HARNESS_MARKS } from '../modules/harness_presentation.js';
 import { modelCatalog } from '../modules/model_catalog_store.js';
 import { MODEL_PROCESSING_PREFERENCES_KEY } from '../modules/route_editor_primitives.js';
-import { forgetSettingRows, outcomeLine, readSettings } from '../modules/settings_controls.js';
+import { STALE_DISCARD, forgetSettingRows, outcomeLine, readSettings, settingsReadSnapshot, settingsSnapshot } from '../modules/settings_controls.js';
 import { launchGpuLayers, launchPort } from '../modules/settings_local_model.js';
 import { localModelDiagnostic, localModelRefusal, localModelStatusWords } from '../modules/local_model_status.js';
 import { applyPayload, EXCLUDE_SELECTOR, flushMisses, pendingMisses } from '../modules/i18n.js';
@@ -48,14 +49,16 @@ const EFFECT_OF = (key) => (key.startsWith('LOCAL_MODEL_') ? 'local_model' : key
 
 /** The settings server: one document, a token per key that moves with every write, both write endpoints logged. */
 function fakeServer(routes, values = {}) {
-    const server = { posts: [], checker: [], reads: 0, version: 0, answers: [], values: structuredClone({ ...VALUES, ...values }) };
+    const server = { posts: [], checker: [], wire: [], reads: 0, version: 0, answers: [], values: structuredClone({ ...VALUES, ...values }) };
+    const maps = [MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, MODEL_PROCESSING_PREFERENCES_KEY];
     const token = (key) => `${key}@${server.tokens[key] || 0}`;
     server.tokens = {};
     server.document = () => ({ ...structuredClone(server.values), _meta: {
         effects: Object.fromEntries([...Object.keys(server.values), LOCAL_ONLY].map((key) => [key, EFFECT_OF(key)])),
         tokens: Object.fromEntries(Object.keys(server.values).map((key) => [key, token(key)])),
+        role_options_saved: Object.fromEntries(maps.map(key => [key, Object.keys(server.values[key] || {})])),
         setup_contract: { scopedModelCatalogs: true, modelSlots: contract.modelSlots } } });
-    const write = (settings, precondition = {}) => {
+    const write = (settings, precondition = {}, role) => {
         // A connection's revision is compared with that connection as it is now (owner_settings.connection_revision).
         const stale = Object.entries(precondition || {}).find(([key, held]) => key !== 'ultrafast' && held !== (key === 'connection' ? server.revision : token(key)));
         if (stale) return response({ saved: false, code: 'settings_changed_elsewhere', error: `${stale[0]} changed` }, 409);
@@ -64,22 +67,24 @@ function fakeServer(routes, values = {}) {
             server.tokens[key] = (server.tokens[key] || 0) + 1;
             const structure = typeof value === 'object' && value !== null;
             changes[key] = structure ? { withheld: 'structure', token: token(key) } : { old: server.values[key], new: value, token: token(key) };
-            server.values[key] = structuredClone(value);
+            server.values[key] = structuredClone(role && maps.includes(key) ? { ...server.values[key], ...value } : value);
         }
         return response({ ok: true, status: 'saved', changes });
     };
     routes.set('/api/settings', async (_url, init = {}) => {
         if (init.method !== 'POST') { server.reads += 1; return response(server.document()); }
-        const { if_unchanged: precondition, ...settings } = JSON.parse(init.body);
+        const body = JSON.parse(init.body);
+        server.wire.push(body);
+        const { if_unchanged: precondition, role_options: role, ...settings } = body;
         server.posts.push({ settings, precondition });
         const answer = server.answers.shift();
-        return answer ? answer(settings) : write(settings, precondition);
+        return answer ? answer(settings) : write(settings, precondition, role);
     });
     routes.set('/api/owner/safety-model', async (_url, init = {}) => {
         const body = JSON.parse(init.body);
-        server.checker.push({ settings: body.settings, precondition: body.if_unchanged,
-            ...(body.project_retained_main_tier ? { projectRetainedMainTier: true } : {}) });
-        return write(body.settings, body.if_unchanged);
+        server.wire.push(body);
+        server.checker.push({ settings: body.settings, precondition: body.if_unchanged });
+        return write(body.settings, body.if_unchanged, body.role_options);
     });
     routes.set('/api/mcp/status', async () => response({ sdk_available: true, enabled: server.values.MCP_ENABLED, weights: { map_tokens: 420, schema_tokens_from_task_start: 0 },
         servers: [{ id: 'slack', tool_count: 3, listed_at: new Date().toISOString(), schema_tokens: 9200, map_tokens: 210, tools: [], sign_in: { state: 'not_signed_in', reason: 'expired' } },
@@ -892,36 +897,47 @@ test('a form kept for a server removed elsewhere stays reachable from the list a
     }
 });
 
-// Which endpoint each key went to: the guard of the checker's transaction.
+// Which endpoint each key went to. Expected routes below are the contract, not the production routing predicate.
 const routed = (server) => ({ checker: server.checker.flatMap((post) => Object.keys(post.settings)).sort(),
     generic: server.posts.flatMap((post) => Object.keys(post.settings)).sort() });
-const misrouted = ({ checker, generic }) => [...generic.filter((key) => SAFETY_MODEL_KEYS.includes(key)).map((key) => `${key} reached the generic save`),
-    ...checker.filter((key) => !SAFETY_MODEL_KEYS.includes(key)).map((key) => `${key} reached the checker`)];
 const slotOf = (name) => contract.modelSlots.find((slot) => slot.slot === name);
 const entryOf = (slot, changes = {}) => ({ slot: slotOf(slot), value: `openai::new-${slot}`, account: 'acct-new', context: 32000, processing: 'fast', local: true, ...changes });
 
-test('a role\'s Save sends every checker key through the checker and every other key through the generic save', async (t) => {
-    for (const slot of ['main', 'light', 'safety', 'vision', 'consciousness', 'fallback']) {
+test('a role\'s Save sends one guarded request through its owner or generic writer', async (t) => {
+    const options = [MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, MODEL_PROCESSING_PREFERENCES_KEY];
+    const expected = {
+        main: [[...options, 'OUROBOROS_MODEL', 'USE_LOCAL_MAIN'], []],
+        light: [[...options, 'OUROBOROS_MODEL_LIGHT', 'USE_LOCAL_LIGHT'], []],
+        safety: [[...options, 'OUROBOROS_MODEL_SAFETY'], []],
+        vision: [[...options, 'OUROBOROS_MODEL_VISION'], []],
+        consciousness: [[...options, 'OUROBOROS_MODEL_CONSCIOUSNESS', 'USE_LOCAL_CONSCIOUSNESS'], []],
+        fallback: [[], [...options, 'OUROBOROS_MODEL_FALLBACKS', 'USE_LOCAL_FALLBACK']],
+    };
+    for (const [slot, [checker, generic]] of Object.entries(expected)) {
         forgetSettingRows();
         const env = setup(t);
         const server = fakeServer(env.routes);
         const fresh = await readSettings();
-        const body = roleBody(fresh, entryOf(slot), 0, 'anthropic::claude-a,moonshotai/kimi,openai::gpt-b');
+        const body = roleBody(fresh, entryOf(slot), 0, fallbackState(fresh));
+        const before = structuredClone(fresh);
         const outcome = await writeModelKeys(`models:${slot}`, body, fresh);
         assert.equal(outcome.state, 'saved', slot);
-        const sent = routed(server);
-        assert.deepEqual(misrouted(sent), [], slot);
-        assert.deepEqual([...sent.checker, ...sent.generic].sort(), Object.keys(body).sort(), `${slot}: every changed key was written once`);
-        assert.deepEqual(sent.checker, Object.keys(body).filter((key) => SAFETY_MODEL_KEYS.includes(key)).sort(), slot);
-        // Each write carries the tokens of the read it changed, and the checker goes first.
-        for (const post of [...server.checker, ...server.posts]) assert.deepEqual(Object.keys(post.precondition).sort(), Object.keys(post.settings).sort(), slot);
+        assert.deepEqual(routed(server), { checker: [...checker].sort(), generic: [...generic].sort() }, slot);
+        assert.deepEqual([server.checker.length, server.posts.length], [Number(Boolean(checker.length)), Number(Boolean(generic.length))], slot);
+        for (const { settings, precondition } of [...server.checker, ...server.posts]) {
+            assert.deepEqual(precondition, Object.fromEntries(Object.keys(settings).map(key => [key, before._meta.tokens[key]])), slot);
+        }
     }
     // Every key of the checker has a role that writes it here (the roster is the Agents page's).
     const written = ['main', 'light', 'safety'].flatMap((slot) => Object.keys(roleBody(VALUES, entryOf(slot))));
     assert.deepEqual(SAFETY_MODEL_KEYS.filter((key) => !written.includes(key)), ['OUROBOROS_SUBAGENTS']);
-    // The guard fires on a checker key in the generic save, and on a plain key in the checker's.
-    assert.deepEqual(misrouted({ checker: ['OUROBOROS_MODEL_VISION'], generic: ['OUROBOROS_MODEL', 'OUROBOROS_MODEL_VISION'] }),
-        ['OUROBOROS_MODEL reached the generic save', 'OUROBOROS_MODEL_VISION reached the checker']);
+    // A map whose change reaches another role's entry is the checker's, whatever its fallbacks' entry does.
+    const read = { [MODEL_CONTEXT_KEY]: { light: 64000, fallback: [0, 128000] } };
+    assert.deepEqual([{ light: 64000, fallback: [128000, 0] }, { light: 0, fallback: [128000, 0] }, { light: 64000 }]
+        .map((map) => fallbackEntryOnly(MODEL_CONTEXT_KEY, map, read[MODEL_CONTEXT_KEY])), [true, false, true]);
+    assert.equal(fallbackEntryOnly(MODEL_CONTEXT_KEY, { light: 64000, main: 32000, fallback: [1] }, { main: 32000, light: 64000 }), true,
+        'map member order cannot send a fallback-only change to the checker');
+    assert.equal(fallbackEntryOnly('OUROBOROS_MODEL', 'openai::a', 'openai::b'), false, 'never a role\'s own key');
     // The rows of those keys name their writer; the Save in the page is this function.
     for (const row of [...ROWS, ...HAND_WRITTEN].filter((each) => each.keys.some((key) => SAFETY_MODEL_KEYS.includes(key)))) {
         assert.ok(row.keys.every((key) => SAFETY_MODEL_KEYS.includes(key)), `${row.id}: checker keys stand in rows of their own`);
@@ -929,7 +945,7 @@ test('a role\'s Save sends every checker key through the checker and every other
     }
     const source = readFileSync(new URL('../modules/model_roles.js', import.meta.url), 'utf8');
     assert.doesNotMatch(source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, ''), /saveSettings\(|saveCheckerSettings\(|\/api\/owner\//);
-    assert.match(source, /writeModelKeys\(`models:\$\{slot\}`, body, fresh/);
+    assert.match(source, /writeModelKeys\(path, body, fresh/, 'the queue belongs to the mounted editor path');
 });
 
 test('a role\'s page reads the catalogue when it opens and when it is shown again; opening and its own "shown" are one read', async (t) => {
@@ -988,6 +1004,89 @@ test('one entry of a per-role map changes and every other role\'s entry stays as
     assert.deepEqual(server.values[MODEL_ACCOUNTS_KEY], VALUES[MODEL_ACCOUNTS_KEY]);
 });
 
+test('Models refuses a Vision window edited for another source, but protects a same-source update at write time', async (t) => {
+    const role = 'OUROBOROS_MODEL_VISION';
+    const page = await mainPage(t, { [role]: 'openai::gpt-old' }, { path: 'models/role/vision' });
+    const windowOf = () => page.container.querySelector('[data-model-role-context]');
+    await typeWindow(page, '65000');
+    page.elsewhere(role, 'anthropic::claude-other');
+    await page.save();
+    assert.deepEqual([page.server.posts.length, page.server.checker.length], [0, 0]);
+    assert.match(page.result(), /another source.*Discard changes/);
+    assert.equal(windowOf().value, '65000');
+    assert.equal(page.container.querySelector('[data-editor-discard]').hasAttribute('hidden'), false);
+
+    await page.press(page.container.querySelector('[data-editor-discard]'));
+    await typeWindow(page, '96000');
+    page.elsewhere(role, 'anthropic::claude-new');
+    await page.save();
+    const written = [...page.server.posts, ...page.server.checker].at(-1);
+    assert.deepEqual(Object.keys(written.settings), [MODEL_CONTEXT_KEY]);
+    assert.deepEqual(page.server.wire.at(-1).settings, { [MODEL_CONTEXT_KEY]: { vision: 96000 } });
+    assert.equal(page.server.wire.at(-1).role_options, 'vision');
+    assert.equal(page.server.values[MODEL_CONTEXT_KEY].light, 64000);
+    assert.equal(written.precondition[role], `${role}@2`);
+    assert.equal(page.server.values[role], 'anthropic::claude-new');
+    assert.equal(page.server.values[MODEL_CONTEXT_KEY].vision, 96000);
+});
+
+test('a scoped Vision option refuses on an older Settings server instead of replacing the whole map', async (t) => {
+    const page = await mainPage(t, { [MODEL_CONTEXT_KEY]: { main: 32000 } },
+        { path: 'models/role/vision', meta: { role_options_saved: undefined } });
+    await typeWindow(page, '64000');
+    await page.save();
+    assert.deepEqual(page.server.wire, []);
+    assert.deepEqual(page.server.values[MODEL_CONTEXT_KEY], { main: 32000 });
+    assert.equal(page.handle.unsaved(), true);
+});
+
+test('a refreshed inherited Vision draft keeps its window on the source the owner edited', async (t) => {
+    const main = 'OUROBOROS_MODEL', path = 'models/role/vision';
+    const page = await mainPage(t, { [main]: 'openai::gpt-original' }, { path });
+    const field = page.container.querySelector('[data-model-role-context]');
+    await typeWindow(page, '65000');
+    const shown = async () => {
+        page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path } });
+        await settle();
+    };
+    page.elsewhere(main, 'anthropic::claude-other');
+    await shown();  // leave and return: the GET has finished before the owner presses Save
+    assert.equal(settingsSnapshot()[main], 'anthropic::claude-other');
+    await page.save();
+    assert.deepEqual([page.server.posts, page.server.checker], [[], []]);
+    assert.match(page.result(), /another source.*Discard changes/);
+    assert.strictEqual(page.container.querySelector('[data-model-role-context]'), field);
+    assert.equal(field.value, '65000');
+
+    await page.press(page.container.querySelector('[data-editor-discard]'));
+    assert.equal(page.handle.unsaved(), false);
+    await typeWindow(page, '96000');
+    page.elsewhere(main, 'anthropic::claude-new');
+    await shown();
+    await page.save();
+    const [write] = page.server.checker;
+    assert.deepEqual(Object.keys(write.settings), [MODEL_CONTEXT_KEY]);
+    assert.equal(write.precondition[main], `${main}@2`);
+    assert.equal(page.server.values[main], 'anthropic::claude-new');
+    assert.equal(page.server.values[MODEL_CONTEXT_KEY].vision, 96000);
+});
+
+test('an explicit Vision route pick after refresh lets the owner choose a window for the new source', async (t) => {
+    const main = 'OUROBOROS_MODEL', role = 'OUROBOROS_MODEL_VISION', path = 'models/role/vision';
+    const page = await mainPage(t, { [main]: 'openai::gpt-original', [MODEL_ACCOUNTS_KEY]: {} }, { path });
+    await typeWindow(page, '65000');
+    page.elsewhere(main, 'anthropic::claude-other');
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path } });
+    await settle();
+    await page.type('anthropic::claude-vision');
+    assert.equal(page.container.querySelector('[data-model-role-context]').value, '', 'the OpenAI draft did not follow the pick');
+    await typeWindow(page, '96000');
+    await page.save();
+    assert.equal(page.server.values[role], 'anthropic::claude-vision');
+    assert.equal(page.server.values[MODEL_CONTEXT_KEY].vision, 96000);
+    assert.equal(page.handle.unsaved(), false);
+});
+
 test('Web search saves only what the owner changed: the source or the model chosen elsewhere meanwhile stays', async (t) => {
     const page = await open(t, 'models/role/websearch');
     const [source, model] = ['#s-websearch-source', '#s-websearch-model'].map((selector) => page.container.querySelector(selector));
@@ -999,6 +1098,7 @@ test('Web search saves only what the owner changed: the source or the model chos
     elsewhere('OUROBOROS_WEBSEARCH_BACKEND', 'openrouter');
     await save();
     assert.deepEqual(page.server.posts.map((post) => post.settings), [{ OUROBOROS_WEBSEARCH_MODEL: 'gpt-search' }]);
+    assert.equal(page.server.posts[0].precondition.OUROBOROS_WEBSEARCH_BACKEND, 'OUROBOROS_WEBSEARCH_BACKEND@1');
     assert.deepEqual([page.server.values.OUROBOROS_WEBSEARCH_BACKEND, source.value], ['openrouter', 'openrouter']);
     // The source chosen; the model moves elsewhere: only the source is written, and the other model stays.
     source.value = 'ddgs';
@@ -1006,11 +1106,157 @@ test('Web search saves only what the owner changed: the source or the model chos
     elsewhere('OUROBOROS_WEBSEARCH_MODEL', 'gpt-other');
     await save();
     assert.deepEqual(page.server.posts.at(-1).settings, { OUROBOROS_WEBSEARCH_BACKEND: 'ddgs' });
+    assert.equal(page.server.posts.at(-1).precondition.OUROBOROS_WEBSEARCH_MODEL, 'OUROBOROS_WEBSEARCH_MODEL@2');
     assert.deepEqual([page.server.values.OUROBOROS_WEBSEARCH_MODEL, model.value], ['gpt-other', 'gpt-other']);
     // Nothing changed since the read: nothing is sent.
     await save();
     assert.equal(page.server.posts.length, 2);
     assert.equal(page.container.querySelector('[data-editor-result]').textContent, 'Nothing to save.');
+});
+
+test('Web search retains a routed draft that no longer fits the source saved elsewhere, including after the Save read', async (t) => {
+    const backend = 'OUROBOROS_WEBSEARCH_BACKEND', selected = 'OUROBOROS_WEBSEARCH_MODEL';
+    const page = await open(t, 'models/role/websearch', { values: { [backend]: 'anthropic' } });
+    const [source, model, save, discard, result] = ['#s-websearch-source', '#s-websearch-model', '[data-editor-save]',
+        '[data-editor-discard]', '[data-editor-result]'].map(selector => page.container.querySelector(selector));
+    const type = async () => { model.value = 'claude-new'; await model.fire('input', { target: model }); };
+    const move = value => { page.server.values[backend] = value; page.server.tokens[backend] = (page.server.tokens[backend] || 0) + 1; };
+    const kept = () => {
+        assert.deepEqual([source.value, model.value, page.handle.unsaved(), discard.hidden], ['anthropic', 'claude-new', true, false]);
+        assert.match(result.textContent, /Not saved.*another device/);
+        assert.equal(page.server.values[selected], '');
+    };
+    await type();
+    move('openai');
+    await page.press(save);
+    kept();
+    assert.deepEqual(page.server.posts, [], 'refused before sending the incompatible combined fields');
+    move('anthropic');
+    await page.press(discard);
+    await type();
+    const settings = page.routes.get('/api/settings');
+    page.routes.set('/api/settings', (url, init = {}) => {
+        if (init.method === 'POST') move('openai');  // follows the fresh GET, precedes the locked write
+        return settings(url, init);
+    });
+    await page.press(save);
+    kept();
+    assert.deepEqual(page.server.posts, [{ settings: { [selected]: 'anthropic::claude-new' },
+        precondition: { [selected]: `${selected}@0`, [backend]: `${backend}@2` } }]);
+    assert.equal(page.server.values[backend], 'openai');
+    page.routes.set('/api/settings', settings);
+    move('auto');
+    await page.press(save);
+    assert.deepEqual([page.server.values[backend], page.server.values[selected], page.handle.unsaved()],
+        ['auto', 'anthropic::claude-new', false], 'Auto can use the explicitly routed model; only Model lands');
+});
+
+test('Web search retains a new Source if the model saved elsewhere needs a different source', async (t) => {
+    const backend = 'OUROBOROS_WEBSEARCH_BACKEND', selected = 'OUROBOROS_WEBSEARCH_MODEL';
+    const page = await open(t, 'models/role/websearch');
+    const source = page.container.querySelector('#s-websearch-source');
+    source.value = 'openai';
+    await source.fire('change', { target: source });
+    page.server.values[selected] = 'openrouter@studio::vendor/search';
+    page.server.tokens[selected] = 1;
+    await page.press(page.container.querySelector('[data-editor-save]'));
+    assert.deepEqual(page.server.posts, []);
+    assert.deepEqual([source.value, page.server.values[backend], page.server.values[selected], page.handle.unsaved()],
+        ['openai', 'auto', 'openrouter@studio::vendor/search', true]);
+    assert.match(page.container.querySelector('[data-editor-result]').textContent, /Not saved.*another device/);
+});
+
+test('Web search does not turn the built-in DeepSeek Key choice into a model clear for Auto', async (t) => {
+    const backend = 'OUROBOROS_WEBSEARCH_BACKEND', selected = 'OUROBOROS_WEBSEARCH_MODEL';
+    const page = await open(t, 'models/role/websearch', { values: { [backend]: 'deepseek', [selected]: 'deepseek@team::',
+        DEEPSEEK_API_KEY: 'test-key' } });
+    const key = page.container.querySelector('#s-websearch-key');
+    key.value = 'api:deepseek';
+    await key.fire('change', { target: key });
+    page.server.values[backend] = 'auto';
+    page.server.tokens[backend] = 1;
+    await page.press(page.container.querySelector('[data-editor-save]'));
+    assert.deepEqual(page.server.posts, []);
+    assert.deepEqual([key.value, page.server.values[selected], page.handle.unsaved()], ['api:deepseek', 'deepseek@team::', true]);
+    assert.match(page.container.querySelector('[data-editor-result]').textContent, /Not saved.*another device/);
+});
+
+test('Web search keeps typing done while its Save is out, said unsaved, over what landed; a draft another device\'s change refused stays, said so, until Discard (#3345)', async (t) => {
+    const page = await open(t, 'models/role/websearch');
+    const model = page.container.querySelector('#s-websearch-model');
+    const result = () => page.container.querySelector('[data-editor-result]').textContent;
+    const save = async () => page.press(page.container.querySelector('[data-editor-save]'));
+    const type = async (text) => { model.value = text; await model.fire('input', { target: model }); await settle(); };
+    // Pressed with its fresh read held, then typed over: the Save sends the choice as pressed.
+    const during = async (text) => { const held = holdRead(page); const pressing = save(); await settle(); await type(text); held.resolve(); await pressing; };
+    await type('gpt-search');
+    await during('gpt-search-2');
+    assert.deepEqual(page.server.posts.map((post) => post.settings), [{ OUROBOROS_WEBSEARCH_MODEL: 'gpt-search' }], 'the choice as pressed');
+    assert.equal(model.value, 'gpt-search-2', 'the typing since stays');
+    assert.match(result(), /\. Changes made since are not saved yet\.$/);
+    assert.equal(page.container.querySelector('[data-editor-discard]').hidden, false);
+    await save();
+    assert.deepEqual(page.server.posts.at(-1).settings, { OUROBOROS_WEBSEARCH_MODEL: 'gpt-search-2' });
+    assert.equal(page.handle.unsaved(), false);
+    const theirs = () => {  // another device saves first
+        page.server.values.OUROBOROS_WEBSEARCH_MODEL = 'gpt-theirs';
+        page.server.tokens.OUROBOROS_WEBSEARCH_MODEL += 1;
+        return response({ saved: false, code: 'settings_changed_elsewhere', error: 'OUROBOROS_WEBSEARCH_MODEL changed' }, 409);
+    };
+    await type('gpt-mine');
+    page.server.answers.push(theirs);
+    await during('gpt-mine-2');
+    assert.deepEqual([model.value, page.handle.unsaved(), result()], ['gpt-mine-2', true,
+        'Not saved. It changed on another device. Discard changes to see it.'], 'the typing stays, never called the current value');
+    // Retrying without edits or Discard still uses the original token, so the server refuses the write again.
+    // The draft and conflict warning stay visible.
+    await save();
+    assert.deepEqual(page.server.posts.at(-1), { settings: { OUROBOROS_WEBSEARCH_MODEL: 'gpt-mine-2' },
+        precondition: { OUROBOROS_WEBSEARCH_MODEL: 'OUROBOROS_WEBSEARCH_MODEL@2',
+            OUROBOROS_WEBSEARCH_BACKEND: 'OUROBOROS_WEBSEARCH_BACKEND@0' } }, 'on the edited model token as read before the refusal');
+    assert.equal(page.server.values.OUROBOROS_WEBSEARCH_MODEL, 'gpt-theirs', 'nothing written over it');
+    assert.deepEqual([model.value, page.handle.unsaved(), result()], ['gpt-mine-2', true,
+        'Not saved. It changed on another device. Discard changes to see it.'], 'the refused draft stays, said so');
+    await page.press(page.container.querySelector('[data-editor-discard]'));
+    assert.deepEqual([model.value, page.handle.unsaved(), result()], ['gpt-theirs', false, ''], 'Discard shows what is stored');
+});
+
+test('Web search holds Save and Discard until its Save answers: pressed as read it writes nothing over a change a read shows meanwhile; out with its write it sends nothing behind it and reads nothing over the typing (#3345)', async (t) => {
+    const page = await open(t, 'models/role/websearch');
+    const [model, save, discard] = ['#s-websearch-model', '[data-editor-save]', '[data-editor-discard]'].map((selector) => page.container.querySelector(selector));
+    const result = () => page.container.querySelector('[data-editor-result]').textContent;
+    const held = () => [save.disabled, save.getAttribute('aria-busy'), discard.disabled, discard.getAttribute('aria-busy')];
+    const shown = async () => { page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models/role/websearch' } }); await settle(); };
+    const type = async (text) => { model.value = text; await model.fire('input', { target: model }); await settle(); };
+    // Pressed untouched, its fresh read held: another device saves a model, and the page shown again reads it.
+    const read = holdNext(page);
+    let pressing = page.press(save);
+    await settle();
+    page.server.values.OUROBOROS_WEBSEARCH_MODEL = 'gpt-theirs';
+    page.server.tokens.OUROBOROS_WEBSEARCH_MODEL = (page.server.tokens.OUROBOROS_WEBSEARCH_MODEL || 0) + 1;
+    await shown();
+    assert.deepEqual([model.value, ...held()], ['gpt-theirs', true, 'true', true, 'true'], 'the untouched form shows that change; the Save is still out');
+    read.resolve();
+    await pressing;
+    assert.deepEqual([page.server.posts, page.server.values.OUROBOROS_WEBSEARCH_MODEL, result()], [[], 'gpt-theirs', 'Nothing to save.'], 'nothing is written over it');
+    // Typed and pressed, its write held: a read meanwhile unlocks neither, and a second Save or a Discard waits for it.
+    await type('gpt-1');
+    const write = holdNext(page, 'POST');
+    pressing = page.press(save);
+    await settle();
+    await shown();
+    await type('gpt-2');
+    await page.container.fire('click', { target: save });
+    await page.container.fire('click', { target: discard });
+    await settle();
+    assert.deepEqual([model.value, ...held()], ['gpt-2', true, 'true', true, 'true']);
+    write.resolve();
+    await pressing;
+    assert.deepEqual(page.server.posts.map((post) => post.settings), [{ OUROBOROS_WEBSEARCH_MODEL: 'gpt-1' }], 'one write: the choice as pressed');
+    assert.match(result(), /\. Changes made since are not saved yet\.$/);
+    assert.deepEqual([model.value, discard.hidden, save.disabled, save.hasAttribute('aria-busy'), discard.disabled], ['gpt-2', false, false, false, false]);
+    await page.press(save);
+    assert.deepEqual([page.server.posts.at(-1).settings, page.handle.unsaved()], [{ OUROBOROS_WEBSEARCH_MODEL: 'gpt-2' }, false]);
 });
 
 test('Web search adopts a read, a return snapshot and a fallback through the same form and Key painter before unlocking', async (t) => {
@@ -1196,10 +1442,14 @@ test('the fallbacks keep their per-role entries through an order change, a remov
     assert.deepEqual(moved[MODEL_CONTEXT_KEY], { light: 64000, fallback: [128000, 0, 0] }, 'a window moves with its fallback');
     assert.ok(!Object.hasOwn(moved, MODEL_ACCOUNTS_KEY), 'a map without a fallback entry is left alone');
     assert.deepEqual(fallbackBody(VALUES, [list[0], list[2]])[MODEL_CONTEXT_KEY].fallback, [0, 0]);
-    const shown = list.map((entry) => entry.value).join(',');
+    const shown = fallbackState(VALUES);
     const second = roleBody(VALUES, entryOf('fallback', { value: 'openai::gpt-c', account: '', context: 0, processing: '', local: false }), 1, shown);
     assert.equal(second.OUROBOROS_MODEL_FALLBACKS, 'anthropic::claude-a, openai::gpt-c, openai::gpt-b');
-    assert.equal(roleBody(VALUES, entryOf('fallback'), 1, 'another,order'), null, 'a form read from another order writes nothing');
+    assert.equal(roleBody(VALUES, entryOf('fallback'), 1, fallbackState({ ...VALUES, OUROBOROS_MODEL_FALLBACKS: 'moonshotai/kimi, anthropic::claude-a, openai::gpt-b' })),
+        null, 'a form read from another order writes nothing');
+    // Nor one read before an entry's window moved or the lane changed: the names alone stand, the fallbacks do not (#3345).
+    assert.equal(roleBody({ ...VALUES, [MODEL_CONTEXT_KEY]: { light: 64000, fallback: [0, 0, 128000] } }, entryOf('fallback'), 1, shown), null);
+    assert.equal(roleBody({ ...VALUES, USE_LOCAL_FALLBACK: true }, entryOf('fallback'), 1, shown), null);
     assert.equal(roleBody(VALUES, entryOf('fallback', { value: 'x/new' }), 3, shown).OUROBOROS_MODEL_FALLBACKS.split(', ').length, 4, 'one past the end is a new fallback');
 });
 
@@ -1493,10 +1743,15 @@ test('a role whose key cannot send says so on the Models list, and Main waiting 
     assert.equal(inside(card, '.models-main-meta').textContent, 'Choose the key it uses: OpenAI · work or OpenAI · home.');
 });
 
-test('the fallbacks\' order and removal are written on the list: the order through the generic save, their windows through the checker; Remove asks first', async (t) => {
+test('the fallbacks\' order and windows are written together once; Remove asks before taking the entry and its window out', async (t) => {
     const page = await open(t, 'models');
     await page.press(inside(head(page.container, 'fallback/2'), '[data-fallback-move]'));
-    assert.deepEqual(routed(page.server), { checker: [MODEL_CONTEXT_KEY], generic: ['OUROBOROS_MODEL_FALLBACKS'] });
+    assert.deepEqual(page.server.checker, []);
+    assert.deepEqual(page.server.posts.map(post => post.settings), [{
+        OUROBOROS_MODEL_FALLBACKS: 'moonshotai/kimi, anthropic::claude-a, openai::gpt-b',
+        [MODEL_CONTEXT_KEY]: { fallback: [128000, 0, 0] },
+    }]);
+    assert.equal(page.server.wire[0].role_options, 'fallback');
     assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, 'moonshotai/kimi, anthropic::claude-a, openai::gpt-b');
     assert.deepEqual(page.server.values[MODEL_CONTEXT_KEY].fallback, [128000, 0, 0]);
     assert.match(page.container.querySelector('[data-entry-result]').textContent, /^Order saved/);
@@ -1504,7 +1759,11 @@ test('the fallbacks\' order and removal are written on the list: the order throu
     await page.press(inside(head(page.container, 'fallback/3'), '[data-fallback-remove]'));
     assert.equal(page.asked.length, 1);
     assert.match(page.asked[0].title, /Remove fallback 3, gpt-b\?/);
+    assert.deepEqual([page.server.checker.length, page.server.posts.length], [0, 2]);
+    // gpt-b had no window of its own: a blank past the last fallback is none, so its removal writes the order alone.
+    assert.deepEqual(page.server.posts[1].settings, { OUROBOROS_MODEL_FALLBACKS: 'moonshotai/kimi, anthropic::claude-a' });
     assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, 'moonshotai/kimi, anthropic::claude-a');
+    assert.deepEqual(page.server.values[MODEL_CONTEXT_KEY], { light: 64000, fallback: [128000, 0, 0] }, 'the stored map stays as read');
     assert.match(page.container.querySelector('[data-entry-result]').textContent, /^Removed/);
 });
 
@@ -1534,6 +1793,87 @@ test('a lone fallback keeps its chevron and Remove; the order arrows come with a
     await page.press(remove('fallback/1'));
     assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, '');
     assert.equal(page.document.activeElement, page.container.querySelector('[data-fallback-add]'));
+});
+
+// #3345: the list's rows outlive its reads (kept_rows.js), and a press acts on the list it was made on.
+test('a read that changes Main keeps the Models list\'s Main row and the caret on it; only its words change', async (t) => {
+    const page = await open(t, 'models');
+    const row = page.container.querySelector('.models-main-row');
+    row.focus();
+    page.server.values.OUROBOROS_MODEL = 'claudexor::codex=gpt-next';
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+    await settle();
+    assert.equal(page.container.querySelector('.models-main-row'), row);
+    assert.equal(page.document.activeElement, row);
+    assert.match(row.textContent, /gpt-next/);
+});
+
+test('a read that reorders the fallbacks gives the caret back to the control it held, in that entry\'s head', async (t) => {
+    const page = await open(t, 'models');
+    const kimi = head(page.container, 'fallback/2');
+    inside(kimi, '[data-fallback-move="1"]').focus();
+    // Another device moves kimi, with its own window, to the top: its Move down is drawn anew with its new number.
+    Object.assign(page.server.values, { OUROBOROS_MODEL_FALLBACKS: 'moonshotai/kimi, anthropic::claude-a, openai::gpt-b', [MODEL_CONTEXT_KEY]: { light: 64000, fallback: [128000, 0, 0] } });
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+    await settle();
+    assert.equal(head(page.container, 'fallback/1'), kimi, 'the head went with its entry');
+    assert.equal(page.document.activeElement, inside(kimi, '[data-fallback-move="1"]'));
+    assert.equal(page.document.activeElement.getAttribute('aria-label'), 'Move fallback 1 down');
+});
+
+test('a pointer press whose Move a read drew anew opens nothing where its click lands, on the head around it', async (t) => {
+    const page = await open(t, 'models');
+    const kimi = head(page.container, 'fallback/2'), move = inside(kimi, '[data-fallback-move="1"]');
+    await page.container.fire('pointerdown', { target: move });
+    Object.assign(page.server.values, { OUROBOROS_MODEL_FALLBACKS: 'moonshotai/kimi, anthropic::claude-a, openai::gpt-b', [MODEL_CONTEXT_KEY]: { light: 64000, fallback: [128000, 0, 0] } });
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+    await settle();
+    assert.ok(!page.container.contains(move), 'the Move pressed was drawn anew');
+    await page.container.fire('click', { target: kimi, detail: 1 });  // the release: the browser's click lands on the head
+    await settle();
+    assert.deepEqual([page.opened, page.server.posts.length, page.server.checker.length], [[], 0, 0], 'neither opened nor moved');
+    await page.container.fire('pointerdown', { target: kimi });
+    await page.container.fire('click', { target: kimi, detail: 1 });
+    await settle();
+    assert.deepEqual(page.opened, ['models/role/fallback/1'], 'a press begun on the head opens it');
+});
+
+test('a fallback is pressed on the list as shown: twins swapped, or the lane changed, elsewhere refuse it, and a fresh press acts', async (t) => {
+    const key = 'OUROBOROS_MODEL_FALLBACKS';
+    const page = await open(t, 'models', { values: { [key]: 'openai::gpt-b, moonshotai/kimi, openai::gpt-b', [MODEL_CONTEXT_KEY]: { fallback: [0, 0, 128000] } } });
+    const heads = () => page.container.querySelectorAll('[data-entry-id]').filter((node) => node.dataset.entryId.startsWith('fallback/'));
+    const elsewhere = (name, value) => { page.server.values[name] = value; page.server.tokens[name] = (page.server.tokens[name] || 0) + 1; };
+    const before = heads();
+    const remove = inside(before[2], '[data-fallback-remove]');  // the twin with the wide window
+    const answer = deferred();
+    page.ctx.ask = async (question) => { page.asked.push(question); await answer.promise; return true; };
+    remove.focus();
+    const pressing = page.press(remove);
+    await settle();
+    assert.match(page.asked[0]?.title, /Remove fallback 3, gpt-b\?/);
+    // While Remove asks, another device swaps the twins' windows: each head goes with its entry, the pressed one stays.
+    elsewhere(MODEL_CONTEXT_KEY, { fallback: [128000, 0, 0] });
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+    await settle();
+    assert.ok([2, 1, 0].every((from, at) => heads()[at] === before[from]), 'each head goes with its entry');
+    assert.ok(page.container.contains(remove));
+    answer.resolve();
+    await pressing;
+    assert.deepEqual([page.server.posts.length, page.server.checker.length], [0, 0], 'the list it was pressed on is gone: nothing is sent');
+    assert.match(page.container.querySelector('[data-entry-result]').textContent, /Changed on another device/);
+    assert.equal(page.document.activeElement, remove, 'the caret is back on the Remove that was pressed');
+    await page.press(remove);  // a fresh press: that twin, now the first, goes
+    assert.deepEqual([page.server.values[key], page.server.values[MODEL_CONTEXT_KEY].fallback], ['moonshotai/kimi, openai::gpt-b', [0, 0]]);
+    // The lane changed elsewhere: a Move on the list as shown is refused, the next one moves under the lane as read.
+    elsewhere('USE_LOCAL_FALLBACK', true);
+    const move = inside(heads()[0], '[data-fallback-move="1"]');
+    move.focus();
+    await page.press(move);
+    assert.equal(page.server.values[key], 'moonshotai/kimi, openai::gpt-b');
+    assert.equal(page.document.activeElement, move);
+    await page.press(move);
+    assert.equal(page.server.values[key], 'openai::gpt-b, moonshotai/kimi');
+    assert.ok('USE_LOCAL_FALLBACK' in page.server.posts.at(-1).precondition, 'the lane stands as read under the lock');
 });
 
 test('how images reach a model stands right under Vision model, one row each with its own writer, found by its old names', async (t) => {
@@ -2294,6 +2634,81 @@ const pickTier = async (page, tier) => {
 };
 const lightPost = (page) => [...page.server.checker, ...page.server.posts].find((post) => 'OUROBOROS_MODEL_LIGHT' in post.settings);
 
+test('typing during Light Save follows the retained-tier write receipt, never another tab’s GET (#3345)', async (t) => {
+    const tiers = MODEL_PROCESSING_PREFERENCES_KEY, light = 'OUROBOROS_MODEL_LIGHT';
+    const endpoint = '/api/owner/safety-model';
+    for (const edge of ['second model', 'saved empty model', 'explicit Default', 'missing token', 'another tab']) {
+        const clearing = edge === 'saved empty model';
+        const page = await retainedLight(t, clearing ? 'claudexor::codex=gpt-old' : '');
+        const model = page.container.querySelector('[data-model-role-model]');
+        const reply = deferred();
+        t.after(() => reply.resolve());
+        let token;
+        const checker = page.routes.get(endpoint);
+        // The fake models the endpoint's actual receipt: changing which Light gets the fill adds a map token,
+        // but no map value, to `changes`. Hold only delivery, so an intervening GET or write can see the commit.
+        page.routes.set(endpoint, async (url, init) => {
+            const result = await checker(url, init);
+            if (!result.ok || page.server.checker.length !== 1) return result;
+            const body = await result.json();
+            page.elsewhere(tiers, { main: 'standard', ...(!clearing && { light: 'fast' }) });
+            token = page.server.document()._meta.tokens[tiers];
+            body.changes[tiers] = { withheld: 'structure', ...(edge !== 'missing token' && { token }) };
+            await reply.promise;
+            return response(body);
+        });
+        const first = clearing ? '' : 'gpt-first';
+        await page.type(first);
+        await page.save();
+        assert.equal(page.server.checker.length, 1, edge);
+        assert.ok(token, 'the first request committed before its answer was delivered');
+        const savedFirst = first ? `claudexor::codex=${first}` : '';
+        assert.deepEqual(page.server.checker[0].settings, { [light]: savedFirst }, 'no tier map was sent');
+        assert.equal(page.server.values[light], savedFirst, edge);
+        await page.type('gpt-second');
+        if (edge === 'explicit Default') await pickTier(page, '');
+        if (edge === 'another tab') {
+            const route = page.routes.get('/api/settings');
+            const oldRead = deferred(), own = page.server.document();
+            page.routes.set('/api/settings', (url, init) => {
+                page.routes.set('/api/settings', route);
+                return oldRead.promise.then(() => response(own));
+            });
+            const late = readSettings();  // saw this first write, but arrives after a newer read
+            await settle();
+            page.elsewhere(tiers, { main: 'standard', light: 'economy' });
+            page.server.meta = { role_tiers_saved: true };
+            await readSettings();
+            oldRead.resolve();
+            await late;
+            assert.notEqual(settingsSnapshot()._meta.tokens[tiers], token, 'the late GET did not displace the newer read');
+        }
+        reply.resolve();
+        await settle();
+        assert.strictEqual(page.container.querySelector('[data-model-role-model]'), model, edge);
+        assert.deepEqual([model.value, page.handle.unsaved()], ['gpt-second', true], edge);
+        assert.match(page.result(), /Changes made since are not saved yet/);
+        await page.save();
+        if (edge === 'missing token' || edge === 'another tab') {
+            assert.match(page.result(), /^Not saved\. Processing tiers changed on another device\./, edge);
+            assert.equal(page.server.checker.length, 1, 'a GET never authorizes the second write');
+            assert.equal(page.server.values[light], savedFirst, edge);
+            assert.deepEqual(page.server.values[tiers], { main: 'standard', light: edge === 'another tab' ? 'economy' : 'fast' }, edge);
+            assert.equal(page.handle.unsaved(), true, edge);
+            continue;
+        }
+        const savedSecond = 'claudexor::codex=gpt-second';
+        assert.equal(page.server.checker.length, 2, edge);
+        assert.deepEqual(page.server.checker[1], { settings: { [light]: savedSecond,
+            ...(edge === 'explicit Default' && { [tiers]: { light: '' } }) },
+            precondition: { [light]: `${light}@1`, USE_LOCAL_LIGHT: 'USE_LOCAL_LIGHT@0', [tiers]: token,
+                ...(clearing && { OUROBOROS_MODEL: 'OUROBOROS_MODEL@0', USE_LOCAL_MAIN: 'USE_LOCAL_MAIN@0' }) } }, edge);
+        assert.equal(page.server.values[light], savedSecond, edge);
+        if (edge === 'explicit Default') assert.equal(page.server.values[tiers].light, '');
+        assert.equal(page.handle.unsaved(), false, edge);
+    }
+});
+
 test('Main saves its local switch and tier together, leaving other tiers to the server', async (t) => {
     const key = MODEL_PROCESSING_PREFERENCES_KEY;
     const launch = { main: 'economy', websearch: 'fast', fallback: ['economy'] };
@@ -2302,6 +2717,7 @@ test('Main saves its local switch and tier together, leaving other tiers to the 
     for (const local of [false, true]) {
         const page = await mainPage(t, { USE_LOCAL_MAIN: local, USE_LOCAL_LIGHT: true, USE_LOCAL_CONSCIOUSNESS: true,
             OUROBOROS_MODEL_LIGHT: '', OUROBOROS_MODEL_CONSCIOUSNESS: '', OUROBOROS_MODEL_VISION: 'openai::own',
+            [MODEL_CONTEXT_KEY]: { main: 64000, vision: 48000 },
             [key]: { ...launch, vision: 'fast', ...(!local && independent) } }, { meta });
         await pickTier(page, 'standard');
         const box = page.container.querySelector('[data-model-local]');
@@ -2313,11 +2729,53 @@ test('Main saves its local switch and tier together, leaving other tiers to the 
         assert.deepEqual(page.server.posts, []);
         const [written] = page.server.checker;
         assert.equal(page.server.checker.length, 1);
-        assert.equal(written.projectRetainedMainTier, true);
+        assert.equal(page.server.wire[0].role_options, 'main');
         assert.deepEqual(written.settings, { USE_LOCAL_MAIN: !local, [key]: { main: 'standard' } });
         assert.deepEqual(Object.keys(written.precondition).sort(),
-            ['OUROBOROS_MODEL', MODEL_ACCOUNTS_KEY, key, 'USE_LOCAL_MAIN'].sort());
+            ['OUROBOROS_MODEL', MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, key, 'USE_LOCAL_MAIN'].sort());
+        assert.deepEqual(page.server.values[MODEL_ACCOUNTS_KEY], VALUES[MODEL_ACCOUNTS_KEY]);
+        assert.deepEqual(page.server.values[MODEL_CONTEXT_KEY], { main: 64000, vision: 48000 });
+        page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models/role/main' } });
+        await settle();
+        const account = page.container.querySelector('[data-model-role-account]');
+        assert.equal(account.hidden, !local);
+        if (local) assert.equal(account.querySelector('option[selected]')?.getAttribute('value'), 'studio-01');
+        await page.save();
+        assert.equal(page.server.checker.length, 1, 'a fresh read does not arm a second write');
     }
+});
+
+test('a dormant Main pin stays hidden on local and is cleared only for a deliberately different network source', async (t) => {
+    const page = await mainPage(t, { USE_LOCAL_MAIN: true });
+    assert.equal(page.container.querySelector('[data-model-role-account]').hidden, true);
+    await page.type('claudexor::claude=claude-new');
+    await page.save();
+    assert.match(page.result(), /^Saved/);
+    assert.deepEqual(page.server.checker[0].settings, { OUROBOROS_MODEL: 'claudexor::claude=claude-new',
+        [MODEL_ACCOUNTS_KEY]: { main: '' } });
+    assert.equal(page.server.values[MODEL_ACCOUNTS_KEY].vision, 'studio-02');
+    const box = page.container.querySelector('[data-model-local]');
+    box.checked = false;
+    await box.fire('change', { target: box });
+    await settle();
+    assert.equal(page.container.querySelector('[data-model-role-account]').querySelector('option[selected]')?.getAttribute('value'), '');
+    await page.save();
+    assert.deepEqual(page.server.checker[1].settings, { USE_LOCAL_MAIN: false });
+});
+
+test('the Main window draft stays with its lane while the Local box changes', async (t) => {
+    const page = await mainPage(t, { [MODEL_CONTEXT_KEY]: { main: 64000 } });
+    await typeWindow(page, '96000');
+    const box = page.container.querySelector('[data-model-local]');
+    const window = page.container.querySelector('[data-model-role-context]');
+    box.checked = true;
+    await box.fire('change', { target: box });
+    assert.equal(String(window.value), '64000');
+    box.checked = false;
+    await box.fire('change', { target: box });
+    assert.equal(window.value, '96000');
+    await page.save();
+    assert.deepEqual(page.server.checker[0].settings, { [MODEL_CONTEXT_KEY]: { main: 96000 } });
 });
 
 test('Main changes model and explicitly picks Default in one save, including from launch-only Ultrafast', async (t) => {
@@ -2330,8 +2788,9 @@ test('Main changes model and explicitly picks Default in one save, including fro
         await page.save();
         assert.match(page.result(), /^Saved/);
         assert.deepEqual(page.server.posts, []);
-        assert.deepEqual(page.server.checker.map(({ settings, projectRetainedMainTier }) => ({ settings, projectRetainedMainTier })),
-            [{ settings: { OUROBOROS_MODEL: 'claudexor::codex=gpt-next', [key]: { main: '' } }, projectRetainedMainTier: true }]);
+        assert.equal(page.server.wire[0].role_options, 'main');
+        assert.deepEqual(page.server.checker.map(({ settings }) => settings),
+            [{ OUROBOROS_MODEL: 'claudexor::codex=gpt-next', [key]: { main: '' } }]);
     }
 });
 
@@ -2352,7 +2811,7 @@ test('a lost combined Main save is not confirmed from a read matching only its m
     await page.type('gpt-next');
     await page.save();
     assert.equal(requests.length, 1);
-    assert.equal(requests[0].project_retained_main_tier, true);
+    assert.equal(requests[0].role_options, 'main');
     assert.deepEqual(requests[0].settings, { OUROBOROS_MODEL: 'claudexor::codex=gpt-next', [key]: { main: '' } });
     assert.match(page.result(), /^Not confirmed/);
 });
@@ -2371,26 +2830,35 @@ test('a kept old tier: a lost equal tier save requires positive storage evidence
     const key = MODEL_PROCESSING_PREFERENCES_KEY;
     const launch = { main: 'standard', vision: 'economy' };
     const retained = { tier: 'fast', launch };
-    for (const mode of ['no write', 'unset elsewhere', 'saved', 'saved different']) {
-        const page = await mainPage(t, { OUROBOROS_MODEL_LIGHT: '', [key]: launch }, { meta: { retained_tier: retained } });
+    for (const mode of ['no write', 'unset elsewhere', 'sibling saved', 'saved', 'saved different']) {
+        const page = await mainPage(t, { OUROBOROS_MODEL_LIGHT: '', [key]: launch },
+            { meta: { retained_tier: retained, role_options_saved: {} } });
         const checker = page.routes.get('/api/owner/safety-model');
-        let attempts = 0;
+        const attempts = [];
         page.routes.set('/api/owner/safety-model', async (url, init) => {
-            attempts += 1;
+            attempts.push(JSON.parse(init.body));
             if (mode.startsWith('saved')) {
-                await checker(url, init);
-                page.elsewhere(key, { vision: mode === 'saved' ? 'economy' : 'fast', main: 'standard' });
-                page.server.meta = { role_tiers_saved: true };
+                assert.equal((await checker(url, init)).ok, true);
+                const installed = { vision: mode === 'saved' ? 'economy' : 'fast', main: 'standard' };
+                const chosen = mode === 'saved' ? ['main'] : ['main', 'vision'];
+                page.elsewhere(key, installed);
+                page.server.meta = { retained_tier: { tier: 'fast', launch: installed, chosen }, role_options_saved: { [key]: chosen } };
             } else if (mode === 'unset elsewhere') {
                 // B's unset retired the old key but did not author a map. GET still displays the launch values.
-                page.server.meta = null;
+                page.elsewhere(key, launch);
+                page.server.meta = { role_options_saved: {} };
+            } else if (mode === 'sibling saved') {
+                page.elsewhere(key, launch);
+                page.server.meta = { retained_tier: { ...retained, chosen: ['vision'] }, role_options_saved: { [key]: ['vision'] } };
             }
             return response({ error: 'reply lost' }, 502);
         });
         await pickTier(page, '');
         await pickTier(page, 'standard');
         await page.save();
-        assert.equal(attempts, 1);
+        assert.equal(attempts.length, 1);
+        assert.deepEqual([attempts[0].role_options, attempts[0].settings, attempts[0].if_unchanged[key]],
+            ['main', { [key]: { main: 'standard' } }, `${key}@0`], mode);
         assert.match(page.result(), mode === 'saved' ? /^Saved/ : /^Not confirmed/, mode);
     }
 });
@@ -2426,14 +2894,14 @@ test('a kept old tier: Default picked on a role is written, also where the role\
     await pickTier(typed, '');
     assert.deepEqual(shownTier(typed), ['', 'Route default (inherited)']);
     await typed.save();
-    assert.deepEqual(lightPost(typed).settings[MODEL_PROCESSING_PREFERENCES_KEY], { main: 'standard', light: '' });
+    assert.deepEqual(lightPost(typed).settings[MODEL_PROCESSING_PREFERENCES_KEY], { light: '' });
     assert.deepEqual(typed.server.values[MODEL_PROCESSING_PREFERENCES_KEY], { main: 'standard', light: '' });
     // A role on its own model as read: Default alone is the save, the other roles keeping the tiers they showed.
     const own = await retainedLight(t, 'openai::gpt-own');
     await pickTier(own, '');
     await own.save();
     assert.deepEqual([...own.server.checker, ...own.server.posts].map((post) => post.settings),
-        [{ [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'standard', light: '' } }]);
+        [{ [MODEL_PROCESSING_PREFERENCES_KEY]: { light: '' } }]);
 });
 
 test('a kept old tier: a route saved after the tiers changed elsewhere is refused; Main keeps the old tier it showed', async (t) => {
@@ -2480,7 +2948,7 @@ test('a kept old tier: a cleared Safety that showed Standard through Light is no
         await other.save();
         assert.match(other.result(), /^Saved/);
         assert.deepEqual(other.server.checker.map(({ settings }) => settings), [{ OUROBOROS_MODEL_SAFETY: '',
-            ...(pickedDefault ? { [key]: { main: 'standard', safety: '' } } : {}) }]);
+            ...(pickedDefault ? { [key]: { safety: '' } } : {}) }]);
         assert.ok(key in other.server.checker[0].precondition, 'standing on the tiers it showed');
     }
 });
@@ -2530,10 +2998,47 @@ test('the local model ticked on the only, new fallback saves the box and that ch
     await settle();
     await page.save();
     assert.deepEqual(page.server.posts.map((post) => post.settings), [{ USE_LOCAL_FALLBACK: true, [LOCAL_ONLY]: true }]);
-    assert.deepEqual(Object.keys(page.server.posts[0].precondition).sort(), [key, 'USE_LOCAL_FALLBACK'], 'each on its read token, the chain unwritten');
+    assert.deepEqual(Object.keys(page.server.posts[0].precondition).sort(), [...FALLBACK_KEYS].sort(), 'each on its read token, the chain unwritten');
     assert.deepEqual(page.server.checker, []);
     assert.equal(page.server.values[key], '', 'the blank it read is still the chain');
     assert.match(page.result(), /applies from the next model call/, 'the choice moves the chain at the next call, as the box does');
+});
+
+test('a typed fallback never saves over the local-only choice, even when the displayed model and lane are unchanged', async (t) => {
+    const chain = 'OUROBOROS_MODEL_FALLBACKS', local = 'claudexor::codex=gpt-main (local)';
+    const page = await mainPage(t, { [chain]: local, USE_LOCAL_FALLBACK: true }, { path: 'models/role/fallback/1' });
+    await typeWindow(page, '64000');
+    page.elsewhere(LOCAL_ONLY, true);  // this is now derived from the marker, not the literal chain
+    page.server.tokens[chain] = 1;
+    await page.save();
+    assert.deepEqual([page.server.posts, page.server.checker], [[], []]);
+    assert.match(page.result(), /^Not saved\. The fallbacks changed on another device\./);
+    assert.equal(page.handle.unsaved(), true);
+});
+
+test('a network fallback typed in a window read before the local-only choice never saves over it: refused before it is sent, or by the chain\'s token', async (t) => {
+    const key = 'OUROBOROS_MODEL_FALLBACKS', label = 'claudexor::codex=gpt-main (local)';
+    for (const when of ['before its read', 'before its write']) {
+        const page = await mainPage(t, { [key]: '', USE_LOCAL_FALLBACK: true }, { path: 'models/role/fallback/1' });
+        await page.type('moonshotai/kimi');
+        // The choice lands elsewhere: the blank stays saved, a read names the lane (server_runtime.local_fallback_only),
+        // and the chain's token moves with it (owner_settings.setting_tokens).
+        const choose = () => { page.elsewhere(LOCAL_ONLY, true); page.elsewhere(key, label); };
+        if (when === 'before its read') {
+            choose();
+            await page.save();
+        } else {
+            const write = holdNext(page, 'POST');
+            await page.save();  // its own read answered; its write is out
+            choose();
+            write.resolve();
+            await settle();
+        }
+        assert.deepEqual([page.server.posts.length, page.server.checker.length], [when === 'before its read' ? 0 : 1, 0], when);
+        assert.deepEqual([page.server.values[key], page.server.values[LOCAL_ONLY], page.server.values.USE_LOCAL_FALLBACK], [label, true, true], `${when}: the choice stays`);
+        assert.match(page.result(), /^Not saved\. The fallbacks changed on another device\. Discard changes to see them\./, when);
+        assert.equal(page.handle.unsaved(), true, when);
+    }
 });
 
 test('removing the only local fallback clears its box; a box an earlier removal left on is not the next new fallback\'s', async (t) => {
@@ -2552,11 +3057,699 @@ test('removing the only local fallback clears its box; a box an earlier removal 
     await settle();
     await local.save();
     assert.deepEqual(local.server.posts.map((post) => post.settings), [{ [LOCAL_ONLY]: true }], 'the box is on already; the saved blank stays beside the choice');
-    assert.deepEqual(Object.keys(local.server.posts[0].precondition), [key], 'the chain as it was read');
+    assert.deepEqual(Object.keys(local.server.posts[0].precondition).sort(), [...FALLBACK_KEYS].sort(), 'the chain as it was read');
     const network = await added();
     await network.type('moonshotai/kimi');
     await network.save();
     assert.deepEqual(network.server.posts.map((post) => post.settings), [{ [key]: 'moonshotai/kimi', USE_LOCAL_FALLBACK: false }]);
+});
+
+test('a marker-only Save is confirmed by its actual receipt even when the follow-up GET fails', async (t) => {
+    const chain = 'OUROBOROS_MODEL_FALLBACKS';
+    const page = await mainPage(t, { [chain]: '', USE_LOCAL_FALLBACK: true }, { path: 'models/role/fallback/1' });
+    const box = page.container.querySelector('[data-model-local]');
+    box.checked = true;
+    await box.fire('change', { target: box });
+    let back;
+    page.server.answers.push(() => {
+        page.elsewhere(LOCAL_ONLY, true);
+        back = failReads(page);
+        // The real writer's receipt names the marker alone; the stored blank chain was not rewritten.
+        return response({ status: 'saved', immediate_changed: true, restart_state: {},
+            changes: { [LOCAL_ONLY]: { new: true, token: `${LOCAL_ONLY}@1`, old_absent: true } } });
+    });
+    await page.save();
+    back();
+    assert.deepEqual(page.server.posts.map(post => post.settings), [{ [LOCAL_ONLY]: true }]);
+    assert.equal(page.server.values[chain], '');
+    assert.match(page.result(), /^Saved · applies from the next model call/);
+    assert.equal(page.handle.unsaved(), false);
+});
+
+// #3345: a role's page keeps the row it drew while the read stores it unchanged, and an untouched page follows a change.
+test('a role\'s page keeps its row, list, options and caret through a read that leaves the role as it was', async (t) => {
+    const page = await mainPage(t);
+    const node = (selector) => page.container.querySelector(selector);
+    const shown = async () => { page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models/role/main' } }); await settle(); };
+    const parts = ['[data-model-role]', '[data-model-role-source]', '[data-model-role-model]'];
+    const drawn = parts.map(node);
+    const option = drawn[1].firstElementChild;
+    drawn[2].focus();
+    page.elsewhere('OUROBOROS_MODEL_LIGHT', 'openai::gpt-other');  // a neighbour's change
+    await shown();
+    assert.ok(parts.every((selector, at) => node(selector) === drawn[at]), 'the row, its source list and its model field stay');
+    assert.equal(drawn[1].firstElementChild, option, 'options that say nothing new are not written again: an open list stays open');
+    assert.equal(page.document.activeElement, drawn[2]);
+    assert.equal(node('[data-editor-discard]').hasAttribute('hidden'), true, 'nothing is unsaved');
+    page.elsewhere('OUROBOROS_MODEL', 'claudexor::codex=gpt-next');
+    await shown();
+    assert.equal(node('[data-model-role-model]').getAttribute('value'), 'gpt-next', 'untouched, the page shows what is stored now');
+});
+
+test('a fallback\'s page saves onto the fallbacks it was read with: a twin\'s window or the lane changed elsewhere refuses it', async (t) => {
+    const twins = { OUROBOROS_MODEL_FALLBACKS: 'openai::gpt-b, openai::gpt-b', [MODEL_CONTEXT_KEY]: { fallback: [0, 128000] } };
+    for (const [key, value] of [[MODEL_CONTEXT_KEY, { fallback: [128000, 0] }], ['USE_LOCAL_FALLBACK', true]]) {
+        const page = await mainPage(t, twins, { path: 'models/role/fallback/2' });
+        await page.type('gpt-c');
+        page.elsewhere(key, value);
+        await page.save();
+        assert.deepEqual([page.server.posts, page.server.checker], [[], []], key);
+        assert.match(page.result(), /^Not saved\. The fallbacks changed on another device\. Discard changes to see them\./, key);
+        assert.equal(page.container.querySelector('[data-model-role-model]').value, 'gpt-c', 'the typing stays, never put on the entry now there');
+        assert.equal(page.container.querySelector('[data-editor-discard]').hasAttribute('hidden'), false, key);
+        assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, twins.OUROBOROS_MODEL_FALLBACKS, key);
+    }
+});
+
+test('a fallback typed past a list shortened elsewhere keeps its place, its typing and why it cannot save, until Discard', async (t) => {
+    const page = await mainPage(t, {}, { path: 'models/role/fallback/3' });
+    const node = (selector) => page.container.querySelector(selector);
+    await page.type('gpt-c');
+    page.elsewhere('OUROBOROS_MODEL_FALLBACKS', 'anthropic::claude-a');
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models/role/fallback/3' } });
+    await settle();
+    assert.deepEqual([node('[data-model-role-model]')?.value, node('[data-editor-discard]')?.hasAttribute('hidden'), page.handle.unsaved()],
+        ['gpt-c', false, true], 'the typing stays where it was');
+    await page.save();
+    assert.deepEqual([page.server.posts, page.server.checker], [[], []], 'never put on an entry now there');
+    assert.match(page.result(), /^Not saved\. The fallbacks changed on another device\. Discard changes to see them\./);
+    assert.equal(node('[data-model-role-model]').value, 'gpt-c');
+    await page.press(node('[data-editor-discard]'));
+    assert.equal(page.handle.unsaved(), false, 'Discard lets it go');
+    assert.equal(node('[data-model-role-model]'), null, 'the missing position has no editor that can write to it');
+    assert.match(page.container.textContent, /This fallback is no longer in the list\. Go back to Models/);
+});
+
+test('a fallback\'s order and its options are one write: they land together, and a change elsewhere meanwhile refuses both', async (t) => {
+    const values = { OUROBOROS_MODEL_FALLBACKS: 'openai::gpt-b, moonshotai/kimi', [MODEL_ACCOUNTS_KEY]: { fallback: ['acct-b', ''] },
+        [MODEL_CONTEXT_KEY]: { light: 64000, fallback: [128000, 0] } };
+    const page = await open(t, 'models', { values });
+    const move = () => inside(head(page.container, 'fallback/1'), '[data-fallback-move="1"]');
+    // Another device sets Vision's tier after this Move's own read: the one write is refused, nothing half-moved.
+    const write = holdNext(page, 'POST');
+    const pressing = page.press(move());
+    await settle();
+    page.server.values[MODEL_PROCESSING_PREFERENCES_KEY] = { consciousness: 'economy', vision: 'fast' };
+    page.server.tokens[MODEL_PROCESSING_PREFERENCES_KEY] = (page.server.tokens[MODEL_PROCESSING_PREFERENCES_KEY] || 0) + 1;
+    write.resolve();
+    await pressing;
+    assert.deepEqual(page.server.checker, [], 'nothing of the fallbacks goes to the checker');
+    assert.deepEqual(page.server.posts.map((post) => Object.keys(post.settings).sort()), [['OUROBOROS_MODEL_FALLBACKS', MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY].sort()]);
+    assert.deepEqual(Object.keys(page.server.posts[0].precondition).sort(), [...FALLBACK_KEYS].sort(), 'it stands on the whole chain as read');
+    assert.deepEqual([page.server.values.OUROBOROS_MODEL_FALLBACKS, page.server.values[MODEL_ACCOUNTS_KEY], page.server.values[MODEL_CONTEXT_KEY]],
+        [values.OUROBOROS_MODEL_FALLBACKS, values[MODEL_ACCOUNTS_KEY], values[MODEL_CONTEXT_KEY]], 'neither the order nor a window moved');
+    // Pressed again on what is stored now: each model takes its account and window with it, in the one write.
+    await page.press(move());
+    assert.deepEqual([page.server.checker.length, page.server.posts.length], [0, 2]);
+    assert.deepEqual([page.server.values.OUROBOROS_MODEL_FALLBACKS, page.server.values[MODEL_ACCOUNTS_KEY], page.server.values[MODEL_CONTEXT_KEY]],
+        ['moonshotai/kimi, openai::gpt-b', { fallback: ['', 'acct-b'] }, { light: 64000, fallback: [0, 128000] }]);
+});
+
+// The next settings read waits for `resolve()`: a Save's own fresh read, so typing can come while that Save is out.
+function holdRead(page) { return holdNext(page); }
+// The next request of `method` to `path` waits for `resolve()` and is answered as the server stands then: a read, or a Save's own write.
+function holdNext(page, method = 'GET', path = '/api/settings') {
+    const held = deferred(), route = page.routes.get(path);
+    page.routes.set(path, async (url, init = {}) => {
+        if ((init.method || 'GET') !== method) return route(url, init);
+        page.routes.set(path, route);
+        await held.promise;
+        return route(url, init);
+    });
+    return held;
+}
+const PAIR = { OUROBOROS_MODEL_FALLBACKS: 'openai::gpt-a, openai::gpt-b', [MODEL_CONTEXT_KEY]: { fallback: [0, 128000] } };
+const typeWindow = async (page, value) => {
+    const field = page.container.querySelector('[data-model-role-context]');
+    field.value = value;
+    await field.fire('input', { target: field });
+    await settle();
+};
+test('three fallback editors get their own writes while the first receipt is still out', async (t) => {
+    const chain = 'OUROBOROS_MODEL_FALLBACKS', endpoint = '/api/settings';
+    const page = await mainPage(t, { [chain]: 'openai::gpt-a, openai::gpt-b, openai::gpt-c' }, { path: 'models/role/fallback/1' });
+    const reply = deferred(), route = page.routes.get(endpoint);
+    t.after(() => reply.resolve());
+    page.routes.set(endpoint, async (url, init = {}) => {
+        const answer = await route(url, init);
+        if (init.method === 'POST' && page.server.posts.length === 1) await reply.promise;
+        return answer;
+    });
+    const setModel = async (container, text) => {
+        const input = container.querySelector('[data-model-role-model]');
+        input.disabled = true;  // the DOM fixture has no popup geometry
+        input.value = text;
+        await input.fire('input', { target: input });
+        await container.fire('click', { target: container.querySelector('[data-editor-save]') });
+        await settle();
+    };
+    const mount = async (position) => {
+        const path = `models/role/fallback/${position}`, container = new NodeStub();
+        page.document.body.appendChild(container);
+        const handle = await settingsPageFor(path).mount(container, { path, ctx: page.ctx });
+        t.after(() => handle.unmount());
+        await settle();
+        return { container, handle };
+    };
+    await setModel(page.container, 'gpt-a-new');
+    assert.equal(page.server.values[chain], 'openai::gpt-a-new, openai::gpt-b, openai::gpt-c');
+    assert.equal(page.handle.unsaved(), true, 'the first request landed but its receipt has not arrived');
+    const second = await mount(2);
+    await setModel(second.container, 'gpt-b-new');
+    const third = await mount(3);
+    await setModel(third.container, 'gpt-c-new');
+    reply.resolve();
+    await settle();
+    assert.deepEqual(page.server.posts.map(post => [post.settings[chain], post.precondition[chain]]), [
+        ['openai::gpt-a-new, openai::gpt-b, openai::gpt-c', `${chain}@0`],
+        ['openai::gpt-a-new, openai::gpt-b-new, openai::gpt-c', `${chain}@1`],
+        ['openai::gpt-a-new, openai::gpt-b-new, openai::gpt-c-new', `${chain}@2`],
+    ]);
+    for (const editor of [page, second, third]) {
+        assert.equal(editor.handle.unsaved(), false);
+        assert.match(editor.container.querySelector('[data-editor-result]').textContent, /^Saved/);
+    }
+});
+
+// Reads of the settings document fail until the returned `back()`; writes still answer.
+function failReads(page) {
+    const route = page.routes.get('/api/settings');
+    page.routes.set('/api/settings', async (url, init = {}) => (init.method ? route(url, init) : response({ error: 'offline' }, 500)));
+    return () => page.routes.set('/api/settings', route);
+}
+
+test('a role\'s Discard draws the role as last read at once: a Save before its reread answers sends nothing, typing after it outlives that reread unsaved, and a failed reread says so (#3345)', async (t) => {
+    const page = await mainPage(t);
+    const node = (selector) => page.container.querySelector(selector);
+    const type = async (text) => { const field = node('[data-model-role-model]'); field.disabled = true; field.value = text; await field.fire('input', { target: field }); await settle(); };
+    const facts = () => { const field = node('[data-model-role-model]'); return [field.value ?? field.getAttribute('value'), node('[data-editor-discard]').hasAttribute('hidden'), page.handle.unsaved()]; };
+    const sent = () => [...page.server.checker, ...page.server.posts];
+    await type('gpt-discarded');
+    const reread = holdRead(page);
+    await page.press(node('[data-editor-discard]'));
+    assert.deepEqual(facts(), ['gpt-main', true, false], 'the stored model, before the reread answers');
+    await page.save();
+    assert.deepEqual([sent(), page.result()], [[], 'Nothing to save.'], 'nothing discarded is written');
+    await type('gpt-after');
+    reread.resolve();
+    await settle();
+    assert.deepEqual([...facts(), sent()], ['gpt-after', false, true, []], 'the late reread keeps the typing since: unsaved, unsent');
+    const back = failReads(page);
+    await page.press(node('[data-editor-discard]'));
+    back();
+    assert.deepEqual(facts(), ['gpt-main', true, false]);
+    assert.match(page.result(), /^Discarded\. Settings could not be read again: this shows them as last read\.$/);
+    await page.save();
+    assert.deepEqual(sent(), [], 'still nothing to write');
+});
+
+test('a role\'s Discard draws it anew: a window typed on another source, held there by a route spelled back as read, does not return with that source (#3345)', async (t) => {
+    const page = await mainPage(t);
+    const node = (selector) => page.container.querySelector(selector);
+    const type = async (text) => { const field = node('[data-model-role-model]'); field.disabled = true; field.value = text; await field.fire('input', { target: field }); await settle(); };
+    const there = 'claudexor@vps::codex=gpt-main';  // another computer's engine: the row leaves Main's account and window behind
+    await type(there);
+    await typeWindow(page, '64000');
+    await type('claudexor::codex=gpt-main');  // the route as read: the row is Main's again, its 64000 held for `there`
+    assert.equal(node('[data-model-role-context]').value, '');
+    await page.press(node('[data-editor-discard]'));
+    await type(there);
+    assert.deepEqual([node('[data-model-role-context]').value, page.server.posts, page.server.checker], ['', [], []],
+        'the discarded window is not found again on its source');
+});
+
+test('a fallback window saved alone stands in the document as the map it is: typed over and discarded while reads fail, the page shows the size that landed', async (t) => {
+    const key = MODEL_CONTEXT_KEY, chain = 'OUROBOROS_MODEL_FALLBACKS';
+    const initial = { main: 96000, ...PAIR[key] };
+    for (const newerRead of [false, true]) {
+        const page = await mainPage(t, { ...PAIR, [key]: initial }, { path: 'models/role/fallback/2' });
+        const answer = deferred(), endpoint = page.routes.get('/api/settings');
+        t.after(answer.resolve);
+        page.routes.set('/api/settings', async (url, init) => {
+            const reply = await endpoint(url, init);
+            if (init?.method === 'POST') await answer.promise;
+            return reply;
+        });
+        await typeWindow(page, '64000');
+        await page.save();
+        const installed = { ...initial, fallback: [0, 64000] };
+        assert.deepEqual([page.server.values[key], page.server.checker, page.server.posts.map((post) => post.settings)],
+            [installed, [], [{ [key]: { fallback: [0, 64000] } }]], 'only the edited fallback map entry is posted');
+        assert.equal(page.server.wire[0].role_options, 'fallback');
+        assert.deepEqual(page.server.posts[0].precondition, Object.fromEntries(FALLBACK_KEYS.map(name => [name, `${name}@0`])));
+        const rival = { ...installed, fallback: [0, 48000] };
+        if (newerRead) {
+            page.elsewhere(chain, 'openai::gpt-a, openai::gpt-rival');
+            page.elsewhere(key, rival);
+            await readSettings();
+        }
+        const back = failReads(page);
+        answer.resolve();
+        await settle();
+        assert.deepEqual(settingsReadSnapshot()[key], newerRead ? rival : initial, 'a receipt is not an accepted GET');
+        assert.deepEqual(settingsSnapshot()[key], newerRead ? rival : installed, 'the map that landed, unless a different read is already accepted');
+        await typeWindow(page, '32000');
+        await page.press(page.container.querySelector('[data-editor-discard]'));
+        back();
+        const field = page.container.querySelector('[data-model-role-context]');
+        assert.equal(field.value ?? field.getAttribute('value'), newerRead ? '48000' : '64000',
+            'Discard shows the confirmed window, never discarded typing or a stale receipt');
+        assert.equal(page.server.posts.length, 1);
+    }
+});
+
+test('a role\'s typing during its Save\'s own reread is said unsaved; a draft refused for a change elsewhere stays unsaved while its reread fails or is overtaken (#3345)', async (t) => {
+    const page = await mainPage(t, PAIR, { path: 'models/role/fallback/2' });
+    await page.type('gpt-c');
+    const write = holdNext(page, 'POST');
+    await page.save();  // its write is out
+    const reread = holdRead(page);
+    write.resolve();
+    await settle();  // written; its reread is out
+    await typeWindow(page, '64000');
+    reread.resolve();
+    await settle();
+    assert.equal(page.server.posts.length, 1);
+    assert.notDeepEqual(page.server.values[MODEL_CONTEXT_KEY].fallback, [0, 64000], 'the window typed since is not sent');
+    assert.match(page.result(), /\. Changes made since are not saved yet\.$/);
+    assert.deepEqual([page.container.querySelector('[data-model-role-context]').value, page.handle.unsaved(),
+        page.container.querySelector('[data-editor-discard]').hasAttribute('hidden')], ['64000', true, false]);
+    for (const reread of ['fails', 'is overtaken']) {  // a refusal before any write: no 409, the page's own binding moved
+        const main = await mainPage(t);
+        await main.type('gpt-next');
+        main.elsewhere(MODEL_PROCESSING_PREFERENCES_KEY, { consciousness: 'economy', main: 'ultrafast' });
+        const reads = gatedReads(main.routes);
+        await main.save();
+        await reads.answer(0);  // the Save's own read shows the change: nothing is sent
+        const neighbour = reread === 'fails' ? null : readSettings();  // another page's read, out after the read that follows the refusal
+        await settle();
+        assert.equal(reads.count(), reread === 'fails' ? 2 : 3);
+        await reads.answer(1, reread !== 'fails');  // that read fails, or answers 200 unaccepted
+        assert.deepEqual([main.server.posts, main.server.checker], [[], []], reread);
+        assert.match(main.result(), /^Not saved\. Main's processing is Ultrafast now/);
+        assert.deepEqual([main.container.querySelector('[data-model-role-model]').value, main.handle.unsaved(),
+            main.container.querySelector('[data-editor-discard]').hasAttribute('hidden')], ['gpt-next', true, false], 'the draft stays, never called saved or current');
+        if (neighbour) { await reads.answer(2); await neighbour; }
+    }
+});
+
+test('every single-role editor keeps a refused draft even without further typing; retry cannot overwrite the other tab', async (t) => {
+    for (const [slot, key, endpoint] of [
+        ['main', 'OUROBOROS_MODEL', '/api/owner/safety-model'],
+        ['light', 'OUROBOROS_MODEL_LIGHT', '/api/owner/safety-model'],
+        ['safety', 'OUROBOROS_MODEL_SAFETY', '/api/owner/safety-model'],
+        ['vision', 'OUROBOROS_MODEL_VISION', '/api/settings'],
+        ['consciousness', 'OUROBOROS_MODEL_CONSCIOUSNESS', '/api/settings'],
+    ]) {
+        const page = await mainPage(t, { [key]: 'openai::gpt-old' }, { path: `models/role/${slot}` });
+        const model = page.container.querySelector('[data-model-role-model]');
+        await page.type('gpt-mine');
+        const write = holdNext(page, 'POST', endpoint);
+        await page.save();
+        page.elsewhere(key, 'openai::gpt-theirs');
+        write.resolve();
+        await settle();
+        assert.equal(page.container.querySelector('[data-model-role-model]'), model, slot);
+        assert.deepEqual([model.value, page.handle.unsaved(), page.result()], ['gpt-mine', true,
+            'Not saved. It changed on another device. Discard changes to see it.'], slot);
+        await page.save();
+        assert.equal(page.server.posts.length + page.server.checker.length, 1, slot);
+        assert.equal(page.server.values[key], 'openai::gpt-theirs', slot);
+        await page.press(page.container.querySelector('[data-editor-discard]'));
+        assert.equal(page.container.querySelector('[data-model-role-model]').getAttribute('value'), 'gpt-theirs', slot);
+        assert.equal(page.handle.unsaved(), false, slot);
+    }
+});
+
+test('a declined recipient confirmation keeps the form open with its draft and sends no confirmed write', async (t) => {
+    const key = 'OUROBOROS_MODEL_VISION';
+    const page = await mainPage(t, { [key]: 'openai::gpt-old' }, { path: 'models/role/vision' });
+    page.ctx.ask = async () => false;
+    page.server.answers.push(() => response({ saved: false, code: 'remote_recipient_unconfirmed', recipients: { fingerprint: 'preview' } }, 409));
+    await page.type('gpt-draft');
+    await page.save();
+    assert.equal(page.container.querySelector('[data-model-role-model]').value, 'gpt-draft');
+    assert.deepEqual([page.server.posts.length, page.server.values[key], page.handle.unsaved(), page.result()],
+        [1, 'openai::gpt-old', true, 'Not saved. Confirmation was cancelled.']);
+});
+
+test('a Vision source and its new window land once, or neither lands when another save wins', async (t) => {
+    const key = 'OUROBOROS_MODEL_VISION', endpoint = '/api/owner/safety-model';
+    const old = 'openai::gpt-old', next = 'anthropic::claude-mine';
+    for (const rival of ['', 'window before read', 'window in flight', 'source in flight']) {
+        const page = await mainPage(t, { [key]: old, [MODEL_ACCOUNTS_KEY]: { main: 'studio-01' } }, { path: 'models/role/vision' });
+        await page.type(next);
+        await typeWindow(page, '32000');
+        const otherWindows = { light: 48000, fallback: [0, 128000, 0] };
+        page.elsewhere(MODEL_CONTEXT_KEY, { ...otherWindows, ...(rival === 'window before read' && { vision: 36000 }) });
+        const write = holdNext(page, 'POST', endpoint);
+        await page.save();
+        assert.equal(page.server.values[key], old);
+        if (rival === 'window in flight') page.elsewhere(MODEL_CONTEXT_KEY, { ...otherWindows, vision: 40000 });
+        if (rival === 'source in flight') page.elsewhere(key, 'openai::gpt-theirs');
+        write.resolve();
+        await settle();
+        assert.deepEqual(page.server.posts, [], 'there is no generic second write that can lose a race');
+        if (rival === 'window before read') {
+            assert.deepEqual(page.server.checker, []);
+        } else {
+            assert.equal(page.server.checker.length, 1);
+            const [sent] = page.server.checker;
+            assert.deepEqual(sent.settings, { [key]: next, [MODEL_CONTEXT_KEY]: { vision: 32000 } });
+            assert.deepEqual(sent.precondition, { [key]: `${key}@0`, [MODEL_CONTEXT_KEY]: `${MODEL_CONTEXT_KEY}@1`,
+                [MODEL_ACCOUNTS_KEY]: `${MODEL_ACCOUNTS_KEY}@0`, [MODEL_PROCESSING_PREFERENCES_KEY]: `${MODEL_PROCESSING_PREFERENCES_KEY}@0` });
+        }
+        assert.equal(page.server.values[key], rival === 'source in flight' ? 'openai::gpt-theirs' : rival ? old : next);
+        assert.deepEqual(page.server.values[MODEL_CONTEXT_KEY], { ...otherWindows,
+            ...(rival !== 'source in flight' && { vision: rival === 'window before read' ? 36000 : rival ? 40000 : 32000 }) });
+        assert.equal(page.handle.unsaved(), Boolean(rival));
+        assert.match(page.result(), rival ? /^Not saved/ : /^Saved/);
+    }
+});
+
+test('a role\'s Discard says its reread failed only while the form is the one it drew: not over typing or a Save since, nor when a newer read was accepted, and no longer once one is (#3345)', async (t) => {
+    for (const since of ['nothing', 'typing', 'a Save', 'a newer read']) {
+        const page = await mainPage(t);
+        const node = (selector) => page.container.querySelector(selector);
+        const type = async (text) => { const field = node('[data-model-role-model]'); field.disabled = true; field.value = text; await field.fire('input', { target: field }); await settle(); };
+        const shown = () => { const field = node('[data-model-role-model]'); return field.value ?? field.getAttribute('value'); };
+        await type('gpt-discarded');
+        const reads = gatedReads(page.routes);
+        await page.press(node('[data-editor-discard]'));  // its reread, read 0, is out
+        if (since === 'typing') await type('gpt-after');
+        if (since === 'a Save') { await page.save(); await reads.answer(1, false); }  // the Save's own read fails, and it says so
+        if (since === 'a newer read') {
+            page.elsewhere('OUROBOROS_MODEL', 'claudexor::codex=gpt-newer');
+            const neighbour = readSettings();
+            await settle();
+            await reads.answer(1);
+            await neighbour;
+        }
+        const said = page.result();
+        await reads.answer(0, false);
+        assert.deepEqual([shown(), page.result()], { nothing: ['gpt-main', STALE_DISCARD.text], typing: ['gpt-after', ''],
+            'a Save': ['gpt-main', said], 'a newer read': ['gpt-newer', ''] }[since], since);
+        if (since === 'a Save') assert.match(said, /^Not saved\./);
+        if (since !== 'nothing') continue;
+        page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models/role/main' } });
+        await settle();
+        await reads.answer(1);
+        assert.deepEqual([shown(), page.result()], ['gpt-main', ''], 'a read accepted since: no longer said');
+    }
+});
+
+test('Web search\'s Discard shows the choice as last read at once: a Save before its reread answers sends nothing, typing after it outlives that reread, a failed reread says so; a refused draft whose reread fails stays unsaved (#3345)', async (t) => {
+    const page = await open(t, 'models/role/websearch');
+    const [model, discard] = ['#s-websearch-model', '[data-editor-discard]'].map((selector) => page.container.querySelector(selector));
+    const result = () => page.container.querySelector('[data-editor-result]').textContent;
+    const save = () => page.press(page.container.querySelector('[data-editor-save]'));
+    const type = async (text) => { model.value = text; await model.fire('input', { target: model }); await settle(); };
+    const facts = () => [model.value, discard.hidden, page.handle.unsaved()];
+    await type('gpt-discarded');
+    let reread = holdRead(page);
+    await page.press(discard);
+    assert.deepEqual(facts(), ['', true, false], 'the stored choice, before the reread answers');
+    await save();
+    assert.deepEqual([page.server.posts, result()], [[], 'Nothing to save.'], 'nothing discarded is written');
+    await type('gpt-after');
+    reread.resolve();
+    await settle();
+    assert.deepEqual([...facts(), page.server.posts], ['gpt-after', false, true, []], 'the late reread keeps the typing since: unsaved, unsent');
+    let back = failReads(page);
+    await page.press(discard);
+    back();
+    assert.deepEqual([...facts(), result()], ['', true, false, 'Discarded. Settings could not be read again: this shows them as last read.']);
+    // Another device saves first, and every read after the refusal fails: the draft stays unsaved over the old document.
+    await type('gpt-mine');
+    page.server.answers.push(() => {
+        page.server.values.OUROBOROS_WEBSEARCH_MODEL = 'gpt-theirs';
+        page.server.tokens.OUROBOROS_WEBSEARCH_MODEL = (page.server.tokens.OUROBOROS_WEBSEARCH_MODEL || 0) + 1;
+        back = failReads(page);
+        return response({ saved: false, code: 'settings_changed_elsewhere', error: 'OUROBOROS_WEBSEARCH_MODEL changed' }, 409);
+    });
+    await save();
+    back();
+    assert.deepEqual([...facts(), result()], ['gpt-mine', false, true, 'Not saved. It changed on another device. Discard changes to see it.']);
+    reread = holdRead(page);
+    await page.press(discard);
+    assert.equal(model.value, '', 'Discard shows the choice as last read at once');
+    reread.resolve();
+    await settle();
+    assert.deepEqual([...facts(), result()], ['gpt-theirs', true, false, ''], 'its reread shows what is stored now');
+});
+
+test('Web search\'s draft refused by a 409 stays unsaved, never called current, while every read after the refusal is overtaken unaccepted: the writer\'s own and the form\'s (#3345)', async (t) => {
+    const page = await open(t, 'models/role/websearch');
+    const [model, discard] = ['#s-websearch-model', '[data-editor-discard]'].map((selector) => page.container.querySelector(selector));
+    const result = () => page.container.querySelector('[data-editor-result]').textContent;
+    model.value = 'gpt-mine';
+    await model.fire('input', { target: model });
+    await settle();
+    page.server.answers.push(() => {
+        page.server.values.OUROBOROS_WEBSEARCH_MODEL = 'gpt-theirs';
+        page.server.tokens.OUROBOROS_WEBSEARCH_MODEL = (page.server.tokens.OUROBOROS_WEBSEARCH_MODEL || 0) + 1;
+        return response({ saved: false, code: 'settings_changed_elsewhere', error: 'OUROBOROS_WEBSEARCH_MODEL changed' }, 409);
+    });
+    const reads = gatedReads(page.routes);
+    const pressing = page.press(page.container.querySelector('[data-editor-save]'));
+    await settle();
+    await reads.answer(0);  // the Save's own read; its write is refused, and the writer reads again
+    assert.equal(reads.count(), 2, 'the writer\'s own reread is out');
+    const first = readSettings().catch(() => null);  // another page's read, out after the writer's
+    await settle();
+    assert.equal(reads.count(), 3);
+    await reads.answer(1);  // the writer's reread answers 200, overtaken: not accepted
+    assert.equal(reads.count(), 4, 'the form\'s own reread is out');
+    const second = readSettings();  // and another, out after the form's
+    await settle();
+    await reads.answer(3);  // the form's reread answers 200, overtaken too
+    await pressing;
+    assert.deepEqual([model.value, discard.hidden, page.handle.unsaved(), result(), page.server.posts.length],
+        ['gpt-mine', false, true, 'Not saved. It changed on another device. Discard changes to see it.', 1]);
+    await reads.answer(2, false);
+    await reads.answer(4);  // a read out after the refusal is accepted
+    await Promise.all([first, second]);
+    assert.deepEqual([model.value, page.handle.unsaved()], ['gpt-mine', true], 'the draft is never taken back by a read');
+    await page.press(discard);
+    assert.equal(model.value, 'gpt-theirs', 'Discard shows the document accepted since, at once');
+    await reads.answer(5);
+    assert.deepEqual([model.value, discard.hidden, page.handle.unsaved(), result()], ['gpt-theirs', true, false, '']);
+});
+
+test('Web search\'s typing during its Save\'s final read, after the write landed, stays and is said unsaved (#3345)', async (t) => {
+    const page = await open(t, 'models/role/websearch');
+    const [model, discard] = ['#s-websearch-model', '[data-editor-discard]'].map((selector) => page.container.querySelector(selector));
+    const type = async (text) => { model.value = text; await model.fire('input', { target: model }); await settle(); };
+    await type('gpt-search');
+    const reads = gatedReads(page.routes);
+    const pressing = page.press(page.container.querySelector('[data-editor-save]'));
+    await settle();
+    await reads.answer(0);  // the Save's own read: its write lands, and its final read is out
+    assert.equal(reads.count(), 2);
+    await type('gpt-search-2');
+    await reads.answer(1);
+    await pressing;
+    assert.deepEqual([page.server.posts.map((post) => post.settings), model.value, page.handle.unsaved(), discard.hidden],
+        [[{ OUROBOROS_WEBSEARCH_MODEL: 'gpt-search' }], 'gpt-search-2', true, false]);
+    assert.match(page.container.querySelector('[data-editor-result]').textContent, /\. Changes made since are not saved yet\.$/);
+});
+
+test('Web search\'s Discard says its reread failed only while the form is the one it drew, and no longer once a newer read is accepted (#3345)', async (t) => {
+    for (const since of ['nothing', 'typing', 'a Save', 'a newer read']) {
+        const page = await open(t, 'models/role/websearch');
+        const [model, discard] = ['#s-websearch-model', '[data-editor-discard]'].map((selector) => page.container.querySelector(selector));
+        const result = () => page.container.querySelector('[data-editor-result]').textContent;
+        const type = async (text) => { model.value = text; await model.fire('input', { target: model }); await settle(); };
+        await type('gpt-discarded');
+        const reads = gatedReads(page.routes);
+        await page.press(discard);  // its reread, read 0, is out
+        if (since === 'typing') await type('gpt-after');
+        if (since === 'a Save') {
+            const pressing = page.press(page.container.querySelector('[data-editor-save]'));
+            await settle();
+            await reads.answer(1, false);  // the Save's own read fails, and it says so
+            await pressing;
+        }
+        const acceptNewer = async () => {
+            page.server.values.OUROBOROS_WEBSEARCH_MODEL = 'gpt-newer';
+            page.server.tokens.OUROBOROS_WEBSEARCH_MODEL = 1;
+            const neighbour = readSettings();
+            await settle();
+            await reads.answer(1);
+            await neighbour;
+        };
+        if (since === 'a newer read') await acceptNewer();
+        const said = result();
+        await reads.answer(0, false);
+        assert.deepEqual([model.value, page.handle.unsaved(), result()], { nothing: ['', false, STALE_DISCARD.text], typing: ['gpt-after', true, ''],
+            'a Save': ['', false, said], 'a newer read': ['gpt-newer', false, ''] }[since], since);
+        if (since === 'a Save') assert.match(said, /^Not saved\./);
+        if (since !== 'nothing') continue;
+        await acceptNewer();
+        assert.deepEqual([model.value, result()], ['gpt-newer', ''], 'a read accepted since: shown, and no longer said');
+    }
+});
+
+test('Web search\'s routes read again in the same words keep their Details and its opening; new words keep it open (#3345)', async (t) => {
+    const page = await open(t, 'models/role/websearch');
+    const preview = page.container.querySelector('[data-websearch-preview]');
+    let legs = [{ source: 'ddgs' }];
+    page.routes.set('/api/settings?websearch_preview=1', async () => response({ legs }));
+    const shown = async () => { page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models/role/websearch' } }); await settle(); };
+    await shown();
+    const details = preview.querySelector('details');
+    assert.ok(details, 'the routes say their Details');
+    details.open = true;  // the owner opened it
+    await shown();
+    assert.equal(preview.querySelector('details'), details, 'the same words keep their node, open');
+    legs = [{ source: 'ddgs' }, { source: 'openrouter', model: 'gpt-search' }];
+    await shown();
+    assert.notEqual(preview.querySelector('details'), details);
+    assert.equal(preview.querySelector('details').hasAttribute('open'), true, 'new words, still open');
+});
+
+test('a fallback Save is one write: refused, nothing of it lands and the typing stays; Save again sends it whole, or is refused for a list moved since (#3345)', async (t) => {
+    const both = ['OUROBOROS_MODEL_FALLBACKS', MODEL_CONTEXT_KEY].sort();
+    for (const moved of [false, true]) {
+        const page = await mainPage(t, PAIR, { path: 'models/role/fallback/2' });
+        await page.type('gpt-c');
+        await typeWindow(page, '64000');
+        page.server.answers.push(() => response({ saved: false, code: 'settings_changed_elsewhere', error: 'OUROBOROS_MODEL_FALLBACKS changed' }, 409));
+        await page.save();
+        assert.deepEqual(page.server.posts.map((post) => Object.keys(post.settings).sort()), [both], 'the model and its window in one write');
+        assert.deepEqual([page.server.checker, page.server.values.OUROBOROS_MODEL_FALLBACKS, page.server.values[MODEL_CONTEXT_KEY]],
+            [[], PAIR.OUROBOROS_MODEL_FALLBACKS, PAIR[MODEL_CONTEXT_KEY]], 'nothing of it landed');
+        assert.match(page.result(), /^Not saved\. The fallbacks changed on another device\. Discard changes to see them\./);
+        assert.deepEqual(['[data-model-role-model]', '[data-model-role-context]'].map((selector) => page.container.querySelector(selector).value), ['gpt-c', '64000'], 'the typing stays');
+        assert.equal(page.container.querySelector('[data-editor-discard]').hasAttribute('hidden'), false);
+        assert.equal(page.handle.unsaved(), true);
+        if (moved) page.elsewhere('OUROBOROS_MODEL_FALLBACKS', 'openai::gpt-x, openai::gpt-b');
+        await page.save();
+        assert.equal(page.server.checker.length, 0);
+        if (moved) {
+            assert.equal(page.server.posts.length, 1, 'never put on the entry now there');
+            assert.match(page.result(), /^Not saved\. The fallbacks changed on another device\. Discard changes to see them\./);
+            assert.equal(page.handle.unsaved(), true);
+            continue;
+        }
+        assert.deepEqual(page.server.posts.slice(1).map((post) => Object.keys(post.settings).sort()), [both], 'sent whole again');
+        assert.match(page.server.values.OUROBOROS_MODEL_FALLBACKS, /^openai::gpt-a, \S*gpt-c$/);
+        assert.deepEqual(page.server.values[MODEL_CONTEXT_KEY], { fallback: [0, 64000] });
+        assert.match(page.result(), /^Saved/);
+        assert.equal(page.handle.unsaved(), false);
+    }
+});
+
+test('typing done while a role\'s Save is out stays over what that Save landed, said unsaved; the next Save sends only that typing (#3345)', async (t) => {
+    for (const pressed of ['a new model', 'nothing new']) {
+        const page = await mainPage(t, PAIR, { path: 'models/role/fallback/2' });
+        if (pressed === 'a new model') await page.type('gpt-c');
+        const held = holdRead(page);
+        await page.save();  // pressed: its fresh read is out
+        await typeWindow(page, '64000');
+        held.resolve();
+        await settle();
+        const list = page.server.values.OUROBOROS_MODEL_FALLBACKS;
+        assert.equal(/gpt-c$/.test(list), pressed === 'a new model', 'the form as pressed is what is sent');
+        assert.deepEqual(page.server.values[MODEL_CONTEXT_KEY], PAIR[MODEL_CONTEXT_KEY], 'not the typing done since');
+        assert.equal(page.container.querySelector('[data-model-role-context]').value, '64000', 'that typing stays');
+        assert.match(page.result(), /\. Changes made since are not saved yet\.$/, pressed);
+        assert.equal(page.container.querySelector('[data-editor-discard]').hasAttribute('hidden'), false);
+        const posts = page.server.posts.length;
+        await page.save();
+        assert.deepEqual(page.server.posts.slice(posts).map((post) => post.settings), [{ [MODEL_CONTEXT_KEY]: { fallback: [0, 64000] } }], `${pressed}: what landed is not sent again`);
+        assert.equal(page.server.checker.length, 0, 'a fallback\'s window is the fallbacks\' own write');
+        assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, list);
+        assert.equal(page.handle.unsaved(), false);
+    }
+});
+
+test('typing done while a role\'s Save is refused for another device\'s change stays, and its words never call it the current value (#3345)', async (t) => {
+    const page = await mainPage(t);
+    await page.type('gpt-next');
+    const held = holdRead(page), checker = page.routes.get('/api/owner/safety-model');
+    page.routes.set('/api/owner/safety-model', async (url, init) => {  // another device saves Main first, under this write's read
+        page.routes.set('/api/owner/safety-model', checker);
+        page.elsewhere('OUROBOROS_MODEL', 'claudexor::codex=gpt-theirs');
+        return checker(url, init);
+    });
+    await page.save();
+    await typeWindow(page, '64000');
+    held.resolve();
+    await settle();
+    assert.equal(page.server.values.OUROBOROS_MODEL, 'claudexor::codex=gpt-theirs', 'nothing of this page landed');
+    assert.deepEqual(['[data-model-role-model]', '[data-model-role-context]'].map((selector) => page.container.querySelector(selector).value), ['gpt-next', '64000'], 'the typing stays');
+    assert.deepEqual([page.result(), page.handle.unsaved()], ['Not saved. It changed on another device. Discard changes to see it.', true]);
+    await page.save();
+    assert.equal(page.server.checker.length, 1, 'a new press cannot rebase either field over the other model');
+});
+
+test('a role\'s Save drawn anew by a read while it is out is held until it answers; pressed as read, it writes nothing over that read\'s change (#3345)', async (t) => {
+    const page = await mainPage(t);
+    const read = holdNext(page);
+    await page.save();  // pressed as read: its fresh read is out
+    page.elsewhere('OUROBOROS_MODEL', 'claudexor::codex=gpt-theirs');
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models/role/main' } });
+    await settle();
+    const save = page.container.querySelector('[data-editor-save]');
+    assert.equal(page.container.querySelector('[data-model-role-model]').getAttribute('value'), 'gpt-theirs', 'the untouched form is drawn anew');
+    assert.deepEqual([save.disabled, save.getAttribute('aria-busy')], [true, 'true'], 'and its new Save is held');
+    read.resolve();
+    await settle();
+    assert.deepEqual([page.server.posts, page.server.checker, page.server.values.OUROBOROS_MODEL, page.result()], [[], [], 'claudexor::codex=gpt-theirs', 'Nothing to save.']);
+    const answered = page.container.querySelector('[data-editor-save]');
+    assert.deepEqual([answered.disabled, answered.hasAttribute('aria-busy')], [false, false]);
+});
+
+test('while a role\'s Save is out with its write, Save and Discard wait for it: the typing stays, one write is sent, and another page saves meanwhile (#3345)', async (t) => {
+    const page = await mainPage(t);
+    const node = (selector) => page.container.querySelector(selector);
+    const held = () => [node('[data-editor-save]').disabled, node('[data-editor-save]').getAttribute('aria-busy'), node('[data-editor-discard]').disabled];
+    await page.type('gpt-next');
+    const write = holdNext(page, 'POST', '/api/owner/safety-model');
+    await page.save();  // its write is out
+    assert.deepEqual(held(), [true, 'true', true]);
+    await typeWindow(page, '64000');
+    await page.press(node('[data-editor-discard]'));
+    await page.press(node('[data-editor-save]'));
+    assert.equal(node('[data-model-role-context]').value, '64000', 'a Discard pressed meanwhile reads nothing over the typing');
+    // A Source chosen meanwhile draws the form anew: its Save is drawn held, its Discard offered.
+    const source = node('[data-model-role-source]');
+    source.value = 'api:openai';
+    await source.fire('change', { target: source });
+    await settle();
+    assert.deepEqual([...held(), node('[data-editor-discard]').hasAttribute('hidden')], [true, 'true', true, false]);
+    // Another page is not held by it.
+    const other = new NodeStub();
+    const search = await settingsPageFor('models/role/websearch').mount(other, { path: 'models/role/websearch', row: '', ctx: page.ctx });
+    t.after(() => search.unmount());
+    await settle();
+    const field = other.querySelector('#s-websearch-model');
+    field.value = 'gpt-search';
+    await field.fire('input', { target: field });
+    await other.fire('click', { target: other.querySelector('[data-editor-save]') });
+    assert.equal(page.server.values.OUROBOROS_WEBSEARCH_MODEL, 'gpt-search', 'Web search saves while this Save is out');
+    write.resolve();
+    await settle();
+    assert.deepEqual(page.server.checker.map((post) => post.settings), [{ OUROBOROS_MODEL: 'claudexor::codex=gpt-next' }], 'one write: the form as pressed');
+    assert.deepEqual(page.server.values[MODEL_CONTEXT_KEY], VALUES[MODEL_CONTEXT_KEY], 'not the window typed since');
+    assert.match(page.result(), /\. Changes made since are not saved yet\.$/);
+    assert.deepEqual([...held(), node('[data-editor-discard]').hasAttribute('hidden'), page.handle.unsaved()], [false, null, false, false, true]);
+});
+
+test('a role\'s page ends on the document the reader accepted when its own read answers late with an older one (#3345)', async (t) => {
+    const page = await mainPage(t);
+    const reads = gatedReads(page.routes);
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models/role/main' } });  // the page's own read, out first
+    await settle();
+    page.elsewhere('OUROBOROS_MODEL', 'claudexor::codex=gpt-newer');
+    const neighbour = readSettings();  // made elsewhere after it, and answered first
+    await settle();
+    await reads.answer(1);
+    await neighbour;
+    page.server.values.OUROBOROS_MODEL = 'claudexor::codex=gpt-older';  // what the page's own read answers with, late
+    await reads.answer(0);
+    assert.equal(page.container.querySelector('[data-model-role-model]').getAttribute('value'), 'gpt-newer');
 });
 
 test('an MCP no-send, a failed Test and a listing error keep their path, host and OpenSSL words under Details, never for translation, on the server page and the list, through a redraw', async (t) => {

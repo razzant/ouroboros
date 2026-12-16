@@ -78,8 +78,8 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/onboarding/subagents/preview` | |
 | POST | `/api/onboarding/model-catalog` | draft access, unsaved |
 | POST | `/api/onboarding/connection/identity` | |
-| GET | `/api/settings` | effects, tokens (§7); window, Web search and memory previews (CLIENT_CONTRACT §9) |
-| POST | `/api/settings` | origin, conditions, receipt (§7) |
+| GET | `/api/settings` | effects and tokens (§7); clean key editors follow accepted reads; previews (CLIENT_CONTRACT §9) |
+| POST | `/api/settings` | origin, conditions and receipt, including the installed revision for conditional key edits (§7) |
 | POST | `/api/settings/secret` | |
 | GET | `/api/settings/github-origin` | Local code copy and saved choice; HEAD: same status, no body. No GitHub call. |
 | POST | `/api/settings/github-origin` | Preview, confirm destination or keep local. Write timeout: outcome unknown (§7). |
@@ -179,7 +179,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/windows-hosting/passkeys/approve/finish` | user verification, counter |
 | GET | `/api/model-catalog` | scopes/batch: CLIENT_CONTRACT §14 |
 | POST | `/api/openai-compatible/models` | |
-| POST | `/api/providers/test` | |
+| POST | `/api/providers/test` | `connection_edit` binds a saved key; `draft_only` refuses an occupied name (CLIENT_CONTRACT §4). |
 | POST | `/api/tasks` | |
 | GET | `/api/tasks` | |
 | GET | `/api/tasks/{task_id}` | `review_wait=<id>`: addressed live review wait without loading ordinary detail (CLIENT_CONTRACT §7) |

@@ -144,6 +144,7 @@ def _edit_mutation_block(ctx: ToolContext, binding: ResolvedResourceBinding,
         artifact_store_path_block_reason, is_skill_create_typo,
     )
     from ouroboros.protected_artifacts import block_reason_for_path
+    from ouroboros.settings_launch_inputs import settings_control_path
     from ouroboros.runtime_mode_policy import (
         is_protected_runtime_path, mode_allows_protected_write, mode_has_unrestricted_agency,
         normalize_repo_path, protected_write_block_message,
@@ -166,6 +167,9 @@ def _edit_mutation_block(ctx: ToolContext, binding: ResolvedResourceBinding,
             return protected_write_block_message(path=relative, runtime_mode=get_runtime_mode(), action="edit")
     if reason := peer_state_edit_block(ctx, binding, path):
         return reason
+    cyber = mode_has_unrestricted_agency(get_runtime_mode())
+    if not cyber and (owner_path := settings_control_path(target, SETTINGS_PATH)) is not None:
+        return f"{owner_path.name} is owner-edited control-plane state"
     if (root in {"active_workspace", "system_repo"}
             and binding.source in {"active_workspace", "system_repo", "project_room"}):
         return ""
@@ -173,7 +177,7 @@ def _edit_mutation_block(ctx: ToolContext, binding: ResolvedResourceBinding,
     if root == "artifact_store":
         if reason := artifact_store_path_block_reason(target, base_path=binding.base_path):
             return f"artifact_store path blocked: {reason}"
-    if mode_has_unrestricted_agency(get_runtime_mode()):
+    if cyber:
         return ""
     data_root = binding.state_drive_root
     if reason := _native_payload_mutation_block_reason(target, data_root):
@@ -187,15 +191,6 @@ def _edit_mutation_block(ctx: ToolContext, binding: ResolvedResourceBinding,
     if (_is_workspace_executor_control_state_path(target, binding.base_path)
             or _is_workspace_executor_control_state_path(target, data_root)):
         return "workspace executor process control-plane state"
-    try:
-        settings = pathlib.Path(SETTINGS_PATH)
-        if (target.exists() and settings.exists() and target.samefile(settings)) or (
-            target.parent.resolve() == settings.parent.resolve()
-            and target.name.lower() == settings.name.lower()
-        ):
-            return "settings.json is owner-edited control-plane state"
-    except OSError:
-        pass
     if root == "runtime_data":
         if block := _project_store_access_block(_normalize_data_read_path(ctx, path)):
             return block

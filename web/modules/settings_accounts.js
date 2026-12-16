@@ -25,11 +25,12 @@ import { createHarnessMaintenanceController, currentMissing, knownProgram, maint
     wakeWords } from './harness_maintenance.js';
 import { harnessPresentation } from './harness_presentation.js';
 import { fmtInto } from './i18n.js';
+import { patchMarkupRows, writeHtml } from './kept_rows.js';
 import { doorNameHtml, strokeIcon } from './page_icons.js';
 import { apiConnections, modelKeyCounts } from './route_editor_primitives.js';
 import { restoreFocusWithoutReveal } from './scroll_fade.js';
 import { editorLine, keyHeads, keyPath, keyTitle, mountKeyPage, parseKeyPath, referencesLine, setKeyEnabled } from './settings_connections.js';
-import { bindSettingRows, doorSign, settingsRow } from './settings_controls.js';
+import { bindSettingRows, doorSign, onSettingsRead, settingsRow, settingsSnapshot } from './settings_controls.js';
 import { GITHUB_CODE_PATH, mountGitHubOrigin } from './settings_github_origin.js';
 import { refreshMaintenanceCatalogs } from './settings_catalog.js';
 import { readSkills } from './settings_extension_forms.js';
@@ -49,8 +50,6 @@ const API_KEYS_LEAD = 'Paid by use. A role or an agent names the key it uses.';
 const MEMBERSHIP_KEYS_LEAD = 'API keys are billed by use; a membership key uses your plan. At its usage limit, a Fallback you chose is tried first; with none, the work waits until you try again after the reset. A role or an agent names the key it uses.';
 const CHEVRON = doorSign();
 const chipHtml = (chip) => (chip ? `<span class="ui-chip settings-chip" data-tone="${chip.tone}">${escapeHtml(chip.text)}</span>` : '');
-const switchHtml = (attrs, on) => `<label class="ui-switch"><input type="checkbox" role="switch" aria-checked="${on}" ${attrs}${on ? ' checked' : ''}>`
-    + '<span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>';
 const landed = (outcome) => outcome?.state === 'saved' || outcome?.state === 'saved_then_failed';
 /** Whether this surface may treat the engine as answering: it answered its own status, and the store carries no live
  *  read error behind that row. A `running` an earlier visit left, kept under a refusal, is no proof it still serves
@@ -215,7 +214,7 @@ function providerHeadHtml(group, facts) {
     // The press names its program for a reader who meets the button alone; its page does the work (familyAction).
     const act = facts.action ? `<button type="button" class="btn btn-default btn-sm" data-program-install="${escapeHtml(group.harness)}"${facts.action.connect ? ' data-connect' : ''}
             aria-label="${escapeHtml(`${facts.action.label} ${group.label}`)}">${escapeHtml(facts.action.label)}</button>` : '';
-    return `<div class="ui-row settings-head" data-entry-id="${escapeHtml(group.harness)}" data-open-path="accounts/${encodeURIComponent(group.harness)}">
+    return `<div class="ui-row settings-head" data-row-key="${escapeHtml(group.harness)}" data-entry-id="${escapeHtml(group.harness)}" data-open-path="accounts/${encodeURIComponent(group.harness)}">
         <span class="settings-head-glyph" aria-hidden="true">${providerMarkHtml(group.harness)}</span>
         <button type="button" class="settings-head-open ui-hit-area" data-entry-open>
             <span class="ui-row-title">${escapeHtml(group.label)}${chipHtml(facts.chip)}</span>
@@ -225,11 +224,11 @@ function providerHeadHtml(group, facts) {
     </div>`;
 }
 
-// A key with a switch says where its press leads right after its title, so the switch alone ends the row; a fixed
-// key, which has none, keeps its sign at the end.
-function keyHeadHtml(head, busy) {
-    const use = head.fixed ? '' : switchHtml(`data-entry-switch aria-label="${escapeHtml(`Use ${head.title}`)}"${busy ? ' disabled aria-busy="true"' : ''}`, head.enabled);
-    return `<div class="ui-row settings-head" data-entry-id="${escapeHtml(head.id)}" data-open-path="${escapeHtml(head.path)}">
+// A key with a switch says where its press leads right after its title; a fixed key keeps its sign at the end.
+function keyHeadHtml(head) {
+    const use = head.fixed ? '' : `<label class="ui-switch"><input type="checkbox" role="switch" data-entry-switch aria-label="${escapeHtml(`Use ${head.title}`)}">`
+        + '<span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>';
+    return `<div class="ui-row settings-head" data-row-key="${escapeHtml(head.id)}" data-entry-id="${escapeHtml(head.id)}" data-open-path="${escapeHtml(head.path)}" data-edit-revision="${escapeHtml(head.revision || '')}">
         <span class="settings-head-glyph" aria-hidden="true">${providerIconHtml(head.card) || KEY_GLYPH}</span>
         <button type="button" class="settings-head-open ui-hit-area" data-entry-open>
             <span class="ui-row-title" data-i18n-skip><span>${use ? doorNameHtml(head.title) : escapeHtml(head.title)}</span>${chipHtml(head.chip)}</span>
@@ -237,6 +236,15 @@ function keyHeadHtml(head, busy) {
         </button>
         <div class="ui-row-actions">${use || CHEVRON}</div>
     </div>`;
+}
+
+// A switch shows the press while its write is out. Patch the control, not the markup that holds its focus.
+function paintKeySwitch(input, checked, busy) {
+    if (input.hasAttribute('checked') !== checked) input.toggleAttribute('checked', checked);
+    if (input.checked !== checked) input.checked = checked;
+    if (input.disabled !== busy) input.disabled = busy;
+    if (input.getAttribute('aria-checked') !== String(checked)) input.setAttribute('aria-checked', String(checked));
+    if (busy) input.setAttribute('aria-busy', 'true'); else if (input.hasAttribute('aria-busy')) input.removeAttribute('aria-busy');
 }
 
 const doorHtml = (card) => `<button type="button" class="ui-row settings-row" data-kind="door" data-open-path="${card.path || keyPath(card.kind)}"${card.hint ? '' : ' data-no-meta'}>
@@ -291,26 +299,23 @@ function mountList(container, { ctx = {} }) {
         </section>`;
     const find = (selector) => container.querySelector(selector);
     const [providersEl, keysEl, moreEl, otherEl, fold] = ['[data-provider-rows]', '[data-key-rows]', '[data-more-rows]', '[data-other-rows]', '[data-settings-fold]'].map(find);
-    const drawn = { providers: '', unknown: '', keys: '', more: '', other: '' };
-    const busy = new Set();   // keys whose switch is in flight
+    const switching = new Map();   // a key whose switch is in flight → the value pressed
     let settings = null;
     let skills = [];
     const otherRows = new Map();  // each row keeps its field, caret and result while the skills list arrives
     let reveal = '';
     let gone = false;
-    // A list is drawn again only when its words changed, so a head that holds focus is not replaced under it.
-    const put = (name, host, html) => { if (drawn[name] !== html) host.innerHTML = drawn[name] = html; };
-    // The provider heads are written whole — a program the inventory adds changes every head's words — so the
-    // control that held focus takes it back by its own provider and action, without scrolling to it. A control
-    // no longer drawn takes nothing: a rebuild never moves the reader into the navigation or the first row.
-    const putHeads = (html) => {
-        if (drawn.providers === html) return;
+    // Each head keeps its nodes by its provider or key (kept_rows.js), so a read, a program the inventory adds or a
+    // neighbour's new words never take the head a reader is on or pressing (#3345). A control drawn anew in its own
+    // head (an Install that became Install & connect) takes the focus back, without scrolling to it; one no longer
+    // drawn takes nothing: a read never moves the reader into the navigation or the first row.
+    const putHeads = (htmls) => {
         const active = (container.ownerDocument || globalThis.document)?.activeElement;
         const row = active && providersEl.contains(active) ? active.closest?.('[data-entry-id]') : null;
         const held = row && active.hasAttribute?.('data-program-install') ? '[data-program-install]'
             : row && active.hasAttribute?.('data-entry-open') ? '[data-entry-open]' : '';
-        providersEl.innerHTML = drawn.providers = html;
-        if (held) restoreFocusWithoutReveal([...providersEl.children]
+        patchMarkupRows(providersEl, htmls);
+        if (held && !providersEl.contains(active)) restoreFocusWithoutReveal([...providersEl.children]
             .find((node) => node.dataset.entryId === row.dataset.entryId)?.querySelector(held));
     };
     // The engine's programs, as any surface of this session last read them; this list asks once when shown and never
@@ -397,7 +402,7 @@ function mountList(container, { ctx = {} }) {
         putHeads(groups.map((group) => providerHeadHtml(group, providerRowFacts(group, { accountsRead, asked,
             program: knownProgram(group.harness), missing: missingOf(group.harness),
             pending: providerPending(programs.view(group.harness)),
-            lastKnown: Boolean(group.lastKnown) }))).join(''));
+            lastKnown: Boolean(group.lastKnown) }))));
         const unknown = find('[data-programs-unknown]');
         // A refused inventory stands though this list's own last answer was a cached success: the refusal's words and
         // the press that reads the programs again stay, so a cache never hides why a program is missing.
@@ -406,7 +411,7 @@ function mountList(container, { ctx = {} }) {
         // An engine this client's own current read sees serving (`daemonAnswered`) keeps its refusal's own words and
         // the press that only reads the programs again; a retained 'running' row behind a request that died promises
         // nothing, so the press that says it starts the daemon stands wherever the store does not answer that it serves.
-        put('unknown', unknown, unknown.hidden ? '' : programsUnknownHtml({
+        writeHtml(unknown, unknown.hidden ? '' : programsUnknownHtml({
             starts: engineAnswers(store, payload) ? 'reads the programs again' : wakeWords(payload),
             busy: waking, error: findError, reason: sectionReason(refused),
             // While a press that starts nothing is reading the programs, say what it is doing instead of a start.
@@ -430,9 +435,12 @@ function mountList(container, { ctx = {} }) {
         fmtInto(find('[data-model-keys-title]'), counts?.membership ? 'API and membership keys' : 'API keys');
         fmtInto(find('[data-model-keys-lead]'), counts?.membership ? MEMBERSHIP_KEYS_LEAD : API_KEYS_LEAD);
         const { keys, more } = keyHeads(settings);
-        put('keys', keysEl, keys.map((head) => keyHeadHtml(head, busy.has(head.id))).join('')
-            || '<p class="settings-card-note">No API key yet.</p>');
-        put('more', moreEl, more.map(doorHtml).join(''));
+        patchMarkupRows(keysEl, keys.length ? keys.map(keyHeadHtml) : ['<p class="settings-card-note">No API key yet.</p>']);
+        keys.forEach(({ id, enabled }, i) => {
+            const input = keysEl.children[i].querySelector('[data-entry-switch]');
+            if (input) paintKeySwitch(input, switching.get(id) ?? enabled, switching.has(id));
+        });
+        writeHtml(moreEl, more.map(doorHtml).join(''));
         fold.hidden = !more.length;
         if (!keys.length) fold.open = true;
         const added = reveal && [...keysEl.querySelectorAll('[data-entry-id]')].find((node) => node.dataset.entryId === reveal);
@@ -496,22 +504,27 @@ function mountList(container, { ctx = {} }) {
         }).catch(() => {});
         const document = await Promise.resolve().then(() => ctx.readSettings()).catch(() => null);
         if (gone) return;
-        settings = document || settings;
+        settings = settingsSnapshot() || document || settings;  // landed switch state can paint, but only a GET issues a new edit revision
         paint();
     }
 
     async function switchKey(input) {
-        const head = input.closest('[data-entry-id]');
-        const [kind, name = ''] = head.dataset.entryId.split('@');
-        busy.add(head.dataset.entryId);
-        Object.assign(input, { disabled: true }).setAttribute('aria-busy', 'true');
-        const outcome = await setKeyEnabled({ kind, name }, input.checked, { ask: ctx.ask });
-        busy.delete(head.dataset.entryId);
+        const { entryId: id, editRevision: revision } = input.closest('[data-entry-id]').dataset;
+        const [kind, name = ''] = id.split('@');
+        const doc = container.ownerDocument || globalThis.document, held = doc?.activeElement === input;
+        const checked = input.checked;
+        switching.set(id, checked);
+        paintKeySwitch(input, checked, true);
+        const outcome = await setKeyEnabled({ kind, name }, checked, { ask: ctx.ask, revision });
+        switching.delete(id);
         if (gone) return;
         const keys = apiConnections(settings || {});
         setResult(find('[data-entry-result]'), landed(outcome) ? referencesLine(outcome, keys) : editorLine(outcome, 'Saved', keys));
-        drawn.keys = '';   // the switch shows what is stored again, whatever the write answered
         await read();
+        // The switch shows what is stored again, whatever the write answered: one the read left as it was drawn is
+        // turned back from a refused press, and the caret the press held stays on its switch while that stands.
+        const now = [...keysEl.children].find((node) => node.dataset?.entryId === id)?.querySelector('[data-entry-switch]');
+        if (!gone && now && held && [input, doc.body, null].includes(doc.activeElement ?? null)) restoreFocusWithoutReveal(now);
     }
 
     const onClick = (event) => {
@@ -547,6 +560,7 @@ function mountList(container, { ctx = {} }) {
     };
     const onPage = (event) => { if (event.detail?.page !== 'settings') otherRows.forEach(({ handle }) => handle.leave()); };
     const offStore = store.subscribe((view) => paintProviders(view), { visible: () => false });
+    const stopFollowing = onSettingsRead((doc) => { settings = doc; paintKeys(); });
     const win = globalThis.window;
     container.addEventListener('click', onClick);
     container.addEventListener('change', onChange);
@@ -566,6 +580,7 @@ function mountList(container, { ctx = {} }) {
         gone = true;
         if (list === mine) list = null;
         offStore();
+        stopFollowing();
         programs.dispose();
         otherRows.forEach(({ handle, secrets }) => { handle.dispose(); secrets.dispose(); });
         container.removeEventListener('click', onClick);

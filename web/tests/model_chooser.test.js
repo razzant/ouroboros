@@ -37,7 +37,7 @@ test('the supplying-program footer closes the hidden popup outside the selectabl
 // What the page's overlay leaves alone (web/modules/i18n.js): a node marked so, or inside one, never changes language.
 const OVERLAY_SKIPS = '[data-i18n-skip], [data-i18n-authored], [data-i18n-fmt]';
 
-test('a typed model id is invited, never refused: one sentence under an unlisted id and in its empty list', () => {
+test('an empty suggestion list leaves one help line, without a popup over the form actions', () => {
     // Owner decision 27.11.2026 (#4375 item 1): the words say that any id the source supports can be entered, and
     // promise nothing about its availability; the Model sheet says the same sentence under its field. Plain words of
     // the page, so its overlay says them in the interface language where they stand and again after a switch or a late
@@ -55,12 +55,11 @@ test('a typed model id is invited, never refused: one sentence under an unlisted
     const typed = (text) => { input.value = text; input.emit('input'); };
     assert.equal(status.hidden, true, 'nothing typed: no help');
     typed('owner/new-model');
-    assert.deepEqual([status.hidden, status.textContent, empty()?.textContent], [false, HELP, HELP],
-        'an unlisted id: the help under the field, and the same words where its suggestions would stand');
-    assert.deepEqual([status.closest(OVERLAY_SKIPS), empty().closest(OVERLAY_SKIPS)], [null, null],
-        'both are the overlay\'s words: never held in the language they were first drawn in');
+    assert.deepEqual([status.hidden, status.textContent, empty(), input.getAttribute('aria-expanded')], [false, HELP, null, 'false']);
+    assert.equal(doc.body.querySelector('[data-model-popup]').hidden, true);
+    assert.equal(status.closest(OVERLAY_SKIPS), null, 'the help is still translated in place');
     typed('vendor/listed');
-    assert.deepEqual([status.hidden, empty()], [true, null], 'a listed id: its suggestion, no help');
+    assert.deepEqual([status.hidden, empty(), input.getAttribute('aria-expanded')], [true, null, 'true'], 'a listed id still has a suggestion');
     dispose();
     // A chooser that does not label an unlisted id keeps its own words for an empty list.
     const { doc: plain } = domDouble({ parseHtml: true });

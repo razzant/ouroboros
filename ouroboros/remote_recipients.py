@@ -559,14 +559,22 @@ def _keep_checker(prepared: Dict[str, Any], before: Mapping[str, Any], removed: 
     role map is written: the pinned checker reads its tier as the document does, or it is not kept."""
     from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY, local_lane_label, normalize_model_role_options,
                                        retained_processing_pair)
+    from ouroboros.settings_launch_inputs import has_role_map_layer, without_unset, write_role_map_edits
 
     try:
         previous = _checker_route(before)
         model, local, values = previous
         prepared[_PIN_KEYS[0]] = local_lane_label(model, local)
         kept = retained_processing_pair(prepared)
+        effective = _effective(without_unset(prepared, removed))  # a launch entry stays inherited if it serves the pinned route
         for key, value in zip(_PIN_KEYS[1:], values):
             if kept and key == MODEL_PROCESSING_PREFERENCES_KEY:
+                continue
+            if key not in prepared or has_role_map_layer(prepared, key):
+                current = normalize_model_role_options(key, effective.get(key))[0]
+                empty = 0 if type(value) is int else ""
+                if current.get("safety", empty) != value:
+                    write_role_map_edits(prepared, prepared, {key: {"safety": value or empty}})
                 continue
             options = dict(normalize_model_role_options(key, prepared.get(key, before.get(key)))[0])
             if options.get("safety") == value or (not value and "safety" not in options):
@@ -575,7 +583,7 @@ def _keep_checker(prepared: Dict[str, Any], before: Mapping[str, Any], removed: 
             if value:
                 options["safety"] = value
             prepared[key] = normalize_model_role_options(key, options)[1]
-        return _checker_route(_effective({k: v for k, v in prepared.items() if k not in removed})) == previous
+        return _checker_route(_effective(without_unset(prepared, removed))) == previous
     except ValueError:
         log.warning("Safety's checker could not be kept as it is", exc_info=True)
         return False
@@ -586,6 +594,7 @@ def _clear_following_options(prepared: Dict[str, Any], before: Mapping[str, Any]
     """Do not carry an unchanged account or manual window to a different engine via an inherited role."""
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, normalize_model_role_options
     from ouroboros.route_choice import following_route
+    from ouroboros.settings_launch_inputs import has_role_map_layer, write_role_map_edits
 
     def location(role, settings):
         return _remote_engine(*following_route(role, read=settings.get))
@@ -601,9 +610,12 @@ def _clear_following_options(prepared: Dict[str, Any], before: Mapping[str, Any]
         reset = [role for role in moved if new.get(role) and new[role] == old.get(role)]
         if reset:
             for role in reset:
-                del new[role]
                 cleared.setdefault(role, []).append(label)
-            prepared[key] = normalize_model_role_options(key, new)[1]
+            if key not in prepared or has_role_map_layer(prepared, key):
+                empty = 0 if key == MODEL_CONTEXT_WINDOWS_KEY else ""
+                write_role_map_edits(prepared, prepared, {key: dict.fromkeys(reset, empty)})
+            else:
+                prepared[key] = normalize_model_role_options(key, {role: value for role, value in new.items() if role not in reset})[1]
     if not cleared:
         return ""
     names = "; ".join(f"{_ROUTE_NAMES[role]}: {' and '.join(options)}" for role, options in cleared.items())
@@ -618,6 +630,7 @@ def judge_settings_write(stored: Optional[Mapping[str, Any]], prepared: Dict[str
     Safety's checker. Refuses or previews before anything is saved, else writes the record: the grants still standing
     and those the owner's answer confirmed."""
     from ouroboros.model_slots import retained_processing_pair
+    from ouroboros.settings_launch_inputs import without_unset
 
     document, removed = (dict(stored) if isinstance(stored, Mapping) else {}), {*unset, SCOPES_KEY}
     main_chat_only = _MAIN_CHAT_CHOICE.get()
@@ -625,7 +638,7 @@ def judge_settings_write(stored: Optional[Mapping[str, Any]], prepared: Dict[str
         _keep_stored(prepared, document)
         return
     before = _effective(document, present=isinstance(stored, Mapping))
-    after = _effective({key: value for key, value in prepared.items() if key not in removed})
+    after = _effective(without_unset(prepared, removed))
     known = engines(after)
     kept_checker = None
     if main_chat_only:

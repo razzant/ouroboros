@@ -257,13 +257,13 @@ class _HeldEvents:
         return self.queue.put_nowait(event)
 
 
-def entry(wid, in_q, out_q, *rest):
+def entry(wid, in_q, out_q, *rest, **kwargs):
     from supervisor import worker_process
-    getattr(worker_process, "real_worker_main", worker_process.worker_main)(wid, _Tasks(in_q), out_q, *rest)
+    getattr(worker_process, "real_worker_main", worker_process.worker_main)(wid, _Tasks(in_q), out_q, *rest, **kwargs)
 
 
-def held_entry(wid, in_q, out_q, *rest):
-    entry(wid, in_q, _HeldEvents(out_q, in_q), *rest)
+def held_entry(wid, in_q, out_q, *rest, **kwargs):
+    entry(wid, in_q, _HeldEvents(out_q, in_q), *rest, **kwargs)
 '''
 
 # One server life. Its workers start through the real spawn_worker_process on forkserver,

@@ -254,13 +254,15 @@ def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload
         # server's own policy, so a carried conversation reaches the model as the server would. An
         # unstated child falls back to the legacy worker default (no proxy) in ``transport_no_proxy``.
         from ouroboros.utils import transport_no_proxy
+        from ouroboros.settings_integrity import worker_launch_inputs
 
         start_method = getattr(ctx, "get_start_method", None)
         no_proxy = str(start_method() if callable(start_method) else "") == "fork" or transport_no_proxy()
         args = (wid, in_q, out_q, str(repo_dir), str(drive_root), _current_custody_session_id(), child, no_proxy)
-        # Only a child of the start an assisted update owns is told its base; every other starts exactly as before.
-        proc = (ctx.Process(target=worker_main, args=args, kwargs={"preload_base": preload_base}) if preload_base
-                else ctx.Process(target=worker_main, args=args))
+        kwargs = {"launch_inputs": worker_launch_inputs()}
+        if preload_base:  # only an assisted update's start names its base
+            kwargs["preload_base"] = preload_base
+        proc = ctx.Process(target=worker_main, args=args, kwargs=kwargs)
         proc.daemon = True
         proc.start()
     except BaseException:
@@ -409,7 +411,7 @@ def _configure_worker_logging() -> None:
 
 def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
                 custody_session_id: str = "", stop_socket=None, transport_no_proxy: Any = None,
-                preload_base: str = "") -> None:
+                preload_base: str = "", *, launch_inputs: dict[str, str] | None = None) -> None:
     import os as _os
     # Mark this process as a worker BEFORE importing the agent/LLM stack (a process fact:
     # ownership, lifelines, custody), and state the spawner's transport policy beside it
@@ -438,6 +440,10 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
     # Before ANY import that resolves the update-tx marker through git_ops (see
     # _bind_worker_repo_root): a spawned child would otherwise gate on the hardcoded default repo.
     _bind_worker_repo_root(repo_dir, drive_root)
+    if launch_inputs is not None:  # only the trusted pool's Process bootstrap passes these, never a task
+        from ouroboros.settings_integrity import bind_worker_launch_inputs
+
+        bind_worker_launch_inputs(launch_inputs)
     try:
         _configure_worker_logging()
     except Exception:

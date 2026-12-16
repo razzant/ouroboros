@@ -39,7 +39,7 @@ class SkillMcpConnectServer(TypedDict):
     title: str
     change: Literal["add", "enable", "repair", "unchanged", "conflict"]
     conflict: str  # why a same-id row blocks it; "" otherwise
-    row: Optional[Dict[str, Any]]  # the exact MCP_SERVERS row after the confirm; null for a conflict
+    row: Optional[Dict[str, Any]]  # the binding's configuration without credentials or process variables; null for a conflict
     task_session: bool
     browser_policy: bool
     executable: NotRequired[Dict[str, Any]]  # preview: {command, args, cwd} derived now, never stored

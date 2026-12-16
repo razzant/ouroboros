@@ -19,7 +19,10 @@ from __future__ import annotations
 
 import logging
 import pathlib
-from typing import Any, Dict, List, Optional
+import uuid
+from collections import OrderedDict
+from threading import Lock
+from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.utils import utc_now_iso
 
@@ -686,7 +689,7 @@ def _reconcile_delegated_runs_on_kill(q: Any, task_id: str) -> List[str]:
     return list(_audit_delegated_runs_on_kill(q, task_id).get("unreconciled") or [])
 
 
-def _stop_open_tree_runs(q: Any, task_id: str, intent: Optional[Dict[str, Any]]) -> None:
+def _stop_open_tree_runs(q: Any, task_id: str, intent: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The cascade's verdict over its tree's open delegated runs, before its postcondition.
 
     A member killed by the sweep cancels its own runs behind the owner's verdict, but a member that
@@ -694,9 +697,10 @@ def _stop_open_tree_runs(q: Any, task_id: str, intent: Optional[Dict[str, Any]])
     so a settled tree whose only live writer is such a run stays live. The owner's Stop of the tree
     is that verdict: ``stop_tree_runs`` cancels them attach-only, and the settled owners' stored
     custody disclosures are refreshed, as the kill path's fast lane does. A failure is logged and
-    judged by the postcondition, which counts every run still open as live.
+    judged by the postcondition. Return the observations for Logs only.
     """
     root = pathlib.Path(q.DRIVE_ROOT)
+    outcomes = []
     try:
         from ouroboros.delegate_custody_reconcile import stop_tree_runs
         from ouroboros.delegate_terminal import refresh_terminal_reconciliation
@@ -704,10 +708,120 @@ def _stop_open_tree_runs(q: Any, task_id: str, intent: Optional[Dict[str, Any]])
         action = (intent or {}).get("followup_stop") or {}
         outcomes = stop_tree_runs(root, task_id, owner_stop=action if action.get("source") in
                                  {"http_cascade", "http_single", "owner", "owner_stop"} else None)
-        for owner in sorted({str(row.get("task_id") or "") for row in outcomes} - {""}):
+        # A local handshake failure is a new observation here, not new reconciliation work.
+        for owner in sorted({str(row.get("task_id") or "") for row in outcomes
+                             if not row.get("transport_unavailable") or "stop_intent" in row} - {""}):
             refresh_terminal_reconciliation(root, owner, trigger="kill_path_clear")
     except Exception:
         log.warning("Cascade could not stop the open delegated runs of %s", task_id, exc_info=True)
+    return outcomes
+
+
+# The same observation feeds the ledger and the HTTP incident decision. It belongs to this drive of Stop,
+# never to a later pass or a control decision. A hand-back is recorded by its custody branch, not inferred from prose.
+class CascadeObservation:
+    def __init__(self) -> None:
+        self.member_waits: Dict[str, str] = {}
+        self.carriers: Dict[str, Tuple[dict, tuple]] = {}
+        self.descendants: frozenset[str] = frozenset()
+        self.episode: Optional[Dict[str, Any]] = None
+
+    def witnessed_carrier(self, task_id: str, running: Any) -> str:
+        captured = self.carriers.get(task_id)
+        return (self.member_waits[task_id] if captured and running is captured[0]
+                and _carrier_stamp(running) == captured[1] else "")
+
+    def accounts_for(self, intent: Dict[str, Any]) -> bool:
+        """This pass is explained under its own press; a newer press of the same open request changes no fact of it."""
+        return self.episode is not None and bool(intent.get("request_id")) and self.episode["request_id"] == intent["request_id"]
+
+    def snapshot_subtree(self, q: Any, task_id: str, intent: dict, cancel_order: List[str], resweep: bool) -> None:
+        """A membership change in this drive, in the captured press's Stop timeline. No empty initial snapshot."""
+        from ouroboros.cancel_intents import _episode
+
+        descendants = [tid for tid in cancel_order if tid != task_id]
+        members = frozenset(descendants)
+        if members == self.descendants:
+            return
+        try:
+            q.append_jsonl(pathlib.Path(q.DRIVE_ROOT) / "logs" / "supervisor.jsonl", {
+                "ts": utc_now_iso(), "type": "task_cancel_subtree_snapshot", "root_task_id": task_id,
+                "cancel_record_id": uuid.uuid4().hex, **_episode(intent),
+                "descendant_task_ids": descendants, "descendant_count": len(descendants),
+                "resweep": resweep,
+            })
+            self.descendants = members
+        except Exception:
+            log.warning("Failed to log the cascade snapshot for %s", task_id, exc_info=True)
+
+
+def _carrier_stamp(meta: dict) -> tuple:
+    return meta.get("phase_generation"), meta.get("attempt"), meta.get("worker_id")
+
+
+_PRODUCER_WAITS = frozenset({"post_task_synthesis", "review_operation", "review_controller_unverified",
+                             "delegated_run", "inline_presence", "inline_executor"})
+# Best-effort suppression of unchanged diagnostics, not durable state or input to Stop. No I/O under this lock.
+_cascade_wait_lock = Lock()
+_cascade_waits: OrderedDict = OrderedDict()
+
+
+def _delegated_wait(outcomes: List[Dict[str, Any]]) -> Tuple[str, str]:
+    from ouroboros.delegate_custody import CANCEL_CONFIRMED, CANCEL_REQUESTED
+
+    observed = [row for row in outcomes if row.get("run_id") and row.get("action") != "absent"
+                and row.get("outcome") != CANCEL_CONFIRMED and row.get("settled") is not True]
+    for label, matches in (
+        ("delegated_cancel_refused", lambda row: row.get("control_refused") is True),
+        ("delegated_engine_unavailable", lambda row: row.get("transport_unavailable")),
+        ("delegated_run_unreadable", lambda row: row.get("action") == "unreadable"),
+    ):
+        if row := next((row for row in observed if matches(row)), None):
+            return label, str(row.get("reason") or "")
+    if observed and all(row.get("outcome") == CANCEL_REQUESTED for row in observed):
+        return "delegated_run", ""
+    return "delegated_stop_unconfirmed", ""
+
+
+def report_unsettled_cascade(
+    q: Any, task_id: str, intent: Optional[Dict[str, Any]], failed: List[str], waiting: str,
+    *, run_observations: Optional[List[Dict[str, Any]]] = None,
+    observation: Optional[CascadeObservation] = None,
+) -> None:
+    """A typed diagnostic of the existing postcondition and observations; never an input to settlement."""
+    from ouroboros.cancel_intents import _episode, record_cascade_wait
+
+    episode = _episode(intent or {})
+    key = (str(q.DRIVE_ROOT), task_id, episode["request_id"])
+    cooperative = observation.member_waits if observation else {}
+    # A Presence runner outside the queue has no postcondition row; custody witnessed its own stop check.
+    if observation is not None and not waiting and failed and all(cooperative.get(tid) == "inline_presence"
+                                      and tid not in observation.carriers for tid in failed):
+        waiting = "inline_presence"
+    if any(tid not in cooperative for tid in failed) or waiting not in _PRODUCER_WAITS or not episode["request_id"]:
+        if observation is not None:
+            observation.episode = None
+        with _cascade_wait_lock:
+            _cascade_waits.pop(key, None)  # a later return to the old wait is a transition, not a duplicate
+        log.error("Subtree cancellation for %s did not settle (failed=%s, live=%s)", task_id, failed, waiting or "-")
+        return
+    code, reason = waiting, ""
+    if waiting == "delegated_run" or run_observations:
+        run_code, run_reason = _delegated_wait(run_observations or [])
+        if waiting == "delegated_run" or run_code in {
+            "delegated_cancel_refused", "delegated_engine_unavailable", "delegated_run_unreadable",
+        }:
+            code, reason = run_code, run_reason
+    if observation is not None:
+        observation.episode = episode
+    reading = (episode.get("control_id"), code, reason)
+    with _cascade_wait_lock:
+        previous = _cascade_waits.pop(key, None)
+        _cascade_waits[key] = reading
+        if len(_cascade_waits) > 1024:
+            _cascade_waits.popitem(last=False)
+    if previous != reading:
+        record_cascade_wait(q.DRIVE_ROOT, task_id, intent, code, reason=reason)
 
 
 def _cascade_delivery_row_locked(q: Any, task_id: str) -> Dict[str, Any]:
@@ -729,7 +843,7 @@ def _cascade_delivery_row_locked(q: Any, task_id: str) -> Dict[str, Any]:
 
 def _finish_captured_chat_turn(
     q: Any, task_id: str, turn: Dict[str, Any], *, intent: Optional[Dict[str, Any]] = None,
-    deliver: bool = True,
+    deliver: bool = True, observation: Optional[CascadeObservation] = None,
 ) -> str:
     """Custody's half of stopping the in-process direct-chat turn: the lane
     arms the cooperative stop and waits its short bound
@@ -764,13 +878,15 @@ def _finish_captured_chat_turn(
     if outcome == DIRECT_TURN_STOP_LIVE:
         _release_intent_claim(
             q, task_id, error="direct chat turn has not reached its next step yet",
-            intent=intent,
+            intent=intent, waiting_for="direct_turn",
         )
         return CANCEL_FAILED
     if post_task_synthesis_in_flight(q.DRIVE_ROOT, task_id):
+        if observation is not None:
+            observation.member_waits[task_id] = "post_task_synthesis"
         _release_intent_claim(
             q, task_id, error="post-task synthesis of the direct chat turn is still running",
-            intent=intent,
+            intent=intent, waiting_for="post_task_synthesis",
         )
         return CANCEL_FAILED
     from supervisor.active_activity import get_direct_activity_registry
@@ -790,7 +906,7 @@ def _finish_captured_chat_turn(
 
 def finish_in_process_turn(q: Any, task_id: str, turn: Optional[Dict[str, Any]], row: Dict[str, Any], *,
                            intent: Optional[Dict[str, Any]] = None, deliver: bool = True,
-                           runner_owned: bool = False) -> Optional[str]:
+                           runner_owned: bool = False, observation: Optional[CascadeObservation] = None) -> Optional[str]:
     """Custody of a task no queue map holds but this process runs, else ``None``: a direct chat turn or its
     billing synthesis takes ``_finish_captured_chat_turn``. An inline Presence turn the census witnesses or
     cannot rule out (``presence_execution_witness``) reads this open intent and its runner writes the terminal
@@ -805,10 +921,14 @@ def finish_in_process_turn(q: Any, task_id: str, turn: Optional[Dict[str, Any]],
     from supervisor.task_lifecycle import SETTLED_ALREADY, _release_intent_claim, _settle_intent
     from supervisor import workers
     if turn is not None or workers.get_direct_chat_agent(task_id) is not None or post_task_synthesis_in_flight(q.DRIVE_ROOT, task_id):
-        return _finish_captured_chat_turn(q, task_id, turn, intent=intent, deliver=deliver)
+        return _finish_captured_chat_turn(q, task_id, turn, intent=intent, deliver=deliver, observation=observation)
     carried = isinstance(owner := (row or {}).get("execution_owner"), dict) and owner.get("kind") == "presence"
     if not (carried or runner_owned):
         return None
+    # Capture the pooled carrier before asking for its witness. A handoff before the postcondition
+    # must not let the previous carrier's observation excuse a different active worker.
+    carrier = q.RUNNING.get(task_id) if runner_owned and observation is not None else None
+    stamp = _carrier_stamp(carrier) if isinstance(carrier, dict) else None
     live = presence_execution_witness(task_id, drive_root=pathlib.Path(q.DRIVE_ROOT))
     current = _load_result_row(q, task_id) or row  # read after the witness: an end in between is settled
     if not (settled := settled_status_of(current)):
@@ -821,7 +941,12 @@ def finish_in_process_turn(q: Any, task_id: str, turn: Optional[Dict[str, Any]],
             error = "Presence turn has not reached its next stop check"
         else:  # the pooled author left its census before its terminal: the next pass reads its worker again
             error = "Presence author no longer witnessed before its terminal"
-        _release_intent_claim(q, task_id, intent=intent, error=error)
+        waiting_for = "inline_presence" if live is True else ""
+        if waiting_for and observation is not None:
+            observation.member_waits[task_id] = waiting_for
+            if stamp is not None:
+                observation.carriers[task_id] = (carrier, stamp)
+        _release_intent_claim(q, task_id, intent=intent, error=error, waiting_for=waiting_for)
         return CANCEL_FAILED
     stopped = (settled == "cancelled" and bool(intent) and isinstance(origin := current.get("cancel_origin"), dict)
                and origin.get("request_id") == intent.get("request_id"))

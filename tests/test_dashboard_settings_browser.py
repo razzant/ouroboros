@@ -87,8 +87,9 @@ def _open(ui, *, tab=None, width=1087, height=740, consciousness=None, touch=Fal
             return
         body = route.request.post_data_json
         saves.append(body)
-        changes = {key: {"old": ui["settings"].get(key), "new": value, "token": f"{key}@{len(saves)}"} for key, value in body.items()}
-        ui["settings"].update(body)
+        keys = {key: value for key, value in body.items() if key != "if_unchanged"}
+        changes = {key: {"old": ui["settings"].get(key), "new": value, "token": f"{key}@{len(saves)}"} for key, value in keys.items()}
+        ui["settings"].update(keys)
         route.fulfill(content_type="application/json", body=json.dumps({"status": "saved", "changes": changes}))
 
     def quota(route):
@@ -262,7 +263,7 @@ def test_the_wake_range_is_typed_in_minutes_sent_in_seconds_and_keeps_its_unit_w
     page.fill(shortest, "1.5")
     page.keyboard.press("Tab")
     said("Saved · applies from the next wake · was 5 to 120 min · Undo")
-    assert saves == [{"OUROBOROS_BG_WAKEUP_MIN": 90, "OUROBOROS_BG_WAKEUP_MAX": 7200}], saves
+    assert [{key: value for key, value in save.items() if key != "if_unchanged"} for save in saves] == [{"OUROBOROS_BG_WAKEUP_MIN": 90}], saves
     assert shown() == ["90", "to", "7200", "s"], "left, 90 s is not a whole minute: the range reads in seconds"
     # The longest has the focus when another device makes the pair whole minutes: the read keeps seconds.
     page.focus(longest)
@@ -274,12 +275,12 @@ def test_the_wake_range_is_typed_in_minutes_sent_in_seconds_and_keeps_its_unit_w
     page.fill(longest, "600")
     page.keyboard.press("Tab")
     said("Saved · applies from the next wake · was 2 to 120 min · Undo")
-    assert saves[-1] == {"OUROBOROS_BG_WAKEUP_MIN": 120, "OUROBOROS_BG_WAKEUP_MAX": 600}, "its 600 went out as the seconds it read"
+    assert {key: value for key, value in saves[-1].items() if key != "if_unchanged"} == {"OUROBOROS_BG_WAKEUP_MAX": 600}
     assert shown() == ["2", "to", "10", "min"]
     page.click(f"{row} [data-setting-undo]")
     said("Saved · applies from the next wake · was 2 to 10 min · Undo")
     assert {key: value for key, value in saves[-1].items() if key != "if_unchanged"} == {
-        "OUROBOROS_BG_WAKEUP_MIN": 120, "OUROBOROS_BG_WAKEUP_MAX": 7200}, saves[-1]
+        "OUROBOROS_BG_WAKEUP_MAX": 7200}, saves[-1]
     assert shown() == ["2", "to", "120", "min"], "Undo put the exact seconds back"
 
 
@@ -340,7 +341,7 @@ def test_a_translated_wake_range_keeps_its_words_while_in_use_and_writes_them_on
     page.keyboard.type("1.5")
     page.keyboard.press("Tab")
     word_is("с")
-    assert saves == [{"OUROBOROS_BG_WAKEUP_MIN": 90, "OUROBOROS_BG_WAKEUP_MAX": 7200}], saves
+    assert [{key: value for key, value in save.items() if key != "if_unchanged"} for save in saves] == [{"OUROBOROS_BG_WAKEUP_MIN": 90}], saves
     assert sorted(page.evaluate("() => window.wakeWrites")) == ["Longest wait, in seconds", "Shortest wait, in seconds", "s"]
     with page.expect_response(_answers("/api/settings")) as reread:
         page.evaluate(NOW)

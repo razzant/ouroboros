@@ -470,7 +470,7 @@ def _save_main_before_claim(mutate, row, claim, action, require_live, request, b
 
     with settings_document_mutation():
         record_settings_change(request, _owner_update_settings(change, boundary=boundary, commit_if_current=commit_wait,
-            authored_keys=model_role_setting_keys(role), allow_safety_lowering=True))
+            authored_keys=model_role_setting_keys(role), allow_safety_lowering=True, role_options="main"))
     return row
 
 
@@ -664,7 +664,7 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
         if not applied:
             if action.get("persist_role"):
                 from ouroboros.gateway.owner_settings import _owner_update_settings
-                from ouroboros.model_slots import apply_model_role_override, model_role_setting_keys
+                from ouroboros.model_slots import MODEL_ROLE_SETTINGS, apply_model_role_override, model_role_setting_keys
 
                 if row.get("saved_request_id") != action["request_id"]:
                     role = row["role"]
@@ -718,7 +718,8 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
                         try:
                             record_settings_change(request, _owner_update_settings(  # the writer's receipt, as Settings
                                 transform, boundary=boundary, commit_if_current=save_role, allow_safety_lowering=True,
-                                authored_keys=model_role_setting_keys(role)))
+                                authored_keys=model_role_setting_keys(role),
+                                role_options=role.partition(":")[0] if role.partition(":")[0] in MODEL_ROLE_SETTINGS else ""))
                         except Exception:
                             if not direct_delivery:
                                 # Prove no letter/ACK and fence the claim before another Settings writer enters.

@@ -78,6 +78,7 @@ class InlineCarrier:
         self._started = False
         self.exitcode: Optional[int] = None
         self.stop_requested = False
+        self.stop_request_failed = False  # diagnostics only; a failed callback keeps the same Stop path
         self._on_stop = on_stop
 
     def start(self) -> None:
@@ -100,6 +101,7 @@ class InlineCarrier:
             try:
                 self._on_stop()
             except Exception:
+                self.stop_request_failed = True
                 log.debug("inline executor stop request failed", exc_info=True)
 
     kill = terminate

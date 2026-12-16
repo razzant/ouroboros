@@ -1658,3 +1658,129 @@ test('watchdogCloseReason clamps and rounds into three bounded integers', () => 
         'silent_ms=9999999999 tick_gap_ms=9999999999 hidden=1');
     assert.equal(watchdogCloseReason(1e12, 1e12, true).length <= 123, true);
 });
+
+// ---------------------------------------------------------------------------
+// A socket still closing when the next one starts (#4486): a dead peer holds a watchdog close for up to a minute,
+// and a send (or the reconnect timer) starts the next socket meanwhile.
+// ---------------------------------------------------------------------------
+
+function closingFirstSocket(ws) {
+    ws.connect();
+    const first = FakeSocket.instances.at(-1);
+    first.readyState = FakeSocket.OPEN;
+    first.onopen();
+    first.readyState = FakeSocket.CLOSING;  // closed by its watchdog, its close event not yet here
+    return first;
+}
+
+for (const late of ['connecting', 'open']) {
+    test(`a closing socket ends once when the next starts; its late close while the next is ${late} changes nothing`, async () => {
+        installEnv([{ body: { sha: 'abc' } }]);
+        const ws = new WS('ws://unused');
+        const heard = [];
+        ws.on('close', () => heard.push(FakeSocket.instances.length));
+        try {
+            const first = closingFirstSocket(ws);
+            ws.connect();  // the reconnect timer's call
+            const next = FakeSocket.instances.at(-1);
+            assert.deepEqual(heard, [1], 'its close is heard once, before the next socket exists');
+            assert.equal(ws.ws, next);
+            assert.deepEqual([ws._reconnectTimer, ws._uiRecoveryTimer, ws.reconnectDelay], [null, null, 1000],
+                'the next socket is the retry: none of its own, the backoff untouched');
+            if (late === 'open') { next.readyState = FakeSocket.OPEN; next.onopen(); }
+            first.readyState = FakeSocket.CLOSED;
+            first.onerror();
+            first.onclose();
+            assert.deepEqual(heard, [1], 'no second close');
+            assert.deepEqual([ws.ws, ws._reconnectTimer, ws.reconnectDelay], [next, null, 1000], 'and no retry');
+            if (late === 'connecting') { next.readyState = FakeSocket.OPEN; next.onopen(); }
+            assert.notEqual(ws._watchdogTimer, null, 'the next socket keeps its watchdog');
+            assert.equal(ws.isConnected(), true);
+        } finally {
+            await teardown(ws);
+        }
+    });
+}
+
+test("the next socket's watchdog outlives the late close of the socket it replaced and closes its own silence", async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: false });
+    try {
+        h.tick(1_050_000);  // visible and silent for 50 s
+        assert.equal(h.socket.closes[0][0], WATCHDOG_CLOSE_CODE);
+        h.socket.readyState = FakeSocket.CLOSING;  // a dead peer never answers the closing handshake
+        h.ws.connect();
+        const next = FakeSocket.instances.at(-1);
+        next.closes = [];
+        next.close = (...args) => { next.closes.push(args); };
+        next.readyState = FakeSocket.OPEN;
+        next.onopen();
+        const watchdog = h.ticks.at(-1);
+        h.socket.readyState = FakeSocket.CLOSED;
+        h.socket.onclose();  // a minute late
+        assert.equal(watchdog.cleared, false, 'the late close leaves the next watchdog armed');
+        h.tick(1_100_000);  // the next socket, silent for 50 s
+        assert.deepEqual(next.closes.map(([code]) => code), [WATCHDOG_CLOSE_CODE]);
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+for (const end of ['the next connect', 'its own close']) {
+    test(`a close listener that sends while a socket ends by ${end} starts the one next socket after the last observer`, async () => {
+        installEnv([{ body: { sha: 'abc' } }]);
+        const ws = new WS('ws://unused');
+        const answers = [];
+        const later = [];
+        ws.on('close', () => { if (!answers.length) answers.push(ws.send({ type: 'command', cmd: '/status' })); });
+        ws.on('close', () => later.push([FakeSocket.instances.length, ws.ws]));
+        try {
+            const first = closingFirstSocket(ws);
+            if (end === 'the next connect') ws.connect();
+            else { first.readyState = FakeSocket.CLOSED; first.onclose(); }
+            assert.deepEqual(later, [[1, null]], 'the later observer heard the end before any next socket');
+            assert.equal(FakeSocket.instances.length, 2, "one next socket, the listener's own");
+            assert.equal(answers[0].status, 'queued');
+            const next = FakeSocket.instances.at(-1);
+            assert.equal(ws.ws, next);
+            next.readyState = FakeSocket.OPEN;
+            next.onopen();
+            assert.deepEqual(next.sent.map(frame => JSON.parse(frame).cmd), ['/status']);
+        } finally {
+            await teardown(ws);
+        }
+    });
+}
+
+test('a throwing listener of an end or its status is reported, its neighbors still hear it, the send and the retry still happen', async (t) => {
+    const kept = { report: globalThis.reportError, error: console.error };
+    const reported = [];
+    globalThis.reportError = undefined;
+    console.error = (error) => { if (/listener failed/.test(String(error?.message))) reported.push(error.message); };
+    t.after(() => { globalThis.reportError = kept.report; console.error = kept.error; });
+    installEnv([{ body: { sha: 'abc' } }]);
+    const ws = new WS('ws://unused');
+    const heard = [];
+    ws.on(SERVER_ANSWERS_EVENT, () => { throw new Error('a status listener failed'); });
+    ws.on(SERVER_ANSWERS_EVENT, ({ serverAnswers }) => heard.push(`answers ${serverAnswers}`));
+    ws.on('close', () => { throw new Error('a view listener failed'); });
+    ws.on('close', () => heard.push('close'));
+    try {
+        closingFirstSocket(ws);
+        assert.equal(ws.send({ type: 'chat', content: 'kept' }).status, 'queued', 'the send keeps its answer');
+        assert.deepEqual([reported, heard], [['a view listener failed'], ['close']]);
+        const next = FakeSocket.instances.at(-1);
+        next.readyState = FakeSocket.OPEN;
+        next.onopen();
+        assert.equal(JSON.parse(next.sent[0]).content, 'kept');
+        ws._answeredAtAttempt = 0;  // the core answered before this attempt began: its end is said
+        next.readyState = FakeSocket.CLOSED;
+        next.onclose();
+        assert.deepEqual([reported, heard], [['a view listener failed', 'a status listener failed', 'a view listener failed'],
+            ['close', 'answers true', 'close']]);
+        assert.notEqual(ws._reconnectTimer, null, 'an ordinary close still retries');
+    } finally {
+        await teardown(ws);
+    }
+});
