@@ -372,12 +372,16 @@ function signature(view) {
         view.gaps.map((gap) => [gap.after_seq, gap.through_seq])]);
 }
 
+const heldProjections = new WeakMap();
+export const heldDelegatedRuns = record => heldProjections.get(record);
+
 /**
  * Project every delegated row in timeline order: each (run_id, seq) once within
  * the disclosed identity budgets, provisional windows folded once covered, and silent rows of
- * one run shown as its first row. Returns the items whose projection changed.
+ * one run shown as its first row. A paint may reconsider its held runs; model-only readers leave
+ * the painted views (and their source links) in place until that paint can proceed.
  */
-export function reconcileDelegatedItems(record) {
+export function reconcileDelegatedItems(record, interaction) {
     const observed = new Map();
     const coverage = new Map();
     for (const item of record?.items || []) {
@@ -429,8 +433,23 @@ export function reconcileDelegatedItems(record) {
         }
         views.push([item, view]);
     }
+    // Speech and technical observations move between lines of the same run. Hold the whole
+    // projection so its old and new owners cannot both show the same words. Raw items stay put.
+    let held = heldDelegatedRuns(record);
+    if (interaction !== undefined) {
+        held = null;
+        if (interaction) for (const [item, view] of views) {
+            if (interaction.holds(item) && item.delegatedSignature !== signature(view)) {
+                (held ??= new Set()).add(view.activity.run_id);
+                interaction.defer(item);
+            }
+        }
+        if (held) heldProjections.set(record, held);
+        else heldProjections.delete(record);
+    }
     const changed = [];
     for (const [item, view] of views) {
+        if (held?.has(view.activity.run_id)) continue;
         const shape = signature(view);
         if (item.delegatedSignature !== shape) changed.push(item);
         item.delegatedView = view;
@@ -707,5 +726,5 @@ export function appendDelegatedItem(record, summary, { ts, rawTs, syntheticKey, 
     };
     record.items.push(item);
     const others = reconcileDelegatedItems(record).filter((changed) => changed !== item);
-    return { timelineUpdate: others.length ? 'render' : 'append', patchIndex: -1 };
+    return { timelineUpdate: others.length || heldDelegatedRuns(record)?.has(item.activity.run_id) ? 'render' : 'append', patchIndex: -1 };
 }

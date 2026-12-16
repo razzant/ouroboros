@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatHistoryPager } from '../modules/chat_history.js';
-import { createHistoryReveal } from '../modules/chat_history_reveal.js';
+import { createHistoryReveal, protectedHistoryRows } from '../modules/chat_history_reveal.js';
 import { installDomDouble } from './dom_double.js';
 
 const recent = { messages: [{ history_id: 'chat:900', text: 'now' }], page_cursor: 'replay:recent', next_cursor: 'before:899',
@@ -147,6 +147,14 @@ test('a landing is the task’s card, else its own row, and nothing when the pag
     const header = { historyId: '', cardChain: [{ node: { dataset: { taskId: 't-c', historySource: 'progress', historyOffset: '100' } } }] };
     assert.equal(reveal.departure(header).cursor, 'replay:card');
     assert.equal(reveal.departure({ historyId: '' }).cursor, null);
+    // A helper's heading can inherit an outer history ID, which is not evidence for that helper.
+    const child = { root: header.cardChain[0].node, isSubagent: true, historyIds: new Set(['progress:100']) };
+    records.set('t-c', child);
+    const heading = { ...header, cardChain: [{ ...header.cardChain[0], taskId: 't-c' }], historyId: 'chat:1' };
+    assert.equal(reveal.departure(heading).cursor, 'replay:card');
+    child.historyIds.clear();
+    assert.equal(reveal.departure(heading).cursor, null, 'no sibling or ancestor replay for a heading without a source');
+    assert.equal(reveal.departure({ ...heading, lineKey: 'drawn-line' }).cursor, 'replay:here', 'an actual line keeps its own ID');
     assert.equal((await reveal.task('t-card', () => true)).target, card);
     assert.equal((await reveal.task('t-reply', () => true)).target, reply);
     assert.equal((await reveal.task('t-gone', () => true)).target, stamped, 'a released card is not a landing');
@@ -172,6 +180,71 @@ test('a landing is the task’s card, else its own row, and nothing when the pag
     assert.equal(await reveal.revisit('replay:here', () => true), false, 'a read that failed for now: try again');
     result = { status: 'error', error: { status: 409 } };
     assert.equal(await reveal.revisit('replay:here', () => true), 'gone', 'the room changed: that page is no longer there');
+});
+
+test('a visible card heading does not pin unrelated pages; a clipped row is protected if actually selected', () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div'), root = env.el('div', { className: 'chat-live-card',
+            dataset: { historySource: 'progress', historyOffset: '9' } });
+        const head = env.el('div'), timeline = env.el('div', { dataset: { liveTimeline: '1' } });
+        const hidden = env.el('div', { dataset: { historyId: 'progress:12' } });
+        const line = env.el('div', { dataset: { historyId: 'progress:13' } });
+        const rect = (node, top, bottom) => {
+            node.getBoundingClientRect = () => ({ top, bottom });
+            node.getClientRects = () => [node.getBoundingClientRect()];
+        };
+        env.doc.body.append(feed); feed.append(root); root.append(head, timeline); timeline.append(hidden, line);
+        rect(feed, 100, 400); rect(head, 120, 150); rect(timeline, 160, 300);
+        rect(hidden, 135, 155); rect(line, 200, 240);
+        const records = new Map([['child', { root, summaryButtonEl: head, historyIds: new Set(['progress:9', 'progress:12', 'progress:13']) }]]);
+        env.doc.getSelection = () => ({ isCollapsed: true });
+        assert.deepEqual([...protectedHistoryRows(feed, records)].sort(), ['progress:13', 'progress:9']);
+        env.doc.getSelection = () => ({ isCollapsed: false, rangeCount: 1,
+            getRangeAt: () => ({ intersectsNode: candidate => hidden === candidate }) });
+        assert.deepEqual([...protectedHistoryRows(feed, records)].sort(), ['progress:12', 'progress:13', 'progress:9']);
+    } finally { env.restore(); }
+});
+
+test('Back to a heading prefers a page of its own, can revisit its live borrowed placement, and rejects a retired stamp', async () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div');
+        const root = env.el('div', { className: 'chat-live-card',
+            dataset: { taskId: 'parent', historySource: 'progress', historyOffset: '300' } });
+        const head = env.el('button', { dataset: { liveSummaryButton: '' } });
+        const parent = { root, summaryButtonEl: head, historyIds: new Set(['progress:500']), items: [] };
+        const helper = { historyIds: new Set(['progress:300']) };
+        env.doc.body.append(feed); feed.append(root); root.append(head);
+        const records = new Map([['parent', parent], ['helper', helper]]);
+        const cursors = new Map([['progress:300', 'helper-page'], ['progress:500', 'parent-page'], ['chat:20', 'neighbour-page']]);
+        const reads = [];
+        const pager = { pageOf: id => cursors.get(id), revisit: async cursor => { reads.push(cursor); return { status: 'applied' }; } };
+        const reveal = createHistoryReveal({ pager, feed, records, present: () => true, reading: { claim: () => () => true } });
+        const stamp = { node: head, historyId: 'chat:20', cardChain: [{ node: root, taskId: 'parent' }], fallbacks: [{ historyId: 'chat:20' }] };
+        assert.deepEqual([...protectedHistoryRows(feed, records)], ['progress:300'], 'hold the placement, not the later owned row');
+        const own = reveal.departure(stamp);
+        assert.equal(own.cursor, 'parent-page', 'its own row can restore the parent without the helper page');
+        assert.equal(own.held(), true);
+        cursors.delete('progress:500');
+        assert.equal(own.held(), false);
+        parent.historyIds.clear();
+        const borrowed = reveal.departure(stamp);
+        assert.equal(borrowed.cursor, 'helper-page', 'with no own page, the current placement is an eligible revisit');
+        assert.equal(borrowed.anchor.historyId, '', 'without the card, exact Back cannot land on a row inherited by geometry');
+        assert.equal(borrowed.held(), true);
+        cursors.delete('progress:300');
+        assert.equal(borrowed.held(), false);
+        assert.equal(await reveal.revisit(borrowed.cursor, () => true), true);
+        assert.deepEqual(reads, ['helper-page']);
+        root.dataset.historyLater = '1';
+        cursors.set('progress:300', 'helper-page');
+        assert.equal(reveal.departure(stamp).cursor, null, 'a still-loaded source from before a time-only move is not the placement');
+        delete root.dataset.historyLater;
+        helper.historyIds.clear();
+        assert.deepEqual([...protectedHistoryRows(feed, records)], [], 'an unowned retired stamp holds nothing');
+        assert.equal(reveal.departure(stamp).cursor, null, 'do not replay an old placement or a neighbour');
+    } finally { env.restore(); }
 });
 
 test('an exact reference cannot fall back to a task, portal, retained origin or folded repeat', async () => {
