@@ -277,8 +277,8 @@ def _retry_pending_child_ref_promotion(parent: pathlib.Path, child: pathlib.Path
 def retry_pending_child_ref_promotions(parent_drive_root: pathlib.Path, *, stop: Any = None) -> Dict[str, Any]:
     """Retry only newly ledgered pending refs, never the stale child result. A member whose
     deterministic refusal was observed with unchanged inputs is left without reading its result
-    (``child_promotion_retry.RetentionMemo``, durable in the ``child_ref_promotion`` job row: a
-    restart neither forgets nor rewalks it, so a run cut short resumes where it stopped). ``stop()``
+    (``RetentionMemo`` in the ``child_ref_promotion`` job row). Completed work and unchanged refusals
+    survive Stop; an in-flight walk starts afresh and can verify placements already written. ``stop()``
     closes the run, asked before every item and again at each publication's commit: a closed run
     leaves the rest ``deferred``."""
     from ouroboros.obligations import members
