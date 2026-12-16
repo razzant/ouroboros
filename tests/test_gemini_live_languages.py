@@ -119,12 +119,10 @@ def test_thinking_language_tool_through_driver_waits_for_playback_and_idle(host_
                                                                        caption_finished):
     from ouroboros import call_protocol as cp
     from skills.live_conversation.driver import _Call
-    from tests.test_live_conversation_driver import Hub
 
     host, wires = language_host(host_world, gemini, tmp_path, extended=True)
-    hub = Hub()
-    hub.spec = host.hub.spec
-    host.hub = hub
+    hub = host.hub
+    hub.join(cp.PeerInfo("synthetic-peer", cp.PEER_OWNER, True, True), 24000)
 
     async def run():
         call = _Call(host)
@@ -156,8 +154,7 @@ def test_thinking_language_tool_through_driver_waits_for_playback_and_idle(host_
             await until(lambda: bool(call.audio_ms) and bool(call.receipts))
             assert not call.quiet() and call.session is session
             item, duration = next(iter(call.audio_ms.items()))
-            hub.events.append(cp.PeerControl("synthetic-peer", cp.PEER_OWNER,
-                {"type": "played", "item_id": item, "played_ms": int(duration)}))
+            hub.receive_control("synthetic-peer", {"type": "played", "item_id": item, "played_ms": int(duration)})
             stage = "greeting playback acknowledgement"
             await until(lambda: not call.unheard())
             assert not call.quiet() and call.session is session  # IN_PROGRESS still owns this response.
@@ -191,7 +188,7 @@ def test_thinking_language_tool_through_driver_waits_for_playback_and_idle(host_
             sent = [[list(event) for event in wire.sent] for wire in wires.values() if wire.sent]
             raise AssertionError(f"Gemini language scenario failed at {stage}; sent frame types={sent}") from exc
         finally:
-            hub.ended_by_owner = True
+            hub.receive_control("synthetic-peer", {"type": "bye"})
             if not task.done():
                 await asyncio.wait_for(task, 20)
     asyncio.run(run())
