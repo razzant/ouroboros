@@ -1,0 +1,417 @@
+name: QA Storage exact selection (#5430)
+
+on:
+  push:
+    branches: [qa/storage-selection-5430-b]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    env:
+      PR5430_BASE: 'c85542740f38ec097edc41a18318692f3a34bd13'
+      PR5430_TREE: '52df8f0cb60a6b7b777395f031a336f97bd6f898'
+      PR5430_CONTRIB: '574be2546cdaccbb644c4aee6f7474b5ec260167'
+      PR5430_LEGACY: '59695fb206e41f1751fdf5483754b1d0d7d07a61'
+      PR5430_LEGACY_TREE: '818ee574bc6d9ebd114ea1ba11b598ee3f854856'
+
+    steps:
+      - name: Require the disposable hosted lane
+        env:
+          HOSTED: ${{ runner.environment }}
+        run: |
+          test "$HOSTED" = github-hosted
+          test "$GITHUB_REPOSITORY" = razzant/ouroboros
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/qa/storage-selection-5430-b
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: false
+
+      - name: Bind the product separately from the workflow
+        id: subject
+        run: |
+          wrapper="$(git rev-parse --verify HEAD)"
+          test "$wrapper" = "$GITHUB_SHA"
+          product="$(git rev-parse --verify "$wrapper^1")"
+          test "$(git rev-list --parents -n 1 "$wrapper")" = "$wrapper $product"
+          integration=a9722404945483a49d42d81550042e58b5cb078a
+          test "$(git rev-list --parents -n 1 "$product")" = "$product $integration"
+          test "$(git rev-list --parents -n 1 "$integration")" = "$integration $PR5430_BASE $PR5430_CONTRIB"
+          test "$(git diff --name-status --no-renames "$integration" "$product" --)" = "$(printf 'M\ttests/test_local_tool_parsing.py')"
+          test "$(git rev-parse --verify "$product^{tree}")" = "$PR5430_TREE"
+          test "$(git rev-parse --verify "$PR5430_LEGACY^{tree}")" = "$PR5430_LEGACY_TREE"
+          path=.github/workflows/qa-storage-selection.yml
+          test "$(git diff --name-status --no-renames "$product" "$wrapper" --)" = "$(printf 'A\t%s' "$path")"
+          [[ "$(git ls-tree "$wrapper" -- "$path")" == '100644 blob '* ]]
+          git checkout --detach "$product"
+          test "$(git write-tree)" = "$PR5430_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          echo "product=$product" >> "$GITHUB_OUTPUT"
+          printf 'wrapper=%s product=%s tree=%s base=%s contribution=%s run=%s/%s\n' \
+            "$wrapper" "$product" "$PR5430_TREE" "$PR5430_BASE" "$PR5430_CONTRIB" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+
+      - name: Check the exact selection and its two older receivers
+        env:
+          PR5430_PRODUCT: ${{ steps.subject.outputs.product }}
+          HOSTED: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$HOSTED" = github-hosted
+          qa="$(mktemp -d "$RUNNER_TEMP/qa-5430.XXXXXX")"
+          cat > "$qa/witness.py" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from types import SimpleNamespace
+          from unittest.mock import Mock
+
+          from ouroboros import maintenance, maintenance_jobs, storage_free
+          from ouroboros.tools.control_storage import _free_storage
+          from supervisor import events
+          from tests.test_storage_free import OLD, _drives, _guard, _join
+
+
+          def _fixture_boundary(tmp_path):
+              assert os.environ["PR5430_HOSTED"] == "github-hosted"
+              safe = Path(os.environ["OUROBOROS_TEST_TEMP_ROOT"]).resolve(strict=True)
+              assert tmp_path.resolve().is_relative_to(safe)
+              checkout = Path(__file__).resolve().parents[1]
+              assert Path(events.__file__).resolve().parent == checkout / "supervisor"
+              assert Path(storage_free.__file__).resolve().parent == checkout / "ouroboros"
+
+
+          def test_export_new_frame(tmp_path, monkeypatch):
+              from tests.test_free_storage_tool import _exercise_deferred_exact_free
+
+              _fixture_boundary(tmp_path)
+              assert os.environ["PR5430_ROLE"] == "new"
+              wire = _exercise_deferred_exact_free(tmp_path, monkeypatch, "keep", None)
+              with Path(os.environ["PR5430_FRAME"]).open("xb") as output:
+                  output.write(wire)
+
+
+          def test_old_receiver_drops_frame_but_keeps_ordinary_free(tmp_path, monkeypatch):
+              _fixture_boundary(tmp_path)
+              role = os.environ["PR5430_ROLE"]
+              assert role in {"base", "legacy"}
+              names = ("qa-5430-one", "qa-5430-two", "qa-5430-neighbor")
+              root = tmp_path / "data"
+              _drives(root, [(name, "direct", "completed", OLD) for name in names])
+              paths = {name: root / "task_drives" / name / "scratch.bin" for name in names}
+              original = {name: f"fixture: {name}".encode() for name in names}
+              for name, path in paths.items():
+                  path.write_bytes(original[name])
+              owner = storage_free.FreeSpace(live=lambda _task: False, guard=_guard, offered=("work_folders",))
+              monkeypatch.setattr(storage_free, "free", owner)
+              monkeypatch.setattr("ouroboros.config.REPO_DIR", tmp_path)
+              monkeypatch.setattr("ouroboros.server_maintenance.DATA_DIR", root)
+              monkeypatch.setattr("ouroboros.tool_access_paths.canonical_data_root", lambda _ctx: root)
+              monkeypatch.setattr(maintenance.child, "request", lambda **_: None)
+              spy = Mock(wraps=owner.request)
+              monkeypatch.setattr(owner, "request", spy)
+              notes, logs, sent = [], [], []
+              host = SimpleNamespace(
+                  DRIVE_ROOT=root, load_state=lambda: {"owner_chat_id": 1},
+                  send_with_budget=lambda *args, **kw: notes.append((args, kw)),
+                  append_jsonl=lambda _path, row: logs.append(row),
+              )
+
+              def put(frame):
+                  sent.append(frame)
+                  events.dispatch_event(frame, host)
+
+              def ordinary(dry_run):
+                  ctx = SimpleNamespace(
+                      task_id="qa-5430-ordinary", drive_root=root, budget_drive_root=root,
+                      event_queue=SimpleNamespace(put_nowait=put), pending_events=[], is_direct_chat=True,
+                  )
+                  answer = json.loads(_free_storage(ctx, dry_run=dry_run, wait_sec=0))
+                  _join(owner)
+                  _join(owner)
+                  row = maintenance_jobs.job(root, storage_free.REQUEST_JOB)
+                  assert sent[-1]["type"] == "free_storage" and sent[-1]["dry_run"] is dry_run
+                  assert (row["request_id"], row["state"], row["actor"]) == (
+                      answer["request_id"], "done", "mind:qa-5430-ordinary",
+                  )
+                  return row
+
+              before = ordinary(True)
+              assert before["preview"]["pool"]["count"] == 3 and len(notes) == 1 and not logs
+              assert {name: path.read_bytes() for name, path in paths.items()} == original
+              spy.assert_called_once()
+              spy.reset_mock()
+              prior_thread = owner._thread
+              prior_plan = owner.projection(root)["plan"]
+              frame = json.loads(Path(os.environ["PR5430_FRAME"]).read_bytes())
+              assert frame["type"] == "free_storage_plan" and "dry_run" not in frame
+              assert frame["request"]["items"] == [f"direct:{name}" for name in names[:2]]
+              events.dispatch_event(frame, host)
+              spy.assert_not_called()
+              (drop,) = logs
+              assert (drop["type"], drop["event_type"], drop["task_id"]) == (
+                  "unknown_worker_event", "free_storage_plan", frame["task_id"],
+              )
+              assert "request" in drop["event_keys"]
+              assert maintenance_jobs.job(root, storage_free.REQUEST_JOB) == before
+              if role == "base":
+                  from ouroboros.storage_free_receipts import read_receipt
+
+                  assert read_receipt(root, frame["request_id"]) is None
+              assert len(notes) == 1 and owner._thread is prior_thread
+              view = owner.projection(root)
+              assert (view["state"], view["plan"], view["run"]) == ("ready", prior_plan, None)
+              assert {name: path.read_bytes() for name, path in paths.items()} == original
+
+              whole = ordinary(False)
+              spy.assert_called_once()
+              assert whole["outcome"]["selected"] == 3
+              assert whole["outcome"]["removed"] + whole["outcome"]["deleting"] == 3
+              assert all(not path.parent.exists() for path in paths.values())
+              assert len(notes) == 2 and len(logs) == 1 and len(sent) == 2
+          PY
+
+          .venv/bin/python - "$qa" <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+
+          repo, qa = Path.cwd().resolve(), Path(sys.argv[1]).resolve()
+          product, base, legacy, tree, legacy_tree = (
+              os.environ[f"PR5430_{key}"] for key in ("PRODUCT", "BASE", "LEGACY", "TREE", "LEGACY_TREE")
+          )
+          frame = qa / "frame.json"
+          rel = "tests/test_pr5430_wire_qa.py"
+          witness = (qa / "witness.py").read_bytes()
+          witness_sha = hashlib.sha256(witness).hexdigest()
+
+          def git(*args, cwd=repo, env=None):
+              return subprocess.check_output(["git", *args], cwd=cwd, env=env, text=True).strip()
+
+          def check(cwd, sha, expected, overlay):
+              assert git("rev-parse", "HEAD", cwd=cwd) == sha
+              assert git("rev-parse", "HEAD^{tree}", cwd=cwd) == git("write-tree", cwd=cwd) == expected
+              assert git("status", "--porcelain", "--untracked-files=all", cwd=cwd) == (f"?? {rel}" if overlay else "")
+              if overlay:
+                  assert (cwd / rel).read_bytes() == witness
+
+          def checkout(role, sha, expected):
+              result = qa / role
+              git("worktree", "add", "--detach", str(result), sha)
+              check(result, sha, expected, False)
+              return result
+
+          def interpreter(cwd, sha, role):
+              locks = ("pyproject.toml", "uv.lock", "requirements-runtime.lock")
+              if all(git("rev-parse", f"{sha}:{p}") == git("rev-parse", f"{product}:{p}") for p in locks):
+                  return sys.executable
+              venv = qa / f"venv-{role}"
+              env = {**os.environ, "UV_PROJECT_ENVIRONMENT": str(venv), "UV_PYTHON_DOWNLOADS": "never"}
+              env.pop("VIRTUAL_ENV", None)
+              subprocess.run(["uv", "sync", "--locked", "--python", os.environ["OUROBOROS_CI_INTERPRETER"],
+                              "--no-install-project", "--extra", "browser", "--group", "dev"],
+                             check=True, cwd=cwd, env=env)
+              return str(venv / "bin/python")
+
+          def check_run(label, cwd, sha, expected_tree, py, nodes, *, overlay=False, size=False, full=()):
+              check(cwd, sha, expected_tree, overlay)
+              out = qa / f"evidence-{label}"
+              xml = qa / f"{label}.xml"
+              command = ["/usr/bin/env"]
+              if size:
+                  command += ["-u", "GITHUB_EVENT_NAME", f"OURO_SIZE_RATCHET_BASE_REF={base}",
+                              "OURO_BOOK_GROWTH_MODE=block"]
+              command += ["PR5430_HOSTED=github-hosted", f"PR5430_ROLE={label}", f"PR5430_FRAME={frame}",
+                          py, "-m", "pytest", "-o", "addopts=", "-o", "xfail_strict=true",
+                          "-o", "junit_family=xunit2", "-p", "no:cacheprovider", "-q", "--tb=short",
+                          f"--junitxml={xml}"]
+              if size:
+                  command += ["-m", "size_ratchet"]
+              cases_dir = qa / f"cases-{label}"
+              if full:
+                  command += ["-rs", f"--ci-evidence-dir={cases_dir}", *full]
+              command += [spec for spec in nodes if spec.partition("::")[0] not in full]
+              launch = subprocess.run([py, "-I", "-S", "scripts/safe_test.py", "--timeout", "900" if full else "600",
+                                       "--evidence-dir", str(out), "--", *command], cwd=cwd)
+              (path,) = out.glob("run-*/result.json")
+              receipt = json.loads(path.read_text(encoding="utf-8"))
+              source = json.loads((path.parent / "source/source.json").read_text(encoding="utf-8"))
+              assert receipt["execution"] == "executed" and receipt["command"] == command, label
+              assert receipt["returncode"] == launch.returncode == 0 and isinstance(receipt["cleanup"], dict), label
+              assert all(receipt[key] == "" for key in
+                         ("launch_error", "containment_error", "stopped", "source_gap", "evidence_error")), label
+              assert source["source_snapshot"] == "complete" and not source["gaps"] and source["head"] == sha, label
+              assert source["index"]["tree"] == source["base"]["tree"] == expected_tree, label
+              if overlay:
+                  (extra,) = source["untracked"]
+                  assert (extra["path"], extra["sha256"]) == (rel, witness_sha)
+                  index = {**os.environ, "GIT_INDEX_FILE": str(qa / f"{label}.index")}
+                  git("read-tree", sha, cwd=cwd, env=index)
+                  git("add", "--", rel, cwd=cwd, env=index)
+                  assert source["worktree"]["tree"] == git("write-tree", cwd=cwd, env=index)
+              else:
+                  assert not source["untracked"] and source["worktree"]["tree"] == expected_tree
+              check(cwd, sha, expected_tree, overlay)
+
+              if full:
+                  facts = json.loads((cases_dir / "results.json").read_text(encoding="utf-8"))
+                  selected = facts["selected_nodeids"]
+                  assert selected and len(selected) == len(set(selected)) == facts["tests_collected"], label
+                  assert not facts["session_exit_code"] and not facts["collection_failures"] and not facts["collection_skips"], label
+                  optional = {f"tests/test_local_tool_parsing.py::{name}" for name in (
+                      "test_the_vendors_request_model_takes_the_next_request_it_refused",
+                      "test_on_the_vendors_own_server_code_an_abandoned_generation_prints_no_trace",
+                      "test_on_the_vendors_own_server_code_a_refused_request_is_answered_422_without_its_input",
+                  )}
+                  phases = {node: {} for node in selected}
+                  for row in facts["reports"]:
+                      node, phase, status = row["nodeid"], row["phase"], row["outcome"]
+                      assert node in phases and row.get("wasxfail") is None, row
+                      if row["is_subtest"]:
+                          assert phase == "call" and status == "passed", row
+                          continue
+                      assert phase not in phases[node], row
+                      phases[node][phase] = status
+                  skipped = set()
+                  for node, seen in phases.items():
+                      status = seen.get("call")
+                      assert seen == {"setup": "passed", "call": status, "teardown": "passed"}, (node, seen)
+                      if status == "skipped":
+                          assert node in optional, (node, seen)
+                          skipped.add(node)
+                      else:
+                          assert status == "passed", (node, seen)
+                  def matches(node, spec):
+                      return node == spec or node.startswith(spec + "[")
+                  assert all(n.partition("::")[0] in full or any(matches(n, s) for s in nodes) for n in selected), label
+                  for spec, count in nodes.items():
+                      reached = {n for n in selected if matches(n, spec)}
+                      assert len(reached) == count and not (reached & skipped), (label, spec, len(reached), count)
+                  for path in full:
+                      collected = {n for n in selected if n.partition("::")[0] == path}
+                      assert collected - skipped, (label, path)
+                      print(f"{path}: {len(collected - skipped)} passed, {len(collected & skipped)} skipped", flush=True)
+                  print(f"{label}: {sha} index={expected_tree}; {len(selected) - len(skipped)} passed, "
+                        f"{len(skipped)} skipped, zero failures/errors; skipped={sorted(skipped)}", flush=True)
+                  return
+              doc = ET.parse(xml)
+              cases = [(row.get("classname"), row.get("name")) for row in doc.findall(".//testcase")]
+              assert not any(doc.findall(f".//{tag}") for tag in ("skipped", "failure", "error")), label
+              assert len(cases) == len(set(cases)) == sum(nodes.values()), (label, cases)
+              for node, count in nodes.items():
+                  path, _, name = node.partition("::")
+                  module = path.removesuffix(".py").replace("/", ".")
+                  assert sum(c == module and (not name or n == name or n.startswith(name + "["))
+                             for c, n in cases) == count, (label, node, cases)
+              print(f"{label}: {sha} index={expected_tree} source={source['worktree']['tree']} "
+                    f"{len(cases)} passed, zero skips", flush=True)
+
+          base_tree = git("rev-parse", f"{base}^{{tree}}")
+          baseline = checkout("base", base, base_tree)
+          historical = checkout("legacy", legacy, legacy_tree)
+          product_py = interpreter(repo, product, "new")
+          role_runs = (
+              ("new", repo, product, tree, product_py, "test_export_new_frame"),
+              ("base", baseline, base, base_tree, interpreter(baseline, base, "base"),
+               "test_old_receiver_drops_frame_but_keeps_ordinary_free"),
+              ("legacy", historical, legacy, legacy_tree, interpreter(historical, legacy, "legacy"),
+               "test_old_receiver_drops_frame_but_keeps_ordinary_free"),
+          )
+          frame_sha = None
+          for label, cwd, sha, expected, py, node in role_runs:
+              check(cwd, sha, expected, False)
+              with (cwd / rel).open("xb") as output:
+                  output.write(witness)
+              check_run(label, cwd, sha, expected, py, {f"{rel}::{node}": 1}, overlay=True)
+              digest = hashlib.sha256(frame.read_bytes()).hexdigest()
+              if label == "new":
+                  frame_sha = digest
+              assert digest == frame_sha, label
+              (cwd / rel).unlink()
+              check(cwd, sha, expected, False)
+          print(f"same captured frame: sha256={frame_sha}", flush=True)
+
+          tool = "tests/test_free_storage_tool.py"
+          items = "tests/test_storage_free_items.py"
+          schemas = "tests/test_provider_contract_catalog.py"
+          check_run("contracts", repo, product, tree, product_py, {
+              "tests/test_storage_free.py::test_a_run_by_hand_says_whether_a_proposal_is_among_what_it_freed": 4,
+              "tests/test_drive_release_proof.py::test_late_legacy_sibling_result_blocks_a_move_only_for_the_observed_task": 1,
+              f"{tool}::test_deferred_exact_free_rechecks_at_dispatch": 4,
+              f"{tool}::test_free_dispatch_refuses_noncanonical_type": 2,
+              "tests/test_local_tool_parsing.py::test_one_rule_says_where_the_thought_ends_and_the_calls_begin": 738,
+              "tests/test_local_tool_parsing.py::test_a_qwen_reply_is_read_in_linear_time": 44,
+              "tests/test_local_tool_parsing.py::test_local_text_loop_never_drops_outer_fields_into_a_whole_pool_call": 11,
+              "tests/test_local_tool_parsing.py::TestCurrentQwenToolCalls::test_repeated_names_leave_the_entire_qwen_reply_as_text": 1,
+              "tests/test_local_tool_parsing.py::TestCurrentQwenToolCalls::test_crlf_and_unicode_spaces_keep_their_existing_meaning": 1,
+              "tests/test_tool_residency_policy.py::test_text_batch_never_executes_ambiguous_arguments_and_keeps_the_next_call": 1,
+              "tests/test_transport_b_stream_deadlines.py::test_native_stream_tool_input_keeps_billing_on_terminal_verdict": 7,
+              "tests/test_drive_candidates.py::test_an_only_pass_reads_facts_for_the_named_drives_alone": 2,
+              f"{tool}::test_the_registry_keeps_old_free_and_refuses_mixed_or_bad_selections": 1,
+              f"{tool}::test_exact_tool_run_uses_a_later_page_and_rechecks_keep": 1,
+              f"{tool}::test_page_address_survives_a_run_settling_before_the_first_poll": 1,
+              f"{tool}::test_pending_page_reports_no_read_and_request_id_sends_nothing": 1,
+              f"{tool}::test_lost_exact_ack_and_duplicate_delivery_do_not_repeat_free": 2,
+              f"{tool}::test_tool_reads_its_own_refusal_after_the_persist_writer_releases": 2,
+              f"{tool}::test_scoped_free_uses_the_registry_grant_and_returns_counts": 5,
+              f"{tool}::test_old_free_consumer_accepts_transport_stamps_and_rejects_mixed_frames": 3,
+              f"{items}::test_the_routes_answer_pages_and_typed_refusals": 1,
+              f"{items}::test_group_runs_keep_their_documented_form_and_also_answer_outcomes": 1,
+              "tests/test_storage_free.py::test_leftover_groups_offer_only_proven_leftovers_and_the_run_frees_exactly_them": 1,
+              "tests/test_storage_free.py::test_the_checkout_run_reads_the_review_state_once_and_unknown_custody_keeps_every_checkout": 2,
+              "tests/test_storage_free.py::test_free_preview_requires_review_checkout_ownership": 3,
+              "tests/test_storage_free.py::test_free_holds_a_review_checkout_when_an_occupied_seat_loses_its_source": 4,
+              "tests/test_storage_free.py::test_free_rechecks_a_previewed_review_checkout": 2,
+              f"{schemas}::test_every_shipped_builtin_schema_is_generally_valid_and_portable": 1,
+              f"{schemas}::test_every_physical_provider_projection_preserves_the_complete_name_set": 1,
+          }, full=(tool, "tests/test_storage_free.py", "tests/test_local_tool_parsing.py",
+                   "tests/test_tool_residency_policy.py", "tests/test_drive_candidates.py",
+                   "tests/test_transport_b_stream_deadlines.py"))
+          check_run("structure", repo, product, tree, product_py, {
+              "tests/test_docs_sync.py": 14,
+              "tests/test_domain_manifest.py::test_checker_cli_is_green_on_this_tree": 1,
+              "tests/test_domain_manifest.py::test_domain_map_is_byte_identical_to_its_regeneration": 1,
+              "tests/test_event_taxonomy.py::test_the_dispatch_table_is_exactly_the_two_dispatched_tiers": 1,
+              "tests/test_event_taxonomy.py::test_each_dispatched_event_is_answered_by_the_module_the_table_names": 1,
+              "tests/test_event_taxonomy.py::test_every_declared_producer_still_names_the_event_it_produces": 1,
+              "tests/test_worker_event_registry.py::test_every_emitted_literal_type_has_a_handler": 1,
+              "tests/test_tool_connections.py::test_every_map_of_twelve_servers_with_instructions_keeps_its_recorded_bytes": 1,
+          })
+          check_run("size", repo, product, tree, product_py, {
+              "tests/test_smoke.py": 4,
+              "tests/test_reference_book_budgets.py": 6,
+              "tests/test_repo_health_smoke.py": 1,
+          }, size=True)
+          golden = "tests/test_llm_provider_golden.py"
+          carrier = f"{golden}::test_capability_carrier_never_enters_provider_wire_or_attempt_ledger"
+          check_run("provider-golden", repo, product, tree, product_py, {
+              **{f"{carrier}[{case}]": 1 for case in (
+                  "cloudru.dispatch.happy_path", "compatible.dispatch.happy_path", "fallback.async.no_proxy_client",
+                  "fallback.async.preserves_tools", "minimax.dispatch.happy_path", "openai.dispatch.happy_path",
+                  "openrouter.dispatch.happy_path",
+              )},
+              f"{golden}::test_llm_provider_route_matches_golden": 1,
+              f"{golden}::test_processing_environment_isolated_but_explicit_case_options_apply": 2,
+          })
+          PY
