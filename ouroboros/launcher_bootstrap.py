@@ -1007,7 +1007,9 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
     context.log.info("Loading managed source launcher through %s", command[0])
     # The source shell needs the dependencies bootstrap installed in the userbase,
     # too. Do not export PYTHONHOME or change any child's process/bundle identity.
-    env = embedded_python_env(context.data_dir, {**os.environ, LAUNCHER_HANDOFF_ENV: "1", **(
+    from ouroboros.settings_integrity import successor_settings_environ
+
+    env = embedded_python_env(context.data_dir, {**successor_settings_environ(), LAUNCHER_HANDOFF_ENV: "1", **(
         {} if carried is None else {PANIC_CARRIED_ENV: json.dumps(carried)})})
     if cancelled():
         return ""

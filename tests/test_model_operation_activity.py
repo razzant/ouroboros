@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -18,7 +19,7 @@ from supervisor.active_activity import get_direct_activity_registry
 from tests.test_llm_claudexor import MODEL, REF, ledger, result, retained, setup as setup
 
 
-def _sequence(gateway, *, outage=False):
+def _sequence(gateway, *, outage=False, fast=False, refuse=False):
     terminal = gateway.detail(0)
     queued = {**terminal, "state": "queued", "startedAt": None,
               "dispatch": {"state": "not_started", "route": {"private": "account"}},
@@ -27,7 +28,11 @@ def _sequence(gateway, *, outage=False):
                             "blockers": [{"kind": "global_limit", "limit": 24, "secret": "private"}]}}
     preparing = {**queued, "state": "running", "startedAt": "2026-10-11T00:00:00Z"}
     sending = {**preparing, "dispatch": {"state": "started"}}
-    observations = [queued, deepcopy(queued), preparing, sending]
+    observations = [queued, deepcopy(queued)] if fast else [queued, deepcopy(queued), preparing]
+    if refuse:
+        terminal = {**preparing, "state": "failed", "problem": {"code": "fixture_refused", "message": "Before dispatch"}}
+    elif not fast:
+        observations.append(sending)
     if outage:
         observations.extend([ClaudexorUnavailable("daemon_unreachable", "control connection lost"), sending])
     observations.append(terminal)
@@ -60,6 +65,8 @@ def test_observed_phases_deduplicate_and_rejoin_one_generation(setup, method):
         "awaiting_response", "response_ready", "response_received"]
     assert activity[1]["blockers"] == [{"kind": "global_limit"}]
     assert all(set(row) <= {"phase", "operation_id", "invocation_id", "blockers"} for row in activity)
+    assert [row.get("dispatch_evidence") for row in observations] == [
+        None, None, None, "started", None, "started", "response_received", "response_received"]
     assert {row["operation_id"] for row in activity[1:]} == {"op-0"}
     assert len({row["invocation_id"] for row in activity}) == 1
     assert len(gateway.creates) == len(gateway.accepted_operations) == len(gateway.uploads) == 1
@@ -137,6 +144,18 @@ def test_definite_create_refusal_does_not_claim_a_rejoin(setup, monkeypatch):
     assert ledger(root)[0]["state"] == "released" and gateway.reads == []
 
 
+def test_engine_pre_dispatch_terminal_refusal_never_attests_a_send(setup):
+    from ouroboros.llm_claudexor import ClaudexorModelNotDispatched
+
+    _root, gateway, client = setup
+    _sequence(gateway, refuse=True)
+    observed = []
+    with pytest.raises(ClaudexorModelNotDispatched):
+        client.chat([], MODEL, model_operation_observer=observed.append)
+    assert [row["model_activity"]["phase"] for row in observed] == ["preparing", "queued", "dispatching", "unknown"]
+    assert all("dispatch_evidence" not in row for row in observed)
+
+
 def test_old_engine_queue_does_not_invent_a_wait_reason():
     from ouroboros.llm_claudexor import _ModelInvocation
 
@@ -148,10 +167,16 @@ def test_old_engine_queue_does_not_invent_a_wait_reason():
     assert observed[0]["model_activity"] == {"phase": "queued", "operation_id": "existing", "invocation_id": "attempt"}
 
 
-@pytest.mark.parametrize("kind,chat_id", [("direct_chat", 1), ("direct_chat", 7), ("managed_task", 7)])
-def test_main_forwarder_reaches_current_census_without_quota_clock(setup, monkeypatch, kind, chat_id):
+@pytest.mark.parametrize("kind,chat_id,fast", [("direct_chat", 1, False), ("direct_chat", 7, False),
+                                            ("managed_task", 7, False), ("direct_chat", 1, True)])
+def test_main_forwarder_reaches_current_census_without_quota_clock(setup, monkeypatch, kind, chat_id, fast):
+    from ouroboros import update_generation_facts as facts
+    from supervisor.log_addressing import TurnEventQueue
+
     root, gateway, client = setup
-    _sequence(gateway)
+    _sequence(gateway, fast=fast)
+    monkeypatch.setattr(facts, "_direct", None)
+    monkeypatch.setattr(facts, "_pending", False)
     task = {"id": "task-one", "chat_id": chat_id, "root_task_id": "task-one"}
     if kind == "managed_task":
         task["_attempt"] = 3
@@ -170,7 +195,7 @@ def test_main_forwarder_reaches_current_census_without_quota_clock(setup, monkey
         def put(self, event):
             if event.get("type") == "main_llm_call_state":
                 recorded.append(deepcopy(event))
-                events._handle_main_llm_call_state(event, SimpleNamespace(RUNNING=running))
+                events._handle_main_llm_call_state(event, SimpleNamespace(RUNNING=running, DRIVE_ROOT=root))
                 if event["phase"] == "observed":
                     snapshots.append(gateway_state._chat_activities_snapshot_safe(root))
 
@@ -182,13 +207,31 @@ def test_main_forwarder_reaches_current_census_without_quota_clock(setup, monkey
                                               worker_slot_held=kind == "managed_task") as owner:
             if kind == "direct_chat":
                 actor = SimpleNamespace(tools=SimpleNamespace(_ctx=SimpleNamespace(model_wait_context=owner)))
-                registry.register(task["id"], chat_id, actor=actor)
+                accepted = (datetime.now(timezone.utc) - timedelta(seconds=40)).isoformat()
+                entry = registry.register(task["id"], chat_id, actor=actor, reply_expected=True,
+                                          origin_message_ref={"ts": accepted})
+                event_queue = TurnEventQueue(event_queue, task["id"], chat_id, on_frame=entry.execution.observe)
                 assert registry.snapshot()[0]["phase"] == "preparing"
             answer, _ = call_llm_with_retry(client, [], MODEL, None, "medium", 1, root / "logs",
                 task["id"], 1, event_queue, {}, task_attempt=task.get("_attempt"), initial_messages=[])
             assert answer == result()["message"]
             assert [rows[0]["model_activity"]["phase"] for rows in snapshots] == [
-                "preparing", "queued", "dispatching", "awaiting_response", "response_ready", "response_received"]
+                "preparing", "queued", *([] if fast else ["dispatching", "awaiting_response"]),
+                "response_ready", "response_received"]
+            assert all("dispatch_evidence" not in rows[0]["model_activity"] for rows in snapshots)
+            if kind == "direct_chat":
+                [only] = [row["direct_turn"] for row in recorded if "direct_turn" in row]
+                direct = facts._direct
+                assert direct["attempt_id"] == only["execution_id"]
+                if fast:
+                    assert direct["dispatch"] == "response_only"
+                    assert direct["observed_at"] == only["observed_at"] and "dispatched_at" not in direct
+                    assert direct["owner_wait_sec"] is None and direct["seconds"] is None
+                    assert not {"handler_wait_sec", "owner_wait_sec", "dispatched_at"}.intersection(only)
+                    assert facts.first_call_words(direct) == "response confirmed, send time unknown"
+                else:
+                    assert direct["dispatch"] == "engine_dispatch_observed"
+                    assert direct["owner_wait_sec"] > direct["seconds"] >= 0
             assert all(rows[0]["kind"] == kind and rows[0]["chat_id"] == chat_id for rows in snapshots)
             assert all(rows[0]["task_attempt"] == owner.attempt for rows in snapshots)
             assert len({rows[0]["model_activity"]["llm_call_id"] for rows in snapshots}) == 1
@@ -197,7 +240,7 @@ def test_main_forwarder_reaches_current_census_without_quota_clock(setup, monkey
             terminal = gateway_state._chat_activities_snapshot_safe(root)[0]
             assert "model_activity" not in terminal
             # A delayed observation of a settled call cannot reconstruct it.
-            event_queue.put(recorded[-2])
+            events._handle_main_llm_call_state(recorded[-2], SimpleNamespace(RUNNING=running, DRIVE_ROOT=root))
             assert "model_activity" not in gateway_state._chat_activities_snapshot_safe(root)[0]
             assert len(gateway.creates) == 1
     finally:

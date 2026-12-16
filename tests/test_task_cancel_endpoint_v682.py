@@ -60,7 +60,7 @@ def test_a_failing_teardown_is_reported_and_recorded_never_swallowed(tmp_path, m
         [{"id": "root", "chat_id": 0, "root_task_id": "root"}],
     )
 
-    def _boom(task_id):
+    def _boom(task_id, **_kw):
         raise RuntimeError("teardown exploded")
 
     monkeypatch.setattr(queue, "cancel_task_by_id", _boom)

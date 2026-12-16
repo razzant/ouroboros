@@ -26,6 +26,7 @@ MODEL_ACCOUNTS_KEY = "OUROBOROS_MODEL_ACCOUNTS"
 MODEL_CONTEXT_WINDOWS_KEY = "OUROBOROS_MODEL_CONTEXT_WINDOWS"
 PROCESSING_PREFERENCE_KEY = "OUROBOROS_PROCESSING_PREFERENCE"
 MODEL_PROCESSING_PREFERENCES_KEY = "OUROBOROS_MODEL_PROCESSING_PREFERENCES"
+MODEL_ROLE_OPTION_KEYS = (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY)
 PROCESSING_PREFERENCES = ("standard", "fast", "economy")  # independently configured rows and legacy env fallback
 # Main's role option and the tiers carried by rooms, work and calls also accept Ultrafast.
 CALL_TIERS = (*PROCESSING_PREFERENCES, "ultrafast")
@@ -83,7 +84,7 @@ def normalize_model_role_options(key: str, raw: object) -> tuple[dict, str]:
     Fallback arrays retain order, matching the existing ordered model chain.
     Invalid pins must never silently degrade into automatic account selection.
     """
-    if key not in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
+    if key not in MODEL_ROLE_OPTION_KEYS:
         raise ValueError(f"Unknown model role option: {key}")
     if raw is None or raw == "":
         raw = {}
@@ -303,18 +304,25 @@ def _effective_slot_view(loaded: Mapping[str, object]) -> dict:
     return effective
 
 
-def _fill_retired_processing(prefs: dict, legacy: str, slots: Mapping[str, object]) -> bool:
+def _fill_retired_processing(prefs: dict, legacy: str, slots: Mapping[str, object], chosen=()) -> bool:
     """Put ``legacy`` on Main and on single-model roles with an explicit/proposed model or local-lane break in
     ``slots``, each only where ``prefs`` leaves it blank; Fallbacks and Subagents keep caller/route defaults."""
-    blank = [role for role in ("main", *ROLE_FOLLOWS, "websearch") if not prefs.get(role)
+    blank = [role for role in ("main", *ROLE_FOLLOWS, "websearch") if role not in chosen and not prefs.get(role)
              and (role == "main" or _role_breaks_follow(role, settings=slots))]
     prefs.update(dict.fromkeys(blank, legacy))
     return bool(blank)
 
 
+def _whole_tier_map(document: Mapping[str, object]) -> bool:
+    from ouroboros.settings_launch_inputs import has_role_map_layer
+
+    key = MODEL_PROCESSING_PREFERENCES_KEY
+    return key in document and not has_role_map_layer(document, key)
+
+
 def retained_processing_pair(document: Mapping[str, object]) -> str:
-    """The valid non-empty retired ``OUROBOROS_PROCESSING_PREFERENCE`` a document without a saved role map keeps."""
-    if MODEL_PROCESSING_PREFERENCES_KEY in document:
+    """The retired common tier remains for untouched roles until a whole map replaces it."""
+    if _whole_tier_map(document):
         return ""
     try:
         return normalize_processing_preference(document.get(PROCESSING_PREFERENCE_KEY))
@@ -327,7 +335,7 @@ def chat_takes_retired_processing(document: Mapping[str, object]) -> bool:
     (the first write drops that tier), an absent one beside none, so a Default saved there since stays Default."""
     if not str(document.get("OUROBOROS_MAIN_CHAT_MODEL") or "").strip():
         return False
-    if MODEL_PROCESSING_PREFERENCES_KEY in document:
+    if _whole_tier_map(document):
         return not str(document.get("OUROBOROS_MAIN_CHAT_PROCESSING") or "").strip()
     return "OUROBOROS_MAIN_CHAT_PROCESSING" not in document
 
@@ -349,7 +357,7 @@ def migrate_retired_processing_preference(loaded: dict) -> bool:
         return False
     if legacy and chat_takes_retired_processing(loaded):
         loaded["OUROBOROS_MAIN_CHAT_PROCESSING"] = legacy
-    if legacy and MODEL_PROCESSING_PREFERENCES_KEY not in loaded:
+    if legacy and not _whole_tier_map(loaded):
         return False
     loaded.pop(PROCESSING_PREFERENCE_KEY, None)
     try:
@@ -365,12 +373,12 @@ def migrate_retired_processing_preference(loaded: dict) -> bool:
     return True
 
 
-def fill_retained_processing(settings: dict, legacy: str) -> None:
+def fill_retained_processing(settings: dict, legacy: str, *, chosen=()) -> None:
     """A retained pair's tier on a read's final view, after the launch map: on blank Main and independent roles (the
     Main Chat, read from the document alone, took its own at the read seam)."""
     key = MODEL_PROCESSING_PREFERENCES_KEY
     prefs = normalize_model_role_options(key, settings.get(key))[0]
-    if _fill_retired_processing(prefs, legacy, settings):
+    if _fill_retired_processing(prefs, legacy, settings, chosen):
         settings[key] = normalize_model_role_options(key, prefs)[1]
 
 
@@ -417,7 +425,7 @@ def carry_env_slot_processing_migration(prepared: dict, stored: object, effectiv
     onto disk, unless the write chose or unset that map (``map_chosen``). A retained pair (no saved map) is
     ``config.prepare_settings_for_persist``'s to keep or retire. An explicit chat tier (Default included) wins too."""
     if (not isinstance(stored, Mapping) or PROCESSING_PREFERENCE_KEY not in stored
-            or MODEL_PROCESSING_PREFERENCES_KEY not in stored):
+            or not _whole_tier_map(stored)):
         return
     try:
         legacy = normalize_processing_preference(stored.get(PROCESSING_PREFERENCE_KEY))

@@ -203,6 +203,63 @@ def test_light_shell_work_preserves_the_structured_settings_write_boundary(envir
     assert (data / 'settings.json').read_text() == '{}'
 
 
+@pytest.mark.parametrize('mode', ['advanced', 'pro', 'cyber_pro'])
+def test_file_writers_keep_the_settings_comparison_key_at_the_owner_boundary(environment, monkeypatch, mode):
+    from ouroboros import config
+    from ouroboros.settings_launch_inputs import launch_binding_key_path
+
+    reg, _ctx, _home, work, data = environment
+    document = data / 'custom-settings.json'
+    key = launch_binding_key_path(document)
+    key.parent.mkdir()
+    monkeypatch.setattr(config, 'DATA_DIR', data)
+    monkeypatch.setattr(config, 'SETTINGS_PATH', document)
+    monkeypatch.setenv('OUROBOROS_RUNTIME_MODE', mode)
+    body = 'a' * 32
+    key.write_text(body, encoding='utf-8')
+    relative = key.relative_to(data).as_posix()
+    if mode == 'cyber_pro':
+        result = reg.execute('write_file', {'root': 'runtime_data', 'path': relative, 'content': 'b' * 32})
+        assert 'OK: wrote' in result and key.read_text(encoding='utf-8') == 'b' * 32
+        result = reg.execute('edit_text', {'root': 'runtime_data', 'path': relative, 'old_str': 'b' * 32, 'new_str': body})
+        assert 'OK: edited' in result and key.read_text(encoding='utf-8') == body
+        return
+
+    data_alias = data / 'linked.txt'
+    data_alias.hardlink_to(key)
+    workspace_alias = work / 'linked.txt'
+    workspace_alias.hardlink_to(key)
+    case_variant = (key.parent / key.name.upper()).relative_to(data).as_posix()
+    spellings = [('runtime_data', name) for name in (relative, case_variant, data_alias.name)]
+    spellings.append(('active_workspace', workspace_alias.name))
+    symlink = data / 'linked-symbolic.txt'
+    try:
+        symlink.symlink_to(key)
+    except (OSError, NotImplementedError):
+        pass  # Windows accounts without symlink rights still exercise the two hard links
+    else:
+        spellings.append(('runtime_data', symlink.name))
+
+    for root, path in spellings:
+        edit = {'path': path, 'old_str': body, 'new_str': 'b' * 32}
+        for tool, args in (
+            ('write_file', {'path': path, 'content': 'b' * 32}),
+            ('edit_text', edit),
+            ('edit_batch', {'edits': [edit]}),
+            ('apply_patch', {'patch': f'*** Update File: {path}\n-{body}\n+changed\n'}),
+            ('apply_patch', {'force': True, 'patch': f'*** Delete File: {path}\n'}),
+        ):
+            result = reg.execute(tool, {'root': root, **args})
+            assert 'BLOCKED' in result and key.name in result, (tool, root, path, result)
+            assert key.read_text(encoding='utf-8') == body
+    # The key's absence or another folder's equal name do not change ownership of the exact path.
+    key.unlink()
+    added = reg.execute('apply_patch', {'root': 'runtime_data', 'patch': f'*** Add File: {relative}\n+changed\n'})
+    assert 'BLOCKED' in added and key.name in added and not key.exists()
+    ordinary = reg.execute('write_file', {'root': 'active_workspace', 'path': key.name, 'content': body})
+    assert 'Written 1 file(s): active_workspace:' in ordinary and (work / key.name).read_bytes() == body.encode('utf-8')
+
+
 @pytest.mark.parametrize('project_id', ['', 'current-project'])
 def test_readonly_child_can_review_auth_sources_and_scoped_knowledge(environment, monkeypatch, project_id):
     from ouroboros import config

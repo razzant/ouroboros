@@ -54,6 +54,7 @@ from ouroboros.configured_subagents import (
 from ouroboros.gateway.owner_settings import (
     BindingRefused,
     CommitBoundary,
+    DecidedSettings,
     SettingsChangedElsewhere,
     SettingsDocumentUnreadable,
     SettingsPreconditionFailed,
@@ -64,12 +65,15 @@ from ouroboros.gateway.owner_settings import (
     settings_document_digest,
     SettingsDocumentBusy,
     settings_document_mutation,
+    settings_in_place_of,
     settings_write_refusal,
     unsaved_error,
 )
 from ouroboros.gateway._helpers import request_drive_root
 from ouroboros.gateway.claudexor_passive import ACCOUNT_MODEL_UNSUPPORTED
 from ouroboros.gateway.onboarding_host import recorded_attempt
+from ouroboros.gateway.secret_rows import LaunchRowsChanged, authored_list, typed_connection_secret_fields
+from ouroboros.provider_models import CONNECTIONS_KEY
 from ouroboros.server_runtime import (
     apply_runtime_provider_defaults, has_startup_ready_provider, local_fallback_only, provider_slot_proposals,
     subscription_slot_defaults,
@@ -83,7 +87,7 @@ from ouroboros.skill_starter import (
 )
 from ouroboros.settings_setup_contract import (
     ONBOARDING_COMPLETED_KEY, TIERS_READ_FIELD, completion_facts, local_routing_flags,
-    parse_completion_attempt, parse_subscription_intent, setup_tier_read_token,
+    parse_completion_attempt, parse_subscription_intent, setup_tier_read_token, validate_setup_choices,
 )
 from ouroboros.subscription_install_presets import (
     HARNESS_CODEX, PRESET_HARNESSES,
@@ -541,7 +545,7 @@ def _fresh_settings_file() -> bool:
     return not SETTINGS_PATH.exists()
 
 
-def _write_precondition(expect_preset: bool, read_fingerprint: str,
+def _write_precondition(expect_preset: bool, read_fingerprint: str, old_settings: Mapping[str, Any],
                         prepare_cards: Optional[Callable[[], None]] = None,
                         reset_claim: Optional[Callable[[], str]] = None):
     """Re-prove eligibility INSIDE the settings lock, against the state this
@@ -551,15 +555,9 @@ def _write_precondition(expect_preset: bool, read_fingerprint: str,
     the ordinary loader re-reads an undecodable document behind this non-reentrant lock."""
     def _check() -> str:
         from ouroboros.config import load_settings_lock_held
+        from ouroboros.settings_integrity import SettingsDocumentUnknown
 
-        # FRESHNESS FIRST, because it is the one condition that is about the
-        # document rather than about this install's phase. The write that
-        # follows is the WHOLE dictionary derived from an unlocked read, so a
-        # concurrent owner write landing in between would be reverted key by
-        # key while this request answered "saved" (BIBLE P1). Refusing here
-        # keeps the transaction honest: the owner's other change survives and
-        # this one is told, in the seam that already exists for exactly this,
-        # that nothing was written.
+        # Re-prove the deciding read before recording consent or changing any field.
         if settings_document_digest() != read_fingerprint:
             # Deliberately OVER-refuses in two narrow cases rather than risk
             # under-refusing in any: a write that lands in the microseconds
@@ -568,10 +566,14 @@ def _write_precondition(expect_preset: bool, read_fingerprint: str,
             # formatting-only rewrite of identical content is rejected because
             # the comparison is over bytes. Both cost the owner one retry, which
             # then succeeds; the opposite error costs them a change they made.
-            return ("The settings file changed while onboarding was being saved, "
-                    "so this save would have overwritten it; nothing was written. "
-                    "Try finishing again.")
-        if expect_preset and not preset_eligible(skill_settings(load_settings_lock_held)):
+            return "Settings changed while onboarding was being saved. Reload setup; nothing was written."
+        try:
+            held = skill_settings(partial(load_settings_lock_held, persist_upgrades=False), strict=True)
+        except SettingsDocumentUnknown as exc:
+            raise SettingsDocumentUnreadable(str(exc)) from exc
+        if held.get(CONNECTIONS_KEY, []) != old_settings.get(CONNECTIONS_KEY, []):
+            return "The API connections changed while setup was open. Reload setup; nothing was written."
+        if expect_preset and not preset_eligible(held):
             return ("This install is no longer in first-run onboarding; refusing "
                     "to apply install-time agent defaults over it.")
         if reset_claim and (refusal := reset_claim()):
@@ -768,12 +770,10 @@ def _local_fallback_kept(prepared: Dict[str, Any], body: Mapping[str, Any], read
 
 def _prepared_settings(body: Dict[str, Any], read: Mapping[str, Any], stored: Mapping[str, Any],
                        ) -> Tuple[Dict[str, Any], Dict[str, Any], set[str], Dict[str, Any], str]:
-    """(old_settings, prepared_settings, authored model roles, what the write saves beside them, error) from the one
+    """(old_settings, prepared_settings, authored model roles, the setup's disk choices, error) from the one
     strict ``_setup_read``. A role the body leaves out, or leaves empty for a pending subscription to propose, keeps
     what the install authors (``_held_roles``); an unauthored Light or Fallbacks left out takes
     ``subscription_slot_defaults``; the local-only Fallback choice is kept as Settings keeps it (``_local_fallback_kept``)."""
-    from ouroboros.onboarding_wizard import prepare_onboarding_settings
-
     # Like bootstrap and the starter list, ``read`` is the current document with operator env, not our old mirrors.
     # It wrote nothing; only completion persists the compatibility upgrades first (``migrate=True``).
     old_settings = dict(read)
@@ -796,23 +796,41 @@ def _prepared_settings(body: Dict[str, Any], read: Mapping[str, Any], stored: Ma
     kept = {key: held[key] for key in _SETUP_ROLE_KEYS if key in left and key in held and (pending or key not in body)}
     # Main, and a choice about to be saved from the operator's environment, pass the same route checks as a posted one.
     posted = {**body, **{key: value for key, value in kept.items() if key in operator or key == _MAIN_KEY}}
-    prepared, error = ({}, error) if error else prepare_onboarding_settings(posted, old_settings)
+    fields, error = ({}, error) if error else validate_setup_choices(posted, old_settings)
     if error:
         return old_settings, {}, set(), {}, str(error)
-    prepared.update(kept)
-    prepared.update({key: value for key, value in subscription_slot_defaults(prepared).items()
-                     if key not in body and key not in held})
+    fields.update(kept)
+    prepared = {**old_settings, **fields}
+    defaults = {key: value for key, value in subscription_slot_defaults(prepared).items()
+                if key not in body and key not in held}
+    fields.update(defaults)
+    prepared.update(defaults)
+    disk = {}
+    if CONNECTIONS_KEY in fields:
+        from ouroboros.provider_connections import normalize_connections
+
+        # Compare the authored rows and raw placeholders, not the draft with its credentials restored.
+        posted_rows, _ = normalize_connections(body[CONNECTIONS_KEY])  # already validated
+        shown, wanted = read.get(CONNECTIONS_KEY, []), fields.pop(CONNECTIONS_KEY)
+        if wanted != shown or typed_connection_secret_fields(posted_rows):
+            disk = authored_list(CONNECTIONS_KEY, dict(stored), shown, wanted, posted=posted_rows)
+            landed = {key: value for key, value in {**stored, **disk}.items() if value is not None}
+            prepared[CONNECTIONS_KEY] = settings_in_place_of(landed)[CONNECTIONS_KEY]
     normalized, _changed, _keys = apply_runtime_provider_defaults(prepared)
-    beside = _local_fallback_kept(normalized, body, old_settings, stored)
+    kept_fallback = _local_fallback_kept(normalized, body, old_settings, stored)
+    if LOCAL_FALLBACK_ONLY_KEY in stored and LOCAL_FALLBACK_ONLY_KEY not in kept_fallback:
+        kept_fallback[LOCAL_FALLBACK_ONLY_KEY] = None
+    fields = {key: normalized[key] for key in fields if key != _SAFETY_KEY or normalized[key] or key in stored}
     try:  # the wizard's starter and hub-trust choices join the same one write
-        normalized.update(onboarding_skill_choices(body, normalized))
+        skills = onboarding_skill_choices(body, normalized)
     except ValueError as exc:
         return old_settings, {}, set(), {}, str(exc)
+    normalized.update(skills)
     if not has_startup_ready_provider(normalized) and not pending:
         return old_settings, {}, set(), {}, (
             "Connect a model-capable subscription, an API key, or a local model before finishing."
         )
-    return old_settings, normalized, set(held), beside, ""
+    return old_settings, normalized, set(held), {**fields, **disk, **kept_fallback, **skills}, ""
 
 
 def _tiers_chosen(body: Mapping[str, Any], current: Mapping[str, Any], read: Mapping[str, Any]) -> bool:
@@ -999,7 +1017,10 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
             draft_error, 400, code="invalid_available_subagents",
             diagnostics=[{"code": "invalid_available_subagents", "message": draft_error}],
         )
-    _old_settings, current, authored, _beside, error = _prepared_settings(body, saved_settings, stored)
+    try:
+        _old_settings, current, authored, _beside, error = _prepared_settings(body, saved_settings, stored)
+    except LaunchRowsChanged as exc:
+        return unsaved_error(str(exc), 409, code="launch_rows_changed")
     if error:
         return unsaved_error(
             error, 400, code="invalid_onboarding_settings",
@@ -1078,49 +1099,32 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
     })
 
 
-def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, Any],
-             pending_mode: str, install_preset_applied: bool,
+def _persist(request: Request, old_settings: Dict[str, Any], choices: DecidedSettings,
+             install_preset_applied: bool,
              boundary: CommitBoundary, read_fingerprint: str, condition: Optional[Dict[str, str]] = None,
-             *, consent: Any = None, explicit_choice: bool = False,
-             keep_saved_safety_model: bool = False, unsaved: frozenset = frozenset(),
-             beside: Optional[Mapping[str, Any]] = None, tiers_chosen: bool = False) -> None:
+             *, consent: Any = None, explicit_choice: bool = False) -> dict:
     """The ONE write, plus the established post-save seams.
 
     ``boundary`` is committed the instant the bytes land, so the endpoint can
     distinguish "the transaction was refused" from "the transaction landed and
-    a later step failed" — two facts that were previously both reported as
-    ``saved=False``. ``unsaved`` keys stay out of the document and in force (``_left_to_access``);
-    ``beside`` is saved in place of what ``current`` puts in force (``_local_fallback_kept``);
-    ``tiers_chosen``: the role tier map is the owner's (``_tiers_chosen``)."""
+    a later step failed". Return the installed view for the remaining setup effects, never
+    project the pre-write draft (which may answer differently on inherited rows and roles)."""
     from ouroboros.config import apply_settings_to_env, get_runtime_mode
     from ouroboros.gateway.settings import (
         _apply_settings_save_side_effects,
         _start_supervisor_if_needed_for_request,
     )
 
-    to_save = {**{key: value for key, value in current.items() if key not in unsaved}, **(beside or {}),
-               "OUROBOROS_RUNTIME_MODE": pending_mode}
-    authored = ("OUROBOROS_MODEL_SAFETY",) if keep_saved_safety_model else ()  # the prologue would elide a saved blank
-    authored += ("OUROBOROS_MODEL_PROCESSING_PREFERENCES",) if tiers_chosen else ()
-    # Under the seam-wide document lock: the fingerprint precondition protects
-    # THIS write from a stale merge, but not a generic save whose (locked)
-    # read happened before this write — without the lock that save would land
-    # after us and silently erase the whole onboarding transaction. Holding it
-    # orders the two: either the save finishes first and the precondition
-    # refuses honestly, or this write finishes first and the save's read sees
-    # the onboarded document. A Finish's card consent (``FinishConsent``) rides
-    # in it too: noted in this write's precondition, taken back in this lock
-    # where the write positively did not land.
+    # Consent and disk publication are ordered with ordinary Settings writes. A failed Start leaves the consent unsaved.
     with settings_document_mutation():
         try:
             _owner_write_settings(
-                to_save,
-                authored_keys=authored,
+                choices,
                 allow_safety_lowering=True,  # the owner's own setup: the models it saves move the Safety checker
                 precondition=_write_precondition(
-                    install_preset_applied, read_fingerprint, consent.record if consent else None,
+                    install_preset_applied, read_fingerprint, old_settings, consent.record if consent else None,
                     lambda: reset_claim_refusal(request_drive_root(request),
-                                                str(current.get(RESET_SELECTION_SETTING) or ""), old_settings,
+                                                str(choices.get(RESET_SELECTION_SETTING) or ""), old_settings,
                                                 explicit=explicit_choice),
                 ),
                 boundary=boundary,
@@ -1140,9 +1144,8 @@ def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, 
             boundary.at("connection card consent")
             consent.saved()
         boundary.at("environment projection")
-        env_view = dict(current)
-        env_view["OUROBOROS_RUNTIME_MODE"] = get_runtime_mode()
-        apply_settings_to_env(env_view)
+        current = apply_runtime_provider_defaults(skill_settings(strict=True))[0]
+        apply_settings_to_env({**current, "OUROBOROS_RUNTIME_MODE": get_runtime_mode()})
         boundary.at("supervisor start")
         _start_supervisor_if_needed_for_request(request, current)
         boundary.at("hot-reload")
@@ -1151,6 +1154,7 @@ def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, 
             if str(current.get(key, "") or "") != str(old_settings.get(key, "") or "")
         ]
         _apply_settings_save_side_effects(request, current, old_settings, changed)
+        return current
 
 
 async def api_onboarding_complete(request: Request) -> JSONResponse:
@@ -1187,7 +1191,10 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
         saved_settings, stored = _setup_read()
     except SettingsDocumentUnreadable as exc:
         return unsaved_error(str(exc), 409, code="settings_unreadable")
-    old_settings, current, authored, beside, error = _prepared_settings(body, saved_settings, stored)
+    try:
+        old_settings, current, authored, disk, error = _prepared_settings(body, saved_settings, stored)
+    except LaunchRowsChanged as exc:
+        return unsaved_error(str(exc), 409, code="launch_rows_changed")
     if error:
         return unsaved_error(error, 400)
     if (refusal := _tiers_refusal(body, saved_settings, stored)) is not None:
@@ -1210,7 +1217,8 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
             if failure is not None:
                 return failure.as_response()
             preset_reason = "configured_by_owner"
-            current.update(preset.settings_keys(include_marker=False))
+            current.update(preset_fields := preset.settings_keys(include_marker=False))
+            disk.update(preset_fields)
     else:
         preset, failure = await resolve_install_preset(
             current, subscriptions_connected=subscriptions_connected, owner_draft=owner_draft,
@@ -1221,9 +1229,10 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
         preset_reason = "applied"
         install_preset_applied = True
         # R8: provider normalization already ran over `current`; the preset keys land on top of it.
-        current.update(preset.settings_keys())
         # Only a slot the body leaves open takes a proposal — the one its preview showed for this same body.
-        current.update(preset.model_settings)
+        preset_fields = {**preset.settings_keys(), **preset.model_settings}
+        current.update(preset_fields)
+        disk.update(preset_fields)
     project_tiers(current)  # the catalog, judgements and projection below read the same tiers
 
     if not has_startup_ready_provider(current):
@@ -1232,13 +1241,15 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
     if install_preset_applied:  # the catalog the preview showed (``shown_catalog``)
         preset = preset_saving(preset, shown_catalog(preset, current, owner_draft, allow_empty=allow_empty_pool,
                                                      kept=install_catalog_kept(stored)))
-        current.update(preset.settings_keys(include_marker=False))
+        current.update(preset_fields := preset.settings_keys(include_marker=False))
+        disk.update(preset_fields)
 
     pool_error = review_pool_save_judgement(current.get(SUBAGENTS_SETTING), old_settings, allow_empty=allow_empty_pool)
     if pool_error:
         return unsaved_error(pool_error, 400, code="empty_review_pool")
     if current.get(SUBAGENTS_SETTING):
         current.pop(REVIEW_LANES_KEY, None)
+        disk[REVIEW_LANES_KEY] = None
 
     # The completion facts ride in the SAME write, whatever the preset did (a completion that connected nothing still
     # closes the window); whether a first state is to come is read before this write and the supervisor it starts.
@@ -1248,7 +1259,8 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
         # Each tick is bound to the source this page showed it from; one changed meanwhile is asked again, never
         # installed from the newer source on the old tick. The write's own precondition covers a change racing it.
         return unsaved_error(STARTER_SOURCE_CHANGED, 409, code="starter_source_changed", items=moved)
-    current.update(completion_facts(body, attempt_id, first_state_pending=first_state_due(drive)))
+    disk.update(facts := completion_facts(body, attempt_id, first_state_pending=first_state_due(drive)))
+    current.update(facts)
     # If this process exits after the save, the successor must see the first committed Reset choice, even [].
     consent = None  # the Finish's connection cards, noted inside its one write (``FinishConsent``)
     selection = reset_selection_for_completion(drive, old_settings, ids, settings=current, shown=shown)
@@ -1276,10 +1288,24 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
             selection = json.dumps(chosen, ensure_ascii=False, separators=(",", ":"))
             consent = FinishConsent(drive, chosen, cards, current)
     if selection:
-        current[RESET_SELECTION_SETTING] = selection
+        disk[RESET_SELECTION_SETTING] = selection
     pending_mode = normalize_runtime_mode(current.get("OUROBOROS_RUNTIME_MODE"))
     active_mode = get_runtime_mode()
     boundary = CommitBoundary()
+    excluded = _left_to_access(declared, authored, current)
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, normalize_model_role_options
+    from ouroboros.settings_launch_inputs import has_role_map_layer
+
+    if TIERS_READ_FIELD in body:  # the current wizard echoes these maps even without an option edit
+        excluded.update(key for key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY)
+                        if has_role_map_layer(stored, key) and key in disk
+                        and normalize_model_role_options(key, disk[key])[1] == saved_settings[key])
+    if not tiers_chosen:
+        from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY
+
+        excluded.add(MODEL_PROCESSING_PREFERENCES_KEY)  # an echoed tier map keeps the old source
+    choices = DecidedSettings({key: value for key, value in disk.items() if value is not None and key not in excluded},
+                              {key for key, value in disk.items() if value is None})
 
     def _complete_locked(request: Request, _body: Any) -> JSONResponse:
         # ONE synchronous body — the persist, its exception mapping and the
@@ -1293,12 +1319,10 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
         # is left to the seam, which answers the same 503 ``settings_busy``
         # this endpoint used to map itself (issue #464's second half).
         try:
-            _persist(
-                request, old_settings, current, pending_mode,
+            installed = _persist(
+                request, old_settings, choices,
                 install_preset_applied, boundary, read_fingerprint, condition, consent=consent,
                 explicit_choice=ids is not None,  # the owner's own ticks: never dropped for a claimed offer
-                keep_saved_safety_model=_SAFETY_KEY in stored, unsaved=_left_to_access(declared, authored, current),
-                beside=beside, tiers_chosen=tiers_chosen,
             )
             # The committed completion is audited before any post-commit effect that could still fail.
             _owner_audit(request, "onboarding_complete", {
@@ -1308,7 +1332,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
                 "subscriptions_connected": subscriptions_connected,
             })
             boundary.at("starter skills scheduling")
-            after_onboarding(drive, ids, reset_settings=current)
+            after_onboarding(drive, ids, reset_settings=installed)
         except SettingsDocumentBusy:
             raise
         except Exception as exc:

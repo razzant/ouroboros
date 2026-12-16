@@ -87,7 +87,8 @@ def stop_tree_runs(drive_root: Any, task_id: str, *,
     if not runs:
         return []
     return _reconcile_each(drive_root, runs, gateway_factory or attach_only_gateway,
-                           deliberate_terminal=STATUS_CANCELLED, owner_stop=owner_stop, attach_remote=False)
+                           deliberate_terminal=STATUS_CANCELLED, owner_stop=owner_stop, attach_remote=False,
+                           report_transport_failure=True)
 
 
 def pending_invocations(drive_root: Any,
@@ -351,7 +352,7 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
                     replay_pending: Optional[Callable[[], bool]] = None,
                     watched: Optional[List[Dict[str, Any]]] = None,
                     observe_pending: Optional[Callable[[], bool]] = None, owner_stop=None,
-                    attach_remote: bool | Callable[[], bool] = True) -> List[Dict[str, Any]]:
+                    attach_remote: bool | Callable[[], bool] = True, report_transport_failure: bool = False) -> List[Dict[str, Any]]:
     """One settle-or-cancel pass, one transport per engine. Shared by every reconcile surface.
 
     ``gateway_factory`` has NO default: the caller names whether this pass may ensure
@@ -365,10 +366,8 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
     the third duty: settlement no longer discharges project ownership, and the
     periodic sweep surface is where settled-but-owned registrations get
     their retry lane (the task-scoped surface can exit early with none open).
-    Runs, pending invocations and registrations bound to a managed work engine pass
-    through that engine alone, one pass per engine (``execution_domain.engine_groups``):
-    a lost create is re-POSTed only where it was bound, and one engine's answer never
-    settles another's run or project. Unmanaged, the owned engine's pass is the whole pass.
+    Each engine (``execution_domain.engine_groups``) sees only its own rows: a lost create is re-POSTed
+    only where it was bound and one engine's answer never settles another's work.
     """
     if gateway_factory is None:
         raise ValueError("delegated-run reconciliation needs an explicit gateway factory: "
@@ -413,7 +412,8 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
             drive_root, bound_runs, engine_factory(ref, gateway_factory, attach=attach_remote), bound_pending if pending is not None else None,
             bound_registrations, deliberate_terminal=deliberate_terminal, live_task_ids=live_task_ids,
             recoverable_handles=recoverable_handles, replay_pending=replay_pending, watched=bound_watched,
-            observe_pending=observe_pending, owner_stop=owner_stop, attach_remote=attach_remote))
+            observe_pending=observe_pending, owner_stop=owner_stop, attach_remote=attach_remote,
+            report_transport_failure=report_transport_failure))
     return outcomes
 
 
@@ -422,7 +422,7 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
                       deliberate_terminal: str, live_task_ids, recoverable_handles,
                       replay_pending: Optional[Callable[[], bool]], watched=(),
                       observe_pending: Optional[Callable[[], bool]] = None, owner_stop=None,
-                      attach_remote: bool | Callable[[], bool] = True) -> List[Dict[str, Any]]:
+                      attach_remote: bool | Callable[[], bool] = True, report_transport_failure: bool = False) -> List[Dict[str, Any]]:
     """``_reconcile_each``'s pass over one engine: its runs, pending invocations and registrations."""
     from ouroboros.remote_stops import lookup_due, owed, resolve_owed_start, resolve_unsent_start, unsent
 
@@ -462,11 +462,13 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
             gateway = gateway_factory()
             gateway.handshake()
         except ClaudexorUnavailable as exc:
-            # No cancellation receipt: the open run and its last confirmed deadline stand.
+            # Name the failed observation, not an attempt to cancel. An empty run selection still returns no such row.
             log.debug("delegated-run reconciliation: transport unavailable", exc_info=True)
             return [*closed, *retained, *({"run_id": row.run_id, "task_id": row.task_id,
-                    "action": "cancel_pending", "reason": exc.code, "stop_intent": intents[row.run_id]}
-                    for row in runs if row.run_id in intents)]
+                    "action": "cancel_pending" if row.run_id in intents else "unreadable", "reason": exc.code,
+                    **({"transport_unavailable": True} if report_transport_failure else {}),
+                    **({"stop_intent": intents[row.run_id]} if row.run_id in intents else {})}
+                    for row in runs if row.run_id in intents or report_transport_failure and not row.settled)]
         if getattr(gateway, "stages_workspace", False):
             # A remote engine's start facts (its phases, the body it POSTed, a replay's handoff) live in this pass's
             # custody root (``remote_engines``): its reads and replays look there, never in another root.
@@ -856,11 +858,11 @@ def _reconcile_collection(drive_root: Any, gateway: Any, custody: RunCustody, *,
     return result
 
 
-def _remote_stop_facts(cancelled: Dict[str, Any]) -> Dict[str, Any]:
-    """A remote Stop's facts beside its outcome, none for another run: what this Mac kept of the stop, the engine's
-    yes (a boolean true alone) and the state its read-back found; only ``outcome`` ``confirmed`` proves an end."""
-    return {"stop_intent": cancelled["stop_intent"], "cancel_accepted": cancelled.get("accepted") is True,
-            "state": str(cancelled.get("state") or "")} if cancelled.get("stop_intent") else {}
+def _run_stop_facts(cancelled: Dict[str, Any]) -> Dict[str, Any]:
+    """Diagnostics beside the custody outcome: a typed refusal, plus the remote receipt when present."""
+    remote = {"stop_intent": cancelled["stop_intent"], "cancel_accepted": cancelled.get("accepted") is True,
+              "state": str(cancelled.get("state") or "")} if cancelled.get("stop_intent") else {}
+    return {**remote, "control_refused": True} if cancelled.get("fault_reason") == _custody().CANCEL_REJECTED_RUN_STILL_LIVE else remote
 
 
 def _verdict_cancels_run(drive_root: Any, custody: RunCustody, deliberate_terminal: str) -> bool:
@@ -898,6 +900,7 @@ def _reconcile_one(drive_root: Any, gateway: Any, custody: RunCustody, *,
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.task_results import STATUS_CANCELLED, STATUS_INTERRUPTED
 
+    c = _custody()
     review_owned = custody.review_owned
     # The caller's claimed verdict speaks for a review panel's run only when it is
     # the cancellation itself. `STATUS_CANCELLED` is the exact literal the two kill
@@ -919,14 +922,13 @@ def _reconcile_one(drive_root: Any, gateway: Any, custody: RunCustody, *,
     claimed_verdict_cancels = claimed_verdict_cancels or panic_intent
     if recovered and (claimed_verdict_cancels or _owner_terminal_is_deliberate(
             drive_root, custody.task_id, cancellation_only=True)):
-        c = _custody()
         cancelled = c.cancel_and_verify(drive_root, gateway, custody, "owner_task_gone", owner_stop=owner_stop)
         if cancelled.get("terminal_detail") is not None:
             return _reconcile_collection(drive_root, gateway, custody)  # cancel already retained the exact terminal
         action = ("absent" if cancelled["state"] == "absent" else
                   "cancelled" if cancelled["outcome"] == c.CANCEL_CONFIRMED else "cancel_pending")
         result = {"run_id": custody.run_id, "task_id": custody.task_id, "outcome": cancelled["outcome"],
-                  "action": action, **_remote_stop_facts(cancelled), **c.output_disposition(custody)}
+                  "action": action, **_run_stop_facts(cancelled), **c.output_disposition(custody)}
         c.emit(drive_root, c.RECONCILED, result)
         return result
     try:
@@ -943,7 +945,7 @@ def _reconcile_one(drive_root: Any, gateway: Any, custody: RunCustody, *,
             # lookup-only start was answered above: only a recorded cancellation stops it, never a Pause here.
             cancelled = _custody().cancel_and_verify(drive_root, gateway, custody, "owner_task_gone")
             result = {"run_id": custody.run_id, "task_id": custody.task_id, "action": "cancelled",
-                      "outcome": cancelled["outcome"], **_custody().output_disposition(custody)}
+                      "outcome": cancelled["outcome"], **_run_stop_facts(cancelled), **_custody().output_disposition(custody)}
         else:
             _custody().record_containment_fault(drive_root, custody, "reconcile_unreadable", f"{exc.code}: {exc}")
             result = {"run_id": custody.run_id, "task_id": custody.task_id, "action": "unreadable"}
@@ -984,13 +986,12 @@ def _reconcile_one(drive_root: Any, gateway: Any, custody: RunCustody, *,
                   **({"reason": "review_panel_owns_run"} if review_owned else {}),
                   **_custody().output_disposition(custody)}
     else:
-        cancelled = _custody().cancel_and_verify(drive_root, gateway, custody,
-                                                 "owner_panic" if panic_intent else "owner_task_gone")
-        if panic_intent and cancelled["outcome"] != _custody().CANCEL_CONFIRMED:  # still owed until proven
-            _custody().record_containment_fault(drive_root, custody, PANIC_STOP_UNCONFIRMED,
-                                                f"Emergency Stop's stop is still unconfirmed: {cancelled['outcome']}")
+        cancelled = c.cancel_and_verify(drive_root, gateway, custody, "owner_panic" if panic_intent else "owner_task_gone")
+        if panic_intent and cancelled["outcome"] != c.CANCEL_CONFIRMED:  # still owed until proven
+            c.record_containment_fault(drive_root, custody, PANIC_STOP_UNCONFIRMED,
+                                       f"Emergency Stop's stop is still unconfirmed: {cancelled['outcome']}")
         result = {"run_id": custody.run_id, "task_id": custody.task_id, "action": "cancelled",
-                  "outcome": cancelled["outcome"], **_remote_stop_facts(cancelled),
+                  "outcome": cancelled["outcome"], **_run_stop_facts(cancelled),
                   **_custody().output_disposition(custody)}
         # settle_run retained a verified terminal read-back. Bulk capture stays
         # with the body or native review owner, including on Stop and Restart.

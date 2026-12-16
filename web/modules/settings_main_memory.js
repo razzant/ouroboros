@@ -1,6 +1,7 @@
 // Settings → Models owns the placement; this disclosure owns its facts and request lifetime.
 import { fetchJson } from './api_client.js';
 import { fmt, translateString } from './i18n.js';
+import { onSettingsRead, settingsReadSnapshot } from './settings_controls.js';
 
 export const mainMemoryDisclosure = `<details class="ui-disclosure" data-main-memory hidden>
     <summary class="settings-card-note" data-setting-meta aria-live="polite"></summary>
@@ -96,27 +97,33 @@ function bindMainMemoryDisclosure(container, onScreen) {
 export function bindMainMemoryMeter(container, { path, ctx, paint }) {
     const onScreen = () => ctx.onScreen?.(path) ?? true;
     const memoryBudget = bindMainMemoryDisclosure(container, onScreen);
-    let settingsRead;
+    let measuredRead, requestedRead;
     let rechecked = false;
-    const read = async () => {
+    const adopt = async (settings) => {
         if (!onScreen()) return;
-        const ticket = settingsRead = {};
-        try {
-            const settings = await ctx.readSettings();
-            if (ticket !== settingsRead || !onScreen()) return;
-            const moved = await memoryBudget.refresh(paint(settings) ? settings : null);
-            if (ticket === settingsRead && moved) {
-                if (rechecked) memoryBudget.settingsMoved(); else { rechecked = true; void read(); }
-            }
-        } catch {
-            if (ticket === settingsRead && onScreen()) memoryBudget.settingsUnavailable();
-        } finally {
-            if (ticket === settingsRead) { settingsRead = undefined; rechecked = false; }
-        }
+        const ticket = measuredRead = {};
+        const moved = await memoryBudget.refresh(paint(settings) ? settings : null);
+        if (ticket !== measuredRead) return;
+        if (moved && !rechecked) { rechecked = true; void read(); return; }
+        if (moved) memoryBudget.settingsMoved();
+        rechecked = false;
     };
+    const offRead = onSettingsRead(adopt);
+    async function read() {
+        if (!onScreen()) return;
+        const ticket = requestedRead = {}, before = settingsReadSnapshot();
+        try {
+            await ctx.readSettings();
+        } catch {
+            if (ticket === requestedRead && before === settingsReadSnapshot() && onScreen()) {
+                rechecked = false;
+                memoryBudget.settingsUnavailable();
+            }
+        }
+    }
     const hideMeter = () => {
         if (onScreen()) return;
-        settingsRead = undefined;
+        measuredRead = requestedRead = undefined;
         rechecked = false;
         void memoryBudget.refresh(null);
     };
@@ -130,7 +137,8 @@ export function bindMainMemoryMeter(container, { path, ctx, paint }) {
     ];
     for (const [target, name, handler] of listeners) target?.addEventListener(name, handler);
     return { read, dispose() {
-        settingsRead = undefined;
+        measuredRead = requestedRead = undefined;
+        offRead();
         memoryBudget.dispose();
         for (const [target, name, handler] of listeners) target?.removeEventListener(name, handler);
     } };

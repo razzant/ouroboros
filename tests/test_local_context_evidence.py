@@ -418,7 +418,7 @@ NumericLoopbackServer(("127.0.0.1", PORT), Handler).serve_forever()
 '''
 
 
-def _consumer_worker_entry(*args):
+def _consumer_worker_entry(*args, **kwargs):
     """The actual pooled worker_main; only agent construction and extension loading differ.
 
     worker_main marks this spawned process a worker, and the process derives its data
@@ -458,7 +458,7 @@ def _consumer_worker_entry(*args):
 
     agent.make_agent = lambda **_: ConsumerAgent()
     extension_loader.reload_all = lambda *_a, **_k: None
-    worker_main(*args)
+    worker_main(*args, **kwargs)
 
 
 @pytest.fixture

@@ -120,12 +120,13 @@ def _document_stamp() -> tuple:
     return (str(path), found.st_dev, found.st_ino, found.st_mtime_ns, found.st_size)
 
 
-def _read_source() -> Mapping:
-    """The environment a read lets stand in: the task's own, else this process's."""
-    from ouroboros.settings_integrity import _TASK_SETTINGS
+def _route_input_signature() -> tuple:
+    """The task's launch evidence, else one process projection including the inputs underneath it."""
+    from ouroboros.settings_integrity import _TASK_SETTINGS, process_shadows
 
     snapshot = _TASK_SETTINGS.get()
-    return os.environ if snapshot is None else snapshot.environ
+    env, inputs = (os.environ, process_shadows()) if snapshot is None else (snapshot.environ, snapshot.launch_shadows)
+    return tuple((env.get(key), inputs.get(key)) for key in _SIGNATURE_KEYS)
 
 
 def _project(effective: dict) -> dict:
@@ -167,9 +168,7 @@ def _route_view_reading() -> Tuple[Optional[Tuple[dict, dict]], tuple]:
     from ouroboros import config
     from ouroboros.settings_integrity import read_settings_json_verified
 
-    source = _read_source()
-    signature = tuple(source.get(key) for key in _SIGNATURE_KEYS)
-    stamp = _document_stamp()
+    stamp, signature = _document_stamp(), _route_input_signature()
     for _ in range(3):  # a save landing mid-read is a moment, not a steady state: bound the cold retries
         if stamp[1] is None:
             return _ABSENT, stamp
@@ -186,12 +185,11 @@ def _route_view_reading() -> Tuple[Optional[Tuple[dict, dict]], tuple]:
                 effective, projection = route_view(lambda: config.load_settings_lock_held(_settings_lock_held=False))
             except Exception:
                 return None, stamp
-            if _document_stamp() == stamp:
+            if _document_stamp() == stamp and _route_input_signature() == signature:
                 _VIEW = (stamp, signature, effective, projection)
                 return (effective, projection), stamp
-            # a save landed during the cold read: read again against the document the stamp now names
-        stamp = _document_stamp()
-    return None, stamp  # repeated churn: the existing unreadable answer, never memoised, never an unproven pair
+        stamp, signature = _document_stamp(), _route_input_signature()
+    return None, stamp  # repeated churn: never memoise an unproven pair
 
 
 def route_settings_view() -> Optional[Tuple[dict, dict]]:

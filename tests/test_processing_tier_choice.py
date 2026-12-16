@@ -1942,4 +1942,5 @@ def test_an_openrouter_revision_moves_with_the_routing_its_requests_apply(room):
     save_owner({**_saved(), "OUROBOROS_OR_PROVIDER": json.dumps({"only": ["synthetic-provider"]})})
     filtered = connection_revision(_saved(), "openrouter")
     assert filtered != first and "sk-or" not in filtered
-    assert connection_revisions([{"id": "openrouter"}], _saved()) == [{"id": "openrouter", "revision": filtered}]
+    [row] = connection_revisions([{"id": "openrouter"}], _saved())
+    assert (row["id"], row["revision"]) == ("openrouter", filtered)

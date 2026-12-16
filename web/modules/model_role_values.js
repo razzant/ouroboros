@@ -1,5 +1,9 @@
 // Decode saved role values, resolve inherited assignments and build patches for a role's Save.
 import { DEFAULT_API_PROVIDER, MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, composeModelSource, isSubscriptionSource, parseModelSource, subscriptionSlotDefaults } from './route_editor_primitives.js';
+import { SAFETY_MODEL_KEYS } from './consciousness_api.js';
+import { CODECS, commitSetting, landed, truthy } from './settings_controls.js';
+import { CONNECTION_CONDITION, revisionIn } from './model_catalog_store.js';
+import { tierWord } from './processing_choice.js';
 
 /** Role facts for a read-only summary of the current draft, including when the Models editor has not mounted.
  *  `retained`: the old tier its reader still fills (retainedTierOf), `chosen` naming the roles whose tier was picked. */
@@ -38,19 +42,6 @@ export const inheritTargetOf = (slot) => String(slot?.inherits || (slot?.slot ==
 
 // Empty single-model roles that follow another role when blank (matching model_slots.ROLE_FOLLOWS).
 const FOLLOW_ROLES = new Set(['light', 'vision', 'consciousness', 'safety']);
-
-/** An empty Safety Supervisor's option as the runtime reads it (model_slots.model_role_option): from Safety, Light and
- *  Main in turn the first one stated, the chain ending at the first role whose model is set (`set`) or local break (`localBreak`). */
-export function safetyChain(entries, valueOf) {
-    for (const slot of ['safety', 'light', 'main']) {
-        const entry = entries.find((each) => each.slot === slot);
-        if (!entry) continue;
-        const value = valueOf(entry);
-        if (value) return value;
-        if (entry.set || entry.localBreak || slot === 'main') return '';
-    }
-    return '';
-}
 
 export const modelRoleValue = (row) => row.routeValue || composeModelSource(row.source, row.model);
 
@@ -183,7 +174,7 @@ export function roleBreaksFollow(entry, main, localSlot = null) {
  *  its policy's (deployment_policy._keep_raw_entry). The launch map takes precedence. */
 export function retainedTierOf(row, rows, retained, localSlot = null) {
     const slot = row.slot.slot;
-    if (!retained?.tier || row.processing_preference || row.tierChosen || row.slot.managed) return '';
+    if (!retained?.tier || row.processing_preference || row.tierChosen || row.slot.managed || retained.chosen?.includes(slot)) return '';
     return slot === 'main' || ((FOLLOW_ROLES.has(slot) || slot === 'websearch')
         && roleBreaksFollow(row, rows.find((entry) => entry.slot.slot === 'main'), localSlot)) ? retained.tier : '';
 }
@@ -228,7 +219,7 @@ export function setupTiers(draft, slots, localSlot, { token, base, retained, cho
     if (typeof token !== 'string') return draft;  // a bootstrap without the token: the map goes as drafted
     const { [MODEL_PROCESSING_PREFERENCES_KEY]: map, ...rest } = draft;
     if (!chosen.length && tierMapKey(map) === base) return { ...rest, role_tiers_if_unchanged: token };
-    const kept = retained?.tier ? { tier: retained.tier, chosen } : null;
+    const kept = retained?.tier ? { tier: retained.tier, chosen: [...(retained.chosen || []), ...chosen] } : null;
     return { ...rest, [MODEL_PROCESSING_PREFERENCES_KEY]: retainedRoleTiers(map,
         modelRoleRows(draft, slots), kept, localSlot), role_tiers_if_unchanged: token };
 }
@@ -289,6 +280,11 @@ export function modelRoleLocal(row, rows, localSlot, target) {
     return local(light) || (!(light && light.source !== 'inherit' && light.model) && local(main));
 }
 
+export function roleOptionSource(row, rows, localSlot = null) {
+    const target = modelRoleTarget(row, rows);
+    return modelRoleLocal(row, rows, localSlot, target) ? 'local' : target?.source || DEFAULT_API_PROVIDER;
+}
+
 /** The fallbacks of a read, each with its entries of the per-role maps. */
 export function fallbackEntries(settings) {
     const maps = MAP_KEYS.map((key) => modelRoleMap(settings[key]).fallback);
@@ -296,6 +292,15 @@ export function fallbackEntries(settings) {
         value, ...Object.fromEntries(MAP_KEYS.map((key, i) => [MAP_FIELDS[key][0], (Array.isArray(maps[i]) ? maps[i][index] : '') || MAP_FIELDS[key][1]])),
     }));
 }
+
+/** The choices a press or a form acts on: the named entries with options, their lane and the local-only choice.
+ *  The server includes that last choice in the chain's token; it is not a separate required condition. */
+export const FALLBACK_KEYS = [FALLBACKS_KEY, 'USE_LOCAL_FALLBACK', ...MAP_KEYS];
+export const fallbackState = (settings) => JSON.stringify([truthy(settings.USE_LOCAL_FALLBACK), truthy(settings[LOCAL_FALLBACK_ONLY_KEY]), fallbackEntries(settings)]);
+/** Whether `value` changes the per-role map `key` of `read` in the fallbacks' entry alone, which Safety never reads: that
+ *  change is the fallbacks' own, written with their order and lane in one save. */
+export const fallbackEntryOnly = (key, value, read) => MAP_KEYS.includes(key)
+    && sameModelKey(key, { ...modelRoleMap(value), fallback: 0 }, { ...modelRoleMap(read), fallback: 0 });
 
 /** The keys that hold `list` as the fallbacks: the order, and each per-role map whose fallback entries `list` changes,
  *  moves or takes away with a fallback (a blank past the last one is none, so removing an untiered fallback leaves the
@@ -312,15 +317,16 @@ export function fallbackBody(fresh, list) {
 
 /** One role's keys with its form's values (`entry`: the editor's), every other role's entry as the read `fresh` has
  *  it. A fallback is the one at `index`, with the local-only choice its `localLane` makes; null when the fallbacks are
- *  no longer the ones the form was read from. */
+ *  no longer the ones the form was read from (`readFallbacks`, their `fallbackState`). */
 export function roleBody(fresh, entry, index = 0, readFallbacks = '') {
     const slot = entry.slot.slot;
     const body = entry.slot.settingsToggleId ? { [`USE_LOCAL_${slot.toUpperCase()}`]: entry.local } : {};
     if (slot === 'fallback') {
         const list = fallbackEntries(fresh);
-        if (index > list.length || list.map((item) => item.value).join(',') !== readFallbacks) return null;
+        if (index > list.length || fallbackState(fresh) !== readFallbacks) return null;
+        const localOnly = entry.localLane && !list.length;
         list[index] = entry;
-        return { ...body, ...fallbackBody(fresh, list), ...(entry.localLane ? { [LOCAL_FALLBACK_ONLY_KEY]: true } : {}) };
+        return { ...body, ...fallbackBody(fresh, list), ...(localOnly ? { [LOCAL_FALLBACK_ONLY_KEY]: true } : {}) };
     }
     body[entry.slot.settingKey] = entry.value;
     for (const key of MAP_KEYS) {
@@ -336,9 +342,179 @@ export function roleBody(fresh, entry, index = 0, readFallbacks = '') {
         const key = MODEL_PROCESSING_PREFERENCES_KEY;
         const tiers = { ...modelRoleMap(retained.launch), [slot]: entry.processing || '' };
         body[key] = retainedRoleTiers(tiers, modelRoleRows({ ...fresh, ...body, [key]: tiers }, slots),
-            { tier: retained.tier, chosen: [slot] });
+            { tier: retained.tier, chosen: [...(retained.chosen || []), slot] });
     }
     return body;
+}
+
+// A key's value as one text: what is sent, and what a read is compared with when an answer never came. The role tier map
+// is spelled in sorted member order, so a read that holds it in another order still confirms a lost write.
+export const canon = (key, value) => {
+    if (!MAP_KEYS.includes(key)) return JSON.stringify(key.startsWith('USE_LOCAL_') || key === LOCAL_FALLBACK_ONLY_KEY ? truthy(value) : String(value ?? ''));
+    const map = modelRoleMap(value);
+    return JSON.stringify(map, key === MODEL_PROCESSING_PREFERENCES_KEY ? Object.keys(map).sort() : null);
+};
+// Map keys have no order. Compare them without rewriting their spelling/order on the wire; fallback arrays remain positional.
+export function sameModelKey(key, left, right) {
+    if (!MAP_KEYS.includes(key)) return canon(key, left) === canon(key, right);
+    const a = modelRoleMap(left), b = modelRoleMap(right), keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every(name => JSON.stringify(a[name]) === JSON.stringify(b[name]));
+}
+
+const modelKeysCodec = {
+    // An effective launch entry alone cannot confirm an unknown save.
+    read: (settings, row) => settings && row.keys.map((key) => row.roleOptions && MAP_KEYS.includes(key)
+        && !settings._meta?.role_options_saved?.[key]?.includes(row.roleOptions) ? null : canon(key, settings[key])),
+    body: (value, row) => Object.fromEntries(row.keys.map((key, i) => {
+        const decoded = JSON.parse(value[i]);
+        return [key, row.roleOptions && MAP_KEYS.includes(key) ? { [row.roleOptions]: decoded[row.roleOptions] } : decoded];
+    })),
+};
+
+export const modelSaveOutcome = (state, message = '') => ({ state, effect: 'now', withheld: '', message, code: '' });
+
+/** Route and selected option entries travel in one write; unchanged sibling entries describe only the draft view. */
+export async function writeModelKeys(id, body, fresh, { ask, unless = [], held = {}, chooseTier = false, roleOptions = '' } = {}) {
+    CODECS.modelKeys ??= modelKeysCodec;
+    const chosen = (key) => chooseTier && key === MODEL_PROCESSING_PREFERENCES_KEY;
+    const changed = Object.keys(body).filter((key) => chosen(key) || !sameModelKey(key, body[key], fresh[key]));
+    if (!changed.length) return modelSaveOutcome('unchanged');
+    const scoped = roleOptions && changed.some((key) => MAP_KEYS.includes(key)) ? roleOptions : '';
+    if (scoped && !fresh._meta?.role_options_saved) {
+        return modelSaveOutcome('refused', 'This server cannot save the role on its own. Reload Settings before saving.');
+    }
+    const checked = changed.some((key) => SAFETY_MODEL_KEYS.includes(key) && (chosen(key) || !fallbackEntryOnly(key, body[key], fresh[key])));
+    const writer = checked ? 'checker' : 'generic';
+    const tokens = fresh._meta?.tokens || {};
+    // The chain token already covers its local-only marker, which is not a separate setting token.
+    const guards = [...new Set([...changed.filter(key => key !== LOCAL_FALLBACK_ONLY_KEY), ...unless,
+        ...(changed.includes(LOCAL_FALLBACK_ONLY_KEY) ? [FALLBACKS_KEY] : [])])];
+    const conditions = { ...Object.fromEntries(guards.filter(key => tokens[key]).map(key => [key, tokens[key]])), ...held };
+    if (guards.some(key => !conditions[key])) {
+        return { ...modelSaveOutcome('refused', 'Could not verify the settings to save together. Reopen the page before saving.'), code: 'receipt_missing' };
+    }
+    // A window-only fallback write cannot remap the chain. Its guarded map can be shown from the receipt if GET fails.
+    const windowOnly = scoped === 'fallback' && changed.length === 1 && changed[0] === MODEL_CONTEXT_KEY;
+    const writeProjection = windowOnly ? (receipt, current) => {
+        const onWrite = guards.every(key => current[key] === conditions[key] || (receipt[key] && current[key] === receipt[key]));
+        return receipt[MODEL_CONTEXT_KEY] && onWrite ? { [MODEL_CONTEXT_KEY]: modelRoleMap(body[MODEL_CONTEXT_KEY]) } : {};
+    } : null;
+    const outcome = await commitSetting({ id: `${id}#${writer}`, keys: changed, receiptKeys: guards, writer,
+        codec: 'modelKeys', control: { kind: 'custom' }, roleOptions: scoped, readBack: Boolean(scoped && !windowOnly), writeProjection },
+        changed.map(key => canon(key, body[key])), { ifUnchanged: conditions, ask, coalesce: false });
+    return landed(outcome) ? { ...outcome, wrote: Object.fromEntries(changed.map(key => [key, body[key]])) } : outcome;
+}
+// Each field of a role's form (`entry()`) beside the key that stores it, its route's first; where a document has the route.
+export const ROUTE_FIELDS = [['value', (slot) => slot.settingKey], ['local', (slot) => `USE_LOCAL_${slot.slot.toUpperCase()}`], ['account', () => MODEL_ACCOUNTS_KEY]];
+// `tier` is the tier the role shows: its own, or the kept old tier that fills it (model_roles `entry()`).
+export const ENTRY_FIELDS = [...ROUTE_FIELDS, ['context', () => MODEL_CONTEXT_KEY], ['processing', () => MODEL_PROCESSING_PREFERENCES_KEY],
+    ['tier', () => MODEL_PROCESSING_PREFERENCES_KEY]];
+export const boundRoute = (settings, slot) => ({ value: String(settings[slot.settingKey] ?? ''),
+    local: truthy(settings[`USE_LOCAL_${slot.slot.toUpperCase()}`]), account: String(modelRoleMap(settings[MODEL_ACCOUNTS_KEY])[slot.slot] || '') });
+
+/** The effective source and route settings a window or account choice depends on. A model change on the same
+ *  provider is fine on the comparison read; the tokens protect that read while the save is in flight. */
+function optionScope(settings, slot) {
+    const rows = modelRoleRows(settings, settings._meta?.setup_contract?.modelSlots || [slot]);
+    const row = rows.find((entry) => entry.slot.slot === slot.slot);
+    const dependencies = [slot, ...rows.filter((entry) => row?.source === 'inherit' && (entry.slot.slot === 'main'
+        || (slot.slot === 'safety' && entry.slot.slot === 'light'))).map((entry) => entry.slot)];
+    return { source: row ? roleOptionSource(row, rows) : DEFAULT_API_PROVIDER,
+        accountSource: modelRoleTarget(row, rows)?.source || DEFAULT_API_PROVIDER,
+        keys: dependencies.flatMap((role) => [role.settingKey, ...(role.settingsToggleId ? [ROUTE_FIELDS[1][1](role)] : [])]) };
+}
+
+function roleOptionConditions(fresh, body, base, entry, routeEdited) {
+    if (!routeEdited && !MAP_KEYS.some(key => key in body)) return {};
+    const current = optionScope(fresh, entry.slot), proposed = optionScope({ ...fresh, ...body }, entry.slot);
+    // A model on the same source is fine; the decision to choose a different source is the owner's, never a GET's.
+    const scopeMoved = (field, entryField = field) => proposed[field] !== entry[entryField] || (routeEdited
+        && current[field] !== base[entryField] && current[field] !== entry[entryField]);
+    const moved = scopeMoved('source', 'optionSource') || ((routeEdited || MODEL_ACCOUNTS_KEY in body) && scopeMoved('accountSource'));
+    const sourceEdit = routeEdited && (base.optionSource !== entry.optionSource || current.source !== proposed.source
+        || base.accountSource !== entry.accountSource || current.accountSource !== proposed.accountSource);
+    return { moved, sourceEdit, keys: [...current.keys, ...proposed.keys, ...(sourceEdit ? MAP_KEYS : [])] };
+}
+
+/** Identity of the route shown by the form. Window, tier and the typed versus stored spelling of the same route are not a new form. */
+export const roleFormRoute = row => JSON.stringify([row.slot.slot, row.source, modelRoleValue(row), row.account, Boolean(row.local)]);
+
+/** Compare later typing to the fields this press saved, on its own receipt. The retained fill may move the visible
+ *  tier without saving a tier choice; a subsequent explicit Default still compares to that visible tier. */
+export function roleSaveBase(shown, entry, fresh, { wrote, token }) {
+    const tiers = MODEL_PROCESSING_PREFERENCES_KEY, installed = token?.[tiers];
+    const sent = Object.fromEntries(ENTRY_FIELDS.filter(([, keyOf]) => keyOf(entry.slot) in wrote).map(([field]) => [field, entry[field]]));
+    const routeLanded = ROUTE_FIELDS.slice(0, 2).some(([, keyOf]) => Object.hasOwn(wrote, keyOf(entry.slot)));
+    return { asRead: { ...shown.asRead, ...sent, ...(routeLanded && { optionSource: entry.optionSource, accountSource: entry.accountSource }),
+            ...(installed && { tier: entry.tier }) },
+        readRoute: { ...shown.readRoute, ...sent }, readFallbacks: fallbackState({ ...fresh, ...wrote }),
+        readTiers: installed || shown.readTiers, readRetained: shown.readRetained };
+}
+
+/** Compare just the role's fields being written, not the other entries of the maps we carry from the fresh read. A read's
+ *  tier map holds the fill of a kept old tier, so its entry is compared with the tier shown, never the role's own blank. */
+function roleFieldsChangedElsewhere(fresh, body, base, entry, sourceEdit) {
+    const read = { ...boundRoute(fresh, entry.slot), context: Number(modelRoleMap(fresh[MODEL_CONTEXT_KEY])[entry.slot.slot] || 0),
+        tier: String(modelRoleMap(fresh[MODEL_PROCESSING_PREFERENCES_KEY])[entry.slot.slot] || '') };
+    return ENTRY_FIELDS.some(([field, keyOf]) => {
+        const key = keyOf(entry.slot);
+        return field in read && (Object.hasOwn(body, key) || (sourceEdit && MAP_KEYS.includes(key)))
+            && read[field] !== base[field] && read[field] !== entry[field];
+    });
+}
+
+/** The single guarded payload for the draft as pressed. Fresh unrelated fields stay; only that draft defines its source. */
+export function prepareRoleSave(fresh, shown, entry, { index, draft, ultrafastUnasked }) {
+    const { asRead, readRoute, readFallbacks, readTiers, readRetained } = shown;
+    const { slot } = entry.slot;
+    const mine = roleBody(fresh, entry, index, readFallbacks);
+    if (!mine) return {};  // the fallback chain has already changed
+    const before = roleBody(fresh, { ...asRead, local: readRoute.local }, index, readFallbacks);
+    const body = Object.fromEntries(Object.entries(mine).filter(([key, value]) => !sameModelKey(key, value, before[key])));
+    const tiers = MODEL_PROCESSING_PREFERENCES_KEY;
+    // A tier picked here, including Default, stops the old fill even when the map reads equal.
+    if (entry.tierChosen && mine[tiers]) body[tiers] = mine[tiers];
+    if (slot === 'fallback') return { body, unless: FALLBACK_KEYS, roleOptions: slot };
+
+    const routeKeys = ROUTE_FIELDS.map(([, keyOf]) => keyOf(entry.slot));
+    const routeEdited = routeKeys.slice(0, 2).some(key => key in body);
+    const binds = slot === 'main' && [...routeKeys, tiers].some(key => key in body);
+    const ultrafast = binds && entry.processing === 'ultrafast';
+    const freshTier = fresh._meta?.retained_tier;
+    const kept = (readRetained || freshTier) && (entry.tierChosen || routeEdited);
+    if (kept && (fresh._meta?.tokens?.[tiers] || '') !== readTiers) {
+        return { moved: 'Not saved. Processing tiers changed on another device. Check them, then save again.' };
+    }
+    const chooseTier = entry.tierChosen;
+    const option = roleOptionConditions(fresh, body, asRead, entry, routeEdited);
+    if (option.moved) return { moved: 'Not saved. This role uses another source now. Discard changes to see it.' };
+
+    if (binds) {
+        const now = boundRoute(fresh, entry.slot);
+        const currentTier = modelRoleMap(fresh[tiers]).main || '';
+        if (currentTier !== asRead.tier && currentTier !== entry.tier) {
+            return { moved: `Not saved. Main's processing is ${tierWord(currentTier)} now, set on another device. Check it, then save again.` };
+        }
+        if (!draft || ROUTE_FIELDS.some(([field]) => draft[field] !== entry[field]
+            || (now[field] !== readRoute[field] && now[field] !== entry[field]))) {
+            return { moved: 'Not saved. Main changed on another device. Check the current model and account, then save again.' };
+        }
+        if (ultrafast && entry.revision === null) {
+            return { moved: 'Not saved. The key this model goes through could not be verified. Reopen the page, then save again.' };
+        }
+        if (ultrafast && entry.revision && revisionIn(fresh, { model: entry.value, use_local: false }) !== entry.revision) {
+            return { moved: 'Not saved. The key this model goes through changed on another device. Its tiers are read again: check them, then save again.' };
+        }
+        if (ultrafast && (draft.processing !== entry.processing || draft.tierBinding !== entry.tierBinding || ultrafastUnasked())) {
+            return { moved: 'Not saved. Main changed after confirmation. Check the current model and account, then choose its tier again.' };
+        }
+    }
+    if (roleFieldsChangedElsewhere(fresh, body, { ...asRead, ...readRoute }, entry, option.sourceEdit)) {
+        return { moved: 'Not saved. It changed on another device. Discard changes to see it.' };
+    }
+    const unless = [...(option.keys || []), ...(binds ? [...routeKeys, tiers] : kept || chooseTier ? [tiers] : [])];
+    const held = ultrafast ? { ultrafast: entry.tierBinding, ...(entry.revision && { [CONNECTION_CONDITION]: entry.revision }) } : {};
+    return { body, unless, held, chooseTier, roleOptions: slot, ultrafast };
 }
 
 /** Inline summary text for one Settings › Models role row (no hover): surfaces inherited tier and manual window. */

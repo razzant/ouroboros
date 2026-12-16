@@ -212,7 +212,8 @@ export function createLogRaw({ visible }) {
             for (const view of opened) {
                 if (!root.contains(view.fold)) continue;
                 const next = view.source();
-                if (next === view.event || (view.raw?.ref && next?._raw?.ref === view.raw.ref && sameSource(next._raw.source, view.raw.source))) continue;
+                if (next === view.event || (view.raw?.ref && next?._raw?.ref === view.raw.ref && sameSource(next._raw.source, view.raw.source))
+                    || (!view.raw && view.event?.cancel_record_id && next?.cancel_record_id === view.event.cancel_record_id)) continue;
                 release(view); view.invalid = true;
                 view.first.disabled = view.nextButton.disabled = true; view.retry.hidden = view.download.hidden = true;
                 status(view, 'This entry changed. Close and reopen its record to read its current source.');

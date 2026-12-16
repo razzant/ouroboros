@@ -458,11 +458,12 @@ def start_agent(port: int = AGENT_SERVER_PORT) -> Optional[subprocess.Popen]:
     global _agent_proc, _agent_job, _agent_start, _start_output
     # Stdlib-only; import before spawning so broken server imports cannot leave its pipe undrained.
     from ouroboros.process_logging import copy_capped_output
-    from ouroboros.settings_integrity import skill_settings
+    from ouroboros.settings_integrity import skill_settings, successor_settings_environ
 
     settings, protection = launch_settings(DATA_DIR, SETTINGS_PATH, lambda: skill_settings(_load_settings),
                                            _apply_settings_to_env, attest_password=not _reset_legacy_input)
-    env = embedded_python_env(DATA_DIR, host_environment() if IS_LINUX else os.environ.copy())
+    inherited = successor_settings_environ()
+    env = embedded_python_env(DATA_DIR, host_environment(inherited) if IS_LINUX else inherited)
     env["PYTHONPATH"] = str(REPO_DIR)
     host_source = apply_launcher_bind(env, settings, protection)
     env["OUROBOROS_SERVER_PORT"] = str(port)

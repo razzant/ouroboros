@@ -15,6 +15,7 @@ import {
 } from '../modules/remote_sessions.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
+import { defaultChoices } from '../modules/settings_computers.js';
 
 // The host's whole listing (gateway/engine_connections.py _listing): every member, its stop ledger read. The scenes
 // below give only what they are about; `raw` answers (a failed or malformed listing) go through as they are.
@@ -57,6 +58,15 @@ test('an agent\'s Engine offers its own choice, and the map changes one agent', 
         'build-box · takes no new sessions', 'lab-gpu · needs your trust', 'gone · no longer saved']);
     assert.deepEqual(withAgentComputer({ a: 'vps' }, 'b', 'local'), { a: 'vps', b: 'local' });
     assert.deepEqual(withAgentComputer({ a: 'vps' }, 'a', ''), { a: '' }, 'a draft distinguishes clearing from no edit');
+});
+
+test('the explicit local default from Settings readback selects This computer just like the legacy blank', () => {
+    const key = computersModule.NEW_SESSIONS_KEY;
+    assert.equal(defaultChoices({ [key]: 'studio' }).saved, 'studio');
+    for (const value of ['', LOCAL]) {
+        const { saved, choices } = defaultChoices({ [key]: value });
+        assert.deepEqual(choices.find((choice) => choice.value === saved), { value: LOCAL, label: THIS_COMPUTER });
+    }
 });
 
 const SESSION = { invocation_id: 'inv-1', run_id: 'run-9', computer: 'vps', policy: 'stop', finish_until: null, period_sec: 900,

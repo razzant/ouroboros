@@ -110,13 +110,14 @@ def subscription_ui():
         "OUROBOROS_SUBAGENTS": fixture["preview"]["available_subagents"],
         "OUROBOROS_RUNTIME_MODE": "advanced",
         "OUROBOROS_CONTEXT_MODE": "max",
-        # Main's binding as the real document carries it (defaults for the keys the preview leaves out), each with
-        # the token a write of Main stands on: a Main write is refused without all four (model_roles.js, model_catalog_store.js).
+        # Main's route, all three role maps, and the Web search pair as the settings document carries them.
         "USE_LOCAL_MAIN": False,
         "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {},
         "_meta": {"setup_contract": bootstrap["contract"],
                   "tokens": {key: f"fixture-{key.lower()}" for key in (
-                      "OUROBOROS_MODEL", "USE_LOCAL_MAIN", "OUROBOROS_MODEL_ACCOUNTS", "OUROBOROS_MODEL_PROCESSING_PREFERENCES")}},
+                      "OUROBOROS_MODEL", "USE_LOCAL_MAIN", "OUROBOROS_MODEL_ACCOUNTS",
+                      "OUROBOROS_MODEL_CONTEXT_WINDOWS", "OUROBOROS_MODEL_PROCESSING_PREFERENCES",
+                      "OUROBOROS_WEBSEARCH_BACKEND", "OUROBOROS_WEBSEARCH_MODEL")}},
     }
 
     class Handler(SimpleHTTPRequestHandler):
@@ -1254,6 +1255,122 @@ def test_models_step_read_again_reads_a_siblings_account_list_only_when_it_came_
     page.wait_for_load_state('networkidle')
     assert len(accounts) - before == (0 if answered else 1), accounts[before:]
     assert 'Uses your subscription' in status.inner_text()
+
+
+# The Work account list's reads, counted where the page makes them: `asked` at the call, `settled` in a task after the
+# page has taken the answer in. A read the page never made shows in neither, whatever the network's timing.
+WORK_ACCOUNT_READS = """(() => {
+    const reads = window.__workReads = { asked: 0, settled: 0 };
+    const settle = () => setTimeout(() => { reads.settled += 1; });
+    const native = window.fetch;
+    window.fetch = (input, init) => {
+        const answer = native.call(window, input, init);
+        if (!String(input?.url ?? input).includes('credential_profile_id=work')) return answer;
+        reads.asked += 1;
+        return answer.then((response) => {
+            const body = response.json.bind(response);
+            response.json = () => body().finally(settle);
+            return response;
+        }, (error) => { settle(); throw error; });
+    };
+})()"""
+
+
+@pytest.mark.parametrize('first', ['answered', 'empty', 'pending', 'failed', 'partial'])
+def test_models_step_read_again_reads_an_opened_reviewers_account_list_only_when_it_came_short(subscription_ui, first):
+    """The Agents list keeps the roles' policy (#4594). On a core that lists all models together, two reviewers pinned to
+    the Work account share its list; the first has its chooser opened and closed while the draft's list is down (the
+    second's, opened while that list is on its way, joins it). Main's Read again then leaves the list alone when it
+    answered (an empty list too) or is still on its way (the Read again joins it), and reads one that failed or came in
+    part once for both. Reopening the chooser keeps an answer and reads a failure again, and a change of accounts reads
+    the list anew."""
+    ui, page = subscription_ui, subscription_ui['page']
+    ui['bootstrap']['contract']['scopedModelCatalogs'] = False
+    ui['fixture']['preview']['available_subagents']['items'] = [{
+        'subagent_id': f'review-work-{n}', 'recommended_use': 'Independent review.', 'review_eligible': True,
+        'route': {'kind': 'api_model', 'target_id': 'claudexor::codex=gpt-test', 'credential_profile_id': 'work'}} for n in (1, 2)]
+    work = [item for item in ui['fixture']['catalog']['items'] if item['credential_profile_id'] == 'work']
+    # The answers to the account list's reads in turn, the last one repeating: after an answer, a needless read fails.
+    answers = {'answered': ['ok', 'down'], 'empty': ['empty', 'down'], 'pending': ['held', 'down'],
+               'failed': ['down', 'ok'], 'partial': ['partial', 'down', 'ok']}[first]
+    served, held, state = [], [], {'list_down': True, 'released': False}
+
+    def draft_list(route):
+        if state['list_down']:
+            route.fulfill(status=503, content_type='application/json', body=json.dumps({'error': 'Fixture list unavailable.'}))
+        else:
+            route.fallback()
+
+    def account_list(route):
+        if parse_qs(urlparse(route.request.url).query).get('credential_profile_id') != ['work']:
+            route.fallback()
+            return
+        served.append(route.request.url)
+        answer = answers[min(len(served), len(answers)) - 1]
+        if answer == 'held' and not state['released']:
+            held.append(route)  # still on its way until the test lets it answer
+        elif answer == 'down':
+            route.fulfill(status=503, content_type='application/json', body=json.dumps({'error': 'Fixture account unavailable.'}))
+        elif answer in ('empty', 'partial'):
+            route.fulfill(json={'items': work if answer == 'partial' else [], 'model_sources': ui['fixture']['catalog']['model_sources'],
+                                'errors': [{'error': 'One list came short.'}] if answer == 'partial' else []})
+        else:
+            route.fallback()
+
+    page.add_init_script(WORK_ACCOUNT_READS)
+    page.route('**/api/onboarding/model-catalog', draft_list)
+    page.route('**/api/model-catalog*', account_list)
+    page.goto(ui['url'] + '/onboarding')
+    page.locator('[data-collapse="api-access"] > summary').click()
+    page.locator('#openai-key').fill('fixture-api-credential')
+    page.locator('#next-btn').click()
+    main = page.locator('[data-model-role="main"]')
+    main.locator('[data-model-role-source]').select_option('api:openai')
+    main.locator('[data-model-role-model]').press('Escape')  # the model list the new source opened closes, as the owner closes it
+    retry = main.locator('[data-model-role-retry]')
+    retry.wait_for(state='visible')
+    page.locator('[data-collapse="subagents"] > summary').click()
+    reviewer = page.locator('[data-subagent-row]').first
+    assert reviewer.locator('[data-subagent-field="review_eligible"]').is_checked()
+    chooser = reviewer.locator('[data-subagent-field="model"]')
+
+    def asked():
+        return page.evaluate('() => window.__workReads.asked')
+
+    def settled(count):
+        page.wait_for_function('count => window.__workReads.settled >= count', arg=count)
+
+    assert asked() == 0, 'an unopened chooser asks nothing'
+    chooser.click()
+    chooser.press('Escape')
+    assert asked() == 1, served
+    if first == 'pending':
+        twin = page.locator('[data-subagent-row]').nth(1).locator('[data-subagent-field="model"]')
+        twin.click()
+        twin.press('Escape')
+        assert asked() == 1, ('a chooser opened while its list is on its way joins that read', served)
+    else:
+        settled(1)
+    came_short = first in ('failed', 'partial')
+    state['list_down'] = False
+    with page.expect_request(lambda request: urlparse(request.url).path == '/api/onboarding/model-catalog'):
+        retry.click()
+    retry.wait_for(state='hidden')
+    assert asked() == (2 if came_short else 1), served
+    if first == 'pending':
+        state['released'] = True
+        for route in held:
+            route.fallback()
+    settled(asked())
+    chooser.click()
+    chooser.press('Escape')
+    # An answer stays; the partial list's second read failed, so reopening reads it again: a later retry is never blocked.
+    assert asked() == {'partial': 3, 'failed': 2}.get(first, 1), served
+    settled(asked())
+    before = asked()
+    ui['fixture']['status']['profiles']['profiles'][0]['status']['verification'] = 'failed'
+    page.evaluate("async () => (await import('/onboarding/static/modules/claudexor_status_store.js')).claudexorStatus.refresh()")
+    page.wait_for_function('count => window.__workReads.asked > count', arg=before)  # accounts that changed are read anew
 
 
 @pytest.mark.parametrize('fresh_install', [False, True])

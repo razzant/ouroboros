@@ -1049,7 +1049,9 @@ def test_operation_observer_has_recovery_identity_without_provider_content(setup
     assert events[1]["request_ref"] == REF
     assert events[1]["request_manifest_ref"]["path"]
     assert events[1]["request_manifest_ref"]["sha256"]
-    assert set(events[1]) == {"operation_id", "invocation_id", "request_ref", "request_manifest_ref", "model_activity"}
+    assert set(events[1]) == {"operation_id", "invocation_id", "request_ref", "request_manifest_ref", "model_activity",
+                              "dispatch_evidence"}
+    assert [value.get("dispatch_evidence") for value in events] == [None, "response_received", "response_received"]
     assert set(events[1]["model_activity"]) == {"operation_id", "invocation_id", "phase"}
     assert "model_operation_observer" not in gateway.uploads[0][0]
     assert retained(root, "request") == gateway.uploads[0][0]

@@ -79,8 +79,9 @@ def test_settings_search_and_exact_response_maximum(route_ui):
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     roles.capture(page, 'model-routes-search-mobile')
     writes = [body for path, body in route_ui['posts'] if path == '/api/settings']
-    assert writes[-1]['OUROBOROS_WEBSEARCH_BACKEND'] == 'openrouter'
-    assert writes[-1]['OUROBOROS_WEBSEARCH_MODEL'] == 'vendor/future-search'
+    assert writes[-1] == {'OUROBOROS_WEBSEARCH_BACKEND': 'openrouter', 'OUROBOROS_WEBSEARCH_MODEL': 'vendor/future-search',
+                          'if_unchanged': {'OUROBOROS_WEBSEARCH_BACKEND': 'fixture-ouroboros_websearch_backend',
+                                           'OUROBOROS_WEBSEARCH_MODEL': 'fixture-ouroboros_websearch_model'}}
     open_settings(page, 'models')
     open_settings(page, 'models/role/websearch')
     assert page.locator('#s-websearch-model').input_value() == 'vendor/future-search'

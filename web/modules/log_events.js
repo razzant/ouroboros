@@ -903,7 +903,7 @@ function summarizeHostLogEvent(evt, t, view, about, tool) {
         // A record's reason is its line; a refusal's diagnostic (the host's own, ids inside) is said where it opens.
         const stop = stopRecordView(evt), error = String(evt.error || '');
         return { ...view(stop.phase, stop.headline, { body: stop.diagnosed ? '' : shortText(error, 260), full: stop.diagnosed ? error : '',
-            meta: stop.meta }), subject: stop.subject };
+            meta: stop.pending ? [stop.pending, ...stop.meta] : stop.meta }), subject: stop.subject, pending: stop.pending };
     }
     if (t === 'startup_verification') {
         return view(Number(evt.issues_count || 0) > 0 ? 'warn' : 'ok', 'Startup verification', {

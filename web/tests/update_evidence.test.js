@@ -165,7 +165,8 @@ test('after-update rows keep peak RSS, lifetime CPU, interval share and dispatch
     const source = 'c0ffee'.repeat(6) + 'abcd';
     const after = { source_sha: source, observed_at: '2026-10-21T09:12:05.123456+00:00', scope: 'server_process',
         rss_bytes: 734003200, rss_measure: 'peak', cpu_seconds: 412.5, cpu_percent: 12.3456, cpu_interval_seconds: 600,
-        duty_overruns: { reconcile: 2 }, direct_message_first_dispatch: { task_id: 'turn-task', seconds: 4.567 } };
+        duty_overruns: { reconcile: 2 }, direct_message_first_dispatch: { task_id: 'turn-task', attempt_id: 'turn_1a2b3c4d5e6f',
+            dispatch: 'observed_send', dispatched_at: '2026-10-21T09:10:00.5+00:00', seconds: 4.567, owner_wait_sec: 47.25 } };
     const [before, rows] = sides(afterUpdateRows({ operation_id: 'op', before: null, after }));
     assert.deepEqual(before, [{ head: 'Before the update' }, { label: 'Sample', value: 'unobserved' }]);
     assert.equal(rows[0].head, 'After the update (recorded sample, server process)');
@@ -175,7 +176,7 @@ test('after-update rows keep peak RSS, lifetime CPU, interval share and dispatch
     assert.deepEqual(values(rows), {
         Source: source, Observed: rows[2].value, 'RSS peak': '734 MB', 'CPU time, process lifetime': '7 min',
         'CPU share, sample interval': '12.3 % over 10 min', 'Duty overruns': 'reconcile ×2',
-        'Direct message to first model call': '4.6 s from acceptance · task turn-task',
+        'Direct message to first model call': '47 s from acceptance · handler 4.6 s · task turn-task',
     });
     assert.equal(values(afterUpdateRows({ after: { ...after, cpu_seconds: 17690.78, rss_bytes: 2363.23 * 1048576,
         duty_overruns: { 'custody-maintenance': 1, owner_pause_settlement: 1 } } }).slice(3))['CPU time, process lifetime'], '4 h 55 min');
@@ -199,7 +200,7 @@ test('a zero is a measurement and a missing one stays unobserved; a current RSS 
     assert.deepEqual(values(before), {
         Source: 'a'.repeat(40), Observed: 'unknown time', RSS: '0 bytes', 'CPU time, process lifetime': '0.0 s',
         'CPU share, sample interval': '0.0 % over 0.0 s', 'Duty overruns': 'none',
-        'Direct message to first model call': '0.0 s from acceptance',
+        'Direct message to first model call': 'handler 0.0 s',
     });
     assert.deepEqual(values(after), { Source: 'unknown source', Observed: 'unknown time' });
     assert.doesNotMatch(JSON.stringify(after), /unobserved|\b0\b/);
@@ -209,6 +210,32 @@ test('a zero is a measurement and a missing one stays unobserved; a current RSS 
     // One measured half of the share still says which half is missing.
     const half = sides(afterUpdateRows({ before: { ...missing, cpu_percent: 5 }, after: null }))[0];
     assert.equal(values(half)['CPU share, sample interval'], '5.0 % over unobserved');
+});
+
+test('the first model call names each wait it has; an older sample holds only the handler\'s', () => {
+    const words = (direct) => values(sides(afterUpdateRows({ before: null, after: { direct_message_first_dispatch: direct } }))[1])[
+        'Direct message to first model call'];
+    const recorded = { task_id: '4e15961e', attempt_id: 'turn_602bcfa57861', dispatch: 'observed_send',
+        dispatched_at: '2026-10-21T09:10:12.7+00:00', seconds: 2.04 };
+    // From the message's acceptance, a boot wait included, beside the handler's own wait; never an answer's time.
+    assert.equal(words({ ...recorded, owner_wait_sec: 47.3 }), '47 s from acceptance · handler 2.0 s · task 4e15961e');
+    assert.equal(words({ ...recorded, owner_wait_sec: null, resumed: 'owner_wait' }),
+        'resumed turn, wait from acceptance not measured · handler 2.0 s · task 4e15961e');
+    assert.equal(words({ ...recorded, owner_wait_sec: null }), 'wait from acceptance unknown · handler 2.0 s · task 4e15961e');
+    assert.equal(words({ ...recorded, owner_wait_sec: 2.03 }), 'wait from acceptance unknown · handler 2.0 s · task 4e15961e',
+        'an inverted interval stays unknown even when the displayed seconds coincide');
+    assert.equal(words({ ...recorded, owner_wait_sec: 5.5, dispatch: 'unobserved_call_start' }),
+        "5.5 s from acceptance · handler 2.0 s · send not observed, timed to the call's start · task 4e15961e");
+    assert.equal(words({ ...recorded, owner_wait_sec: 47.3, dispatch: 'engine_dispatch_observed' }),
+        '47 s from acceptance · handler 2.0 s · to observed engine dispatch start · task 4e15961e');
+    assert.equal(words({ ...recorded, dispatch: 'response_only', seconds: null, owner_wait_sec: null }),
+        'Response confirmed, send time unknown · task 4e15961e');
+    // A sample written before the server recorded receipts: its seconds were the handler's, never from acceptance.
+    assert.equal(words({ task_id: 'c41f9e02', attempt_id: 'turn_5a1d2c3b4e5f', accepted_at: 90411.25, dispatched_at: 90413.75,
+        seconds: 2.5 }), 'handler 2.5 s · task c41f9e02');
+    // Without the handler's seconds the side observed no first call: no row, and no zero in its place.
+    assert.equal(words(null), undefined);
+    assert.equal(words({ ...recorded, seconds: null, owner_wait_sec: 3 }), undefined);
 });
 
 test('a long code in a fact offers one break at its middle; words and short codes read as they are', () => {

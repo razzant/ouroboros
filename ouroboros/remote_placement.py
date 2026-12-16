@@ -348,11 +348,8 @@ def placement_save_error(body: Dict[str, Any], stored: Mapping[str, Any], *, res
     """``(message, code)`` refusing a settings save's computer keys, ``("", "")`` when it may go; valid values are
     made canonical in ``body``. Only the shape is judged: a name later removed refuses the starts that reach it, so a
     save never depends on a host answering."""
-    from ouroboros.remote_engines import (ENGINE_CONNECTIONS_KEY, TRUST_KEY, bind_saved_trust,
-                                          normalize_engine_connections)
+    from ouroboros.remote_engines import TRUST_KEY, bind_saved_trust
 
-    if ENGINE_CONNECTIONS_KEY in body and (error := normalize_engine_connections(body[ENGINE_CONNECTIONS_KEY])[1]):
-        return error, "engine_connections_invalid"
     trust, said = bind_saved_trust(body, stored)  # the owner's consent to the store this Mac proved, never a flag
     if said:
         return said + " Nothing was saved.", "engine_trust_unproven"

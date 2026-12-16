@@ -20,6 +20,7 @@ def ctx(tmp_path, monkeypatch):
     (drive / "skills").mkdir(parents=True)
     monkeypatch.setattr(cfg, "SETTINGS_PATH", tmp_path / "settings.json")
     monkeypatch.delenv("OUROBOROS_SKILLS_REPO_PATH", raising=False)
+    monkeypatch.delenv("OUROBOROS_SKILLS_REPO_NAME", raising=False)
     hub = HubFixture(tmp_path / "remote")
     hub.add_hosted("weather", official=True, recommended=True)
     hub.add_hosted("notes", category=["writing"])
@@ -32,6 +33,37 @@ def ctx(tmp_path, monkeypatch):
     context.task_id = "task-1"
     yield context, drive, reviews, hub
     join_source_refreshes()
+
+
+def test_my_folder_tool_trust_follows_the_origin_and_remove_clears_path(ctx, monkeypatch):
+    from ouroboros.config import SETTINGS_PATH
+    from ouroboros.skill_sources import FOLDER_SETTING, LOCAL_ID, load_sources, source_by_id
+
+    context, drive, _reviews, _hub = ctx
+    origin, next_origin = drive / "first", drive / "next"
+    for folder in (origin, next_origin):
+        folder.mkdir()
+    monkeypatch.setattr(tools, "_cyber", lambda: True)
+    monkeypatch.setenv(FOLDER_SETTING, str(origin))
+
+    def change(action, **kwargs):
+        return _typed_call("skill_sources", context, action=action, source_id=LOCAL_ID, **kwargs)
+
+    assert change("trust", trust="trusted").status == "ok"
+    assert source_by_id(load_sources(), LOCAL_ID)["trust"] == "trusted"
+    assert FOLDER_SETTING not in json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+    monkeypatch.setenv(FOLDER_SETTING, str(next_origin))
+    new = source_by_id(load_sources(), LOCAL_ID)
+    assert (new["path"], new["trust"]) == (str(next_origin), "review")
+    before = SETTINGS_PATH.read_bytes()
+    monkeypatch.setenv(FOLDER_SETTING, str(next_origin / "unavailable"))
+    refused = change("trust", trust="trusted")
+    assert (refused.status, refused.code) == ("error", "TOOL_ERROR") and "existing directory" in refused.text
+    assert SETTINGS_PATH.read_bytes() == before
+    monkeypatch.setenv(FOLDER_SETTING, str(next_origin))
+    assert change("remove").status == "ok"
+    assert json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))[FOLDER_SETTING] == ""
+    assert source_by_id(load_sources(), LOCAL_ID) is None and origin.is_dir() and next_origin.is_dir()
 
 
 def _call(tool, ctx, **kwargs):

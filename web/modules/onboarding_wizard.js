@@ -120,7 +120,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     state.tierChoices = [];
     if (state.retainedTier) state.modelProcessingPreferences = modelRoleMap(state.retainedTier.launch);
     const tierBase = tierMapKey(state.modelProcessingPreferences);
-    const keptTier = () => state.retainedTier && { tier: state.retainedTier.tier, chosen: state.tierChoices };
+    const keptTier = () => state.retainedTier && { ...state.retainedTier,
+        chosen: [...(state.retainedTier.chosen || []), ...state.tierChoices] };
     const sentTiers = (draft) => setupTiers(draft, MODEL_SLOTS, localSlot, { token: state.role_tiers_if_unchanged,
         base: tierBase, retained: state.retainedTier, chosen: state.tierChoices });
     let localStatusPollStarted = false;
@@ -316,11 +317,11 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         if (modelCatalog.read_state) agentsStep?.adoptCatalog(modelCatalog);
     }
 
-    // A role's own read that answered stays when the draft's list comes back (only what it backs, and what came short, is
-    // read again); accounts that changed are read anew.
-    function refreshShownCatalogs(options = {}) {
-        agentsStep?.refreshCatalogs(options);
-        return modelRoles.refreshCatalogs({ descriptors: false, subscriptionsOnly: Boolean(options.accounts), force: options.accounts ? true : 'unanswered' });
+    // A role's or an agent row's own read that answered stays when the draft's list comes back (only what it backs, and what
+    // came short, is read again); accounts that changed are read anew. One policy for both editors (#4594).
+    function refreshShownCatalogs(options = {}, force = options.accounts ? true : 'unanswered') {
+        agentsStep?.refreshCatalogs({ ...options, force });
+        return modelRoles.refreshCatalogs({ descriptors: false, subscriptionsOnly: Boolean(options.accounts), force });
     }
 
     function trim(value) {

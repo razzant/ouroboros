@@ -79,6 +79,7 @@ def _handle_skill_sources(ctx: ToolContext, action: str = "list", url: str = "",
     from ouroboros.config import load_settings
     from ouroboros.skill_source_catalog import probe_source, snapshot_for
     from ouroboros.skill_sources import (
+        LOCAL_ID,
         SkillSourceError,
         load_sources,
         save_sources,
@@ -112,7 +113,8 @@ def _handle_skill_sources(ctx: ToolContext, action: str = "list", url: str = "",
                 rows = with_changed_source(rows, source_id, trust=trust, confirmed=True)
             else:
                 rows = without_source(rows, source_id)
-            save_sources(rows)
+            save_sources(rows, folder_edits=("trust", "confirmed") if action == "trust" and source_id == LOCAL_ID else (),
+                         remove_folder=action == "remove" and source_id == LOCAL_ID)
         except SkillSourceError as exc:
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ERROR",
                 text=f"⚠️ SKILL_SOURCES_ERROR: {exc}"))

@@ -333,6 +333,8 @@ class TurnEventQueue:
                 self._on_frame(kind, data)
             except Exception:
                 log.debug("frame observer failed for %s", self._task_id, exc_info=True)
+        if kind == "main_llm_call_state" and self._phase_generation and isinstance(data.get("direct_turn"), dict):
+            data["direct_turn"]["phase_generation"] = self._phase_generation
         if kind == "task_dispatch_resolved":
             # The worker's own dispatch resolution (XG-2R.1) is the one place the
             # effective lane becomes known inside the task: refresh by value.

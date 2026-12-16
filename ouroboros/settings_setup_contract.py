@@ -353,7 +353,7 @@ def parse_budget_setting(
         return None, f"{name} must be a number."
     try:
         value = float(raw_value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, f"{name} must be a number."
     if not math.isfinite(value):
         return None, f"{name} must be a number."
@@ -700,10 +700,15 @@ def draft_access(data: dict, current_settings: dict) -> Tuple[Any, Dict[str, str
 
 
 def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, str | None]:
-    """Structural validation shared by the desktop and web wizard.
+    """The validated wizard draft as an effective view, not a document to persist."""
+    choices, error = validate_setup_choices(data, current_settings)
+    return ({**current_settings, **choices}, None) if error is None else ({}, error)
 
-    Returns ``(prepared_settings, None)`` or ``({}, error)``. Requires a remote key
-    or URL, a local model source, or an agent subscription (a pending connection or
+
+def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, str | None]:
+    """The fields the wizard authors (the full form of flat providers/roles), apart from the read it builds on.
+
+    Requires a remote key or URL, a local model source, or an agent subscription (a pending connection or
     a selected Claudexor model); a local-only setup must route at least one active
     lane locally. Main is required unless a subscription is pending; Light, Vision,
     Consciousness and Fallback are not validated, so empty keeps its inheritance
@@ -815,7 +820,7 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
     if has_local and not has_remote and not any(use_local.values()):
         return {}, "Local-only setups must route at least one model to the local runtime."
 
-    prepared = dict(current_settings)
+    prepared = dict(keys)
     if "OUROBOROS_CONNECTIONS" in data:
         prepared["OUROBOROS_CONNECTIONS"] = connections
     if not isinstance(data.get(TIERS_READ_FIELD, ""), str):
@@ -827,14 +832,20 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
             except ValueError as exc:
                 return {}, str(exc)
     prepared.update(models)
-    prepared.update(keys)
+    effective = {**current_settings, **prepared}
     if _COMPATIBLE_CONSENT in data:
-        canonical_builtin_consent(prepared, data)  # a consent the body names is saved as the id of its endpoint
+        canonical_builtin_consent(effective, data)  # a consent the body names is saved as the id of its endpoint
+        prepared[_COMPATIBLE_CONSENT] = effective[_COMPATIBLE_CONSENT]
+    else:
+        prepared.pop(_COMPATIBLE_CONSENT, None)
     if _string(current_settings.get("OPENAI_COMPATIBLE_BASE_URL")) and not _string(prepared.get("OPENAI_COMPATIBLE_BASE_URL")):
         prepared["OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE"] = ""  # goes with the address it was chosen for, as Settings' Remove
     from ouroboros.provider_connections import seed_new_api_surfaces
 
-    seed_new_api_surfaces(prepared, current_settings)  # a key new to this install starts on Responses
+    seed_new_api_surfaces(effective, current_settings)  # a key new to this install starts on Responses
+    prepared["OPENAI_API_SURFACE"] = effective["OPENAI_API_SURFACE"]
+    if "OUROBOROS_CONNECTIONS" in prepared:
+        prepared["OUROBOROS_CONNECTIONS"] = effective["OUROBOROS_CONNECTIONS"]
     prepared.update(parsed_budget)
     prepared.update({
         "OUROBOROS_RUNTIME_MODE": runtime_mode,

@@ -52,10 +52,10 @@ from ouroboros.remote_fact_mirror import FactMirror, fact_mirror_root, time_left
 from ouroboros.remote_ssh import (bound_endpoint, control_argv, control_path, handshaken, logged, master_options,
                                   master_pid, observed_host_key, owned_files, principal, principal_refusal,
                                   rider_options, session_target, with_target)
+from ouroboros.settings_launch_inputs import ENGINE_CONNECTIONS_KEY
 
 log = logging.getLogger(__name__)
 
-ENGINE_CONNECTIONS_KEY = "OUROBOROS_ENGINE_CONNECTIONS"
 DEFAULT_ENGINE_HOME = "~/.claudexor/v3"
 DEFAULT_REMOTE_FOLDER = "ouroboros-runs"  # session copies in the SSH user's home when a row names no remote_root
 DESCRIPTOR_REL = "daemon/control-api.json"
