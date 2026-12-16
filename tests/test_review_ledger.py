@@ -686,7 +686,9 @@ def test_tests_evidence_lands_only_on_the_record_of_the_tested_tree(tmp_path):
     record = rl.build_commit_gate_record(_facts(_panel()), drive_root=tmp_path)
     written = rl.write_record(tmp_path, record)
     assert written["subject"]["tree_sha"] == TREE and written["tests"]["policy"] != "run"
-    tests = {"policy": "run", "result": "passed", "proof": "candidate_bound"}
+    tested = {"head": "a" * 40, "tree": TREE, "index_tree": "b" * 40, "file_surface": "worktree",
+              "worktree_vs_index": "different_git_tree", "worktree_vs_subject": "same_git_inputs"}
+    tests = {"policy": "run", "result": "passed", "proof": "candidate_bound", "tested": tested}
 
     assert rl.attach_tests_evidence(tmp_path, record.record_id, tests=tests, tree_sha="x" * 40) is None
     assert rl.attach_tests_evidence(tmp_path, record.record_id, tests=tests, tree_sha="") is None

@@ -1173,6 +1173,8 @@ def test_real_packet_assembly_carries_the_frames_section_and_nothing_else_change
     from ouroboros.tools import review
 
     ctx = evidence_context
+    monkeypatch.setattr(review, "_gate_governance_root", lambda _ctx: ctx.repo_dir)
+    assert not (ctx.repo_dir / "docs/DESIGN.md").exists()
     (ctx.repo_dir / "README.md").write_text("SNAPSHOT\n")
     subprocess.run(["git", "add", "README.md"], cwd=ctx.repo_dir, check=True)
     monkeypatch.setattr(review, "_preflight_check", lambda *a: None)
@@ -1194,7 +1196,9 @@ def test_real_packet_assembly_carries_the_frames_section_and_nothing_else_change
     framed = build(frames)
     section = frames_section(frames, delivery="packet")
     assert "Frames the author attached" not in plain["prompt"] and plain["authored_frames"] == {}
-    assert section in framed["prompt"] and framed["prompt"].replace(section, "", 1) == plain["prompt"]
+    gap = "\n`docs/DESIGN.md#How to build a screen` is unavailable; leave judgments requiring it open."
+    assert section in framed["prompt"] and gap not in plain["prompt"] and framed["prompt"].count(gap) == 1
+    assert framed["prompt"].replace(section, "", 1).replace(gap, "", 1) == plain["prompt"]
     assert "base64" not in framed["prompt"] and frames["frames"][0]["sha256"] in framed["prompt"]
     assert framed["authored_frames"] == frames
 

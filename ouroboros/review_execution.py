@@ -24,7 +24,6 @@ from ouroboros.config import runtime_setting
 from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait, monotonic_now, operation_wait_scope
 
 import asyncio
-import hashlib
 import json
 import logging
 import time
@@ -67,7 +66,8 @@ from ouroboros.review_session_custody import (
     join_recorded_review_continuation, stopped_review_failure, full_session_answer,
 )
 from ouroboros.review_session_preparation import (
-    prepare_review_session_request, render_review_session_prompt, sent_review_output_schema,
+    effective_route_carries_schema, prepare_review_session_request, prepare_review_transfer,
+    render_review_session_prompt, review_rejoin_prompt, sent_review_output_schema, staged_start_options,
 )
 from ouroboros.review_seat_outcome import contract_parts
 from ouroboros.review_session_usage import (pending_custody_facts, review_event_identity, session_custody_attribution,
@@ -665,6 +665,7 @@ class SessionInvocation:
     first_send_only: bool = False
     review_record_id: str = ""
     continuation_sends: Optional[Dict[str | tuple[str, str], bool]] = None  # the call's own ledger (review_price)
+    host_sources: Optional[Dict[str, Any]] = None  # a staged result seat's typed host files
 
 
 def _complete_review_observation(gateway: Any, run_id: str, detail: Dict[str, Any],
@@ -708,7 +709,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
     continuations, stopped_details, session_usages = [], [], []
     start_attempted = remote_unrun = False  # handoff and proven non-admission are separate facts
     registration_resolution = None
-    registry_preparation = ExitStack()
+    registry_preparation, staging = ExitStack(), ExitStack()
     try:
         record, run_id, started_custody = recover_review_start(custody, custody_drive, retry_token, task_id, surface)
         recovering = record is not None
@@ -716,9 +717,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             run_request, invocation_id = record.get("request"), retry_token
             source_request = record.get("work_order_source_request") or {}
             route, project_id, existing_project, key, schema_asked = review_recovery_facts(
-                record, run_request, started_custody, root=root,
-                prompt=(str((run_request or {}).get("prompt") or "")
-                        if source_request.get("original_prompt_sha256") == hashlib.sha256(prompt.encode("utf-8")).hexdigest() else prompt),
+                record, run_request, started_custody, root=root, prompt=review_rejoin_prompt(prompt, run_request, source_request),
                 claimant_task_id=task_id, claimant_surface=surface, claimant_slot_id=slot_id,
                 claimant_operation_id=str(invocation.operation_id or ""))
             delivery_facts.update(source_request)  # only a token proven this claimant's lends its recorded facts
@@ -730,6 +729,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             use_thread = bool(thread_id or run_request.get("_use_thread"))
             seat_engine, gateway = seat_gateway(record, root, custody_root=custody_drive)  # the recorded engine first reads what it accepted (#3138)
             run_id, started_custody, generation_end = rejoin_recorded_review(invocation, custody_drive, gateway, record, run_id, started_custody)
+            delivery_facts.update(getattr(started_custody, "work_order_source_request", None) or {})
         else:
             if (route := session_route if session_route is not None else review_session_route()) is None:
                 raise ReviewRouteUnavailable(
@@ -756,7 +756,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                     operation_id=str(invocation.operation_id or ""), source=invocation.checking_source, shape=shape, route_id=route.route_id,
                     thread_seat=f"{surface}:{slot_id}" if use_thread else "", thread_id=thread_id, delivery_facts=delivery_facts)
             invocation_id = custody.new_invocation_id()
-            schema_asked = bool(output_schema) and _effective_route_carries_schema(gateway, route.route_id)
+            schema_asked = bool(output_schema) and effective_route_carries_schema(gateway, route.route_id)
             key = custody.idempotency_key(
                 "review_slot", surface, slot_id, task_id, *logical_key_extra,
                 route.route_id, shape.access, shape.mode, root, prompt,
@@ -765,11 +765,10 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 custody_drive, gateway, root, "", shape.access, minted=minted_root(root, custody_drive), thread=use_thread,
                 task_id=task_id, invocation_id=invocation_id, preparation=registry_preparation,
                 used_workspace=checking.get("custody", {}).get("execution_root", ""))
-            existing_project = "" if owned_project_id else project_id
+            # A thread creation can bind the project even if its response is lost.
+            existing_project = project_id if use_thread or not owned_project_id else ""
             if use_thread:
                 from ouroboros.review_thread_continuity import ensure_review_thread
-                # Thread creation can bind the project even if its response is lost.
-                existing_project = project_id
                 thread_id = ensure_review_thread(
                     gateway, custody, thread_id or checking.get("thread_id", ""), route=route, root=root,
                     workspace_root=checking.get("thread_root", ""), ephemeral=ephemeral,
@@ -786,6 +785,9 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
         if not run_id:
             launch_source = (author := continuation_send_source(invocation)) or SimpleNamespace(drive_root=custody_drive, task_id=task_id, root_task_id=root_task_id)
             refuse_budget_pausing_send(invocation, launch_source.task_id, generation_end, custody_drive)
+            start_options = staged_start_options(gateway, delivery_facts, recovering=recovering,
+                prepared_transfer=None if recovering else staging.enter_context(
+                    prepare_review_transfer(gateway, run_request, invocation_id, delivery_facts)))
             if (not recovering and invocation.owner_deadline_at and owner_deadline_exhausted(
                 deadline_at=invocation.owner_deadline_at, reserve_sec=get_finalization_grace_sec())):
                 raise _deadline_exhausted_error()
@@ -831,11 +833,11 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 if use_thread:
                     from ouroboros.review_thread_continuity import start_review_thread_turn
                     return start_review_thread_turn(gateway, thread_id, run_request, idempotency_key=invocation_id)
-                return gateway.start_run(run_request, idempotency_key=invocation_id, **(
-                    {"recovering": True} if recovering and getattr(gateway, "stages_workspace", False) else {}))
+                return gateway.start_run(run_request, idempotency_key=invocation_id, **start_options)
             try:
-                handle = run_operation(launch_source, review_start_submission(invocation, generation_end, custody_drive,
-                    launch_source, submit, request=run_request, replay_source=launch_source if recovering and author is None else None))
+                with staging:
+                    handle = run_operation(launch_source, review_start_submission(invocation, generation_end, custody_drive,
+                        launch_source, submit, request=run_request, replay_source=launch_source if recovering and author is None else None))
             except ClaudexorUnavailable as exc:
                 if (remote_unrun := getattr(gateway, "stages_workspace", False) and start_proven_unrun(exc, recovering=recovering)):
                     raise
@@ -843,12 +845,11 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 if started_custody is None:
                     raise
                 handle = {"runId": started_custody.run_id}  # observed, captured and settled as every started run
-            run_id = str(handle.get("runId") or handle.get("jobId") or "")
-            turn_id = str(handle.get("turnId") or "")
-            if not run_id:
+            start_options.pop("prepared_transfer", None)  # The transfer's closure must not outlive launch into polling.
+            if not (run_id := str(handle.get("runId") or handle.get("jobId") or "")):
                 raise ReviewRouteUnavailable(
                     f"Claudexor returned a queued handle without a run id: {handle!r}", code="queued_without_run_id")
-        state["pending_invocation_id"] = invocation_id or retry_token
+            turn_id = str(handle.get("turnId") or "")
         if started_custody is not None:
             entry, custody_durable = started_custody, True
         else:
@@ -862,6 +863,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 root_task_id=root_task_id, parent_task_id=parent_task_id, **usage_custody,
                 ledger_root=str(custody_drive), idempotency_key=key, invocation_id=invocation_id or retry_token,
                 continuation_of=str((record or {}).get("continuation_of") or "") if recovering else "",
+                work_order_source_request=delivery_facts if delivery_facts.get("first_send_basis") else {},
                 **checking.get("custody", {}), **seat_engine)
             # A missing started row leaves the run process-local and unresumable; a read may have bound it first.
             entry, custody_durable = custody.bind_started(custody_drive, entry, shape={
@@ -879,7 +881,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             late_success, detail = _complete_review_observation(gateway, run_id, detail, poll_deadline)
             summary, observed = custody.summary_of(detail), final_attempt_facts(detail, run_id)
             attempt_execution = detail.get("attemptExecution")
-            if str(summary.get("state") or "") == "succeeded":
+            if (run_state := str(summary.get("state") or "")) == "succeeded":
                 break
             successor = join_recorded_review_continuation(gateway, custody_drive, entry, detail, invocation,
                 seen=seen_runs, checking=checking)  # a copy gap rides checking: the successor is still observed
@@ -898,7 +900,6 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             state["delegated_run_id"] = run_id
             detail = _poll_session_terminal(gateway, custody, custody_drive, entry, run_id,
                                             max(0.0, poll_deadline - time.monotonic()))
-        run_state = str(summary.get("state") or "")
         if shape.investigation:  # every terminal turn retains its outputs and delta; a continuable stop keeps its copy
             checking["evidence"] = checking.get("legacy_capture_gap") or terminal_seat_evidence(custody_drive, task_id,  # a gap: never an old receipt
                 str(invocation.operation_id or ""), detail, hold=run_state != "succeeded" and bool(summary.get("resumable") or detail.get("resumable")))
@@ -973,8 +974,11 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             raise exc from failure
         raise
     finally:
-        if gateway is not None:
-            gateway.close()
+        with staging:
+            if gateway is not None:
+                gateway.close()
+
+
 def _require_route_headroom(gateway: Any, route: Any, shape: Any) -> None:
     """A fresh seat starts only on a route with headroom: a spent subscription window fails the slot
     typed, never a silent fallback onto metered API spend."""
@@ -1017,32 +1021,6 @@ def _session_thread_receipt(gateway: Any, thread_id: str, run_id: str, turn_id: 
     return receipt, thread_id, str(receipt.get("turn_id") or turn_id)
 
 
-def _effective_route_carries_schema(gateway: Any, route_id: str) -> bool:
-    """Can the EFFECTIVE route actually carry ``outputSchema`` on this run (D19)?
-
-    The pinned route's live manifest (``GET /v2/harnesses``) owns these facts;
-    the agent-capability catalog has no structured-output field. Both must hold:
-
-    - ``capabilities.json_schema_output`` — the adapter has a native
-      structured-output flag at all;
-    - NOT ``capabilities.interactive`` — the daemon always arms an interaction
-      channel, and the engine refuses ``outputSchema`` on interactive-transport
-      lanes outright (a typed preflight refusal that would kill the whole
-      review run, not degrade it — orchestrator DT2.1-16).
-
-    This mirrors the engine's own preflight gate, so asking never turns into a
-    refused run. Deciding to ASK is all this answers; trust still comes solely
-    from the run's own ``outputConformance == "passed"`` afterwards."""
-    try:
-        for row in gateway.harnesses():
-            if not isinstance(row, dict) or str(row.get("id") or "") != str(route_id):
-                continue
-            manifest = row.get("manifest") if isinstance(row.get("manifest"), dict) else {}
-            caps = manifest.get("capabilities") if isinstance(manifest.get("capabilities"), dict) else {}
-            return bool(caps.get("json_schema_output")) and not bool(caps.get("interactive"))
-    except Exception:
-        log.debug("harness manifest read failed", exc_info=True)
-    return False
 def _observe_session(gateway: Any, run_id: str, remaining: float, streak: Any) -> tuple:
     """One strict read of a live run on what remains of the slot clock: ``(detail, None)``,
     or ``({}, failure)`` when the run could not be observed (transport, timeout, 5xx,
@@ -1374,6 +1352,7 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
                 owner_deadline_at=str(getattr(request, "deadline_at", "") or ""),
                 access=str(getattr(slot, "session_access", "") or ""),
                 checking_source=getattr(request, "checking_source", None) or None,
+                host_sources=getattr(request, "session_host_sources", None) or None,
                 answer_binding=(review_operation_binding(request, slot, self.assignment.call_id)
                                 if request.surface == "multi_model_review" else None),
                 first_send_only=(request.surface == "plan_review" and self.assignment.call_id.startswith(PREFIX)

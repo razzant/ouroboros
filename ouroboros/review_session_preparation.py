@@ -5,8 +5,10 @@ as exact sources; this module never starts, waits or collects an operation.
 """
 from __future__ import annotations
 
+import copy
 import json
 import hashlib
+import logging
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -149,6 +151,25 @@ def sent_review_output_schema(wire_request: Any) -> Optional[dict]:
     return schema if isinstance(schema, dict) else None
 
 
+def effective_route_carries_schema(gateway: Any, route_id: str) -> bool:
+    """Ask for ``outputSchema`` only on a route that declares it and does not arm an interaction channel.
+
+    The pinned route's live manifest (``GET /v2/harnesses``), not the agent-capability catalog, owns both facts.
+    The engine rejects schemas on interactive routes (DT2.1-16). This is send preparation; only the run's
+    ``outputConformance == "passed"`` establishes structured conformance afterwards.
+    """
+    try:
+        for row in gateway.harnesses():
+            if not isinstance(row, dict) or str(row.get("id") or "") != str(route_id):
+                continue
+            manifest = row.get("manifest") if isinstance(row.get("manifest"), dict) else {}
+            caps = manifest.get("capabilities") if isinstance(manifest.get("capabilities"), dict) else {}
+            return bool(caps.get("json_schema_output")) and not bool(caps.get("interactive"))
+    except Exception:
+        logging.getLogger("review_execution").debug("harness manifest read failed", exc_info=True)
+    return False
+
+
 # The fresh session's wire window, opened on the same clock that selected it.
 # ``prepare_review_session_request`` projects it onto ``maxSeconds``; replays and
 # reconcile-only sends carry no override of their stored bodies (#3819, #4349).
@@ -224,7 +245,7 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
                                    instructions: str = "", input_limit: Optional[dict] = None,
                                    source_root: Any = None, delivery_facts: Optional[dict] = None,
                                    gateway: Any = None, capabilities: Optional[dict] = None) -> Dict[str, Any]:
-    """Prepare and measure the exact wire request; no start, wait or recovery effects.
+    """Prepare the request; a remote result seat fits text with its final map before the paid boundary.
 
     ``shape`` is the seat's run shape (read-only unless its configured access is
     writable); a writable seat names its private checking copy in ``execution``
@@ -273,42 +294,150 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
         run_request, route=route, capabilities=catalog, capabilities_failed=capabilities_failed)
     facts["prompt_cache_ttl"] = session_prompt_cache_ttl_request(
         run_request, route_id=route.route_id, gateway=gateway, capabilities=catalog)
+    remote = getattr(gateway, "stages_workspace", False) and getattr(invocation, "host_sources", None)
+    if remote:
+        run_request["_host_inputs"] = copy.deepcopy(remote["_host_inputs"])
+        run_request["_result_source"] = dict(remote["_result_source"])
+        facts["first_send_basis"] = "remote_body_unobserved"
     limit = input_limit or facts.get("input_limit") or {}
     budget = limit.get("prompt_budget")
     if type(budget) is int and budget >= 0:
         facts["input_limit"] = dict(limit)
-        # This is the engine's declared text budget, not JSON bytes or a model
-        # context estimate. Count both caller-controlled text fields.
-        text_size = lambda: len(run_request["prompt"]) + len(run_request["instructions"])
-        if text_size() > budget:
-            from ouroboros.tools.review_brief_coupling import BriefInputs, _store_review_source, paged_review_text
-
-            brief = BriefInputs(delegated=True, task_id=invocation.task_id or "review",
-                                source_root=str(source_root or facts.get("data_root") or ""))
-            reading_root = Path((execution or {}).get("workspaceRoot") or root)
-            facts["original_prompt_sha256"] = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-            for key in sorted(("prompt", "instructions"), key=lambda k: len(run_request[k]), reverse=True):
-                original = run_request[key]
-                source = _store_review_source(reading_root, brief, original.encode("utf-8"), f"review-turn-{key}",
-                                              private=bool((execution or {}).get("workspaceRoot")))  # a seat's copy
-                if not source.get("path"):
-                    raise ReviewRouteUnavailable(
-                        f"Oversized review {key} could not be delivered as a file: {source.get('error') or 'no source root'}",
-                        code="degraded_source_unreachable")
-                run_request[key] = paged_review_text(original, source, label=f"review {key}", delegated=True)
-                facts.setdefault("turn_sources", {})[key] = source
-                if text_size() <= budget:
-                    break
-            if text_size() > budget:
-                raise ReviewRouteUnavailable("Review source pointers exceed the declared transport text limit",
-                                             code="input_too_large")
-        facts["input_limit"].update(prompt_chars=text_size(), fits=text_size() <= budget)
+        if remote:
+            run_request["_ordinary_ask_input"] = {"budget": budget, "review_result": True}
+            for key in ("prompt_chars", "fits"):
+                facts["input_limit"].pop(key, None)
+        else:
+            if _turn_chars(run_request) > budget:
+                for key in _page_order(run_request):
+                    run_request[key], source, _ = _page_turn_part(run_request, key, invocation.task_id or "review",
+                                                                  str(source_root or facts.get("data_root") or ""))
+                    facts.setdefault("turn_sources", {})[key] = source
+                    if _turn_chars(run_request) <= budget:
+                        break
+                if _turn_chars(run_request) > budget:
+                    raise ReviewRouteUnavailable("Review source pointers exceed the declared transport text limit",
+                                                 code="input_too_large")
+                facts["original_prompt_sha256"] = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+            facts["input_limit"].update(prompt_chars=_turn_chars(run_request), fits=True)
     # Charge preparation on the slot's clock before sizing and recording this fresh body.
     seconds = first_start_seconds()
     if seconds is None:
         seconds = invocation.timeout_sec
     if seconds is not None:  # no logical window: the engine's run clock stays off
         run_request["maxSeconds"] = bounded_seconds(seconds, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
-    serialized = json.dumps(run_request, ensure_ascii=False)
-    facts.update(first_send_chars=len(serialized), first_send_bytes=len(serialized.encode("utf-8")))
+    if not remote:
+        serialized = json.dumps(run_request, ensure_ascii=False)
+        facts.update(first_send_chars=len(serialized), first_send_bytes=len(serialized.encode("utf-8")))
     return run_request
+
+
+def _turn_chars(body: Dict[str, Any]) -> int:
+    """The engine's declared turn-text geometry, in Unicode scalars, not JSON bytes."""
+    return len(str(body.get("prompt") or "")) + len(str(body.get("instructions") or ""))
+
+
+def _page_order(request: Dict[str, Any]) -> list[str]:
+    return sorted(("prompt", "instructions"), key=lambda key: len(request[key]), reverse=True)
+
+
+def _page_turn_part(request, key, task_id, drive, *, store=None):
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.tools.review_brief_coupling import BriefInputs, _store_review_source, paged_review_text
+
+    workspace = (request.get("execution") or {}).get("workspaceRoot")
+    original, delegated = request[key], store is None
+    source = _store_review_source(Path(workspace or request["scope"]["root"]),
+        BriefInputs(delegated=delegated, task_id=task_id, source_root=drive), original.encode("utf-8"),
+        f"review-turn-{key}", private=bool(workspace), loose=not delegated)
+    if not source.get("path"):
+        raise ReviewRouteUnavailable(
+            f"Oversized review {key} could not be delivered as a file: {source.get('error') or 'no source root'}",
+            code="degraded_source_unreachable")
+    mapped_path = str(Path(store) / source["path"]) if not delegated else ""
+    pointer = paged_review_text(original, source, label=f"review {key}", delegated=delegated, mapped_path=mapped_path)
+    return pointer, source, mapped_path
+
+
+def _fit_remote_result_turn(request, original, render, facts):
+    """Fit the staged turn including its actual host map, also for pages added to that map."""
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    result = original["_result_source"]
+    pages = {}
+    first, second = _page_order(request)
+    trials = ((), (first,), (second,), (first, second)) if "_ordinary_ask_input" in request else ((),)
+    for fields in trials:
+        candidate = {**request, "_host_inputs": list(request["_host_inputs"])}
+        for key in fields:
+            if key not in pages:
+                pages[key] = _page_turn_part(request, key, result["task_id"], result["drive"], store=result["store"])
+            candidate[key], source, path = pages[key]
+            candidate["_host_inputs"].append({"path": path, "root": result["store"], "kind": "input", "type": "file",
+                                              "sha256": source["sha256"], "size": source["size"]})
+        try:
+            mapped, entries = render(candidate)
+        except ClaudexorUnavailable as exc:
+            if exc.code != "input_too_large" or fields == trials[-1]:
+                raise
+            continue
+        if fields:
+            facts["original_prompt_sha256"] = hashlib.sha256(original["prompt"].encode("utf-8")).hexdigest()
+            facts["turn_sources"] = {key: pages[key][1] for key in fields}
+            original.update({key: candidate[key] for key in (*fields, "_host_inputs")})
+        if "_ordinary_ask_input" in request:
+            facts["input_limit"].update(prompt_chars=_turn_chars(mapped), fits=True)
+        return mapped, entries
+
+
+@contextmanager
+def prepare_review_transfer(gateway, request, invocation_id, facts):
+    """Hold a fresh remote result's staged transfer through launch; a replay uses its saved request."""
+    if not request.get("_result_source"):
+        yield None
+        return
+    workspace, evidence_copy = gateway.check_start_workspace(request)
+    if workspace or evidence_copy:  # These use the gateway's other transfer paths.
+        yield None
+        return
+    from ouroboros.remote_workspace import prepare_staged_copy
+    from ouroboros.review_execution import _CLAUDEXOR_MAX_SECONDS
+
+    with prepare_staged_copy(gateway, request, invocation_id,
+                             fit=lambda candidate, render: _fit_remote_result_turn(candidate, request, render, facts)) as transfer:
+        if (seconds := first_start_seconds()) is None:
+            yield transfer
+        else:  # Charge pre-staging work to the initial window, without changing a replay's saved cap.
+            request["maxSeconds"] = bounded_seconds(seconds, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
+            yield lambda: {**transfer(), "maxSeconds": request["maxSeconds"]}
+
+
+def measure_first_send(facts: Dict[str, Any], body: Dict[str, Any]) -> None:
+    """Measure the mapped JSON body by the same encoder as the gateway, not a claimed provider limit."""
+    import httpx
+
+    wire = httpx.Request("POST", "http://localhost/", json=body).content  # encode only; no I/O
+    facts.update(first_send_chars=len(wire.decode("utf-8")), first_send_bytes=len(wire), first_send_basis="remote_http_body")
+    limit = facts.get("input_limit")
+    if isinstance(limit, dict) and type(limit.get("prompt_budget")) is int:
+        size = _turn_chars(body)
+        limit.update(prompt_chars=size, fits=size <= limit["prompt_budget"])
+
+
+def review_rejoin_prompt(prompt: str, request: Any, facts: Dict[str, Any]) -> str:
+    """Recognize the stored landing of a paged prompt only from the exact first input."""
+    if facts.get("original_prompt_sha256") == hashlib.sha256(prompt.encode("utf-8")).hexdigest():
+        return str((request or {}).get("prompt") or "")
+    return prompt
+
+
+def staged_start_options(gateway: Any, facts: Dict[str, Any], *, recovering: bool, prepared_transfer=None) -> Dict[str, Any]:
+    """Keep remote retry semantics; only a result seat with unobserved size requests wire measurement."""
+    if not getattr(gateway, "stages_workspace", False):
+        return {}
+    options = {"recovering": True} if recovering else {}
+    if facts.get("first_send_basis") == "remote_body_unobserved":
+        options["posting"] = lambda body: measure_first_send(facts, body)
+    if prepared_transfer is not None:
+        options["prepared_transfer"] = prepared_transfer
+    return options

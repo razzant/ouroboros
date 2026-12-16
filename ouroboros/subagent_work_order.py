@@ -1394,6 +1394,10 @@ def check_ordinary_ask_input(request: dict) -> None:
         return
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
+    if limit.get("review_result") is True:
+        raise ClaudexorUnavailable("input_too_large", f"Nothing was sent. This route declares a text limit of {budget} "
+                                   "characters for the prompt and host instructions together; with its host path map "
+                                   f"the final request has {size}, and none of it is cut.")
     left = "; ".join(f"room {room}: {count} row(s), {first} to {last}" for room, first, last, count in limit["ranges"])
     raise ClaudexorUnavailable(
         "linked_rows_exceed_input_limit",

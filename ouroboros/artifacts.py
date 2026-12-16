@@ -932,14 +932,14 @@ def read_task_result_source_bytes(
 
 def persist_exact_text_source(
     drive_root: Union[pathlib.Path, str], task_id: str, *,
-    source_id: str, text: str,
+    source_id: str, text: str, loose: bool = False,
 ) -> tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Persist and immediately verify one exact redacted text source."""
     ref: Dict[str, Any] = {}
     try:
         ref = store_actor_source_bytes(
             drive_root, task_id, category="tool_results", source_id=source_id,
-            data=str(text).encode("utf-8"), extension="txt",
+            data=str(text).encode("utf-8"), extension="txt", loose=loose,
         )
         exact = read_actor_source_bytes(drive_root, task_id, ref).decode("utf-8")
         return exact, ref, {}
