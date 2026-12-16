@@ -247,6 +247,12 @@ class ProjectFolderBoundary:
                 return "path is outside the deployment's mapped work folders"
             if self.jail is not None and path.parts[:len(self.jail.parts)] != self.jail.parts:
                 return "path is outside the configured user files root"
+            from ouroboros import work_domain
+
+            try:
+                work_domain.exact_mapped_address(path)
+            except ValueError as exc:
+                return str(exc)
         elif self.jail is not None and not within_project_folder_jail(path, self.jail):
             return "path is outside the configured user files root"
         return ""
@@ -385,15 +391,17 @@ def attach_snapshot_init(path: pathlib.Path, *, warnings=None) -> tuple[str, lis
         from ouroboros import work_domain
 
         managed = work_domain.managed()
-        if managed and not work_domain.work_spelling(path):
-            raise work_domain.WorkDomainRefused("the snapshot folder is outside the mapped work folders")
-        if not managed:
+        if managed:
+            work_domain.require_unshadowed_tree(path)
+        else:
             bootstrap_process_path()
 
         def refuse_local(*_args, **_kwargs):
             raise work_domain.WorkDomainRefused("the snapshot folder is no longer mapped")
 
         def git(*args, **options):
+            if managed:
+                work_domain.require_unshadowed_tree(path)
             return work_domain.run(["git", *args], cwd=str(path), capture_output=True,
                                    local_run=refuse_local if managed else None, **options)
 

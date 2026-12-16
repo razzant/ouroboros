@@ -59,10 +59,19 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
     let loading = false;
     let request = 0;
     let disposed = false;
+    const gitRows = new Map();
+    const labelGitRow = (row, name) => row.setAttribute('aria-label', fmt('{name} (Git repository)', { name }));
+    const renderSelection = () => fmtInto(selectedEl, 'Selected folder: {path}', { path: selectedDir });
+    const resay = () => {
+        if (selectedDir) renderSelection();
+        gitRows.forEach((name, row) => labelGitRow(row, name));
+    };
+    const languageEvents = window;
+    languageEvents.addEventListener('ouro:language-changed', resay);
     function selectFolder(path) {
         if (selectedDir === path) return;
         selectedDir = path;
-        fmtInto(selectedEl, 'Selected folder: {path}', { path });
+        renderSelection();
         onSelect?.(path);
     }
     const openAddress = () => { if (address.value) open(address.value); };
@@ -106,6 +115,7 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
                 pathEl.appendChild(select);
             }
             listEl.textContent = '';
+            gitRows.clear();
             if (data.parent) {
                 const up = document.createElement('button');
                 up.type = 'button';
@@ -121,7 +131,10 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
                 row.setAttribute('data-i18n-authored', '');
                 row.textContent = `${dir.name}${dir.is_git ? '  ⎇' : ''}`;
                 row.title = dir.path;
-                if (dir.is_git) row.setAttribute('aria-label', fmt('{name} (Git repository)', { name: dir.name }));
+                if (dir.is_git) {
+                    gitRows.set(row, dir.name);
+                    labelGitRow(row, dir.name);
+                }
                 row.addEventListener('click', () => open(dir.path));
                 listEl.appendChild(row);
             }
@@ -158,6 +171,7 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
         selected: () => selectedDir,
         dispose() {
             disposed = true;
+            languageEvents.removeEventListener('ouro:language-changed', resay);
             releaseFade();
         },
     };

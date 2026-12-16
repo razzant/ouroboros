@@ -1746,6 +1746,7 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
     alternate = tmp_path / "Second folder"
     alternate.mkdir()
     (selected / "Settings").mkdir()
+    (selected / "Settings" / ".git").mkdir()
     (selected / "Orchard of Leases").mkdir()
     for index in range(12):
         (selected / f"Field survey {index + 1:02}").mkdir()
@@ -1815,17 +1816,19 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
                 expect(page.get_by_role("button", name=selected.anchor, exact=True)).to_be_visible()
             page.screenshot(path=str(frames / "roots.png"))
             stage()
-            def use_spanish():
-                page.evaluate("""async () => {
+            def use_spanish(translate_selection=False):
+                page.evaluate("""async (translateSelection) => {
                     const i18n = await import('/static/modules/i18n.js');
                     window.folderPickerMisses = [];
                     i18n.setMissTransport(({items}) => window.folderPickerMisses.push(...items.map(({key}) => key)));
                     i18n.applyPayload({language: 'es', entries: {
                         Settings: {text: 'Configuración'}, 'Open folder': {text: 'Abrir carpeta'},
-                        'Details': {text: 'Detalles'}
+                        'Details': {text: 'Detalles'},
+                        '{name} (Git repository)': {text: 'Repositorio Git: {name}'},
+                        ...(translateSelection ? {'Selected folder: {path}': {text: 'Carpeta elegida: {path}'}} : {}),
                     }});
                     i18n.translateNow(document.querySelector('[role="dialog"][aria-modal="true"]'));
-                }""")
+                }""", translate_selection)
                 expect(page.get_by_role("button", name="Abrir carpeta")).to_be_visible()
 
             def use_english():
@@ -1863,9 +1866,11 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
                 expect(button).to_be_enabled()
                 expect(target).to_have_text(f"Selected folder: {selected}")
 
-            use_spanish()
-            settings = page.get_by_role("button", name="Settings", exact=True)
+            use_spanish(translate_selection=True)
+            settings = page.get_by_role("button", name="Repositorio Git: Settings", exact=True)
+            expect(settings).to_contain_text("Settings")
             expect(settings).to_have_attribute("title", str(selected / "Settings"))
+            expect(target).to_have_text(f"Carpeta elegida: {selected}")
             expect(at).to_have_attribute("data-i18n-authored", "")
             assert not page.evaluate("""async (folder) => {
                 const i18n = await import('/static/modules/i18n.js');
@@ -1873,6 +1878,8 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
                     .some((key) => key.includes(folder) || key.includes('Orchard of Leases'));
             }""", str(selected))
             use_english()
+            expect(page.get_by_role("button", name="Settings (Git repository)", exact=True)).to_be_visible()
+            expect(target).to_have_text(f"Selected folder: {selected}")
             page.screenshot(path=str(frames / "new-project-dirs.png"))
             init_git = page.locator("[data-np-initgit]")
             init_git.check()

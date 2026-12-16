@@ -98,36 +98,46 @@ def _git_root_probe_failure(result: subprocess.CompletedProcess[str]) -> str:
     return f"git rev-parse exited {result.returncode}" + (f": {detail}" if detail else "")
 
 
-def _managed_git_metadata(root: pathlib.Path) -> bool:
+def _managed_git_metadata(address: str, *, check_bare: bool = False) -> bool:
     """Check mapped Git markers along the executor's directory ancestry."""
     from ouroboros import work_domain
     from ouroboros.workspace_executor_paths import BackendPathNoMatch
 
-    backend = pathlib.PurePosixPath(work_domain.container_path(root))
+    backend = pathlib.PurePosixPath(address)
     for parent in (backend, *backend.parents):
         try:
             marker = work_domain.mapped_host_path(str(parent / ".git"))
-        except (BackendPathNoMatch, work_domain.WorkDomainRefused):
+        except BackendPathNoMatch:
             continue
         try:
             work_domain.lstat(marker, pinned=True)
         except FileNotFoundError:
             continue
         return True
-    return False
+    if not check_bare:
+        return False
+    # Bare repositories have no .git marker. Require both pieces of their layout
+    # so a plain folder with a file called HEAD can still be attached.
+    try:
+        head = work_domain.mapped_host_path(str(backend / "HEAD"))
+        objects = work_domain.mapped_host_path(str(backend / "objects"))
+        return (stat.S_ISREG(work_domain.lstat(head, pinned=True).st_mode)
+                and stat.S_ISDIR(work_domain.lstat(objects, pinned=True).st_mode))
+    except FileNotFoundError:
+        return False
 
 
-def _check_managed_git_root(root: pathlib.Path, git_root: str,
-                            result: Optional[subprocess.CompletedProcess[str]], failure: str) -> None:
-    from ouroboros import work_domain
-
+def _check_managed_git_root(address: str, git_root: str,
+                            result: Optional[subprocess.CompletedProcess[str]], failure: str,
+                            *, git_missing: bool) -> None:
     if git_root:
-        if git_root != work_domain.container_path(root):
+        if git_root != address:
             raise WorkspaceRootError(f"workspace_root must be the git worktree root: {git_root}")
         return
-    if result is not None and (result.stderr or "").startswith("fatal: not a git repository"):
+    stderr = (result.stderr or "").strip() if result is not None else ""
+    if git_missing or stderr.startswith("fatal: not a git repository"):
         try:
-            if not _managed_git_metadata(root):
+            if not _managed_git_metadata(address, check_bare=git_missing):
                 return
         except OSError as exc:
             raise WorkspaceRootError(f"workspace_root Git metadata could not be examined: {exc}") from exc
@@ -175,9 +185,12 @@ def validate_workspace_root(
     if managed_picker:
         # The picker already validated the spelling. Recheck the named folder without following work links.
         try:
+            address = work_domain.exact_mapped_address(root)
+            if work_domain.exact_mapped_address(root / ".git") != address.rstrip("/") + "/.git":
+                raise work_domain.WorkDomainRefused(f"{root} has a separately mapped Git marker")
             directory = stat.S_ISDIR(work_domain.lstat(root, pinned=True).st_mode)
-        except (OSError, work_domain.WorkDomainRefused) as exc:
-            raise WorkspaceRootError(f"workspace_root is not an available mapped directory: {text}") from exc
+        except (OSError, ValueError) as exc:
+            raise WorkspaceRootError(f"workspace_root is not an available mapped directory: {text}: {exc}") from exc
     else:
         root = root.resolve(strict=False)
         directory = root.is_dir()
@@ -219,9 +232,20 @@ def validate_workspace_root(
     git_root_text = output.partition("\n")[2] if res is not None and res.returncode == 0 else ""
     if managed_picker:
         try:
-            _check_managed_git_root(root, git_root_text, res, failure)
+            git_missing = False
+            if res is not None and res.returncode == 127:
+                # The launch and Git can both return 127. Ask the same executor
+                # whether Git is on PATH without depending on env's diagnostic locale.
+                probe = work_domain.run(
+                    ["sh", "-c", "command -v git >/dev/null || printf '%s\\n' git-missing"],
+                    cwd=str(root), capture_output=True, timeout=5, local_run=refuse_local,
+                )
+                git_missing = probe.returncode == 0 and probe.stdout == b"git-missing\n"
+            _check_managed_git_root(address, git_root_text, res, failure, git_missing=git_missing)
         except work_domain.WorkDomainRefused as exc:
             raise WorkspaceRootError(str(exc)) from exc
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise WorkspaceRootError(f"workspace_root Git availability could not be checked: {exc}") from exc
         return root
     git_root = pathlib.Path(git_root_text).resolve(strict=False) if git_root_text else None
     if git_root is None:
@@ -391,10 +415,15 @@ def unavailable_workspace_address(value: Any, *, system_repo_dir: Any, drive_roo
     text = str(value or "").strip()
     if not text:
         return ""
-    root = pathlib.Path(text).expanduser().resolve(strict=False)
+    from ouroboros import work_domain
+
+    root = pathlib.Path(text).expanduser()
     try:
+        if work_domain.is_work(root):
+            work_domain.exact_mapped_address(root)
+        root = root.resolve(strict=False)
         _refuse_protected_overlap(root, system_repo_dir=system_repo_dir, drive_root=drive_root)
-    except WorkspaceRootError:
+    except ValueError:
         return ""
     return "" if root.exists() or root.is_symlink() else str(root)
 
@@ -598,8 +627,14 @@ def room_chat_lens_dir(drive_root: Any, project_id: str, *, basis: Any = None) -
             )
     if not raw:
         return "", ""
+    from ouroboros import work_domain
+
     try:
-        resolved = pathlib.Path(raw).expanduser().resolve(strict=False)
+        resolved = pathlib.Path(raw).expanduser()
+        if work_domain.is_work(resolved):
+            work_domain.exact_mapped_address(resolved)
+        else:
+            resolved = resolved.resolve(strict=False)
     except (OSError, ValueError, RuntimeError) as exc:
         return "", f"project {pid!r} working_dir is unusable: {type(exc).__name__}: {exc}"
     if not resolved.is_dir():

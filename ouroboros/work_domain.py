@@ -190,6 +190,30 @@ def mapped_host_path(address: str) -> pathlib.Path:
     return path
 
 
+def exact_mapped_address(path: pathlib.Path) -> str:
+    """Keep the host folder selected by the owner across both mapping directions."""
+    address = container_path(path)
+    if mapped_host_path(address).parts != path.parts:
+        raise WorkDomainRefused(f"{path} is shadowed by another mapped work folder")
+    return address
+
+
+def require_unshadowed_tree(path: pathlib.Path) -> None:
+    """Refuse a recursive write if a descendant mount supplies different host files."""
+    from ouroboros.workspace_executor_paths import map_backend_path_lexical
+
+    address = exact_mapped_address(path)
+    domain = _domain()
+    for _, backend in domain.work_roots:
+        relative = _rest(backend, address)
+        if not relative:
+            continue
+        expected = path / relative
+        mounted = map_backend_path_lexical(domain.executor, backend, posix_names=True)
+        if mounted.parts != expected.parts:
+            raise WorkDomainRefused(f"{path} contains a work mount that replaces host files at {relative}")
+
+
 def identity(path: Any) -> bool:
     """Whether the container spells this work path as the service does (an identical mapping): what Git prints
     there, and what a native run's engine reads, is then the service's spelling too."""

@@ -741,6 +741,100 @@ def test_managed_git_diagnostic_does_not_hide_broken_metadata(client, data, mana
     assert projects_registry.get_project(data, "broken") is None
 
 
+def test_nested_backend_mount_keeps_project_selection_exact(client, data, managed_picker, monkeypatch):
+    from ouroboros import deployment_policy, project_sources, projects_registry, work_domain, workspace_admission
+
+    outer, inner = managed_picker
+    shadowed = outer / "inner"
+    legitimate = inner / "project"
+    shadowed.mkdir()
+    legitimate.mkdir()
+    policy_path = pathlib.Path(os.environ[deployment_policy.POLICY_ENV])
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    policy["execution"]["executor"]["path_mappings"][1]["backend_path"] = "/work/one/inner"
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+    deployment_policy.reset_for_tests()
+    monkeypatch.setattr(work_domain, "run_in_work", lambda *_a, **_kw: pytest.fail("Git ran for a shadowed path"))
+
+    endpoint = "/api/projects/room/folder"
+    projects_registry.create_project(data, "room", name="Room")
+    before = client.get(endpoint).json()["folder"]
+    listing = client.get("/api/fs/dirs", params={"path": str(outer)})
+    assert listing.status_code == 200 and listing.json()["dirs"] == []
+    assert client.get("/api/fs/dirs", params={"path": str(shadowed)}).status_code == 400
+    for snapshot in (False, True):
+        create = client.post("/api/projects", json={"name": "Shadowed", "path": str(shadowed), "init_git": snapshot})
+        assert create.status_code == 400 and "shadowed" in create.json()["error"]
+    repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(shadowed)})
+    assert repair.status_code == 400
+    assert client.get(endpoint).json()["folder"] == before
+    assert projects_registry.get_project(data, "shadowed") is None
+
+    snapshot = client.post("/api/projects", json={"name": "Outer", "path": str(outer), "init_git": True})
+    assert snapshot.status_code == 400 and "replaces host files" in snapshot.json()["error"]
+    assert not (outer / ".git").exists() and not (inner / ".git").exists()
+    assert project_sources.attach_snapshot_init(shadowed)[0]
+
+    projects_registry.create_project(data, "legacy", name="Legacy", working_dir=str(shadowed))
+    assert client.get("/api/projects/legacy/folder").json()["folder"]["state"] == "unusable"
+    root, error = workspace_admission.resolve_room_workspace(
+        drive_root=data, system_repo_dir=outer.parent / "system", project_id="legacy",
+    )
+    assert not root and "shadowed" in error
+    root, note = workspace_admission.room_chat_lens_dir(data, "legacy")
+    assert not root and "shadowed" in note
+
+    listing = client.get("/api/fs/dirs", params={"path": str(inner)})
+    assert listing.status_code == 200 and listing.json()["dirs"][0]["path"] == str(legitimate)
+    calls = _managed_picker_commands(monkeypatch)
+    create = client.post("/api/projects", json={"name": "Inner", "path": str(legitimate), "init_git": True})
+    assert create.status_code == 200, create.text
+    assert create.json()["project"]["working_dir"] == str(legitimate)
+    assert calls and all(cwd == str(legitimate) for _, cwd in calls)
+    assert (legitimate / ".git" / "HEAD").is_file()
+
+
+@pytest.mark.parametrize("marker,git_missing,accepted", [
+    (None, True, True),
+    ("self", True, False),
+    ("parent", True, False),
+    ("bare", True, False),
+    (None, False, False),
+])
+def test_managed_attach_when_git_cannot_start(client, data, managed_picker, monkeypatch, marker, git_missing, accepted):
+    import subprocess
+
+    from ouroboros import projects_registry, work_domain, workspace_admission
+
+    outer, _ = managed_picker
+    folder = _folder(outer, "project")
+    if marker == "bare":
+        (folder / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (folder / "objects").mkdir()
+    elif marker:
+        ((folder if marker == "self" else outer) / ".git").touch()
+    def run(argv, **_):
+        if argv[0] == "sh" and git_missing:
+            return subprocess.CompletedProcess(argv, 0, b"git-missing\n", b"")
+        return subprocess.CompletedProcess(argv, 127, b"", b"command failed to start\n")
+
+    monkeypatch.setattr(work_domain, "run_in_work", run)
+    projects_registry.create_project(data, "room", name="Room")
+    endpoint = "/api/projects/room/folder"
+    before = client.get(endpoint).json()["folder"]
+    repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(folder)})
+    create = client.post("/api/projects", json={"name": "Project", "path": str(folder)})
+    assert repair.status_code == create.status_code == (200 if accepted else 400)
+    if accepted:
+        assert client.get(endpoint).json()["folder"]["state"] == "usable"
+        assert workspace_admission.resolve_room_workspace(
+            drive_root=data, system_repo_dir=outer.parent / "system", project_id="room",
+        ) == (str(folder), "")
+    else:
+        assert "Git worktree could not be resolved" in create.json()["error"]
+        assert client.get(endpoint).json()["folder"] == before
+
+
 def test_managed_linked_worktree_uses_same_git_for_save_read_and_room_admission(client, data, managed_picker, monkeypatch):
     import subprocess
 
