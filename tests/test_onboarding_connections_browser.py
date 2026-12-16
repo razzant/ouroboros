@@ -249,8 +249,9 @@ def test_first_run_named_servers_keep_routes_and_credentials_in_settings(direct_
             with page.expect_response('**/api/providers/test') as tested:
                 row.locator('[data-connection-test]').click()
             assert tested.value.status == 200 and tested.value.json()['ok'], tested.value.text()
+            revision = next(entry['edit_revision'] for entry in settings['_meta']['connections'] if entry['id'] == source)
             assert tested.value.request.post_data_json == {
-                'provider_id': 'openai-compatible', 'connection': name, 'overrides': {},
+                'provider_id': 'openai-compatible', 'connection': name, 'overrides': {}, 'connection_edit': revision,
             }
             expect(row.locator('[data-editor-result]')).to_have_text('Works')
             # A verdict is about the tested draft; editing clears it, without saving anything.
