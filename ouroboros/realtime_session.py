@@ -10,8 +10,22 @@ import asyncio
 import copy
 import json
 import string
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from ouroboros.contracts.realtime import RealtimeSetupError, canonical_json
+
+_BEFORE_PROVIDER_CONNECT = ContextVar("before_live_provider_connect", default=None)
+
+
+@contextmanager
+def before_provider_connect(check):
+    """Bind the opening owner's last local check without widening a provider's session contract."""
+    token = _BEFORE_PROVIDER_CONNECT.set(check)
+    try:
+        yield
+    finally:
+        _BEFORE_PROVIDER_CONNECT.reset(token)
 
 
 def connect_provider(uri, *, headers):
@@ -25,6 +39,8 @@ def connect_provider(uri, *, headers):
 
     # A dead-socket bound for the opening handshake, not a timing judgment: on 28.10 a loaded Mac
     # needed more than 10 s and a call failed to start (owner 3A: wait up to 30 s).
+    if (check := _BEFORE_PROVIDER_CONNECT.get()) is not None:
+        check()  # after the adapter's settings read, before it enters the physical transport
     return connect(uri, additional_headers=headers, proxy=None,
                    open_timeout=30, close_timeout=3, max_size=None,
                    ping_interval=20, ping_timeout=20)
