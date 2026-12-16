@@ -477,8 +477,8 @@ A failure after retention names the retained `inputs.json`, not scratch copies a
 For a managed transfer with an unconfirmed process end, `cause: work_domain_unsettled`
 distinguishes that preparation process; the model start itself was not sent.
 Cleanup cannot decide that a managed process has ended.
-`cause: work_domain_not_started` identifies a marked `RuntimeError` from the executor's
-`network: none` check before launch. `FileNotFoundError` from `require_cli()` takes the
+`cause: work_domain_not_started` identifies a `RuntimeError` marked `process_not_started=True`,
+for example during the `network: none` check. `FileNotFoundError` from `require_cli()` takes the
 ordinary file-error path. Neither leaves a process to settle. A scheduled `input_files`
 selection refuses either failure while copying as `input_files_unavailable`;
 an unmarked runtime error still reaches the caller unchanged.
