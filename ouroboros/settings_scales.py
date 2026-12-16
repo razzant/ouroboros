@@ -80,8 +80,8 @@ def normalize_legacy_effort_settings(settings: Mapping[str, Any], *, legacy_orde
     if settings.get(EFFORT_FORMAT_KEY) == 1:
         # The room projection carries the values without the disk marker.
         for key in EFFORT_RANGE_KEYS:
-            if key in result and not _tier(result[key]):
-                result[key] = SETTINGS_DEFAULTS[key]
+            if key in result:
+                result[key] = _tier(result[key]) or SETTINGS_DEFAULTS[key]
         return result
     if legacy_order or (any(key in settings for key in EFFORT_RANGE_KEYS) and not all(
             _tier(settings.get(key)) for key in (EFFORT_RANGE_KEYS[0], EFFORT_RANGE_KEYS[2]))):

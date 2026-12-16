@@ -1161,6 +1161,27 @@ def test_saving_only_the_primary_keeps_the_effective_legacy_bound(monkeypatch, t
     assert saved[bound] == primary and effort_range(config.load_settings()) == effort_range(before)
 
 
+@pytest.mark.parametrize("stored", [{}, {"OUROBOROS_EFFORT_TASK": ""}], ids=["missing", "blank"])
+def test_converting_a_bound_keeps_the_primary_inherited_across_launches(monkeypatch, tmp_path, stored):
+    from starlette.testclient import TestClient
+
+    from ouroboros import config
+    from tests.test_owner_settings_write_seam import _settings_app
+
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    path.write_text(json.dumps(stored), encoding="utf-8")
+    _env(monkeypatch, OUROBOROS_EFFORT_TASK="HIGH")
+    config.apply_settings_to_env(config.load_settings())
+    reply = TestClient(_settings_app(monkeypatch, path)).post("/api/settings", json={"OUROBOROS_EFFORT_MIN": "none"})
+    assert reply.status_code == 200, reply.text
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved.get("OUROBOROS_EFFORT_TASK") == stored.get("OUROBOROS_EFFORT_TASK")
+    _env(monkeypatch, OUROBOROS_EFFORT_TASK="ultra")
+    assert effort_range(config.load_settings()) == {"min": "none", "recommended": "ultra", "max": "high"}
+
+
 def test_an_invalid_inherited_bound_cannot_reconnect_the_primary_to_the_other_bound(monkeypatch, tmp_path):
     from ouroboros import config
     from ouroboros.composer_cognition import main_cognition
