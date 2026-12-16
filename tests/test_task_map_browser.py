@@ -3424,7 +3424,8 @@ def test_a_command_held_while_helpers_arrive_takes_its_press(engine, theme):
 
 
 # The 23d room's helpers, the census counting the first `n` (its ids before or after their cards), their cards from the
-# `first` to the `last`, and the room a reader follows at its end, its root the newest card with no helper yet.
+# `first` to the `last`, and the room a reader follows at its end, its root the newest card with no helper yet after
+# `notes` earlier ones (none: a room as short as a new one's, with nothing to scroll).
 CREW = (*ORLA_CREW, ("o-e", "Fares"), ("o-f", "Cafés"))
 ROOT = '#chat-messages > .chat-live-card[data-task-id="o-root"]'
 
@@ -3449,18 +3450,18 @@ def _followed_root(pw, engine, theme, **room):
                      reads=card_b._stored_running(_asked("o-root")), **room)
 
 
-def _follow(room):
+def _follow(room, notes=6):
     page = room["page"]
     early = [_say(f"o-early-{i}", "An earlier and unrelated delivery note, checked in full. " * 4, _at(f"22:2{i}"),
-                  model="model-bravo-5.5") for i in range(6)]
-    frames = [*early, *(_done(f"o-early-{i}", _at(f"22:2{i}:30")) for i in range(6)),
+                  model="model-bravo-5.5") for i in range(notes)]
+    frames = [*early, *(_done(f"o-early-{i}", _at(f"22:2{i}:30")) for i in range(notes)),
               _say("o-root", ORLA_LINE, _at("22:40"), suggested_name=ORLA, model=card_b.MODEL, cancelable=True)]
     room["emit"](frames)
     _census(room, 0)
     _settle(page)
     page.locator("#chat-messages").evaluate("f => { f.scrollTop = f.scrollHeight; }")
     _settle(page)
-    assert page.evaluate(OVERFLOWS) and page.evaluate(AT_END) and _map(page, "o-root") is None
+    assert page.evaluate(OVERFLOWS) is bool(notes) and page.evaluate(AT_END) and _map(page, "o-root") is None
     page.evaluate(PRESSES)
     return frames
 
@@ -3953,10 +3954,10 @@ ORLA_PORTAL = {"task_bindings": {"o-root": {"project_id": "alpha", "chat_id": 7}
 ON_CENTRE = "at => Boolean(document.elementFromPoint(at[0], at[1])?.closest('.task-map-hub[data-hub=\"o-root\"]'))"
 
 
-def _fork_of_one(room):
-    """The followed root whose fork draws its first helper, at rest in the window."""
+def _fork_of_one(room, notes=6):
+    """The followed root whose fork draws its first helper, at rest in the window, after `notes` earlier notes."""
     page = room["page"]
-    _follow(room)
+    _follow(room, notes)
     _census(room, 1)
     _cards(room, 0, 1)
     page.wait_for_function("() => (" + MAP + ")('o-root')?.drawn.length === 2")
@@ -4136,16 +4137,43 @@ def test_a_count_gone_under_held_details_keeps_its_row_until_their_one_click(eng
             page.locator(ROOT).screenshot(path=shot)
 
 
+# The root's Stop… (and the one its menu opened from, `window.heldStop`, read even once the card has dropped it), the
+# menu, the map and the feed, in numbers and truths: what the hold keeps, and a failure's whole payload.
+STOP_FACTS = """([id, stop]) => { const f = document.querySelector('#chat-messages'), now = document.querySelector(stop);
+    const held = window.heldStop || null, map = (""" + MAP + """)(id), menu = document.querySelector('.task-control-menu');
+    const box = (el) => { if (!el?.isConnected) return null; const x = el.getBoundingClientRect(), n = (v) => Math.round(v * 10) / 10;
+        return {l: n(x.left), t: n(x.top), r: n(x.right), b: n(x.bottom)}; };
+    const typing = f.querySelector(':scope > .typing-bubble');
+    return {state: map?.state ?? null, folded: map?.state === 'fold', open: Boolean(map?.open), drawn: map?.drawn ?? null,
+        door: map?.door ?? null, stop: Boolean(now), same: Boolean(now) && now === held,
+        expanded: held ? held.getAttribute('aria-expanded') : null, stopBox: box(now), menu: Boolean(menu), closed: !menu,
+        menuBox: box(menu), menus: window.menus ?? null, feedTop: f.scrollTop, scrolls: f.scrollHeight - f.clientHeight,
+        typing: Boolean(typing) && getComputedStyle(typing).display !== 'none',
+        finished: [...f.querySelectorAll('.chat-live-card[data-finished="1"]')].map((c) => c.dataset.taskId)}; }"""
+# The same once their `until` holds, or as they stand five seconds on, with the frames and milliseconds that took: it
+# looks once a frame and presses nothing.
+STOP_FACTS_UNTIL = """([id, stop, until]) => new Promise((done) => { const facts = """ + STOP_FACTS + """;
+    const t0 = performance.now(); let frames = 0;
+    const look = () => { const f = facts([id, stop]), waited = performance.now() - t0;
+        if (f[until] || waited > 5000) done({...f, frames, waited: Math.round(waited)});
+        else { frames += 1; requestAnimationFrame(look); } };
+    look(); })"""
+
+
 @pytest.mark.parametrize("engine,theme", [("webkit", "dark"), ("chromium", "light")])
 def test_a_finished_roots_stop_withdrawn_under_its_open_menu_lets_its_settled_team_wait_behind_its_door(engine, theme):
     """A root that ended while its one helper still works keeps its work's Stop…, whose open menu holds the fork when that
-    helper ends too. The room reads its history again and is still; the next state then lists no work: Stop… goes in
-    that very delivery, its menu after it, and with no press, key or later frame the settled team waits behind its
-    door."""
+    helper ends too: its row stays in the census to the last state, so the room still works while no card speaks for it,
+    and the transcript's typing bubble comes under the root. In a room as short as a new one's, that bubble moves nothing
+    and the menu stays; a feed followed at its end would carry the card up after the bubble, the menu's scroll rule would
+    close it first and the map would paint at once, with no hold left to end. The next state then lists no work: Stop…
+    goes in that very delivery, its menu after it, and with no press, key or later frame the settled team waits behind
+    its door (the paint the hold kept asks again at its control's removal: task_map.js `relevant`)."""
     playwright = _skip_without_smoke()
     with playwright.sync_playwright() as pw, _followed_root(pw, engine, theme) as room:
         page = room["page"]
-        _fork_of_one(room)
+        stop = f"{ROOT} > .chat-live-foot [data-cancel-run]"
+        _fork_of_one(room, notes=0)
 
         def given():
             return with_work_fields(room["state"], room["raw"], **room["reads"])
@@ -4168,14 +4196,25 @@ def test_a_finished_roots_stop_withdrawn_under_its_open_menu_lets_its_settled_te
         page.evaluate("window.presses = []")
         _command(page, "Stop…").click()
         page.wait_for_selector(".task-control-menu")
-        facts = ends("o-a", _kid_done("o-a", "o-root", CREW[0][1], _at("22:51"), root="o-root"))
-        assert facts["state"] == "fork" and page.query_selector(".task-control-menu"), facts
+        opened = page.evaluate("([id, stop]) => { window.heldStop = document.querySelector(stop); return ("
+                               + STOP_FACTS + ")([id, stop]); }", ["o-root", stop])
+        assert opened["scrolls"] == 0, f"short room has something to scroll\n{opened}"
+        ends("o-a", _kid_done("o-a", "o-root", CREW[0][1], _at("22:51"), root="o-root"))
+        if shot := _evidence(f"task-map/{engine}-1100-held-Stop-before-withdrawal.png"):
+            page.screenshot(path=shot)   # the page as it stands, before the hold is read: an element's shot could scroll
+        held = page.evaluate(STOP_FACTS, ["o-root", stop])
+        assert held["state"] == "fork" and held["menu"] and held["same"] and held["expanded"] == "true", \
+            f"open Stop… menu did not hold the settled fork\nopened {opened}\nheld {held}"
 
+        # The next state lists no work: the trigger goes in that very delivery; its menu and the kept paint follow by frames.
         room["state"].update(active_chat_activities=[])
-        assert page.evaluate("([state, stop]) => { giveState(state); return !document.querySelector(stop); }",
-                             [given(), f"{ROOT} > .chat-live-foot [data-cancel-run]"]), "Stop… goes with the work it stops"
-        page.wait_for_function("() => !document.querySelector('.task-control-menu') && (" + MAP + ")('o-root').state === 'fold'",
-                               timeout=5_000)
+        withdrawn = page.evaluate("([state, id, stop]) => { giveState(state); return (" + STOP_FACTS + ")([id, stop]); }",
+                                  [given(), "o-root", stop])
+        assert not withdrawn["stop"], f"Stop… was not withdrawn in the delivery that ended its work\n{withdrawn}"
+        closed = page.evaluate(STOP_FACTS_UNTIL, ["o-root", stop, "closed"])
+        assert closed["closed"], f"Stop… menu did not close after Stop withdrawal\nwithdrawn {withdrawn}\nclosed {closed}"
+        folded = page.evaluate(STOP_FACTS_UNTIL, ["o-root", stop, "folded"])
+        assert folded["folded"], f"settled team did not fold after Stop withdrawal\n{folded}"
         facts = _at_rest(page, "o-root")
         assert facts["door"] == "Team, 1 subagent" and not facts["open"] and page.evaluate("window.menus") == 1 \
             and _clicks(page) == [["click", True, "Stop…"]], (facts, page.evaluate("window.presses"))
