@@ -739,7 +739,6 @@ UNROWED_SOURCE_KINDS = frozenset().union(
         "review-ledger-rl-*-*-*-{prompt,response}-intention-*.txt": "tools.plan_ask.dispatch_ask",
         "review-preimage-*-*.txt": "tools.review_brief_coupling._retrieving_brief",
         "review-staged-diff-*.txt": "tools.review_brief_coupling._retrieving_brief",
-        "review-turn-*-*.txt": "review_session_preparation.prepare_review_session_request",
         "task_input-*.json": "context_input_selection.task_input_pointer",
         "terminal-delivery-*.json": "supervisor.terminal_delivery._capture_emitted_answer",
         "view-*.json": "tools.compact_context._inspect",
