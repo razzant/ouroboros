@@ -499,6 +499,9 @@ def test_actor_first_delegate_start_binds_snapshot_and_canonical_work_order(monk
             "compiled_work_order": True,
             "work_order_fingerprint": "full-work-order-sha",
             "_coordination_context": "",
+            # The entry's one first-assignment decision rides this seam to exact_start,
+            # which pops it; False = no saved inputs to apply, so custody was not re-read.
+            "_assignment_first": False,
             "effort_fact": {},
         },
     )]

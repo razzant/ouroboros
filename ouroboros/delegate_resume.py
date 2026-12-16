@@ -37,7 +37,7 @@ _READ_ONLY_EXECUTION = ({}, {"isolation": "envelope", "delegated": False},
 _READ_ONLY_BODY_KEYS = frozenset({"prompt", "instructions", "authPreference", "mode", "scope", "harnesses",
                                   "primaryHarness", "access", "execution", "model", "effort", "credentialProfileId",
                                   "maxSeconds", "continueFrom", "continueCarrier", "processingPreference",
-                                  "promptCacheTtl"})
+                                  "promptCacheTtl", "reasoningMode", "strictModel"})
 _WRITE_BINDINGS = ("execution_root", "snapshot_id", "execution_binding_fingerprint", "capture_id", "snapshot_task_id",
                    "thread_id", "resource_ref", "promotion", "authority_ceiling")
 

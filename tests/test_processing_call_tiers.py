@@ -831,9 +831,8 @@ def _again(tmp_path, monkeypatch, original, name, metadata, settings) -> dict:
 def _session_request(actor) -> tuple[dict, dict]:
     from ouroboros.tools.delegate import _processing_start_request
 
-    gateway = SimpleNamespace(agent_capabilities=lambda: {"harnesses": [{"id": "codex", "processingPreferences": [
-        "standard", "fast", "economy", "ultrafast"]}]})
-    return _processing_start_request({}, actor, gateway, SimpleNamespace(route_id="codex"))
+    catalog = {"harnesses": [{"id": "codex", "processingPreferences": ["standard", "fast", "economy", "ultrafast"]}]}
+    return _processing_start_request({}, actor, catalog, SimpleNamespace(route_id="codex"))
 
 
 @pytest.mark.parametrize("captured,later", [
@@ -1116,9 +1115,8 @@ def test_a_continuation_keeps_the_tier_its_run_was_captured_with(tmp_path, monke
     # The run's captured tier, never the work's current one nor today's row or global one (Economy here): a run that
     # asked for no tier keeps asking for none.
     assert snapshot["work_processing"] == captured and _runs_on(snapshot) == captured
-    gateway = SimpleNamespace(agent_capabilities=lambda: {"harnesses": [{"id": "codex", "processingPreferences": [
-        "standard", "fast", "economy", "ultrafast"]}]})
-    request, receipt = _processing_start_request({}, {"processing_preference": _runs_on(snapshot)}, gateway,
+    catalog = {"harnesses": [{"id": "codex", "processingPreferences": ["standard", "fast", "economy", "ultrafast"]}]}
+    request, receipt = _processing_start_request({}, {"processing_preference": _runs_on(snapshot)}, catalog,
                                                  SimpleNamespace(route_id="codex"))
     assert request.get("processingPreference") == (captured or None)
     assert receipt["requested"] == captured

@@ -125,7 +125,9 @@ def choose_effort(
     default_top: bool = False, binds: Optional[bool] = None,
     rng: Optional[Mapping[str, str]] = None, primary: Any = "",
 ) -> tuple[str, str]:
-    """THE effort decision for any actor: ``(level, source)``, ``source`` in EFFORT_SOURCES.
+    """Ranked effort decision: ``(level, source)``, ``source`` in EFFORT_SOURCES.
+
+    Persistent session reasoning has no rank; its dispatch decision belongs to ``persistent_reasoning``.
 
     A level encoded in the model name wins in every mode. An owner pin — a row's ``effort``,
     an explicit root effort — wins over ``requested`` while the range binds; in Cyber Pro an
