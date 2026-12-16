@@ -163,17 +163,15 @@ def closure_link(root, record):
             f"from='{at}', to='{at}')"]
 
 
-def covered_rooms(root, record):
+def covered_rooms(root, record, *, make_label):
     """A conversation page's rooms (``covers.rooms``) as ``(room, label, first, last)``, oldest first: the first and
     last address of the rows it sealed there, read from that room's rows inside the page's span; none for a page over
     one room."""
-    from ouroboros.memory_view import room_labeler
-
     covers = record.get("covers") if isinstance(record.get("covers"), dict) else {}
     rooms = covers.get("rooms") if record.get("kind") == "page" and isinstance(covers.get("rooms"), dict) else {}
     if not rooms:  # a note, an account, a page over one room: no labeler to build (it reads two registries)
         return []
-    label, found = room_labeler(root), []
+    label, found = make_label(root), []
     label.warm(list(rooms))
     for room, refs in rooms.items():
         try:

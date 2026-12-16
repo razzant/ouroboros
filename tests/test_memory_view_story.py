@@ -540,6 +540,7 @@ def test_a_grouped_story_record_without_kind_still_fails_without_told_members():
 
 def test_a_whole_story_record_reads_its_body_before_quotes_and_fixes():
     from ouroboros.memory_form_facts import holding_room
+    from ouroboros.memory_floor import story_measure
 
     page, = syn.placed_pages(1, 100)
     del page["text"]
@@ -549,6 +550,9 @@ def test_a_whole_story_record_reads_its_body_before_quotes_and_fixes():
         with pytest.raises(KeyError) as exc:
             read(snapshot, mv.FULL_VIEW)
         assert exc.value.args == ("text",), read.__name__
+    with pytest.raises(KeyError) as exc:
+        story_measure(snapshot.story)
+    assert exc.value.args == ("text",)
 
 
 @pytest.mark.parametrize("field,broken,match", [
@@ -598,3 +602,47 @@ def test_unfolded_pages_price_each_full_record_including_quotes_omitted_by_the_f
     scanned.clear()
     assert mf.unfolded_pages(snapshot) == expected
     assert not scanned
+
+
+def test_story_measure_matches_rendered_prices_without_reformatting_cold_pages(monkeypatch):
+    from ouroboros import memory_floor as mf, memory_view_legacy as legacy
+
+    pages = syn.placed_pages(2, 100)
+    for page in pages:
+        page.update(text='Я saw a \\ and a "quote".\nNext line.',
+                    quotes=[{"speaker": "human", "address": "row:quote", "text": "Name it\nagain."}],
+                    fixes=[{"kind": "correction", "target": "older", "text": 'Keep "both" lines.'}])
+        # Give both pages escaped lengths 1 mod 4: rounding once for their sum gives a different price.
+        page["text"] += "x" * ((1 - mv.json_chars("\n".join(mv._page_lines(page)))) % 4)
+    part = dict(pages[0], kind="part", id="part-001")
+    telling = dict(pages[0], kind="telling", id="telling-001", holds={"records": 1})
+    account = dict(pages[0], kind="account", id="account-001", selection="chosen-001")
+    told = dict(pages[0], id="held-001", told_by=account["id"])
+    del told["text"]  # Only the account's aggregate, not the held record's own display, is read.
+    old = dict(pages[0], kind="legacy", id="legacy-001", text="Old words.\nStill here.")
+    gap = dict(old, id="legacy-gap", gap="source unreadable")
+    ordinary = [*pages, part, telling]
+    story = [old, gap, *ordinary, account, told]
+
+    snapshot = syn.snapshot(story=story)
+    snapshot.legacy_blocks.update(accounts=1, accounts_shown=1, tellings=1)
+    rendered = mv.render_story(snapshot)
+    assert "1 story records told through this account" in rendered
+    drawn = {entry["id"]: mf.view_tokens("\n".join(mv._page_lines(entry))) for entry in [*ordinary, account]}
+    drawn.update({entry["id"]: mf.view_tokens(legacy.retold_record(entry)) for entry in (old, gap)})
+    assert {entry["id"]: mf.drawn_tokens(entry) for entry in story} == {**drawn, told["id"]: 0}
+    page_tokens = sum(drawn[page["id"]] for page in pages)
+
+    formatted, page_lines = [], mv._page_lines
+
+    def count_format(entry, *args, **kwargs):
+        if entry["kind"] != "account":
+            formatted.append(entry["id"])
+        return page_lines(entry, *args, **kwargs)
+
+    monkeypatch.setattr(mv, "_page_lines", count_format)
+    assert mf.story_measure(iter(story), snapshot.legacy_blocks) == {
+        "tokens": mf.view_tokens(rendered), "drawn": drawn,
+        "unfolded": {"pages": 2, "tokens": page_tokens, "rooms": [["Main", page_tokens, 2]]},
+    }
+    assert formatted == [entry["id"] for entry in ordinary]

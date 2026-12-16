@@ -404,8 +404,20 @@ def story_measure(story: Iterable[Mapping[str, Any]], status: Optional[Mapping[s
     story = tuple(story)
     snapshot = mv.MemoryViewSnapshot(spec=mv.ViewSpec("integrator"), store_status={"state": "active"}, frontier={},
                                      story=story, legacy_blocks=dict(status or {}), fallback_refusals=tuple(refusals))
-    return {"tokens": view_tokens(mv.render_story(snapshot)), "unfolded": unfolded_pages(snapshot),
-            "drawn": {str(entry["id"]): drawn_tokens(entry) for entry in story if not entry.get("told_by")}}
+    tokens, unfolded = tokens_of(mv.story_chars(snapshot)), unfolded_pages(snapshot)
+    prices = StoryPrices(snapshot, mv.json_chars)
+    # Accounts need their own lines without the told summary; legacy records have their own rendering.
+    drawn = {str(entry["id"]): (drawn_tokens(entry) if entry.get("kind") in ("account", "legacy")
+                                else _whole_record_tokens(prices, entry)) for entry in story if not entry.get("told_by")}
+    return {"tokens": tokens, "unfolded": unfolded, "drawn": drawn}
+
+
+def _whole_record_tokens(prices: StoryPrices, entry: Mapping[str, Any]) -> int:
+    """Price a full ordinary story record with every quote, independently of the last fit's F7 choices."""
+    padded = prices.quoted_lines(("story record", id(entry), "whole"),
+                                 lambda omit, quote_sink=None: mv._page_lines(entry, omit, quote_sink=quote_sink),
+                                 entry, (), short=False)
+    return tokens_of(padded - 2)  # Strip each record's final LF and round before adding it to the room.
 
 
 def unfolded_pages(snapshot: Optional[mv.MemoryViewSnapshot]) -> Dict[str, Any]:
@@ -418,11 +430,7 @@ def unfolded_pages(snapshot: Optional[mv.MemoryViewSnapshot]) -> Dict[str, Any]:
     for entry in snapshot.story:
         if entry.get("kind") == "page" and not entry.get("told_by"):
             room = rooms.setdefault(str(entry.get("room_id")), [str(entry.get("label") or entry.get("room_id")), 0, 0])
-            # Use the full story run with every quote, independent of the last fit's F7 choices.
-            padded = prices.quoted_lines(("story record", id(entry), "whole"),
-                                         lambda omit, quote_sink=None: mv._page_lines(entry, omit, quote_sink=quote_sink),
-                                         entry, (), short=False)
-            room[1] += tokens_of(padded - 2)  # Strip each record's final LF and round before adding it to the room.
+            room[1] += _whole_record_tokens(prices, entry)
             room[2] += 1
     ranked = sorted(rooms.values(), key=lambda room: (-room[1], room[0]))
     return {"pages": sum(room[2] for room in ranked), "tokens": sum(room[1] for room in ranked), "rooms": ranked}
