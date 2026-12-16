@@ -98,7 +98,15 @@ def test_manual_probe_sizes_the_next_request_without_replacing_the_auto_load(ins
             return handler(request)
         install_http(repulled)
         for old, maximum in ((wanted, 65_536), (65_536, wanted)):
-            frontier = ce._read(root)['main_windows'][scope]
+            snapshot = ce._read(root)
+            frontier = snapshot['main_windows'][scope]
+            previous_show = snapshot['native_protocols'][key]
+            assert previous_show['local_model'] is True
+            assert previous_show['digest'] != f'reloaded-{maximum}'
+            withdrawn = [previous_show.get(field) for field in (
+                'version', 'shown_at', 'tools_at', 'selected', 'digest',
+            )]
+            assert withdrawn != frontier.get('ollama_density_withdrawn')
             manual = ce.with_role_window(ce.probe(root, **route), requested)
             assert manual.window_tokens == maximum
             plan = cw.resolve_window(manual, 0, root=root, observation_fp=scope, load=requested)
@@ -106,7 +114,9 @@ def test_manual_probe_sizes_the_next_request_without_replacing_the_auto_load(ins
             replanned = ce._read(root)['main_windows'][scope]
             replan_nonce = replanned['manual_plan']
             assert isinstance(replan_nonce, str) and replan_nonce and replan_nonce != frontier.get('manual_plan')
-            assert replanned == {**frontier, 'manual_plan': replan_nonce}
+            assert replanned == {
+                **frontier, 'manual_plan': replan_nonce, 'ollama_density_withdrawn': withdrawn,
+            }
             assert cw.resolve_window(auto_plan, 0, root=root).total.tokens == old
             _, reloaded_usage = chat(target=dict(target))
             assert server.posts[-1]['options']['num_ctx'] == maximum
@@ -545,15 +555,13 @@ def test_round_cache_projection_carries_the_load_statement():
 
 @pytest.mark.parametrize("number", ["current", "ordinary", "stale", "missing", "another scope", "malformed"])
 def test_an_answer_without_a_current_load_number_raises_no_capacity_in_the_next_fit(install_http, monkeypatch, number):
-    """A 100k answer from a 120k load settles after the runner reloaded at 80k. Read as the next round reads it
-    (``measure_main_fit`` over the plan the new load's own probe builds), a number that is missing (the store was
-    busy at dispatch), stale, of another scope or malformed adds no capacity, durable or this task's own floor,
-    while the answer and its counts stay recorded and anchor the estimate. A current number, and an ordinary
-    provider's answer which carries none, are recorded as before."""
+    """A current native load number admits capacity; a stale, missing or malformed number
+    does not. An answer with a confirmed tokenizer can still anchor its own conversation.
+    A foreign scope binds neither anchor nor capacity. An ordinary provider needs no load number."""
     from dataclasses import replace
-    from types import SimpleNamespace
-    from ouroboros import capability_evidence as ce, context_window as cw, llm_ollama
-    from ouroboros.context_anchor import main_input_anchor, record_input_anchor
+    import httpx
+    from ouroboros import capability_evidence as ce, context_window as cw, llm_ollama, usage_accounting as ua
+    from ouroboros.context_anchor import ACCEPTED_INPUTS_KEY, INPUT_ANCHOR_KEY, main_input_anchor, record_input_anchor
     from ouroboros.context_fit import measure_main_fit
     from ouroboros.llm_ollama import _identity
     from ouroboros.loop_llm_call import _record_round_cache_facts
@@ -565,13 +573,26 @@ def test_an_answer_without_a_current_load_number_raises_no_capacity_in_the_next_
     target = _compatible_target(monkeypatch, TARGET["base_url"])
     scope = _identity(dict(target)).removeprefix("ollama:")
     server = OllamaHTTP(completed(prompt_eval_count=100_000), window=120_000)
-    install_http(server)
+
+    def handle(request):
+        response = server(request)
+        if request.url.path != "/api/show":
+            return response
+        shown = response.json()
+        shown["model_info"]["general.architecture"] = "qwen35"
+        return httpx.Response(200, json=shown)
+
+    install_http(handle)
     root = ce.canonical_evidence_root()
     route = dict(provider=target["provider"], model=TARGET["requested_model"], base_url=target["base_url"])
     ce.probe(root, **route, target=target, force=True)  # the plan's own read of the 120k load
     if number == "missing":
         monkeypatch.setattr(llm_ollama, "record_window", lambda *args, **kw: None)  # the store was busy at dispatch
-    message, usage = chat(target=dict(target), window=0)
+    with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="load-proof", root_task_id="load-proof")):
+        message, usage = chat(target=dict(target), window=0)
+        capture = ua.last_physical_attempt_capture()
+    assert capture.state == "settled"
+    assert capture.density_scope.startswith("tokenizer-v1:ollama:")
     assert message["content"] == "391" and (usage["prompt_tokens"], usage["completion_tokens"]) == (100_000, 4)
     if number == "missing":
         assert usage["ollama_load_statement"] == [scope, None]  # a native answer says it has no number
@@ -589,14 +610,25 @@ def test_an_answer_without_a_current_load_number_raises_no_capacity_in_the_next_
         last["ollama_load_statement"][0] = "another-scope"
     elif number == "malformed":
         last["ollama_load_statement"][1] = True
-    plan = SimpleNamespace(provider=TARGET["provider"], model=TARGET["requested_model"], route_fp=scope,
-                           window_record=None if number == "ordinary" else cw.WindowRecord(scope, load=0),  # Auto's
-                           window_witness_bound=True, output_reserve_tokens=8192, view_kind="")
-    record_input_anchor(accumulated, plan, round_idx=1, estimate_tokens=98_000)
-    anchor, floor = main_input_anchor(accumulated, plan, rewrite_epoch=0)
+    plan = replace(
+        _plan(model=TARGET["requested_model"], provider=TARGET["provider"], window=120_000),
+        route_fp=scope, window_record=None if number == "ordinary" else cw.WindowRecord(scope, load=0),
+        output_reserve_tokens=8192,
+    )
+    # The ordinary control is the projected provider shape without an Ollama receipt.
+    answered = record_input_anchor(
+        accumulated, plan, round_idx=1, estimate_tokens=98_000,
+        candidate=None if number == "ordinary" else capture,
+    )
+    anchor, floor = main_input_anchor(accumulated, answered, rewrite_epoch=0)
     recorded = number in ("current", "ordinary")
-    # The paid usage still anchors this task; it floors it only under the load statement it was accepted under.
-    assert (anchor.input_tokens, floor) == (100_000, 100_000 if recorded else None)
+    if number == "another scope":
+        assert answered is plan
+        assert (anchor, floor) == (None, None)
+        assert INPUT_ANCHOR_KEY not in accumulated and ACCEPTED_INPUTS_KEY not in accumulated
+    else:
+        assert answered.density_scope == ("" if number == "ordinary" else capture.density_scope)
+        assert (anchor.input_tokens, floor) == (100_000, 100_000 if recorded else None)
 
     window = cw.resolve_window(evidence, 8_192, root=root, observation_fp=scope)
     fit_plan = replace(_plan(), provider=TARGET["provider"], model=TARGET["requested_model"], route_fp=scope,

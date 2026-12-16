@@ -45,7 +45,8 @@ def test_a_real_first_receipt_between_the_window_and_the_accepted_input_asks_for
     def learned():
         from ouroboros.context_window import resolve_window
         return resolve_window(host.plan, 10_000, root=host.ctx.drive_root).accepted, ce.resolve_main_token_density(
-            host.ctx.drive_root, 'gemini-e01-scope', host.turn.model, estimate_tokens=96_550, view_kind=host.plan.view_kind)
+            host.ctx.drive_root, 'gemini-e01-scope', host.turn.model, estimate_tokens=96_550, view_kind=host.plan.view_kind,
+            tokenizer=host.plan.density_scope)
 
     assert not host.renewal_due() and learned()[1][1] == 'cold_estimate'
 

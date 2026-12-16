@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 from copy import deepcopy
-from types import SimpleNamespace
 
 import pytest
 
@@ -323,47 +322,140 @@ def test_the_account_preference_is_dropped_on_both_transports(setup, asynchronou
     assert second["account"] == {"mode": "auto"}
 
 
-def test_only_the_generation_its_own_model_produced_teaches_a_density(setup):
-    """The guard must fire on the discarded answer AND stay quiet on the real one.
-
-    A negative assertion alone would pass with the whole guard deleted, and did:
-    keying it off a host-side model comparison silenced EVERY Claudexor answer,
-    because the request names the qualified route and the result names the bare
-    wire id. The engine's own fact is the only honest key.
-    """
-    from ouroboros import capability_evidence
+@pytest.mark.parametrize("case", [
+    "confirmed", "useful-incomplete", "substituted", "other-source", "other-model",
+    "unobserved", "received-refusal", "missing-message",
+])
+def test_only_the_generation_its_own_model_produced_teaches_a_density(setup, monkeypatch, case):
+    """Accounting and reviewer sizing read different evidence from the same physical reply."""
+    from ouroboros import capability_evidence as ce
+    from ouroboros.density_identity import target_scope
+    from ouroboros.llm_routing import resolve_target
 
     root, gateway, client = setup
-    gateway.results = [substituted(), result()]
-    gateway.dispatch = ["response_received"] * 2
-    stamped, original = [], capability_evidence.observe_token_density
-    try:
-        capability_evidence.observe_token_density = lambda request, usage, **kw: stamped.append(
-            (usage.get("claudexor") or {}).get("served_other_model"))
-        call(client)
-    finally:
-        capability_evidence.observe_token_density = original
-    # The transport marks the discarded generation and only that one; the guard
-    # reads the engine's own fact, never a model string the host compared.
-    assert stamped == [True, None]
+    monkeypatch.setattr(transport.config, "get_model_substitution_redos", lambda: 0)
+    tokenizer = target_scope(resolve_target(MODEL))
+    assert tokenizer
 
-    recorded = []
-    request = SimpleNamespace(provider="claudexor", model="claudexor::codex=exact-model",
-                              prompt_tokens_bounded_estimate=500, prompt_tokens_estimate=500,
-                              drive_root=root, physical_context=None)
-    monkey = capability_evidence.record_token_density
-    try:
-        capability_evidence.record_token_density = lambda *a, **kw: recorded.append(kw["prompt_tokens"])
-        capability_evidence.observe_token_density(
-            request, {"input_tokens": 2000}, drive_root_resolver=lambda value: value)
-        capability_evidence.observe_token_density(
-            request, {"input_tokens": 2000, "claudexor": {"served_other_model": True}},
-            drive_root_resolver=lambda value: value)
-    finally:
-        capability_evidence.record_token_density = monkey
-    # The guard must fire on the substituted row AND stay quiet on the ordinary
-    # one: a negative assertion alone passes with the whole guard deleted.
-    assert recorded == [2000]
+    route = {
+        "other-source": {**ROUTE, "source": "other-source"},
+        "other-model": {**ROUTE, "model": "other-model"},
+        "unobserved": {**ROUTE, "model": None},
+    }.get(case, OTHER_ACCOUNT)
+    if case == "substituted":
+        reply = substituted()
+    elif case == "received-refusal":
+        reply = result(outcome="failed", route=route, problem={
+            "code": "provider_failed", "message": "Controlled terminal provider failure.",
+            "retryable": False, "context": {"httpStatus": 502},
+        })
+    elif case == "useful-incomplete":
+        reply = result(outcome="incomplete", route=route, problem={
+            "code": "provider_incomplete", "context": {"reason": "max_output_tokens"},
+        })
+        reply["message"] = {"role": "assistant", "content": "OK"}
+    else:
+        reply = result(route=route)
+    if case in {"received-refusal", "missing-message"}:
+        reply["message"] = None
+    # These counters are large enough to teach if the response qualifies.
+    reply["usage"].update(input_tokens=32_000, cached_input_tokens=9_000)
+    reply["cost"].update(knowledge="exact", cashUsd=0.25)
+    gateway.results = [reply]
+    gateway.dispatch = ["response_received"]
+    messages = [{"role": "user", "content": "word " * 16_000}]
+
+    if case in {"substituted", "received-refusal", "missing-message"}:
+        with pytest.raises(transport.ClaudexorModelError) as raised:
+            call(client, messages)
+        error = raised.value
+        assert not isinstance(error, transport.ClaudexorModelNotDispatched)
+        assert not error.retryable and error.route == reply["route"]
+        if case == "substituted":
+            assert error.code == "model_substituted"
+            assert error.problem["context"]["reason"] == "redos_exhausted"
+        elif case == "received-refusal":
+            assert error.code == "provider_failed" and error.provider_response_received
+        else:
+            assert error.code == "response_rejected" and error.stream_rejected
+        capture = error.physical_attempt_capture
+    else:
+        message, usage = call(client, messages)
+        assert message["content"] == reply["message"]["content"]
+        assert usage["claudexor"]["route"] == route
+        assert not events(root, "model_served_mismatch")
+        if case == "useful-incomplete":
+            assert usage["claudexor"]["outcome"] == "incomplete"
+            assert usage["response_finish_reason"] == "length"
+        capture = ua.last_physical_attempt_capture()
+
+    assert len(gateway.creates) == len(gateway.acks) == 1
+    (sent, _), = gateway.uploads
+    assert sent["source"] == ROUTE["source"] and sent["model"] == ROUTE["model"]
+    row, = ledger_rows(root)
+    assert capture.attempt_id == row["attempt_id"]
+    assert capture.state == row["state"] == "settled" and row["prompt_tokens"] == 32_000
+    assert row["cached_tokens"] == 9_000 and row["cost_usd"] == 0.25 and row["cost_final"] is True
+    chars = 4 * capture.prompt_tokens_bounded_estimate
+    assert ce._density_of(chars, row["prompt_tokens"]) > 0
+
+    entries = ce._read(root).get("token_density", {})
+    _, density_source = ce.resolve_review_token_density(root, MODEL, tokenizer=tokenizer)
+    if case in {"confirmed", "useful-incomplete"}:
+        assert capture.density_scope == tokenizer
+        assert density_source == "measured"
+        assert set(entries) == {tokenizer}
+        pair, = entries[tokenizer]["pairs"]
+        assert (pair["prompt_chars"], pair["prompt_tokens"], pair["basis"]) == (
+            chars, 32_000, ce.MAIN_DENSITY_BASIS,
+        )
+    else:
+        assert entries == {}
+        assert capture.density_scope == ""
+        assert density_source == "cold_conservative"
+
+
+def test_remote_density_requires_the_engine_the_target_bound(setup, monkeypatch):
+    """A consented new engine under the old name may return a paid reply but cannot warm the old key."""
+    from ouroboros import capability_evidence as ce
+    from ouroboros.density_identity import target_scope
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.remote_engines import ENGINE_CONNECTIONS_KEY, TRUST_KEY
+
+    root, gateway, _ = setup
+    model = "claudexor@vps::codex=exact-model"
+    first_row = {"name": "vps", "ssh_host": "fixture-a", "engine_home": "/fixture/engine", "trusted": True}
+    trust = {"store": "fixture-store", "principal": "fixture-principal"}
+
+    def target_for(row, trusted=trust):
+        return resolve_target(model, {ENGINE_CONNECTIONS_KEY: [row], TRUST_KEY: {"vps": trusted}})
+
+    moved_row = {**first_row, "ssh_host": "fixture-b"}
+    before, after = target_for(first_row), target_for(moved_row)
+    old_key, new_key = target_scope(before), target_scope(after)
+    assert old_key and new_key and old_key != new_key
+    assert old_key != target_scope(resolve_target(MODEL))
+    assert old_key != target_scope(target_for(first_row, {**trust, "store": "replacement-store"}))
+    assert target_scope(target_for(first_row, trust["store"])) == ""  # legacy trust names no SSH principal
+
+    monkeypatch.setattr(transport, "metadata_gateway", lambda name, **_: gateway if name == "vps" else None)
+    monkeypatch.setattr("ouroboros.remote_recipients.admit_send", lambda *_a, **_k: None)  # both engines consented
+    gateway.results = [result(route=route, cash=0.25, knowledge="exact") for route in (ROUTE, OTHER_ACCOUNT, OTHER_ACCOUNT)]
+    gateway.dispatch = ["response_received"] * 3
+    for reply in gateway.results:
+        reply["usage"].update(input_tokens=32_000, cached_input_tokens=9_000)
+    messages = [{"role": "user", "content": "word " * 16_000}]
+    for target, actual, credited in ((before, first_row, old_key), (before, moved_row, ""), (after, moved_row, new_key)):
+        gateway.engine_ref = {"kind": "remote", "connection": actual["name"], "ssh_host": actual["ssh_host"],
+                              "engine_home": actual["engine_home"], **trust}
+        message, usage = transport.chat_claudexor(dict(target), messages, None, reasoning_effort="high")
+        assert message["content"] and usage["prompt_tokens"] == 32_000
+        assert ua.last_physical_attempt_capture().density_scope == credited
+        expected = {old_key, new_key} if credited == new_key else {old_key}
+        assert set(ce._read(root)["token_density"]) == expected
+    assert [row["cost_usd"] for row in ledger_rows(root)] == [0.25] * 3
+    assert len(gateway.creates) == len(gateway.acks) == gateway.catalog_reads == 3
+    assert all(b"fixture-principal" not in raw and b"fixture-store" not in raw for raw in gateway.uploaded_bytes)
 
 
 def test_a_failed_acknowledgement_is_disclosed_rather_than_assumed(setup):

@@ -471,11 +471,15 @@ def test_native_reviewer_inspection_and_episode_facts_exclude_capability_carrier
     from types import SimpleNamespace
     from ouroboros import reviewer_window
     from ouroboros.review_native_episode import NativeToolRoundReviewExecutor
+    from ouroboros.density_identity import target_scope
 
     target = llm_routing.resolve_target('openai::fixture', {'OPENAI_API_KEY': 'fixture-key'})
+    tokenizer = target_scope(target)
+    assert tokenizer
+    carrier = {**target['capability_route'], 'dispatch_base_url': _CARRIER_ENDPOINT}
     window = reviewer_window.ReviewerWindow(
         window_tokens=80000, status='confirmed', model='openai::fixture',
-        capability_route=target['capability_route'])
+        capability_route=carrier, density_scope=tokenizer)
     monkeypatch.setattr(reviewer_window, 'resolve_reviewer_window', lambda *a, **kw: window)
     executor = object.__new__(NativeToolRoundReviewExecutor)
     executor.assignment = SimpleNamespace(
@@ -492,9 +496,10 @@ def test_native_reviewer_inspection_and_episode_facts_exclude_capability_carrier
         'model': 'openai::fixture', 'asserted_window_tokens': None,
         'model_route': {}, 'window_record': None,
     }
-    assert 'capability_route' not in json.dumps(facts)
-    # The sizing result still carries its snapshot for reply allowance lookup.
-    assert window.sizing_window().capability_route == target['capability_route']
+    serialized = json.dumps(facts)
+    assert all(value not in serialized for value in ('capability_route', _CARRIER_ENDPOINT, tokenizer))
+    sized = window.sizing_window()
+    assert (sized.capability_route, sized.density_scope) == (carrier, tokenizer)
 
 
 def _split_openrouter(tmp_path, monkeypatch, *, builtin):

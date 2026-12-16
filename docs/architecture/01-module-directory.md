@@ -273,7 +273,7 @@ ouroboros/ — agent core and shared runtime (§6)
   ouroboros/gateway/completion_gist.py — short UI projections of whole gists (§6)
   memory_floor.py, memory_forms.py, return_facts.py, memory_form_facts.py, memory_fold_receipt.py — distance-ordered fit, facts at human's word, form receipts/sources holding room, fold receipts (§6)
   chronicle_lead.py — lead instruction and tool-description delivery evidence (§6)
-  capability_evidence.py, response_limits.py, density_probe.py — sourced window/density/max-response evidence (windows grant no review authority), cold-start density probe (§6 Prompt size, density and windows)
+  capability_evidence.py, response_limits.py, density_identity.py, density_probe.py — window/density/reply evidence, tokenizer scope and cold calibration (§6 Prompt size, density and windows)
   reference_books.py — ordered book reader/validator; worktree balance vs cached merge-base (unknown if unavailable, nonblocking; DEVELOPMENT "Documentation contract")
   local_model_server.py — owned server: input measurement (with the Gemma 4 tail its prompt ends with), tool-argument retry (objects where a template fails on the text or, by a control call, leaves its value out of the text render and shows it in the object render (a call without arguments stays text); the Gemma 4 reader's calls as objects), a request's template arguments, child env
   local_model_checkpoints.py — the built-in hybrid model's saved partial states: a chat call reads again only what changed (§6 Streams and transport waits)

@@ -59,7 +59,8 @@ def per_slot_input_token_limits(
     for index, model in enumerate(models):
         row = rows[index] if rows is not None else None
         binding = reviewer_window_binding(row) if row is not None else {}
-        key = binding.get("model_role", "").removeprefix("reviewer:") if row is not None else str(model)
+        key = (str((row.get("slot_id") if isinstance(row, dict) else getattr(row, "slot_id", None)) or "")
+               if row is not None else str(model))
         if not key or (key in limits and row is not None):
             raise ValueError("Reviewer capacity requires unique stable slot IDs")
         window = (
@@ -76,6 +77,7 @@ def per_slot_input_token_limits(
             context_window=window,
             output_reserve=slot_output_reserve,
             tokenizer_margin=slot_margin,
+            binding=binding,
         ))
     return limits
 

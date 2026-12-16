@@ -254,7 +254,7 @@ def messages_carry_native_images(messages: Any) -> bool:
 
 
 def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, local: Any = None,
-                       sendable: Optional[int] = None) -> Optional[Tuple[str, str, int, float, str]]:
+                       sendable: Optional[int] = None, *, observed=None) -> Optional[Tuple[str, str, int, float, str]]:
     """A cold local start's private count of what it sends: ``(route_fp, view_kind, size, density, effort)``, or None.
 
     Only a fresh ordinary start in the owner's Nano mode takes one (owner 15.11 and 28.11: the minimum Nano view is
@@ -284,7 +284,7 @@ def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, loc
         return None
     try:
         with calibration():
-            return _count_cold_start(root, route_fp, model, view_kind, forms, usable, sendable)
+            return _count_cold_start(root, route_fp, model, view_kind, forms, usable, sendable, observed=observed)
     except Exception:  # a count is advice: the start keeps its estimate
         return None
 
@@ -296,13 +296,14 @@ def own_count(sample: Any, route_fp: Any, effort: Any) -> Any:
 
 
 def start_density(root: Any, route_fp: str, model: Any, view_kind: Any, size: Optional[int],
-                  sample: Any = None, effort: Any = "", *, witnesses=None) -> Tuple[float, str]:
+                  sample: Any = None, effort: Any = "", *, tokenizer=None, witnesses=None) -> Tuple[float, str]:
     """A request's density at ``size``: the comparable witness ``capability_evidence.resolve_main_token_density``
     reads for this route and view, else its start's own private count where it is that request's (``own_count``),
     for this view at a comparable size, else that resolver's cold estimate."""
     from ouroboros.capability_evidence import resolve_main_token_density
 
     observed = resolve_main_token_density(root, route_fp, model, estimate_tokens=size, view_kind=view_kind,
+                                          **({"tokenizer": tokenizer} if tokenizer is not None else {}),
                                           **({"witnesses": witnesses} if witnesses is not None else {}))
     if (observed[1] == "cold_estimate" and (own := own_count(sample, route_fp, effort)) and own[1] == view_kind
             and size and size / 2 <= own[2] <= size * 2):
@@ -311,27 +312,35 @@ def start_density(root: Any, route_fp: str, model: Any, view_kind: Any, size: Op
 
 
 def route_calibration_ratio(drive_root, route_fp, model, estimate_tokens=None, *, view_kind="", local=None,
-                            sample=None, effort="") -> float:
+                            sample=None, effort="", tokenizer=None) -> float:
     """Fresh comparable-input exact-route/model witness. A cold owned Nano start may count its own input first."""
     from ouroboros.capability_evidence import canonical_evidence_root
 
     try:
         root = drive_root if drive_root is not None else canonical_evidence_root()
-        sample = cold_start_witness(root, route_fp, model, view_kind, local, estimate_tokens) or sample
-        return start_density(root, route_fp, model, view_kind, estimate_tokens, sample, effort)[0]
+        observed = start_density(root, route_fp, model, view_kind, estimate_tokens, sample, effort, tokenizer=tokenizer)
+        if observed[1] != "cold_estimate":
+            return observed[0]
+        cold = cold_start_witness(root, route_fp, model, view_kind, local, estimate_tokens, observed=observed)
+        own = own_count(cold, route_fp, effort)
+        return float(own[3]) if own and own[1] == view_kind and estimate_tokens / 2 <= own[2] <= estimate_tokens * 2 else observed[0]
     except Exception:
         log.debug("Fresh route token calibration unavailable", exc_info=True)
         return 1.0
 
 
-def _count_cold_start(root, route_fp, model, view_kind, forms, usable, sendable):
+def _count_cold_start(root, route_fp, model, view_kind, forms, usable, sendable, *, observed=None):
     from ouroboros.capability_evidence import _TOKEN_DENSITY_MIN_CHARS, _density_of
 
     if not route_fp or not sendable or sendable * 4 < _TOKEN_DENSITY_MIN_CHARS:
         return None  # an observation this small is never recorded, so every start would ask again
     known = getattr(forms, "cold_sample", None)
-    if start_density(root, route_fp, model, view_kind, sendable, known, forms.effort)[1] != "cold_estimate":
+    tokenizer = getattr(forms, "density_scope", "")
+    if (observed or start_density(root, route_fp, model, view_kind, sendable, known, forms.effort,
+                                  tokenizer=tokenizer))[1] != "cold_estimate":
         return known  # warm at the size the start consumes
+    if own_count(known, route_fp, forms.effort) and known[1] == view_kind and sendable / 2 <= known[2] <= sendable * 2:
+        return known  # the same start already counted this comparable input
     shown = []
 
     def sample():  # rendered once the slot is held (Astra r13): a busy server's start renders no story or room for it
