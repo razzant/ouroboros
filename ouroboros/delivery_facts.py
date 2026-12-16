@@ -19,8 +19,12 @@ review holds none since Blocking left the product (#3418).
 """
 from __future__ import annotations
 
+import json
+import logging
 import re
-from typing import Any, Dict
+from typing import Any, Dict, List
+
+log = logging.getLogger(__name__)
 
 FACTS_NOTED_CONTROL = "delivery_facts_noted"
 FACTS_NOTED_LINE = "Your next answer is delivered as written, so make it the whole answer."
@@ -464,8 +468,30 @@ def ask_as_given_with_digest(ctx: Any, *, prev_ask_sha256: str = "") -> tuple[li
     return lines, digest
 
 
-def ask_as_given_lines(ctx: Any, *, already_shown: bool = False, prev_ask_sha256: str = "") -> list[str]:
-    """Return finish-door ask lines (compatibility wrapper around ``ask_as_given_with_digest``)."""
-    if already_shown and not prev_ask_sha256:
-        return ["The ask as given stands in the earlier pre-delivery notice above."]
-    return ask_as_given_with_digest(ctx, prev_ask_sha256=prev_ask_sha256)[0]
+def started_roots_lines(ctx: Any, task_id: str) -> List[str]:
+    """The independent works this task started (``objective_author``) that the published queue still runs or holds,
+    as one line: they go on after this task ends. Children are named by their own line; an unreadable queue: none."""
+    from ouroboros.queue_observation import load_queue_document
+    from ouroboros.task_reads import queue_task_rows
+    from ouroboros.tool_access import canonical_data_root
+
+    try:
+        listed: Dict[str, str] = {}
+        for root_id, (status, task) in queue_task_rows(load_queue_document(canonical_data_root(ctx))):
+            meta = task.get("metadata")
+            author = meta.get("objective_author") if isinstance(meta, dict) else None
+            if (root_id and root_id != task_id and root_id not in listed and not task.get("parent_task_id")
+                    and isinstance(author, dict) and author.get("kind") == "task"
+                    and str(author.get("task_id") or "") == task_id):
+                title = str(task.get("title") or task.get("suggested_name") or "").strip() or "(untitled)"
+                room = f"project={task['project_id']}" if task.get("project_id") else f"chat={task.get('chat_id')}"
+                listed[root_id] = f"{root_id} {json.dumps(title, ensure_ascii=False)} ({room}, {status})"
+    except Exception:
+        log.debug("pre-delivery notice: the queue is unreadable for started works", exc_info=True)
+        return []
+    if not listed:
+        return []
+    rows = list(listed.values())
+    shown = "; ".join(rows[:10]) + (f" (+{len(rows) - 10} more)" if len(rows) > 10 else "")
+    return [f"Started by this task and not ended: independent works {shown}; they go on after this task ends, "
+            "and what they send to this task after it ends does not reach it."]
