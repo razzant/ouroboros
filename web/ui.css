@@ -1046,6 +1046,7 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
      page never hides the reserved line or words a result by hand.
    - .ui-disclosure — main vs Details, on a details element: a quiet summary with one caret. A page draws no marker
      of its own.
+   - .harness-login-card — shared sign-in card in Setup and Settings; exact profile identifiers wrap rather than clip.
    - .ui-caret — that caret on any other fold (a button or a grid row saying aria-expanded, a summary with its own
      layout): the set's chevron from --ui-caret at --ui-caret-size, to the line's end while closed, down when open;
      one rule for its turn, reduced motion and forced colours. A page gives it its place, never its drawing.
@@ -2484,6 +2485,8 @@ html[data-layout="stack"] { --search-h: 44px; }
     min-width: 0;
     overflow-wrap: anywhere;
 }
+/* Setup and Settings show the same card: keep an exact account identifier readable in both its heading and lead. */
+.harness-login-card { min-inline-size: 0; overflow-wrap: anywhere; }
 
 /* ---- The shared dialog (confirm_dialog.js and every dialog drawn on these classes) ---------------------------------
    One veil and one box. The backdrop is the theme's --scrim over the whole window (U020), and it scrolls a dialog

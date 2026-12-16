@@ -20,6 +20,7 @@ import {
     daemonAnswered,
     daemonStatusLine,
     destroyHarnessAccounts,
+    familyAction,
     familyStatus,
     initHarnessAccounts,
     needsSignIn,
@@ -47,6 +48,7 @@ import {
     attachFallbackDue,
     cancelLoginJob,
     confirmLoginLive,
+    createLoginCardController,
     deviceCodeDisclosure,
     failureText,
     jobDetail,
@@ -61,6 +63,7 @@ import {
     preserveCardFocus,
     submitLoginInput,
 } from '../modules/harness_login_cards.js';
+import { applyPayload, currentPayload, pendingMisses } from '../modules/i18n.js';
 import { setup } from './dashboard_dom_fixture.js';
 import { Stub, settle } from './helpers/settings_dom.js';
 
@@ -508,7 +511,8 @@ test('a name normalization would change is shown back, editable, BEFORE any logi
     // Under the engine slug contract (^[a-z0-9][a-z0-9_-]{0,63}$) nothing of
     // "Работа" survives normalization: the dialog re-asks with the contract
     // spelled out instead of offering an illegal all-separator name.
-    assert.ok(rounds[1].body.includes('"Работа" cannot become an account name'));
+    assert.doesNotMatch(rounds[1].body, /Работа/);
+    assert.deepEqual(rounds[1].bodyParams, { raw: 'Работа' });
     assert.equal(rounds[1].initialValue, '');
 
     // Accepting the shown normalized name as-is also works (one extra round).
@@ -988,7 +992,7 @@ test('the re-check reads only a roster begun after the job was seen settled, nev
     const passed = agyPayload([agyStatus('abroad', { verification: 'passed', verification_reason: undefined })]);
     const asked = [];
     let fresh = false;
-    const store = { snapshot: passed, refresh: async (options) => { asked.push(options); },
+    const store = { accountsKnown: true, snapshot: passed, refresh: async (options) => { asked.push(options); },
         newer: (name, stamp) => fresh && name === 'accounts' && stamp === 7 };
     const quick = { attempts: 2, delayMs: 1, sleepImpl: async () => {}, store, since: 7 };
     const held = await confirmLoginLive('agy', 'abroad', quick);
@@ -2411,22 +2415,59 @@ test('an unknown auth row refreshes status on the real click, never starts login
     }
 });
 
-test('a login seen online is not un-seen by the re-check running out', () => {
-    // Re-bound from the pre-store panel (which pinned its own settleVerdict) to
-    // the shared controller the PR extracted: the bounded re-check can close a
-    // tick before the account row lands, while a reading that arrived meanwhile
-    // (the held status poll, an owner wake) already shows the login. Seeing the
-    // login is MONOTONE evidence — the newest committed snapshot is judged with
-    // the same predicate before "unconfirmed" may be said, once a roster read
-    // begun after the job was seen settled answered (#793: an older one may
-    // predate the sign-in). Structural, because settleVerdict is controller-private.
-    const src = readFileSync(new URL('../modules/harness_login_cards.js', import.meta.url), 'utf8');
-    const body = String(src.split('async function settleVerdict(')[1] || '');
-    assert.match(body, /const since = store\?\.ticket\?\.\(\) \?\? 0;/, 'the settle is not dated before the re-check');
-    assert.match(body, /const outcome = check\.outcome \|\| accountLoginOutcome\(store\?\.newer\?\.\('accounts', since\) \? store\.snapshot : null,/,
-        'a positive confirmation no longer wins on its own, or an older roster read judges the sign-in');
-    assert.match(body, /active\.verdict = outcome === 'passed'/,
-        'the monotone predicate does not decide the verdict');
+test('a login seen online is not un-seen by the re-check running out', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const passed = agyPayload([agyStatus('abroad', { verification: 'passed', verification_reason: undefined })]);
+    const unknown = agyPayload([agyStatus('abroad', { verification: 'not_run', verification_reason: undefined })]);
+    for (const outcome of ['late accepted', 'late discarded', 'confirmed then unknown']) {
+        const confirmed = outcome === 'confirmed then unknown';
+        let reads = 0, accounted = 7;
+        const store = { accountsKnown: true, snapshot: passed, ticket: () => accounted,
+            newer: (name, ticket) => name === 'accounts' && accounted > ticket,
+            refresh: () => {
+                reads += 1;
+                if (confirmed) accounted = 8;
+                if (confirmed || reads === 4) {
+                    // The last read gives its answer first; an independent roster publication lands while the
+                    // check returns its answer to the controller. A discarded roster never advances its ticket.
+                    queueMicrotask(() => queueMicrotask(() => {
+                        if (outcome !== 'late discarded') accounted += 1;
+                        if (confirmed) store.snapshot = unknown;
+                    }));
+                }
+                return Promise.resolve();
+            } };
+        const host = { innerHTML: '', querySelector: () => null };
+        const ctl = createLoginCardController({ host, store, fetchImpl: async () => fakeResponse(200, {
+            job_id: 'setup-recheck-abroad', job: { state: 'failed', profileId: 'abroad', outcome: { reason: 'auth_not_ready' } },
+        }) });
+        try {
+            const done = ctl.start('agy', 'abroad');
+            await settle();
+            for (let attempt = 1; !confirmed && attempt < 4; attempt += 1) {
+                assert.match(host.innerHTML, /Confirming the sign-in/);
+                t.mock.timers.tick(2500);
+                await settle();
+            }
+            assert.equal(reads, confirmed ? 1 : 4);
+            await done;
+            assert.match(host.innerHTML, outcome === 'late discarded' ? /Could not confirm the sign-in/ : /Signed in\./, outcome);
+        } finally { ctl.detach(); }
+    }
+});
+
+test('Settings gives its status overlay English, while the login card translates its preparation template', () => {
+    const before = currentPayload();
+    const version = '3.3.14-fixture';
+    const payload = { daemon: { runtime: { state: 'installing', target_version: version } } };
+    const key = 'Installing Claudexor {version}…';
+    try {
+        applyPayload({ language: 'fr', entries: { [key]: { text: 'Installation de Claudexor {version}…' } } });
+        assert.ok(daemonStatusLine(payload).text.startsWith(`Installing Claudexor ${version}…`));
+        assert.match(loginCardHtml({ harness: 'codex', preparingRuntime: true }, 0, { statusPayload: payload }),
+            /data-login-state data-i18n-fmt>Installation de Claudexor 3\.3\.14-fixture…/);
+        assert.ok(!pendingMisses().some((miss) => miss.includes(version)));
+    } finally { applyPayload(before); }
 });
 
 test('the family markup mounts a per-family login host under its header (3=A)', () => {
@@ -2747,4 +2788,72 @@ test('a provider whose own install is already under way starts no second one, an
     await settle();
     assert.deepEqual(logins.map((body) => [body.harness, body.profile_id]), [['agy', 'work']],
         'and its press signs that account in');
+});
+
+test('Settings Connect again follows the local install request before its POST answers', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let store;
+    t.after(() => { destroyHarnessAccounts(); store?.dispose(); });
+    const env = setup(t);
+    env.document.createElement = (tag) => new Stub(tag);
+    env.document.querySelector = (selector) => env.document.body.querySelector(selector);
+    const page = new Stub('div');
+    page.innerHTML = '<div id="harness-accounts-groups"></div><div id="harness-login-card"></div>';
+    env.document.body.appendChild(page);
+    const reply = (status, body) => ({ ok: status < 300, status, json: async () => structuredClone(body) });
+    const job = { jobId: 'setup-followed-001', harness: 'codex', action: 'login', profileId: 'home', transport: 'daemon' };
+    const calls = [];
+    let answerInstall;
+    const install = new Promise(resolve => { answerInstall = resolve; });
+    globalThis.fetch = async (url, init = {}) => {
+        const path = String(url).split('?')[0], method = init.method || 'GET';
+        calls.push(`${method} ${path}`);
+        if (path === '/api/claudexor/maintenance/harnesses') return reply(200, { harnesses: [{ harness: 'codex',
+            observedAt: '2026-12-16T04:01:00Z', selection: { path: null }, actions: { install: { available: true } } }] });
+        if (path === '/api/claudexor/maintenance/operations') return install;
+        if (path === '/api/claudexor/login') return reply(409, { error: 'Another sign-in is active', code: 'internal_error',
+            context: { active_login: { job_id: job.jobId, profile_id: 'home', transport: 'daemon', state: 'waiting_for_input' } } });
+        if (path === `/api/claudexor/login/${job.jobId}`) return reply(200, method === 'DELETE'
+            ? { job: { ...job, state: 'cancelled', outcome: { reason: 'cancelled' } } }
+            : { job: { ...job, state: 'waiting_for_input' }, deviceCode: { flow: 'chatgpt',
+                verificationUrl: 'https://auth.openai.com/codex/device', userCode: 'TEST-1234' } });
+        throw new Error(`Unexpected request ${method} ${path}`);
+    };
+    store = createClaudexorStatusStore({ doc: env.document, fetchImpl: async (url) => {
+        calls.push(`GET ${url}`);
+        return reply(200, { daemon: { state: 'running' }, harnesses: [{ id: 'codex' }], quota: [], quota_absences: [],
+            ...(url.includes('view=quota') ? { view: 'quota' } : {}),
+            reads: { catalog: 'ok', accounts: 'ok', quota: 'ok' }, profiles: { profiles: [
+                { profile: { harness_id: 'codex', profile_id: 'work' }, status: { verification: 'failed' } },
+            ] } });
+    } });
+    const card = () => page.querySelector('[data-family-login="codex"]');
+    const control = (marker) => card().querySelector(`[${marker}]`);
+    await initHarnessAccounts({ store, family: 'codex', path: 'accounts/codex' });
+    await refreshHarnessStatus();
+    await settle();
+    await startLogin('codex', 'work');
+    t.mock.timers.tick(0);
+    await settle();
+    assert.ok(control('data-open-signin'), 'the existing job has its own sign-in link');
+    await control('data-login-cancel').fire('click');
+    await settle();
+    const retry = control('data-login-retry');
+    assert.equal(retry?.textContent, 'Connect again');
+
+    const before = calls.length;
+    assert.equal(familyAction('codex', 'install'), true);
+    await settle();
+    const expected = ['GET /api/claudexor/maintenance/harnesses', 'POST /api/claudexor/maintenance/operations'];
+    assert.deepEqual(calls.slice(before), expected, 'only the install press reads and sends; repaint reads nothing');
+    assert.match(control('data-login-refusal-reason')?.textContent || '', /installation .* is unresolved/i);
+    assert.equal(control('data-login-retry'), null);
+    await retry.fire('click');
+    assert.deepEqual(calls.slice(before), expected, 'an old retry cannot start another sign-in');
+
+    answerInstall(reply(400, { error: { code: 'install_refused', message: 'Not started.' } }));
+    await settle();
+    assert.deepEqual(calls.slice(before), expected);
+    assert.equal(control('data-login-refusal-reason'), null);
+    assert.equal(control('data-login-retry')?.textContent, 'Connect again', 'a definite refusal releases the local request');
 });

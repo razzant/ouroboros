@@ -2995,10 +2995,10 @@ cannot be observed, an account not proven, the cases of the owner-action System
 message under Quiz card), never while it goes on by itself. Completed steps remain intact; a held worker slot and its
 effect on the queue are stated only when the host reports that fact.
 
-Subscription quota offers automatic continuation (initially on) and names its reset
-or says it is unknown; sign-in opens the existing Accounts flow. A rejected API key
-or billing refusal names its connection and opens Accounts without a login or reset
-promise. Each supports Retry and the shared model/account editor; Stop uses the
+Quota waits offer auto-continue (on by default) and show the reset or say it is unknown.
+Sign-in opens Accounts locally or the named remote engine's page. API key and billing
+refusals name the connection and open Accounts without login or a reset promise.
+Each supports Retry and the shared model/account editor; Stop uses the
 work's existing controls. A replacement affects the named role until its task or review operation
 ends; an unchecked "Also save this role in Settings" checkbox separately
 requests persistence. Fallback Local stays shared by its Settings group:
@@ -3012,7 +3012,7 @@ this role in Settings".
 
 A pool confirmed to contain both accounts requiring sign-in and accounts waiting
 for quota says "Waiting for access" and names both causes. It keeps automatic
-continuation and opens Accounts without selecting a profile or initiating login.
+continuation and opens the sign-in page with no profile chosen or login started.
 A dated pool refusal without a confirmed cause says "Waiting for an account",
 retains the engine's reset forecast and keeps automatic continuation without
 claiming quota exhaustion or guaranteed availability. It never offers sign-in.
