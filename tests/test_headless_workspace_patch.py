@@ -39,6 +39,204 @@ from tests._store_shared import read_result
 from tests._workspace_git import commit, git, repository
 
 
+@pytest.mark.parametrize("fault", [None, "hash-object", "incomplete-raw-ids", "copy-index", "file-capture"])
+def test_workspace_capture_elides_only_proven_raw_matches(tmp_path, monkeypatch, fault):
+    from ouroboros import artifacts, work_domain
+
+    repo = repository(tmp_path / "repo")
+    git(repo, "config", "core.longpaths", "true")
+    git(repo, "config", "core.autocrlf", "false")
+    phantoms = ["quoted é file.txt", "x" * 140 + ".txt"]
+    if os.name != "nt":
+        phantoms += ['line\nbreak"with\\slash.txt']
+    same = b"alpha\r\n"
+    for name in (*phantoms, "real.txt", "staged.txt", "both.txt"):
+        (repo / name).write_bytes(same)
+    commit(repo)
+    (repo / ".gitattributes").write_bytes(b"*.txt text eol=lf\n")
+    git(repo, "add", ".gitattributes")
+    git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "attributes alone")
+    commit_id = git(repo, "rev-parse", "HEAD").decode().strip()
+    for name in phantoms:
+        path = repo / name
+        seen = path.stat()
+        os.utime(path, ns=(seen.st_atime_ns, seen.st_mtime_ns + 10**10))
+    (repo / "real.txt").write_bytes(b"changed\r\n")
+    git(repo, "add", "--renormalize", "staged.txt")
+    (repo / "both.txt").write_bytes(b"index choice\n")
+    (repo / "ad.txt").write_bytes(b"new staged bytes\n")
+    git(repo, "add", "both.txt", "ad.txt")
+    (repo / "both.txt").write_bytes(same)  # MM: working bytes are the base's, the index is not
+    (repo / "ad.txt").unlink()  # AD: an absent working file is not a raw match or a new patch entry
+    listed = git(repo, "--no-optional-locks", "status", "--porcelain", "-z")
+    assert b"MM both.txt\0" in listed and b"AD ad.txt\0" in listed
+    before = git(repo, "--no-optional-locks", "diff", "--name-only", "-z", commit_id).decode().split("\0")
+    assert set(phantoms) <= set(before), before
+    index_path = repo / ".git" / "index"
+    index_before = index_path.read_bytes(), index_path.stat().st_mtime_ns
+    real_run, real_copy = work_domain.run, work_domain.copy_file
+    task = {}
+    if fault == "file-capture":
+        (repo / "delivered.ignored").write_bytes(b"a separate file result\n")
+        task = {"received_file_outputs": {"delivered.ignored": {"run_id": "late"}}}
+
+        def refuse_file_capture(*_a, **_kw):
+            raise OSError("fixture file result refused")
+
+        monkeypatch.setattr(artifacts, "copy_directory_to_task_artifacts", refuse_file_capture)
+        private_dir = work_domain.private_dir
+
+        def no_diff_index(root, prefix):
+            assert prefix != "ouroboros-raw-capture-", "there is no tracked diff to prepare"
+            return private_dir(root, prefix)
+
+        monkeypatch.setattr(work_domain, "private_dir", no_diff_index)
+
+    def run(cmd, **kwargs):
+        if fault == "hash-object" and "--stdin-paths" in cmd:
+            raise subprocess.CalledProcessError(128, cmd, b"", b"fatal: fixture raw read refused")
+        if fault == "incomplete-raw-ids" and "--stdin-paths" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")  # exit 0 is not a raw observation
+        return real_run(cmd, **kwargs)
+
+    def copy_index(source, dest):
+        if fault == "copy-index" and "ouroboros-raw-capture-" in str(dest):
+            raise PermissionError("fixture private index refused")
+        return real_copy(source, dest)
+
+    monkeypatch.setattr(work_domain, "run", run)
+    monkeypatch.setattr(work_domain, "copy_file", copy_index)
+    out = tmp_path / "capture"
+    _, manifest = write_workspace_patch_artifacts(repo, out, task=task)
+    patch = out / "workspace.patch"
+    if fault:
+        assert manifest["diffstat"] == ""
+    assert (index_path.read_bytes(), index_path.stat().st_mtime_ns) == index_before
+    assert all((repo / name).read_bytes() == same for name in phantoms)
+    if fault == "file-capture":
+        assert manifest["status"] == ARTIFACT_STATUS_FAILED and not patch.exists()
+        assert manifest["errors"] == [{"type": "file_capture_failed", "message": "OSError: fixture file result refused"}]
+        assert (repo / "delivered.ignored").read_bytes() == b"a separate file result\n"
+    elif fault:
+        assert manifest["status"] == ARTIFACT_STATUS_FAILED and not patch.exists()
+        error, = manifest["errors"]
+        assert error["type"] == ("raw_capture_index_failed" if fault == "copy-index" else "raw_proof_failed")
+        diagnostic = "one raw blob ID" if fault == "incomplete-raw-ids" else "fixture"
+        assert set(phantoms) <= set(error["paths"]) and diagnostic in error["message"]
+    else:
+        assert manifest["status"] == ARTIFACT_STATUS_READY_WITH_CHANGES
+        assert set(manifest["tracked_changed"]) == {"real.txt", "staged.txt", "both.txt"}
+        raw = patch.read_bytes()
+        assert raw.count(b"diff --git ") == 3
+        assert all(f"b/{name}".encode() in raw for name in manifest["tracked_changed"])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="literal backslash is a POSIX filename")
+@pytest.mark.parametrize("received", [False, True], ids=["binary-recovery", "native-received-recovery"])
+def test_a_recovery_only_name_never_sends_its_staged_removal_as_a_git_patch(tmp_path, received):
+    from ouroboros.workspace_file_outputs import file_output_changes, unapplied_file_artifacts
+    from ouroboros.workspace_patch_rules import unapplied_file_rows
+
+    repo = repository(tmp_path / "repo")
+    literal, portable = r"same\path", "code.txt"
+    (repo / literal).write_bytes(b"old\x00image")
+    (repo / portable).write_bytes(b"before\n")
+    commit(repo)
+    git(repo, "--literal-pathspecs", "rm", "--cached", "--", literal)
+    data = b"new\x00image"
+    (repo / literal).write_bytes(data)
+    (repo / portable).write_bytes(b"after\n")
+    before = (repo / ".git" / "index").read_bytes()
+    cap = tmp_path / "capture"
+    task = ({"workspace_copy": {"received_git_preimages": {}}, "received_file_outputs": {literal: "return"}}
+            if received else {})
+    artifacts, manifest = write_workspace_patch_artifacts(repo, cap, task=task)
+    assert manifest["status"] == ARTIFACT_STATUS_READY_WITH_CHANGES, manifest
+    assert "code.txt" in manifest["diffstat"] and "same" not in manifest["diffstat"]
+    assert (cap / "workspace.patch").read_bytes().count(b"diff --git ") == 1
+    assert git(repo, "apply", "--numstat", "-z", str(cap / "workspace.patch")) == b"1\t1\tcode.txt\0"
+    [entry] = unapplied_file_rows(manifest)
+    assert entry["path"] == literal and entry in manifest["tracked_excluded"]
+    assert all(row["path"] != literal for row in manifest["untracked_excluded"])
+    [saved] = unapplied_file_artifacts(manifest)
+    assert [row["name"] for row in artifacts if row["kind"] == saved["kind"]] == [saved["name"]]
+    assert (cap / saved["name"]).read_bytes() == data and file_output_changes(manifest, cap) == []
+    assert (repo / literal).read_bytes() == data and (repo / ".git" / "index").read_bytes() == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="literal backslash is a POSIX filename")
+@pytest.mark.parametrize("mode", ["binary-recovery", "native-received-recovery", "unverifiable", "legacy-replay"])
+def test_recovery_spelling_only_excludes_the_same_workspace_entry(tmp_path, monkeypatch, mode):
+    from ouroboros import workspace_patch_rules as rules
+    from ouroboros.workspace_file_outputs import file_output_changes, unapplied_file_artifacts
+
+    repo = repository(tmp_path / "repo")
+    old, saved_path, code = repo / r"Same\path", repo / r"same\path", repo / "code.txt"
+    old.write_bytes(b"old\x00image")
+    code.write_bytes(b"before\n")
+    commit(repo)
+    git(repo, "--literal-pathspecs", "rm", "--cached", "--", old.name)
+    old.unlink()
+    saved_bytes = b"new\x00image"
+    saved_path.write_bytes(saved_bytes)
+    alias = old.exists()
+    if alias:
+        assert old.samefile(saved_path) and old.name not in os.listdir(repo)
+    else:
+        old.write_bytes(b"independent\x00edit")
+        assert not old.samefile(saved_path) and {old.name, saved_path.name} <= set(os.listdir(repo))
+        git(repo, "--literal-pathspecs", "add", "--", old.name)
+    code.write_bytes(b"after\n")
+    index = repo / ".git" / "index"
+    before = index.read_bytes(), index.stat().st_mtime_ns
+    raw = git(repo, "--no-optional-locks", "diff", "--name-status", "--no-renames", "-z", "HEAD", "--")
+    fields = raw.split(b"\0")
+    assert set(zip(fields[::2], fields[1::2])) == {(b"D" if alias else b"M", os.fsencode(old.name)), (b"M", b"code.txt")}
+
+    if mode == "unverifiable":
+        def unreadable(root, recovery_paths, candidate_paths):
+            assert root.samefile(repo) and set(recovery_paths) == {saved_path.name}
+            assert old.name in candidate_paths
+            raise PermissionError("fixture: recovery directory unreadable")
+
+        monkeypatch.setattr(rules, "recovery_overlaps", unreadable)
+    task = ({"workspace_copy": {"received_git_preimages": {}}, "received_file_outputs": {saved_path.name: "return"}}
+            if mode == "native-received-recovery" else {})
+    cap = tmp_path / "capture"
+    artifacts, manifest = write_workspace_patch_artifacts(
+        repo, cap, task=task, legacy_raw_projection=True if mode == "legacy-replay" else None,
+    )
+    patch = cap / "workspace.patch"
+    if mode == "unverifiable":
+        assert manifest["status"] == ARTIFACT_STATUS_FAILED and not patch.exists(), manifest
+        assert manifest["patch_size"] == 0 and manifest["sha256"] == manifest["diffstat"] == ""
+        [error] = manifest["errors"]
+        assert (error["type"], error["paths"]) == ("recovery_path_unverifiable", [saved_path.name])
+        assert not any(row["kind"] == "workspace_patch" for row in artifacts)
+    else:
+        assert manifest["status"] == ARTIFACT_STATUS_READY_WITH_CHANGES, manifest
+        # The legacy verification projection compares old bytes; it is not a fresh apply offer.
+        omit_alias = alias and mode != "legacy-replay"
+        stats = {b"1\t1\tcode.txt"}
+        paths = {code.name}
+        if not omit_alias:
+            stats.add(b"-\t-\t" + os.fsencode(old.name))
+            paths.add(old.name)
+        assert set(git(repo, "apply", "--numstat", "-z", str(patch)).split(b"\0")[:-1]) == stats
+        assert set(rules.declared_capture_paths(manifest)) == paths
+        assert "code.txt" in manifest["diffstat"] and "same" not in manifest["diffstat"]
+        assert ("Same" not in manifest["diffstat"]) is omit_alias
+        assert [row["path"] for row in manifest["tracked_excluded"]] == ([old.name] if omit_alias else [])
+    [entry] = rules.unapplied_file_rows(manifest)
+    assert entry["path"] == saved_path.name and entry in manifest["untracked_excluded"]
+    [saved] = unapplied_file_artifacts(manifest)
+    assert [row["name"] for row in artifacts if row["kind"] == saved["kind"]] == [saved["name"]]
+    assert (cap / saved["name"]).read_bytes() == saved_bytes and file_output_changes(manifest, cap) == []
+    assert (index.read_bytes(), index.stat().st_mtime_ns) == before
+    assert saved_path.read_bytes() == saved_bytes and code.read_bytes() == b"after\n"
+    assert old.read_bytes() == (saved_bytes if alias else b"independent\x00edit")
+
+
 def test_received_ignored_paths_use_original_basis_and_exactly_one_lane(tmp_path):
     from ouroboros.workspace_file_outputs import file_output_changes
 

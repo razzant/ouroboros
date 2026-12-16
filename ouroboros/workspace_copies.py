@@ -119,6 +119,7 @@ def admitted_copy_metadata(write_root: str, data_dir: Any = None) -> dict:
             "source_is_system_repo": row.get("source_is_system_repo", True),
             "baseline_sha": row["base_sha"], "target_head": row.get("target_head", ""),
             "source_index_clean": row.get("source_index_clean", False),
+            **{key: row[key] for key in ("clean_dispatch", "received_git_preimages", "git_file_preimages") if key in row},
             "file_baseline": row.get("file_baseline", {}),
         }
     raise ValueError("provisioned isolated child has no task-owned registry binding")

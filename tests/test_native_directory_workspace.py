@@ -459,9 +459,13 @@ def test_native_directory_parent_cannot_verify_another_folder(tmp_path, monkeypa
 @pytest.mark.parametrize("surface,mixed,drift", [("self_worktree", False, ""), ("self_worktree", True, ""),
                                                  ("external_workspace", False, ""),
                                                  ("self_worktree", False, "worktree"),
-                                                 ("self_worktree", False, "index")])
+                                                 ("self_worktree", False, "index"),
+                                                 ("self_worktree", True, "unmerged"),
+                                                 ("self_worktree", True, "stage_failure")])
 def test_native_git_receives_complete_file_outputs(tmp_path, monkeypatch, surface, mixed, drift):
     from ouroboros import workspace_patch_capture as capture
+    from ouroboros.tools import patch_staging as staging
+
     monkeypatch.setattr(capture, "_PATCH_FILE_REFERENCE_BYTES", 4)
     source, target, drive = (tmp_path / name for name in ("source", "target", "data"))
     source.mkdir()
@@ -500,21 +504,25 @@ def test_native_git_receives_complete_file_outputs(tmp_path, monkeypatch, surfac
                        input=conflict.encode(), check=True, capture_output=True)
         index_before = git(target, "ls-files", "--stage", "-z")
         assert git(target, "ls-files", "--unmerged")
-        run = subprocess.run
+        apply = staging.git_apply
 
-        def no_apply(args, *a, **kw):
-            if args[:2] == ["git", "apply"] and "--3way" in args:
+        def no_apply(root, patch, flags, **options):
+            if "--numstat" not in flags:
                 pytest.fail("an unmerged index must be reported before patch apply")
-            return run(args, *a, **kw)
+            return apply(root, patch, flags, **options)
 
-        monkeypatch.setattr(subprocess, "run", no_apply)
+        monkeypatch.setattr(staging, "git_apply", no_apply)
     elif drift == "stage_failure":
-        run = subprocess.run
-        def fail_stage(args, *a, **kw):
-            if args[:1] == ["git"] and "add" in args[1:3] and not {"--refresh", "-N"} & set(args):  # staging only
+        git_paths = staging._git_paths
+
+        def fail_stage(root, args, paths, prefix=b""):
+            if args[1:3] == ["add", "-u"] and paths == ["large.bin"]:
+                assert git(root, "show", ":text.txt").splitlines() == [b"b"]
+                assert (root / "large.bin").read_bytes() == payload
                 return subprocess.CompletedProcess(args, 1, b"", b"index write failed")
-            return run(args, *a, **kw)
-        monkeypatch.setattr(subprocess, "run", fail_stage)
+            return git_paths(root, args, paths, prefix)
+
+        monkeypatch.setattr(staging, "_git_paths", fail_stage)
     elif drift:
         (target / "large.bin").write_bytes(b"parent change")
         if drift == "index":
@@ -532,7 +540,7 @@ def test_native_git_receives_complete_file_outputs(tmp_path, monkeypatch, surfac
             assert (target / "text.txt").read_text() == "a\n" and not git(target, "diff", "--cached", "--name-only")
             verdict = json.loads((task_artifacts_dir(drive, "parent") / "subagent_patch_verdict_child-git.json").read_text())
             assert (verdict["outcome"], verdict["applied"]) == ("conflict", False)
-            assert "nothing is half-applied" in output
+            assert "nothing is half-applied" in output and "index write failed" in output
         assert (target / "large.bin").read_bytes() == (b"parent change" if drift == "worktree" else b"original\x00data")
         if drift == "index":
             assert git(target, "show", ":large.bin") == b"parent change"

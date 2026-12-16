@@ -169,7 +169,8 @@ def test_an_assume_unchanged_entry_really_stages_and_keeps_its_flag(tmp_path, mo
         custody._CUSTODY.clear()
 
 
-def test_a_staging_failure_reverses_and_restores_only_the_entries_it_changed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("shape", ["lock", "foreign-add", "silent-add", "successful-add-then-foreign-add"])
+def test_a_staging_failure_reverses_and_restores_only_the_entries_it_changed(tmp_path, monkeypatch, shape):
     """A real index failure after the apply (another Git process holds index.lock): the tree is reversed and
     exactly the index entries the attempt staged return, so the target's own staged state survives and the
     retry lane stays open."""
@@ -189,21 +190,59 @@ def test_a_staging_failure_reverses_and_restores_only_the_entries_it_changed(tmp
     real = staging._git_paths
 
     def locked(root, args, paths, prefix=b""):
+        if shape == "silent-add":
+            if args[1:3] == ["add", "-u"]:
+                return subprocess.CompletedProcess(args, 0, b"", b"")
+            return real(root, args, paths, prefix)
+        if shape == "successful-add-then-foreign-add" and args[1:3] == ["add", "-u"]:
+            done = real(root, args, paths, prefix)
+            assert done.returncode == 0, done.stderr
+            file = root / "staged.txt"
+            observed = file.read_bytes()
+            assert _git(root, "show", ":staged.txt").stdout == "staged\nby the run\n"
+            file.write_bytes(b"selected around add\n")
+            _git(root, "add", "--", "staged.txt")
+            file.write_bytes(observed)
+            return done
         if args[1:2] == ["add"] and not {"-u", "-N", "--refresh"} & set(args):  # staged.txt is staged by now
             lock = Path(root) / ".git" / "index.lock"
             lock.write_bytes(b"")
             try:
-                return real(root, args, paths, prefix)
+                refused = real(root, args, paths, prefix)
             finally:
                 lock.unlink()
+            if shape == "foreign-add":  # the other Git wins before the failed command is handed back
+                file = root / "staged.txt"
+                observed = file.read_bytes()
+                file.write_bytes(b"selected around add\n")
+                _git(root, "add", "--", "staged.txt")
+                file.write_bytes(observed)
+                # Windows and nested checkouts can print lengthy diagnostics before the rollback fact.
+                refused.stderr = b"index.lock: " + b"long diagnostic " * 40 + (refused.stderr or b"")
+            return refused
         return real(root, args, paths, prefix)
 
     try:
-        assert _capture_terminal_patch(ctx, entry)["status"] == "ready_with_changes"
+        captured = _capture_terminal_patch(ctx, entry)
+        assert captured["status"] == "ready_with_changes"
         before = state()
         monkeypatch.setattr(staging, "_git_paths", locked)
         out = _integrate_delegated_patch(ctx, entry.run_id, "apply", "")
-        assert "INTEGRATE_APPLIED_UNSTAGED" in out and "reversed" in out and "index.lock" in out, out
+        assert "INTEGRATE_APPLIED_UNSTAGED" in out, out
+        if shape in ("foreign-add", "successful-add-then-foreign-add"):
+            assert "the index changed" in out and "Do NOT apply it again" in out, out
+            if shape == "foreign-add":
+                assert "index.lock" in out, out
+            assert _git(target, "show", ":staged.txt").stdout == "selected around add\n"
+            assert Path(captured["patch_artifact"]).exists() and (target / "newfile.py").exists()
+            from ouroboros.artifacts import task_artifact_dir_path
+            verdict = task_artifact_dir_path(ctx.drive_root, ctx.task_id) / f"subagent_patch_verdict_run_{entry.run_id}.json"
+            assert "the index changed" in verdict.read_text(encoding="utf-8")
+            assert "INTEGRATE_DELEGATED_ALREADY_DISPOSED" in _integrate_delegated_patch(ctx, entry.run_id, "apply", "")
+            assert _git(target, "show", ":staged.txt").stdout == "selected around add\n"
+            return
+        cause = "Git did not stage the result" if shape == "silent-add" else "index.lock"
+        assert "reversed" in out and cause in out, out
         assert state() == before and entry.patch_disposed == ""
         monkeypatch.setattr(staging, "_git_paths", real)
         out = _integrate_delegated_patch(ctx, entry.run_id, "apply", "")
@@ -211,6 +250,45 @@ def test_a_staging_failure_reverses_and_restores_only_the_entries_it_changed(tmp
         assert _git(target, "show", ":staged.txt").stdout == "staged\nby the run\n"
     finally:
         custody._CUSTODY.clear()
+
+
+def test_an_exact_copied_file_compares_the_real_preimage_not_the_filtered_base(tmp_path, monkeypatch):
+    from hashlib import sha256
+    import zipfile
+
+    from ouroboros import work_domain
+    from ouroboros.tools.subagent_integration import _locked_apply
+    from tests.test_delegated_run_isolation import _nanny_ctx, _seed_target
+
+    target = _seed_target(tmp_path)
+    ctx = _nanny_ctx(tmp_path, target, monkeypatch)
+    path, selected, working, delivered = "tracked.txt", b"selection\n", b"selection\r\n", b"child bytes\r\n"
+    (target / ".gitattributes").write_bytes(b"*.txt text eol=lf\n")
+    file = target / path
+    file.write_bytes(selected)
+    _git(target, "add", "--", path)
+    basis = _git(target, "write-tree").stdout.strip()
+    file.write_bytes(working)
+    archive = tmp_path / "result.zip"
+    with zipfile.ZipFile(archive, "w") as stream:
+        stream.writestr(path, delivered)
+
+    def side(data):
+        return {"kind": "file", "size": len(data), "sha256": sha256(data).hexdigest(), "mode": file.stat().st_mode & 0o7777}
+
+    row = {"path": path, "before": side(working), "after": side(delivered), "archive_path": archive, "member": path}
+    real = work_domain.run
+
+    def no_filter(cmd, **opts):
+        assert "--info-only" not in cmd, "neither preparation nor staging needs Git to filter this kept path"
+        return real(cmd, **opts)
+
+    monkeypatch.setattr(work_domain, "run", no_filter)
+    out = _locked_apply(ctx, target, tmp_path / "no-text.patch", [path], basis,
+                        file_changes=[row], file_baseline={path: side(working)})
+    assert out["index_preserved"] == {path: "staged version"}, out
+    assert _git(target, "show", ":tracked.txt").stdout == selected.decode()
+    assert file.read_bytes() == delivered
 
 
 def _typed_apply(ctx, rid):
@@ -238,13 +316,13 @@ def test_direct_plain_git_rejection_is_proved_clean_without_a_second_apply(tmp_p
     def observe(target, path, flags, **options):
         calls.append(flags)
         if transport:
+            # Switch only the returned command's domain classification, not the local preimage reader.
+            monkeypatch.setattr(staging.work_domain, "is_work", lambda _: True)
             return subprocess.CompletedProcess([], 1, "", "transport failed")
         return real(target, path, flags, **options)
 
     with monkeypatch.context() as patch:
         patch.setattr(staging, "git_apply", observe)
-        if transport:
-            patch.setattr(staging.work_domain, "is_work", lambda _: True)
         result = staging.apply_and_stage(target, path, None, ["tracked.txt"], index, [], three_way=False)
     assert calls == [[]] and result["proc"].returncode == 1
     assert bool(result.get("uncertain")) is transport and bool(result["staging_failure"]) is transport
@@ -367,6 +445,7 @@ def test_file_only_failed_apply_reports_only_confirmed_write(tmp_path, monkeypat
     ("native", "stage_raises"), ("delegated", "stage_raises"), ("delegated", "uncertain_stage"),
     ("delegated", "reverse_raises"), ("native", "index_raises"), ("delegated", "git_refused"),
     ("delegated", "uncertain_git_exit"), ("native", "long_errors"), ("delegated", "long_errors"),
+    ("delegated", "kept_index"),
 ])
 def test_integration_discloses_the_actual_rollback_and_keeps_originals_on_failure(tmp_path, monkeypatch, channel, fault):
     """A real mixed apply with a fault at the effect boundary, not just an isolated rollback receipt."""
@@ -414,9 +493,14 @@ def test_integration_discloses_the_actual_rollback_and_keeps_originals_on_failur
         if suffix == "after" and index == 1 and fault == "uncertain_file":
             raise work_domain.WorkDomainUnsettled("confirmation lost after file write")
 
-    def stage_files(*args):
+    def stage_files(*args, **kwargs):
         calls.append("stage")
-        assert stage(*args) == ("", [])
+        assert stage(*args, **kwargs) == ("", [])
+        if fault == "kept_index":
+            assert "tracked.txt" not in args[1]
+            assert _git(target, "show", ":tracked.txt").stdout == "owner commit choice\n"
+            assert (target / "tracked.txt").read_bytes() == b"helper delivery\n"
+            raise OSError("staging failed after a mixed delivery")
         if fault == "uncertain_stage":
             raise work_domain.WorkDomainUnsettled("confirmation lost after staging")
         if fault == "stage_raises":
@@ -427,8 +511,9 @@ def test_integration_discloses_the_actual_rollback_and_keeps_originals_on_failur
         if fault == "git_refused" and kwargs.get("text") and "--reverse" not in flags:
             raise work_domain.WorkDomainRefused("Git refused before start")
         if "--reverse" in flags:
-            calls.append("reverse")
-            if fault in {"reverse_raises", "long_errors"} and "--check" not in flags:
+            check_only = "--check" in flags
+            calls.append("reverse-check" if check_only else "reverse")
+            if fault in {"reverse_raises", "long_errors"} and not check_only:
                 raise OSError("injected reverse exception")
         result = git_apply(target, path, flags, **kwargs)
         if fault == "uncertain_git_exit" and kwargs.get("text"):
@@ -439,12 +524,18 @@ def test_integration_discloses_the_actual_rollback_and_keeps_originals_on_failur
     def fail_index(*args, **kwargs):
         raise OSError("injected index restore exception")
 
+    if fault == "kept_index":
+        (target / "tracked.txt").write_bytes(b"owner commit choice\n")
+        _git(target, "add", "--", "tracked.txt")
+        (target / "tracked.txt").write_bytes(b"pre-apply working version\n")
     before = _git(target, "ls-files", "--stage", "-z").stdout
     try:
         handle = provision_execution_snapshot(target_root=target, task_id=ctx.task_id, snapshot_id="rollback-files")
         custody._CUSTODY.clear()
         execution = Path(handle.path)
         (execution / "extra.txt").write_bytes(b"a normal patch path\n")
+        if fault == "kept_index":
+            (execution / "tracked.txt").write_bytes(b"helper delivery\n")
         entry = _isolated_entry(ctx, target, handle)
         if channel == "delegated":
             # The shared fixture only seeds the process memo; this test checks durable apply state.
@@ -485,13 +576,21 @@ def test_integration_discloses_the_actual_rollback_and_keeps_originals_on_failur
             else:
                 reply = _integrate_delegated_patch(ctx, entry.run_id, "apply", "")
         manifests = list(tmp_path.glob("ouroboros-file-results-*/preimages.json"))
-        if fault in {"refused_first", "refused_file", "stage_raises", "git_refused"}:
+        if fault in {"refused_first", "refused_file", "stage_raises", "git_refused", "kept_index"}:
             expected = {"refused_first": "No file or patch apply was attempted", "refused_file": "the apply was reversed",
-                        "stage_raises": "separate file result(s) rolled back", "git_refused": "INTEGRATE_NOT_STARTED"}
+                        "stage_raises": "separate file result(s) rolled back", "git_refused": "INTEGRATE_NOT_STARTED",
+                        "kept_index": "staging failed after a mixed delivery"}
             assert expected[fault] in reply, reply
             assert not manifests and not (target / "extra.txt").exists()
             assert all((target / name).read_bytes() == original for name, original in originals.items())
             assert _git(target, "ls-files", "--stage", "-z").stdout == before
+            if fault == "kept_index":
+                assert "nothing is" in reply.lower() and "stage" in calls
+                assert (target / "tracked.txt").read_bytes() == b"pre-apply working version\n"
+                assert _git(target, "show", ":tracked.txt").stdout == "owner commit choice\n"
+            if fault in {"refused_file", "stage_raises"}:
+                assert [call for call in calls if call in ("reverse-check", "reverse")] == [
+                    "reverse-check", "reverse-check", "reverse"], calls
             if fault == "refused_first":
                 assert calls == [("after", 0)]
             if fault == "refused_file":
@@ -522,8 +621,11 @@ def test_integration_discloses_the_actual_rollback_and_keeps_originals_on_failur
             for source in (reply, evidence):
                 assert all(text in source for text in (stage_error, rollback_error, predicted[fault], str(manifest)))
         if fault.startswith("uncertain_"):
-            assert calls == ([] if fault == "uncertain_git_exit" else [("after", 0), ("after", 1)]
-                             + (["stage"] if fault == "uncertain_stage" else []))
+            # A verified forward Git write may have a read-only inverse check. Uncertainty must stop
+            # all subsequent rollback writes, including Git reversal and file restoration.
+            assert calls == ([] if fault == "uncertain_git_exit" else
+                             ["reverse-check", ("after", 0), ("after", 1)]
+                             + (["stage"] if fault == "uncertain_stage" else [])), calls
             if channel == "delegated":
                 held = run(drive, entry.run_id)
                 assert held is not None and held.patch_apply_pending and not held.patch_disposed
