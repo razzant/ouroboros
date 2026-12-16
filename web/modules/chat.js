@@ -163,7 +163,7 @@ import {
     readCandidateRemainder,
     renderLiveCardMeta as renderCardMeta,
     ensureLiveActionsEl,
-    dockChildReviewDoor,
+    dockChildParts,
     cardRowEvidenceRef,
     createSubagentCardSummarizer,
     refitCollapsedActivity,
@@ -341,7 +341,7 @@ export function createChatInstance({
     // A pick on a map is the reader's own move: it takes the reading place from the live edge until ↓ follows again.
     const taskMaps = createTaskMaps({ records: liveCardRecords, write: withStableViewport, hydrate: hydrateCardReviews,
         claim: () => { reading.cancel(); reading.stick = false; }, disclose: (r) => { discloseLiveCard(r); hydrateShownDetails(r); },
-        surface: replies.surface, agentModel: r => r.isSubagent ? subagentChildParents.get(r.groupId)?.model : r.agentModel });
+        surface: replies.surface, agentModel: r => r.isSubagent ? subagentChildParents.get(r.groupId)?.model : r.agentModel, feed: messagesDiv });
     // The server's work projection (work_status.js), re-read on facts only.
     let roomWork = null, workState = emptyWorkState();
     const reread = () => void refreshHeaderControlState();
@@ -1137,7 +1137,6 @@ export function createChatInstance({
                         <span class="chat-live-hurry" data-live-hurry role="img" hidden></span>
                         <span class="chat-live-when" data-live-when hidden></span>
                     </div>
-                    <span class="chat-live-title" data-live-title data-i18n-authored></span>
                     <div class="chat-live-doors">
                     <button type="button" class="chat-live-review-summary ui-hit-area" data-live-review-summary aria-expanded="false" hidden>${CHEVRON}</button>
                     <button type="button" class="chat-live-summary-side ui-hit-area" data-live-disclosure aria-expanded="false" aria-controls="${escapeHtmlAttr(timelineId)}">
@@ -1146,6 +1145,7 @@ export function createChatInstance({
                         ${CHEVRON}
                     </button></div>
                 </div>
+                <div class="chat-live-title" data-live-title data-i18n-authored></div>
                 <div class="chat-live-episodes" data-live-episodes hidden></div>
                 <div class="chat-live-activity" data-live-activity></div>
             </div>
@@ -1205,8 +1205,9 @@ export function createChatInstance({
             // The proactively-coined LLM name; becomes the card title when set.
             suggestedName: '',
             reviewOwnerDetailObserved: false,
-            // Its meta line for a writer outside a frame: the member state that moves a child's chip (work_status.js).
+            // For a writer outside a frame: its meta line (a member state moving a child's chip, work_status.js) and write.
             paintMeta: () => { renderLiveCardMeta(record); drawTextBubble.follow(record.groupId); },
+            write: withStableViewport,
         };
         const reviewDisclosure = reviewDisclosureByTask.get(normalizedGroupId) || {
             sectionExpanded: false,
@@ -1356,7 +1357,7 @@ export function createChatInstance({
         record.isSubagent = true;
         record.parentGroupId = parentId;
         record.subagentRole = role || record.subagentRole || '';
-        dockChildReviewDoor(record);
+        dockChildParts(record);
         if (promoted) {
             record.root.classList.add('subagent');
             record.root.dataset.subagent = '1';

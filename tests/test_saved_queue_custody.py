@@ -287,12 +287,15 @@ def test_a_restore_that_raises_while_applying_keeps_the_snapshot_and_fails_a_wai
     (b'{"pending": [{"id": "lost", "task": {"id": "lo', "JSONDecodeError"),
     (json.dumps({"_schema_version": 2, "work_stop_format": 2, "pending": None, "running": None}).encode(),
      "no list of queue rows in pending and running"),
+    (json.dumps({"pending": [{"task": {"id": "revived", "chat_id": 1, "type": "chat"}}],
+                 "running": [{"id": "", "task": {}}]}).encode(), "running row 1 has no task.id"),
     (json.dumps({"_schema_version": 2, "work_stop_format": "2", "$shared": [], "_snapshot_missing": True,
                  "pending": [{"id": "lost", "task": {"id": "lost"}}], "running": []}).encode(),
      "work_stop_format '2'; $shared []; _snapshot_missing True"),
     *[(json.dumps({"_schema_version": 2, "work_stop_format": stamp, "pending": [{"id": "lost", "task": {"id": "lost"}}],
                    "running": []}).encode(), f"work_stop_format {stamp!r}") for stamp in (True, 2.0)],
-], ids=["truncated", "our_stamp_without_lanes", "our_stamp_with_foreign_keys", "stop_format_true", "stop_format_2.0"])
+], ids=["truncated", "our_stamp_without_lanes", "unaddressable_running", "our_stamp_with_foreign_keys",
+        "stop_format_true", "stop_format_2.0"])
 def test_damaged_saved_bytes_are_kept_aside_exactly_before_the_snapshot_is_replaced(tmp_path, monkeypatch, damaged,
                                                                                     cause):
     """Bytes that are no queue document, read twice the same, with no Emergency Stop waiting: an exact copy is kept

@@ -1972,7 +1972,7 @@ def test_git_disposition_write_failure_preserves_effect_and_never_applies_twice(
     with monkeypatch.context() as unavailable:
         unavailable.setattr(custody, "emit", fail)
         if state == "postimage_unreadable":
-            unavailable.setattr("ouroboros.tools.subagent_integration_delegated.staged_postimage", lambda *_: "")
+            unavailable.setattr("ouroboros.tools.patch_staging.staged_postimage", lambda *_: "")
         if state == "verdict_folder_unavailable":  # the optional verdict file's folder cannot be prepared
             unavailable.setattr("ouroboros.tools.patch_verdict.task_artifact_dir_path",
                                 lambda *_a, **_k: (_ for _ in ()).throw(OSError("artifact folder unavailable")))

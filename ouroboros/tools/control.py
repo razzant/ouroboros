@@ -192,9 +192,9 @@ _SCHEDULE_SUBAGENT_DESCRIPTION = (
     "Shared: inherited_attachment_paths=[] skips opening copies; sessions/Continue may carry whole eligible linked rows. "
     "First session start: persistent=owner's verbatim opt-in; whole knowledge_notes even declared. "
     "API: knowledge_read addresses. Reselect; []/omit for none. "
-    "Cyber: bounded review/skill/runtime. Same-round starts run concurrently; either input may pay a full cold prefix write. "
-    "Native: message any task in-tree; name interim reports, recipients and when to stop. "
-    "delegate_start(subagent_id,continue_from) may repeat work."
+    "Cyber: bounded review/skill/runtime. Same-round starts overlap. Either input risks a full cold prefix write. "
+    "Native: message any task in-tree; set interim reports, recipients, when to stop. "
+    "delegate_start(subagent_id=id,continue_from=run,prompt='') may redo work."
 )
 
 
