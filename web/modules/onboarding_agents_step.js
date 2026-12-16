@@ -7,6 +7,7 @@ import { ACCOUNTS_UNSUPPORTED_STATUS, claudexorStatus, accountRows, engineUnansw
 import { LOGIN_CARD_FULL, SIGN_IN_SCOPE_NOTE, createLoginCardController } from './harness_login_cards.js';
 import { BOOTSTRAP_HARNESSES, familyStatus } from './harness_accounts.js';
 import { harnessIdentityMarkup } from './harness_presentation.js';
+import { fmt } from './i18n.js';
 import { bindFamilyPrograms } from './model_program.js';
 import {
     availableSubagentsEditorHost,
@@ -720,20 +721,28 @@ export function createAgentsStep({
             // The rows' own decision (§7), honoured inside the card too — an open name face's submit included.
             signInWithheld: (harness) => {
                 const missing = programs.missing(harness);
+                const family = familyLabel(harness, store.snapshot || {}, { catalogKnown: Boolean(store.catalogKnown) });
                 if (missing && !missing.installable) {
-                    return `${familyLabel(harness, store.snapshot || {}, { catalogKnown: Boolean(store.catalogKnown) })} is not installed where Claudexor runs and cannot be installed here.`;
+                    return fmt('{family} is not installed where Claudexor runs and cannot be installed here.', { family });
                 }
                 // The competing-install fence lives HERE, at the one boundary every sign-in of this
                 // step passes (Connect, Add another, the name form, a retry): while this family's
                 // install is unresolved and its program is not observed installed, a new create would
                 // orphan one of the two jobs.
                 if (programs.competingInstall?.(harness)) {
-                    return `${familyLabel(harness, store.snapshot || {}, { catalogKnown: Boolean(store.catalogKnown) })} is still being installed. Connect once that install finishes.`;
+                    return fmt('{family} is still being installed. Connect once that install finishes.', { family });
                 }
                 return '';
             },
             refuseDisabled: true,
-            onSettled: () => { store.refresh(); void programs.read(); paint(); },
+            // Another sign-in the card found running answers later (#5499): revealed once above the pinned footer
+            // (the page's scroll padding), unless the page has moved meanwhile.
+            reveal: () => {
+                const win = getDoc()?.defaultView;
+                const top = win?.scrollY;
+                return (node) => { if (win && win.scrollY === top) node?.scrollIntoView?.({ block: 'nearest' }); };
+            },
+            onSettled: () => { void programs.read(); paint(); },
         });
     }
 
@@ -1001,12 +1010,10 @@ export function createAgentsStep({
             custody = await dispose();
         }
         if (custody === 'retained') {
-            console.warn('onboarding: the agent engine could not confirm that the sign-in process stopped; '
-                + 'the next Connect will return to that attempt.');
+            console.warn('onboarding: the agent engine could not confirm that the sign-in process stopped.');
         } else if (custody === 'unknown') {
             console.warn('onboarding: sign-in cleanup remained unknown after '
-                + `${LOGIN_RELEASE_RETRIES + 1} attempts; the agent engine still owns that job `
-                + 'and the next Connect will recover its current state.');
+                + `${LOGIN_RELEASE_RETRIES + 1} attempts; a sign-in process may still be running.`);
         }
         detach();
         return custody;

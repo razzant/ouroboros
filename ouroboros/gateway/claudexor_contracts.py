@@ -19,9 +19,10 @@ class ClaudexorStatusReads(TypedDict):
     """Independent status facets: harnesses/catalog, profiles/accounts and quota.
     ok means authoritative (including empty); not_read means never asked, including
     a discovery failure before fan-out, or an answer discarded as older than a confirmed
-    account write or a newer held read; failed means no usable answer to a read.
-    The login-eligibility filter (the catalog's setupLogin, or the manifests when the
-    catalog is not current evidence) fails open and is not a reported facet."""
+    account write, a settled or missing sign-in job or a newer held read; failed
+    means no usable answer to a read. The login-eligibility filter (the catalog's
+    setupLogin, or the manifests when the catalog is not current evidence) fails
+    open and is not a reported facet."""
 
     catalog: ClaudexorReadState
     accounts: ClaudexorReadState

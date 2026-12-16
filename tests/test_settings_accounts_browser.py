@@ -12,6 +12,7 @@ import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests.test_harness_maintenance_browser import _inventory_row
+from tests.test_onboarding_layout_browser import ASKED_FOR, OPEN_JOB, UNCONFIRMED, creates, serve_open_login
 from tests.test_settings_partial_save import APP, _client, document as document, isolated_settings as isolated_settings
 from tests.settings_browser_helpers import open_settings, settings_page, open_entry, go_back, commit_row, press_editor_save, search_settings
 
@@ -171,6 +172,38 @@ def test_a_missing_program_is_found_and_installed_from_its_head(accounts_ui):
     assert logins == [{"harness": "agy", "login_flow": "device_auth"}] and ui["posts"] == []
     no_overflow(page)
     setup_browser.capture(page, "settings-missing-program-signin-390")
+
+
+def test_a_running_sign_in_is_followed_from_its_account_row_on_a_phone(accounts_ui):
+    """#5499 in Settings: Sign in beside another running Codex sign-in shows that one, its steps and Cancel in view; a
+    second press creates nothing. Cancel ends just it, and Connect again signs in the account asked for. Fictitious."""
+    from playwright.sync_api import expect
+    ui, page = accounts_ui, accounts_ui["page"]
+    ui["fixture"]["status"]["profiles"]["profiles"][:] = copy.deepcopy(UNCONFIRMED)
+    ui["fixture"]["status"]["quota"] = []
+    asked = serve_open_login(page)
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.goto(ui["url"] + "/#settings")
+    provider = open_settings(page, "accounts/codex")
+    sign_in = provider.locator('.harness-account-row[data-profile="codex-default"] [data-harness-login]')
+    sign_in.click()
+    card = provider.locator('[data-family-login="codex"] [data-login-card]')
+    expect(card.locator("[data-login-observed]")).to_be_visible()
+    expect(card.locator("h4")).to_contain_text("default store")
+    for control in ("[data-copy-device-code]", "[data-login-cancel]"):
+        expect(card.locator(control)).to_be_in_viewport(ratio=1)
+    setup_browser.capture(page, "settings-open-sign-in-390")
+    sign_in.click()
+    expect(card.locator("[data-login-cancel]")).to_be_in_viewport(ratio=1)
+    assert creates(asked) == [ASKED_FOR], asked
+    card.locator("[data-login-cancel]").click()
+    expect(card.locator("[data-login-retry]")).to_have_text("Connect again")
+    expect(card.locator("[data-login-retry]")).to_be_in_viewport(ratio=1)
+    with page.expect_request(lambda r: r.method == "POST" and urlsplit(r.url).path == "/api/claudexor/login"):
+        card.locator("[data-login-retry]").click()
+    assert creates(asked) == [ASKED_FOR, ASKED_FOR], asked
+    assert [path for method, path, _ in asked if method == "DELETE"] == [f"/api/claudexor/login/{OPEN_JOB['jobId']}"], asked
+    no_overflow(page)
 
 
 def test_openai_compatible_key_form_explains_opencode_go(subscription_ui):
