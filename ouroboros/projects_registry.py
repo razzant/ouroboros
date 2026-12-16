@@ -12,7 +12,7 @@ import uuid
 import pathlib
 import threading
 from contextlib import ExitStack, contextmanager, nullcontext
-from typing import Any, Dict, Iterator, List, Literal, Optional
+from typing import AbstractSet, Any, Dict, Iterator, List, Literal, Optional
 
 from ouroboros.contracts.chat_id_policy import project_chat_id
 from ouroboros.composer_cognition import (_seed_rows as _seed_cognition_rows, ensure_project_cognition, main_cognition,
@@ -61,7 +61,7 @@ def _file_write_lock(target_path: pathlib.Path, *, timeout_sec: float = _REGISTR
 from ouroboros.project_admission import (  # noqa: E402, F401
     ProjectAdmissionError, _strict_admission_snapshot, display_registry_snapshot,
     project_admission_basis, project_admission_guard, project_admission_view,
-    project_scope_admission, task_project_membership, validate_project_admission,
+    project_scope_admission, reserved_rooms, task_project_membership, validate_project_admission,
 )
 
 
@@ -490,6 +490,22 @@ def _read_lineage(drive_root: Any, task_ids: Any, *, strict: bool = False) -> Op
     return facts
 
 
+def _reply_registry_identity(root: Any) -> Optional[tuple]:
+    """Files owning a strict reservation read: the primary and the profile witness that admits it."""
+    from ouroboros.launch_roots import witness_path
+
+    def identity(path):
+        try:
+            return utils.file_identity(path.stat())
+        except FileNotFoundError:
+            return None
+
+    try:
+        return identity(_registry_path(root)), identity(witness_path(root))
+    except OSError:
+        return None  # A stat failure disqualifies a loan, not the strict source read.
+
+
 class RoomResolver:
     """One rule for live/history/cognition: nearest explicit binding on task→parent→…,
     then root; else own admitted registered Project chat (never project_id), else 0
@@ -501,16 +517,51 @@ class RoomResolver:
     display resolver takes its process's last map and keeps none of the answers it gives from it. A strict caller's
     one registry read (``reserved``, rows by id) answers Project membership, not a parse per task."""
 
-    __slots__ = ("root", "_bindings", "_answers", "misses", "_projects", "strict", "current", "reserved")
+    __slots__ = ("root", "_bindings", "_answers", "misses", "_projects", "strict", "current", "reserved",
+                 "_reply_homes")
 
     def __init__(self, drive_root: Any, *, strict: bool = False, reserved: Optional[dict] = None,
                  current: bool = False) -> None:
         self.root, self.strict, self.reserved = drive_root, strict, reserved if strict else None
         self.current = strict or current
         self._bindings = self._answers = None  # read at the first question: a resolver asked nothing reads nothing
+        self._reply_homes = None
         self.misses: set = set()
-        self._projects: Optional[frozenset] = (
+        self._projects: Optional[AbstractSet[int]] = (
             None if self.reserved is None else frozenset(row["chat_id"] for row in self.reserved.values()) - {0})
+
+    @classmethod
+    def read_source_reply(cls, root, visibility, read):
+        """Lend only validated reservations, never another source's resolver or failed reads.
+
+        A create followed by a bind can otherwise pair today's binding with yesterday's registry. Deletion
+        can also change a selected home without changing its binding. Check the loan after the pure read
+        (which may never need bindings). On change, use the original strict path for this source.
+        """
+        if visibility is not None:
+            key = ("source_reply_reservations", str(root))
+            held = visibility.get(key)
+            if held is None and (stamp := _reply_registry_identity(root)) is not None:
+                rows = reserved_rooms(root)
+                held = (stamp, {row["id"]: row for row in rows}, {row["chat_id"]: row for row in rows})
+            if held is not None:
+                rooms = cls(root, strict=True)
+                stamp, rooms.reserved, rooms._reply_homes = held
+                rooms._projects = rooms._reply_homes.keys()
+                reply = read(rooms, rooms._projects)
+                if stamp == _reply_registry_identity(root):
+                    if stamp[0] is not None:  # First-use absence also depends on other stores' history.
+                        visibility[key] = held
+                    return reply
+                visibility.pop(key, None)
+        return read(cls(root, strict=True), reserved_project_chat_ids(root, strict=True))
+
+    def home_reservations(self, chat_id: int) -> Optional[list]:
+        """Candidates for a strict home lookup, or None to read the registry now."""
+        if self._reply_homes is not None:
+            row = self._reply_homes.get(chat_id)
+            return [row] if row is not None else []
+        return None if self.reserved is None else list(self.reserved.values())
 
     @property
     def bindings(self) -> Dict[str, Any]:
@@ -559,6 +610,8 @@ class RoomResolver:
         if self.strict and row:
             project = (get_reserved_project(self.root, row["project_id"], strict=True) if self.reserved is None
                        else self.reserved.get(row["project_id"]))
+            if self._reply_homes is not None and project is not None:
+                project = _routing_row(project)
             registered = store_bindings.room_address(project.get("chat_id") if project else None)
             if not registered:
                 raise ValueError("project_source_unknown")
