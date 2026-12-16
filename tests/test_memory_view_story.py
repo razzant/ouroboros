@@ -546,8 +546,9 @@ def test_a_whole_story_record_reads_its_body_before_quotes_and_fixes():
     page.update(quotes=[None], fixes=[{}])
     snapshot = syn.snapshot(story=[page])
     for read in (mv.render_story, mv.story_chars, holding_room):
-        with pytest.raises(KeyError, match="text"):
-            read(snapshot)
+        with pytest.raises(KeyError) as exc:
+            read(snapshot, mv.FULL_VIEW)
+        assert exc.value.args == ("text",), read.__name__
 
 
 @pytest.mark.parametrize("field,broken,match", [
