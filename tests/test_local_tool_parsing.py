@@ -357,21 +357,39 @@ class TestCurrentQwenToolCalls(unittest.TestCase):
         self.assertEqual(json.loads(parsed["tool_calls"][0]["function"]["arguments"]),
                          {"path": "notes.md", "content": "# Notes\n\nFirst line.\nSecond line.\n"})
 
-    def test_crlf_unicode_spaces_and_a_repeated_key_read_as_before(self):
+    def test_crlf_and_unicode_spaces_keep_their_existing_meaning(self):
         from ouroboros.llm import LLMClient
 
         # Only one LF leaves each side of a value, so a CR stays its text. A Unicode space between parts separates
-        # them, inside a value it is text, inside a name it refuses the reply. A repeated key keeps its last value.
+        # them, inside a value it is text, inside a name it refuses the reply.
         reply = ("<tool_call>\r\n<function=f>\r\n<parameter=a>\r\n1\r\n</parameter>\u3000"
                  "<parameter=b>x</parameter>\u2028<parameter=путь>\nфайл\u00a0📄\n</parameter>\r\n"
-                 "<parameter=b>\ny\n</parameter>\r\n</function>\r\n</tool_call>")
+                 "</function>\r\n</tool_call>")
         parsed = LLMClient._parse_tool_calls_from_content({"content": reply}, {"f"})
         self.assertEqual([(c["function"]["name"], json.loads(c["function"]["arguments"]))
-                          for c in parsed["tool_calls"]], [("f", {"a": "\r\n1\r", "b": "y", "путь": "файл\u00a0📄"})])
+                          for c in parsed["tool_calls"]], [("f", {"a": "\r\n1\r", "b": "x", "путь": "файл\u00a0📄"})])
         for reply in ("<tool_call><function=f\u3000></function></tool_call>",
                       "<tool_call><function=f><parameter=a\u00a0b>1</parameter></function></tool_call>"):
             msg = {"content": reply, "tool_calls": []}
             self.assertIs(LLMClient._parse_tool_calls_from_content(msg), msg, reply)
+
+    def test_repeated_names_leave_the_entire_qwen_reply_as_text(self):
+        from ouroboros.llm import LLMClient
+
+        valid = QWEN38_REPLY.split("\n\n", 1)[1]
+        text_value = '{"tag":"a","tag":"b"}'
+        for body in ("<parameter=path>a</parameter><parameter=path>b</parameter>",
+                     f"<parameter=options>[{text_value}]</parameter>"):
+            block = f"<tool_call><function=read_file>{body}</function></tool_call>"
+            for reply in (block, f"{valid}\n{block}", f"{block}\n{valid}"):
+                with self.subTest(reply=reply):
+                    msg = {"content": reply, "tool_calls": []}
+                    self.assertIs(LLMClient._parse_tool_calls_from_content(
+                        msg, {"get_time", "read_file"}, READ_SCHEMA), msg)
+        # A string parameter is text, not a JSON object to interpret.
+        reply = f"<tool_call><function=read_file><parameter=path>{text_value}</parameter></function></tool_call>"
+        parsed = LLMClient._parse_tool_calls_from_content({"content": reply}, {"read_file"}, READ_SCHEMA)
+        self.assertEqual(json.loads(parsed["tool_calls"][0]["function"]["arguments"]), {"path": text_value})
 
     def test_reasoning_that_only_closes_does_not_hide_a_json_call(self):
         from ouroboros.llm import LLMClient
@@ -2864,6 +2882,11 @@ ONE_RULE = {
     "a-call-whose-arguments-are-no-object": ('<tool_call>{"name": "get_time", "arguments": []}</tool_call>',
         _AS_TEXT),
     "a-call-then-a-nameless-call": (QCALL + '\n<tool_call>{"arguments":{}}</tool_call>', _AS_TEXT),
+    "a-field-outside-arguments": ('<tool_call>{"name":"write_file","path":"a.md"}</tool_call>', _AS_TEXT),
+    "double-brace-field-outside-arguments": ('<tool_call>{{"name":"get_time","zone":"UTC"}}</tool_call>', _AS_TEXT),
+    "a-batch-with-a-field-outside-arguments": (
+        QCALL + '\n<tool_call>{"name":"write_file","arguments":{},"content":"x"}</tool_call>', _AS_TEXT),
+    "a-name-only-call": ('<tool_call>{"name":"get_time"}</tool_call>', (None, None, [("get_time", {})])),
     "a-call-then-a-broken-block": (QCALL + '\n<tool_call>{"name": "get_time"</tool_call>', _AS_TEXT),
     "a-refused-call-in-the-thought": (_NOTE_JSON + "\n" + _MARKER_WORDS + "\n</think>\n" + QCALL,
         (None, _NOTE_JSON + "\n" + _MARKER_WORDS, [_Q])),
@@ -3230,8 +3253,12 @@ LINEAR_TIME = {
         "<tool_call>\n<function=a>\n" * 30_000 + '<tool_call>{"name": "nope", "arguments": {}}</tool_call>', 0),
     "the-fence-opened-again-and-never-closed": ("```py\n" * 60_000 + "</think>\n" + QCALL, 1),
     "the-fence-left-open-before-one-file-of-many-fenced-values": (
-        "```py\nx\n</think>\n<tool_call>\n<function=write_file>\n" + "<parameter=c>\n```\nx\n```\n</parameter>\n" * 15_000
+        "```py\nx\n</think>\n<tool_call>\n<function=write_file>\n"
+        + "".join(f"<parameter=c{i:05d}>\n```\nx\n```\n</parameter>\n" for i in range(15_000))
         + "</function>\n</tool_call>", 1),
+    "the-fence-left-open-before-one-file-of-many-fenced-values-with-repeated-names": (
+        "```py\nx\n</think>\n<tool_call>\n<function=write_file>\n" + "<parameter=c>\n```\nx\n```\n</parameter>\n" * 15_000
+        + "</function>\n</tool_call>", 0),
     "the-fence-left-open-before-many-files-with-fences": (
         "```py\n" + "word " * 50_000 + "\n</think>\n" + (_WRITE_FENCES + "\n") * 8_000, 8_000),
 }
@@ -3257,6 +3284,10 @@ def test_a_qwen_reply_is_read_in_linear_time(case, opened):
     elapsed = time.process_time() - began
     assert len(parsed.get("tool_calls") or []) == calls and (calls or parsed is msg)
     assert elapsed < 2.0
+    if case == "the-fence-left-open-before-one-file-of-many-fenced-values":
+        function = parsed["tool_calls"][0]["function"]
+        assert function["name"] == "write_file"
+        assert json.loads(function["arguments"]) == {f"c{i:05d}": "```\nx\n```" for i in range(15_000)}
 
 
 def test_an_example_call_in_a_fence_the_thought_never_closed_is_read_as_llama_cpp_reads_it(tmp_path, monkeypatch):
@@ -3393,6 +3424,32 @@ def test_the_first_hours_background_start_is_read_in_the_text_loop_and_its_regis
     result = run(message["tool_calls"][0])
     assert result.code == "TOOL_ARG_ERROR" and "unsupported argument(s): allowed_resources, memory_mode" in result.text
     assert "\n## start_task\n" in result.text  # the tool's schema for the corrected call (``with_gateway_schema``)
+
+
+@pytest.mark.parametrize("body, expected", [
+    ("<function=free_storage><parameter=dry_run>true</parameter><parameter=dry_run>false</parameter></function>", []),
+    ('<function=call_tool><parameter=name>free_storage</parameter>'
+     '<parameter=arguments>{"plan_id":"p","items":["direct:a"]}</parameter>'
+     '<parameter=arguments>{}</parameter></function>', []),
+    ('<function=call_tool><parameter=name>free_storage</parameter>'
+     '<parameter=arguments>{"dry_run":true,"dry_run":false}</parameter></function>', []),
+    ('{"name":"free_storage","dry_run":true}', []),
+    ('{"name":"free_storage","arguments":{},"plan_id":"p","items":["direct:a"]}', []),
+    ('{"name":"free_storage","request_id":"r"}', []),
+    ('{"name":"free_storage","arguments":{"dry_run":true},"arguments":{}}', []),
+    ('{"name":"free_storage","arguments":{"dry_run":true,"dry_run":false}}', []),
+    ('{"name":"free_storage","arguments":{"dry_run":true}}', [("free_storage", {"dry_run": True})]),
+    ('{"name":"free_storage","arguments":{"plan_id":"p","items":["direct:a"]}}',
+     [("free_storage", {"plan_id": "p", "items": ["direct:a"]})]),
+    ('{"name":"free_storage"}', [("free_storage", {})]),
+])
+def test_local_text_loop_never_drops_outer_fields_into_a_whole_pool_call(tmp_path, monkeypatch, body, expected):
+    # Inspect the calls, never dispatch them. No arguments would mean freeing the entire ordinary pool.
+    reply = f"<tool_call>{body}</tool_call>"
+    with _text_loop(tmp_path, monkeypatch) as (_registry, resident, _run):
+        message, _ = _local_lane(tmp_path, monkeypatch, [reply])(_ASK_S5, resident)
+    assert _calls(message) == expected
+    assert message["content"] == (None if expected else reply)
 
 
 def test_a_cold_calls_values_take_the_types_its_catalog_schema_declares(tmp_path, monkeypatch):

@@ -37,7 +37,7 @@ from ouroboros.storage_free_view import (  # noqa: F401 -- public re-exports
     StorageFree, StorageFreeCancelRequest, StorageFreeEntry, StorageFreeGroup, StorageFreeItem, StorageFreeItemsResponse,
     StorageFreeKept, StorageFreeManual, StorageFreeMeasureRequest, StorageFreePool, StorageFreeRequest, StorageFreeRun, StorageFreeStop, RUN_EVIDENCE, VIEWS,
     counted_plan, group_view, held_offer, loss, manual_ids, needs_count, ordinary_ids, outcomes, page, pool, rank_plan,
-    request_sentence, run_view, version_of,
+    REQUEST_PAGE_SIZE, plan_request_refusal, request_sentence, run_view, version_of,
 )
 from ouroboros.utils import utc_now_iso
 from ouroboros.work_domain_commands import CommandOwner, own_commands
@@ -85,6 +85,7 @@ _KEPT_REASONS = {
     "restart": ("generation_closed",),
 }
 _RETIRER_STAMPS = ("scratch_retention", "retiring", "retirement", "removal_failed", "removal_failed_identity")  # no change of ownership
+_WHOLE_POOL = object()
 
 
 class _Stopped(BaseException):
@@ -484,19 +485,20 @@ class FreeSpace:
         return {"started": True, "reason": ""}
 
     def start(self, data_root: Any, repo_dir: Any, plan_id: Any, groups: Any, items: Any = None, manual: Any = None,
-              accept_loss: Any = False, version: Any = None) -> Dict[str, Any]:
+              accept_loss: Any = False, version: Any = None, *, request: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Free the previewed objects under PLAN_ID: exact ITEMS of the pool, whole GROUPS, or the exact
         MANUAL discards with ACCEPT_LOSS exactly true, read under VERSION (``_exact_manual``):
         ``{"started": bool, "reason": str}``. Any bad id refuses the whole request before any effect."""
-        if sum(form is not None for form in (items, groups, manual)) > 1:
+        if sum(form is not None for form in (items, groups, manual)) > 1 or (request is not None and items is None):
             return {"started": False, "reason": "selection_conflict"}
         chosen = [str(group) for group in groups] if isinstance(groups, list) else None
         with self._admission() as admitted:
+            if request is not None and self._last_admitted_request == request["request_id"]:
+                return {"started": False, "reason": "duplicate"}
             if not admitted or self._busy_elsewhere():
                 return {"started": False, "reason": "busy"}
             if self._plan is None or self._state != "ready" or str(plan_id or "") != self._plan["id"]:
                 return {"started": False, "reason": "preview_outdated"}
-            known = {group["id"] for group in self._plan["groups"]}
             selected: Optional[set] = None
             if manual is not None:
                 refusal, discards = self._exact_manual(self._plan, manual, accept_loss, version)
@@ -504,16 +506,19 @@ class FreeSpace:
                     return {"started": False, "reason": refusal}
                 return self._launch(len(discards), pathlib.Path(data_root), self._plan, [], None, discards)
             if items is not None:
-                refusal, selected = self._exact(self._plan, items)
+                if request is not None and version is not None and version != version_of(self._plan):
+                    return {"started": False, "reason": "view_changed"}
+                refusal, selected, chosen = self._exact(self._plan, items)
                 if refusal:
                     return {"started": False, "reason": refusal}
-                chosen = [group["id"] for group in self._plan["groups"]
-                          if any(item.ordinary and item.key in selected for item in group["candidates"])]
-            elif not chosen or any(group not in known for group in chosen):
+            elif not chosen or set(chosen) - {group["id"] for group in self._plan["groups"]}:
                 return {"started": False, "reason": "unknown_group" if chosen else "nothing_selected"}
             total = len(selected) if selected is not None else sum(len(group["candidates"])
                                                                    for group in self._plan["groups"] if group["id"] in chosen)
-            return self._launch(total, pathlib.Path(data_root), self._plan, chosen, selected)
+            answer = self._launch(total, pathlib.Path(data_root), self._plan, chosen, selected)
+            if answer["started"] and request is not None:  # the worker cannot publish observations before this lock opens
+                self._request, self._last_admitted_request = request, request["request_id"]
+            return answer
 
     def _launch(self, total: int, *run: Any) -> Dict[str, Any]:
         """Start the run under the admission lock, unless the server stopped or the generation closed while the
@@ -528,17 +533,20 @@ class FreeSpace:
         return {"started": True, "reason": ""}
 
     @staticmethod
-    def _exact(plan: Dict[str, Any], items: Any) -> Tuple[str, set]:
-        """The selection of exact pool ids, or why it is refused; a saved-work group is no ordinary item."""
+    def _exact(plan: Dict[str, Any], items: Any) -> Tuple[str, set, List[str]]:
+        """Exact ordinary pool ids and their groups in plan order, or why selection is refused."""
         if not isinstance(items, list) or any(not isinstance(item, str) for item in items):
-            return "unknown_item", set()
+            return "unknown_item", set(), []
         if not items:
-            return "nothing_selected", set()
+            return "nothing_selected", set(), []
         selected = set(items)
-        found = [(item, lane) for group in plan["groups"] for lane in ("candidates", "excluded") for item in group[lane] if item.key in selected]
-        if len(found) != len(selected) or {item.key for item, _lane in found} != selected:
-            return "unknown_item", set()
-        return ("not_offered", set()) if any(not item.ordinary or lane != "candidates" for item, lane in found) else ("", selected)
+        found = [(item, lane, group["id"]) for group in plan["groups"] for lane in ("candidates", "excluded")
+                 for item in group[lane] if item.key in selected]
+        if len(found) != len(selected) or {item.key for item, _, _ in found} != selected:
+            return "unknown_item", set(), []
+        if any(not item.ordinary or lane != "candidates" for item, lane, _ in found):
+            return "not_offered", set(), []
+        return "", selected, list(dict.fromkeys(group_id for _, _, group_id in found))
 
     @staticmethod
     def _exact_manual(plan: Dict[str, Any], ids: Any, accept_loss: Any, version: Any = None) -> Tuple[str, set]:
@@ -567,9 +575,9 @@ class FreeSpace:
 
     def request(self, data_root: Any, repo_dir: Any, *, actor: str, request_id: str,
                 dry_run: bool = False, notify: Optional[Callable[[str], Any]] = None,
-                refusal_writer: Optional[Callable] = None) -> Dict[str, Any]:
-        """Preview the ordinary pool and, unless dry, run it with the Dashboard's Keep and custody checks.
-        Settle this request's receipt by id; ``notify`` tells Main when an admitted request ends."""
+                refusal_writer: Optional[Callable] = None, exact: Any = _WHOLE_POOL) -> Dict[str, Any]:
+        """List/run the ordinary pool or act on exact ids of the held plan. Both reuse Free's Keep and custody checks.
+        Settle this request by id and notify Main when an admitted request ends."""
         root = pathlib.Path(data_root)
         with self._lock:
             if self._last_admitted_request == request_id:
@@ -579,7 +587,16 @@ class FreeSpace:
             return {"started": False, "reason": "duplicate"}
         request = {"request_id": request_id, "actor": actor, "dry_run": dry_run,
                    "notify": notify, "requested_at": utc_now_iso()}
-        refusal = RECEIPT_UNREADABLE if answered is None else self._begin(root, pathlib.Path(repo_dir), request)
+        if answered is None:
+            refusal = RECEIPT_UNREADABLE
+        elif exact is _WHOLE_POOL:
+            refusal = self._begin(root, pathlib.Path(repo_dir), request)
+        else:
+            refusal = plan_request_refusal(exact) or ("selection_conflict" if dry_run or exact["action"] != "remove" else "")
+            if not refusal:
+                request.update(plan_id=exact["plan_id"], items=exact["items"])
+                refusal = self.start(root, repo_dir, exact["plan_id"], None, items=exact["items"],
+                                     version=exact.get("version"), request=request)["reason"]
         if refusal and refusal != "duplicate":
             writer = refusal_writer or (queue_receipt if refusal == RECEIPT_UNREADABLE else write_receipt)
             writer(root, {"request_id": request_id, "actor": actor, "state": "failed",
@@ -598,7 +615,8 @@ class FreeSpace:
             return
         summary = {"pool": pool(plan), "groups": [group_view(group) for group in plan["groups"]]}
         if request["dry_run"]:
-            self._finish_request(root, {"state": "done", "preview": summary})
+            self._finish_request(root, {"state": "done", "preview": summary,
+                                        "page": page(plan, "pool", None, 0, REQUEST_PAGE_SIZE)})
             return
         items = sorted(ordinary_ids(plan))
         with self._lock:

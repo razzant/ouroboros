@@ -1,12 +1,9 @@
 """The mind's Storage -> Free (``free_storage``, owner Q3 = A): the same Free, the same proofs, a receipt and a Main row.
 
-``FreeSpace.request`` runs one preview with the supervisor's probes and then the ordinary pool through the same
-retirers the owner's press uses: a finished drive goes, a drive whose task is
-live stays with its reason, the owner's Keep holds, a dry run removes nothing. The receipt is the
-``storage_free`` job row (request id, actor, preview, outcome), the run's event names the actor, and ``notify``
-hears one sentence for Main. A request while another preview or run is under way is refused with a receipt
-that says ``busy``; a request id already answered is a duplicate. The tool emits the control event and reads
-the receipt back; the supervisor handler is the one that calls ``request``. Isolated roots only.
+``FreeSpace.request`` uses the Dashboard's retirers for its whole ordinary pool or the exact selection of a held
+plan. Live work and the owner's Keep stay. A dry run removes nothing. Listing and removal have job receipts and
+try to tell Main; passive pages have their own replies. The registry, control transport and supervisor share these
+contracts, including busy, loss of a reply and redelivery. Isolated roots only.
 """
 from __future__ import annotations
 
@@ -273,7 +270,7 @@ def test_the_tools_answer_follows_the_receipt(tmp_path, monkeypatch, receipt, st
     assert answer["receipt"]["state"] == receipt["state"]
     told = not receipt.get("refusal") or "finished_at" in receipt  # a refusal after the preview reaches Main
     assert ("tries to notify the owner in Main" in answer["note"]) == told
-    assert told or "only this refusal receipt" in answer["note"]
+    assert told or "No Main notice was sent." in answer["note"]
     assert ("log a storage_free event" in answer["note"]) == event, "only a run that reached something is an event"
     assert "Recorded as" not in answer["note"] and (not event or "confirms neither" in answer["note"]), \
         "the answer points to the receipt it read, never claims the event or the report from the outcome's counts"
@@ -341,18 +338,44 @@ def _through_supervisor(owner, root, monkeypatch, *, registry=False, task_id="mi
     return call, sent, said, logs
 
 
-def test_the_registry_keeps_the_old_tool_forms_and_refuses_other_arguments(tmp_path, monkeypatch):
+def test_the_registry_keeps_old_free_and_refuses_mixed_or_bad_selections(tmp_path, monkeypatch):
     root = tmp_path / "data"
     _drives(root, [("one", "direct", "completed", OLD), ("two", "direct", "completed", OLD)])
     owner = FreeSpace(live=lambda _task: False, guard=_guard, offered=("work_folders",))
     call, sent, said, _ = _through_supervisor(owner, root, monkeypatch, registry=True)
-    for unknown in ({"items": None}, {"selection": {}}, {"plan": "p"}, {"request": {}}, {"request_id": "p"},
-                    {"dryrun": True}):
+    for unknown in ({"selection": {}}, {"plan": "p"}, {"request": {}}, {"dryrun": True},
+                    {"plan_id": "p", "items": ["direct:one"], "groups": ["work_folders"]}):
         answer = call(**unknown)
         assert isinstance(answer, str) and "TOOL_ARG_ERROR" in answer, (unknown, answer)
-    for value in (None, "true", 0, 1):
+
+    def refused(answer, reason, *fields):
+        assert (answer["ok"], answer["status"], answer["reason"]) == (False, "refused", reason)
+        for field in fields:
+            assert field in answer["note"]
+        assert "fixture-private-value" not in answer["note"] and "direct:one" not in answer["note"]
+
+    for value in (None, "true", "fixture-private-value", 0, 1):
         answer = call(dry_run=value)
-        assert answer == {"ok": False, "status": "refused", "reason": "bad_dry_run"}
+        refused(answer, "bad_dry_run", "dry_run")
+    for args, reason, *fields in (
+        ({"items": ["direct:one"]}, "preview_outdated", "plan_id", "receipt.page.plan"),
+        ({"plan_id": None}, "preview_outdated", "plan_id", "receipt.page.plan"),
+        ({"plan_id": "p", "items": []}, "nothing_selected", "items"),
+        ({"plan_id": "p", "items": None}, "unknown_item", "items"),
+        ({"plan_id": "p", "items": [1, "fixture-private-value"]}, "unknown_item", "items"),
+        ({"plan_id": "p", "cursor": 1}, "view_changed", "cursor", "version"),
+        ({"plan_id": "p", "version": None}, "view_changed", "version"),
+        ({"plan_id": "p", "limit": True}, "bad_view", "limit"),
+        ({"plan_id": "p", "items": ["direct:one"], "cursor": 0}, "selection_conflict", "items", "cursor"),
+        ({"plan_id": "p", "items": ["direct:one"], "dry_run": False}, "selection_conflict", "items", "dry_run"),
+        ({"plan_id": "", "items": [], "dry_run": True}, "selection_conflict", "plan_id", "items", "dry_run"),
+        ({"plan_id": "p", "dry_run": True}, "selection_conflict", "plan_id", "dry_run"),
+        ({"request_id": "r", "plan_id": "p"}, "selection_conflict", "plan_id", "request_id"),
+        ({"request_id": "r", "dry_run": False}, "selection_conflict", "dry_run", "request_id"),
+        ({"request_id": ""}, "bad_request_id", "request_id"),
+        ({"request_id": "fixture-private-value/bad"}, "bad_request_id", "request_id"),
+    ):
+        refused(call(**args), reason, *fields)
     assert sent == said == []
     preview = call(dry_run=True, wait_sec=8)
     _join(owner)
@@ -363,6 +386,350 @@ def test_the_registry_keeps_the_old_tool_forms_and_refuses_other_arguments(tmp_p
     assert whole["status"] == "done" and whole["receipt"]["outcome"]["selected"] == 2
     assert not list((root / "task_drives").iterdir())
     assert [event["dry_run"] for event in sent] == [True, False] and len(said) == 2
+
+
+def test_exact_tool_run_uses_a_later_page_and_rechecks_keep(tmp_path, monkeypatch):
+    """The contribution's positive path through the registry and event consumer, with an unselected neighbor."""
+    from ouroboros.storage_free_view import REQUEST_PAGE_SIZE
+
+    root = tmp_path / "data"
+    tasks = [f"done-{i:02d}" for i in range(REQUEST_PAGE_SIZE + 3)]
+    drives = set(tasks) | {"waiting"}
+    probes = _drives(root, [(task, "direct", "completed", OLD, task == "waiting") for task in sorted(drives)])
+    spawned = _fake_sizer(monkeypatch)
+    owner = FreeSpace(live=lambda task: probes.get(task, False), guard=_guard, offered=("work_folders",))
+    call, sent, said, _ = _through_supervisor(owner, root, monkeypatch, registry=True)
+    preview = call(dry_run=True, wait_sec=8)
+    assert "new preview" not in preview["note"]
+    first = preview["receipt"]["page"]
+    _join(owner)
+    assert first["total"] == len(tasks) and first["next_cursor"] == REQUEST_PAGE_SIZE
+    plan, version = first["plan"], first["version"]
+    original_job = maintenance_jobs.job(root, REQUEST_JOB)
+    last = call(plan_id=plan, cursor=first["next_cursor"], version=version, wait_sec=4)["receipt"]["page"]
+    assert last["next_cursor"] is None and len(said) == 1
+    assert maintenance_jobs.job(root, REQUEST_JOB) == original_job
+    rows = first["items"] + last["items"]
+    assert [row["id"] for row in rows] == [f"direct:{task}" for task in tasks]
+    assert all(row["availability"] == "ordinary" and row["bytes"] is None for row in rows) and not spawned
+    remove, keep, untouched = [row["id"] for row in last["items"]]
+    expected_refusals = (
+        ({"plan_id": plan, "cursor": first["next_cursor"], "version": "obsolete.0"}, "view_changed"),
+        ({"plan_id": plan, "items": [remove], "version": "obsolete.0"}, "view_changed"),
+        ({"plan_id": plan, "items": [remove, "direct:absent"]}, "unknown_item"),
+        ({"plan_id": plan, "items": [remove, "direct:waiting"]}, "not_offered"),
+        ({"plan_id": "obsolete", "items": [remove]}, "preview_outdated"),
+    )
+    for args, reason in expected_refusals:
+        assert call(**args, wait_sec=4)["receipt"]["refusal"] == reason
+        assert {p.name for p in (root / "task_drives").iterdir()} == drives
+    assert owner_keep.set_owner_keep(root, keep.removeprefix("direct:"), keep=True, source={"basis": "test"})["keep"]
+    answer = call(plan_id=plan, items=[remove, keep], version=version, wait_sec=8)
+    _join(owner)
+    receipt = answer["receipt"]
+    assert (answer["status"], receipt["actor"], receipt["plan_id"], receipt["items"]) == ("done", "mind:mind-test", plan, [remove, keep])
+    assert receipt["outcome"]["selected"] == 2 and receipt["outcome"]["kept_items"] == {keep: "owner_keep"}
+    assert "new preview" in answer["note"] and "dry_run=true" in answer["note"]
+    assert call(plan_id=plan, cursor=0, version=version, wait_sec=4)["status"] == "done"
+    assert call(plan_id=plan, items=[keep], version=version, wait_sec=4)["receipt"]["refusal"] == "preview_outdated"
+    retained = {p.name for p in (root / "task_drives").iterdir()}
+    assert retained == drives - {remove.removeprefix("direct:")} and untouched.removeprefix("direct:") in retained
+    assert len(said) == 2 and all(frame["type"] == "free_storage_plan" and "dry_run" not in frame for frame in sent[1:])
+
+
+def _exercise_deferred_exact_free(tmp_path, monkeypatch, change, refusal):
+    """Drive a held selection through the actual deferred queue and dispatcher."""
+    import time
+
+    from ouroboros import maintenance
+    from ouroboros.storage_free_view import rank_plan
+    from ouroboros.tools.control_events import drain_pending_events
+    from ouroboros.tools.control_storage import _free_storage
+    from supervisor import events, log_addressing
+    from supervisor.event_observation import ObservedEventQueue
+
+    names = ("qa-5430-one", "qa-5430-two", "qa-5430-neighbor")
+    one, two, neighbor = names
+    choice = [f"direct:{one}", f"direct:{two}"]
+    root = tmp_path / "data"
+    _drives(root, [(name, "direct", "completed", OLD) for name in names])
+    files = {name: root / "task_drives" / name / "scratch.bin" for name in names}
+    original = {name: f"fixture: {name}".encode() for name in names}
+    for name, path in files.items():
+        path.write_bytes(original[name])
+
+    owner = FreeSpace(live=lambda _task: False, guard=_guard, offered=("work_folders",))
+    monkeypatch.setattr(storage_free, "free", owner)
+    monkeypatch.setattr("ouroboros.config.REPO_DIR", tmp_path)
+    monkeypatch.setattr("ouroboros.server_maintenance.DATA_DIR", root)
+    monkeypatch.setattr("ouroboros.tool_access_paths.canonical_data_root", lambda _ctx: root)
+    monkeypatch.setattr(maintenance.child, "request", lambda **_: None)
+    monkeypatch.setattr(log_addressing, "_TASK_ENDPOINTS", {})
+
+    notes, diagnostics = [], []
+    host = SimpleNamespace(
+        DRIVE_ROOT=root,
+        load_state=lambda: {"owner_chat_id": 1},
+        send_with_budget=lambda *args, **kw: notes.append((args, kw)),
+        append_jsonl=lambda _file, row: diagnostics.append(row),
+    )
+    assert owner.preview(root, tmp_path)
+    _join(owner)
+    view = owner.projection(root)
+    plan, version = view["plan"], view["version"]
+    assert (view["state"], view["pool"]["count"]) == ("ready", 3)
+    assert plan and version
+
+    tid = "qa-5430-sender"
+    ctx = SimpleNamespace(
+        task_id=tid, drive_root=root, budget_drive_root=root,
+        pending_events=[], event_queue=None, is_direct_chat=True,
+        task_metadata={"root_task_id": tid, "delegation_role": "root"},
+    )
+    bus = ObservedEventQueue()
+    endpoint = log_addressing.task_event_queue(bus, {
+        "id": tid, "chat_id": 1, "_is_direct_chat": True,
+        "root_task_id": tid, "delegation_role": "root",
+        "_execution_owner": {"lane": "conversation"},
+    }, initiator="consciousness")
+    queued = json.loads(_free_storage(ctx, plan_id=plan, items=choice, version=version, wait_sec=0))
+    rid = queued["request_id"]
+    assert (queued["status"], queued["transport"], queued["receipt"]) == ("queued", "deferred", {})
+    assert len(ctx.pending_events) == 1 and not bus.drain(1)
+    drain_pending_events(ctx, lambda event: endpoint.put({**event, "worker_id": 5}))
+    ((frame, _, _),) = bus.drain(1)
+    assert not ctx.pending_events and not bus.drain(1)
+    assert (frame["type"], frame["request_id"], frame["task_id"]) == ("free_storage_plan", rid, tid)
+    assert (frame["chat_id"], frame["_is_direct_chat"], frame["root_task_id"]) == (1, True, tid)
+    assert (frame["worker_id"], frame["initiator"], frame["delegation_role"]) == (5, "consciousness", "root")
+    assert "dry_run" not in frame
+    assert frame["request"] == {"action": "remove", "plan_id": plan, "items": choice, "version": version}
+    wire = json.dumps(frame, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+    if change == "preview":
+        assert owner.preview(root, tmp_path)
+        _join(owner)
+        current = owner.projection(root)
+        assert current["plan"] != plan and current["pool"]["count"] == 3
+    elif change == "count":
+        # Only the size I/O is substituted; the actual Count publishes the new revision.
+        monkeypatch.setattr(owner, "_sizes", lambda _root, _repo, items: {
+            id(item): (len(original[item.key.removeprefix("direct:")]), 0) for item in items
+        })
+        assert owner.measure(root, tmp_path, plan) == {"started": True, "reason": ""}
+        _join(owner)
+        current = owner.projection(root)
+        assert current["plan"] == plan and current["version"] != version
+        assert current["revision"] == view["revision"] + 1 and current["pool"]["count"] == 3
+    elif change == "membership":
+        # Inject loss of a single member at the same ID and revision, not disappearance on disk.
+        with owner._lock:
+            held = owner._plan
+            assert {item.key for item in held["pool_order"]} == {*choice, f"direct:{neighbor}"}
+            groups = [{
+                **group,
+                "candidates": [item for item in group["candidates"] if item.key != choice[1]],
+            } for group in held["groups"]]
+            owner._plan = rank_plan({**held, "groups": groups})
+        current = owner.projection(root)
+        assert (current["plan"], current["version"], current["pool"]["count"]) == (plan, version, 2)
+    else:
+        assert change == "keep"
+        assert owner_keep.set_owner_keep(root, two, keep=True, source={"basis": "test"})["keep"] is True
+        current = owner.projection(root)
+        assert (current["plan"], current["version"], current["pool"]["count"]) == (plan, version, 3)
+
+    def lookup():
+        answer = json.loads(_free_storage(ctx, request_id=rid, wait_sec=0))
+        assert answer["transport"] == "readback" and not ctx.pending_events
+        return answer
+
+    assert lookup()["status"] == "receipt_unavailable"
+    assert {name: path.read_bytes() for name, path in files.items()} == original
+    assert not notes and not diagnostics
+    publications = []
+    if change == "preview":
+        from ouroboros import storage_free_receipts
+
+        queue_receipt = storage_free_receipts.queue_receipt
+
+        def record_refusal(data_root, row, **kwargs):
+            publications.append(dict(row))
+            return queue_receipt(data_root, row, **kwargs)
+
+        monkeypatch.setattr(storage_free_receipts, "queue_receipt", record_refusal)
+    prior_thread = owner._thread
+    events.dispatch_event(json.loads(wire), host)
+    _join(owner)
+    _join(owner)  # also see an erroneous listing-to-run handoff rather than racing it
+
+    deadline = time.monotonic() + 6
+    result = lookup()
+    while result["status"] in {"receipt_unavailable", "receipt_unreadable"}:
+        assert time.monotonic() < deadline, result
+        time.sleep(.02)
+        result = lookup()
+
+    receipt = result["receipt"]
+    assert (receipt["request_id"], receipt["actor"]) == (rid, f"mind:{tid}")
+    assert not diagnostics
+    log = root / "logs" / "events.jsonl"
+    effects = [row for row in map(json.loads, log.read_text(encoding="utf-8").splitlines())
+               if row["type"] == "storage_free"] if log.exists() else []
+    if refusal:
+        assert (result["status"], result["ok"], receipt["state"], receipt["refusal"]) == (
+            "refused", False, "failed", refusal,
+        )
+        assert "outcome" not in receipt and not notes and not effects
+        assert owner._thread is prior_thread and owner.projection(root)["run"] is None
+        assert {name: path.read_bytes() for name, path in files.items()} == original
+        if change == "preview":
+            assert current["plan"] != plan
+            events.dispatch_event(json.loads(wire), host)  # same delivered frame, not a new tool call
+            assert lookup() == result
+            assert [(row["request_id"], row["refusal"]) for row in publications] == [(rid, refusal)]
+            assert "items" not in receipt and "plan_id" not in receipt and "page" not in receipt
+
+            scoped = SimpleNamespace(
+                task_id="qa-5430-scoped", drive_root=root, budget_drive_root=root,
+                pending_events=[], event_queue=None, is_direct_chat=False,
+                task_metadata={"parent_task_id": tid, "delegation_role": "subagent"},
+            )
+            denied = _free_storage(scoped, request_id=rid, wait_sec=0)
+            answer = json.loads(denied)
+            assert (answer["ok"], answer["status"], answer["reason"]) == (False, "refused", "access_blocked")
+            assert "Ask in Main" in answer["note"]
+            assert all(name not in denied for name in names) and not scoped.pending_events
+
+            assert owner._thread is prior_thread and owner.projection(root)["run"] is None
+            assert not notes and not diagnostics
+            assert {name: path.read_bytes() for name, path in files.items()} == original
+    else:
+        assert (result["status"], result["ok"], receipt["state"]) == ("done", True, "done")
+        assert (receipt["plan_id"], receipt["items"]) == (plan, choice)
+        outcome = receipt["outcome"]
+        assert outcome["selected"] == 2 and outcome["kept_items"] == {choice[1]: "owner_keep"}
+        assert outcome["removed"] + outcome["deleting"] == 1 and not outcome["failed"]
+        assert not files[one].parent.exists()
+        assert {name: files[name].read_bytes() for name in (two, neighbor)} == {
+            name: original[name] for name in (two, neighbor)
+        }
+        (effect,) = effects
+        report = effect["report"]
+        assert report["actor"] == f"mind:{tid}"
+        assert report["removed_ids"] + report["deleting_ids"] == [choice[0]]
+        assert report["kept_ids"] == {choice[1]: "owner_keep"}
+        ((args, kw),) = notes
+        assert args[0] == 1 and kw["system_type"] == "storage_free_notice"
+    return wire
+
+
+@pytest.mark.parametrize(("change", "refusal"), [
+    pytest.param("preview", "preview_outdated", id="superseded-preview"),
+    pytest.param("count", "view_changed", id="new-revision"),
+    pytest.param("membership", "unknown_item", id="missing-plan-member"),
+    pytest.param("keep", None, id="keep-after-enqueue"),
+])
+def test_deferred_exact_free_rechecks_at_dispatch(tmp_path, monkeypatch, change, refusal):
+    _exercise_deferred_exact_free(tmp_path, monkeypatch, change, refusal)
+
+
+def test_page_address_survives_a_run_settling_before_the_first_poll(tmp_path, monkeypatch):
+    from ouroboros import storage_free_receipts as receipts
+
+    root = tmp_path / "data"
+    _drives(root, [("one", "direct", "completed", OLD), ("two", "direct", "completed", OLD)])
+    monkeypatch.setattr(receipts, "_RETAINED_REPLIES", 1)  # a shared address limit would evict one of these replies
+    owner = FreeSpace(live=lambda _task: False, guard=_guard, offered=("work_folders",))
+    other, _, notices, _ = _through_supervisor(owner, root, monkeypatch, registry=True, task_id="other")
+    plan = other(dry_run=True, wait_sec=8)["receipt"]["page"]["plan"]
+    _join(owner)
+    runs = []
+
+    def before_poll(_event):
+        runs.append(other(plan_id=plan, items=["direct:one"], wait_sec=8))
+        _join(owner)
+
+    call, sent, said, _ = _through_supervisor(owner, root, monkeypatch, registry=True, after_dispatch=before_poll)
+    answer = call(plan_id=plan, limit=1, wait_sec=4)
+    (run,) = runs
+    assert answer["status"] == run["status"] == "done"
+    assert answer["receipt"]["page"]["items"][0]["id"] == "direct:one"
+    assert call(request_id=answer["request_id"])["receipt"] == answer["receipt"]
+    assert other(request_id=run["request_id"])["receipt"] == run["receipt"]
+    assert maintenance_jobs.job(root, REQUEST_JOB)["request_id"] == run["request_id"]
+    assert len(sent) == 1 and not said and len(notices) == 2
+
+
+def test_pending_page_reports_no_read_and_request_id_sends_nothing(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    _drives(root, [("safe", "direct", "completed", OLD)])
+    call, sent, said, _ = _through_supervisor(FreeSpace(), root, monkeypatch, registry=True)
+    # Simulate a late reply without pretending that an unread page succeeded.
+    from supervisor import events
+
+    monkeypatch.setattr(events, "dispatch_event", lambda *_: None)
+    page = call(plan_id="held", wait_sec=0)
+    assert (page["status"], page["ok"]) == ("requested", False)
+    assert "same passive page" in page["note"]
+    reread = call(request_id=page["request_id"], wait_sec=0)
+    assert (reread["status"], reread["ok"], reread["receipt"]) == ("receipt_unavailable", False, {})
+    assert len(sent) == 1 and not said and (root / "task_drives" / "safe").is_dir()
+
+
+@pytest.mark.parametrize("deferred", [False, True], ids=["live", "deferred"])
+def test_lost_exact_ack_and_duplicate_delivery_do_not_repeat_free(tmp_path, monkeypatch, deferred):
+    from ouroboros.tools.control_events import drain_pending_events
+    from ouroboros.tools.control_storage import _free_storage
+    from supervisor import events
+
+    root = tmp_path / "data"
+    _drives(root, [(name, "direct", "completed", OLD) for name in ("one", "two")])
+    owner = FreeSpace(live=lambda _task: False, guard=_guard, offered=("work_folders",))
+    call, _, _, _ = _through_supervisor(owner, root, monkeypatch, registry=True)
+    plan = call(dry_run=True, wait_sec=8)["receipt"]["page"]["plan"]
+    _join(owner)
+    admitted, release = threading.Event(), threading.Event()
+    actual = owner._free_drives
+
+    def hold(*args):
+        admitted.set()
+        assert release.wait(10)
+        return actual(*args)
+
+    monkeypatch.setattr(owner, "_free_drives", hold)
+    notices, frames = [], []
+    host = SimpleNamespace(DRIVE_ROOT=root, load_state=lambda: {"owner_chat_id": 1},
+                           send_with_budget=lambda *args, **_: notices.append(args), append_jsonl=lambda *_: None)
+
+    def put(frame):
+        frames.append(frame)
+        events.dispatch_event(frame, host)
+        raise OSError("put acknowledgement lost")
+
+    ctx = SimpleNamespace(task_id="lost", drive_root=root, budget_drive_root=root, pending_events=[], is_direct_chat=True,
+                          event_queue=None if deferred else SimpleNamespace(put_nowait=put))
+    try:
+        answer = json.loads(_free_storage(ctx, plan_id=plan, items=["direct:one"], wait_sec=0))
+        assert answer["status"] == ("queued" if deferred else "unconfirmed")
+        if deferred:
+            with pytest.raises(OSError, match="acknowledgement lost"):
+                drain_pending_events(ctx, put)
+            drain_pending_events(ctx, put)
+        assert not ctx.pending_events and admitted.wait(5)
+        unknown = call(request_id=answer["request_id"], wait_sec=0)
+        assert unknown["status"] == "receipt_unavailable" and "Do not repeat" in unknown["note"]
+        assert len(frames) == 1 and frames[0]["type"] == "free_storage_plan"
+        events.dispatch_event(dict(frames[0]), host)  # redelivery before the first reply
+        assert call(request_id=answer["request_id"], wait_sec=0)["status"] == "receipt_unavailable"
+    finally:
+        release.set()
+        _join(owner)
+    result = call(request_id=answer["request_id"], wait_sec=0)
+    assert (result["status"], result["receipt"]["items"]) == ("done", ["direct:one"])
+    events.dispatch_event(dict(frames[0]), host)  # a settled reply must survive this duplicate as well
+    assert call(request_id=answer["request_id"], wait_sec=0) == result and len(notices) == 1
+    assert not (root / "task_drives" / "one").exists() and (root / "task_drives" / "two").is_dir()
 
 
 def test_unknown_whole_pool_send_never_requeues(tmp_path, monkeypatch):
@@ -493,7 +860,8 @@ def test_busy_receipt_read_waits_briefly_under_persist(tmp_path, monkeypatch):
     assert (root / "task_drives" / "one").is_dir() and owner._thread is None
 
 
-def test_tool_reads_its_own_refusal_after_the_persist_writer_releases(tmp_path, monkeypatch):
+@pytest.mark.parametrize("exact", [False, True], ids=["whole-pool", "exact"])
+def test_tool_reads_its_own_refusal_after_the_persist_writer_releases(tmp_path, monkeypatch, exact):
     from contextlib import closing
 
     from ouroboros import storage_free_receipts as receipts, store
@@ -510,6 +878,12 @@ def test_tool_reads_its_own_refusal_after_the_persist_writer_releases(tmp_path, 
     previous_job = maintenance_jobs.job(root, REQUEST_JOB)
     assert previous_job["request_id"] == "previous"
     owner = FreeSpace(live=lambda _task: False, guard=_guard, offered=("work_folders",))
+    args = {}
+    if exact:
+        assert owner.preview(root, tmp_path)
+        _join(owner)
+        args = {"plan_id": owner.projection(root)["plan"], "items": ["direct:one"]}
+    prior_thread = owner._thread
     dispatch = events.dispatch_event
     dispatched = []
 
@@ -518,7 +892,10 @@ def test_tool_reads_its_own_refusal_after_the_persist_writer_releases(tmp_path, 
 
     def dispatch_under_writer(event, host):
         # Called by the fixture's put_nowait, after the registry's own admission.
-        assert event["type"] == "free_storage" and event["dry_run"] is False
+        if exact:
+            assert event["type"] == "free_storage_plan" and event["request"] == {"action": "remove", **args}
+        else:
+            assert event["type"] == "free_storage" and event["dry_run"] is False
         assert receipts.read_receipt(root, event["request_id"]) is None
         with closing(store.connect(store.store_path(root), store.TIER_ENFORCED,
                                    journal_mode="PERSIST")) as hold:
@@ -538,7 +915,7 @@ def test_tool_reads_its_own_refusal_after_the_persist_writer_releases(tmp_path, 
     monkeypatch.setattr(owner, "start", not_admitted)
     monkeypatch.setattr(events, "dispatch_event", dispatch_under_writer)
     call, sent, said, logs = _through_supervisor(owner, root, monkeypatch, registry=True)
-    answer = call(wait_sec=6)
+    answer = call(**args, wait_sec=6)
     (event,) = sent
     ((delivered, host),) = dispatched
     assert delivered == event
@@ -556,7 +933,7 @@ def test_tool_reads_its_own_refusal_after_the_persist_writer_releases(tmp_path, 
     assert receipts.read_receipt(root, event["request_id"]) == receipt
     assert receipts.read_receipt(root, "previous") == previous
     assert maintenance_jobs.job(root, REQUEST_JOB) == previous_job
-    assert not said and not logs and owner._thread is None
+    assert not said and not logs and owner._thread is prior_thread
     assert scratch.read_bytes() == original_bytes
 
 
@@ -662,6 +1039,13 @@ def test_scoped_free_uses_the_registry_grant_and_returns_counts(tmp_path, monkey
         _join(owner)
         assert preview["ok"] and preview["receipt"]["preview"]["pool"]["count"] == 1
         assert "another-root" not in json.dumps(preview) and "groups" not in preview["receipt"]["preview"]
+        assert "page" not in preview["receipt"]
+        for args in ({"plan_id": "held"}, {"plan_id": "held", "items": ["direct:another-root"]},
+                     {"request_id": preview["request_id"]}):
+            answer = call(**args, wait_sec=0)
+            assert (answer["ok"], answer["status"], answer["reason"]) == (False, "refused", "access_blocked")
+            assert "Ask in Main" in answer["note"] and "another-root" not in json.dumps(answer)
+        assert len(sent) == len(said) == 1
         assert (root / "task_drives" / "another-root").is_dir()
         run = call(wait_sec=8)
         _join(owner)
@@ -672,6 +1056,26 @@ def test_scoped_free_uses_the_registry_grant_and_returns_counts(tmp_path, monkey
         refusal = call(dry_run=True, wait_sec=0)
         assert (refusal["reason"] == "access_blocked" if isinstance(refusal, dict) else "free_storage" in refusal)
         assert not sent and not said and (root / "task_drives" / "another-root").is_dir()
+
+
+@pytest.mark.parametrize("event_type", [" free_storage ", "free_storage_plan "], ids=["legacy-padding", "plan-padding"])
+def test_free_dispatch_refuses_noncanonical_type(tmp_path, monkeypatch, event_type):
+    from ouroboros.storage_free_receipts import INVALID_REQUEST
+    from supervisor import events
+
+    calls, receipts, diagnostics = [], [], []
+    monkeypatch.setattr(storage_free, "free", SimpleNamespace(
+        request=lambda *args, **kwargs: calls.append("request"),
+        items=lambda *args, **kwargs: calls.append("items"),
+    ))
+    monkeypatch.setattr("ouroboros.storage_free_receipts.queue_receipt",
+                        lambda root, row, **kwargs: receipts.append((root, row, kwargs)))
+    host = SimpleNamespace(DRIVE_ROOT=tmp_path, append_jsonl=lambda _path, row: diagnostics.append(row))
+    events.dispatch_event({"type": event_type, "task_id": "fixture", "request_id": "fixture-1",
+                           "dry_run": False}, host)
+    assert not calls and not diagnostics
+    assert receipts == [(tmp_path, {"request_id": "fixture-1", "actor": "mind:fixture",
+                                   "state": "failed", "refusal": INVALID_REQUEST}, {"page_only": False})]
 
 
 @pytest.mark.parametrize("lane", ["main", "deferred", "worker"])
@@ -686,7 +1090,7 @@ def test_old_free_consumer_accepts_transport_stamps_and_rejects_mixed_frames(tmp
     from supervisor.log_addressing import TASK_LINEAGE_FIELDS, task_event_queue
 
     root = tmp_path / "data"
-    _drives(root, [("one", "direct", "completed", OLD)])
+    _drives(root, [(name, "direct", "completed", OLD) for name in ("one", "two")])
     owner = FreeSpace(live=lambda _task: False, guard=_guard, offered=("work_folders",))
     monkeypatch.setattr(storage_free, "free", owner)
     monkeypatch.setattr("ouroboros.server_maintenance.DATA_DIR", root)
@@ -701,7 +1105,8 @@ def test_old_free_consumer_accepts_transport_stamps_and_rejects_mixed_frames(tmp
             **dict.fromkeys(TASK_LINEAGE_FIELDS, "fixture")}
     endpoint = task_event_queue(bus, task, initiator="consciousness" if lane == "deferred" else "")
     ctx = SimpleNamespace(task_id=task["id"], drive_root=root, budget_drive_root=root, pending_events=[],
-                          event_queue=endpoint if lane == "main" else None, is_direct_chat=direct)
+                          event_queue=endpoint if lane == "main" else None, is_direct_chat=direct,
+                          task_metadata={"root_task_id": task["id"], "delegation_role": "root"})
 
     def emit(**args):
         answer = json.loads(_free_storage(ctx, wait_sec=0, **args))
@@ -711,7 +1116,11 @@ def test_old_free_consumer_accepts_transport_stamps_and_rejects_mixed_frames(tmp
         elif lane == "worker":
             drain_pending_events(ctx, lambda row: endpoint.put({**row, "worker_id": 6}))
         ((frame, _, _),) = bus.drain(1)
-        assert type(frame["dry_run"]) is bool and frame["request_id"] == answer["request_id"]
+        assert frame["request_id"] == answer["request_id"]
+        if "plan_id" not in args:
+            assert type(frame["dry_run"]) is bool
+        else:
+            assert frame["type"] == "free_storage_plan" and "dry_run" not in frame
         if direct:
             assert frame["chat_id"] == 1 and frame["_is_direct_chat"] is True
             assert all(frame[key] == task[key] for key in TASK_LINEAGE_FIELDS)
@@ -734,7 +1143,7 @@ def test_old_free_consumer_accepts_transport_stamps_and_rejects_mixed_frames(tmp
     preview = emit(dry_run=True)
     events.dispatch_event(preview, host)
     _join(owner)
-    assert receipt(preview["request_id"])["preview"]["pool"]["count"] == 1
+    assert receipt(preview["request_id"])["preview"]["pool"]["count"] == 2
     last_job = maintenance_jobs.job(root, REQUEST_JOB)
     for extra in ({"selection": None}, {"plan": "held"}, {"request": {}}, {"items": []}, {"plan_id": None},
                   {"itzms": ["direct:one"]}, {"dry_run": None}, {"dry_run": 0}, {}):
@@ -746,15 +1155,33 @@ def test_old_free_consumer_accepts_transport_stamps_and_rejects_mixed_frames(tmp
         assert (outcome["state"], outcome["refusal"]) == ("failed", "invalid_request")
         assert (root / "task_drives" / "one").is_dir() and owner.projection(root)["state"] == "ready"
     assert maintenance_jobs.job(root, REQUEST_JOB) == last_job and len(said) == 1 and not logs
-    late_plan = {**emit(), "type": "free_storage_plan", "request": {"plan_id": "old", "items": ["direct:one"]}}
-    events.dispatch_event(late_plan, host)
+    plan = owner.projection(root)["plan"]
+    page = emit(plan_id=plan)
+    events.dispatch_event(page, host)
+    assert receipt(page["request_id"])["page"]["items"][0]["id"] == "direct:one"
+    assert maintenance_jobs.job(root, REQUEST_JOB) == last_job and len(said) == 1
+    late_plan = emit(plan_id=plan, items=["direct:one"])
+    assert late_plan["request"] == {"action": "remove", "plan_id": plan, "items": ["direct:one"]}
+    with monkeypatch.context() as old:
+        old.delitem(events.EVENT_HANDLERS, "free_storage_plan")  # the old receiver's missing dispatch key
+        events.dispatch_event(late_plan, host)
     assert [(row["type"], row["event_type"]) for row in logs] == [("unknown_worker_event", "free_storage_plan")]
     assert read_receipt(root, late_plan["request_id"]) is None and (root / "task_drives" / "one").is_dir()
+    mixed = {**emit(plan_id=plan, items=["direct:one"]), "dry_run": False}
+    events.dispatch_event(mixed, host)
+    assert receipt(mixed["request_id"])["refusal"] == "invalid_request"
+    assert maintenance_jobs.job(root, REQUEST_JOB) == last_job and (root / "task_drives" / "one").is_dir()
+    exact = emit(plan_id=plan, items=["direct:one"])
+    events.dispatch_event(exact, host)
+    _join(owner)
+    assert receipt(exact["request_id"])["items"] == ["direct:one"]
+    assert not (root / "task_drives" / "one").exists() and (root / "task_drives" / "two").is_dir()
     whole = emit()
     assert whole["dry_run"] is False
     events.dispatch_event(whole, host)
     _join(owner)
     _join(owner)
     run = receipt(whole["request_id"])
-    assert run["state"] == "done" and run["outcome"]["selected"] == 1 and len(said) == 2
+    assert run["state"] == "done" and run["outcome"]["selected"] == 1 and len(said) == 3
+    assert not (root / "task_drives" / "two").exists()
     assert not (root / "task_drives" / "one").exists()

@@ -8,7 +8,7 @@ Each tick publishes liveness, rotates logs, checks workers, drains one bounded b
 
 `supervisor/event_observation.py` indexes pending idle inputs, owed sends and activity seqs, and tracks outstanding deliveries (`put_unless_outstanding`); `event_taxonomy.py` names the idle-input reducers. Recovery checks overlap at put. Delegated frames follow direct turn bindings; one busy-binding retry per pass, off Q before send; only a proven no-send withdraws seqs. Heartbeats, telemetry and host narration cannot suppress attention indefinitely; dequeue certifies no failed handler's effects.
 
-`events.py` routes intents (`peer_link_wake`: §12). Free requires an explicit Boolean. `storage_free_receipts` buffers replies off-tick; silence bars retry.
+`events.py` routes intents (`peer_link_wake`: §12). Free's old wire needs a Boolean; old hosts drop `free_storage_plan`. `storage_free_receipts` writes off-tick; silence bars retry.
 
 `display_projections.py` writes off-loop: budget, root figures (`usage_projection` owns them; both retry), stalls and owner stamps (PERSISTENCE). Ledger `(compaction_epoch, seq)` orders budget renders; `integrity_degraded` freezes display until repair. Neither persisted money nor the OpenRouter comparison governs admission (§10.28).
 

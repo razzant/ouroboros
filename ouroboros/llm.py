@@ -166,8 +166,12 @@ def _xml_tool_argument(value: str, schema: Any) -> Any:
         return value
     if "boolean" in kinds and value.strip() in ("True", "False"):
         return value.strip() == "True"
+    from ouroboros.tool_capabilities import DuplicateToolArgument, load_unique_tool_json
+
     try:
-        parsed = json.loads(value)
+        parsed = load_unique_tool_json(value)
+    except DuplicateToolArgument:
+        raise
     except ValueError:
         return value
     if not kinds and not isinstance(parsed, (dict, list)):
@@ -180,16 +184,21 @@ def _parse_tool_call_block(body: str, tool_schemas: Optional[Dict[str, Any]],
     """``(name, arguments)`` of one ``<tool_call>`` body: a JSON object (Qwen3 and earlier) or a
     ``<function=NAME><parameter=KEY>VALUE</parameter>…</function>`` block (Qwen3.5 and later), whose values a tool's
     parameters schema types: the request's own (``tool_schemas``), else ``schema_lookup``'s for a tool outside it."""
+    from ouroboros.tool_capabilities import load_unique_tool_json, unique_tool_fields
+
     if body.startswith("{"):
         try:
-            obj = json.loads(body)
+            obj = load_unique_tool_json(body)
         except json.JSONDecodeError:
             if body.startswith("{{") and body.endswith("}}"):
-                obj = json.loads(body[1:-1])
+                obj = load_unique_tool_json(body[1:-1])
             else:
                 raise
         if not isinstance(obj, dict):
             raise ValueError("tool_call payload must be an object")
+        # A misplaced argument is not a request to use the tool's defaults.
+        if obj.keys() - {"name", "arguments"}:
+            raise ValueError("JSON tool_call accepts just name and arguments")
         return str(obj.get("name", "")).strip(), obj.get("arguments", {})
     if not body.startswith("<function=") or not body.endswith("</function>"):
         raise ValueError("tool_call is neither a JSON object nor a <function=...> block")
@@ -226,7 +235,8 @@ def _parse_tool_call_block(body: str, tool_schemas: Optional[Dict[str, Any]],
         schema = schema_lookup(name)
     properties = schema.get("properties") if isinstance(schema, dict) else None
     properties = properties if isinstance(properties, dict) else {}
-    return name, {key: _xml_tool_argument(value, properties.get(key)) for key, value in params}
+    return name, {key: _xml_tool_argument(value, properties.get(key))
+                  for key, value in unique_tool_fields(params).items()}
 
 
 def _one_shot_result(result: Tuple[Dict[str, Any], Dict[str, Any]],
