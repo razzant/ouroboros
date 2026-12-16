@@ -30,7 +30,7 @@ def posts(server):
 
 
 class Owner:
-    """Drive the existing picker via the editor seam and read what the terminal says."""
+    """Read the offered menu even when the empty prefix declines the prompt."""
 
     def __init__(self, session, prefix, confirm=lambda: "y"):
         self.lines = []
@@ -44,10 +44,13 @@ class Owner:
     def refresh(self):
         pass
 
-    async def ask(self, prompt):
+    async def ask(self, prompt, *, context=()):
+        self.lines.extend(text for text, _ in context)
         self.say(prompt)
         if prompt.endswith("[y/N] "):
             return self.confirm()
+        if not self.prefix:
+            return None
         return next(line.split(".", 1)[0].strip() for line in self.lines if f". {self.prefix}:" in line)
 
     @property
@@ -301,11 +304,11 @@ def test_actions_explains_addressed_model_sign_in_without_another_write():
             async with Client(server.url) as client:
                 s = session_for(client)
                 owner = Owner(s, "")
-                owner.ask = lambda _prompt: asyncio.sleep(0)
                 await s.actions("")
                 return owner.text
 
         text = asyncio.run(run())
+        assert "Switch rooms" in text  # the offered menu was read, not skipped
         assert "Review draft" in text and "helper" in text and "Example model" in text
         assert "Sign in again" in text and "example" in text and "profile-7" in text
         assert "missing-details" in text and "Other room task" not in text and f"{server.url}/" in text
@@ -336,11 +339,11 @@ def test_room_action_finds_the_nested_subagents_app_door_without_the_roots_contr
                 s = session_for(client)
                 s.view = RoomView(Room(53, "nearer-room", "Nearer room"))
                 owner = Owner(s, "")
-                owner.ask = lambda _prompt: asyncio.sleep(0)
                 await s.actions("")
                 return owner.text
 
         text = asyncio.run(run())
+        assert "Switch rooms" in text and "Leave the terminal" in text  # the offered menu was read, not skipped
         if matching_offer:
             assert "Resume Validate sources (subagent atlas-helper)" in text
             assert f"open Main at {server.url}/" in text and "for Nearer room under work waiting for you" in text
@@ -364,8 +367,8 @@ def test_actions_names_off_page_unknown_answer_and_the_existing_app_door(chat):
     s.gateway.call = AsyncMock(return_value={"works": [], "current_questions": [pointer], "current_questions_complete": True,
                                            "rooms": {"53": {"turn": [turn]}}})
     owner = Owner(s, "")
-    owner.ask = AsyncMock(return_value=None)
     asyncio.run(s.actions(""))
+    assert "Switch rooms" in owner.text  # the offered menu was read, not skipped
     if chat == 54:
         assert question not in owner.text and "Remove from pending" not in owner.text
     else:

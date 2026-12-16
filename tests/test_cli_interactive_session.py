@@ -16,14 +16,15 @@ def _posts(gateway):
 
 @pytest.fixture
 def transcript(monkeypatch):
+    """Capture both ordinary messages and the choice rows painted beside a prompt."""
     lines = []
-    say = Terminal.say
+    line = Terminal._line
 
-    def capture(term, text, tone=""):
+    def capture(term, text, tone):
         lines.append(text)
-        say(term, text, tone)
+        return line(term, text, tone)
 
-    monkeypatch.setattr(Terminal, "say", capture)
+    monkeypatch.setattr(Terminal, "_line", capture)
     return lines
 
 
@@ -92,6 +93,7 @@ def test_terminal_rechecks_and_applies_only_server_offered_control(transcript):
                 await shown("still stopping", after=stale)
 
         asyncio.run(run())
+    assert any(". Stop: Writing" in line for line in transcript)  # the menu row itself reached the transcript
     assert not any("Hidden elsewhere" in line for line in transcript)
     [(path, body)] = _posts(gateway)
     assert path == "/api/tasks/worker/cancel" and body["cascade"] is False and body["stop_action_id"]

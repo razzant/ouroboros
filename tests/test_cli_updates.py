@@ -15,7 +15,6 @@ from ouroboros.cli_rooms import Room
 from tests._terminal_gateway import Gateway as LoopbackGateway
 from tests._terminal_gateway import Pty
 
-
 PROFILE = "test-profile"
 PROJECT = Room(53, "notes", "Notes", "/selected", 7)
 FILE = {"filename": "retained.txt", "display_name": "notes.txt", "mime": "text/plain"}
@@ -48,7 +47,8 @@ class Editor:
     def has_draft(self):
         return bool(self.draft)
 
-    async def ask(self, _prompt):
+    async def ask(self, _prompt, *, context=()):
+        self.lines.extend(text for text, _ in context)
         return self.choice
 
 

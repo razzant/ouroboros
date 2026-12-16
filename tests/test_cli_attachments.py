@@ -10,7 +10,8 @@ import httpx
 import pytest
 from websockets.protocol import State
 
-from ouroboros import cli_interactive as cli, cli_interactive_wire as wire
+from ouroboros import cli_interactive as cli
+from ouroboros import cli_interactive_wire as wire
 from ouroboros.cli_interactive_view import Terminal
 from ouroboros.cli_rooms import Room
 
@@ -38,7 +39,8 @@ class Editor:
 
     show_help = Terminal.show_help
 
-    async def ask(self, _):
+    async def ask(self, _, *, context=()):
+        self.lines.extend(text for text, _ in context)
         return "1"
 
 
