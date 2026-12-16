@@ -219,6 +219,8 @@ test('a transaction that passed its check, or stopped for recovery, is not taken
     await app.answer(asks.page, passed);
     await app.answer(asks.row, pending);
     seen.askedLaterReadEarlier = app.row();
+    // The late pending reply keeps the passed transaction without adding absent boot keys.
+    assert.deepEqual(app.headerRead().status, passed);
     asks = await app.cue();
     await app.answer(asks.row, blocked);
     await app.answer(asks.page, pending);

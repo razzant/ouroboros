@@ -311,10 +311,10 @@ def test_a_direct_root_the_roster_does_not_name_is_never_fabricated(qenv, monkey
     assert effective["reason_code"] == "orphaned_running_after_worker_restart"
 
 
-def test_queue_init_hands_the_direct_root_roster_over_and_clears_it(qenv):
-    """A stale process's turns never outlive it: the fragment is read at queue
-    init — the one place that clears it — and the ids reach restore from there,
-    so the file on disk is empty however the boot continues."""
+def test_queue_init_hands_the_direct_root_roster_over_and_a_decided_restore_clears_it(qenv):
+    """A stale process's turns never outlive a decided start: the fragment is read at queue
+    init and the ids reach restore from there; the restore removes the file once it has
+    decided the saved queue, so a stop before that leaves it for the next start (#5136)."""
     _direct_roots_fragment(qenv.drive, [
         {"task_id": "handed-over", "chat_id": 1},
         {"task_id": "", "chat_id": 1},
@@ -322,9 +322,12 @@ def test_queue_init_hands_the_direct_root_roster_over_and_clears_it(qenv):
 
     qenv.q.init(qenv.drive)
 
+    fragment = qenv.drive / "state" / "direct_roots.json"
     assert qenv.q.PRIOR_DIRECT_ROOTS["task_ids"] == ["handed-over"]
     assert qenv.q.PRIOR_DIRECT_ROOTS["incomplete"] is False
-    assert not (qenv.drive / "state" / "direct_roots.json").exists(), "taken over and removed: nothing rewrites it"
+    assert fragment.exists(), "taken over, kept until a restore decides"
+    qenv.q.restore_pending_from_snapshot()
+    assert not fragment.exists(), "the decided restore removed it: nothing rewrites it"
 
 
 def test_startup_takes_the_roster_over_before_restore_reads_it():

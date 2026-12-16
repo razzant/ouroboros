@@ -199,16 +199,33 @@ def test_host_terminal_without_child_terminal_does_not_disable_retention(
     assert result_signature(root, task_id) == settled_bytes
 
 
-def test_no_provider_unrestored_wait_is_preserved_but_other_saved_work_recovers(roots, monkeypatch):
+@pytest.mark.parametrize("late_fault", [None, "second_snapshot_read", "heartbeat_read"])
+def test_no_provider_unrestored_wait_is_preserved_but_other_saved_work_recovers(roots, monkeypatch, late_fault):
+    from pathlib import Path
+
     root, repo = roots
     _terminal(root, "dead")
     waiting = _terminal(root, "waiting", phase="running")
-    (root / "state/queue_snapshot.json").write_text(json.dumps({"pending": [{"task": {
-        "id": "waiting", "_owner_wait_resume": {"wait_id": "saved-question"}}}]}))
+    (root / "state/queue_snapshot.json").write_text(json.dumps({"running": [], "pending": [{"task": {
+        "id": "waiting", "_owner_wait_resume": {"wait_id": "saved-question"}}}]}))  # both lanes, as writers save them
+    if late_fault == "second_snapshot_read":
+        monkeypatch.setattr("ouroboros.task_status._load_queue_snapshot", lambda _root: {"_snapshot_missing": True})
+    elif late_fault == "heartbeat_read":
+        read = Path.read_bytes
+
+        def unreadable_certificate(path):
+            if path == root / "state/queue.alive":
+                raise PermissionError("only the heartbeat file is unreadable")
+            return read(path)
+
+        monkeypatch.setattr(Path, "read_bytes", unreadable_certificate)
+    resumed = []
+    monkeypatch.setattr("ouroboros.server_boot.resume_peer_replies", resumed.append)
     before = load_task_result(root, "waiting")
     report = _recovery(root, repo)
     assert report["protected"] == ["waiting"] and report["recovered"] == ["dead"]
     assert load_task_result(root, "waiting") == before and waiting.exists()
+    assert resumed == [root]
 
 
 def test_live_data_test_guard_precedes_every_recovery_read(roots, monkeypatch):
@@ -415,6 +432,13 @@ def test_periodic_bulk_work_does_not_block_drain_or_duplicate_sweep(roots, monke
     schedule_pass = threading.Lock()
     schedule_pass.acquire()  # a schedule pass already runs: this test pins the other cadences
     monkeypatch.setattr(maintenance, "_SCHEDULE_SWEEP_LOCK", schedule_pass)
+    # An owner Pause left by another test would start its own settlement thread on this tick.
+    from supervisor import queue, task_lifecycle
+    from tests._budget_pause_exact_helpers import _install_fresh_supervisor_memory
+
+    _install_fresh_supervisor_memory(monkeypatch)
+    monkeypatch.setattr(queue, "BUDGET_ROOT_FENCES", {})
+    monkeypatch.setattr(task_lifecycle, "BUDGET_ROOT_FENCES", queue.BUDGET_ROOT_FENCES)
     monkeypatch.setattr(maintenance, "_LAST_CANCEL_INTENT_SWEEP", [0.0])
     monkeypatch.setattr(maintenance, "time", SimpleNamespace(time=lambda: clock[0]))
 

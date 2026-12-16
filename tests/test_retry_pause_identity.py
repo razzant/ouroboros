@@ -647,7 +647,8 @@ def test_current_retry_selects_an_app_stop_child_of_its_logical_root(host, monke
     from ouroboros.tools import join_ledger
     from ouroboros.work_stop import direct_selection
     from supervisor import dispatch_choice, events_budget as eb, queue_publication, worker_assignment, workspace_preparation
-    from supervisor.restart_retention import hold_stopped_queue, park_saved_pause, recover_saved_running
+    from supervisor.restart_retention import park_saved_pause, recover_saved_running
+    from supervisor.restart_returns import hold_stopped_queue
     from tests._budget_pause_exact_helpers import _save_warm_sleep
     from tests.test_model_sleep import _ctx
 

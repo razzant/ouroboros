@@ -232,10 +232,10 @@ def _perform_owner_restart(ctx: Any, reply=None) -> tuple[bool, str]:
     # to the still-running pool, which the follow-up restriction below would refuse at its put.
     try:
         pause_admission()
-        from ouroboros.delegate_recovery import prepare_owner_restart
         from supervisor.followup_policy import record_restart, restart_schedule_transaction
-        with restart_schedule_transaction(DATA_DIR):
-            transaction = prepare_owner_restart(DATA_DIR)
+        from supervisor.restart_returns import prepare_forwarding_owner_restart
+        with restart_schedule_transaction(DATA_DIR):  # before this door displaces it: what an unread queue is owed
+            transaction = prepare_forwarding_owner_restart(DATA_DIR)
             _LAST_RETURN_TX["id"] = transaction["transaction_id"]
             _OWNER_STOP_BEGAN.set()
             try:
@@ -388,9 +388,11 @@ def _stop_owned_work(ctx: Any) -> list:
                          "the next generation reconciles the remainder")
     end_task_runs(DATA_DIR, [*returning, *(task_id for task_id in census if task_id not in stopped)],
                   gateway_factory=read_owned_gateway)  # kept work continues; its runs end
-    try:  # attach only; no replay_pending: a Restart re-POSTs nothing, the next generation's sweep does
-        reconcile_orphaned_runs(DATA_DIR, running_task_ids=set(), gateway_factory=read_owned_gateway,
-                                attach_remote=False)
+    from supervisor.queue_snapshot import saved_queue_undecided
+    try:  # attach only; no replay_pending: a Restart re-POSTs nothing, the next generation's sweep does. An
+        # unread saved queue (#5136) names owners this census cannot: None (unknown) leaves their runs to that sweep
+        reconcile_orphaned_runs(DATA_DIR, running_task_ids=None if saved_queue_undecided() else set(),
+                                gateway_factory=read_owned_gateway, attach_remote=False)
     except Exception:
         log.warning("Owner restart: delegated-run cancellation did not complete; custody retained",
                     exc_info=True)
@@ -858,9 +860,8 @@ def _check_pending_restart_drain(server, ctx: Any) -> bool:
         ctx, restart_reason=str(pending.get("reason") or "agent_restart_request"),
         evolution_restart=bool(pending.get("evolution_restart")),
     )
-    # Still "quiescing" this tick: _perform_supervisor_restart sets up the exit
-    # (or fail-closed pauses) and returns to the loop — the process exits on the
-    # next `while not _restart_requested` check. Returning True keeps the caller
+    # Still "quiescing" this tick: _perform_supervisor_restart sets up the exit (or fail-closed pauses) and returns to
+    # the loop — the process exits on the next `while not _restart_requested` check. Returning True keeps the caller
     # from starting new enqueue/assign work on this final pre-exit tick.
     return True
 
@@ -970,19 +971,17 @@ def _finish_supervisor_restart(server, ctx):
 
         owner_waits = prepare_owner_wait_handoffs(ctx.DRIVE_ROOT, ctx.RUNNING, restart_transaction_id)
         planned_handoffs = prepare_planned_restart_handoffs(ctx.DRIVE_ROOT, ctx.RUNNING,
-            restart_transaction_id=restart_transaction_id, additional_task_ids=owner_waits)
+            restart_transaction_id=restart_transaction_id, additional_task_ids=owner_waits, reserve_only=True)
         # The planned restart also returns active work and the runnable queue (#1563);
         # the off-loop schedule duty admits nothing after this copy.
         prepare_restart_returns(ctx.DRIVE_ROOT, ctx.RUNNING, name_queue_returns(ctx.PENDING, "planned_restart"),
                                 transaction_id=restart_transaction_id,
-                                direct=direct_chat_turns(), owner_wait_ids=owner_waits)
+                                direct=direct_chat_turns(), owner_wait_ids=owner_waits, delegate_ids=planned_handoffs)
         server._planned_delegate_restart_transaction_id = named = restart_transaction_id
     except Exception:
+        planned_handoffs = set()  # a reservation does not stand without its published door
         server.log.debug("Planned self-restart delegate handoff preparation failed", exc_info=True)
     restart_kill_kwargs = {"preserve_pending": True, **server._managed_update_pending_kwargs()}
-    if planned_handoffs:
-        server._planned_delegate_restart_transaction_id = restart_transaction_id
-        restart_kill_kwargs["preserve_pending"] = True
     ctx.kill_workers(
         force=True, terminal_status=cleanup_status, result_reason=cleanup_reason, stop_source="server_shutdown",
         preserve_running_task_ids=planned_handoffs, retain_saved_work=True, **restart_kill_kwargs,

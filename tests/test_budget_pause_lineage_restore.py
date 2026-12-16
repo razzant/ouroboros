@@ -174,7 +174,8 @@ def _acknowledged_restart(queue, workers):
     transaction_id = uuid.uuid4().hex  # every Restart is its own fresh transaction
     prepare_restart_returns(queue.DRIVE_ROOT, workers.RUNNING, workers.PENDING, transaction_id=transaction_id)
     row = delegate_recovery._read_restart_transaction(queue.DRIVE_ROOT, transaction_id)
-    delegate_recovery._write_restart_transaction(queue.DRIVE_ROOT, {**row, "status": "normal_exit_acknowledged"})
+    assert delegate_recovery.acknowledge_observed_restart_exit(queue.DRIVE_ROOT,
+        supervisor_pid=row["supervisor_pid"], exit_code=42)
 
 
 def _restart(queue, workers, monkeypatch):

@@ -1,13 +1,17 @@
 """Boot gaps, append ordering, notice receipts and the housekeeping that waits on recovery."""
 import inspect
 import json
+import time
 from contextlib import contextmanager
 
 import pytest
 
 from ouroboros import obligations as o, startup_migrations as migrations
 from ouroboros import server_maintenance as maintenance, task_results as results
+from tests._cancel_intents_shared import qenv as _qenv
 from tests._store_shared import seed_result, unavailable_store, unreadable_result
+
+qenv = _qenv  # a module attribute, not an imported name a test parameter would redefine (F811)
 
 
 def test_bad_cancel_row_is_a_gap_while_good_row_migrates(tmp_path, monkeypatch):
@@ -199,6 +203,46 @@ def test_unavailable_recovery_sets_do_not_escape_a_boot_door(tmp_path, monkeypat
     assert "*" in report["unresolved"] and report["errors"]
 
 
+@pytest.mark.parametrize("saved", ["readable", "missing", "damaged", "foreign_form", "newer", "absence_unconfirmed",
+                                   "restore_raised"])
+def test_startup_recovery_reconciles_nothing_against_a_saved_queue_no_restore_decided(tmp_path, monkeypatch, saved):
+    """#5136: the startup recovery settles cold custody and orphaned rows against the saved queue's pending work. A
+    snapshot the restore would not read as it is (unparsable, in no form a writer saved, newer, or a read that found
+    nothing while the file is there), or one whose restore in this process raised, names nothing it may trust, on the
+    no-provider path too, where no restore runs: the destructive pass is deferred (an ownership gap, so the prune keeps
+    task sources) instead of reading it as empty. A confirmed absence names nothing to keep."""
+    from ouroboros import queue_observation
+    from supervisor import queue_snapshot
+    from tests.test_saved_queue_custody import _unreadable
+
+    migrations.prepare_startup_state(tmp_path)
+    path = tmp_path / "state" / "queue_snapshot.json"
+    found = {"damaged": b'{"pending": [', "foreign_form": b'{"records": [{"id": "lost"}]}',
+             "newer": b'{"_schema_version": 2, "work_stop_format": 3, "pending": [], "running": []}'}.get(
+        saved, b'{"pending": [], "running": []}')
+    if saved != "missing":
+        path.write_bytes(found)
+    monkeypatch.setattr(queue_observation, "_DAMAGE_RECHECK_SEC", 0)
+    monkeypatch.setattr(queue_snapshot, "_RESTORE_FAILED", {str(path.absolute()): "apply"} if saved == "restore_raised" else {})
+    reconciled, resumed, held = [], [], []
+    monkeypatch.setattr(maintenance, "_reconcile_cold_custody", lambda root, saved: reconciled.append(saved))
+    monkeypatch.setattr("ouroboros.server_boot.resume_peer_replies", resumed.append)
+    monkeypatch.setattr("ouroboros.server_boot.start_held_boot_stops",
+                        lambda root, still_held: held.append((root, still_held())))
+    with monkeypatch.context() as patch:
+        if saved == "absence_unconfirmed":
+            _unreadable(patch, path, FileNotFoundError(2, "a read that found nothing"))
+        report = maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False,
+                                                        prior_worker_pids=set(), providerless_hold=lambda: True)
+    if saved in {"readable", "missing"}:
+        assert reconciled == [[]] and resumed == [tmp_path] and "startup_ownership_unconfirmed: RuntimeError" not in report["errors"]
+        assert held == []
+    else:
+        assert reconciled == resumed == [] and report["errors"] == ["startup_ownership_unconfirmed: RuntimeError"]
+        assert held == [(tmp_path, True)], "already owed stops do not depend on a provider starting a supervisor"
+        assert path.read_bytes() == found
+
+
 def test_notice_receipts_import_once_and_publication_never_reads_chat(tmp_path, monkeypatch):
     from ouroboros import notice_receipts, utils
     from supervisor import message_bus
@@ -238,7 +282,7 @@ def test_prunes_wait_off_ready_path_and_trees_wait_for_readable_recovery_links(t
     assert calls == ["trees"], "an unchanged generation rests"
 
 
-@pytest.mark.parametrize("gap", [None, "unreadable", "coarse"])
+@pytest.mark.parametrize("gap", [None, "unreadable", "coarse", "set_aside"])
 def test_reconcile_prunes_keep_live_tree_and_wait_out_recovery_gaps(tmp_path, monkeypatch, gap):
     import os
     migrations.prepare_startup_state(tmp_path)
@@ -253,8 +297,18 @@ def test_reconcile_prunes_keep_live_tree_and_wait_out_recovery_gaps(tmp_path, mo
     service.write_text("retained service output", encoding="utf-8")
     os.utime(service, (1, 1))
     unreadable = unreadable_result(monkeypatch, "running") if gap == "unreadable" else {"on": False}
-    maintenance._startup_prune_sweeps(preserve_task_sources=bool(gap),
-        recovery_report={"errors": ["ownership unknown"]} if gap == "coarse" else {"unresolved": ["running"]})
+    if gap == "set_aside":
+        from ouroboros import maintenance_retirement, store
+
+        copy = "state/queue_snapshot.corrupt-tested.json"
+        clean = {"errors": [], "unresolved": [], "protected": [], "prior_workers_ended": True}
+        maintenance._startup_prune_sweeps(recovery_report=clean, saved_queue_gap=copy)
+        with store.open_store(tmp_path, write=False) as txn:
+            held = maintenance_retirement._startup_hold(txn.meta(maintenance_retirement.STARTUP))
+        assert held["class"] == "source_recovery_pending" and copy in held["example"] and clean["errors"] == []
+    else:
+        maintenance._startup_prune_sweeps(preserve_task_sources=bool(gap),
+            recovery_report={"errors": ["ownership unknown"]} if gap == "coarse" else {"unresolved": ["running"]})
     _retire(tmp_path)
     if gap:
         assert (tmp_path / "task_trees/settled").exists() and service.exists()
@@ -266,6 +320,64 @@ def test_reconcile_prunes_keep_live_tree_and_wait_out_recovery_gaps(tmp_path, mo
         _retire(tmp_path)
     assert not (tmp_path / "task_trees/settled").exists() and not service.exists()
     assert (tmp_path / "task_trees/running").exists()
+
+
+def test_a_kept_damaged_queue_stays_the_prunes_gap_when_its_restart_receipt_waits_once(qenv, tmp_path, monkeypatch):
+    """R4-07 (#5136): the start keeps a zero-byte queue's exact copy and catches the direct root a dead process
+    left, then cannot spend the restored queue's restart receipt once. That wait is the restart's records, never
+    the queue reading again: Main gets no such row, the kept copy stays the start's, and the prune holds history."""
+    from ouroboros import maintenance_retirement, queue_observation, server_boot, store
+    from ouroboros.server_liveness import BootDocument
+    from supervisor import queue_publication, restart_returns
+    from tests.test_direct_roots_adoption import TID, _bus, _crashed_turn, _next_generation, _snapshot
+
+    migrations.prepare_startup_state(tmp_path)
+    monkeypatch.setattr(maintenance, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(maintenance, "_STARTUP_RECOVERY_GAPS", [False])
+    monkeypatch.setattr(queue_observation, "_DAMAGE_RECHECK_SEC", 0)
+    _bus(qenv, monkeypatch)
+    monkeypatch.setattr(qenv.q, "persist_queue_snapshot", queue_publication.persist_queue_snapshot)  # saved for real
+    monkeypatch.setattr(queue_publication, "tick_publisher_alive", lambda: False)  # the boot's write, before its loop
+    _crashed_turn(qenv.drive)
+    _snapshot(qenv, monkeypatch, "zero_byte")
+    _next_generation(monkeypatch, qenv.drive)
+    notices, waits, spends = [], [], []
+    monkeypatch.setattr(server_boot, "_saved_queue_notice",
+                        lambda _chat, code, _detail, **_kw: notices.append(code) or True)
+    monkeypatch.setattr(server_boot, "_defer_update_for_saved_queue", lambda stopping, **_: True)
+    monkeypatch.setattr(server_boot, "start_held_boot_stops", lambda root, holding: object())
+    monkeypatch.setattr(server_boot.SavedQueueWait, "QUIET_SEC", 0)
+
+    def consume(root, transaction):  # the restored queue's restart receipt: one failed write, then spent
+        spends.append(transaction)
+        if len(spends) == 1:
+            raise PermissionError(13, "fixture: the restart receipt cannot be written yet")
+
+    monkeypatch.setattr(restart_returns, "consume_return_transaction", consume)
+    doc = BootDocument()
+    doc.step_started(server_boot.SavedQueueWait.PHASE)
+    wait = server_boot.SavedQueueWait([time.monotonic(), {}, time.thread_time(), None], lambda: False, doc,
+                                      drive_root=tmp_path)
+    qenv.q.init(qenv.drive)
+    fenced: list = []
+
+    def waiting(code, detail):
+        waits.append(code)
+        return wait(code, detail)
+
+    qenv.q.restore_pending_from_snapshot(terminalized=fenced, waiting=waiting)
+
+    assert fenced == [TID] and len(spends) == 2
+    assert waits == ["set_aside", "restart_record"] and notices == ["set_aside"], "no row says the queue reads again"
+    (step,) = [row for row in doc.snapshot()["steps"] if row["name"] == wait.PHASE]
+    assert step.get("wait") == {"code": "restart_record"}, "named as the restart's records until the step ends"
+    copy = wait.set_aside.split(";")[0]
+    assert copy.startswith("state/queue_snapshot.corrupt-") and (tmp_path / copy).read_bytes() == b""
+    clean = {"errors": [], "unresolved": [], "protected": [], "prior_workers_ended": True}
+    maintenance._startup_prune_sweeps(recovery_report=clean, saved_queue_gap=wait.set_aside)
+    with store.open_store(tmp_path, write=False) as txn:
+        held = maintenance_retirement._startup_hold(txn.meta(maintenance_retirement.STARTUP))
+    assert held["class"] == "source_recovery_pending" and copy in held["example"]
 
 
 def test_a_failed_prune_step_spares_the_others_and_the_next_pass_runs_it_again(tmp_path, monkeypatch):

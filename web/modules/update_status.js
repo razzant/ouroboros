@@ -315,19 +315,30 @@ const COMPLETION_RECORDED_PHASE = 'marker_cleanup_retry';
 // with `pre_restart_smoke: pending` BEFORE its dependency and import check and `passed` after; a failed check rolls
 // the update back. ouroboros/server_restart._RESTARTABLE_UPDATE_PHASES admits the phase, so it alone proves nothing.
 const RESTART_READY_PHASE = 'pending_boot_smoke';
+export const UPDATE_QUEUE_WAIT = 'The update check is waiting for the saved task queue.';
 
 /** Whether an update transaction phase is a reviewed resolution at work: the one reading for panel and record. */
 export function assistedUpdatePhase(phase) {
     return ASSISTED_PHASES.has(String(phase || ''));
 }
 
+export function assistedBootWait(tx, kind) {
+    if (!tx?.active || !assistedUpdatePhase(tx.phase) || tx.local_work_recovery) return null;
+    if (kind !== 'assisted_provider' && kind !== 'assisted_dispatch') return null;
+    return { headline: 'Update recovery is waiting to continue.', hint: kind === 'assisted_provider'
+        ? 'Set up a model provider in Settings so update recovery can continue.'
+        : 'Ouroboros will continue when it is ready to start tasks.' };
+}
+
 /** The one reading, for the rail and Dashboard → Updates, of what an active transaction waits for before the ordinary
  * restart: `ready` once its own check passed; `checking` until then (running, or stopped until the next start reruns
  * it); `unknown` when it does not say (an older record or server); '' outside that phase or while its local work awaits
- * recovery (`local_work_recovery`, when the restart defers to keep the files), which keeps its own reading. The apply's
+ * recovery (`local_work_recovery`, when the restart defers to keep the files), which keeps its own reading. `waiting`
+ * is a boot already serving the landed commit, held before its post-update check. The apply's
  * own `restart_required` answer is read beside this, never from it. */
-export function updateRestartReadiness(tx) {
-    if (!tx?.active || tx.phase !== RESTART_READY_PHASE || tx.local_work_recovery) return '';
+export function updateRestartReadiness(tx, bootWaiting = '') {
+    if (!tx?.active || tx.phase !== RESTART_READY_PHASE || tx.local_work_recovery || tx.assisted_recovery_held) return '';
+    if (bootWaiting === 'saved_queue') return 'waiting';
     const smoke = tx.pre_restart_smoke;
     return smoke === 'passed' ? 'ready' : smoke === 'pending' ? 'checking' : 'unknown';
 }
@@ -413,7 +424,7 @@ function attemptDetails(progress, outcome) {
  * server's conclusion or its named uncertainty. `tx` is the same status read's `update_tx`. `null` when
  * there is no attempt to show.
  */
-export function updateAttemptView(progress, tx = null, { showRecoveryInstruction = true } = {}) {
+export function updateAttemptView(progress, tx = null, { showRecoveryInstruction = true, bootWaiting = '', checkoutUnverified = false } = {}) {
     if (!progress || typeof progress !== 'object' || !progress.operation_id) return null;
     const key = attemptOutcome(progress);
     const base = {
@@ -427,34 +438,40 @@ export function updateAttemptView(progress, tx = null, { showRecoveryInstruction
     const retention = progress.retention_unconfirmed
         ? 'This observation could not be saved and may be unavailable after restart.' : '';
     const outcome = OUTCOMES[key];
+    const bound = boundUpdateTx(progress, tx);
+    const bootWait = checkoutUnverified ? null : assistedBootWait(bound, bootWaiting);
     if (outcome && !progress.active) {
         const recovery = recoveryReport(progress);
         // A later recorded completion of the bound transaction outdates "did not finish"; its record stays failed.
-        const named = recovery && boundUpdateTx(progress, tx)?.phase !== COMPLETION_RECORDED_PHASE ? recovery : outcome;
+        const named = recovery && bound?.phase !== COMPLETION_RECORDED_PHASE ? recovery : outcome;
         // Exact diagnostics stay in Details, including an older note's retry wording. The current action is said once:
-        // here, unless the panel's own verdict already gives a recovery instruction.
-        const retry = showRecoveryInstruction && unfinishedRecovery(progress, tx) ? RECOVERY_RETRY : '';
+        // here, unless the panel gives it. A live assisted wait of this transaction takes the reopen retry's place.
+        const instruction = showRecoveryInstruction && unfinishedRecovery(progress, tx) ? (bootWait?.hint ?? RECOVERY_RETRY) : '';
         return { ...base, terminal: true, tone: outcome.tone, pill: named.pill, headline: named.headline, says: 'outcome',
             restoreTarget: key === 'applied' ? String(progress.base_sha || '') : '',
-            text: [attemptText({ ...progress, outcome: key }, Boolean(recovery)), retry, retention].filter(Boolean).join(' ') };
+            text: [attemptText({ ...progress, outcome: key }, Boolean(recovery)), instruction, retention].filter(Boolean).join(' '),
+            ...(recovery && bootWait ? { bootWaiting } : {}) };
     }
     // Not concluded: this server's stage, a restart it needs, a reviewed resolution, or a later server's checks.
     const stage = String(progress.stage || '');
     const here = progress.active || progress.current_generation !== false;
     const assisted = progress.result === 'assisted_started';
-    const bound = boundUpdateTx(progress, tx);
     // Local work awaiting recovery outranks the phase it left behind, as in Dashboard → Updates: no work goes on and the
     // in-app restart defers, so it is neither the stage nor the restart.
     const local = Boolean(bound?.local_work_recovery);
-    const resolving = assistedUpdatePhase(bound?.phase) && !local && !bound?.assisted_recovery_held;
+    const assistedHold = bound?.assisted_recovery_held === true;
+    const held = assistedHold || (checkoutUnverified && !progress.active);
+    const resolving = assistedUpdatePhase(bound?.phase) && !local && !held;
     // A reviewed resolution whose merge committed needs the restart any update does once its own check passed. Its own
     // transaction says so, whichever server recorded the start; the headline is the panel's own sentence, so
     // Dashboard → Updates says it once. Until that check passes it is the check's stage, as an ordinary update's is.
-    const readiness = assisted ? updateRestartReadiness(bound) : '';
-    const ready = readiness === 'ready';
-    const checking = readiness === 'checking';
-    const restart = progress.result === 'restart_required' && Boolean(here);
-    const [pill, headline] = bound?.assisted_recovery_held ? ['Update not concluded', ASSISTED_RECOVERY_TITLE]
+    const readiness = held ? '' : updateRestartReadiness(bound, progress.current_generation === false ? bootWaiting : '');
+    const waiting = readiness === 'waiting';
+    const ready = assisted && readiness === 'ready';
+    const checking = assisted && readiness === 'checking';
+    const restart = !waiting && !held && progress.result === 'restart_required' && Boolean(here);
+    const [pill, headline] = held ? ['Update not concluded', assistedHold ? ASSISTED_RECOVERY_TITLE : 'This update has not concluded yet.']
+        : bootWait ? ['Waiting…', bootWait.headline] : waiting ? ['Finishing update…', UPDATE_QUEUE_WAIT]
         : ready ? ['Restart needed', 'An update is waiting for a restart to finish.']
         : checking ? [PILL_STAGES.checking, UPDATE_STAGE_LABELS.checking]
         : assisted
@@ -471,9 +488,11 @@ export function updateAttemptView(progress, tx = null, { showRecoveryInstruction
     // The capsule's glyph follows these words (PILL_GLYPHS): work going on (its check included) is the stage, the
     // restart the owner's step, and a resolution neither at work, nor awaiting its restart, nor concluded its own
     // unresolved mark.
-    const says = bound?.assisted_recovery_held ? 'unresolved'
-        : ready || restart ? 'restart' : assisted && !resolving && !checking ? 'unresolved' : 'stage';
-    return { ...base, terminal: false, tone: 'neutral', pill, headline, text: retention, says };
+    const says = held || bootWait ? 'unresolved'
+        : ready || restart ? 'restart' : assisted && !resolving && !checking && !waiting ? 'unresolved' : 'stage';
+    return { ...base, terminal: false, tone: 'neutral', pill, headline,
+        text: [showRecoveryInstruction && bootWait?.hint, retention].filter(Boolean).join(' '), says,
+        ...(waiting || bootWait ? { bootWaiting } : {}) };
 }
 
 /** A request that never reached Ouroboros in owner words (errorWords); the server's own words are kept as they are. */
@@ -499,7 +518,7 @@ const CHANNEL_ROW = 'OUROBOROS_UPDATE_CHANNEL';
 // What an install holds of itself, whichever selection it reads: who updates it, the running attempt and its record,
 // the running code and its checkout.
 const INSTALL_FACTS = ['managed', 'managed_by_deployment', 'update_progress', 'update_tx', 'after_update',
-    'lastObservedAttempt', 'boot_deferred', 'current_version', 'current_sha', 'running_sha', 'official_repo_url',
+    'lastObservedAttempt', 'boot_deferred', 'boot_waiting', 'current_version', 'current_sha', 'running_sha', 'official_repo_url',
     'dirty', 'dirty_count'];
 
 /** What of a status stands from an accepted save of that row until the new selection's own read, here and on the
@@ -647,8 +666,19 @@ function attemptAhead(ahead, behind) {
     const [newer, older] = [ahead?.update_progress, behind?.update_progress];
     return Boolean(older?.operation_id) && !newer?.retention_unconfirmed && newerAttempt(newer, older);
 }
-// Whether two statuses say the same of the attempt: its record and its transaction, read alike.
-const sameAttempt = (one, other) => ['update_progress', 'update_tx']
+// Boot can enter or leave a wait without changing the durable attempt or the last fetch stamp.
+const ATTEMPT_RECORDS = ['update_progress', 'update_tx'];
+const BOOT_ATTEMPT_FACTS = ['boot_waiting', 'boot_deferred'];
+const ATTEMPT_FACTS = [...ATTEMPT_RECORDS, ...BOOT_ATTEMPT_FACTS];
+// A complete reading clears waits it no longer reports. Keep the server's absent keys absent
+// even for consumers that test key membership (afterChannelSave).
+function withAttemptFacts(reading, carried) {
+    const next = { ...reading, ...carried };
+    for (const key of BOOT_ATTEMPT_FACTS) if (next[key] === undefined) delete next[key];
+    return next;
+}
+
+const sameFacts = (one, other, keys) => keys
     .every((key) => JSON.stringify(one?.[key] ?? null) === JSON.stringify(other?.[key] ?? null));
 // Whether one reading reads an update applied since the other: its attempt concluded `applied`, which the other reads
 // before that conclusion, as an older attempt or as none (a reading that carries no attempt record says nothing here).
@@ -675,7 +705,8 @@ export function heldStatusOutranks(held, heldTicket, arriving, ticket) {
     if (updateCheckoutUnverified(arriving)) return false; // The old offer cannot authorize a checkout we can no longer prove.
     if (attemptAhead(held, arriving) || furtherStage(held, arriving)) return true;
     const sameChannel = !held?.update_channel || held.update_channel === arriving?.update_channel;
-    return sameChannel && sameHead(held, arriving) && newerStamp(held?.checked_at, arriving?.checked_at) && sameAttempt(held, arriving);
+    return sameChannel && sameHead(held, arriving) && newerStamp(held?.checked_at, arriving?.checked_at)
+        && sameFacts(held, arriving, ATTEMPT_FACTS);
 }
 
 export function updateCheckoutUnverified(data) {
@@ -898,8 +929,6 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
     const TIP_FACTS = ['available', 'safe_to_apply', 'behind', 'ahead', 'checked_at', 'checked_target_sha',
         'from_cache', 'latest_sha', 'latest_short_sha', 'latest_version', 'latest_message'];
     const CHECKOUT_FACTS = ['dirty', 'local_changes', 'local_changes_base', 'local_changes_reason'];
-    // The attempt axis: one live reading whose halves always travel together.
-    const ATTEMPT_FACTS = ['update_progress', 'update_tx'];
 
     // A completed check's answer carries checkout observations sampled when the check ran. A passive read is a later
     // sample at the same stamp; a check's answer at that stamp is the earlier one. So held facts win where the held
@@ -1136,18 +1165,25 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         const refused = updateCheckoutUnverified(status);
         if ((refused || updateCheckoutUnverified(latest) || (otherHead && !unsaved)) && ticket <= latestTicket) return false;
         const newer = newerAttempt(status.update_progress, latest?.update_progress);
-        if (newer || (otherHead && !unsaved)) latestTicket = Math.max(latestTicket, ticket);
+        const bootMoved = !otherHead && ticket > latestTicket && sameFacts(latest, status, ATTEMPT_RECORDS)
+            && !sameFacts(latest, status, BOOT_ATTEMPT_FACTS);
+        if (newer || bootMoved || (otherHead && !unsaved)) latestTicket = Math.max(latestTicket, ticket);
+        const attempt = newer || bootMoved ? status : latest;
         const carried = {};
         for (const key of ATTEMPT_FACTS) {
-            const value = newer ? status[key] : latest?.[key];
-            if (value !== undefined) carried[key] = value;
+            const bootFact = BOOT_ATTEMPT_FACTS.includes(key);
+            const value = (bootFact && otherHead && !unsaved ? status : attempt)?.[key];
+            // A complete live read that stops naming a boot fact clears it, rather than keeping the old wait.
+            if (value !== undefined || (attempt && bootFact)) carried[key] = value;
         }
-        if (unsaved) {  // take only the newer attempt pair; a different HEAD still needs a passive read
-            latest = { ...latest, ...carried };
+        if (unsaved) {  // take only live attempt facts; a different HEAD still needs a passive read
+            latest = withAttemptFacts(latest, carried);
             return !otherHead;
         }
         if (refused) {
-            latest = { ...status, ...carried }; latestTicket = ticket; readProven = false;
+            const records = !newer && (attemptAhead(latest, status) || furtherStage(latest, status))
+                ? Object.fromEntries(ATTEMPT_RECORDS.map((key) => [key, latest[key]])) : null;
+            latest = { ...status, ...records }; latestTicket = ticket; readProven = false;
             return;
         }
         // Only a completed check establishes the channel's facts; a newer check stamp outranks it.
@@ -1157,7 +1193,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
             const same = Boolean(held.checked_at) && held.checked_at === status.checked_at && sameHead(held, status);
             const heldTip = {};
             if (same) for (const key of TIP_FACTS) if (key in held) heldTip[key] = held[key];
-            latest = { ...status, ...heldTip, ...checkoutObservations(status), ...carried };
+            latest = withAttemptFacts({ ...status, ...heldTip, ...checkoutObservations(status) }, carried);
             latestTicket = Math.max(latestTicket, ticket);
             readProven = true;
             return;
@@ -1171,7 +1207,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         for (const key of [...CHECK_FACTS, 'check_saved']) delete answer[key];
         const keep = {};
         if (sameHead(latest, status)) for (const key of CHECK_FACTS) if (key in (latest || {})) keep[key] = latest[key];
-        latest = { ...answer, ...keep, ...checkoutObservations(status), ...carried };
+        latest = withAttemptFacts({ ...answer, ...keep, ...checkoutObservations(status) }, carried);
         readProven = readProvesOffer(status);
     }
 
@@ -1252,13 +1288,15 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         const pillHeld = document.activeElement === pill;
         const closeHeld = Boolean(closeButton) && !closeButton.hidden && document.activeElement === closeButton;
         // The page's own restart stands in the attempt's place: owed, over whatever the row read; the wait for the one
-        // it asked, over any prior, concluded, dismissed or pre-restart record, yielding only to a live current-generation stage.
-        const read = updateAttemptView(status?.update_progress, status?.update_tx);
+        // it asked, over prior records, yielding to a live current-generation stage or a current recovery wait.
+        const refused = updateCheckoutUnverified(status);
+        const read = updateAttemptView(status?.update_progress, status?.update_tx,
+            { bootWaiting: status?.boot_waiting, checkoutUnverified: refused });
         const liveRead = Boolean(read && !read.terminal && read.says === 'stage'
             && (status?.update_progress?.active || status?.update_progress?.current_generation !== false));
-        const refused = updateCheckoutUnverified(status);
         const attempt = refused ? (read?.terminal || (liveRead && status.update_progress?.active) ? read : null)
-            : localRestart && !(localRestart.wait && liveRead) ? localRestart : read;
+            : localRestart && !(localRestart.wait && liveRead) && !read?.bootWaiting && !status?.update_tx?.assisted_recovery_held
+                ? localRestart : read;
         // A stage always shows; a concluded attempt shows only if its outcome has a word for the pill (a success has
         // none) and this browser has not hidden it. What is hidden is the notice: the record stays in the panel.
         const shown = Boolean(attempt?.pill) && !(attempt.terminal && attempt.id === dismissedUpdateAttempt());
@@ -1392,8 +1430,8 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
                     && !staleRestartCheckoutRefusal(status, ticket);
                 if (taken) {
                     const kept = ahead || furtherStage(latest, status)
-                        ? Object.fromEntries(ATTEMPT_FACTS.map((key) => [key, latest[key]])) : null;
-                    latest = { ...mergeRead(overUnreadStatus(latest, status)), ...kept };
+                        ? Object.fromEntries((refused ? ATTEMPT_RECORDS : ATTEMPT_FACTS).map((key) => [key, latest[key]])) : null;
+                    latest = withAttemptFacts(mergeRead(overUnreadStatus(latest, status)), kept);
                     readProven = readProvesOffer(status);
                     if (refused || !kept) latestTicket = ticket;
                     channelUnknown = false; // any readable status names the channel this install holds now

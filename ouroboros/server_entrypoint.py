@@ -16,7 +16,7 @@ import socket
 import sys
 import threading
 import time
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 log = logging.getLogger(__name__)
 
@@ -179,7 +179,7 @@ def unisolated_test_root(root: pathlib.Path) -> bool:
             and same_location(root, pathlib.Path.home() / "Ouroboros" / "data"))
 
 
-def admit_data_root(data_dir: pathlib.Path, *, wait_sec: float | None = None, reset_launch: ResetLaunch | None = None) -> None:
+def admit_data_root(data_dir: pathlib.Path, *, wait_sec: float | None = None, reset_launch: ResetLaunch | None = None) -> bool:
     """Hold this process's exclusive admission to ``data_dir`` until the process exits.
 
     One kernel lock on the fixed ``<data>/state/server.lock`` (``flock`` / ``LockFileEx``)
@@ -188,10 +188,11 @@ def admit_data_root(data_dir: pathlib.Path, *, wait_sec: float | None = None, re
     stamp and age prove nothing, so the inode is never unlinked or replaced and no stale
     fallback exists. The descriptor is not inherited across exec/spawn, a forked child
     closes its copy without unlocking the shared description, and listener or lifespan
-    teardown keeps it: the restart cleanup that follows still owns the root. Repeating
-    the call for the same root is a no-op. A spawned direct-Restart successor waits up
-    to ``SERVER_ADMISSION_WAIT_SEC`` for its exiting parent; contention past that, or a
-    filesystem without kernel locks, refuses with the reason.
+    teardown keeps it: the restart cleanup that follows still owns the root. The call
+    that admits returns True; repeating it for the same root is a no-op (False). A
+    spawned direct-Restart successor waits up to ``SERVER_ADMISSION_WAIT_SEC`` for its
+    exiting parent; contention past that, or a filesystem without kernel locks, refuses
+    with the reason.
     """
     from ouroboros.platform_layer import file_lock_exclusive_nb
     from ouroboros.runtime_limits import SERVER_ADMISSION_WAIT_SEC
@@ -201,7 +202,7 @@ def admit_data_root(data_dir: pathlib.Path, *, wait_sec: float | None = None, re
     lock_path = pathlib.Path(root) / "state" / SERVER_LOCK_NAME
     with _admission_lock:
         if _admission.get("root") == root:
-            return
+            return False
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
         deadline = time.monotonic() + (SERVER_ADMISSION_WAIT_SEC if wait_sec is None else wait_sec)
@@ -242,10 +243,11 @@ def admit_data_root(data_dir: pathlib.Path, *, wait_sec: float | None = None, re
         except Exception as exc:
             os.close(fd)
             raise ServerAdmissionRefused(f"Reset at data-root admission failed: {exc}") from exc
-        _admission.update(root=root, fd=fd)
+        _admission.update(root=root, fd=fd, start_refusal=None)
     if previous is not None:  # a second root in one process exists only in tests
         os.close(previous)
     pin_work_root_basis(data_dir)
+    return True
 
 
 def pin_work_root_basis(data_dir: pathlib.Path) -> str:
@@ -267,6 +269,21 @@ def admission_held(data_dir: pathlib.Path) -> bool:
     """
     with _admission_lock:
         return _admission.get("fd") is not None and _admission.get("root") == os.path.realpath(data_dir)
+
+
+def finish_admitted_start(data_dir: pathlib.Path, prepare: Callable[[], str]) -> None:
+    """Settle pre-serve preparation once under the same admission, including a refusal. Reentering an ASGI
+    lifespan shares that outcome; it is not a new process that can take a one-shot receipt."""
+    with _admission_lock:
+        if _admission.get("root") != os.path.realpath(data_dir):
+            raise ServerAdmissionRefused("Pre-serving preparation requires this data root's admission")
+        if _admission["start_refusal"] is None:
+            try:
+                _admission["start_refusal"] = prepare()
+            except Exception as exc:
+                _admission["start_refusal"] = f"Pre-serving preparation failed: {exc}"
+        if refusal := _admission["start_refusal"]:
+            raise ServerAdmissionRefused(refusal)
 
 
 def release_admission_for_tests() -> None:

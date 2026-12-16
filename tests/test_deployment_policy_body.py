@@ -233,7 +233,7 @@ def test_a_recorded_update_is_neither_finalized_nor_rolled_back_at_boot(policy, 
 
     policy(managed)
     monkeypatch.setattr(git_ops, "REPO_DIR", git_repository(tmp_path / "repo"))
-    monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: ("corrupt", {}))
+    monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda **_: ("corrupt", {}))
     quarantined = _calls(monkeypatch, "supervisor.update_merge.quarantine_corrupt_update_tx_marker", {"quarantined": True})
     outcome = update_merge._finalize_managed_update_locked(True)
     if managed:
