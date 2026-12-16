@@ -53,7 +53,7 @@ def role_ui(subscription_ui):
             ui["posts"].append((path, payload))
             fields = dict(payload["settings"]) if path == "/api/owner/safety-model" else {
                 key: value for key, value in payload.items() if key not in ("if_unchanged", "role_options")}
-            result = {"status": "saved", "saved": True, "restart_required": False}
+            result = {"ok": True, "status": "saved", "saved": True, "restart_required": False}
             search = ('OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL')
             if any(key in fields for key in search):
                 tokens = ui['settings']['_meta']['tokens']

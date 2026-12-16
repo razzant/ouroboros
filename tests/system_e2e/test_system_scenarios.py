@@ -856,15 +856,17 @@ def test_s3_poisoned_parent_credentials_never_reach_the_server_tree(
         # What the server legitimately projects into its children: the boot pipeline
         # (server.py lifespan) is load_settings — normalize_settings_raw over the file,
         # merged over SETTINGS_DEFAULTS — then apply_runtime_provider_defaults, then
-        # apply_settings_to_env exporting setting_env_text. An explicit blank endpoint
-        # setting can be present as an empty string. Credential names must stay absent.
+        # apply_settings_to_env exporting setting_env_text. Effective blank options can
+        # stay present. The stub's own placeholder must match the fixture exactly.
         effective, _changed, _keys = apply_runtime_provider_defaults(
             {**SETTINGS_DEFAULTS, **normalize_settings_raw(settings)})
         projected = {
             key: text for key in settings_env_keys()
-            if key in STRIPPED_PROVIDER_ENV_KEYS and not _CREDENTIAL_SHAPE_RE.search(key)
+            if key in STRIPPED_PROVIDER_ENV_KEYS
             and (text := setting_env_text(key, effective.get(key))) is not None
         }
+        assert all(settings.get(key) == value and value for key, value in projected.items()
+                   if _CREDENTIAL_SHAPE_RE.search(key))
         server = start_server(e2e_clone, root, settings)
         try:
             # The server BOOTED and WORKS with the poisoned parent env: one scripted
@@ -893,8 +895,8 @@ def test_s3_poisoned_parent_credentials_never_reach_the_server_tree(
                 )
                 assert not leaked, f"credential values visible in pid {pid} environ: {leaked}"
                 # And by NAME: a stripped-family key may appear ONLY with exactly its
-                # projected value — every credential key has an empty effective value
-                # and so must be ABSENT; a family name carrying any other value is red.
+                # projected value, including the keyless stub's placeholder. A family
+                # name carrying any other value is red.
                 # /proc environ is the exec-time block: forkserver/spawn children are
                 # exec'd from the server's projected os.environ; fork copied the
                 # server's own scrubbed exec-time block and hid that projection.

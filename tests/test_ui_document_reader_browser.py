@@ -586,6 +586,10 @@ def test_project_room_reader_survives_reload_and_closes_with_its_room(direct_ser
             # Like Main, measure the settled turn, not its file-before-final interval.
             page.locator(f"{feed} .chat-bubble.assistant").filter(
                 has_text="The files are delivered.").wait_for(timeout=60_000)
+            # The first history reconciliation can still resize the notice above a short feed
+            # without changing scrollTop or scrollHeight. Both live files keep their inline bytes.
+            for name in PROJECT_FILES:
+                page.locator(f"{feed} .chat-file-item[data-history-id]").filter(has_text=name).wait_for(state="attached")
             _wait_reader_footer(page, feed)
             # Live, in the room: the inline delivered bytes.
             requests.clear()
