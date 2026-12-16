@@ -33,7 +33,6 @@ from ouroboros._usage_response import (
 )
 from ouroboros._usage_settlement import completed_stream_price, held_usage, response_price_snapshot, retain_stream, stated_meta
 from ouroboros.manual_pricing import stream_tier
-from ouroboros.tool_capabilities import load_unique_tool_json
 
 
 class IncompleteProviderStream(RuntimeError):
@@ -583,6 +582,7 @@ class AnthropicAccumulator(_Accumulator):
             if kind == "content_block_stop":
                 self.open_blocks.remove(index)
                 if index in self.inputs:
+                    from ouroboros.tool_capabilities import load_unique_tool_json
                     try:
                         block["input"] = load_unique_tool_json(self.inputs[index])
                     except (ValueError, RecursionError):
