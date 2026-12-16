@@ -186,7 +186,8 @@ def test_a_key_moved_after_admission_leaves_the_fit_on_the_calls_own_route(monke
         'skill': 'fixture-engine', 'catalog': CATALOG, 'route': ROUTE, '_credential_api': granted})
     turn = RealtimeTurn()
     turn.provider, turn.route, turn.catalog_model = 'fixture-engine:openai', ROUTE, CATALOG.models[0]
-    turn.model = ROUTE.model_prefix + turn.catalog_model.id
+    turn.native_model = turn.catalog_model.id
+    turn.model = ROUTE.model_prefix + turn.native_model
     route, evidence = turn.resolve_route({}, allow_fetch=False)
     assert evidence.route_fp and route['window_observation_fp'] == evidence.route_fp  # admitted with a direct key
     settings['OPENAI_BASE_URL'] = 'synthetic-compatible-source'  # then the owner assigns the key to a server
