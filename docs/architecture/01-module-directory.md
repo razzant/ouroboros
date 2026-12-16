@@ -163,7 +163,7 @@ ouroboros/ — agent core and shared runtime (§6)
   ui_language.py, i18n_memory.py — interface-language fact; `state/i18n/<tag>.json` memory: owner > imported > generated (§7; §10.29)
   loop_tool_execution.py, tool_call_log.py, late_tool_results.py — tool dispatch, invocation logs, late settlements
   deadline_utils.py — deadline parsing, transport-vs-logical wait seam
-  evidence_part_cache.py — reuse of verified shared parts by physical root within one bounded scope (PERSISTENCE)
+  evidence_part_cache.py — read ordering and walk-bounded part reuse for evidence promotion (PERSISTENCE)
   observability.py, redaction.py, source_retention.py, child_promotion_retry.py, shared_values.py — private CAS (a task's call bodies in its private call container, taskless gzip-1 blobs, hardlinks), redaction, source retention, the child-ref promotion retry and its observations, `$shared` dedupe (§10; PERSISTENCE)
   evidence_packs.py, evidence_index_retry.py, evidence_xz.py, unpack_evidence.py — frozen per-task XZ packs read where they lie: readers, seek, the index and its `evidence_index` maintenance job with its witnesses, standalone restore (§5); missing ≠ `evidence_corrupt` (PERSISTENCE)
   finalization_timing.py — `task_finalization_timing` (§6)
