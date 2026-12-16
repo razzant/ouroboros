@@ -11,6 +11,7 @@ is kept raw, and a read writes nothing (DEVELOPMENT "Passive GET").
 from __future__ import annotations
 
 import asyncio
+import io
 import itertools
 import json
 import logging
@@ -19,7 +20,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import dialogue_store as ds
-from ouroboros.gateway import history_attribution, history_paging
+from ouroboros.gateway import history_attribution, history_live, history_paging, history_reader
 from ouroboros.gateway.history import make_chat_history_endpoint
 from ouroboros.gateway.history_attribution import DECISIONS, DETAILS, GROUPS_MAX, REASONS, drain, recorded
 
@@ -312,4 +313,86 @@ def test_the_window_rides_the_next_supervisor_load_row(monkeypatch, tmp_path):
     row = server_liveness.publish_supervisor_load(SimpleNamespace(), tmp_path)
     assert row["history_reads"]["n"] == 1 and _tally(row["history_reads"], "reason") == {"open": 1}
     written = json.loads((tmp_path / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert written["history_reads"]["read_paths"]["server"]["n"] == 1
     assert written["history_reads"] == row["history_reads"] and drain() == {}, "the row took the window"
+
+
+def test_reader_path_totals_count_repeated_fallback_and_child_reply(tmp_path, monkeypatch, caplog):
+    root = tmp_path.resolve()
+    reader = history_reader.HistoryReader()
+    reader.bind(root)
+    selectors = {"cursor": "private cursor", "thread_id": 492761}
+    answer = (200, b"private body", None)
+    clock = iter([0, 0.125, 1, 1.25, 2, 2.5])
+    monkeypatch.setattr(history_reader, "time", SimpleNamespace(perf_counter=lambda: next(clock)))
+    monkeypatch.setattr(history_live, "capture", lambda *_: {})
+
+    def send(request_id, _selectors, _live):
+        frame = io.BytesIO()
+        history_reader._frame(frame, {"id": request_id, "status": 200}, answer[1])
+        frame.seek(0)
+        reader._read_reply(frame)
+
+    monkeypatch.setattr(reader, "_send", send)
+
+    async def exercise():
+        seen = []
+        token = history_reader.READ_PATH.set(seen.append)
+        try:
+            for _ in range(2):
+                assert await reader.read(root, selectors, lambda: answer) == answer
+            reader.ready.set()
+            assert await reader.read(root, selectors, pytest.fail) == answer
+            reader.stop()
+            assert (await reader.read(root, selectors, pytest.fail))[0] == 503
+            assert seen == ["server", "server", "child", "handoff"]
+        finally:
+            history_reader.READ_PATH.reset(token)
+
+    asyncio.run(exercise())
+    assert caplog.text.count("room_history_reader_fallback cause=not_started") == 1
+    assert drain() == {"read_paths": {
+        "server": {"n": 2, "total_ms": 375, "max_ms": 250},
+        "child": {"n": 1, "total_ms": 500, "max_ms": 500},
+    }}
+    assert drain() == {}
+
+
+def test_child_completion_after_caller_cancellation_counts_in_its_own_window(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    reader = history_reader.HistoryReader()
+    reader.bind(root)
+    reader.ready.set()
+    clock = iter([1, 1.25])
+    monkeypatch.setattr(history_reader, "time", SimpleNamespace(perf_counter=lambda: next(clock)))
+    monkeypatch.setattr(history_live, "capture", lambda *_: {})
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        sent, finished = loop.create_future(), asyncio.Event()
+        release = reader._release_slot
+
+        def released(task):
+            release(task)
+            finished.set()
+
+        def send(request_id, _selectors, _live):
+            loop.call_soon_threadsafe(sent.set_result, request_id)
+
+        monkeypatch.setattr(reader, "_release_slot", released)
+        monkeypatch.setattr(reader, "_send", send)
+        caller = asyncio.create_task(reader.read(root, {"cursor": None}, pytest.fail))
+        request_id = await asyncio.wait_for(sent, 5)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert drain() == {}, "a sent request is not a completed build"
+        frame = io.BytesIO()
+        history_reader._frame(frame, {"id": request_id, "status": 200}, b"page")
+        frame.seek(0)
+        reader._read_reply(frame)
+        await asyncio.wait_for(finished.wait(), 5)
+
+    asyncio.run(exercise())
+    assert drain() == {"read_paths": {"child": {"n": 1, "total_ms": 250, "max_ms": 250}}}
+    assert drain() == {}

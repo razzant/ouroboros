@@ -49,7 +49,7 @@ pytestmark = [pytest.mark.browser,
 
 REPO = Path(__file__).resolve().parents[1]
 REPEATED_PROVIDER_ID = "call_repeated"
-SERVED_MODULES = ("chat.js", "chat_activity.js", "log_events.js", "evolution.js", "logs.js", "activity.js")
+SERVED_MODULES = ("chat.js", "chat_activity.js", "log_events.js", "evolution.js", "logs.js", "activity.js", "activity_clock.js")
 
 
 def _launch(pw):

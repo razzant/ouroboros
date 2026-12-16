@@ -412,7 +412,10 @@ def test_contributor_packet_is_the_pre_move_packet(tmp_path, monkeypatch):
     # R2: the proposal's hermetic test preflight ran on the reviewed tree and is
     # attached to the record as the gate's own candidate-bound fact.
     assert review_record["tests"] == {"policy": "run", "result": "passed", "proof": "candidate_bound",
-                                      "tree_sha": "<head_tree_sha>"}
+                                      "tree_sha": "<head_tree_sha>", "tested": {
+                                          "head": "<base_sha>", "tree": "<head_tree_sha>", "index_tree": "<head_tree_sha>",
+                                          "file_surface": "worktree", "worktree_vs_index": "same_git_tree",
+                                          "worktree_vs_subject": "same_git_inputs"}}
     assert review_record["path"].startswith("$REVIEW_DRIVE")
     assert review_record["path"].endswith(f"{review_record['record_id']}.json")
     # Every seat was briefed on the frozen base..head subject through the body

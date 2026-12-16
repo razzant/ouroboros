@@ -363,8 +363,9 @@ def test_a_baseline_that_does_not_list_exactly_the_manifest_sent_commits_nothing
     copy = _local_copy(tmp_path)
     real = remote_workspace._selected_files
 
-    def doubled(root, *, git):
-        files, excluded = real(root, git=git)
+    def doubled(root, **selection):
+        files, excluded = real(root, **selection)
+        assert files, "the mismatch needs a real entry to duplicate"
         return files + files[:1], excluded
     monkeypatch.setattr(remote_workspace, "_selected_files", doubled)
     request = {"prompt": "p", "instructions": "i", "scope": {"kind": "project", "root": str(copy)}}
@@ -485,17 +486,22 @@ def test_a_start_in_a_declared_remote_workspace_is_promised_no_folder_beside_it(
 
 
 def test_a_declared_remote_workspace_works_there_and_reports_its_remote_effects(host, tmp_path):
+    from ouroboros.review_session_preparation import prepare_review_transfer
+
     copy = _local_copy(tmp_path)
     brief = tmp_path / "local" / "brief.md"
     brief.write_text("the owner's brief")
     request = {"prompt": f"Work in {copy}", "instructions": f"Root {copy}; brief {brief}.",
                "scope": {"kind": "project", "root": str(copy), "ephemeral": True},
-               "execution": {"isolation": "live", "workspaceRoot": str(copy), "auxiliaryWritableRoots": ["/x"]},
+               "execution": {"isolation": "live", "workspaceKind": "directory",
+                             "workspaceRoot": str(copy), "auxiliaryWritableRoots": ["/x"]},
                "_host_inputs": [str(brief)]}
     client = remote_engines.gateway("vps")
     client.engine_ref = {**client.engine_ref, "workspace": str(host.workspace / "app")}
     try:
-        client.start_run(request, idempotency_key="inv-ws")
+        with prepare_review_transfer(client, {**request, "_result_source": {"neutral": False}}, "inv-ws", {}) as transfer:
+            assert transfer is None  # A declared/live start still uses the direct workspace's transfer path.
+            client.start_run(request, idempotency_key="inv-ws")
         client.start_run({**request, "continueFrom": "run-remote-1"}, idempotency_key="inv-ws-next")
         client.engine_ref = {**client.engine_ref, "workspace": "/srv/undeclared"}
         with pytest.raises(ClaudexorUnavailable) as undeclared:

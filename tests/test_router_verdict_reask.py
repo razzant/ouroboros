@@ -343,11 +343,11 @@ def test_openrouter_targets_ask_for_the_routing_receipt():
 @pytest.fixture
 def global_routing(monkeypatch):
     """The global ``OUROBOROS_OR_PROVIDER`` seen by the routing resolver, other keys untouched."""
-    import ouroboros.llm_routing as llm_routing
+    from ouroboros import llm_route_options
 
-    real = llm_routing.runtime_setting
+    real = llm_route_options.runtime_setting
     value = json.dumps({"data_collection": "deny", "allow_fallbacks": True})
-    monkeypatch.setattr(llm_routing, "runtime_setting", lambda key, *args, **kwargs: (
+    monkeypatch.setattr(llm_route_options, "runtime_setting", lambda key, *args, **kwargs: (
         value if key == "OUROBOROS_OR_PROVIDER" else real(key, *args, **kwargs)))
     return json.loads(value)
 

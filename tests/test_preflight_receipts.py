@@ -773,7 +773,7 @@ def test_the_exhibit_never_claims_a_run_for_a_candidate_edited_after_it(tmp_path
     # The green run stays visible as what it was: a pass of the earlier bytes, not of these.
     assert (run["outcome"], run["relation"], run["differs"]) == ("passed", "other_bytes", ["tree"])
     section = receipts.execution_section({**exhibit, "observed": [run]})
-    assert "gate passed" not in section and "PASSED, on OTHER bytes (differs: tree)" in section
+    assert "gate passed" not in section and "PASSED; recorded Git inputs differ from the live checkout" in section
     assert "Not proof here" in section
 
 

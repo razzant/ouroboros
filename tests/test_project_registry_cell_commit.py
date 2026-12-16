@@ -6,6 +6,7 @@ import os
 import stat
 import sys
 import time
+from unittest.mock import patch
 
 import pytest
 
@@ -72,8 +73,13 @@ def _require_native_clone(root):
 def _assert_bound(path, witness):
     raw = path.read_bytes()
     assert witness.read_bytes() == raw
-    assert not os.path.samestat(path.stat(), witness.stat())
-    assert stat.S_IMODE(witness.stat().st_mode) == 0o600
+    info = witness.stat()
+    assert not os.path.samestat(path.stat(), info)
+    if os.name == "nt":
+        # Windows chmod controls only the read-only flag. Check the requested mode at staging below.
+        assert not info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY
+    else:
+        assert stat.S_IMODE(info.st_mode) == 0o600
     proof = recovery._released_proof(path)
     assert proof is not None
     assert proof["digest"] == hashlib.sha256(raw).hexdigest()
@@ -208,7 +214,8 @@ def test_no_clone_does_not_add_a_payload_pass(tmp_path, monkeypatch, platform_ca
     monkeypatch.setattr(artifact_storage, "clone_file", clone)
     qualified = recovery._released_proof(path) is not None
     calls = _observe_writes(monkeypatch)
-    registry.update_project(tmp_path, "room-0000", pinned=False)
+    with patch.object(recovery, "_staged_bytes", wraps=recovery._staged_bytes) as staging:
+        registry.update_project(tmp_path, "room-0000", pinned=False)
     raw = path.read_bytes()
     assert raw == utils.machine_json(json.loads(raw)).encode("utf-8")
     expected = [("primary", len(raw))] + ([("witness", len(raw))] if qualified else [])
@@ -219,6 +226,7 @@ def test_no_clone_does_not_add_a_payload_pass(tmp_path, monkeypatch, platform_ca
         assert not probe
     assert all(not staged.exists() for staged in probe), "an unused clone must not outlive fallback"
     if qualified:
+        staging.assert_any_call(witness, raw, 0o600)
         assert _assert_bound(path, witness) == raw
 
 

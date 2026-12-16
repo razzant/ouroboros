@@ -16,6 +16,7 @@ the reviewers' verdict of the version they saw. No review holds a delivery: Bloc
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import logging
@@ -24,6 +25,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.result_material import RESULT_WORDS_SOURCE, answer_text, produced_material
+from ouroboros.tools.review_subject import FrozenSubject
 
 log = logging.getLogger(__name__)
 
@@ -75,29 +77,32 @@ _READ_IN_PLACE = ("Every produced file the subject names has the exact copy name
                   "without a retained copy is an unverified gap (the subject says why); unverified live-path contents are not proof. "
                   "A copy stands alone under its digest name: a page's links to its stylesheet, pictures or scripts do not resolve "
                   "there; any of those files the task produced is named in the subject under its own path.")
-# Each delivery's means, as facts: a packet seat holds only the text; a session seat on another computer reaches only what
-# was staged for it there (``remote_workspace``: nothing a text merely mentions travels).
+# A packet seat holds only the text. Every session seat reads the same brief: one on another computer receives the
+# retained subject and copies it names, exactly, and its host path map (``result_host_sources``, #5066).
 _PACKET_MEANS = ("You have no tools and cannot open any file: you have only the text below. A produced file marked \"no "
                  "excerpt\", and the part of a text file past its excerpt, were not shown to you.")
-_REMOTE_COPIES = ("This session runs on another computer: the exact copies the subject names are on the Ouroboros "
-                  "host, and only what lies inside the folder staged for you travelled there; a file you could not "
-                  "open is a gap you name.")
+# What a seat on another computer was told before those files travelled to it. No brief sends it now; the contract of
+# a panel naming no engine keeps it, so that panel's unchanged briefs keep the reviews already paid for.
+_EARLIER_REMOTE = ("This session runs on another computer: the exact copies the subject names are on the Ouroboros "
+                   "host, and only what lies inside the folder staged for you travelled there; a file you could not "
+                   "open is a gap you name.")
 
 
-def result_contract_fingerprint() -> str:
+def result_contract_fingerprint(*, remote: bool = False) -> str:
     """The review contract of a result wave's reuse identity (``commit_gate.commit_review_contract_fingerprint``
     over ``result_contract_words``)."""
     from ouroboros.tools.commit_gate import commit_review_contract_fingerprint
 
-    own, packet, retrieving = result_contract_words()
+    own, packet, retrieving = result_contract_words(remote=remote)
     return commit_review_contract_fingerprint(own, packet=packet, retrieving=retrieving, layer=RESULT_LAYER, shape="array")
 
 
-def result_contract_words() -> Tuple[list, list, list]:
+def result_contract_words(*, remote: bool = False) -> Tuple[list, list, list]:
     """``(every seat, packet, retrieving)``: the result brief's own text over fixed placeholders in these branches
     (the head with and without the author's words, the subject's frame of what was asked, produced and verified,
     the packet's and a retrieving seat's composition). The rubric (a guide), the request, the reply, the produced
-    material and the receipts are data."""
+    material and the receipts are data. A panel naming no remote engine keeps ``_EARLIER_REMOTE``'s variants: its
+    seats' briefs are unchanged, and so is its identity."""
     from ouroboros.owner_words import reviewer_words_material
     from ouroboros.review_evidence_sections import readings_words_material
     from ouroboros.review_words import words_material
@@ -114,9 +119,17 @@ def result_contract_words() -> Tuple[list, list, list]:
            *reviewer_words_material(),
            *words_material(RESULT_WORDS_SOURCE), *(answer_text(reply=reply, produced=material, verification="⟨verification⟩")
              for reply, material in (("⟨reply⟩", produced), ("", {})))]
+    retrieving = [_retrieving_task("⟨head⟩", source, "⟨subject⟩") for source in ("⟨source⟩", None)]
+    if not remote:
+        earlier = f"⟨head⟩\n\n{_READ_IN_PLACE} {_EARLIER_REMOTE}\n\n---\n\n# THE SUBJECT\n\n⟨subject⟩"
+        retrieving = [retrieving[0], earlier, retrieving[1], earlier]
+    else:
+        from ouroboros.tools.review_brief_coupling import paged_review_text
+
+        own.extend(paged_review_text("⟨text⟩", {"path": "⟨path⟩", "sha256": "⟨sha⟩"}, label=f"review {field}",
+                                     delegated=False, mapped_path="⟨host path⟩") for field in ("prompt", "instructions"))
     return (own, [RESULT_USER_TURN, triad_stable_head(RESULT_LAYER, ""), _packet_prompt("⟨head⟩", "⟨subject⟩")],
-            [_retrieving_task("⟨head⟩", source, "⟨subject⟩", remote=remote) for source in ("⟨source⟩", None)
-             for remote in (False, True)])
+            retrieving)
 
 
 def latest_reply(ctx: Any) -> str:
@@ -218,8 +231,6 @@ def earlier_request_subject(ctx: Any, subject: Any, rows: Optional[List[Dict[str
     (its record is found by it; ``_request_changed_text`` then names every row of my human); a pending one cannot be
     rejoined without its text, so it yields ``(row, None)``: that same running review is still the one owed (its record
     id read at $0, a failed rejoin's explicit choice in ``_owed_wave``), never a reason to seat a second wave."""
-    import dataclasses
-
     for row in rows if rows is not None else _result_rows(ctx):
         recorded = row.get("subject") or {}
         if (str(recorded.get("tree_sha") or "") != subject.tree_sha or row.get("state") != state
@@ -231,9 +242,9 @@ def earlier_request_subject(ctx: Any, subject: Any, rows: Optional[List[Dict[str
                 continue
         text = _retained_subject_text(ctx, str(recorded.get("diff_sha") or ""))
         if text.startswith(_SUBJECT_HEAD):
-            return row, dataclasses.replace(subject, diff_text=text, diff_sha=hashlib.sha256(text.encode("utf-8")).hexdigest())
+            return row, _historical_subject(subject, text, hashlib.sha256(text.encode("utf-8")).hexdigest())
         if state == "settled" and recorded.get("diff_sha"):
-            return row, dataclasses.replace(subject, diff_text="", diff_sha=str(recorded["diff_sha"]))
+            return row, _historical_subject(subject, "", str(recorded["diff_sha"]))
         if state == "pending" and row.get("record_id"):
             return row, None
     return None
@@ -277,14 +288,32 @@ def running_earlier_request(ctx: Any, subject: Any) -> Any:
     found = earlier_request_subject(ctx, subject, state="pending")
     return found[1] if found is not None and found[1] is not None else subject
 
+
+@dataclasses.dataclass(frozen=True)
+class FrozenResult(FrozenSubject):
+    """A frozen result subject with what its text names from the inventory: each retained copy as ``(path, sha256,
+    size)`` and the workspace the task changed ("" when none), for a seat on another computer
+    (``result_host_sources``); never the wave's identity, which the text already binds."""
+
+    copies: Optional[Tuple[Tuple[str, str, int], ...]] = dataclasses.field(default=(), compare=False)
+    workspace: str = dataclasses.field(default="", compare=False)
+
+
+def _historical_subject(subject: Any, text: str, digest: str, **changes: Any) -> Any:
+    """A collection key, not fresh evidence. Its exact materials ride only in the recorded start."""
+    if isinstance(subject, FrozenResult):
+        changes["copies"] = None
+    return dataclasses.replace(subject, diff_text=text, diff_sha=digest, **changes)
+
+
 def result_subject(ctx: Any, request: Any, *, governance_root: Any, answer: Optional[str] = None,
                    produced: Optional[Dict[str, Any]] = None) -> Any:
-    """The frozen result subject of this call (``review_subject.FrozenSubject``): its text, its sha as
+    """The frozen result subject of this call (``FrozenResult``): its text, its sha as
     the wave's identity, and as root the folder its retrieving seats read (the workspace the task
     changed, else the folder holding the retained subject). ``answer`` is the host's delivery text
     (the Required floor); a mind's call names its reply in ``request.answer`` or reviews its latest."""
     from ouroboros.tools.review_change import ReviewChangeArgumentError
-    from ouroboros.tools.review_subject import FrozenSubject, ReviewSubjectSpec
+    from ouroboros.tools.review_subject import ReviewSubjectSpec
 
     reply = str(answer if answer is not None else (getattr(request, "answer", "") or latest_reply(ctx)) or "")
     produced = produced if produced is not None else produced_material(ctx)
@@ -298,11 +327,14 @@ def result_subject(ctx: Any, request: Any, *, governance_root: Any, answer: Opti
     root = produced["workspace"] or (str(source.parent) if source else str(pathlib.Path(ctx.drive_root)))
     spec = ReviewSubjectSpec(root_kind=RESULT_ROOT_KIND, root=root, kind=RESULT_KIND, governance_root=str(governance_root),
                              surface="result", body_fact="unknown", body_how="", layer=RESULT_LAYER)
-    return FrozenSubject(spec=spec, diff_text=text, diff_sha=digest, tree_sha=answer_sha, parent_sha="",
-                         name_status=tuple(("M", str(item["path"])) for item in produced["files"]))
+    return FrozenResult(spec=spec, diff_text=text, diff_sha=digest, tree_sha=answer_sha, parent_sha="",
+                        name_status=tuple(("M", str(item["path"])) for item in produced["files"]),
+                        copies=tuple(dict.fromkeys((str(item["retained"]), str(item["sha256"]), int(item["size"]))
+                                                   for item in produced["files"] if item.get("retained"))),
+                        workspace=str(produced["workspace"] or ""))
 
 
-def subject_source(ctx: Any, text: str) -> Optional[pathlib.Path]:
+def subject_source(ctx: Any, text: str, *, loose: bool = False) -> Optional[pathlib.Path]:
     """The subject's exact text, retained once in the task's artifact store (write-once by digest:
     the same text is the same file); ``None`` when it could not be retained."""
     from ouroboros.artifacts import persist_exact_text_source, task_artifact_dir_path
@@ -311,7 +343,8 @@ def subject_source(ctx: Any, text: str) -> Optional[pathlib.Path]:
     if root is None or not task_id:
         return None
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    exact, ref, gap = persist_exact_text_source(root, task_id, source_id=f"result-subject-{digest[:16]}", text=text)
+    exact, ref, gap = persist_exact_text_source(root, task_id, source_id=f"result-subject-{digest[:16]}", text=text,
+                                                loose=loose)
     if gap or exact != text or not ref.get("path"):
         log.warning("result subject of %s not retained: %s", task_id, gap.get("reason") if gap else "readback mismatch")
         return None
@@ -337,12 +370,28 @@ def _packet_prompt(head: str, subject_text: str) -> str:
     return f"{_packet_head(head)}\n\n---\n\n# THE SUBJECT\n\n{subject_text}"
 
 
-def _retrieving_task(head: str, source: Any, subject_text: str, *, remote: bool = False) -> str:
-    """A retrieving seat's brief; ``remote``: the seat's session runs on an engine other than the owned one, so it is
-    not sent to the subject's path on the host (the subject is inline below)."""
-    where = _READ_SUBJECT.format(source=source) if source and not remote else ""
-    means = f"{_READ_IN_PLACE} {_REMOTE_COPIES}" if remote else _READ_IN_PLACE
-    return f"{head}\n\n{where}{means}\n\n---\n\n# THE SUBJECT\n\n" + subject_text
+def _retrieving_task(head: str, source: Any, subject_text: str) -> str:
+    """Every retrieving seat's one brief: the retained subject's path when it was retained, the copies to read, and
+    the subject inline below."""
+    where = _READ_SUBJECT.format(source=source) if source else ""
+    return f"{head}\n\n{where}{_READ_IN_PLACE}\n\n---\n\n# THE SUBJECT\n\n" + subject_text
+
+
+def result_host_sources(ctx: Any, subject: Any, source: Any) -> Dict[str, Any]:
+    """What a seat whose engine stages its start receives beside the brief (#5066): the retained subject text and
+    the retained copies the inventory chose, read confined from this task's store and bound to their sha256 and size
+    (``remote_workspace``), never a live path, a sibling or a folder. A neutral root supplies no files; a project
+    supplies its ordinary workspace but no reserved review views or nested task store."""
+    from ouroboros.artifacts import task_artifact_dir_path
+
+    task_id = str(getattr(ctx, "task_id", "") or "")
+    rows = [(str(source), subject.diff_sha, len(subject.diff_text.encode("utf-8")))] if source else []
+    rows.extend(subject.copies or ())
+    store = str(task_artifact_dir_path(ctx.drive_root, task_id)) if task_id else ""
+    return {"_host_inputs": [{"path": path, "kind": "input", "type": "file", "root": store, "sha256": sha, "size": size}
+                             for path, sha, size in dict.fromkeys(rows)] if store else [],
+            "_result_source": {"neutral": not subject.workspace, "store": store, "drive": str(ctx.drive_root),
+                               "task_id": task_id}}
 
 
 def prepare_result_review(ctx: Any, subject: Any, *, goal: str = "", scope: str = "",
@@ -365,21 +414,26 @@ def prepare_result_review(ctx: Any, subject: Any, *, goal: str = "", scope: str 
     count = len(row_plan.get("models") or [])
     row_plan["parts"] = [("result",)] * count
     head = _brief_head(goal=goal, scope=scope, review_rebuttal=review_rebuttal)
-    source = subject_source(ctx, subject.diff_text)
+    remote = isinstance(subject, FrozenResult) and any(row_plan.get("engines") or [])
+    if remote and (subject.copies is None or subject.copies and not getattr(ctx, "task_id", "")):
+        ctx._last_review_block_reason = "degraded_source_unreachable"
+        return None, "⚠️ REVIEW_BLOCKED: Remote result sources are not bound to this task's current start.", True
+    source = subject_source(ctx, subject.diff_text, loose=True) if remote else subject_source(ctx, subject.diff_text)
     tasks, policies, shas = [""] * count, [None] * count, [""] * count
+    task = _retrieving_task(head, source, subject.diff_text)
+    digest = hashlib.sha256(task.encode("utf-8")).hexdigest()
     texts: Dict[str, str] = {}
     manifests: List[Dict[str, Any]] = []
-    engines = list(row_plan.get("engines") or [])  # '' = the owned engine (an absent tail too)
     for index in range(count):
         if not row_plan_retrieves(row_plan, index):
             continue
-        task = _retrieving_task(head, source, subject.diff_text, remote=bool(index < len(engines) and engines[index]))
-        digest = hashlib.sha256(task.encode("utf-8")).hexdigest()
         tasks[index], shas[index], texts[digest] = task, digest, task
         policies[index] = {"output_contract": REVIEW_JSON_ARRAY_CONTRACT, "output_shape": "array"}
         manifests.append({"slot_id": str(row_plan["slot_ids"][index]), "delivery": "retrieving", "parts": ["result"],
                           "brief_chars": len(task), "sha": {"brief": digest}})
     row_plan.update(session_tasks=tasks, session_policies=policies, brief_shas=shas)
+    if texts and remote:
+        row_plan["session_host_sources"] = result_host_sources(ctx, subject, source)
     routes = list(row_plan.get("routes") or [])
     accesses = list(row_plan.get("session_accesses") or [""] * len(routes))
     seats = [SimpleNamespace(route=route, session_access=access) for route, access in zip(routes, accesses)]
@@ -969,8 +1023,6 @@ def _other_version(ctx: Any, subject: Any, rows: List[Dict[str, Any]], *, state:
     (``_refusal_stands``) never hides an older one, and answers only when nothing older does, never for Required. A settled
     one unreadable now is that known review: ``None`` with its id left in ``ctx._result_review_unread``
     (``_unread_review``), never a floor bought over it. Never a child's (``_result_rows``)."""
-    import dataclasses
-
     stale = None
     if state == "settled":
         ctx._result_review_unread = ""
@@ -991,7 +1043,7 @@ def _other_version(ctx: Any, subject: Any, rows: List[Dict[str, Any]], *, state:
         text = _retained_subject_text(ctx, str(recorded.get("diff_sha") or ""))
         if not text.startswith(_SUBJECT_HEAD):
             return row, None  # the running review still owed; rejoining it is a collection gap (``_owed_wave``)
-        return row, dataclasses.replace(subject, diff_text=text, diff_sha=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        return row, _historical_subject(subject, text, hashlib.sha256(text.encode("utf-8")).hexdigest(),
                                         tree_sha=str(recorded.get("tree_sha") or subject.tree_sha))
     return None if required else stale
 

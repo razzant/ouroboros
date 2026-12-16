@@ -70,6 +70,7 @@ def _retained_copy(root: Any, task_id: str, item: Dict[str, Any], registration: 
     (``artifacts.copy_artifact_file``: a block-sharing clone where the filesystem gives one, else a verified full copy, at
     any size; a shelf file's from the HANDLE it was verified through, never its path), so a later write to the live path
     never changes what the subject names; else why none exists. No REGISTRATION flag makes a file its own copy."""
+    from ouroboros.artifact_storage import sparse_file_sink
     from ouroboros.artifacts import actor_source_reference, copy_artifact_file, stream_artifact_file, task_artifact_dir_path
     from ouroboros.payload_release_state import file_release_gap
     from ouroboros.task_custody import task_custody_lock
@@ -100,7 +101,8 @@ def _retained_copy(root: Any, task_id: str, item: Dict[str, Any], registration: 
             try:
                 if handle is None and work_domain.is_work(item["path"]):  # a held handle is the source, always
                     with tempfile.TemporaryFile() as spool:
-                        work_domain.measure(item["path"], spool)
+                        with sparse_file_sink(spool) as output:
+                            work_domain.measure(item["path"], output)
                         spool.flush()
                         copy_artifact_file(spool, temporary, expected=identity, mode=0o444)
                 else:

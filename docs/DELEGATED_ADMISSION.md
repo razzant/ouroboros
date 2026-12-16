@@ -147,8 +147,9 @@ On either engine each new or changed file becomes a task file before discard, wi
 (`<stem>-<12 hex>` and its suffix, longer where a file has it there) that no write to the task's files
 (`artifact_store`, in any mode) or copy-back changes (`returned_file_block`: a changed version takes a name of its own;
 another writer's file is never taken for the result, whatever its bytes), its row's `read` naming those exact bytes for
-any reader (`delegate_folder_results.publish_results`; a clone where the volume makes one, else a second copy of the
-captured bytes: a remote copy's within this Mac's free-space floor, a local one's where they fit; where the task's
+any reader (`delegate_folder_results.publish_results`; a clone where the volume makes one, else a verified stream
+that skips zero blocks in the fresh POSIX file, with admission by logical size: a remote copy's within this Mac's
+free-space floor, a local one's where they fit; where the task's
 files' volume makes neither a hard link nor an exclusive rename, no name is taken over one found free: each result
 stays in the capture, not published, its row naming why and its `capture` address). Its one home is the task's
 canonical store: a forked run's store gets no copy, that run's result review and stored row read it there (an unread
@@ -179,7 +180,15 @@ unreadable or unavailable file (including a slot a Free moved without settling),
 `artifact_store` socket, a Free crossing the walk, or an unreadable schedule receipt refuses the start
 (`readonly_inputs_unavailable`). A `task_drive` entry must resolve to the path the walk found: a rewritten name
 could mistake a file for a socket. The walk's `InputUnavailable` errors suggest a nonempty `input_files` selection;
-raw I/O errors may report only their cause. Denied or released entries and admitted `task_drive` sockets are left out.
+raw I/O errors may report only their cause. Failed staging removes the invocation folder when it can still
+verify ownership. Denied or released entries and admitted `task_drive` sockets are left out.
+On POSIX, streaming into fresh staging and capture files skips zero ranges in one pass; the filesystem
+can still allocate around writes (observed for short holes on APFS). This includes local or remote
+folder captures, named evidence, residual staging, mapped work-file preimages and the loose fallback for a verified
+capture when its public source container is damaged.
+Size and SHA-256 cover every logical byte; the scanner reads the full stream.
+Other platforms write those bytes without sparse staging.
+
 A folder no private copy serves (data-drive subfolder or ignored folder) refuses and names `access='readonly'`.
 Fresh direct starts derive omitted mode from effective access: `ask` for readonly (explicit, Observe or a
 Presence ceiling without a write grant), `agent` otherwise. Fresh assigned starts use their assigned mode if
@@ -448,7 +457,13 @@ different: check for the late start result before requesting another.
 
 The selecting task's artifact store retains verified bytes under
 `source_handles/delegated_readonly_inputs/<invocation|scheduled-<child>>/inputs/selected/<sha256[:16]>/<name>`
-with an `inputs.json` source map. A schedule receipt gives the caller its absolute
+with an `inputs.json` source map. Ordinary local selections and their restaged copies use the verified
+copier with the source's permission bits and fresh timestamps. Immutable or append-only sources stream
+without passing on flags that would block renaming or removal. A failed retention attempt removes its
+incomplete folder when it can still verify ownership. During copying, an error removing an owned
+staging file is logged if a copy refusal is already in flight, preserving its per-entry results.
+A cleanup error on its own fails preparation.
+A schedule receipt gives the caller its absolute
 `read_file` address, subject to ordinary read policy. A colliding occupied address refuses. Long paths
 can still fail on Windows. Source handles survive drive retirement, stay out of
 deliverables and automatic lineage walks, and can themselves be selected explicitly.
@@ -457,7 +472,21 @@ One receipt row names each retained file, its full hash, size, source and local 
 A range has one row per product. Prepared is not read. Native `read_file` reads
 and hashes the entire file per page; smaller pages bound delivery, not file I/O.
 
-A folderless session restages and verifies the files inside its scope (`carrier: scope`).
+A folderless session verifies and restages retained bytes inside its scope (`carrier: scope`).
+A failure after retention names the retained `inputs.json`, not scratch copies as delivered.
+For a managed transfer with an unconfirmed process end, `cause: work_domain_unsettled`
+distinguishes that preparation process; the model start itself was not sent.
+Cleanup cannot decide that a managed process has ended.
+`cause: work_domain_not_started` identifies a `RuntimeError` marked `process_not_started=True`,
+for example during the `network: none` check. `FileNotFoundError` from `require_cli()` takes the
+ordinary file-error path. Neither leaves a process to settle. A scheduled `input_files`
+selection refuses either failure while copying as `input_files_unavailable`;
+an unmarked runtime error still reaches the caller unchanged.
+Separate selections retain separate sets, even for the same bytes. Without clones or sparse
+allocation, allow space for both retention and restaging. A managed work-domain start also
+spools a full-byte tar and unpacks a separate work copy (`work_domain.import_tree`); the spool
+closes on exit, and the work copy follows the session scratch custodian (PERSISTENCE).
+Staging's sparse layout is not a guarantee for that transport or for a remote engine's copy (§2).
 A bound folder keeps its scope/cwd and gets verified absolute paths (`outside_scope_path`);
 the harness determines native read reach. A plan-thread turn keeps its recorded
 `repoRoot`, stages no lineage, names new copies outside it and refuses a missing

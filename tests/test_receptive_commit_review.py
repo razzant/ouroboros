@@ -709,14 +709,17 @@ def test_a_held_collection_keeps_the_paid_wave_s_own_tests_fact(author, monkeypa
     settled, reference = _closed_uncollected_wave(a)
     from ouroboros.tools import commit_gate
 
-    assert _record(a, reference)["tests"] == {"policy": "run", "result": "passed", "proof": "candidate_bound"}
+    record = _record(a, reference)
+    passed = {"policy": "run", "result": "passed", "proof": "candidate_bound",
+              "tested": record["preflight_execution"]["tested"]}
+    assert record["tests"] == passed
     (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
     outcome = {}
     _join(_commit(a, outcome))
 
     assert outcome["result"].startswith("Review outcome returned before commit."), outcome["result"]
     assert commit_gate._review_tests_facts(a.ctx, True)["policy"] == "NOT_RUN", "the newer file is not the tested checkout"
-    assert _record(a, reference)["tests"] == {"policy": "run", "result": "passed", "proof": "candidate_bound"}
+    assert _record(a, reference)["tests"] == passed
     assert sorted(a.reviewer.rounds) == ["m1", "m2"]
 
 
@@ -734,7 +737,11 @@ def test_a_collection_that_runs_the_tests_records_them(author, monkeypatch):
     _join(_commit(a, collected))
 
     assert collected["result"].startswith("Review outcome returned before commit."), collected["result"]
-    assert _record(a, reference)["tests"] == {"policy": "run", "result": "passed", "proof": "candidate_bound"}
+    record = _record(a, reference)
+    tests = record["tests"]
+    assert tests == {"policy": "run", "result": "passed", "proof": "candidate_bound", "tested": {
+        **a.ctx._preflight_test_proof.tested_checkout, "worktree_vs_subject": "same_git_inputs"}}
+    assert record["preflight_execution"]["status"] == "not_run"  # the original seat still saw the skip
     assert sorted(a.reviewer.rounds) == ["m1", "m2"]
 
 

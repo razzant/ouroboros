@@ -308,9 +308,9 @@ packet publication failure gives exit 3 without replacing the judgment.
 reviewer is paid the lane runs the proposal's hermetic test suite in an
 isolated checkout of the same frozen `base..head` subject: a failure is the
 typed `tests_preflight_blocked` refusal (exit 3, nothing dispatched, no
-record), and a pass lands on the review record of that exact tree as
-`tests={policy: run, result: passed, proof: candidate_bound, tree_sha}`. The
-review operation itself runs no tests, so a record without that attachment
+record). A pass records `tests.proof: candidate_bound` on that tree and
+`tests.tested`: the proposal's base HEAD, working Git tree and checkout index.
+The review runs no tests, so a record without that attachment
 says `NOT_RUN`; the verification of section 4 is still yours to run and
 report.
 

@@ -11,7 +11,7 @@ import logging
 import pathlib
 from typing import Any, Dict, List, Optional, Sequence
 
-from ouroboros.preflight_receipts import exhibit_handback
+from ouroboros.preflight_receipts import commit_test_run, exhibit_handback, passed_test_fact, staged_test_subject
 from ouroboros.review_cycles import (REASON_REVIEW_CYCLES_EXHAUSTED, allowance_field, allowance_words,
                                      code_review_allowance, paid_review_pool, review_max_cycles)
 from ouroboros.review_owner_custody import stamp_paid_review_owner
@@ -181,7 +181,8 @@ def resolve_root_task_id(ctx: ToolContext) -> str:
 
 def commit_review_contract_fingerprint(own: Sequence[str] = (), *, packet: Optional[Sequence[str]] = None,
                                        retrieving: Sequence[str] = (), layer: str = "body",
-                                       surface: str = "multi_model_review", shape: str = "two_part") -> str:
+                                       surface: str = "multi_model_review", shape: str = "two_part",
+                                       packet_frames: bool = False) -> str:
     """Identity of the commit gate's live review contract (Q22): the digest of
     ``commit_review_contract_material``. A changed fingerprint lapses
     free-refusal/replay authority (a new paid review is allowed and refusals
@@ -189,7 +190,7 @@ def commit_review_contract_fingerprint(own: Sequence[str] = (), *, packet: Optio
     matches, so nothing is refused on it."""
     try:
         material = commit_review_contract_material(own, packet=packet, retrieving=retrieving, layer=layer,
-                                                   surface=surface, shape=shape)
+                                                   surface=surface, shape=shape, packet_frames=packet_frames)
         return hashlib.sha256(json.dumps(material, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
     except Exception:
         log.debug("commit review contract fingerprint unavailable (fail-open)", exc_info=True)
@@ -198,7 +199,8 @@ def commit_review_contract_fingerprint(own: Sequence[str] = (), *, packet: Optio
 
 def commit_review_contract_material(own: Sequence[str] = (), *, packet: Optional[Sequence[str]] = None,
                                     retrieving: Sequence[str] = (), layer: str = "body",
-                                    surface: str = "multi_model_review", shape: str = "two_part") -> dict:
+                                    surface: str = "multi_model_review", shape: str = "two_part",
+                                    packet_frames: bool = False) -> dict:
     """What the review contract is: the one wave's seat roster + routes, the
     ``parts`` each seat is asked (one brief, two parts), the recorded authority, the shipped
     prompt contract (contract A, contract B, the required-source policy version)
@@ -276,7 +278,7 @@ def commit_review_contract_material(own: Sequence[str] = (), *, packet: Optional
             "prompt_contract": [REVIEW_PREAMBLE, CRITICAL_FINDING_CALIBRATION, REVIEW_JSON_ARRAY_CONTRACT,
                                 REVIEW_TWO_PART_OBJECT_CONTRACT, SCOPE_REQUIRED_SOURCES_POLICY],
             "brief": seat_brief_material(row_plan, layer=layer, surface=surface, shape=shape, own=own, packet=packet,
-                                         retrieving=retrieving)}
+                                         retrieving=retrieving, packet_frames=packet_frames)}
 
 
 def count_paid_review_cycles(ctx: ToolContext, *, root_task_id: str) -> int:
@@ -1429,7 +1431,8 @@ def _review_ledger_facts(ctx: ToolContext, commit_message: str, *, goal: str, sc
         "degraded_reasons": list(getattr(ctx, "_review_degraded_reasons", []) or []),
         "critical_findings": list(combined_findings or getattr(ctx, "_last_review_critical_findings", []) or []),
         "advisory_findings": list(getattr(ctx, "_last_review_advisory_findings", []) or []),
-        "tests": _review_tests_facts(ctx, getattr(ctx, "_preflight_tests_passed", None)),
+        "tests": _review_tests_facts(ctx, getattr(ctx, "_preflight_tests_passed", None),
+                                     subject=staged_test_subject(pre_fingerprint)),
         "test_request": dict(getattr(ctx, "_commit_test_request", None) or {}),
         "preflight": _review_preflight_facts(ctx),
         # The exhibit frozen before this attempt's dispatch, never re-derived at settle.
@@ -1457,7 +1460,7 @@ def name_review_record(ctx: ToolContext, result: Any) -> Any:
     return append_published_text(ctx, result, suffix)
 
 
-def _review_tests_facts(ctx: ToolContext, tests_passed: Any) -> Dict[str, Any]:
+def _review_tests_facts(ctx: ToolContext, tests_passed: Any, *, subject: Optional[tuple] = None) -> Dict[str, Any]:
     """What THIS call's tests gate established (``_tests_gate_outcome``), for a dispatching wave and a settling one
     alike: a suite this runner executed red is a failed run (Cyber Pro dispatches past it), a runner that could not
     execute one is unknown, never failed. Passed requires a proof covering this tree/index/workload, not merely a
@@ -1465,10 +1468,10 @@ def _review_tests_facts(ctx: ToolContext, tests_passed: Any) -> Dict[str, Any]:
     refusal means tests never started, even when an older proof still covers the tree.
     """
     gate = getattr(ctx, "_tests_gate_outcome", None)
-    if gate == "failed":
-        return {"policy": "run", "result": "failed", "reason": "tests_preflight_blocked"}
-    if gate == "interrupted":
-        return {"policy": "run", "result": "unknown", "reason": "tests_interrupted"}
+    if gate in ("failed", "interrupted"):
+        return {"policy": "run", "result": "failed" if gate == "failed" else "unknown",
+                "reason": "tests_preflight_blocked" if gate == "failed" else "tests_interrupted",
+                **{key: value for key, value in commit_test_run(ctx).items() if key != "outcome"}}
     if gate in ("not_started", "unavailable"):
         return {"policy": "NOT_RUN", "result": "unknown", "reason": (
             "tests_not_started" if gate == "not_started" else "tests_execution_unavailable")}
@@ -1484,7 +1487,7 @@ def _review_tests_facts(ctx: ToolContext, tests_passed: Any) -> Dict[str, Any]:
     if bound and isinstance(exhibit, dict) and exhibit.get("status") == "not_run":
         return {"policy": "NOT_RUN", "result": "unknown", "reason": "tests_not_started"}
     if bound:
-        return {"policy": "run", "result": "passed", "proof": "candidate_bound"}
+        return passed_test_fact(ctx, subject)
     return {"policy": "NOT_RUN", "result": "unknown", "reason": "tests_proof_not_for_this_candidate"}
 
 

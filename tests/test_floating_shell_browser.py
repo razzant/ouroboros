@@ -815,10 +815,7 @@ def test_a_file_dropped_on_the_bar_while_a_project_leaves_goes_to_the_room_shown
     try:
         page.goto(shell_ui["url"])
         page.wait_for_selector("#chat-messages .chat-message-reply")
-        page.evaluate("() => document.documentElement.style.setProperty('--project-panel-width', '900px')")
-        page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))", PROJECT)
-        page.wait_for_selector("#project-panel.open .chat-message-reply")
-        page.wait_for_timeout(600)
+        _dock_project(page, "900px")
         facts["drop"] = page.evaluate(EXIT_DROP, ["#project-panel-close", OTHER_PROJECT if follow else None])
     finally:
         record(f"room-bar-exit-drop-{'project' if follow else 'main'}-{shell_ui['engine']}", facts)

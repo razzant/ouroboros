@@ -2134,12 +2134,12 @@ def test_an_empty_mode_keeps_its_model_price_and_adds_no_endpoint_read(endpoint_
 
 def test_provider_routing_makes_the_whole_list_the_bound(endpoint_catalog, monkeypatch):
     """An order or preset may admit any endpoint, Ultra included: with routing set only the whole list bounds a call."""
-    from ouroboros import llm_routing
+    from ouroboros import llm_route_options
 
     rows, _ = endpoint_catalog
     rows.append(_endpoint("vendor/ultra", "0.00001", "0.00004", service_tier="ultrafast"))
     assert estimate_cost_optional("vendor/tier-model", 1000, 500, processing_mode="priority") == pytest.approx(0.0115)
-    monkeypatch.setattr(llm_routing, "_resolve_or_provider", lambda routing=None: {"order": ["vendor/ultra"]})
+    monkeypatch.setattr(llm_route_options, "_resolve_or_provider", lambda routing=None: {"order": ["vendor/ultra"]})
     assert estimate_cost_optional("vendor/tier-model", 1000, 500, processing_mode="priority") == pytest.approx(0.03)
     assert estimate_cost_optional("vendor/tier-model", 1000, 500, processing_mode="default") == pytest.approx(0.03)
 
@@ -2149,21 +2149,21 @@ def test_a_candidates_own_routing_fact_outranks_what_the_settings_say_now(endpoi
     without a candidate the settings decide. The host's filters (``require_parameters``/``allow_fallbacks``, as the
     ``resilience``/``repro`` presets) keep a tier pool, never a Flex one: dropping every Flex endpoint may route the
     call normally, so the whole list bounds it."""
-    from ouroboros import llm_routing
+    from ouroboros import llm_route_options
     from ouroboros.pricing import wrapup_screen_bound
 
     rows, _ = endpoint_catalog
     rows.append(_endpoint("vendor/ultra", "0.00001", "0.00004", service_tier="ultrafast"))
-    monkeypatch.setattr(llm_routing, "_resolve_or_provider", lambda routing=None: {"order": ["vendor/ultra"]})
+    monkeypatch.setattr(llm_route_options, "_resolve_or_provider", lambda routing=None: {"order": ["vendor/ultra"]})
     assert estimate_cost_optional("vendor/tier-model", 1000, 500, processing_mode="priority",
                                   routing_pinned=False) == pytest.approx(0.0115)
     for narrowing in ({"allow_fallbacks": True}, {"allow_fallbacks": False, "require_parameters": True}):
-        monkeypatch.setattr(llm_routing, "_resolve_or_provider", lambda routing=None, value=narrowing: dict(value))
+        monkeypatch.setattr(llm_route_options, "_resolve_or_provider", lambda routing=None, value=narrowing: dict(value))
         assert estimate_cost_optional("vendor/tier-model", 1000, 500, processing_mode="priority") == pytest.approx(0.0115)
         assert estimate_cost_optional("vendor/tier-model", 1000, 500, processing_mode="priority",
                                       routing_pinned=True) == pytest.approx(0.03)
         assert estimate_cost_optional("vendor/tier-model", 1000, 500, processing_mode="flex") == pytest.approx(0.03)
-    monkeypatch.setattr(llm_routing, "_resolve_or_provider", lambda routing=None: {})
+    monkeypatch.setattr(llm_route_options, "_resolve_or_provider", lambda routing=None: {})
     assert estimate_cost_optional("vendor/tier-model", 1000, 500, processing_mode="flex") == pytest.approx(0.0025)
     # The last-fit screen reads the same fact: an output-only tariff, the dearest output of the pool it admits.
     for row in rows:

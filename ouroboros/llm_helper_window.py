@@ -83,6 +83,24 @@ def _helper_attempt_context(target: Dict[str, Any], payload: Dict[str, Any]):
         window_witness_bound=True, window_observation_fp=scope, window_record=record)
 
 
+def recipient_scope(target: Dict[str, Any]) -> str:
+    """The opaque binding of the physical target a request resolved (``context_window.bound_target_scope``, as its
+    window observations are scoped), "" where nothing binds it: no credential and no keyless route. The local runtime
+    is keyless, as its route is, and bound by the endpoint it dispatches to (``local_dispatch_base_url``) and the server
+    instance its window evidence already confirmed, if any: read, never asked over the network. A recipient a Max I ask
+    back compares (``compact_context.bound_for``)."""
+    from ouroboros.context_window import bound_target_scope
+
+    try:
+        local = {"keyless": True, "base_url": target.get("local_dispatch_base_url") or target.get("base_url", "")
+                 } if target["provider"] == "local" else {}
+        instance = str(target.get("window_instance_id") or "") if local and target.get("context_window_confirmed") else ""
+        model = target.get("requested_model") or target.get("resolved_model") or target.get("usage_model") or ""
+        return bound_target_scope({**target, **local}, f"{model}@{instance}" if instance else str(model))
+    except Exception:  # an unreadable target binds nothing; the send itself is unchanged
+        return ""
+
+
 def main_wire_ceiling(requested: int, limit, context, target=None, payload=None, *, processing_mode=None,
                       input_counts=None, parameters=frozenset(), serving_window=None, endpoint_offer=None,
                       catalog=None) -> int:
@@ -119,7 +137,6 @@ def main_wire_ceiling(requested: int, limit, context, target=None, payload=None,
                                               total is not None, owner=True))
     work = None
     if reply > MAIN_REPLY_CEILING_TOKENS:
-        from ouroboros.llm_attempt import recipient_scope
         from ouroboros.usage_accounting import current_physical_attempt_predicate
 
         # A route's acknowledgement and a different recipient's total do not add up to proof.

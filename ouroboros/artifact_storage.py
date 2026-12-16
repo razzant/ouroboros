@@ -14,6 +14,7 @@ names this module's exception)."""
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import pathlib
 import shutil
@@ -25,13 +26,17 @@ from contextlib import nullcontext
 from hashlib import sha256
 from typing import Any, Callable, Dict, Optional
 
-from ouroboros.platform_file_rename import publish_exclusive
+from ouroboros.platform_file_rename import publish_exclusive, rename_exclusive
 from ouroboros.temp_sweep import atomic_temp_path as temporary_sibling, is_atomic_temp
 from ouroboros.utils import file_identity
 
+log = logging.getLogger(__name__)
+
 _FICLONE = 0x40049409  # _IOW(0x94, 9, int), <linux/fs.h>
+_COPY_CHUNK = 1 << 20
 FLOOR_BYTES = 64 * 1024  # under it a file gains little and costs one rewrite (decmpfs blocks, FSEvents)
 _BLOCK = 4096  # one allocation block: the least a compression must save
+_ZERO_BLOCK = bytes(_BLOCK)
 # What one lstat decides for good about a file as it stands: a paced pass neither reads nor counts these.
 STAT_SKIPS = ("not_regular", "dataless", "small", "linked", "compressed_already")
 # What is decided without reading the file (that lstat, or one more question to the volume): a paced pass
@@ -44,8 +49,9 @@ _REFUSES_TIMES = stat.UF_IMMUTABLE | stat.UF_APPEND | stat.SF_IMMUTABLE | stat.S
 
 
 def clone_file(source: pathlib.Path, destination: pathlib.Path) -> bool:
-    """Make DESTINATION (which must not exist) a block-sharing clone of SOURCE; ``False`` when this
-    platform or filesystem cannot, with nothing left at DESTINATION, so the caller copies instead.
+    """Make a block-sharing clone of SOURCE at a vacant DESTINATION. On refusal return ``False``
+    without leaving a temporary of our own or removing another writer's entry. If cleanup of our
+    incomplete clone fails, raise the cleanup error instead of trying a streamed copy into that name.
     Only a regular file is cloned: a directory would be cloned whole and a FIFO's open would block,
     so anything else is left to the streamed copy's own typed refusal. Nor is one whose flags refuse
     new times (immutable, append-only): ``clonefile`` carries them, and such a clone also refuses its
@@ -57,14 +63,11 @@ def clone_file(source: pathlib.Path, destination: pathlib.Path) -> bool:
         info = os.stat(source)
         if not stat.S_ISREG(info.st_mode) or getattr(info, "st_flags", 0) & _REFUSES_TIMES:
             return False
-        if sys.platform == "darwin":
-            cloned = _clonefile(source, destination)
-        elif sys.platform.startswith("linux"):
-            cloned = _ficlone(source, destination)
-        else:
-            return False
+        cloned = sys.platform == "darwin" and _clonefile(source, destination)
     except OSError:
         return False
+    if sys.platform.startswith("linux"):
+        cloned = _ficlone(source, destination)  # a failed cleanup must stop copy fallback
     if cloned:
         with contextlib.suppress(OSError):  # the clone stands either way; the caller sets the published times
             os.utime(destination)
@@ -105,21 +108,54 @@ def _ficlone(source: pathlib.Path, destination: pathlib.Path) -> bool:
         reader = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
     except OSError:
         return False
+    owned, cloned = None, False
+    failed = False
     try:
-        if not stat.S_ISREG(os.fstat(reader).st_mode):
-            return False
-        with open(destination, "xb") as writer:
-            try:
+        try:
+            if not stat.S_ISREG(os.fstat(reader).st_mode):
+                return False
+            with open(destination, "xb") as writer:
+                owned = os.fstat(writer.fileno())
                 fcntl.ioctl(writer.fileno(), _FICLONE, reader)
-                return True
-            except OSError:
-                pass
-    except OSError:
-        return False
+        except OSError:
+            return False
+        finally:
+            os.close(reader)
+        cloned = True
+        return True
+    except BaseException:
+        failed = True
+        raise
     finally:
-        os.close(reader)
-    destination.unlink(missing_ok=True)  # the empty file of a refused clone
-    return False
+        if not cloned:
+            unlink_owned_temp(destination, owned, failed=failed)
+
+
+def unlink_owned_temp(path: pathlib.Path, owned: Optional[os.stat_result], *, failed: bool) -> None:
+    """Discard only our temporary. Log removal errors when this attempt is already failing."""
+    if owned is None or not owned.st_ino:
+        return
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            if os.path.samestat(path.lstat(), owned):
+                try:
+                    path.unlink()
+                except PermissionError:
+                    if sys.platform != "win32":
+                        raise
+                    now = path.lstat()
+                    if not os.path.samestat(now, owned):
+                        return  # the failed unlink did not license touching a different entry
+                    if (not stat.S_ISREG(now.st_mode) or now.st_nlink != 1 or now.st_mode & stat.S_IWRITE
+                            or getattr(now, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                        raise
+                    path.chmod(stat.S_IMODE(now.st_mode) | stat.S_IWRITE)
+                    if os.path.samestat(path.lstat(), owned):
+                        path.unlink()
+    except OSError:
+        if not failed:
+            raise
+        log.warning("Could not remove copy temporary at %s", path, exc_info=True)
 
 
 def compression_sibling(path: pathlib.Path) -> pathlib.Path:
@@ -338,6 +374,62 @@ class ArtifactIdentityError(OSError):
         self.source_path, self.source_stamp = source_path, source_stamp
 
 
+def _write_sparse_chunk(sink, chunk: bytes) -> bool:
+    """Write a chunk to a new file, skipping runs of zero blocks. True ends in a hole."""
+    if _ZERO_BLOCK not in chunk and chunk != _ZERO_BLOCK[:len(chunk)]:
+        sink.write(chunk)
+        return False
+    if chunk.count(b"\0") == len(chunk):
+        sink.seek(len(chunk), os.SEEK_CUR)
+        return True
+
+    view = memoryview(chunk)
+    data_at = written_to = 0
+    for offset in range(0, len(chunk), _BLOCK):
+        end = min(offset + _BLOCK, len(chunk))
+        if chunk.startswith(_ZERO_BLOCK[:end - offset], offset):
+            if data_at < offset:
+                if data_at > written_to:
+                    sink.seek(data_at - written_to, os.SEEK_CUR)
+                # Don't pad the last write before a hole. APFS may preallocate the
+                # following range after a block-sized write, even past a seek.
+                tail = chunk[max(data_at, offset - _BLOCK):offset]
+                written_to = offset - (len(tail) - len(tail.rstrip(b"\0")))
+                sink.write(view[data_at:written_to])
+            data_at = end
+    if data_at > written_to:
+        sink.seek(data_at - written_to, os.SEEK_CUR)
+    if data_at < len(chunk):
+        sink.write(view[data_at:])
+    return data_at == len(chunk)
+
+
+class _SparseFileSink:
+    def __init__(self, handle):
+        self.handle = handle
+        self.name = handle.name
+        self.trailing_hole = False
+
+    def write(self, chunk: bytes) -> int:
+        self.trailing_hole = _write_sparse_chunk(self.handle, chunk)
+        return len(chunk)
+
+
+@contextlib.contextmanager
+def sparse_file_sink(handle):
+    """Write logical bytes to a fresh, empty binary file, skipping zero blocks on POSIX.
+
+    The caller owns the file and publishes it only after this context exits successfully.
+    """
+    if os.name != "posix":
+        yield handle
+        return
+    sink = _SparseFileSink(handle)
+    yield sink
+    if sink.trailing_hole:
+        handle.truncate()  # seeking through the last hole leaves EOF at the last write
+
+
 def stream_artifact_file(path: Any, sink: Any = None, *, expected: Any = None) -> Dict[str, Any]:
     """Hash/copy regular bytes in bounded chunks; prove descriptor/path stability
     through EOF and ``expected`` identity before publication. Missing/changing bytes
@@ -359,7 +451,7 @@ def stream_artifact_file(path: Any, sink: Any = None, *, expected: Any = None) -
         if not isinstance(handle.read(0), bytes):
             raise OSError("artifact source must be a binary file")
         handle.seek(0)
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        for chunk in iter(lambda: handle.read(_COPY_CHUNK), b""):
             if sink is not None:
                 sink.write(chunk)
             digest.update(chunk)
@@ -388,7 +480,8 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
     """Publish a verified file copy atomically; preserve any prior bytes on failure. Inside a
     ``task_custody.publication_fence`` a closed generation starts no copy. A block-sharing clone
     (``artifact_storage``) is taken where the filesystem gives one, its own bytes verified; else streamed
-    in bounded chunks. ``clone=False`` always streams (a file a later compression must find unshared). An
+    in bounded chunks, skipping zero blocks on POSIX while hashing their logical zeros. ``clone=False``
+    always streams (a file a later compression must find unshared). An
     int ``mode`` stands in for ``shutil.copystat``: these permission bits and the copy's own times, never the
     source's; a clone keeps only harmless flags and extended attributes (compression included), as
     ``clone_or_copy2``'s does, since an immutable or append-only source is never cloned. ``exclusive`` gives the copy
@@ -404,9 +497,12 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
     temporary = temporary_sibling(destination)  # the atomic signature the temp sweep reaps after a hard kill
     from ouroboros.store import is_sqlite_file, is_wal_index  # a store file streams: a clone opens and closes it
 
+    owned = None
+    failed = False
     try:
         if (clone and source_path is not None and not is_sqlite_file(source_path) and not is_wal_index(source_path)
                 and clone_file(source_path, temporary)):
+            owned = temporary.lstat()
             try:
                 measured = stream_artifact_file(temporary, expected=expected)
             except ArtifactIdentityError:
@@ -415,13 +511,21 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
                 raise
         else:
             with temporary.open("xb") as sink:
-                measured = stream_artifact_file(source, sink, expected=expected)
+                owned = os.fstat(sink.fileno())
+                with sparse_file_sink(sink) as output:
+                    measured = stream_artifact_file(source, output, expected=expected)
         if mode is not None:
             os.chmod(temporary, mode)  # a clone carries the source's mode; the clone seam set its own times
         elif source_path is not None:
             shutil.copystat(source_path, temporary)
-        if not exclusive or publish_exclusive(temporary, destination):
+        if exclusive and sys.platform == "win32" and not temporary.stat().st_mode & stat.S_IWRITE:
+            # A hard link shares the read-only attribute. Use no-replace rename so cleanup needn't change it.
+            rename_exclusive(temporary, destination)
+        elif not exclusive or publish_exclusive(temporary, destination):
             temporary.replace(destination)
         return measured
+    except BaseException:
+        failed = True
+        raise
     finally:
-        temporary.unlink(missing_ok=True)
+        unlink_owned_temp(temporary, owned, failed=failed)

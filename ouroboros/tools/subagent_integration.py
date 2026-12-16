@@ -44,7 +44,6 @@ from ouroboros.tools.join_ledger import (
 from ouroboros.workspace_file_outputs import (
     file_output_states, prepare_file_outputs, verify_file_outputs,
 )
-from ouroboros.review_state import invalidate_advisory_after_mutation
 from ouroboros.runtime_mode_policy import protected_paths_in
 from ouroboros.workspace_copies import protected_apply_refusal, protected_write_admitted
 from ouroboros.contracts.task_constraint import normalize_task_constraint
@@ -179,7 +178,7 @@ def _sha256_file(path: pathlib.Path) -> str:
 # the historical private name stays importable for callers and tests.
 from ouroboros.tools.patch_verdict import decision_reason_refusal, write_patch_verdict as _write_verdict  # noqa: E402
 from ouroboros.tools.patch_staging import (  # noqa: E402
-    index_entries, sparse_absent, stage_applied, staging_receipt, undo_applied,
+    apply_and_stage, apply_failure_detail, apply_failure_receipt, index_entries, sparse_absent, staging_receipt,
 )
 
 
@@ -1247,7 +1246,8 @@ def _apply_to_parent_repo(ctx: ToolContext, child_task_id: str, *, reason: str, 
             f"⚠️ INTEGRATE_PATCH_UNREADABLE: cannot parse {child_task_id} workspace.patch for the "
             f"protected-path check (git apply --numstat failed): {parse_error[:300]}"
         )
-    touched = sorted(patch_touched | {row["path"] for row in file_rows})
+    all_touched = patch_touched | {row["path"] for row in file_rows}
+    touched = sorted(all_touched)
     target_is_body = source_is_system_repo(target, system_repo_dir_for(ctx)) if child_copy else _target_is_system_repo(ctx)
     protected = protected_paths_in(touched) if target_is_body else []
     if protected:
@@ -1264,7 +1264,6 @@ def _apply_to_parent_repo(ctx: ToolContext, child_task_id: str, *, reason: str, 
                 action=f"integrate subagent patch {child_task_id} touching", grant_ok=not is_acting or grant,
             )
 
-    unindexed, reverted = [], False
     if child_copy:
         if refusal := copy_apply_refusal(ctx, target, touched):
             return f"⚠️ INTEGRATE_TARGET_FORBIDDEN: {refusal}"
@@ -1273,91 +1272,84 @@ def _apply_to_parent_repo(ctx: ToolContext, child_task_id: str, *, reason: str, 
                 ctx, target, patch_path, touched, child_copy["baseline_sha"],
                 file_changes=file_rows, file_baseline=child_copy.get("file_baseline", {}),
                 three_way=bool(child_copy.get("source_index_clean") and child_copy.get("target_head") == child_copy["baseline_sha"]),
-                admission_check=lambda: copy_apply_refusal(ctx, target, touched))
+                admission_check=lambda: copy_apply_refusal(ctx, target, touched),
+                locked_preflight=lambda: recovery_path_apply_refusal(target, manifest, all_touched))
         except (OSError, ValueError, KeyError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
-            return f"⚠️ INTEGRATE_APPLY_UNKNOWN: {type(exc).__name__}: {exc}. Inspect the target before another apply; the captured result is retained."
+            outcome = {"uncertain": True, "staging_failure": f"{type(exc).__name__}: {exc}"}
         if outcome.get("lock_error"):  # a busy target is no conflict (06.11): nothing applied, no verdict, result kept
             return f"⚠️ INTEGRATE_NOT_STARTED: {child_task_id} into {target}: the target is busy ({outcome['lock_error']}). Retry later."
-        detail = outcome.get("admission_refusal") or outcome.get("drift_error")
-        if outcome.get("drifted"):
-            detail = "source files changed since copy: " + ", ".join(outcome["drifted"])
-        proc, unindexed = outcome["proc"], outcome.get("unindexed") or []
-        apply_attempted = proc is not None
-        reverted = outcome["reverted"]
-        partial_applied = bool(outcome["staging_failure"] and not reverted)
-        if detail or outcome["staging_failure"] or proc is None:
-            proc = subprocess.CompletedProcess([], 1, "", detail or outcome["staging_failure"] or "copy apply was not attempted")
     else:
         from ouroboros.tools.git import _acquire_git_lock, _release_git_lock
+        from ouroboros.workspace_patch_capture import _looks_like_git_oid
         try:
             _git_lock = _acquire_git_lock(ctx, repo_dir=target)
         except Exception as exc:
             return f"⚠️ INTEGRATE_NOT_STARTED: {child_task_id} into {target}: the target is busy ({type(exc).__name__}: {exc}). Retry later."
-        partial_applied = False
-        apply_attempted = False
         try:
+            if refusal := recovery_path_apply_refusal(target, manifest, all_touched):
+                return refusal
             # Match --index semantics for file results too: never replace a parent's
             # staged preimage merely because its working copy matches the child base.
             index_tree = subprocess.run(
                 ["git", "write-tree"], cwd=str(target), capture_output=True, text=True, check=True,
             ).stdout.strip() if file_rows else ""
             with prepare_file_outputs(file_rows, target, baseline_sha=index_tree) as prepared:
-                indexed = index_entries(target, touched)  # the text patch's paths follow the same membership rule
-                sparse, apply_attempted = sparse_absent(target, touched, indexed), has_patch
-                proc = (subprocess.run(
-                    ["git", "apply", "--3way", "--index", str(patch_path)],
-                    cwd=str(target), capture_output=True, text=True,
-                ) if has_patch else subprocess.CompletedProcess([], 0, "", ""))
-                if proc.returncode == 0:
-                    try:
-                        if file_rows:
-                            apply_attempted = True
-                            prepared.apply()
-                            if not prepared.verify_applied():
-                                raise OSError("file outputs changed before staging")
-                        failure, unindexed = stage_applied(target, touched, indexed)
-                        if failure:
-                            raise OSError(failure)
-                    except Exception as exc:  # undo the whole attempt: text patch, file results, index entries
-                        reverted, problems = undo_applied(
-                            target, patch_path if has_patch else None, prepared, touched, indexed, sparse)
-                        partial_applied = not reverted
-                        detail = (f"rollback incomplete: {problems}" if problems else
-                                  "the patch, file results and index entries were put back; nothing is half-applied")
-                        proc = subprocess.CompletedProcess([], 1, "", f"{exc}; {detail}")
+                indexed = index_entries(target, touched)
+                base = str(manifest.get("base_ref" if manifest.get("base_is_empty_tree") else "base_head") or "")
+                drift, gap = _baseline_drifted_paths(target, base if _looks_like_git_oid(base) else "", sorted(patch_touched))
+                if gap:  # without a known base, only names absent from both the tree and index are safe to reverse
+                    drift = sorted(p for p in patch_touched if p in indexed or _entry_kind(target, p) != "absent")
+                outcome = apply_and_stage(target, patch_path if has_patch else None, prepared if file_rows else None,
+                                          touched, indexed, sparse_absent(target, touched, indexed),
+                                          three_way=True, verify_files=True, unproven=drift)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
-            proc = subprocess.CompletedProcess([], 1, "", str(exc))
+            outcome = {"drift_error": str(exc)}
         finally:
             _release_git_lock(_git_lock)
-    if proc.returncode != 0:
-        stderr = (proc.stderr or proc.stdout or "").strip()
-        conflicts = [ln.strip() for ln in stderr.splitlines() if "conflict" in ln.lower() or "patch failed" in ln.lower()]
-        _write_verdict(
-            ctx, child_task_id, outcome="partially_applied" if partial_applied else "conflict", reason=reason, files=touched,
-            manifest=manifest, applied=partial_applied, conflicts=conflicts or [stderr[:500]],
+    if refusal := outcome.get("preflight_refusal"):
+        return refusal
+    proc, unindexed = outcome.get("proc"), outcome.get("unindexed") or []
+    failure = apply_failure_detail(outcome)
+    reached, reverted = outcome.get("transfer_reached") is True, outcome.get("reverted", False)
+    if not reverted and (reached or (proc is not None and not proc.returncode and not failure)):
+        from ouroboros.tools.commit_gate import _invalidate_advisory
+        _invalidate_advisory(ctx, mutation_root=target, changed_paths=touched, source_tool="integrate_subagent_patch")
+    not_started = outcome.get("not_started")
+    detail = outcome.get("admission_refusal") or outcome.get("drift_error") or not_started
+    if outcome.get("drifted"):
+        detail = "source files changed since copy: " + ", ".join(outcome["drifted"])
+    if detail or failure or proc is None or proc.returncode:
+        uncertain = outcome.get("uncertain", False)
+        partial = uncertain or bool(failure and not reverted)
+        recovery = outcome.get("file_recovery", "")
+        stderr = str(detail or failure or ((proc.stderr or proc.stdout or "") if proc else "apply was not attempted")).strip()
+        verdict_path = _write_verdict(
+            ctx, child_task_id, outcome="apply_unknown" if uncertain else "partially_applied" if partial else "conflict",
+            reason=reason, files=touched, manifest=manifest,
+            applied=partial and not uncertain and bool(outcome.get("transfer_complete")),
+            conflicts=[stderr] + ([recovery.strip()] if recovery else []),
             protected=[p.path for p in protected], target=str(target), lineage=lineage,
             child_result_sha256=result_sha, cancelled=cancelled,
+            observation={"observed_outcome": "unknown"} if uncertain else None,
         )
-        detail = ("Integration did not finish cleanly." if apply_attempted else
-                  "Result preparation failed. No file or patch apply was attempted.")
-        next_step = ("Inspect with vcs_read diff and resolve, or run vcs_restore to abort, then retry or pick another child."
-                     if apply_attempted else "The copy and patch are retained. Reconcile changed source files with this copy, or reject the result.")
-        file_outcome = "incomplete" if partial_applied else "reverted" if reverted else "retained"
-        return (f"⚠️ INTEGRATE_CONFLICT: {child_task_id} into {target}: {detail} "
-                f"Details: {stderr[:600]}\n{next_step}{_format_patch_exclusions(manifest, file_rows, file_outcome)}")
-
-    try:
-        from ouroboros.review_ledger import ledger_root
-        invalidate_advisory_after_mutation(
-            pathlib.Path(getattr(ctx, "drive_root", ".")),
-            ledger_root=ledger_root(ctx),
-            mutation_root=target,
-            changed_paths=touched,
-            source_tool="integrate_subagent_patch",
-            mutating_task_id=str(getattr(ctx, "task_id", "") or ""),
-        )
-    except Exception:
-        pass
+        record = f"Verdict: {verdict_path or '(unwritten)'}."
+        if partial:
+            settle = "Confirm the outstanding process has ended, then " if outcome.get("process_unconfirmed") else ""
+            text = (f"⚠️ INTEGRATE_APPLY_UNKNOWN: {child_task_id} into {target}. Do NOT apply it again. "
+                    f"{settle}Inspect the working tree and index. {record}{recovery}"
+                    f"{_format_patch_exclusions(manifest, file_rows, 'incomplete')}\nDetails: {stderr}")
+            return apply_failure_receipt(ctx, text, target, touched, reached=reached)
+        detail = ("Integration did not finish cleanly. The patch, file results and index entries were put back; "
+                  "nothing is half-applied." if reverted else
+                  "Integration did not finish cleanly." if proc is not None else "No file or patch apply was attempted.")
+        next_step = ("Your prior edits were preserved. Fix the reported cause, then retry or pick another child." if reverted else
+                     "Inspect with vcs_read diff and resolve the conflict, then retry or pick another child."
+                     if proc is not None else "The copy and patch are retained. Reconcile changed source files with this copy, or reject the result.")
+        code = "INTEGRATE_NOT_STARTED" if not_started else "INTEGRATE_CONFLICT"
+        text = (f"⚠️ {code}: {child_task_id} into {target}: {detail} {next_step} {record}"
+                f"{_format_patch_exclusions(manifest, file_rows, 'reverted' if reverted else 'retained')}\nDetails: {stderr}")
+        return apply_failure_receipt(ctx, text, target, touched, no_effect=True,
+                                     **({"process_not_started": True} if not_started else {}))
 
     facts: List[str] = []
     from ouroboros.headless import record_native_received_files
@@ -1456,7 +1448,7 @@ def _compare_subagent_patches(ctx: ToolContext, task_ids: Any = None) -> str:
 
 
 from ouroboros.workspace_patch_rules import (  # noqa: E402 — patch-rule SSOT
-    declared_capture_paths, format_patch_exclusions as _format_patch_exclusions,
+    declared_capture_paths, format_patch_exclusions as _format_patch_exclusions, recovery_path_apply_refusal,
 )
 
 
@@ -1510,7 +1502,7 @@ def get_tools() -> List[ToolEntry]:
                     "commit_reviewed. For best-of-N pick a child "
                     "and integrate it, or integrate several to synthesize. Own-body protected-path changes require Pro or "
                     "Cyber Pro runtime mode (in Pro, a nested acting parent also needs protected_paths_grant). Conflicts "
-                    "are reported for you to resolve (vcs_read diff) or abort (vcs_restore). Writes a "
+                    "are reported for you to inspect with vcs_read diff. Writes a "
                     "subagent_patch_verdict_<task_id>.json audit artifact; an earlier one stays readable beside it."
                 ),
                 "parameters": {

@@ -640,8 +640,10 @@ def _contributor_tests_preflight(host_ctx, proposal: dict, *, review_drive_root:
             return {}, {"status": "blocked", "block_reason": "tests_preflight_blocked",
                         "message": f"Hermetic test preflight failed on the proposal tree {frozen.tree_sha}; "
                                    f"no reviewer was dispatched.\n{test_err}", "tested_tree_sha": frozen.tree_sha}
-        tests = _review_tests_facts(test_ctx, bool(getattr(test_ctx, "_preflight_tests_passed", False)))
-        return {"tests": tests, "tree_sha": frozen.tree_sha, "preflight_execution": execution_exhibit(test_ctx)}, {}
+        subject = (frozen.parent_sha, frozen.tree_sha)
+        tests = _review_tests_facts(test_ctx, bool(getattr(test_ctx, "_preflight_tests_passed", False)), subject=subject)
+        return {"tests": tests, "tree_sha": frozen.tree_sha,
+                "preflight_execution": execution_exhibit(test_ctx, subject=subject)}, {}
 
 
 def _attach_tests_evidence(ctx, record: dict, evidence: dict) -> tuple[dict, str]:
@@ -1515,6 +1517,8 @@ def _operator_lane(args, host_ctx, commit_message: str, *, goal: str, scope: str
                 return 3
             checkout = pathlib.Path(frozen.checkout)
             ctx = _review_checkout_ctx(checkout, review_drive_root)
+            # Rebinding the subject must not also change the rules that judge it.
+            ctx.serving_repo_dir = pathlib.Path(frozen.spec.governance_root)
             print(f"Isolated review checkout: {checkout}", file=sys.stderr)
         # The shared cycle owns preparation, admission and the named preflight.
         try:

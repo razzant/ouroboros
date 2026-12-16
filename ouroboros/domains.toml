@@ -635,6 +635,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/llm_openai_compatible.py" = "D02"
 "ouroboros/llm_pricing.py" = "D02"
 "ouroboros/llm_substitution.py" = "D02"
+"ouroboros/llm_route_options.py" = "D02"
 "ouroboros/llm_routing.py" = "D02"
 "ouroboros/openrouter_routing.py" = "D02"
 "ouroboros/openrouter_serving_fit.py" = "D02"
@@ -1488,7 +1489,6 @@ allowed = [
   "D07->D02",
   "D07->D04",
   "D07->D05",
-  "D07->D06",
   "D07->D08",
   "D07->D12",
   "D07->D13",
@@ -1667,6 +1667,7 @@ lazy_only = [
   "D06->D14",
   "D06->D15",
   "D07->D03",
+  "D07->D06",
   "D07->D09",
   "D07->D10",
   "D07->D11",

@@ -749,7 +749,8 @@ def change_brief_words(layer: str, *, packet: bool = True, retrieving: bool = Tr
 
 
 def seat_brief_material(row_plan: dict, *, layer: str, surface: str, shape: str, own: Sequence[str] = (),
-                        packet: Optional[Sequence[str]] = None, retrieving: Sequence[str] = ()) -> list:
+                        packet: Optional[Sequence[str]] = None, retrieving: Sequence[str] = (),
+                        packet_frames: bool = False) -> list:
     """The seats' requests as the review contract counts them: the surface's own words (``own`` every seat,
     ``packet`` / ``retrieving`` only while a seat of that delivery sits; no ``packet``: the change brief), the
     layer's governance navigation, and the wrapper of each seated delivery with the answer contract of ``shape``
@@ -772,7 +773,7 @@ def seat_brief_material(row_plan: dict, *, layer: str, surface: str, shape: str,
         own, retrieving = [*own, *every], [*retrieving, *triad_retrieving]
     contract, brief = default_output_contract(shape), list(own)
     if not all(retrieves):
-        brief += [*packet, *navigation_material(layer, PACKET_DELIVERY)]
+        brief += [*packet, *navigation_material(layer, PACKET_DELIVERY, packet_frames=packet_frames)]
     if any(retrieves):
         brief += [TRIAD_ROLE_HINT, *retrieving, *navigation_material(layer, RETRIEVING_DELIVERY)]
     if sessions:
