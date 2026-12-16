@@ -766,6 +766,29 @@ def test_a_follow_up_without_the_room_folder_does_not_wait_for_its_writer(q, tmp
     assert candidate_is_leasable(due, lane_holders([writer], [])) is (workspace == "none")
 
 
+@pytest.mark.parametrize("workspace", ["none", ""])
+def test_an_opt_out_names_the_project_its_author_moved_into(q, tmp_path, workspace):
+    """Both directions: a Main root turned into a Project while it runs (its binding moves, its context does not)
+    records workspace='none' against the Project it is in now; without the opt-out its recorded choice is unchanged."""
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.followup import _handle_schedule_followup
+    from supervisor import workers
+
+    room = create_project(q.root, "moved", name="Moved")
+    write_task_result(q.root, "author", "running", chat_id=1, title="author")
+    bind_task_to_project(q.root, "author", "moved", room["chat_id"], origin={"absent": "system"})
+    ctx = ToolContext(repo_dir=workers.REPO_DIR, drive_root=q.root, task_id="author", current_chat_id=1,
+                      task_metadata={"root_task_id": "author", "delegation_role": "root"},
+                      task_contract={"objective": "Deploy", "delegation_role": "root"})
+    reply = _handle_schedule_followup(ctx, objective="Check the deployed page", run_at="2000-01-01T00:00:00+00:00",
+                                      relation="independent", workspace=workspace)
+    assert reply.startswith("FOLLOWUP_SCHEDULED") and ("Folder: none" in reply) is bool(workspace), reply
+    [row] = _rows(q.root).values()
+    assert row["task"]["metadata"]["resource_intent"] == (
+        {"kind": "explicit_none", "project_id": "moved"} if workspace else {"kind": "system_repo"})
+
+
 # ------------------------------------------------- gateway + digest + queue GC
 
 

@@ -52,6 +52,7 @@ from ouroboros.consciousness_authority import (
 from ouroboros.tools.control_routing import OWN_TIME_WAIT_NOTE
 from ouroboros.deadline_utils import naive_instant, parse_deadline_ts
 from ouroboros.dialogue_provenance import presence_caller_binding, presence_root_carrier, presence_root_relation
+from ouroboros.project_facts import placed_project_id
 from ouroboros.settings_scales import EFFORT_SCALE, requested_effort
 from ouroboros.tools.arg_feedback import ignored_argument_note
 from ouroboros.tools.registry import ToolContext, ToolEntry
@@ -925,9 +926,12 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
         words = [*carried_owner_corpus(ctx), *([owner_basis] if owner_basis else [])]
         if corpus := schedule_source_facts(ctx, words):
             record["task"]["metadata"]["owner_corpus"] = corpus
-    # The resource choice rides BY VALUE (#1315), recorded when written from the author's own placement.
-    intent = followup_resource_intent(ctx, metadata_src, project_id)
-    if intent:
+    contract = getattr(ctx, "task_contract", None)
+    carrier = presence_root_carrier(metadata_src, task_contract=contract)
+    # The resource choice rides BY VALUE (#1315); start_task's opt-out names the Project the author is in now (moved too).
+    placed = str(placed_project_id(ctx) or "") if folderless and not carrier else ""
+    if intent := {"kind": "explicit_none", "project_id": placed} if placed else followup_resource_intent(
+            ctx, metadata_src, project_id):
         record["task"]["metadata"]["resource_intent"] = intent
     # The same Presence carrier a promote keeps: a speaker's metadata, or the binding a
     # promoted descendant root acts for; the ceiling rides by value and no Project is chosen,
@@ -936,8 +940,6 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
     # only the origin's authority and general constraints survive by value. The
     # origin's own predecessor is not this root's: it reads its direct origin
     # only (``tool_access.scheduled_origin``, #1488), never a second hop.
-    contract = getattr(ctx, "task_contract", None)
-    carrier = presence_root_carrier(metadata_src, task_contract=contract)
     if carrier and isinstance(contract, dict):
         record["task"]["metadata"].update(carrier)
         record["task"]["task_contract"] = {
@@ -950,8 +952,6 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
     elif not carrier:
         # The owner's own work related to a place: an ordinary follow-up keeping only the relation.
         record["task"]["metadata"].update(presence_root_relation(metadata_src))
-    if folderless := folderless and bool(project_id) and not carrier:  # start_task's opt-out (worker_promotion)
-        record["task"]["metadata"]["resource_intent"] = {"kind": "explicit_none", "project_id": project_id}
     from supervisor.queue import ScheduleRefused, ScheduleStoreUnreadable
 
     try:
@@ -995,6 +995,6 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
         f"record is durable in state/scheduled_tasks.json and {lifecycle}; the owner can "
         f"disable or delete it from the Schedules surface. Relationship: {relation['kind']}; "
         f"hold: {stored.get('followup_hold') or 'none'}; wait: {stored.get('followup_wait') or 'none'}."
-        + (" Folder: none (workspace='none'), so it never waits for a writer of this room's folder." if folderless else "")
+        + (" Folder: none (workspace='none'), so it never waits for a writer of this room's folder." if placed else "")
         + f"{audit_note}{timezone_note}{_own_time_note(drive_root, stored)}"
     )
