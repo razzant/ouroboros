@@ -30,11 +30,10 @@ def ended_work_facts(ctx: ToolContext, task_id: str, data: dict | None = None) -
     """What is recorded about an ended work a letter cannot reach, as one sentence: its name, its room (by the room
     rule now, else its recorded chat; none for the hidden chat), and each recorded continuation in turn (a Continue, a
     Presence retry, a retry under another id) by the id its own record lives under, with that record's status, or that
-    it has no record yet; else
-    that no continuation is recorded. ``data`` is its effective record when already read; a work counts as ended when
-    that record has a final status or is its retry's. Empty for a work not ended or unread, when any read fails, and
-    for a focus with no cross-focus catalogue (a place's; a helper's outside its own tree): the refusal stands
-    without it."""
+    it has no record yet; else that no continuation is recorded. ``data`` is its effective record when already read; a
+    work counts as ended when that record has a final status or is its retry's. Empty for a work not ended or unread,
+    when any read fails, and for a focus with no cross-focus catalogue (a place's; a helper's outside its own tree):
+    the refusal stands without it."""
     try:
         return _ended_work_facts(ctx, task_id, data)
     except Exception:
