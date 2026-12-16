@@ -13,7 +13,10 @@ decoded one), its status and the refusal the server gave (``code``, ``refusal``,
 group per distinct cause with its reads, the answers' bytes and their milliseconds in the endpoint (total,
 longest), so each cost stays with what caused it; over all its reads, the same totals and a fixed histogram for
 their median and tail. Never which room beyond that, a tag as sent, a cursor, text, address or token. Not counted:
-a HEAD, and a request answered before the route (an expired session's 401, a refused origin's 403)."""
+a HEAD, and a request answered before the route (an expired session's 401, a refused origin's 403).
+
+Separately, ``read_paths`` counts the reader's completed child replies and finished server builds in the
+same window. These are work timings, independent of whether the HTTP caller was still waiting."""
 
 from __future__ import annotations
 
@@ -23,6 +26,8 @@ import logging
 import re
 import threading
 import time
+from contextlib import suppress
+from typing import Literal
 
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.gateway._helpers import coerce_int
@@ -50,7 +55,7 @@ BUCKETS = (("<0.5", 500), ("<1", 1000), ("<2", 2000), ("<5", 5000), ("<10", 10_0
 # row's size in transport (a busy minute names a handful), never on what is counted.
 GROUPS_MAX = 64
 _OVERFLOW = (("overflow", True),)  # never a cause: every cause names its reason, mode and status
-_LOCK = threading.Lock()  # the route counts on the event loop, the supervisor loop drains on its own thread
+_LOCK = threading.Lock()  # event loop and inline readers count, supervisor loop drains
 _WINDOW: dict = {}
 
 
@@ -92,7 +97,7 @@ def _fields(params, response, kind=None, repairs="") -> dict:
 def _count(fields: dict, size: int, ms: int) -> None:
     cause = tuple(sorted(fields.items()))
     with _LOCK:
-        if not _WINDOW:
+        if "groups" not in _WINDOW:
             _WINDOW.update(n=0, bytes=0, total_ms=0, max_ms=0, seconds={label: 0 for label, _bound in BUCKETS},
                            groups={})
         groups = _WINDOW["groups"]
@@ -107,13 +112,24 @@ def _count(fields: dict, size: int, ms: int) -> None:
         _WINDOW["seconds"][next(label for label, bound in BUCKETS if bound is None or ms < bound)] += 1
 
 
+def count_read_path(path: Literal["child", "server"], elapsed: float) -> None:
+    """Count only the server's path label and elapsed seconds, without touching the response."""
+    with suppress(Exception):
+        ms = round(elapsed * 1000)
+        with _LOCK:
+            paths = _WINDOW.setdefault("read_paths", {})
+            bucket = paths.setdefault(path, {"n": 0, "total_ms": 0, "max_ms": 0})
+            bucket["n"] += 1
+            bucket["total_ms"] += ms
+            bucket["max_ms"] = max(bucket["max_ms"], ms)
+
+
 def drain() -> dict:
-    """The history reads counted since the last drain (``{}`` for none), then an empty window: its totals, the time
-    histogram and ``groups``, one per cause in the order first counted (``overflow`` last when a window had one)."""
+    """Drain the window's HTTP read totals, histogram and ordered cause groups, plus any reader path totals."""
     with _LOCK:
         window = dict(_WINDOW)
         _WINDOW.clear()  # the next read starts new totals, histogram and groups: the drained ones are this copy's
-    if window:
+    if "groups" in window:
         window["groups"] = list(window["groups"].values())
     return window
 

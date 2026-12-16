@@ -4,10 +4,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -680,6 +682,73 @@ def test_a_lost_final_record_leaves_every_observed_fact_in_the_pending_one(tmp_p
         key: value for key, value in pending.items() if key not in moving}
     assert (pending['returncode'], pending['execution'], pending['stopped'], pending['interrupt_escalation']) == (
         3, 'executed', '', '')
+
+
+@pytest.mark.parametrize("placement", ["explicit", "fallback", "enough", "held"])
+def test_safe_test_checks_allocated_evidence_before_source_capture(tmp_path, monkeypatch, capsys, placement):
+    from ouroboros import safe_test_supervisor as owner
+    from ouroboros import test_evidence
+    from tests._shared import retire_synthetic_retention
+
+    checkout, root = tmp_path / "checkout", tmp_path / "scratch"
+    checkout.mkdir()
+    root.mkdir()
+    monkeypatch.setenv("OUROBOROS_TEST_TEMP_ROOT", str(root))
+    monkeypatch.delenv(test_evidence.EVIDENCE_ENV, raising=False)
+    parent = tmp_path / "selected"
+    if placement == "fallback":
+        (tmp_path / ".test-evidence").touch()  # The ordinary default is unwritable.
+        parent = root / "evidence"
+    elif placement == "held":  # a debug hold precedes the floor check and outlives it
+        parent = tmp_path / "selected"
+    probed, captures = [], []
+
+    def disk_usage(path):
+        probed.append(path)
+        assert path.parent == parent.resolve() and path.is_dir()
+        if placement == "fallback":
+            raise OSError("synthetic capacity read failure")
+        return SimpleNamespace(free=7 if placement == "enough" else 6)
+
+    def capture(repo, destination):
+        captures.append(destination)
+        return ""
+
+    monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+    monkeypatch.setattr(owner, "_record_source", capture)
+    try:
+        status = owner.main(root, checkout, [sys.executable, "-c", "print('ran')"],
+                            evidence_parent=None if placement == "fallback" else parent, minimum_free_bytes=7,
+                            keep=placement == "held")
+        err = capsys.readouterr().err
+        run, = probed
+        record = json.loads((run / "result.json").read_text(encoding="utf-8"))
+        if placement == "enough":
+            assert status == 0 and record["execution"] == "executed" and captures == [run / "source"]
+            assert not root.exists()
+        else:
+            assert status == 2 and record["execution"] == "not_run" and not captures
+            assert f"evidence {run}" in err and "required 7 bytes" in err
+            assert ("available unknown" if placement == "fallback" else "available 6 bytes") in err
+            assert not list(run.glob("command-*"))
+            assert record["evidence_error"].startswith("TestDiskSpaceError: SAFE_TEST_DISK_SPACE")
+            if placement == "explicit":
+                # Nothing but the launcher's empty scratch existed, so it is released like a green run's.
+                assert not root.exists() and record["cleanup"]["retained"] == []
+            else:  # the fallback's evidence inside it, or the debug hold, keeps the scratch folder
+                assert root.exists() and record["cleanup"]["retained"] == [str(root)]
+                assert ("evidence kept inside retained scratch" if placement == "fallback"
+                        else "debug retention") in record["retention_reason"]
+    finally:
+        if root.exists():
+            reasons = ["debug retention" if placement == "held" else "command not started"]
+            if placement == "fallback":
+                try:
+                    (tmp_path / ".test-evidence").mkdir()
+                except OSError as exc:
+                    reasons.extend((f"default evidence parent unwritable ({exc}); evidence kept inside retained scratch",
+                                    f"persistent test evidence selected inside scratch: {parent.resolve()}"))
+            retire_synthetic_retention(root, *reasons)
 
 
 def test_unwritable_default_evidence_falls_back_but_an_explicit_destination_never_moves(tmp_path, monkeypatch, capsys):

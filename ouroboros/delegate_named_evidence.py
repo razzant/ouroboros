@@ -251,6 +251,7 @@ def workspace_evidence_exclusions(root, host_evidence, paths, products, destinat
 def retain_files(area, paths, files_dir, *, gaps, preserve_mode=True):
     """Stream regular evidence and inspect the exact copy before publishing its receipt."""
     from ouroboros import work_domain
+    from ouroboros.artifact_storage import sparse_file_sink
     from ouroboros.review_checking import _open_regular, _sha
 
     from ouroboros.secret_masking import SecretScan, installation_secret_bytes
@@ -264,8 +265,8 @@ def retain_files(area, paths, files_dir, *, gaps, preserve_mode=True):
             continue
         info = work_domain.lstat(source) if work else source.stat()
         private_directory(target.parent, files_dir.parent)
-        with target.open("xb") as dst:
-            scan = SecretScan(secrets, dst)
+        with target.open("xb") as dst, sparse_file_sink(dst) as output:
+            scan = SecretScan(secrets, output)
             if work:
                 measured = work_domain.measure(source, scan, strict=True)
             else:

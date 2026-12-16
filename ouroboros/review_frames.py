@@ -265,6 +265,10 @@ def recorded_frames(reader: Any) -> dict:
     return pending_commit_review_evidence(reader, FRAMES_KEY)
 
 
+def has_frozen_frames(exhibit: Any) -> bool:
+    return any(frame.get("status") == "frozen" for frame in (exhibit or {}).get("frames", ()))
+
+
 def frames_digest(exhibit: Any) -> str:
     """The frames' part of a review round's identity, ``""`` without an exhibit: the manifest's digest bound to the
     words this host writes around the frames (``WORDING``), so an answer given under other instructions is never

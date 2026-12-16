@@ -5,8 +5,10 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from hashlib import sha256
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -14,6 +16,10 @@ from uuid import uuid4
 import zipfile
 
 from ouroboros import work_domain
+from ouroboros.force_remove import force_rmtree
+
+
+log = logging.getLogger(__name__)
 
 
 def _path(root, relative):
@@ -340,11 +346,14 @@ def file_output_states(rows, target):
 class PreparedFileOutputs:
     """Temporary verified bytes and exact preimages, owned by the caller's Git lock."""
     def __init__(self, rows, target, temporary, baseline_sha, file_baseline=None):
+        from ouroboros.artifact_storage import sparse_file_sink
         from ouroboros.artifacts import copy_artifact_file, stream_artifact_file
         self.rows, self.target = rows, work_domain.settle(target)
         file_baseline = file_baseline or {}
         self.paths = [row["path"] for row in rows]
         self.temporary, self.before, self.applied = Path(temporary), {}, []
+        self.write_confirmed = False
+        self.recovery, self.recovery_manifest = "", None
         for index, row in enumerate(rows):
             relative = row["path"]
             target_path = _path(self.target, relative)
@@ -360,19 +369,28 @@ class PreparedFileOutputs:
             self.before[relative] = observed
             if observed and observed["kind"] == "file":
                 if work_domain.is_work(target_path):  # the preimage's bytes received from the work, then checked
-                    with (self.temporary / f"{index}.before").open("xb") as sink:
-                        if work_domain.measure(target_path, sink) != {key: observed[key] for key in ("size", "sha256")}:
+                    with (self.temporary / f"{index}.before").open("xb") as sink, sparse_file_sink(sink) as output:
+                        if work_domain.measure(target_path, output) != {key: observed[key] for key in ("size", "sha256")}:
                             raise ValueError(f"file-result target changed while its preimage was read: {relative}")
                 else:
-                    copy_artifact_file(target_path, self.temporary / f"{index}.before", expected=observed)
+                    # the observed permission bits only: a Mac lock or append-only flag stays on the target, where the
+                    # owner set it, and never makes the staging copy one that cannot be removed
+                    copy_artifact_file(target_path, self.temporary / f"{index}.before", expected=observed,
+                                       mode=observed["mode"])
             after = row["after"]
             if after and after["kind"] == "file":
                 prepared = self.temporary / f"{index}.after"
-                with zipfile.ZipFile(row["archive_path"]) as archive, archive.open(row["member"]) as source, prepared.open("xb") as sink:
-                    for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                        sink.write(chunk)
+                with (zipfile.ZipFile(row["archive_path"]) as archive, archive.open(row["member"]) as source,
+                      prepared.open("xb") as sink, sparse_file_sink(sink) as output):
+                    shutil.copyfileobj(source, output, 1024 * 1024)
                 stream_artifact_file(prepared, expected=after)
                 prepared.chmod(after["mode"])
+        # Write the map before any mutation: a full disk can also prevent writing recovery metadata later.
+        if images := [{"path": relative, **before,
+                       **({"file": f"{index}.before"} if before["kind"] == "file" else {})}
+                      for index, relative in enumerate(self.paths) if (before := self.before[relative]) is not None]:
+            self.recovery_manifest = self.temporary / "preimages.json"
+            self.recovery_manifest.write_text(json.dumps({"target": str(self.target), "preimages": images}), encoding="utf-8")
 
     def verify_applied(self):
         return verify_file_outputs(self.rows, self.target)
@@ -415,27 +433,73 @@ class PreparedFileOutputs:
         for index, row in enumerate(self.rows):
             if not _matches(_side(_path(self.target, row["path"])), self.before[row["path"]], exact_mode=True):
                 raise ValueError(f"file-result target changed during apply: {row['path']}")
-            self._write(index, row["after"], "after")
             self.applied.append(index)
+            try:
+                self._write(index, row["after"], "after")
+            except Exception as exc:
+                if getattr(exc, "process_not_started", None) is True:
+                    self.applied.pop()  # a proved refusal did not attempt this path
+                raise
+            self.write_confirmed = True  # an earlier write can be confirmed even if the next recheck fails
+
+    def keep_preimages(self):
+        if self.recovery_manifest is not None:
+            self.recovery = f"\nLocal file-result preimages: {self.recovery_manifest}\n"
 
     def rollback(self):
         conflicts = []
-        for index in reversed(self.applied):
-            row = self.rows[index]
-            if not _matches(_side(_path(self.target, row["path"])), row["after"], exact_mode=True):
-                conflicts.append(row["path"])
-                continue
-            self._write(index, self.before[row["path"]], "before")
-        self.applied.clear()
-        if conflicts:
-            raise ValueError(f"file-result rollback preserved concurrent changes: {conflicts}")
+        try:
+            for index in reversed(self.applied):
+                row = self.rows[index]
+                before = self.before[row["path"]]
+                current = _side(_path(self.target, row["path"]))
+                if _matches(current, before, exact_mode=True):
+                    continue  # the attempted write did not land, or the original is already back
+                if not _matches(current, row["after"], exact_mode=True):
+                    conflicts.append(row["path"])
+                    continue
+                self._write(index, before, "before")
+                if not _matches(_side(_path(self.target, row["path"])), before, exact_mode=True):
+                    raise OSError(f"file-result preimage was not restored: {row['path']}")
+            self.applied.clear()
+            if conflicts:
+                raise ValueError(f"file-result rollback preserved concurrent changes: {conflicts}")
+        except Exception:
+            self.keep_preimages()
+            raise
 
 
 @contextmanager
 def prepare_file_outputs(rows, target, *, baseline_sha="", file_baseline=None):
-    """Prepare all bytes before apply. The caller owns Git staging and rollback decisions."""
-    with tempfile.TemporaryDirectory(prefix="ouroboros-file-results-") as temporary:
-        yield PreparedFileOutputs(rows, target, temporary, baseline_sha, file_baseline)
+    """Prepare all bytes before apply. The caller owns Git staging and rollback; a failed restore keeps its local copies."""
+    prepared = None
+    temporary = tempfile.mkdtemp(prefix="ouroboros-file-results-")
+    try:
+        prepared = PreparedFileOutputs(rows, target, temporary, baseline_sha, file_baseline)
+        yield prepared
+    finally:
+        try:
+            if prepared is None or not prepared.recovery:
+                force_rmtree(temporary)  # includes read-only postimages on Windows
+                if os.path.lexists(temporary):
+                    raise OSError(f"could not clean up file-result staging: {temporary}")
+            else:  # no recovery reads .after; the verified ZIP remains the source of replacements
+                for index, row in enumerate(prepared.rows):
+                    if row["after"] and row["after"]["kind"] == "file":
+                        after = prepared.temporary / f"{index}.after"
+                        try:
+                            after.chmod(stat.S_IREAD | stat.S_IWRITE)
+                            after.unlink()
+                        except OSError as exc:  # a leftover postimage stays beside the recovery receipt
+                            _log_staging_left(after, exc)
+        except Exception as exc:
+            # The caller's own outcome stands, whether apply succeeded or raised: staging the filesystem would
+            # not release is reported by path and left for the operator, never raised over that outcome.
+            _log_staging_left(temporary, exc)
+
+
+def _log_staging_left(path, exc):
+    log.warning("File-result staging %s was not released (%s, errno %s)", path, type(exc).__name__, getattr(exc, "errno", None))
 
 
 def _changed_before(path: Path, started_ns: int) -> bool:

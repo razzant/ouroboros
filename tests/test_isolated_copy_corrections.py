@@ -805,7 +805,7 @@ def test_running_native_apply_controls_keep_their_outcome_at_terminal(case, monk
     staging nobody could undo stays an honest failed capture; a refused apply captures the unmutated tree; a
     cancelled owner is never promoted."""
     from ouroboros.task_results import load_task_result
-    from ouroboros.tools import subagent_integration as si, subagent_integration_delegated as delegated
+    from ouroboros.tools import patch_staging as staging, subagent_integration as si
 
     run_id = f"own-{control}-run"
     folder, task, _ = running_native_own_run(case, run_id)
@@ -825,8 +825,8 @@ def test_running_native_apply_controls_keep_their_outcome_at_terminal(case, monk
             if control == "refused":
                 (folder / "late.txt").write_bytes(b"conflicting local edit\n")
             elif control == "partial":
-                patch.setattr(delegated, "stage_applied", lambda *a, **kw: ("index write failed", []))
-                patch.setattr(delegated, "undo_applied", lambda *a, **kw: (False, "rollback incomplete"))
+                patch.setattr(staging, "stage_applied", lambda *a, **kw: ("index write failed", []))
+                patch.setattr(staging, "undo_applied", lambda *a, **kw: (False, "rollback incomplete"))
             out = si._integrate_delegated_patch(child, run_id)
             expected = {"refused": "INTEGRATE_CONFLICT", "partial": "INTEGRATE_APPLIED_UNSTAGED"}
             assert expected.get(control, "✅ Integrated") in out, out
@@ -1286,9 +1286,12 @@ def test_clean_copies_real_conflict_retains_both_results(case):
     ctx = parent_context(case)
     assert "✅ Integrated" in _integrate_subagent_patch(ctx, task_id="a")
     out = _integrate_subagent_patch(ctx, task_id="b")
-    assert "INTEGRATE_CONFLICT" in out, out
+    assert "INTEGRATE_APPLY_UNKNOWN" in out and "Do NOT apply it again" in out, out
+    assert "outstanding process" not in out
     assert b.exists() and (artifacts / "workspace.patch").exists()
     assert git(case[1], "ls-files", "--unmerged")
+    assert git(case[1], "show", ":2:a.txt").splitlines()[2] == b"A"
+    assert git(case[1], "show", ":3:a.txt").splitlines()[2] == b"B"
 
 
 def test_index_dirty_worktree_matches_head_keeps_current_tree_apply(case):

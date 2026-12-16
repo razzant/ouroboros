@@ -391,6 +391,101 @@ def test_apply_exception_is_unknown_and_keeps_copy(case, monkeypatch):
     assert folder.exists() and (artifacts / "workspace.patch").exists()
 
 
+def test_three_way_apply_conflict_with_written_files_is_not_a_clean_refusal(case, monkeypatch):
+    from ouroboros.loop_tool_execution import _typed_result_metadata
+    from ouroboros.outcomes import reviewable_effect_projection
+    from ouroboros.task_finalization import _prior_tool_allows_quota_continue
+    from ouroboros.tools import commit_gate
+    from ouroboros.tools.registry import ToolRegistry
+
+    system, source, data, _ = case
+    folder, task = admit(case, "child", "parent")
+    (folder / "a.txt").write_bytes(b"child\n")
+    artifacts, _ = publish_capture(data, task)
+    (source / "a.txt").write_bytes(b"parent\n")
+    (source / "unrelated.txt").write_bytes(b"keep me\n")
+    git(source, "add", "a.txt", "unrelated.txt")
+    unrelated = git(source, "ls-files", "--stage", "--", "unrelated.txt")
+
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
+    stale = []
+    monkeypatch.setattr(commit_gate, "_invalidate_advisory", lambda _ctx, **facts: stale.append(facts))
+    registry = ToolRegistry(repo_dir=system, drive_root=data)
+    registry.set_context(parent_context(case))
+    name = "integrate_subagent_patch"
+    result = registry.execute_result(name, {"task_id": "child"})
+    assert "INTEGRATE_APPLY_UNKNOWN" in result.text and "Do NOT apply it again" in result.text
+    assert "outstanding process" not in result.text
+    assert stale == [{"mutation_root": source.resolve(), "changed_paths": ["a.txt"], "source_tool": name}]
+    assert (result.status, result.code) == ("blocked", "INTEGRATION_BLOCKED")
+    assert result.meta["target_files_changed"] is True and result.meta["files_changed"] is None
+    assert result.meta["files_attempted"] == 1
+    call = {"tool": name, "is_error": True, **_typed_result_metadata(name, result.text, True, result)}
+    assert reviewable_effect_projection({"tool_calls": [call]}, observed_only=True)
+    assert not _prior_tool_allows_quota_continue(call)
+    assert b"<<<<<<<" in (source / "a.txt").read_bytes() and git(source, "ls-files", "--unmerged", "--", "a.txt")
+    assert git(source, "ls-files", "--stage", "--", "unrelated.txt") == unrelated
+    assert folder.exists() and (artifacts / "workspace.patch").is_file()
+
+
+def test_three_way_prewrite_rejection_stays_retryable(case):
+    _, source, data, _ = case
+    child, task = admit(case, "child", "parent")
+    (child / "a.txt").write_bytes(b"child edit\n")
+    artifacts, _ = publish_capture(data, task)
+    git(source, "rm", "--", "a.txt")
+    before = git(source, "ls-files", "--stage", "-z")
+    ctx = parent_context(case)
+    out = _integrate_subagent_patch(ctx, task_id="child")
+    assert "INTEGRATE_CONFLICT" in out and "retry" in out and "Do NOT apply it again" not in out, out
+    assert not (source / "a.txt").exists() and git(source, "ls-files", "--stage", "-z") == before
+    assert child.is_dir() and (artifacts / "workspace.patch").is_file()
+    git(source, "restore", "--source=HEAD", "--staged", "--worktree", "--", "a.txt")
+    assert "✅ Integrated" in _integrate_subagent_patch(ctx, task_id="child")
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_three_way_staging_failure_preserves_identical_parent_edit(case, monkeypatch, legacy):
+    """The inverse applies cleanly but would undo the parent's identical staged hunk."""
+    from ouroboros.tools import patch_staging as staging, subagent_integration as native
+
+    _, source, data, _ = case
+    child, task = admit(case, "child", "parent")
+    assert task["workspace_copy"]["source_index_clean"]
+    contents = b"same change\n"
+    (child / "a.txt").write_bytes(contents)
+    (child / "new.txt").write_bytes(b"sibling change\n")
+    artifacts, manifest = publish_capture(data, task)
+    (source / "a.txt").write_bytes(contents)
+    git(source, "add", "a.txt")
+    real = staging._git_paths
+
+    def locked(root, args, paths, prefix=b""):
+        if args[1:2] == ["add"] and "new.txt" in paths:
+            lock = Path(root) / ".git" / "index.lock"
+            lock.write_bytes(b"")
+            try:
+                return real(root, args, paths, prefix)
+            finally:
+                lock.unlink()
+        return real(root, args, paths, prefix)
+
+    monkeypatch.setattr(staging, "_git_paths", locked)
+    ctx = parent_context(case)
+    if legacy:  # no recorded patch base: an existing touched path is not a proven reversible preimage
+        out = native._apply_to_parent_repo(
+            ctx, "child", reason="apply", target_root="", patch_path=artifacts / "workspace.patch",
+            manifest_path=artifacts / "workspace_patch.json", manifest={"sha256": manifest["sha256"]},
+            child_result={}, child_surface="", file_rows=[], has_patch=True, lineage=None)
+    else:
+        out = _integrate_subagent_patch(ctx, task_id="child")
+    assert "INTEGRATE_APPLY_UNKNOWN" in out and "Do NOT apply it again" in out and "index.lock" in out, out
+    assert "patch and index left for inspection" in out and "'a.txt'" in out
+    assert (source / "a.txt").read_bytes() == git(source, "show", ":a.txt") == contents
+    assert (source / "new.txt").read_bytes() == b"sibling change\n"
+    assert child.is_dir() and (artifacts / "workspace.patch").is_file()
+
+
 def test_a_busy_target_is_not_started_and_the_same_result_integrates_later(case, monkeypatch):
     """06.11, both directions: a target another git step holds answers INTEGRATE_NOT_STARTED with no conflict verdict
     and keeps the captured result; once free, the same result integrates."""
