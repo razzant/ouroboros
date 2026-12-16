@@ -263,10 +263,10 @@ class WorkActions:
         term = session.term
         if action in STOPS | {"wrap_up", "close"}:
             scope = choice.scope_words() or "the current attempt"
-            term.say(f"{label} · {scope}: {', '.join(one(task) for task in choice.targets)}")
+            context = ((f"{label} · {scope}: {', '.join(one(task) for task in choice.targets)}", ""),)
             if choice.unbound_start:
-                term.say("Stop cannot reach a delegated start whose outcome is still unknown.", "system")
-            if (await term.ask(f"{label}? [y/N] ") or "").strip().casefold() not in {"y", "yes"}:
+                context += (("Stop cannot reach a delegated start whose outcome is still unknown.", "system"),)
+            if (await term.ask(f"{label}? [y/N] ", context=context) or "").strip().casefold() not in {"y", "yes"}:
                 return
         state = await session.read_state()
         if not session.same(view, ws) or not any(choice in controls(work) for work in session.works(state)):
