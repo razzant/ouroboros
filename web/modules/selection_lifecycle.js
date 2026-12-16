@@ -131,13 +131,12 @@ export function keepSelection(doc) {
     const active = doc?.activeElement;
     const caret = textControlCaret(active);
     const selection = caret ? null : doc?.getSelection?.();
-    const ranges = Array.from({ length: selection?.rangeCount || 0 }, (_, index) => {
-        const range = selection.getRangeAt(index);
-        return [range.startContainer, range.startOffset, range.endContainer, range.endOffset];
-    });
+    // Sample the native selection once for the whole write. Reading it between card draws forces layout.
+    const liveRanges = Array.from({ length: selection?.rangeCount || 0 }, (_, i) => selection.getRangeAt(i));
+    const ranges = liveRanges.map(range => [range.startContainer, range.startOffset, range.endContainer, range.endOffset]);
     const endpoints = ranges.length === 1 && selection.anchorNode && selection.focusNode
         ? [selection.anchorNode, selection.anchorOffset, selection.focusNode, selection.focusOffset] : null;
-    return { active, caret, selection, ranges, endpoints };
+    return { active, caret, selection, ranges, endpoints, liveRanges };
 }
 
 const intactRange = ([start, , end]) => start.isConnected && end.isConnected;
@@ -156,10 +155,9 @@ export function restoreSelection(doc, scope, { active, caret, selection, ranges,
 
 /** A focus or noncollapsed range in this scope, including a retained room selection. A range can cross a row without
  * either endpoint being inside it. Test against the mounted nodes before writing, without reading their geometry. */
-export function heldWithin(scope, { active, selection }, retained) {
+export function heldWithin(scope, { active, liveRanges }, retained) {
     const focused = active && scope.contains(active) ? active : null;
-    const ranges = selection?.isCollapsed ? [] : Array.from({ length: selection?.rangeCount || 0 },
-        (_, index) => selection.getRangeAt(index));
+    const ranges = liveRanges.filter(range => !range.collapsed);
     for (const [start, from, end, to] of (retained || []).filter(intactRange)) {
         const range = scope.ownerDocument.createRange();
         range.setStart(start, from); range.setEnd(end, to);

@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { bindDocumentSelectionDismissal, ordinaryPress, writeTextInPlace } from '../modules/selection_lifecycle.js';
+import { bindDocumentSelectionDismissal, heldWithin, keepSelection, ordinaryPress, writeTextInPlace } from '../modules/selection_lifecycle.js';
+
+test('a history write checks every timeline without rereading the document selection', () => {
+    const first = {}, second = {};
+    const range = { collapsed: false, intersectsNode: node => node === first };
+    const selection = { rangeCount: 1, getRangeAt: () => range };
+    const saved = keepSelection({ getSelection: () => selection });
+    for (const field of ['isCollapsed', 'rangeCount', 'getRangeAt']) {
+        Object.defineProperty(selection, field, { get: () => assert.fail('selection read between card writes') });
+    }
+    assert.equal(heldWithin(first, saved)(first), true);
+    assert.equal(heldWithin(second, saved), null);
+    range.collapsed = true;
+    assert.equal(heldWithin(first, saved), null, 'a collapsed range no longer holds a line');
+});
 
 function fixture({ target = {}, activeElement = null, rects = [] } = {}) {
     const listeners = new Map();
