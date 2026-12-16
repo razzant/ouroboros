@@ -40,7 +40,7 @@ _PROMOTE_CONFIRM_POLL_SEC = 0.05
 
 
 # These operations must never be sent again after a possibly accepted put.
-_NO_UNCERTAIN_RESEND = ("budget_resume_child", "free_storage")
+_NO_UNCERTAIN_RESEND = ("budget_resume_child", "free_storage", "free_storage_plan")
 
 
 def request_restart_intent(ctx: ToolContext, reason: str, *, evolution: bool = False) -> dict:

@@ -263,16 +263,17 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
         rested = rested() if callable(rested) else rested
         return rested
 
-    if names is None:
-        forget_departed(verdicts(), base.name, _drive_names(base))
-        waiting.clear()  # the full lap replaces the previous addressed wait set
     attempts, busy, youngest = 0, False, (None if names is None else rest.get("youngest"))
+    if names is None:
+        names = _drive_names(base)
+        forget_departed(verdicts(), base.name, names)
+        waiting.clear()  # the full lap replaces the previous addressed wait set
+    if chosen is not None:
+        names = [name for name in names if name in chosen]  # select facts only for actual entries in this layout
     use = DriveUse(parent, live, before_publish=True, stop=stop) if live is not None else None
     owed = owed_declarations(parent)  # one read of the kept-output debts for this whole pass
     for task_id, status, retention_at, inside_wait, fact in drive_candidates(base, parent, cutoff, stop, after=after,
                                                                                names=names):
-        if chosen is not None and task_id not in chosen:
-            continue
         task_dir = base / task_id
         report["scanned"] += 1
         try:
