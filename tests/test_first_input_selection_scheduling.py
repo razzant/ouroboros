@@ -67,8 +67,8 @@ def test_file_arriving_between_schedule_and_first_view_is_still_delivered(regist
     from ouroboros import owner_words
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.owner_relay import owner_quote, task_words_text
-    from tests.test_owner_relay import (_carried_entry, _drain_incoming_messages, _helper,
-                                        _nanny_owner_input, _nanny_owner_view)
+    from ouroboros.loop_round_limits import _drain_incoming_messages
+    from tests._owner_relay_shared import _carried_entry, _helper, _nanny_owner_input, _nanny_owner_view
 
     monkeypatch.setattr(control, "load_settings", lambda: _settings(kind))
     canonical = registry._ctx.drive_root

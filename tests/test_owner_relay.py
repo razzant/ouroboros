@@ -11,7 +11,7 @@ from ouroboros import dialogue_store
 from ouroboros.loop_round_limits import _drain_incoming_messages
 from ouroboros.owner_mailbox import drain_owner_entries
 from tests import _dialogue as dialogue_test
-from tests._owner_relay_shared import context
+from tests._owner_relay_shared import _carried_entry, _helper, _nanny_owner_input, _nanny_owner_view, context
 
 
 def source(tmp_path):
@@ -520,22 +520,6 @@ def test_an_unrecordable_relay_answer_sends_nothing_and_keeps_the_relay_open(tmp
     assert "RELAY_RETURN_NOT_OWED" in receipt and q.empty() and "once" in recipient._open_relays
 
 
-def _carried_entry(canonical, drive, member, quote, *, went_to="", teller="root", earlier_ref=""):
-    """One host-carried relay entry as the carriage writes it (``owner_relay._carry_to_member``)."""
-    address = quote["source"]["address"]
-    return write_relay(drive, member, relay_id=f"{'carry-context' if went_to else 'carry'}:{address}", note="",
-                       quotes=[quote], chat_id=1, teller_task_id=teller, canonical_root=canonical,
-                       host_carried={"went_to": went_to, **({"earlier_ref": earlier_ref} if earlier_ref else {})})
-
-
-def _helper(drive, task_id="helper"):
-    from ouroboros.tools.registry import ToolContext
-    ctx = ToolContext(repo_dir=drive, drive_root=drive, task_id=task_id)
-    ctx.task_metadata = {"delegation_role": "subagent", "root_task_id": "root", "parent_task_id": "root"}
-    ctx._owner_directives = []
-    return ctx
-
-
 def test_a_carried_entry_renders_the_carried_line_and_holds_the_row_outside_corpus_return_and_receipt(tmp_path):
     """A row the host carries is my human's words shown once under the carried line, held with its fact, its file
     staged on the member's drive; it enters no corpus, opens no return relay, posts no receipt and moves no owner
@@ -682,33 +666,6 @@ def test_resumed_api_helper_copies_later_files_even_in_the_rebuilt_view(tmp_path
     assert str(messages[2:]).count(later_row["text"]) == 1
     assert not (copies / initial_file).exists()
     assert (copies / later_file).read_bytes() == b"later"
-
-
-def _nanny_owner_input(root, data, name):
-    from ouroboros import owner_words
-    from ouroboros.chat_uploads import claim_refs, store_upload
-
-    _, upload = store_upload(data, name, data_dir=root)
-    claim_refs([upload], root)
-    # These by-value rows model old dialogue with a repeated client id. The
-    # current chat ingress itself would deduplicate a repeated client id.
-    row = {"chat_id": 1, "direction": "in", "ts": "2026-10-01T00:00:00Z", "text": "Check the totals.",
-           "client_message_id": "same-client-id", "attachments": [upload]}
-    address = format_address(row_address(row))
-    words = owner_words._chat_words(row, key=address, carrier="room", source="room_message", root=root)
-    return row, address, words, upload
-
-
-def _nanny_owner_view(ctx, rows):
-    from ouroboros import owner_words
-
-    opening = owner_words.render_owner_words(rows, audience="child")
-    system = {"role": "system", "content": [{"type": "text", "text": opening}]}
-    view = SimpleNamespace(spec=SimpleNamespace(role="nanny"), owner_words=opening, owner_words_sources={"rows": rows})
-    core = SimpleNamespace(memory_view=view, section_task_id=ctx.task_id, dynamic_head_sections=(), dynamic_head_text="")
-    projection = SimpleNamespace(system_message=lambda: system, memory_facts={})
-    ctx.context_fit_plan = SimpleNamespace(core=core, initial_mode="full", projection=lambda _: projection)
-    return system
 
 
 @pytest.mark.parametrize("source_kind", ["nanny-view", "session-order", "prior-passive-carriage",

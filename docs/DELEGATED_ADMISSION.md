@@ -321,7 +321,8 @@ The child keeps its owner's words, file references and marks. For either route, 
 records the physical digests of file-bearing tree and room rows before staging (`inherited_attachment_rows`
 in the task metadata). Only those exact rows use the scheduled copies, including on restore.
 Later addressed files travel with their own delivery even if their words already appear in the
-child's first view. A display reference alone does not establish a match.
+child's first view. A display reference alone does not establish a match. Opting in adds a
+schedule-time room read for an API child; a session already needs that read for its work order.
 A folderless session's automatic inputs
 include the child's eligible copies and skip ancestor attachment directories. Explicit
 `input_files` follow §3b. A named workspace or separately delivered owner message
