@@ -5,7 +5,7 @@
  * of its own; a navigation the reader moved on from (a gesture, another navigation, the room hidden) is
  * dropped before it changes anything.
  */
-import { historyNodeIsProtected, historyStamps } from './chat_history_replay.js';
+import { historyNodeIsProtected, historyNodeOnScreen, historyStamps } from './chat_history_replay.js';
 import { reconcileDelegatedItems } from './delegated_activity.js';
 
 function cardPosition(card) {
@@ -108,7 +108,10 @@ export function protectedHistoryRows(feed, records, stamps = historyStamps(feed)
         const box = node?.closest?.('[data-live-timeline]');
         if (!box) return historyNodeIsProtected(node, viewport, selection);
         if (!timelines.has(box)) {
-            const { top, bottom } = box.getBoundingClientRect();
+            // Measuring inside a sleeping card forces a layout. Its row already clips every line.
+            const row = box.closest?.('[data-laid]');
+            const { top, bottom } = row && !historyNodeOnScreen(row, feed, bounds)
+                ? { top: 0, bottom: 0 } : box.getBoundingClientRect();
             const clip = { top: Math.max(top, bounds.top), bottom: Math.min(bottom, bounds.bottom) };
             timelines.set(box, { getBoundingClientRect: () => clip });
         }

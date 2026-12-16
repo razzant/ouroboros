@@ -365,9 +365,9 @@ test('reasoning moves the card clock like the speech it was; a host note or a co
     try {
         f.census(direct());
         f.emit({ content: SPOKEN, narration: true, suggested_name: NAME, ts: at('01') });
-        // The flat fixture parses the head's markup onto the card itself; the head reaches its clock through the card.
+        // The fixture flattens the header. Put its clock back inside it as in the rendered card.
         const card = f.card();
-        card.querySelector('[data-live-summary-button]').querySelector = (selector) => card.querySelector(selector);
+        card.querySelector('[data-live-summary-button]').appendChild(card.querySelector('[data-live-when]'));
         const clock = () => card.querySelector('[data-live-when]').textContent;
         f.emit({ content: `💬 ${THOUGHT}`, narration: true, reasoning: true, ts: at('05') });
         assert.equal(clock(), time('05'), 'thinking is activity');

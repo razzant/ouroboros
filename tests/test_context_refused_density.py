@@ -382,6 +382,8 @@ def test_refusal_measurement_keeps_its_source_label_in_retained_capsules(tmp_pat
     assert len(cc._atomic_units(folded)) == 1  # the real reader still accepts the retained capsule
     from dataclasses import asdict
 
+    from jsonschema.exceptions import ValidationError
+
     from ouroboros.tools.vision_process import _read_receipt, _restore_capture
     from ouroboros.usage_ledger import _validate_candidate_facts
 
@@ -393,10 +395,14 @@ def test_refusal_measurement_keeps_its_source_label_in_retained_capsules(tmp_pat
     _validate_candidate_facts(raw, 1)
     receipt = _read_receipt({"receipt_id": "same", "capture": raw, "custody": None}, "same")
     assert _restore_capture(receipt["capture"]) == captured
-    for key in ("prompt_tokens_exact", "context_window_tokens_exact"):
+    for invalid in ({"density_scope": 1}, {"extra_field": None}):
+        with pytest.raises(ValidationError):
+            _read_receipt({"receipt_id": "same", "capture": {**raw, **invalid}, "custody": None}, "same")
+    for key in ("prompt_tokens_exact", "context_window_tokens_exact", "density_scope"):
         raw.pop(key)  # a receipt already retained by the old producer
     assert _restore_capture(_read_receipt({"receipt_id": "same", "capture": raw, "custody": None}, "same")["capture"]) == captured
-    exact = replace(captured, prompt_tokens_exact=0, context_window_tokens_exact=16_384)
+    exact = replace(captured, prompt_tokens_exact=0, context_window_tokens_exact=16_384,
+                    density_scope="tokenizer-v1:endpoint:synthetic")
     wire = json.loads(json.dumps({"receipt_id": "same", "capture": asdict(exact), "custody": None}))
     assert _restore_capture(_read_receipt(wire, "same")["capture"]) == exact
 
