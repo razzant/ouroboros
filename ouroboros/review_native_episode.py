@@ -476,10 +476,11 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         from ouroboros.reviewer_window import resolve_reviewer_window, reviewer_window_binding
 
         slot = self.assignment.slot
-        self._window = asdict(resolve_reviewer_window(
+        facts = asdict(resolve_reviewer_window(
             slot.model, allow_fetch=False, **{**reviewer_window_binding(slot), "model_route": model_route}))
-        for key in ("capability_route", "use_local", "session"):  # its route's facts, held by the slot
-            self._window.pop(key, None)
+        public = ("window_tokens", "status", "stale", "observed_at", "model", "asserted_window_tokens",
+                  "model_route", "window_record")  # never publish private sizing inputs
+        self._window = {key: facts[key] for key in public}
         for key in ("window_tokens", "asserted_window_tokens"):
             self._window[key] = self._window[key] or None
         self._window["status"] = self._window["status"] or "unknown"

@@ -233,7 +233,9 @@ def test_loaded_ollama_settings_window_applies_before_start_fit(tmp_path, monkey
 
 
 @pytest.mark.parametrize("configured", [0, 80000])
-def test_padding_main_completion_keeps_request_capacity(tmp_path, monkeypatch, install_http, configured):
+@pytest.mark.parametrize("tokenizer_confirmed", [True, False], ids=["confirmed-tokenizer", "window-only"])
+def test_padding_main_completion_keeps_request_capacity(
+        tmp_path, monkeypatch, install_http, configured, tokenizer_confirmed):
     import httpx
     import shutil
     from tests import _first_contact as helpers
@@ -245,9 +247,14 @@ def test_padding_main_completion_keeps_request_capacity(tmp_path, monkeypatch, i
         **settings(*a, **kw), "OUROBOROS_MODEL_CONTEXT_WINDOWS": {"main": configured}})
     server = OllamaHTTP(completed(model="mock-model:latest", prompt_eval_count=80042, prompt_eval_cached_count=40021, eval_count=1,
         message={"role": "assistant", "content": ANSWER}), window=80000)
+
     def handler(request):
         if request.url.path == "/api/show":
-            return httpx.Response(200, json={"model_info": {"qwen35.context_length": 131072}})
+            shown = {"model_info": {"qwen35.context_length": 131072}}
+            if tokenizer_confirmed:
+                shown["model_info"]["general.architecture"] = "qwen35"
+                shown["capabilities"] = ["completion", "tools"]
+            return httpx.Response(200, json=shown)
         return server(request)
     install_http(handler)
     episode = helpers._episode(tmp_path, monkeypatch, SimpleNamespace(base_url=TARGET["base_url"]))
@@ -255,17 +262,30 @@ def test_padding_main_completion_keeps_request_capacity(tmp_path, monkeypatch, i
     assert ANSWER in str(text)
     last = usage["_last_round_cache_usage"]
     assert (last["prompt_tokens"], last["cached_tokens"], last["capacity_input_tokens"]) == (80042, 40021, 80000)
-    assert {anchor["input_tokens"] for anchor in usage["_context_input_anchor"].values()} == {80042}
     call = usage["llm_call_refs"][-1]
     assert call["model"] == TARGET["requested_model"]
     assert call["resolved_model"] == "openai-compatible/mock-model"
     assert call["reported_model"] == "mock-model:latest"
     assert set(usage["_context_accepted_inputs"].values()) == {80000}
     evidence = ce._read(ce.canonical_evidence_root())
-    assert any(pair["prompt_tokens"] == 80042 and pair["route_fp"] == episode.plan.route_fp
-               for entry in evidence["token_density"].values() for pair in entry["pairs"])
-    rows = evidence["main_windows"]
-    assert max(row.get("accepted", 0) for record in rows.values() for row in record.get("observations", [])) == 80000
+    density = evidence.get("token_density", {})
+    if tokenizer_confirmed:
+        assert {anchor["input_tokens"] for anchor in usage["_context_input_anchor"].values()} == {80042}
+        [tokenizer] = [
+            key for key, entry in density.items()
+            if any(pair["prompt_tokens"] == 80042 and pair["route_fp"] == episode.plan.route_fp
+                   for pair in entry["pairs"])
+        ]
+        assert tokenizer.startswith("tokenizer-v1:ollama:")
+        assert all(key.endswith("|" + tokenizer) for key in usage["_context_input_anchor"])
+    else:
+        assert "_context_input_anchor" not in usage
+        assert not density
+    scope = cw.observation_scope(episode.plan)
+    record = evidence["main_windows"][scope]
+    [read] = record["reads"]
+    assert last["ollama_load_statement"] == [scope, read["sequence"]]
+    assert max(row.get("accepted", 0) for row in record["observations"]) == 80000
     next_window = cw.resolve_window(episode.plan, 8192)
     assert next_window.total.tokens == 80000
     assert next_window.usable == 71808

@@ -160,6 +160,7 @@ def test_a_call_lists_the_review_that_fits_at_the_density_its_own_size_is_priced
     from ouroboros import capability_evidence as evidence_store, context_renewal, review_history_view as view
     from ouroboros import review_ledger as ledger
     from ouroboros.context_budget import bound_host_row
+    from ouroboros.density_identity import realtime_scope
     from ouroboros.realtime_setup import loaded_provider, session_candidate
     from ouroboros.review_resident_rows import _review_index_identity, concluded_parts
     from ouroboros.tools.registry import ToolContext
@@ -220,11 +221,13 @@ def test_a_call_lists_the_review_that_fits_at_the_density_its_own_size_is_priced
     pair, alone = cold[(first, second)], cold[(second,)]
     assert pair < alone < cold[(first,)], 'the fixture: both lists listed is smallest, then the second list alone'
     witness = (pair + alone) // 4  # comparable (within 2x) to the pair's size, not to the second list's alone
+    tokenizer = realtime_scope(host.turn.route, host.turn.native_model)
+    assert tokenizer and tokenizer != host.plan.density_scope  # the cold probe did not adopt its plan
     evidence_store.record_token_density(root, host.plan.model, prompt_chars=4 * witness,
                                         prompt_tokens=round(witness * 1.45),
                                         route_fp=host.turn.observation_fingerprint(),
                                         basis=evidence_store.MAIN_DENSITY_BASIS, view_kind=host.plan.view_kind,
-                                        tokenizer=host.plan.density_scope)
+                                        tokenizer=tokenizer)
     seen['cut'] = None
     window = alone + reserve + 80
     _, request, evidence = session(window)
