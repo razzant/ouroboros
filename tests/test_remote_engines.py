@@ -363,8 +363,9 @@ def test_a_baseline_that_does_not_list_exactly_the_manifest_sent_commits_nothing
     copy = _local_copy(tmp_path)
     real = remote_workspace._selected_files
 
-    def doubled(root, *, git):
-        files, excluded = real(root, git=git)
+    def doubled(root, **selection):
+        files, excluded = real(root, **selection)
+        assert files, "the mismatch needs a real entry to duplicate"
         return files + files[:1], excluded
     monkeypatch.setattr(remote_workspace, "_selected_files", doubled)
     request = {"prompt": "p", "instructions": "i", "scope": {"kind": "project", "root": str(copy)}}
