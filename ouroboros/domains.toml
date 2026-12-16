@@ -635,6 +635,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/llm_openai_compatible.py" = "D02"
 "ouroboros/llm_pricing.py" = "D02"
 "ouroboros/llm_substitution.py" = "D02"
+"ouroboros/llm_route_options.py" = "D02"
 "ouroboros/llm_routing.py" = "D02"
 "ouroboros/openrouter_routing.py" = "D02"
 "ouroboros/openrouter_serving_fit.py" = "D02"
