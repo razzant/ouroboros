@@ -17,7 +17,7 @@ A refused request's own density sizes only its recovery; dated measurements reta
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
@@ -79,13 +79,15 @@ def _anchor_model_key(plan: Any) -> str:
     from ouroboros.provider_models import normalize_model_identity
     from ouroboros.context_window import observation_scope
 
-    return (f"{str(getattr(plan, 'provider', '') or '').strip().lower()}|"
+    key = (f"{str(getattr(plan, 'provider', '') or '').strip().lower()}|"
             f"{normalize_model_identity(str(getattr(plan, 'model', '') or '').strip())}|"
             f"{observation_scope(plan)}")
+    tokenizer = getattr(plan, "density_scope", "")
+    return f"{key}|{tokenizer}" if tokenizer else key
 
 
 def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rewrite_epoch: int = 0,
-                        estimate_tokens: Optional[int], candidate: Any = None, start_price: Any = None) -> None:
+                        estimate_tokens: Optional[int], candidate: Any = None, start_price: Any = None) -> Any:
     """Make the Main request just accepted this conversation's size anchor and raise its accepted floor.
 
     U is the adapter-normalized input of the settled response (``_last_round_cache_usage``), B
@@ -95,55 +97,74 @@ def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rew
     total whose cache semantics are unknown, a gateway total that counts the cache read twice, a count an
     order of magnitude away from the raw estimate of the same bytes, or a missing count or B
     leaves the previous anchor and floor as they were: unknown stays unknown.
+    Return the same plan unless an answered native receipt changes its tokenizer scope. The view and
+    load policy stay; the next fit reads only that scope's anchor and never an old private count.
     """
     from ouroboros.capability_evidence import _CACHE_INCLUSIVE_PROMPT_TOKEN_PROVIDERS, gateway_double_counted_cache
 
     if plan is None or usage.get("_model_substitutions"):
-        return
-    from ouroboros.context_window import observed_plan, record_start_answer
+        return plan
+    from ouroboros.context_window import observation_scope, observed_plan, record_observation, record_start_answer
     record_start_answer(usage, candidate, round_idx)  # raw candidate evidence needs no provider usage
+    next_plan = plan
     plan = observed_plan(plan, usage, candidate)
     if plan is None or not getattr(plan, "window_witness_bound", True):
-        return
+        return next_plan
+    observed = getattr(candidate, "density_scope", None)
+    if getattr(plan, "provider", "") == "local" and observed is not None:
+        # A new launch or a lost binding retires the old count even if the reply names no tokens.
+        if not observed or observed != getattr(plan, "density_scope", ""):
+            plan = next_plan = replace(plan, density_scope=observed, cold_sample=None, start_index_forms=None)
+        if not observed:
+            return next_plan
     last = usage.get("_last_round_cache_usage") or {}
+    planned, tokenizer = getattr(plan, "density_scope", ""), observed or ""
+    scope, statement = observation_scope(plan), last.get("ollama_load_statement")
+    pair = statement if isinstance(statement, (list, tuple)) and len(statement) == 2 else ()
+    if statement is not None and not (pair and scope and pair[0] == scope):
+        return next_plan  # neither tokenizer nor window belongs to this route
+    native_receipt = bool(pair and getattr(candidate, "state", "") in {"settled", "dispatched"})
+    if native_receipt and tokenizer != planned:
+        plan = next_plan = replace(plan, density_scope=tokenizer, cold_sample=None)
+        planned = tokenizer
     real, estimate, transcript = last.get("prompt_tokens"), estimate_tokens, usage.get("_context_raw_input_tokens")
     if not isinstance(real, int) or not isinstance(estimate, int) or real <= 0 or estimate <= 0:
-        return
+        return next_plan
     if not estimate / 10 <= real <= estimate * 10:
-        return  # an order of magnitude off the same bytes is no input total of this request (a delta, a stub)
+        return next_plan  # an order of magnitude off the same bytes is no input total of this request (a delta, a stub)
     provider = str(last.get("provider") or getattr(plan, "provider", "") or "").strip().lower()
     cache_bearing = bool(last.get("cached_tokens") or last.get("cache_write_tokens"))
     if cache_bearing and provider not in _CACHE_INCLUSIVE_PROMPT_TOKEN_PROVIDERS:
-        return
+        return next_plan
     capacity = last.get("capacity_input_tokens")
     if capacity is not None and (type(capacity) is not int or capacity < 0):
-        return
+        return next_plan
     if capacity is None and gateway_double_counted_cache(real, int(last.get("cached_tokens") or 0)):
-        return  # twice the real input would double every estimate and lift the floor above the window for good
+        return next_plan  # twice the real input would double every estimate and lift the floor above the window for good
     key = _anchor_model_key(plan)
-    anchors = usage.get(INPUT_ANCHOR_KEY)
-    anchors = dict(anchors) if isinstance(anchors, dict) and "model" not in anchors else {}
-    anchors[key] = {"input_tokens": real, "estimate_tokens": estimate, "round": int(round_idx),
-                    "rewrite_epoch": int(rewrite_epoch), "estimator_version": ANCHOR_ESTIMATOR_VERSION,
-                    **({"transcript_tokens": transcript} if isinstance(transcript, int) and transcript > 0 else {})}
-    usage[INPUT_ANCHOR_KEY] = anchors
-    from ouroboros.context_window import observation_scope, record_observation
-    accepted, scope = real if capacity is None else min(real, capacity), observation_scope(plan)
+    compatible = tokenizer == planned if planned else not native_receipt
+    if compatible:  # a native reply with no selection keeps its counts but cannot anchor an unbound tag
+        anchors = usage.get(INPUT_ANCHOR_KEY)
+        anchors = dict(anchors) if isinstance(anchors, dict) and "model" not in anchors else {}
+        anchors[key] = {"input_tokens": real, "estimate_tokens": estimate, "round": int(round_idx),
+                        "rewrite_epoch": int(rewrite_epoch), "estimator_version": ANCHOR_ESTIMATOR_VERSION,
+                        **({"transcript_tokens": transcript} if isinstance(transcript, int) and transcript > 0 else {})}
+        usage[INPUT_ANCHOR_KEY] = anchors
+    accepted = real if capacity is None else min(real, capacity)
     # A native send carries the load statement it was dispatched under (``llm_ollama_policy.load_statement``): its
     # acceptance is capacity only for that load. This task's floor is kept under that statement's order and read
     # under the order current at a fit (``main_input_anchor``), and ``record_observation``'s conditional write drops
     # the durable row once a newer statement was published, as ``record_refusal`` binds a refusal to its dispatch.
-    # A statement of another scope or without a number (the read lost to a newer one, the store was busy) binds
-    # neither. The answer, its paid usage, the anchor above and the density witness stay recorded either way.
+    # A statement without a number (the read lost to a newer one, the store was busy) binds neither.
+    # The answer, its paid usage and any density witness stay recorded either way.
     # No statement at all is an ordinary provider's: floor and row are written as before.
-    statement = last.get("ollama_load_statement")
-    pair = statement if isinstance(statement, (list, tuple)) and len(statement) == 2 else ()
-    order = pair[1] if pair and type(pair[1]) is int and str(pair[0] or "") == scope else None
+    order = pair[1] if pair and type(pair[1]) is int else None
     if statement is None or order is not None:
         floors, slot = usage.setdefault(ACCEPTED_INPUTS_KEY, {}), key if statement is None else f"{key}|{order}"
         floors[slot] = max(int(floors.get(slot) or 0), accepted)
     if getattr(plan, "route_fp", "") and getattr(plan, "window_witness_bound", True):
         from ouroboros.capability_evidence import canonical_evidence_root, record_token_density, MAIN_DENSITY_BASIS
+        from ouroboros.density_identity import section_scope
         from ouroboros.provider_models import normalize_model_identity
         root = canonical_evidence_root()
         # Only this accepted wire may teach the next local start. A rounded usage count is not its exact price.
@@ -155,9 +176,11 @@ def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rew
                                                or usage.get("_context_reply_allowance_tokens") or 0),
                                read_sequence=order)
         record_token_density(root, normalize_model_identity(plan.model), prompt_chars=estimate * 4,
-                             prompt_tokens=real, route_fp=plan.route_fp, basis=MAIN_DENSITY_BASIS,
+                             prompt_tokens=real, route_fp=plan.route_fp if tokenizer == planned or (carried and not tokenizer) else "", basis=MAIN_DENSITY_BASIS,
                              view_kind=getattr(plan, "view_kind", ""),
+                             tokenizer=tokenizer or section_scope(carried),
                              **({"local_start": carried} if carried else {}))
+    return next_plan
 
 
 def main_input_anchor(usage: Optional[Mapping[str, Any]], plan: Any, *,
@@ -172,6 +195,8 @@ def main_input_anchor(usage: Optional[Mapping[str, Any]], plan: Any, *,
     """
     if not isinstance(usage, Mapping) or plan is None or not getattr(plan, "window_witness_bound", True):
         return None, None
+    if getattr(plan, "provider", "") == "local" and getattr(plan, "density_scope", None) == "":
+        return None, None  # do not revive a legacy unscoped anchor on a same-port restart
     from ouroboros.context_window import load_order
 
     key, order = _anchor_model_key(plan), load_order(plan)
@@ -372,7 +397,8 @@ def admission_price(plan: Any, raw_input: int, *, anchor: Optional[InputAnchor] 
                       (float(refused_density), "refused_input") if refused_density else
                       (float(used.density), "fresh_route_usage") if used is not None else
                       start_density(canonical_evidence_root(), plan.route_fp, plan.model,  # its own count
-                                    plan.view_kind, raw_input, getattr(plan, "cold_sample", None), reasoning_effort))
+                                    plan.view_kind, raw_input, getattr(plan, "cold_sample", None), reasoning_effort,
+                                    tokenizer=getattr(plan, "density_scope", "")))
     return (used.measure if used is not None else lambda raw: math.ceil(raw * density)), density, basis, used
 
 

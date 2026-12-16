@@ -244,16 +244,18 @@ def advise(unfit, state, forms, complete, view_kind, schemas, price, fit, *, who
         setting, serving, native, maximum = edit
         evidence = state.evidence
         route_fp, model, provider = str(evidence.route_fp or ""), state.route["model"], state.route["provider"]
-        sample = own_count(getattr(forms, "cold_sample", None), route_fp, forms.effort)
+        sample = own_count(state.cold_sample, route_fp, forms.effort)
         if sample and sample[1] != view_kind:
             sample = None
-        witnesses = main_density_witnesses(density_store, route_fp, model, view_kind)
+        tokenizer = state.density_scope
+        witnesses = main_density_witnesses(density_store, route_fp, model, view_kind, tokenizer=tokenizer)
         builtin = serving if state.route.get("use_local") else None
 
         @cache
         def density_at(size):
             return ((1.0, "cold_estimate") if state.window_basis == "estimator" else
-                    start_density(root, route_fp, model, view_kind, size, sample, forms.effort, witnesses=witnesses))
+                    start_density(root, route_fp, model, view_kind, size, sample, forms.effort,
+                                  tokenizer=tokenizer, witnesses=witnesses))
 
         reference = captured_schema_reference(price.references) if price.references is not None else None
         frames = captured_tool_frames(schemas, dict(price.frames)) if state.tool_frames else None

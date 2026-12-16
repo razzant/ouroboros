@@ -592,6 +592,7 @@ class _LocalOllama(OllamaHTTP):
     def __init__(self, window=80_000):
         super().__init__(window=window, loaded=False)
         self.manifest, self.architecture = "sha256:local", "qwen35"
+        self.loaded_digest = "sha256:test-model"
 
     def __call__(self, request):
         if request.url.path == "/api/show":
@@ -599,7 +600,249 @@ class _LocalOllama(OllamaHTTP):
                 "model_info": {"general.architecture": self.architecture,
                                f"{self.architecture}.context_length": 131072},
                 "capabilities": ["completion"], "manifests": [{"digest": self.manifest, "selected": True}]})
-        return super().__call__(request)
+        response = super().__call__(request)
+        if self.loaded and request.url.path == "/api/ps" and self.loaded_digest != "sha256:test-model":
+            body = response.json()
+            body["models"][0]["digest"] = self.loaded_digest
+            return httpx.Response(200, json=body)
+        return response
+
+
+@pytest.mark.parametrize("change", ["replaced", "replaced-without-window", "unloaded", "unloaded-replaced-tag"])
+def test_ollama_auto_sizing_does_not_reuse_a_replaced_loaded_digest(install_http, monkeypatch, change):
+    from ouroboros import capability_evidence as ce, config
+    from ouroboros.density_identity import target_scope
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.reviewer_window import resolve_reviewer_window
+    from ouroboros.server_window import ollama_window_request, read_ollama_window
+
+    server, paths, unavailable = _LocalOllama(), [], False
+
+    def handle(request):
+        paths.append(request.url.path)
+        if unavailable and request.url.path == "/api/ps":
+            return httpx.Response(503, json={"error": "no statement"})
+        return server(request)
+
+    install_http(handle)
+    server.loaded = True
+    if change == "unloaded":
+        server.manifest = ""  # the first fit's only tokenization witness is the loaded digest
+    root = ce.canonical_evidence_root()
+    monkeypatch.setattr(config, "DATA_DIR", root)
+    monkeypatch.setattr(config, "runtime_settings", lambda: {
+        "OPENAI_COMPATIBLE_BASE_URL": TARGET["base_url"], "OPENAI_COMPATIBLE_API_KEY": "test-only"})
+    model = TARGET["requested_model"]
+
+    def sizing(fetch=True):
+        return resolve_reviewer_window(model, use_local=False, allow_fetch=fetch)
+
+    first = sizing()
+    assert first.window_tokens == server.window and first.density_scope.startswith("tokenizer-v1:ollama:")
+    ce.record_token_density(root, model, tokenizer=first.density_scope, prompt_chars=80_000, prompt_tokens=20_000)
+    assert ce.resolve_review_token_density(root, model, tokenizer=first.density_scope)[1] == "measured"
+    unavailable = True
+    assert sizing().density_scope == first.density_scope  # a failed read alone does not withdraw the selection
+    unavailable = False
+    if change.startswith("replaced"):
+        server.loaded_digest = "sha256:another-runner"
+        if change == "replaced-without-window":
+            server.window = None  # matched runner and a new digest, but no numeric publication
+    else:
+        server.loaded = False
+        server.manifest = "sha256:repulled"
+    after = sizing()
+    assert after.window_tokens == (first.window_tokens if server.loaded else 0)
+    assert after.density_scope == ""
+    assert ce.resolve_review_token_density(root, model, tokenizer=after.density_scope)[1] == "cold_conservative"
+    count = len(paths)
+    cached = sizing(fetch=False)
+    assert (cached.window_tokens, cached.density_scope) == (after.window_tokens, "")
+    assert len(paths) == count
+    unavailable = True
+    assert sizing().density_scope == ""
+    assert not server.posts and paths.count("/api/show") == 1
+    if change != "unloaded-replaced-tag":
+        return
+
+    # A positive size from another runner cannot by itself restore the old manifest.
+    unavailable = False
+    server.loaded, server.loaded_digest = True, "sha256:another-runner"
+    reloaded = sizing()
+    assert (reloaded.window_tokens, reloaded.density_scope) == (server.window, "")
+    count = len(paths)
+    cached = sizing(fetch=False)
+    assert (cached.window_tokens, cached.density_scope) == (server.window, "")
+    assert len(paths) == count and paths.count("/api/show") == 1 and not server.posts
+
+    # An explicit fit already reads /show and can use its new selection even while unloaded.
+    server.loaded = False
+    target = resolve_target(model, config.runtime_settings())
+    native = ollama_window_request(target["provider"], model, target["base_url"], api_key="test-only",
+                                    headers=None, target=target)
+    assert read_ollama_window(native[0], 64_000) == 64_000
+    assert target["ollama_record"]["selected"] == server.manifest and paths.count("/api/show") == 2
+    selected = target_scope(target)
+    assert selected not in ("", first.density_scope) and not server.posts
+    count = len(paths)
+    assert sizing(fetch=False).density_scope == selected and len(paths) == count
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("closing", ["unloaded", "different-digest", "digest-without-window", "unknown", "unavailable"])
+def test_ollama_closing_ps_can_withdraw_density_independently_of_window(install_http, monkeypatch, scope,
+                                                                      asynchronous, closing):
+    from ouroboros import capability_evidence as ce, config
+    from ouroboros.llm_ollama import is_ollama
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.reviewer_window import resolve_reviewer_window
+
+    server, paths = _LocalOllama(), []
+    server.loaded = True
+    root = ce.canonical_evidence_root()
+    settings = {"OPENAI_COMPATIBLE_BASE_URL": TARGET["base_url"], "OPENAI_COMPATIBLE_API_KEY": "test-only"}
+    monkeypatch.setattr(config, "DATA_DIR", root)
+    monkeypatch.setattr(config, "runtime_settings", lambda: settings)
+    model = TARGET["requested_model"]
+
+    def handle(request):
+        paths.append(request.url.path)
+        if request.url.path != "/api/ps" or not server.posts:
+            return server(request)
+        if closing == "unavailable":
+            return httpx.Response(503, json={"error": "no statement"})
+        runner = {"name": server.posts[0]["model"]}
+        if closing in {"different-digest", "digest-without-window"}:
+            runner["digest"] = "sha256:another-runner"
+        if closing == "different-digest":
+            runner["context_length"] = server.window  # same load window, another tokenizer witness
+        return httpx.Response(200, json={"models": [] if closing == "unloaded" else [runner]})
+
+    install_http(handle)
+    first = resolve_reviewer_window(model, use_local=False)
+    assert first.window_tokens == server.window and first.density_scope.startswith("tokenizer-v1:ollama:")
+    ce.record_token_density(root, model, tokenizer=first.density_scope, prompt_chars=80_000, prompt_tokens=20_000)
+    assert ce.resolve_review_token_density(root, model, tokenizer=first.density_scope)[1] == "measured"
+
+    target = resolve_target(model, settings)
+    assert is_ollama(target, True, before_send=True)  # use the same previously observed tag
+    with ua.usage_scope(scope):
+        message, usage = chat(asynchronous=asynchronous, target=target, window=0)
+    assert message["content"] == "391" and usage["prompt_tokens"] == 25
+    assert paths[-2:] == ["/api/chat", "/api/ps"] and len(server.posts) == 1 and paths.count("/api/show") == 1
+    count = len(paths)
+    cached = resolve_reviewer_window(model, use_local=False, allow_fetch=False)
+    assert len(paths) == count
+    assert cached.window_tokens == (0 if closing == "unloaded" else first.window_tokens)
+    retained = closing in {"unknown", "unavailable"}
+    assert cached.density_scope == (first.density_scope if retained else "")
+    assert ce.resolve_review_token_density(root, model, tokenizer=cached.density_scope)[1] == (
+        "measured" if retained else "cold_conservative")
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("change,store_unavailable", [
+    pytest.param("same-model", False, id="same-model"),
+    pytest.param("selected-manifest", False, id="selected-manifest"),
+    pytest.param("show-unavailable", False, id="show-unavailable"),
+    pytest.param("show-write-lost", False, id="show-write-lost"),
+    pytest.param("loaded-digest", False, id="loaded-digest"),
+    pytest.param("loaded-digest", True, id="loaded-digest-both-writes-fail"),
+])
+def test_ollama_settlement_does_not_teach_a_pre_wait_manifest(install_http, monkeypatch, scope, asynchronous, change,
+                                                             store_unavailable):
+    import inspect
+    from ouroboros import capability_evidence as ce, llm_ollama
+    from ouroboros.context_measurement import bounded_prompt_tokens_for_payload
+    from ouroboros.density_identity import target_scope
+
+    server, waiting = _LocalOllama(), []
+
+    def handle(request):
+        if waiting and change == "show-unavailable" and request.url.path == "/api/show":
+            return httpx.Response(503, json={"error": "no statement"})
+        return server(request)
+
+    install_http(handle)
+    server.loaded = True
+    # Every branch must receive a sample eligible for density calibration.
+    evaluated_tokens = 5_600
+    server.reply = completed(prompt_eval_count=evaluated_tokens)
+    target = dict(TARGET)
+    assert llm_ollama.is_ollama(target, True, before_send=True)
+    prepared = target_scope(target)
+    assert prepared.startswith("tokenizer-v1:ollama:")
+
+    def queued(_route, send, *, after_wait):
+        def dispatch():
+            waiting.append(True)
+            if change in {"selected-manifest", "show-write-lost"}:
+                server.manifest = "sha256:another-manifest"
+            elif change == "loaded-digest":
+                server.loaded_digest = "sha256:another-runner"
+            after_wait()
+            return send()
+
+        async def dispatch_async():
+            return await dispatch()
+
+        return dispatch_async if inspect.iscoroutinefunction(send) else dispatch
+
+    monkeypatch.setattr(mc, "limit_physical_send", queued)
+    if change == "show-write-lost":
+        store = ce._store_evidence
+        monkeypatch.setattr(ce, "_store_evidence", lambda root, kind, *a, **kw: (
+            False if kind == "native_protocols" else store(root, kind, *a, **kw)))
+    writes = []
+
+    def refuse(operation, *_args, **_kwargs):
+        writes.append(operation)
+        raise RuntimeError("fixture: usage store unavailable after reply")
+
+    if store_unavailable:
+        for operation in ("settle_attempt", "mark_unresolved"):
+            monkeypatch.setattr(ua, operation, functools.partial(refuse, operation))
+    options = dict(target=target, window=0, messages=[{"role": "user", "content": "ordinary question " * 1_200}],
+                   tools=None, reasoning_effort="high", max_tokens=2048, tool_choice="auto", no_proxy=True)
+
+    async def send_async():
+        result = await llm_ollama.chat_ollama_async(**options)
+        return result, ua.last_physical_attempt_capture()
+
+    with ua.usage_scope(scope):
+        if asynchronous:
+            (message, usage), capture = asyncio.run(send_async())
+        else:
+            message, usage = llm_ollama.chat_ollama(**options)
+            capture = ua.last_physical_attempt_capture()
+    assert message["content"] == "391" and len(server.posts) == 1
+    estimate = bounded_prompt_tokens_for_payload(server.posts[0], 0)
+    assert ce._density_of(4 * estimate, evaluated_tokens) > 0
+    assert usage["prompt_tokens"] == evaluated_tokens and "_density_route_confirmed" not in usage
+    [row] = attempt_rows_in_start_order(scope.drive_root)
+    assert capture.attempt_id == row["attempt_id"]
+    assert capture.state == row["state"] == ("dispatched" if store_unavailable else "settled")
+    assert writes == (["settle_attempt", "mark_unresolved"] if store_unavailable else [])
+    if not store_unavailable:
+        assert row["prompt_tokens"] == evaluated_tokens
+    assert (capture.density_scope or "") == (prepared if change == "same-model" else "")
+    assert (target_scope(target) != prepared) == (change in {"selected-manifest", "show-unavailable", "show-write-lost"})
+    if change in {"show-unavailable", "show-write-lost"}:
+        assert target["ollama_record"]["selected"] == "sha256:local"
+        assert not target_scope(target)
+    assert target["ollama_record"]["digest"] == server.loaded_digest
+    evidence = ce._read(scope.drive_root).get("token_density", {})
+    _, density_source = ce.resolve_review_token_density(
+        scope.drive_root, target["requested_model"], tokenizer=prepared,
+    )
+    if change == "same-model":
+        assert set(evidence) == {prepared}
+        [witness] = evidence[prepared]["pairs"]
+        assert (witness["prompt_chars"], witness["prompt_tokens"]) == (4 * estimate, evaluated_tokens)
+        assert density_source == "measured"
+    else:
+        assert not evidence
+        assert density_source == "cold_conservative"
 
 
 @pytest.mark.parametrize("server", ["native Ollama", "llama.cpp"])

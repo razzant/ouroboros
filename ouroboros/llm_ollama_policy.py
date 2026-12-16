@@ -13,16 +13,17 @@ from dataclasses import replace
 from uuid import uuid4
 
 
-def loaded_window(ps, target):
-    """The observed runner's context, zero for an answered empty load, None for unavailable."""
+def load_observation(ps, target):
+    """The runner's context and digest, independently. A known empty load has context 0; an unknown size is None."""
     from ouroboros.server_window import _positive, ollama_load
 
+    load = ollama_load(ps, {target["resolved_model"]})
+    digest = load.get("digest")
     models = (ps or {}).get("models")
     if not isinstance(models, list) or any(not isinstance(row, dict) or not (row.get("name") or row.get("model"))
                                          for row in models):
-        return None
-    load = ollama_load(ps, {target["resolved_model"]})
-    return (_positive(load.get("context_length")) or None) if load else 0
+        return None, digest
+    return (_positive(load.get("context_length")) or None) if load else 0, digest
 
 
 def fits_load(request, loaded):
@@ -223,14 +224,18 @@ def reply_context_for_current_server(context, target, *, serving_window=None, na
 
 
 def load_frontier(target):
-    """Snapshot before /api/ps. A newer probe can change manual/Auto detail without renumbering the same size."""
+    """Snapshot load order and the withdrawn density witness before /api/ps.
+
+    A newer probe can change manual/Auto detail without renumbering the same size.
+    """
     from ouroboros import capability_evidence as ce
     from ouroboros.context_window import bound_target_scope, window_read_sequence
     scope = bound_target_scope(target, _window_route(target)[0])
     data = ce._read(ce.canonical_evidence_root())
     record = data.get("main_windows", {}).get(scope) or {}
-    return (window_read_sequence(record) if scope else None, data.get("probes", {}).get(native_target_key(target)),
-            record.get("manual_plan"))
+    order = (window_read_sequence(record) if scope else None, data.get("probes", {}).get(native_target_key(target)),
+             record.get("manual_plan"))
+    return order, record.get("ollama_density_withdrawn")
 
 
 def load_detail(requested=0):
@@ -329,6 +334,49 @@ def plan_load(data, scope, requested, expected, limits, captured, facts):
         limits = {current.kind: current}
     rows = [row for row in observations if current and row.get("sequence", 0) > current.sequence]
     return limits, current, rows, baseline if baseline is not None else order, raw_cap
+
+
+def density_statement_key(record):
+    """Only this exact /show statement is withdrawn. New tag reads and wire policy are independent."""
+    if record.get("protocol") == "ollama" and record.get("local_model") is True:
+        return [record.get(key) for key in ("version", "shown_at", "tools_at", "selected", "digest")]
+    return None
+
+
+def contradicted_density(target, window, digest):
+    """A valid /ps can disprove a cached /show even when it cannot state a size."""
+    native = target.get("ollama_record") or {}
+    if window == 0 or (isinstance(digest, str) and digest.strip() and digest != native.get("digest")):
+        return density_statement_key(native)
+    return None
+
+
+def withdraw_density(target, witness):
+    """Retire only the contradicted /show, never the window or a subsequent tag read.
+
+    A later load or manual window plan does not restate that /show. Compare its exact witness under
+    the evidence lock, independently of the window publisher's sequence and receipt checks.
+    """
+    from ouroboros import capability_evidence as ce
+
+    key = native_target_key(target)
+    if key == "ollama:" or target.get("settings_test"):
+        return
+    root, scope = ce.canonical_evidence_root(), key.removeprefix("ollama:")
+    if (ce._read(root).get("main_windows", {}).get(scope) or {}).get("ollama_density_withdrawn") == witness:
+        return
+    try:
+        with ce._store_transaction(root):
+            data = ce._load(root)
+            native = data.get("native_protocols", {}).get(key) or {}
+            if density_statement_key(native) != witness:
+                return
+            record = data.setdefault("main_windows", {}).setdefault(scope, {})
+            if record.get("ollama_density_withdrawn") != witness:
+                record["ollama_density_withdrawn"] = witness
+                ce._save(root, data)
+    except OSError:
+        pass  # Evidence publication is best effort, including after an accepted reply.
 
 
 def record_window(target, window, *, requested=0, root=None, previous=..., read_sequence=None, replay=False,

@@ -257,6 +257,39 @@ def _serving_evidence(base_url: Optional[str]) -> Dict[str, Any]:
     return evidence if port is not None and evidence.get("port") == port else {}
 
 
+def _observe_serving_launch(target, send):
+    """Bracket the queued generation with its prepared launch, independently of the exact input count."""
+    if not (scope := target.get("density_scope")):
+        return send, None
+    from ouroboros._usage_response import usage_from_response
+    from ouroboros.density_identity import owned_scope
+    from ouroboros.llm_attempt import require_physical_dispatch_window
+
+    base_url = target["local_dispatch_base_url"]
+    confirmed_reply = None
+
+    def still_serving():
+        try:
+            return owned_scope(_serving_evidence(base_url)) == scope
+        except (OSError, ValueError):
+            return False  # an optional observation cannot refuse a send or discard its reply
+
+    def dispatch():
+        nonlocal confirmed_reply
+        bound = still_serving()
+        require_physical_dispatch_window()  # the caller's checks still hold after this read, inside the slot
+        reply = send()
+        confirmed_reply = reply if bound and still_serving() else None
+        return reply
+
+    def extract(reply):
+        usage, cost, final = usage_from_response(reply, provider="local")
+        usage["_density_route_confirmed"] = reply is not None and reply is confirmed_reply
+        return usage, cost, final
+
+    return dispatch, extract
+
+
 #: Per served file and serving process: whether adding a request's tools left the built-in model's rendered prompt
 #: as it was (``_rendered_without_tools``); ``None`` unknown, or claimed by the first send still counting.
 _RENDERS: "OrderedDict[Tuple[str, str], Optional[bool]]" = OrderedDict()
@@ -434,6 +467,7 @@ class _LocalLaneMixin:
         (``pages_allowed``) and the admission's own check passes it (``pages_fit``); its sender names the last
         message to the server (``TURN_START_FIELD``), whose start the model's next turn shares
         (``local_model_checkpoints``). Every count and fit prices the one notice."""
+        from ouroboros.density_identity import owned_scope
         from ouroboros.local_model_server import LOCAL_WIRE_MODEL, TURN_START_FIELD
         from ouroboros.local_request_pages import pages_allowed
         from ouroboros.model_slots import resolve_processing_preference
@@ -441,9 +475,11 @@ class _LocalLaneMixin:
         evidence = _serving_evidence(base_url)
         _ctx_len, local_max = local_context_limits(max_tokens, evidence)
         preference = resolve_processing_preference(override=processing_preference)
+        owned_url = f"http://127.0.0.1:{evidence.get('port')}/v1"
         target = {"provider": "local", "resolved_model": LOCAL_WIRE_MODEL, "usage_model": LOCAL_WIRE_MODEL,
                   "processing_preference": preference, "context_window_tokens": evidence.get("context_window"),
                   "context_window_confirmed": evidence.get("confirmed") is True,
+                  "density_scope": owned_scope(evidence) if str(base_url or "").rstrip("/") == owned_url else "",
                   "window_instance_id": str(evidence.get("process_id") or "")}
         if base_url:
             target["local_dispatch_base_url"] = str(base_url)
@@ -713,7 +749,9 @@ class _LocalLaneMixin:
                 timeout = physical_dispatch_timeout(transport_timeout)
                 return client.chat.completions.create(**candidate, **({"timeout": timeout} if timeout is not None else {}))
 
-            resp = _execute_candidate(request, limit_physical_send(local_target, send), check_instance)
+            dispatch, extract = _observe_serving_launch(local_target, send)
+            settlement = {"extractor": extract} if extract is not None else {}
+            resp = _execute_candidate(request, limit_physical_send(local_target, dispatch), check_instance, **settlement)
         except UsageAccountingError:
             raise
         except Exception as exc:
@@ -731,7 +769,8 @@ class _LocalLaneMixin:
 
         resp_dict = resp.model_dump()
         usage = dict(resp_dict.get("usage") or {})
-        for host_key in ("stream_receipt", "response_finish_reason", LATER_OUTPUT_LIMIT_USAGE_KEY, "wire_layout", "reported_model"):
+        for host_key in ("stream_receipt", "response_finish_reason", LATER_OUTPUT_LIMIT_USAGE_KEY, "wire_layout",
+                         "reported_model", "_density_route_confirmed"):
             usage.pop(host_key, None)  # host-owned facts (the choice's own finish below), never a usage extension
         from ouroboros.local_model_server import LOCAL_WIRE_MODEL
 

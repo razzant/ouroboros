@@ -1011,14 +1011,30 @@ class _ModelInvocation:
             custody["reason"] = error.code if isinstance(error, ClaudexorUnavailable) else type(error).__name__
         return custody
 
+    def _result_rejection(self, result: dict) -> str | None:
+        """Classify transport rejection once for reply delivery and density evidence."""
+        problem = result.get("problem") or {}
+        if (result.get("outcome") == "failed" or self.detail.get("state") == "cancelled"
+                or not isinstance(problem, dict) or _processing_failure(result)):
+            return "operation"
+        return None if isinstance(result.get("message"), dict) else "message"
+
     def extract_usage(self, result: dict) -> tuple[dict, float | None, bool]:
         usage, cost, final = _usage(result, effort_request_facts(self.target, self.payload))
-        # Settlement reads this row before the caller decides anything, and the
-        # density witness must know whose tokenizer it measured: a generation
-        # another model produced teaches nothing about the requested one. The
-        # ENGINE decided that, here as everywhere; the host compares no models.
+        # A received refusal still carries usage and price, but cannot teach
+        # density. The engine owns substitution; matching route fields qualify
+        # density only, and only for a reply this transport can return.
         if substitution_fact(result):
             usage["claudexor"] = {"served_other_model": True}
+        elif self._result_rejection(result) is None and isinstance(route := result.get("route"), dict):
+            from ouroboros.density_identity import remote_engine_scope
+
+            engine = self.target.get("_density_engine")
+            # A route receipt from a newly pointed engine still belongs to that send, not its old fit's key.
+            same_engine = not self.target.get("connection") or (
+                bool(engine) and engine == remote_engine_scope(getattr(self.gateway, "engine_ref", None)))
+            usage["_density_route_confirmed"] = same_engine and (route.get("source"), route.get("model")) == (
+                self.target.get("source"), self.target.get("resolved_model"))
         if "processing" not in usage and self.target.get("processing_preference"):
             options = self.payload.get("options") or {}
             usage["processing"] = {
@@ -1068,7 +1084,8 @@ class _ModelInvocation:
             error.model_result = copy.deepcopy(result)
             error.route = copy.deepcopy(route)
             raise
-        if result.get("outcome") == "failed" or self.detail.get("state") == "cancelled" or _processing_failure(result):
+        rejection = self._result_rejection(result)
+        if rejection == "operation":
             problem = ({"code": "model_operation_cancelled", "message": "The engine cancelled this model operation."}
                        if self.detail.get("state") == "cancelled" else result.get("problem") or {})
             identity = {"model_role": self.role, "operation_id": self.operation_id, "route": route}
@@ -1085,7 +1102,7 @@ class _ModelInvocation:
             error.provider_response_received = (self.detail.get("dispatch") or {}).get("state") == "response_received"
             raise error
         message = result.get("message")
-        if not isinstance(message, dict):
+        if rejection == "message":
             error = ClaudexorModelError(result.get("problem") or {
                 "code": "response_rejected", "message": "The terminal provider response contained no usable model message."},
                 model_role=self.role, operation_id=self.operation_id, route=route)
