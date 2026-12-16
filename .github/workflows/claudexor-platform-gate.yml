@@ -89,6 +89,7 @@ on:
     paths:
       - 'ouroboros/gateways/**'
       - 'ouroboros/claudexor_daemon.py'
+      - 'ouroboros/claudexor_ca.py'
       - 'ouroboros/harness_maintenance.py'
       - 'ouroboros/harness_program_facts.py'
       - 'ouroboros/claudexor_runtime.py'
@@ -134,6 +135,7 @@ on:
     paths:
       - 'ouroboros/gateways/**'
       - 'ouroboros/claudexor_daemon.py'
+      - 'ouroboros/claudexor_ca.py'
       - 'ouroboros/harness_maintenance.py'
       - 'ouroboros/harness_program_facts.py'
       - 'ouroboros/claudexor_runtime.py'

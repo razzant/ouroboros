@@ -582,12 +582,17 @@ test('a checker key goes through the owner\'s checker transaction; a roster with
 test('the Extra CA receipt keeps a previous path in raw Details and Undo, not in its translatable words', () => {
     const row = rowById('OUROBOROS_EXTRA_CA_BUNDLE');
     const old = '/tmp/My Bundle.pem';
-    const line = outcomeLine(row, { state: 'saved', effect: 'next_task', old, token: 't' });
-    assert.equal(line.text, 'Saved · applies to new tasks');
+    const line = outcomeLine(row, { state: 'saved', effect: 'next_task_engine', old, token: 't' });
+    const taskOnly = outcomeLine(row, { state: 'saved', effect: 'next_task', old, token: 't' });
+    for (const result of [line, taskOnly]) assert.match(result.text, /new tasks/i);
+    assert.match(line.text, /Restart Claudexor/);
+    assert.doesNotMatch(taskOnly.text, /Claudexor/);
+    assert.doesNotMatch(line.text, /My Bundle|\/tmp\//, 'the previous path stays out of the translatable words');
     assert.equal(line.details, old);
     assert.equal(line.undo, true);
-    assert.equal(outcomeLine(row, { state: 'saved', effect: 'next_task', old: '', token: 't' }).text,
-        'Saved · applies to new tasks · was none');
+    const first = outcomeLine(row, { state: 'saved', effect: 'next_task_engine', old: '', token: 't' });
+    assert.equal(first.text, `${line.text} · was none`);
+    assert.deepEqual([first.details, first.undo], ['', true]);
 });
 
 test('writeEntry changes one entry of a fresh read with its token, and a stale list is refused, never retried', async (t) => {

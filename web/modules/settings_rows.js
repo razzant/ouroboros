@@ -201,11 +201,12 @@ export const ROWS = [
         control: { kind: 'text', empty: 'the built-in interface' }, aliases: ['Interface directory', 'Main Interface', 'OUROBOROS_UI_DIR', 'Serving now'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_EXTRA_CA_BUNDLE', keys: ['OUROBOROS_EXTRA_CA_BUNDLE'], page: 'computer/advanced', fold: false,
-        name: 'Extra certificate bundle', meta: 'A PEM file on this computer, for a network with its own authority.',
-        more: 'Only for a network whose certificates the default bundle does not trust: a proxy that inspects TLS, or an endpoint '
-            + 'behind a national authority. Model providers and HTTPS MCP servers, including their sign-in, use it. Leave empty unless '
-            + 'one of them fails with a certificate error. In Settings, Test and sign-in use a saved path immediately. Running tasks '
-            + 'keep the path they started with.',
+        name: 'Extra certificate bundle', meta: 'Leave empty unless your network or provider needs an extra CA. Use only certificates from an organization you trust.',
+        more: 'Enter the full path to a regular PEM file with only CERTIFICATE blocks, and keep it in place. '
+            + 'Affected clients can trust certificates from this CA for any HTTPS host. This covers model providers, HTTPS MCP, the app’s pinned Node and Claudexor downloads, '
+            + 'and the local Claudexor engine, its Node programs (including installers), and Codex. '
+            + 'Codex sign-in and clean Codex sessions receive the file only when the running engine forwards it; older engines do not. '
+            + 'To apply the change to the local engine, use Restart Claudexor on a provider page under Subscriptions.',
         control: { kind: 'text', empty: 'none' }, aliases: ['Extra CA bundle', 'Extra CA Certificates', 'PEM', 'certificate'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'computer:reset', keys: [], page: 'computer/about', fold: true, name: 'Reset all data',

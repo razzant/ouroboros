@@ -1432,3 +1432,26 @@ export function claudexorPreparationLine(payload, { installing = '' } = {}, form
 // Ordinary consumers supply English to the DOM overlay; the login card formats before writing its volatile slot.
 const preparationEnglish = (text, values = {}) => Object.entries(values)
     .reduce((line, [key, value]) => line.replace(`{${key}}`, () => value), text);
+
+// Fixed startup reasons from claudexor_ca.py. Never echo an unrecognized refusal value.
+const EXTRA_CERTIFICATE_REFUSAL_WORDS = new Map([
+    ['not_a_full_path', 'This is a relative path. Enter the full path to the PEM file in Settings.'],
+    ['file_unreadable', 'Could not read the PEM file. Check that it exists and is readable.'],
+    ['not_a_certificate_file', 'Could not read the file as a PEM certificate bundle. Re-export the CA certificates as PEM.'],
+    ['unsupported_block', 'The file contains an unsupported block. Re-export it with only CERTIFICATE blocks.'],
+    ['byte_order_mark', 'The PEM file contains a UTF-8 marker (BOM). Save it as UTF-8 without a BOM.'],
+    ['not_plain_certificate', 'A CERTIFICATE block is missing or malformed. Re-export the CA certificates as standard PEM.'],
+    ['check_unavailable', 'Could not check the bundle at startup. Verify the bundle setting, then restart Claudexor to retry.'],
+]);
+
+const EXTRA_CERTIFICATE_VARIABLES = ['NODE_EXTRA_CA_CERTS', 'CODEX_CA_CERTIFICATE', 'SSL_CERT_FILE'];
+
+/** What our own start gave or kept; an attach, a stop or no setting claims nothing. */
+export function extraCertificateDiagnostic(ca) {
+    const names = (value) => Array.isArray(value) ? EXTRA_CERTIFICATE_VARIABLES.filter((name) => value.includes(name)) : [];
+    const kept = names(ca?.kept);
+    const detail = ca?.refused
+        ? EXTRA_CERTIFICATE_REFUSAL_WORDS.get(ca.refused) ?? 'The reason is unknown. Check the Extra certificate bundle in Settings.'
+        : names(ca?.given).filter((name) => name !== 'SSL_CERT_FILE').map((name) => `Given as ${name}.`).join(' ');
+    return [detail, kept.length ? `Kept from the environment: ${kept.join(', ')}.` : ''].filter(Boolean).join(' ');
+}

@@ -263,9 +263,10 @@ function sameValue(a, b) {
 
 // When a change applies is the server's fact (`_meta.effects`); the client keeps no table of keys. A key the map does
 // not name (an older server) applies to new tasks, the server's own default; several keys take the latest of them.
-const EFFECT_ORDER = ['now', 'next_call', 'next_wake', 'next_task', 'local_model', 'restart'];
+const EFFECT_ORDER = ['now', 'next_call', 'next_wake', 'next_task', 'next_task_engine', 'local_model', 'restart'];
 const EFFECT_WORDS = {
     next_call: 'applies from the next model call', next_wake: 'applies from the next wake', next_task: 'applies to new tasks',
+    next_task_engine: 'applies to new tasks and when Ouroboros next starts Claudexor (Restart Claudexor or quit and reopen)',
     restart: 'applies after restart', local_model: 'applies when the local model is restarted',
 };
 function effectOf(row) {
