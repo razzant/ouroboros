@@ -3053,7 +3053,9 @@ for (const mode of ['rechain', 'latest']) {
         });
 
         const reads = () => f.calls.filter(url => url.pathname === '/api/chat/history');
-        await f.instance.refreshHistory({ revision: 1 });
+        // Let Main finish opening before the failed refresh can reset its initial history read.
+        await settle(() => f.instance.hasPaintedHistory());
+        assert.equal(f.instance.hasPaintedHistory(), true);
         await f.instance.refreshHistory({ revision: 2 });
         assert.deepEqual(reads().map(url => url.searchParams.get('cursor')), [null, 'after:a']);
         const original = find(b);
