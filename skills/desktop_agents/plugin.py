@@ -30,7 +30,7 @@ READ_SCHEMA = {"type": "object", "properties": {
     "last_n": {"type": "integer", "minimum": 1, "maximum": 20, "default": 6},
     "check_reply": {"type": "boolean"},
     "reply_offset": {"type": "integer", "minimum": 0, "description": "Read a long kept answer on from here."},
-    "before": {"type": "integer", "minimum": 0, "description": "Earlier turns (not Cursor): a read's earlier.before."}}}
+    "before": {"type": "integer", "minimum": 0, "description": "Earlier turns: a read's earlier.before."}}}
 
 SEND_SCHEMA = {"type": "object", "required": ["program", "session_id", "message"], "properties": {
     "program": {"type": "string", "enum": PROGRAM_ENUM},
@@ -55,8 +55,9 @@ CONNECT_SCHEMA = {"type": "object", "required": ["program", "action"], "properti
 
 LIST_DESCRIPTION = ("List the person's local Claude Code, Codex, Cursor and Antigravity chats: id, title, folder, "
                     "state and available message routes, not readiness to send now. Read-only.")
-READ_DESCRIPTION = ("Read a chat's last turns (program, session_id) or an earlier send's state and, in the room "
-                    "that sent it, its answer (correlation_id; a long one in parts). Only looks; secrets masked.")
+READ_DESCRIPTION = ("Read a chat's turns a page at a time (program, session_id; earlier.next reads back), with its "
+                    "question cards and the answers recorded, or an earlier send's state and, in the room that sent "
+                    "it, its answer (correlation_id; a long one in parts). Only looks; secrets masked.")
 SEND_DESCRIPTION = (
     "Send a signed letter to an exact session_id. Cursor session_busy means unsent: wait and check again, or "
     "use cursor_send_now_for if interruption is authorized. current_turn_only refuses rather than defers. "

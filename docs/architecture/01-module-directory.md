@@ -563,7 +563,7 @@ ouroboros/ — agent core and shared runtime (§6)
     core.py — `read_file`, `list_files`, `write_file`, `edit_text`, `send_photo`, `send_video`, `send_file`, `send_links`, `show_card`, `search_code`, `escalate`, `forward_to_worker`
     cards.py — `show_card` (stored before `send_card`; §4)
     core_file_tools.py, core_secret_paths.py, core_artifacts.py — file reads/lists (opt-in bounded tree), delegated action/runtime-secret helpers, human artifact delivery (§6 Credential mutation and diagnostic redaction)
-    core_task_mail.py — `forward_to_worker`'s handler: a task's message written to another task's mailbox
+    core_task_mail.py — `forward_to_worker`'s handler: a task's message written to another task's mailbox; `ended_work_facts`: an ended recipient's room and recorded Continue or retry in its and `tell_task`'s refusals
     secret_hitl.py — `showSecretHitl` (§11.1)
     shell.py — `run_command`/`run_script` (§9)
     shell_guards.py — process-path inspection/extractors (registry_guard_process.py admits) (§6)
@@ -602,7 +602,7 @@ ouroboros/ — agent core and shared runtime (§6)
     tool_discovery.py — `list_available_tools`/`enable_tools`/`call_tool` (+ legacy hidden `call_mcp_tool`, grants nothing)
     tool_result.py, tool_catalog.py, tool_resolution.py — `ToolResult`, descriptors, arg/target binding
     arg_feedback.py — ignored-arg disclosures, typed refusals (DEVELOPMENT "LLM-first affordances")
-    owner_delivery.py — live/sticky `pending_events`, room-naming receipts
+    owner_delivery.py — live/sticky `pending_events`, room-naming receipts, a stored file's link
     recent_tasks.py — read-only context recovery
     query_code.py — `query_code` (Code navigation)
     edit_ops.py — `apply_patch`/`edit_batch` syntax/diff backing `write_file`, diff pulse
