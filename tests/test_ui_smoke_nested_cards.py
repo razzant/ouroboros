@@ -325,7 +325,11 @@ def test_ui_smoke_nested_cards_are_one_identity_row_and_text_selects(direct_serv
                 assert after_drag["ariaExpanded"] == root["ariaExpanded"], (root, after_drag)
                 # The summary is reading content: a plain click on the title opens nothing (owner 17.10).
                 page.evaluate("() => window.getSelection().removeAllRanges()")
-                title.click()
+                # On a glyph of its first line: the words flow around a wide card's fork, which floats over the
+                # middle of the title's box.
+                at = [box["x"] + 12, box["y"] + 10]
+                assert title.evaluate("(el, [x, y]) => el.contains(document.elementFromPoint(x, y))", at), (at, box)
+                page.mouse.click(*at)
                 page.wait_for_timeout(200)
                 assert page.evaluate(FACTS, ROOT)["ariaExpanded"] == root["ariaExpanded"]
                 # The one disclosure, "Details", toggles by pointer...
