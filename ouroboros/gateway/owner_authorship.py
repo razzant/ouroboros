@@ -171,6 +171,12 @@ def landed_document(proposed: Mapping[str, Any], *, view: Mapping[str, Any], sav
         if decided & keys and marker in proposed:  # a decided value lands with the format it is written in
             landed[marker] = proposed[marker]
     after, follows = in_force(landed, environ=environ), {*MODEL_SLOT_KEYS, *environment_overridable_keys(landed)}
+    # The first independent effort edit also converts legacy bounds that used to widen around Main.
+    # Carry only a bound whose effective value would move, leaving ordinary inheritance alone.
+    if saved.get(scales.EFFORT_FORMAT_KEY) != 1 and landed.get(scales.EFFORT_FORMAT_KEY) == 1:
+        for key in set(scales.EFFORT_RANGE_KEYS) - decided:
+            if key in landed and after.get(key) != view.get(key):
+                landed[key] = view[key]
     landed.update({key: value for key, value in proposed.items()
                    if key not in landed and key not in follows and after.get(key) != view.get(key)})
     # Compare the saved marker and the keys this partial write actually chose, never the blank in a merged view.
