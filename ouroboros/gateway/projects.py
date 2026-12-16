@@ -609,7 +609,8 @@ def _list_project_dirs(raw: str) -> JSONResponse:
                 "path": str(child),
                 "is_git": is_git,
             })
-        if base == jail:
+        # Containment is already verified, so at the jail's depth this is its physical root.
+        if jail is not None and len(base.parts) == len(jail.parts):
             parent = ""
         elif base != base.parent:
             parent = str(base.parent)

@@ -608,6 +608,44 @@ def test_configured_jail_rejects_case_sibling_by_directory_identity(client, data
     assert rebound.json()["folder"]["folder"] == str(inside)
 
 
+def test_configured_jail_accepts_posix_case_aliases_by_directory_identity(monkeypatch):
+    from ouroboros import project_sources, workspace_admission
+
+    jail = pathlib.PurePosixPath("/files/Allowed")
+    alias = pathlib.PurePosixPath("/Files/allowed")
+    sibling = pathlib.PurePosixPath("/files/allowed")
+    unrelated = pathlib.PurePosixPath("/other/folder")
+    identities = {jail: (1, 1), alias: (1, 1), sibling: (1, 2), unrelated: (1, 3)}
+    monkeypatch.setattr(workspace_admission, "directory_file_id", identities.get)
+
+    within = project_sources.within_project_folder_jail
+    assert within(alias, jail)
+    assert within(alias / "missing", jail)
+    assert within(alias / "project" / ".git", jail)
+    for outside in (jail.parent, sibling, sibling / "missing", unrelated, unrelated / "missing"):
+        assert not within(outside, jail)
+
+
+def test_folder_listing_stops_at_the_physical_jail_root(client, tmp_path, monkeypatch):
+    from ouroboros import workspace_admission
+
+    jail = _folder(tmp_path, "allowed")
+    alias = _folder(tmp_path, "alias")
+    child = alias / "child"
+    child.mkdir()
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
+    directory_file_id = workspace_admission.directory_file_id
+    monkeypatch.setattr(workspace_admission, "directory_file_id",
+                        lambda path: directory_file_id(jail if path == alias else path))
+
+    listing = client.get("/api/fs/dirs", params={"path": str(child)})
+    assert listing.status_code == 200, listing.text
+    assert listing.json()["parent"] == str(alias)
+    root = client.get("/api/fs/dirs", params={"path": listing.json()["parent"]})
+    assert root.status_code == 200, root.text
+    assert root.json()["parent"] == ""
+
+
 def test_folder_listing_stops_at_the_first_eligible_directory_beyond_the_limit(client, tmp_path, monkeypatch):
     jail = _folder(tmp_path, "jail")
     monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))

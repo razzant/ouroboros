@@ -196,14 +196,14 @@ def project_folder_jail() -> Optional[pathlib.Path]:
 
 def within_project_folder_jail(path: pathlib.Path, jail: pathlib.Path) -> bool:
     """Check containment of resolved paths, including missing targets and file markers."""
-    if not path.is_relative_to(jail):
-        return False
     depth = len(path.parts) - len(jail.parts)
+    if depth < 0:
+        return False
     ancestor = path.parents[depth - 1] if depth else path
     if ancestor.parts == jail.parts:
         return True
 
-    # Windows pathlib folds case even on volumes that distinguish these directories.
+    # Path equality can disagree with the volume's case rules in either direction.
     from ouroboros.workspace_admission import directory_file_id
 
     identity = directory_file_id(ancestor)

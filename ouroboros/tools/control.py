@@ -446,7 +446,11 @@ def get_tools() -> List[ToolEntry]:
                     "context_requires_self_body_docs": {"type": "boolean", "description": "True for work on Ouroboros code, UI design, mockups, or host-styled widgets, including copies elsewhere or projects in another folder: this task gets the design bible of docs/DESIGN.md from any folder, in every mode while it fits. It preloads no manual: read the chapters the body map names for what you touch, or set context_requires_development.", "default": False},
                     "context_requires_development": {"type": "boolean", "description": "true: all of docs/DEVELOPMENT.md in every mode; false: read on demand from the body map's addresses."},
                     "review_answer": {"type": "boolean", "default": False, "description": "true when your human asks that this work's answer itself be checked: under task review Required the host reviews its whole final answer before delivery even when no file was made."},
-                    "source": {"type": "string", "description": 'Attach an existing folder or clone a git URL (https://... or git@host:path) server-side under projects. Private auth failure: auth_required. A supplied repo/folder becomes the Project/task workspace with provenance and trusted_at.', "default": ""},
+                    "source": {"type": "string", "description": (
+                        "Attach an existing folder or clone a git URL (https://... or git@host:path) server-side under projects. "
+                        "When OUROBOROS_USER_FILES_ROOT is configured, an existing folder must resolve within that root. "
+                        "Private auth failure: auth_required. A supplied repo/folder becomes the Project/task workspace with provenance and trusted_at."
+                    ), "default": ""},
                     **_START_CHOICE_PARAMS,
                     "model": {"type": "string", "description": "Model for this new work. Cite your human's words or their pressed choice in owner_words: it is then their choice for the work. An uncited choice is your own only in Cyber Pro; an owner choice still binds. Empty: the room's model; a new room begins on the one new work in the Main chat gets.", "default": ""},
                     # No enum: '' is as good as none here, and Gemini refuses a whole catalogue over an empty enum member.
