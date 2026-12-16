@@ -1057,7 +1057,8 @@ def test_local_readiness_across_launcher_and_server_projection(monkeypatch, tmp_
 
     assert not path.exists()
     has_source = operator or case == "source-only"
-    assert spawned == [(source if has_source else None, "True" if operator else "False")]
+    # A fresh server inherits the operator's choice. No launcher default stands in for an absent input.
+    assert spawned == [(source if has_source else None, "True" if operator else None)]
     assert (setup_required, observed) == (
         not (operator or case == "cleared-before-spawn"),
         [(operator, source if has_source else "",
