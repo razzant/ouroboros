@@ -41,6 +41,7 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
                 <input type="text" class="files-modal-input ui-control" data-np-address spellcheck="false" autocapitalize="off" autocomplete="off">
             </label>
             <button type="button" class="btn btn-default" data-np-open>Open folder</button>
+            <div class="new-project-browser-pending ui-field-help" data-np-pending role="status"></div>
         </div>
         <div class="new-project-browser" data-np-listing>
             <div class="new-project-browser-path" data-np-path></div>
@@ -52,6 +53,7 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
     const address = host.querySelector('[data-np-address]');
     const openButton = host.querySelector('[data-np-open]');
     const listing = host.querySelector('[data-np-listing]');
+    const pending = host.querySelector('[data-np-pending]');
     let selectedDir = '';
     let loaded = false;
     let loading = false;
@@ -76,7 +78,8 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
         loading = true;
         listing.setAttribute('aria-busy', 'true');
         onError?.(null);
-        if (!loaded) listEl.textContent = 'Loading…';
+        if (loaded) pending.textContent = fmt('Opening folder…');
+        else listEl.textContent = 'Loading…';
         try {
             const data = await apiClient.fsDirs(path);
             if (disposed || mine !== request) return;
@@ -138,6 +141,7 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
             if (!disposed && mine === request) {
                 loading = false;
                 listing.removeAttribute('aria-busy');
+                pending.textContent = '';
             }
         }
     }

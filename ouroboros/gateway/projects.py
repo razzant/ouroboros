@@ -321,7 +321,7 @@ async def api_projects_create(request: Request) -> JSONResponse:
             from ouroboros.workspace_admission import WorkspaceRootError, validate_workspace_root
 
             resolved, error = validate_attach_path(
-                attach_path, system_repo_dir=repo_dir, drive_root=drive_root
+                attach_path, system_repo_dir=repo_dir, drive_root=drive_root, owner_picker=True
             )
             if error:
                 return JSONResponse({"error": error}, status_code=400)
@@ -553,13 +553,17 @@ def _list_project_dirs(raw: str) -> JSONResponse:
 
         from ouroboros.platform_drives import windows_drive_roots
         from ouroboros.platform_layer import IS_WINDOWS
-        from ouroboros.project_sources import project_folder_jail, within_project_folder_jail
+        from ouroboros.project_sources import ProjectFolderBoundary
 
-        jail = project_folder_jail()
+        boundary = ProjectFolderBoundary()
+        confined = boundary.jail is not None or boundary.mapped is not None
         home = _pathlib.Path.home().resolve()
-        start = jail if jail is not None else home
+        try:
+            start = boundary.start(home)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         # "/" is the address of the drive list on Windows. The list has no folder of its own.
-        if IS_WINDOWS and raw == "/" and jail is None:
+        if IS_WINDOWS and raw == "/" and not confined:
             return JSONResponse({
                 "path": "", "parent": "", "home": str(start), "selectable": False,
                 "dirs": [{"name": drive, "path": drive, "is_git": False} for drive in windows_drive_roots()],
@@ -575,9 +579,10 @@ def _list_project_dirs(raw: str) -> JSONResponse:
         except (OSError, RuntimeError, ValueError):
             return JSONResponse({"error": "path is not usable"}, status_code=400)
         # Check the resolved boundary before giving existence-dependent responses.
-        if jail is not None and not within_project_folder_jail(base, jail):
-            return JSONResponse({"error": "directory browsing is confined to the configured user files root"},
-                                status_code=400)
+        if error := boundary.refusal(base):
+            if boundary.mapped is None:
+                error = "directory browsing is confined to the configured user files root"
+            return JSONResponse({"error": error}, status_code=400)
         if not base.exists():
             return JSONResponse({"error": f"path does not exist: {raw or base}"}, status_code=404)
         if not base.is_dir():
@@ -593,29 +598,29 @@ def _list_project_dirs(raw: str) -> JSONResponse:
             try:
                 if child.name.startswith("."):
                     continue
-                if jail is not None and not within_project_folder_jail(child.resolve(), jail):
+                if confined and boundary.refusal(child.resolve()):
                     continue
                 if not child.is_dir():
                     continue
-                if len(entries) == limit:
-                    truncated = True
-                    break
-                marker = child / ".git"
-                is_git = (jail is None or within_project_folder_jail(marker.resolve(), jail)) and marker.exists()
             except (OSError, RuntimeError):
                 continue
+            if len(entries) == limit:
+                truncated = True
+                break
+            try:
+                marker = child / ".git"
+                is_git = (not confined or not boundary.refusal(marker.resolve())) and marker.exists()
+            except (OSError, RuntimeError):
+                is_git = False
             entries.append({
                 "name": child.name,
                 "path": str(child),
                 "is_git": is_git,
             })
-        # Containment is already verified, so at the jail's depth this is its physical root.
-        if jail is not None and len(base.parts) == len(jail.parts):
-            parent = ""
-        elif base != base.parent:
+        if base != base.parent and not boundary.refusal(base.parent):
             parent = str(base.parent)
         else:
-            parent = "/" if IS_WINDOWS else ""
+            parent = "/" if IS_WINDOWS and not confined else ""
         return JSONResponse({
             "path": str(base),
             "parent": parent,

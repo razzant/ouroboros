@@ -1812,7 +1812,21 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
             directory_list.evaluate("el => { el.scrollTop = el.scrollHeight; }")
             expect(directory_list).to_have_attribute("data-scroll-above", "")
             expect(directory_list).not_to_have_attribute("data-scroll-below", "")
-            open_path(selected.parent)
+            pending = page.locator("[data-np-pending]")
+            waiting = []
+            page.route("**/api/fs/dirs?path=*", waiting.append, times=1)
+            address.fill(str(selected.parent))
+            before_pending = target.bounding_box()
+            with page.expect_request(lambda req: urlsplit(req.url).path == "/api/fs/dirs"):
+                address.press("Enter")
+            expect(pending).to_have_text("Opening folder…")
+            expect(at).to_have_text(str(selected))
+            expect(target).to_have_text(f"Selected folder: {selected}")
+            assert target.bounding_box() == before_pending
+            page.screenshot(path=str(frames / "new-project-opening.png"))
+            waiting.pop().continue_()
+            expect(at).to_have_text(str(selected.parent))
+            expect(pending).to_be_empty()
             expect(target).to_have_text(f"Selected folder: {selected}")
             expect(page.locator("[data-np-trust]")).to_be_in_viewport(ratio=1)
             assert writes == []

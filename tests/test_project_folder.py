@@ -524,6 +524,135 @@ def test_create_and_rebind_refuse_roots_and_jail_escapes_before_mutating(client,
     assert not _events(data)
 
 
+@pytest.fixture
+def managed_picker(tmp_path, monkeypatch):
+    from ouroboros import deployment_policy, execution_domain
+    from ouroboros.workspace_executor_paths import normalize_executor_ref
+
+    first = _folder(tmp_path, "mapped-one")
+    second = _folder(tmp_path, "mapped-two")
+    executor = {"type": "docker_exec", "container_name": "work", "path_mappings": [
+        {"host_path": str(first), "backend_path": "/work/one"},
+        {"host_path": str(second), "backend_path": "/work/two"},
+    ]}
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+    if os.name == "nt":
+        # Windows refuses an execution section. Give its picker the same normalized mapping data as POSIX.
+        monkeypatch.setattr(execution_domain, "current",
+                            lambda: execution_domain.ExecutionDomain(normalize_executor_ref(executor)))
+    else:
+        policy = tmp_path / "policy.json"
+        policy.write_text(json.dumps({"version": 1, "execution": {"executor": executor}}), encoding="utf-8")
+        monkeypatch.setenv(deployment_policy.POLICY_ENV, str(policy))
+        monkeypatch.delenv(deployment_policy.GENERATION_ENV, raising=False)
+        deployment_policy.reset_for_tests()
+    yield first, second
+    deployment_policy.reset_for_tests()
+
+
+def test_managed_picker_and_both_saves_use_the_mapping_union(client, data, managed_picker, monkeypatch):
+    from ouroboros import project_sources, projects_registry
+
+    first, second = managed_picker
+    inside = _folder(first, "one")
+    alternate = _folder(second, "two")
+    (inside / ".git").touch()
+    outside = _folder(first.parent, "unmapped")
+    monkeypatch.setattr(project_sources, "attach_snapshot_init", lambda *_a, **_kw: pytest.fail("Git was initialized"))
+    projects_registry.create_project(data, "room", name="Room")
+    endpoint = "/api/projects/room/folder"
+    before = client.get(endpoint).json()["folder"]
+
+    def listing(path=""):
+        response = client.get("/api/fs/dirs", params={"path": str(path)})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    start = listing()
+    assert start["home"] == start["path"] == str(first)
+    assert start["parent"] == "" and start["selectable"]
+    assert listing(inside)["parent"] == str(inside.parent)
+    assert listing(inside.parent)["dirs"] == [{"name": "one", "path": str(inside), "is_git": True}]
+    (inside / ".git").unlink()
+    assert listing(second)["parent"] == ""
+    assert listing(alternate)["path"] == str(alternate)
+
+    for path in (outside, outside / "missing", first / "..", "/"):
+        assert client.get("/api/fs/dirs", params={"path": str(path)}).status_code == 400
+        create = client.post("/api/projects", json={"name": "Refused", "path": str(path), "init_git": True})
+        repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(path)})
+        assert create.status_code == repair.status_code == 400
+    assert client.get(endpoint).json()["folder"] == before
+    assert projects_registry.get_project(data, "refused") is None
+
+    create = client.post("/api/projects", json={"name": "Mapped", "path": str(inside)})
+    assert create.status_code == 200 and create.json()["project"]["working_dir"] == str(inside)
+    repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(alternate)})
+    assert repair.status_code == 200 and repair.json()["folder"]["folder"] == str(alternate)
+
+
+@pytest.mark.parametrize("operation", ["resolve", "stat"])
+def test_managed_picker_keeps_folder_when_git_marker_lookup_fails(client, managed_picker, monkeypatch, operation):
+    first, _ = managed_picker
+    child = first / "child"
+    child.mkdir()
+    marker = child / ".git"
+    marker.touch()
+    path_type = type(marker)
+    original = getattr(path_type, operation)
+
+    def lookup(path, *args, **kwargs):
+        if path == marker:
+            raise PermissionError("Git marker unavailable")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(path_type, operation, lookup)
+
+    response = client.get("/api/fs/dirs")
+    assert response.status_code == 200, response.text
+    assert response.json()["dirs"] == [{"name": "child", "path": str(child), "is_git": False}]
+
+
+@pytest.mark.parametrize("links", [False, True])
+def test_managed_picker_intersects_jail_and_filters_resolved_links(client, managed_picker, monkeypatch, links):
+    first, second = managed_picker
+    inside = _folder(first, "jail")
+    child = inside / "child"
+    child.mkdir()
+    outside = _folder(first.parent, "outside")
+    marker = outside / "marker"
+    marker.touch()
+    if links:
+        try:
+            (inside / "escape").symlink_to(outside, target_is_directory=True)
+            (child / ".git").symlink_to(marker)
+        except OSError as exc:
+            if os.name != "nt":
+                raise
+            pytest.skip(f"Windows symlink creation unavailable: {exc}")
+        assert client.get("/api/fs/dirs", params={"path": str(inside / "escape")}).status_code == 400
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(inside))
+    start = client.get("/api/fs/dirs").json()
+    assert start["path"] == str(inside) and start["parent"] == ""
+    assert start["dirs"] == [{"name": "child", "path": str(child), "is_git": False}]
+    assert client.get("/api/fs/dirs", params={"path": str(second)}).status_code == 400
+    assert client.post("/api/projects", json={"name": "Outside jail", "path": str(second)}).status_code == 400
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(first.parent))
+    assert client.get("/api/fs/dirs").json()["path"] == str(first)
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(outside))
+    assert client.get("/api/fs/dirs").status_code == 400
+
+
+def test_picker_policy_error_never_falls_back_to_home(client, monkeypatch):
+    from ouroboros import deployment_policy, execution_domain
+
+    def unavailable():
+        raise deployment_policy.DeploymentPolicyError("Test execution policy unavailable")
+
+    monkeypatch.setattr(execution_domain, "current", unavailable)
+    assert client.get("/api/fs/dirs").status_code >= 400
+
+
 def test_http_create_and_rebind_accept_folders_inside_the_configured_jail(client, data, tmp_path, monkeypatch):
     from ouroboros.projects_registry import get_project
 

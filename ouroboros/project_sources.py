@@ -210,8 +210,40 @@ def within_project_folder_jail(path: pathlib.Path, jail: pathlib.Path) -> bool:
     return identity is not None and identity == directory_file_id(jail)
 
 
+class ProjectFolderBoundary:
+    """One read of the owner picker's jail and deployment mappings."""
+
+    def __init__(self, *, owner_picker: bool = True):
+        from ouroboros.execution_domain import managed_executor_ref
+
+        self.jail = project_folder_jail()
+        executor = managed_executor_ref() if owner_picker else None
+        self.mapped = None if executor is None else tuple(mapping.host_path for mapping in executor.mappings)
+
+    def refusal(self, path: pathlib.Path) -> str:
+        """Check a resolved path before probing its type or existence."""
+        if self.jail is not None and not within_project_folder_jail(path, self.jail):
+            return "path is outside the configured user files root"
+        # Mapping roots were resolved when the policy loaded. Do not follow a replacement link at a pinned root.
+        if self.mapped is not None and not any(path.parts[:len(root.parts)] == root.parts for root in self.mapped):
+            return "path is outside the deployment's mapped work folders"
+        return ""
+
+    def start(self, home: pathlib.Path) -> pathlib.Path:
+        if self.mapped is None:
+            return self.jail if self.jail is not None else home
+        # A jail inside a mapping contributes its own root. A mapping inside the jail contributes its root.
+        candidates = sorted(set(self.mapped) | ({self.jail} if self.jail is not None else set()),
+                            key=lambda path: (len(path.parts), str(path)))
+        for root in candidates:
+            resolved = root.resolve()
+            if not self.refusal(resolved) and resolved.is_dir():
+                return resolved
+        raise ValueError("No mapped work folder is available within the Project folder boundary")
+
+
 def validate_attach_path(
-    raw_path: Any, *, system_repo_dir: Any, drive_root: Any
+    raw_path: Any, *, system_repo_dir: Any, drive_root: Any, owner_picker: bool = False
 ) -> tuple[Optional[pathlib.Path], str]:
     """Validate an owner folder for attach. Checks run on the RESOLVED realpath
     (symlinks followed) so a symlink cannot smuggle the home root or repo/data in:
@@ -225,15 +257,15 @@ def validate_attach_path(
         return None, "path is required"
     try:
         path = pathlib.Path(text).expanduser()
-        jail = project_folder_jail()
-        # Refuse paths outside the jail before strict resolution can report whether they exist.
-        if jail is not None and not within_project_folder_jail(path.resolve(strict=False), jail):
-            return None, "path is outside the configured user files root"
+        boundary = ProjectFolderBoundary(owner_picker=owner_picker)
+        # Refuse outside paths before strict resolution can report whether they exist.
+        if error := boundary.refusal(path.resolve(strict=False)):
+            return None, error
         if path.anchor and path == path.parent:
             return None, "refusing to attach a drive or filesystem root; pick a project folder"
         resolved = path.resolve(strict=True)
-        if jail is not None and not within_project_folder_jail(resolved, jail):
-            return None, "path is outside the configured user files root"
+        if error := boundary.refusal(resolved):
+            return None, error
         if resolved == resolved.parent:
             return None, "refusing to attach a drive or filesystem root; pick a project folder"
     except FileNotFoundError:

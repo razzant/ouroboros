@@ -11158,6 +11158,7 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
 .new-project-attach .local-toggle { color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); }
 
 .new-project-browser-address {
+    position: relative;
     display: flex;
     align-items: flex-end;
     gap: var(--space-2);
@@ -11165,6 +11166,7 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
 }
 .new-project-browser-address > label { flex: 1; min-width: 0; }
 .new-project-browser-address > button { flex: 0 0 auto; }
+.new-project-browser-pending { position: absolute; inset-block-start: 0; inset-inline-end: 0; }
 
 .new-project-browser {
     background: var(--surface-tray);

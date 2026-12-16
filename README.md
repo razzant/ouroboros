@@ -363,7 +363,7 @@ ouroboros interactive --start # start this installation if needed
 
 The terminal opens the same Main and Project rooms as the app. With no URL set, it uses this installation's recorded local server. `--start` starts the server from source or opens the packaged app if needed. On a verified local connection, it opens the Project for your current folder or offers a choice. If the only match is closed, reopen it in the app to keep its history. Creating a Project lets Ouroboros read and change files there; you can name it first. Use `/room` to switch rooms, with `>` and `<` to page through matches.
 
-If the server sets `OUROBOROS_USER_FILES_ROOT`, the current folder must resolve within that root to be attached to a new Project.
+If the server configures `execution`, the picker starts in a mapped work folder. Attaching an existing folder from either Project dialog or when creating a Project for your current folder in the local terminal requires the folder to resolve within a mapped server work folder. If the server sets `OUROBOROS_USER_FILES_ROOT`, the attached folder must also resolve within that root.
 
 For another installation, use `ouroboros --url https://ouroboros.example.com interactive` (or set `OUROBOROS_URL`). Opening a room on another server does not attach your current folder. Use the app or browser if that server requires sign-in. For headless setup, see [First Run Without the Wizard](docs/DEPLOYMENT.md#first-run-without-the-wizard).
 

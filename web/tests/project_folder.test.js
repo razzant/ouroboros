@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { folderEffects, openProjectFolderDialog } from '../modules/project_folder.js';
+import { folderEffects, mountFolderBrowser, openProjectFolderDialog } from '../modules/project_folder.js';
 import { installDomDouble } from './dom_double.js';
 
 // What the Working folder… dialog says before a change is saved (web/modules/project_folder.js): work already
@@ -60,6 +60,46 @@ const deferred = () => {
 const missing = (expected = 'before') => ({ state: 'missing', folder: '/gone', expected, actions: ['clear', 'choose'],
     work: { observed: true, kept: 0, moved: [], moved_total: 0 } });
 const usable = { ...missing('after'), state: 'usable', folder: '/new', actions: [] };
+
+test('opening another folder preserves the staged choice through superseded and failed reads', async (t) => {
+    const dom = installDomDouble();
+    dom.doc.parseHtml = true;
+    t.after(() => dom.restore());
+    const host = dom.doc.createElement('div');
+    const earlier = deferred(), latest = deferred(), errors = [];
+    const reads = new Map([['/earlier', earlier.promise], ['/latest', latest.promise]]);
+    const browser = mountFolderBrowser(host, {
+        apiClient: { fsDirs: async (path) => reads.get(path) ?? { path: '/mapped', dirs: [] } },
+        onError: (result) => errors.push(result),
+    });
+    t.after(() => browser.dispose());
+    browser.show();
+    await turn();
+    const position = host.querySelector('[data-np-path]');
+    const select = position.querySelector('button');
+    select.classList.replace = () => {};
+    select.emit('click');
+    const address = host.querySelector('[data-np-address]');
+    const open = host.querySelector('[data-np-open]');
+    const pending = host.querySelector('[data-np-pending]');
+    for (const path of ['/earlier', '/latest']) {
+        address.value = path;
+        address.emit('input');
+        open.emit('click');
+    }
+    earlier.resolve({ path: '/earlier', dirs: [] });
+    await turn();
+    assert.equal(pending.textContent, 'Opening folder…');
+    assert.equal(position.querySelector('strong').textContent, '/mapped');
+    assert.equal(browser.selected(), '/mapped');
+    latest.reject(Object.assign(new Error('Folder unavailable'), {
+        status: 400, body: { error: 'Folder unavailable' },
+    }));
+    await turn();
+    assert.equal(pending.textContent, '');
+    assert.match(errors.at(-1).text, /Folder unavailable/);
+    assert.equal(browser.selected(), '/mapped');
+});
 
 function dialogHarness(t) {
     const dom = installDomDouble();

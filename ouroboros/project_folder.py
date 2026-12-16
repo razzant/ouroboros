@@ -217,7 +217,8 @@ def change_folder(drive_root: Any, project_id: Any, *, action: str, expected: st
     now = utc_now_iso()
     if action == CHOOSE:
         try:  # a folder one may not look into (no search permission, a symlink loop) cannot serve: a refusal
-            resolved, error = validate_attach_path(path, system_repo_dir=repo_dir, drive_root=drive_root)
+            resolved, error = validate_attach_path(
+                path, system_repo_dir=repo_dir, drive_root=drive_root, owner_picker=actor == "owner")
             if not error:
                 try:
                     resolved = validate_workspace_root(resolved, system_repo_dir=repo_dir, drive_root=drive_root)
