@@ -478,11 +478,37 @@ def test_a_late_answer_is_observed_only_as_the_model_its_reply_names(tmp_path, s
         assert "models not observed for the 2 answers" in receipt and "1 known" not in receipt, receipt
 
 
+@pytest.mark.parametrize("effective, expected", [
+    pytest.param({"route": "agent_session:claude"}, "claudexor", id="legacy-harness-receipt"),
+    pytest.param({"route": "agent_session:claude", "provider": "observed-provider"},
+                 "observed-provider", id="explicit-provider"),
+    pytest.param({"route": "agent_session:claude", "provider": None}, "unknown", id="explicit-gap"),
+    pytest.param({"route": "agent_session"}, "unknown", id="no-harness-observed"),
+    pytest.param({"route": "agent_session:claude", "source": "requested"}, "unknown", id="requested-only"),
+])
+def test_review_card_provider_follows_witnessed_session_not_model_name(effective, expected):
+    from ouroboros.review_projection import ledger_record_panel
+
+    record = _gate_record("t-session-provider", witnessed=("sol",))
+    seat = record.rows[0]
+    seat["requested"].update(route="agent_session", model="claude=requested-model")
+    seat["observed_model"] = "engine-final-model"
+    seat["effective"].update(model="engine-final-model", **effective)
+
+    actor = ledger_record_panel(record.to_dict())["actors"][0]
+    assert actor["observed_model"] == "engine-final-model"
+    assert actor["provider"] == expected
+
+
 def test_upgrade_reads_each_answer_source_and_refreshes_equal_revision_without_writing(tmp_path):
     from copy import deepcopy
     from ouroboros.gateway.completion_gist import short_gist
     from ouroboros.gateway.task_events import _event_from_log_entry
     from ouroboros.gateway.tasks import _task_get_response
+    from ouroboros.plan_intention_ledger import write_intention_record
+    from ouroboros.provider_models import provider_for_model
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.review_records import ReviewSlot
     from ouroboros.task_results import write_task_result
     from ouroboros.merge_receipts import load_review_record
     from ouroboros.review_projection import current_ledger_panels, ledger_record_panel
@@ -500,6 +526,7 @@ def test_upgrade_reads_each_answer_source_and_refreshes_equal_revision_without_w
     record_path = rl.record_path(tmp_path, stored["record_id"])
     original = record_path.read_bytes()
     panel = ledger_record_panel(stored)
+    assert panel["attribution_from_ledger"] is True
     assert [a["observed_model"] for a in panel["actors"]] == ["", "engine-final-model", "provider-reply-model"]
     assert "model" not in panel["actors"][0]["executions"][0]
     assert panel["panel_answers"] == dict(counted_answers=2, adviser_answers=1, known_answer_models=2, unknown_answer_models=1)
@@ -509,6 +536,7 @@ def test_upgrade_reads_each_answer_source_and_refreshes_equal_revision_without_w
 
     legacy = deepcopy(panel)
     legacy.pop("models_from_receipts")
+    legacy.pop("attribution_from_ledger")
     legacy["actors"][0].update(model=sol["requested"]["model"], observed_model=sol["requested"]["model"])
     legacy["actors"][0]["executions"][0]["model"] = "priced-target"
     legacy["panel_answers"].update(known_answer_models=3, unknown_answer_models=0)
@@ -526,12 +554,67 @@ def test_upgrade_reads_each_answer_source_and_refreshes_equal_revision_without_w
     history = short_gist(detail)["review_projection"]
     events = _event_from_log_entry("chat", 1, detail, tmp_path)["data"]["review_projection"]
     assert history == events == current_ledger_panels(projection, tmp_path / "offline", task)
+    assert "attribution_from_ledger" not in history["panels"][0]
     assert [a["observed_model"] for a in history["panels"][0]["actors"]] == ["", "engine-final-model", ""]
     assert history["panels"][0]["panel_facts"]["distinct_models"] == 1
     assert history["panels"][0]["panel_answers"] == dict(counted_answers=2, adviser_answers=1, known_answer_models=1, unknown_answer_models=2)
     assert current_ledger_panels(history, tmp_path, task)["panels"] == [panel]
     assert current_ledger_panels(projection, tmp_path, "another-task") == history
     assert projection == before and record_path.read_bytes() == original
+
+    # This writer already knew which model answered, but still inferred the provider from its bare name.
+    assert panel["actors"][1]["provider"] == "claudexor"
+    flagged = deepcopy(panel)
+    flagged.pop("attribution_from_ledger")
+    actor = flagged["actors"][1]
+    assert actor["executions"] == [{"kind": "harness", "harness_id": "claude", "model": "engine-final-model"}]
+    actor["provider"] = provider_for_model(actor["observed_model"])
+    assert (flagged["models_from_receipts"], flagged["revision"], actor["provider"]) == (True, stored["revision"], "openrouter")
+    stale = {"panels": [flagged]}
+    write_task_result(tmp_path, task, "completed", review_projection=stale)
+    frozen = load_task_result(tmp_path, task)
+    assert frozen["review_projection"] == stale
+    response = _task_get_response(request)
+    assert response.status_code == 200 and json.loads(response.body)["review_projection"]["panels"] == [panel]
+    assert current_ledger_panels(stale, tmp_path / "offline", task) == stale
+    assert current_ledger_panels(stale, tmp_path, "another-task") == stale
+    ahead = {"panels": [{**flagged, "revision": stored["revision"] + 1}]}
+    assert current_ledger_panels(ahead, tmp_path, task) == ahead
+    assert load_task_result(tmp_path, task) == frozen and record_path.read_bytes() == original
+
+    # Plan can know the answering model without storing a provider or an execution for the seat.
+    slot = ReviewSlot("plan-codex", "codex=selected", route=ReviewRouteKind.AGENT_SESSION)
+    participant = SimpleNamespace(slot=slot, seat_id=slot.slot_id, owner_marked=True, host_added=False)
+    prepared = SimpleNamespace(participants=[participant], delivery={"slot_messages": {}, "slot_session_tasks": {}},
+                               panel={"pool": [slot.slot_id]}, retry_key="upgrade-plan", active_root=tmp_path,
+                               system_root=tmp_path, ask_id="upgrade-plan", body=True, message="")
+    plan_id = rl.new_record_id()
+    write_intention_record(SimpleNamespace(), prepared,
+                           {slot.slot_id: {"status": "answered", "resolved_model": "observed-codex-model",
+                                           "cost": 0.37, "cost_kind": "measured"}},
+                           record_id=plan_id, state_root=tmp_path, task_id=task, revision=None)
+    plan_record = rl.load_record(tmp_path, plan_id)
+    plan_path = rl.record_path(tmp_path, plan_id)
+    plan_bytes = plan_path.read_bytes()
+    effective = plan_record["rows"][0]["effective"]
+    assert effective["source"] == "requested" and "provider" not in effective
+    plan = ledger_record_panel(plan_record)
+    (plan_actor,) = plan["actors"]
+    assert (plan_actor["observed_model"], plan_actor["provider"], plan_actor["executions"]) == (
+        "observed-codex-model", "unknown", [])
+    assert plan_actor["cost"] == {"kind": "usd", "usd": 0.37} and plan["cost"]["usd"] == 0.37
+    stale_plan = deepcopy(plan)
+    stale_plan.pop("attribution_from_ledger")
+    stale_plan["actors"][0]["provider"] = provider_for_model(plan_actor["observed_model"])
+    assert (stale_plan["models_from_receipts"], stale_plan["revision"], stale_plan["actors"][0]["provider"]) == (
+        True, plan_record["revision"], "openrouter")
+    write_task_result(tmp_path, task, "completed", review_projection={"panels": [flagged, stale_plan]})
+    frozen = load_task_result(tmp_path, task)
+    assert frozen["review_projection"]["panels"] == [flagged, stale_plan]
+    response = _task_get_response(request)
+    assert response.status_code == 200 and json.loads(response.body)["review_projection"]["panels"] == [panel, plan]
+    assert load_task_result(tmp_path, task) == frozen
+    assert plan_path.read_bytes() == plan_bytes and record_path.read_bytes() == original
 
 
 def _plan_actor(slot_id, role, **fact):

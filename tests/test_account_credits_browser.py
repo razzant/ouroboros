@@ -536,14 +536,20 @@ def test_open_credits_follows_passive_depletion_and_payer_changes(subscription_u
     assert state['patches'] == [request, request]  # two deliberate presses, never a retry by the client
 
 
-def test_open_credit_settings_recheck_on_return_and_on_same_payer_quota_change(subscription_ui):
+def test_open_credit_settings_recheck_on_return_and_on_same_payer_quota_change(subscription_ui, record_property):
     from playwright.sync_api import expect
 
     ui, page = subscription_ui, subscription_ui['page']
+    browser = page.context.browser
+    if browser is not None:
+        record_property('browser_engine', browser.browser_type.name)
     status = ui['fixture']['status']
-    quota = add_work_account(ui)['snapshots'][0]
+    account = add_work_account(ui)
+    quota = account['snapshots'][0]
     quota['constraints'][0].update(used_ratio=0.9, freshness='fresh')
+    renews_at = quota['constraints'][0]['resets_at']
     quota['availability'] = {'state': 'available', 'resets_at': None, 'blocking_constraints': []}
+    account['resources'][0]['diagnostics']['value'] = []  # No exhaustion diagnostic in this scenario.
     status['availability_scope'] = {'basis': 'quota_block', 'model': None, 'requestKind': 'text'}
     state = {'credit': CREDIT.copy(), 'patches': [], 'unsupported': False}
     bind_credit_routes(page, state)
@@ -564,10 +570,23 @@ def test_open_credit_settings_recheck_on_return_and_on_same_payer_quota_change(s
     section = panel.locator('[data-credits-section]')
     label = section.locator('[data-credits-state]')
     revoke = section.locator('[data-credit-revoke]')
+    weekly = panel.locator('.resource-window').filter(has=page.get_by_text('Weekly', exact=True))
     expect(label).to_have_text('Off')
     expect(section.locator('[data-credit-allow]')).to_have_count(1)
     frame_section(section)
     capture(page, 'account-credits-390-dark-return-before-change')
+
+    def expect_included_window_available():
+        expect(weekly.locator('dd')).to_have_text('90% used')
+        expect(weekly).to_have_attribute('data-spent', 'false')
+        expect(row).not_to_contain_text('Limit reached')
+        expect(row).not_to_contain_text('Included text usage denied')
+
+    def observe_quota():
+        page.evaluate("""async () => {
+            const { claudexorStatus } = await import('/static/modules/claudexor_status_store.js');
+            await claudexorStatus.observe({afterCurrent: true});
+        }""")
 
     def set_hidden(hidden):
         page.evaluate("""hidden => {
@@ -588,6 +607,8 @@ def test_open_credit_settings_recheck_on_return_and_on_same_payer_quota_change(s
     fulfill_credit_read(page, state, credit_request.value)
     expect(label).to_have_text('On')
     expect(section).to_contain_text('Included usage is still available.')
+    expect(panel).not_to_contain_text('Included usage exhausted')
+    expect_included_window_available()
     expect(revoke).to_have_attribute('aria-disabled', 'false')
     frame_section(section)
     capture(page, 'account-credits-390-dark-return-included-remaining')
@@ -600,11 +621,10 @@ def test_open_credit_settings_recheck_on_return_and_on_same_payer_quota_change(s
     state['credit'].update(eligible=True, reason=None)
     state['hold_reads'] = True
     with page.expect_request(is_credit_read) as credit_request:
-        page.evaluate("""async () => {
-            const { claudexorStatus } = await import('/static/modules/claudexor_status_store.js');
-            await claudexorStatus.observe({afterCurrent: true});
-        }""")
+        observe_quota()
     expect(panel.get_by_text('Limit reached', exact=True)).to_be_visible()
+    expect(weekly.locator('dd')).to_have_text('100% used')
+    expect(weekly).to_have_attribute('data-spent', 'true')
     expect(label).to_have_text('Previous permission')
     expect(section).not_to_contain_text('Included usage is still available.')
     expect(revoke).to_have_attribute('aria-disabled', 'false')
@@ -614,6 +634,24 @@ def test_open_credit_settings_recheck_on_return_and_on_same_payer_quota_change(s
     expect(section).not_to_contain_text('Included usage is still available.')
     expect(revoke).to_be_focused()
     assert state['reads'] == [CREDIT['revision'], 'rev-other-tab', 'rev-other-tab']
+
+    # A newer passive observation restores included usage. The quota window must recover even before the
+    # credit GET answers; the payer and saved grant are unchanged, but credits are no longer eligible.
+    quota['observed_at'] = (datetime.fromisoformat(quota['observed_at']) + timedelta(seconds=1)).isoformat()
+    quota['constraints'][0].update(used_ratio=0.9, resets_at=renews_at)
+    quota['availability'].update(state='available', blocking_constraints=[])
+    state['credit'].update(eligible=False, reason='included_usage_remaining')
+    state['hold_reads'] = True
+    with page.expect_request(is_credit_read) as credit_request:
+        observe_quota()
+    expect(label).to_have_text('Previous permission')
+    expect_included_window_available()
+    fulfill_credit_read(page, state, credit_request.value)
+    expect(label).to_have_text('On')
+    expect(section).to_contain_text(CREDIT['payerLabel'])
+    expect(section).to_contain_text('Included usage is still available.')
+    expect_included_window_available()
+    assert state['reads'] == [CREDIT['revision'], 'rev-other-tab', 'rev-other-tab', 'rev-other-tab']
     assert not refreshes and not state['patches']
 
 

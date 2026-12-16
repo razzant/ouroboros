@@ -4,7 +4,7 @@ from concurrent.futures import wait
 from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import asdict, replace
-from threading import Event, get_ident
+from threading import Event, current_thread, get_ident
 
 import pytest
 
@@ -72,6 +72,30 @@ def _assert_lost_start_finished(workers, session, calls, read_state):
     assert len(calls) == 1, f"{len(calls)} creating calls; seat: " + repr({
         field: seat.get(field) for field in ("operation_id", "status", "operation_state", "failure_code", "reported_cause")
     })
+
+
+def _start_plan_with_lost_ack(h, workers, calls, monkeypatch):
+    """Separate Plan's pending publication from this collection test's creating send."""
+    name, returned, ordered_send = "ouroboros-review-plan_review-s2", Event(), Event()
+    approval = claudexor_credit_dispatch.approval_for_send  # lost_ack's existing fake grant
+
+    def after_pending(*args, **kwargs):
+        if current_thread().name == name:
+            assert returned.wait(10), "the Plan caller did not finish publishing its pending seat"
+            ordered_send.set()
+        return approval(*args, **kwargs)
+
+    # The Plan drain and the seat use the same current store. On a rollback
+    # journal the drain's commit can refuse the strict Stop read before POST.
+    # Keep those checks real; these cases exercise recovery after a lost reply.
+    with monkeypatch.context() as ordered:
+        ordered.setattr(claudexor_credit_dispatch, "approval_for_send", after_pending)
+        try:
+            plan_write(h.make_ctx(), ask=["s2"])
+        finally:
+            returned.set()
+        _assert_lost_start_finished(workers, name, calls, lambda: _participant(h)[1])
+        assert ordered_send.is_set(), "the creating seat did not pass through its ordered grant read"
 
 
 @pytest.fixture
@@ -167,11 +191,9 @@ def _assert_collection(root, accepted, token, case, attempts, seat):
 @pytest.mark.parametrize("case", ["exact", "partial", "unpriced"])
 def test_plan_task_collects_a_paid_thread_turn_whose_202_was_lost(plan_session, lost_ack, start_workers, monkeypatch, case):
     h = plan_session
-    ctx = h.make_ctx()
     workers, _ = start_workers
     calls, lookups, accepted = lost_ack(threaded=True)
-    plan_write(ctx, ask=["s2"])
-    _assert_lost_start_finished(workers, "ouroboros-review-plan_review-s2", calls, lambda: _participant(h)[1])
+    _start_plan_with_lost_ack(h, workers, calls, monkeypatch)
     [(token, (thread, sent))] = calls
     assert sent["creditApproval"] == GRANT and thread == "thread-1"
     ask, pending = _participant(h)
@@ -204,12 +226,14 @@ def test_plan_task_collects_a_paid_thread_turn_whose_202_was_lost(plan_session, 
 
 @pytest.mark.parametrize(("phase", "outcome"), [
     ("before-stamp", "clear"), ("before-create", "clear"), ("before-create", "busy"),
-    ("before-create", "stopped"), ("before-create", "money"),
+    ("before-create", "stopped"), ("before-create", "money"), ("after-money", "busy"),
 ])
 def test_fresh_plan_credit_reads_through_short_store_contention(
     plan_session, lost_ack, start_workers, monkeypatch, phase, outcome,
 ):
     """Exercise a PERSIST writer and the strict reader's wait budget, without measuring a wait."""
+    import sqlite3
+
     from ouroboros import review_session_custody, store
     from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
     from ouroboros.task_results import write_task_result
@@ -222,6 +246,7 @@ def test_fresh_plan_credit_reads_through_short_store_contention(
     monkeypatch.setattr(store, "_journal_mode", lambda p, tier: "PERSIST" if p.parent == path.parent
                         and (p == path or p.name.startswith(path.name + ".import-")) else journal(p, tier))
     check, connect = review_session_custody.require_fresh_credit_review_controls, store.connection
+    require_credit = review_session_custody.require_review_credit
     returned, tokens, budgets = Event(), [], []
     allowed, writer, reader = True, None, None
 
@@ -250,9 +275,25 @@ def test_fresh_plan_credit_reads_through_short_store_contention(
         assert not callable(invocation.dispatch_stamp) and saved["state"] == "pending" and not calls
         assert saved["request"]["creditApproval"] == GRANT
         tokens.append(token)
-        with ExitStack() as stack:
-            stack.enter_context(busy_store(h.drive, exclusive=True))
-            reader, writer = get_ident(), stack
+        with monkeypatch.context() as cut, ExitStack() as stack:
+            reader = get_ident()
+            if phase == "after-money":
+                def lock_after_credit(*args, **kwargs):
+                    nonlocal writer
+                    require_credit(*args, **kwargs)
+                    if get_ident() == reader:
+                        # The first Stop read has passed. Keep the real writer busy through the last read,
+                        # then close on unwind so the unsent START can be durably closed.
+                        db = sqlite3.connect(path, timeout=0, isolation_level=None)
+                        stack.callback(db.close)
+                        assert db.execute("PRAGMA journal_mode = PERSIST").fetchone() == ("persist",)
+                        db.execute("BEGIN EXCLUSIVE")
+                        writer = stack
+
+                cut.setattr(review_session_custody, "require_review_credit", lock_after_credit)
+            else:
+                stack.enter_context(busy_store(h.drive, exclusive=True))
+                writer = stack
             try:
                 return check(invocation, source, request, before_stamp=before_stamp, **kw)
             finally:
@@ -268,7 +309,11 @@ def test_fresh_plan_credit_reads_through_short_store_contention(
     [worker] = start_workers[0].values()
     worker.result(timeout=10)
     [token], [budget] = tokens, budgets
-    assert 0 < budget <= ACQUISITION_SLICE_SEC and not lookups
+    assert not lookups
+    if phase == "after-money":
+        assert budget == 0
+    else:
+        assert 0 < budget <= ACQUISITION_SLICE_SEC
     saved = delegate_custody.invocation_record(h.drive, token)
     if outcome == "clear":
         [(key, (thread, wire))] = calls
@@ -279,6 +324,20 @@ def test_fresh_plan_credit_reads_through_short_store_contention(
         if outcome != "stopped":  # cancelling the Plan owner can prevent projection of this already-closed start
             expected = "stop_unreadable" if outcome == "busy" else "credit_dispatch_not_admitted"
             assert _participant(h)[1]["failure_code"] == expected
+        if phase == "after-money":
+            with store.open_store(h.drive, write=False) as txn:
+                failure = txn.get_row("custody_refused", token)["failure"]
+            assert failure["type"] == delegate_custody.START_FAILED and failure["definite"] is True
+            assert (failure["invocation_id"], failure["task_id"], failure["slot_id"], failure["reason"]) == (
+                token, "task-1", "s2", "stop_unreadable")
+            assert not (failure.get("start_sent") or failure.get("run_id") or saved.get("run_id"))
+            _, seat = _participant(h)
+            assert seat["operation_state"] == "not_dispatched" and not seat.get("pending_invocation_id")
+            plan_read(h.make_ctx())
+            _, reread = _participant(h)
+            assert (reread["operation_id"], reread["operation_state"], reread["failure_code"]) == (
+                seat["operation_id"], "not_dispatched", "stop_unreadable")
+            assert not calls and not lookups and not reread.get("pending_invocation_id")
 
 
 @pytest.mark.parametrize(("case", "author_leaves"), [("exact", False), ("partial", False), ("unpriced", False),
@@ -479,8 +538,7 @@ def test_ended_plan_credit_lookup_retries_only_addressed_owed_operation(plan_ses
 
     h = plan_session
     calls, lookups, accepted = lost_ack(threaded=True)
-    plan_write(h.make_ctx(), ask=["s2"])
-    _assert_lost_start_finished(start_workers[0], "ouroboros-review-plan_review-s2", calls, lambda: _participant(h)[1])
+    _start_plan_with_lost_ack(h, start_workers[0], calls, monkeypatch)
     ask, seat = _participant(h)
     [(token, (thread, _))] = calls
     _finish_locally(monkeypatch)

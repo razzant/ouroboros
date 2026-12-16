@@ -279,6 +279,8 @@ def test_mixed_codex_review_card_distinguishes_included_from_credits(direct_serv
                 api.expect(total).to_have_text("$0.37 · 1 seat on a subscription")
                 api.expect(included).to_have_text(re.compile(r"^counted · subscription ·"))
                 api.expect(credits).to_have_text(re.compile(r"^counted · \$0\.37 ·"))
+                for reviewer in (included, credits):
+                    api.expect(reviewer).to_contain_text(" · provider=claudexor · model=gpt-6.3-astra · ")
                 for element in (page.locator("#chat-messages"), detail, total, included, credits):
                     _assert_contained(page, element, viewport["width"])
 

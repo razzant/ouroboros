@@ -50,13 +50,16 @@ const olderRecordRevision = (next, seen) =>
     Number.isSafeInteger(next) && Number.isSafeInteger(seen) && next < seen;
 
 // A ledger revision orders reviewer facts, not the task status (history can omit it).
-// An explicit task status on a newer revision can reopen; at a tie terminal wins.
+// At a known tie, current ledger attribution beats a pre-upgrade snapshot; terminal phase still wins.
 export function mergeReviewRecordAttempt(previous, incoming) {
     const seen = previous.panel.revision, next = incoming.panel.revision;
     if (olderRecordRevision(next, seen) || (Number.isSafeInteger(seen) && !Number.isSafeInteger(next))) return previous;
     const sameRevision = next === seen || !Number.isSafeInteger(next);
-    const facts = sameRevision && previous.panel.models_from_receipts && !incoming.panel.models_from_receipts
-        ? previous : incoming;
+    const priorAttribution = previous.panel.attribution_from_ledger === true;
+    const nextAttribution = incoming.panel.attribution_from_ledger === true;
+    const keepPrevious = next === seen && Number.isSafeInteger(next) && priorAttribution !== nextAttribution
+        ? priorAttribution : previous.panel.models_from_receipts && !incoming.panel.models_from_receipts;
+    const facts = sameRevision && keepPrevious ? previous : incoming;
     const priorPhase = previous.taskPhase, nextPhase = incoming.taskPhase;
     const taskPhase = sameRevision && [priorPhase, nextPhase].includes('terminal') ? 'terminal'
         : (nextPhase || priorPhase);

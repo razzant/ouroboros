@@ -103,40 +103,51 @@ def test_native_episode_does_not_lose_unpriced_credit_selections(tmp_path, monke
 ], ids=["included-then-credit", "credit-then-included", "unpriced-credit", "open", "abandoned", "unread"])
 def test_native_episode_cash_fold_agrees_with_addressed_ledger(tmp_path, monkeypatch, earlier, last, expected):
     from ouroboros import review_ledger, reviewer_slot_config, usage_accounting as ua, usage_store
-    from ouroboros.review_records import ReviewActorRecord
+    from ouroboros.review_records import ReviewActorRecord, reported_review_cost
     from ouroboros.review_session_usage import review_wave_cost, seat_operation_cost
-    from tests._usage_store_testing import ledger_rows, write_journal
 
     model = "claudexor::codex=raw-reviewer"
     monkeypatch.setattr("ouroboros.reviewer_window.resolve_reviewer_window", lambda *a, **k: ReviewerWindow(model=model))
     admissions = [{"client": "ouroboros", "harnessId": "codex", "profileId": "fixture", "payerId": "credits"}]
     ledger_root = tmp_path / "ledger"
+    round_usage = [{"provider": "claudexor"}, {"provider": "claudexor"}]
     llm = UsageReviewer([
         {"tool_calls": [_tool_call("read_file", {"path": "source.txt"}, "read")]}, {"content": _VERDICT},
-    ], [{"provider": "claudexor", "ledger_attempt_ids": [key]} for key in ("earlier", "last")])
+    ], round_usage)
     executor = _executor(tmp_path, llm, model=model)
     slot = executor.assignment.slot
-    rows = []
-    for key, mode in (("earlier", earlier), ("last", last)):
-        if mode == "unread":
-            continue
-        state = "unresolved" if mode == "open" else "settled"
-        rows.append(dict(attempt_id=key, state=state, model=model, provider="claudexor", category="review",
-                         review_wave_id="wave", review_slot_id=slot.slot_id,
-                         cost_usd=.37 if mode == "charged" else None, cost_final=mode == "charged",
-                         **({"settle_reason": "abandoned"} if mode == "abandoned" else {}),
-                         **({"credit_admissions": admissions, "credit_operation_id": f"op-{key}"}
-                            if mode in {"charged", "unpriced-credit"} else {})))
-    write_journal(ledger_root, rows)
-    assert len(ledger_rows(ledger_root)) == len(rows)  # import before the display reader
-    with ua.usage_scope(ua.UsageScope(drive_root=ledger_root, non_task_operation=True)):
+    request = ua.AttemptRequest(model=model, provider="claudexor", force_unknown_reservation=True,
+                                provider_reported_cost_only=True, allow_live_fetch=False)
+    scope = ua.UsageScope(drive_root=ledger_root, non_task_operation=True, global_limit_usd=10,
+                          category="review", review_wave_id="wave", review_slot_id=slot.slot_id)
+    # The display reader consumes current attempt rows, not a legacy journal of terminal-only records.
+    with ua.usage_scope(scope):
+        for usage, mode in zip(round_usage, (earlier, last)):
+            if mode == "unread":
+                usage["ledger_attempt_ids"] = ["missing-attempt"]
+                continue
+            attempt = ua.reserve_attempt(request)
+            usage["ledger_attempt_ids"] = [attempt.attempt_id]
+            ua.mark_dispatched(attempt)
+            if mode == "open":
+                ua.mark_unresolved(attempt, "fixture_missing_reply")
+            elif mode == "abandoned":
+                ua.terminalize_abandoned_attempt(attempt, reason="fixture_owner_ended")
+            else:
+                credit = ({"credit_admissions": admissions, "credit_operation_id": f"op-{attempt.attempt_id}"}
+                          if mode in {"charged", "unpriced-credit"} else {})
+                ua.settle_attempt(attempt, credit, cost_usd=.37 if mode == "charged" else None,
+                                  cost_final=mode == "charged")
         facts = executor.execute().usage
     with usage_store.read(ledger_root) as txn:
         priced, = txn.review_seat_costs("category=?", ("review",), limit=1)
+        if earlier == "unread":
+            assert txn.attempt("missing-attempt") is None
+    assert (priced["wave_id"], priced["row_id"]) == ("wave", slot.slot_id)
     assert priced["usd"] == .37
     # A store aggregate cannot see the referenced id missing from that store. The actor can.
     assert bool(priced["priced"]) is (expected == "measured" or earlier == "unread")
-    assert facts["ledger_attempt_ids"] == ["earlier", "last"]
+    assert facts["ledger_attempt_ids"] == [usage["ledger_attempt_ids"][0] for usage in round_usage]
     assert facts["credit_selection_observed"] is True and facts["cost"] == .37
     assert facts["cost_final"] is (expected == "measured")
     assert facts["cost_partial"] is (expected == "unknown")
@@ -145,7 +156,7 @@ def test_native_episode_cash_fold_agrees_with_addressed_ledger(tmp_path, monkeyp
     execution = reviewer_slot_config.reviewer_slot_execution_rows("commit_gate", [actor], {slot.slot_id: slot})[slot.slot_id]
     assert (execution["cost_kind"], execution["cost_usd"]) == (expected, price)
     seat, = review_ledger.build_rows({"triad_raw": [{"slot_id": slot.slot_id, "model_id": model, "status": "responded",
-                                                    "cost_usd": price, "usage": facts}], "structured": {"rows": [{
+                                                    "cost_usd": reported_review_cost(actor.usage), "usage": facts}], "structured": {"rows": [{
         "slot_id": slot.slot_id, "model": model, "route": "api_chat"}]}, "slot_executions": {slot.slot_id: execution}})
     assert (seat["cost_kind"], seat["cost_usd"]) == (expected, price)
     assert review_wave_cost([seat], [seat_operation_cost(seat)])["usd"] == price

@@ -324,6 +324,19 @@ def _ledger_status(seat: Dict[str, Any]) -> str:
     return str((seat.get("outcome") or {}).get("status") or seat.get("status") or "")
 
 
+def _ledger_seat_provider(seat: dict, model: str, executions: List[Dict[str, str]]) -> str:
+    effective = seat.get("effective") if isinstance(seat.get("effective"), dict) else {}
+    requested = seat.get("requested") if isinstance(seat.get("requested"), dict) else {}
+    if "provider" in effective:
+        return str(effective["provider"] or "unknown")
+    if any(run["kind"] == "harness" and run.get("harness_id") for run in executions):
+        return "claudexor"  # a witnessed session's bare model name is not an API route
+    if (effective.get("source") == "requested" or requested.get("route") == "agent_session"
+            or str(effective.get("route") or "").partition(":")[0] == "agent_session"):
+        return "unknown"  # a named model does not fill a missing execution receipt
+    return _sub().provider_for_model(model) if model else "unknown"
+
+
 def _ledger_seat_actor(seat: Dict[str, Any], record: Dict[str, Any]) -> Dict[str, Any]:
     """One ledger seat as a card reviewer: the parts it was asked, each part's answer
     with its findings COUNTED (the bodies ride once, bounded, in ``findings``), and the
@@ -332,7 +345,6 @@ def _ledger_seat_actor(seat: Dict[str, Any], record: Dict[str, Any]) -> Dict[str
     outcome = seat.get("outcome") or {}
     status, surface = _ledger_status(seat), str(record.get("surface") or "review")
     requested = seat.get("requested") if isinstance(seat.get("requested"), dict) else {}
-    effective = seat.get("effective") if isinstance(seat.get("effective"), dict) else {}
     model = ledger_seat_model(seat)
     answers = outcome.get("answers") or (seat.get("answers") if isinstance(seat.get("answers"), dict) else {})
     parts = [str(part) for part in seat.get("parts") or [] if part in answers] or list(answers)
@@ -348,11 +360,11 @@ def _ledger_seat_actor(seat: Dict[str, Any], record: Dict[str, Any]) -> Dict[str
     contributes = status in _LEDGER_PARSE and not seat.get("additional")
     ref = next((item.get("ref") for item in seat.get("source_refs") or []
                 if isinstance(item, dict) and item.get("role") == "observability_response"), None)
+    executions = ledger_seat_executions(seat)
     actor = {
         "slot_id": str(seat.get("seat_id") or ""), "model": model,
         "requested_model": str(requested.get("model") or ""), "observed_model": model,
-        "provider": (str(effective["provider"] or "unknown") if "provider" in effective
-                     else _sub().provider_for_model(model) if model else "unknown"),
+        "provider": _ledger_seat_provider(seat, model, executions),
         "actor_role": f"{surface} {'additional ' if seat.get('additional') else ''}reviewer",
         "transport_status": str(outcome.get("transport") or seat.get("transport_status") or ("success" if status in _LEDGER_PARSE else status or "unknown")),
         "parse_status": outcome.get("parse") or _LEDGER_PARSE.get(status, "malformed" if status == "parse_failure" else "none"),
@@ -363,7 +375,7 @@ def _ledger_seat_actor(seat: Dict[str, Any], record: Dict[str, Any]) -> Dict[str
         "parts": parts, "answers": counted, "response_ref": _response_ref_projection(ref),
         "reason": _actor_reason(seat, str(seat.get("raw_text") or seat.get("failure_code") or "")
                                 if status not in _LEDGER_PARSE else ""),
-        "executions": ledger_seat_executions(seat),
+        "executions": executions,
     }
     actor.update({key: _sub().redact_projection(seat[key]).value for key in _sub().TYPED_FAILURE_FACT_KEYS if seat.get(key) not in (None, "")})
     # The browser gets a selector, never a filesystem path. The source door
@@ -569,7 +581,8 @@ def ledger_record_panel(record: Dict[str, Any]) -> Dict[str, Any]:
                    "configured": int(quorum.get("assigned") or 0)},
         "reason": "" if aggregate == "PASS" else str(verdict.get("reason") or ""),
         "enforcement_impact": str(record.get("enforcement") or "unknown"),
-        "panel_facts": facts, "actors": actors, "models_from_receipts": True, "superseded": False,
+        "panel_facts": facts, "actors": actors, "models_from_receipts": True, "attribution_from_ledger": True,
+        "superseded": False,
         "source_ref": {"kind": "review_ledger_record", "path": f"state/{LEDGER_SUBDIR}/{record_id}.json"},
         **({"preflight": commit_preflight_fact(record), "preflight_detail": commit_preflight_words(record)}
            if record.get("surface") == "commit_gate" else {}),
@@ -646,12 +659,9 @@ def saved_review_projection(projection: Any) -> Any:
 
 
 def current_ledger_panels(projection: Any, drive_root: Any, task_id: str) -> Any:
-    """A task's saved card projection with each review-ledger panel read again by its record id on the
-    canonical root: a later revision of that same task's record (a late settlement the ledger wrote after
-    the task saved its card) replaces its panel. A passive read: the saved task is never rewritten, no other
-    record is listed and nothing is collected or reduced again; the record's own verdict and quorum show. A
-    record of another task, an older record or one that cannot be read keeps the saved evidence. An old
-    projection at the same revision is rebuilt under the current attribution rules."""
+    """Refresh each saved panel from its addressed record without rewriting or collecting anything.
+    A missing, foreign or older record keeps the saved evidence. At the same revision, rebuild a
+    panel that predates ledger attribution of both models and providers."""
     from ouroboros import review_ledger as ledger
 
     if not isinstance(projection, dict) or not isinstance(projection.get("panels"), list):
@@ -664,8 +674,8 @@ def current_ledger_panels(projection: Any, drive_root: Any, task_id: str) -> Any
                 record = ledger.load_record(drive_root, str(panel.get("record_id") or ""))
                 if (isinstance(record, dict) and record.get("task_id") == task_id
                         and record.get("record_id") == panel.get("record_id") and type(record.get("revision")) is int
-                        and (record["revision"] > panel["revision"] or
-                             (record["revision"] == panel["revision"] and panel.get("models_from_receipts") is not True))):
+                        and (record["revision"] > panel["revision"] or (record["revision"] == panel["revision"]
+                             and panel.get("attribution_from_ledger") is not True))):
                     current = ledger_record_panel(record)
             except Exception:
                 logging.getLogger(__name__).debug("Review record %s not read again", panel.get("record_id"), exc_info=True)
