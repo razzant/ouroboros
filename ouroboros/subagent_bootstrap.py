@@ -102,7 +102,7 @@ def _record_startup_refusal(
     ctx: Any, task: Mapping[str, Any], *, reason: str, reset_at: str = "",
     detail: str = "", facts: Optional[Mapping[str, Any]] = None,
 ) -> None:
-    """Stash the typed unrun refusal for the caller's zero-spend terminal — with
+    """Stash the typed unrun refusal and any cost gap for the caller's terminal — with
     the producer's detail and facts (a busy lock's holder), so the parent-facing
     outcome says WHY instead of a bare reason code."""
 
@@ -153,10 +153,10 @@ def bootstrap_before_context(ctx: Any, task: Mapping[str, Any], dispatch: Any) -
     substrate choice was the PARENT's, made by selecting the row, so the host
     executes it — freeze the route, start the exact leaf, enter supervision —
     before any metered round for fresh work. Saved cognition chooses its next operation. The nanny's
-    model rounds exist for judgment on meaningful wakes. Blocked routes and
-    definite start refusals end the child unrun and typed at $0; custody
-    uncertainty always wakes the model instead, and so does an unrun start
-    whose document import a later start settles. Proven recovery handoffs are
+    model rounds exist for judgment on meaningful wakes. Blocked routes and definite start
+    refusals normally end the child unrun; $0 needs separate no-dispatch evidence. Custody
+    uncertainty, a claim refusal with unpriced diagnostics, and an unrun start with a document
+    import to resolve wake the model instead. Proven recovery handoffs are
     still adopted first, and durable zero-run/unknown-evidence fences outrank
     every other branch — a fence may hide a live prior run, so no unrun
     terminal may be claimed over one.
@@ -341,7 +341,8 @@ def _pre_start_leaf(
         return json.dumps({
             "status": "configured_session_startup_fault", "startup": payload,
         }, ensure_ascii=False, indent=2)
-    if _startup_refusal_definite(payload) and not _document_retry_wake(payload):
+    # A sealed command did not run, but the engine may have billed preflight diagnostics.
+    if _startup_refusal_definite(payload) and not payload.get("claim_resolution") and not _document_retry_wake(payload):
         _record_startup_refusal(
             ctx, task,
             reason=str(payload.get("reason") or ""),

@@ -261,6 +261,12 @@ def same_engine(gateway: Any, record: Any) -> bool:
             and (not ref.get("store") or held.get("store") == ref.get("store")))
 
 
+def run_store_matches(gateway: Any, run: Any) -> bool:
+    """Check a bound run's admitting store against this gateway's existing handshake; no read or fallback."""
+    store = getattr(run, "daemon_store_id", "")
+    return bool(store and store == getattr(gateway, "store_identity", "") and same_engine(gateway, run))
+
+
 def engine_key(record: Any) -> Optional[Tuple[str, str]]:
     """A bound engine's identity as ``record`` names it (a work engine's descriptor, or a remote engine's connection
     WITH its recorded SSH address, engine home and SSH principal (``remote_ssh``), and its store; a peer's place and
@@ -321,6 +327,11 @@ def _unavailable(code: str, message: str) -> Exception:
     return ClaudexorUnavailable(code, message)
 
 
+def _paths_admitted(request: Dict[str, Any]) -> None:
+    if refusal := request_paths_refusal(request):
+        raise _unavailable("work_path_unmapped", refusal)
+
+
 @functools.lru_cache(maxsize=1)
 def _work_gateway_class():
     from ouroboros.gateways.claudexor import ClaudexorGateway
@@ -341,9 +352,10 @@ def _work_gateway_class():
             return detail
 
         def start_run(self, request: Dict[str, Any], *, idempotency_key: str = "") -> Dict[str, Any]:
-            refusal = request_paths_refusal(request)
-            if refusal:
-                raise _unavailable("work_path_unmapped", refusal)
+            from ouroboros.delegate_engine_claims import before_create
+
+            _paths_admitted(request)
+            before_create(idempotency_key, functools.partial(_paths_admitted, request))  # again at a claimed create
             return super().start_run(request, idempotency_key=idempotency_key)
 
     return WorkEngineGateway
@@ -400,7 +412,7 @@ def native_gateway(engine: str = "", **owned_kwargs: Any) -> Any:
     return work_gateway({"kind": WORK_ENGINE, "descriptor": domain.engine_descriptor})
 
 
-def bound_gateway(ref: Any, *, timeout_sec: Optional[float] = None, attach: bool = True) -> Any:
+def bound_gateway(ref: Any, *, timeout_sec: Optional[float] = None, attach: bool | Callable[[], bool] = True) -> Any:
     """The one resolver of a recorded engine kind: ``work`` -> its work engine (``work_gateway``), ``remote`` -> the
     named computer's engine over SSH (``remote_engines.bound_gateway``), ``peer`` -> the linked Ouroboros's server
     (``gateways.peer.peer_gateway``), ``None`` for the owned engine, which each caller's own ``default()`` answers.
@@ -439,6 +451,8 @@ def run_gateway(record: Any, default: Callable[[], Any], *, timeout_sec: Optiona
 def engine_factory(ref: dict, default: Callable[[], Any], *, attach: bool | Callable[[], bool] = True) -> Callable[[], Any]:
     if not is_bound_ref(ref):
         return default
+    if is_remote_ref(ref) and callable(attach):
+        return lambda: bound_gateway(ref, attach=attach)  # do not freeze admission before the SSH attach lock
     return lambda: (bound_gateway(ref) if (attach() if callable(attach) else attach)
                     else bound_gateway(ref, attach=False))
 

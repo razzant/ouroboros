@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import pathlib
+from functools import partial
 
 SHOWN_OUTCOMES = "shown_outcomes"  # the delivery a commit reference answers (``require_shown``), never its identity
 
@@ -313,6 +314,7 @@ def collect_change(ctx, reference, continue_seats=None, *, read=False, skill_lif
             ctx, resolve_root_task_id(ctx), "review_change", checkout=checkout if pathlib.Path(checkout).is_absolute() else "")
             if record.get("surface") in ("change", "preflight") else {})}
     result = (collect_wave(ctx, root, attempt, record, continue_seats, read_only=read, skill_lifecycle=skill_lifecycle,
+                           decide_late_claim=not read and continue_seats is None,
                            reissue="review_change(review_reference=the original reference)") if own
               else attached_collection(ctx, root, attempt, record))
     replay_look_head(ledger_root(ctx), record)  # a settled replay writes no record that would place its head
@@ -331,9 +333,7 @@ def record_read(ctx, record, reference):
 
     unproven = unproven_keys(record, reference)
     held = record.get("state") != "settled" or any(seat_open(row) for row in record["rows"])
-    gap = ""
-    if held:
-        record, gap = _recorded_producers(ledger_root(ctx), record)
+    record, gap, durable = _recorded_producers(ledger_root(ctx), record) if held else (record, "", True)
     result = review_result(record, reused=True)
     read_original_run_answers(ctx, record["task_id"], result["rows"])
     held = record.get("state") != "settled" or any(seat_open(row) for row in result["rows"])
@@ -341,6 +341,7 @@ def record_read(ctx, record, reference):
             **({"collection_gap": "Some seats are still open; this read holds no attempt row of the wave. "
                                   + (gap + "; " if gap else "") + "this read sent nothing; whether the wave itself "
                                   "was sent is the record's to say."} if held else {}),
+            **(unwritten_collection(gap) if not durable else {}),
             **({"reference_gap": f"The record alone does not prove this reference's {', '.join(unproven)}: its attempt row "
                                  "is gone, so it is read under its own id only."} if unproven else {})}
 
@@ -398,8 +399,36 @@ def _selected_continuation_operations(continuation):
     return frozenset(row["operation_id"] for row in (continuation or {}).get("continued", ()) if row["operation_id"])
 
 
+def _write_collected(root, record, settle, *, keep_preview):
+    """Keep the original merge on write failure; an unwritten skill merge prices only the seats, not the whole wave."""
+    if not keep_preview:
+        return settle(), True
+    from ouroboros.review_ledger import RecordUnchanged
+    from ouroboros.tools.review_change import _write_outcome
+
+    durable = True
+
+    def write(merge):
+        def preview(entered):
+            try:
+                return dict(record) if entered else merge(record, retain=False)  # never retry a failed merge on older inputs
+            except RecordUnchanged:
+                return dict(record)
+        nonlocal durable
+        payload, durable = _write_outcome(root, record["record_id"], merge, preview, rejoin=True)
+        if not durable and payload["surface"] == "skill":
+            payload["cost"]["unknown"] = True
+        return payload
+    return settle(writer=write), durable
+
+
+def unwritten_collection(gap):
+    return {"durable": False, "continuable_seats": [], "collection_gap": "; ".join(filter(None, (
+        gap, "Adviser outcome not confirmed in the ledger; collect the same reference again at $0")))}
+
+
 def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, read_only=False, skill_lifecycle=False,
-                 sends=None):
+                 sends=None, decide_late_claim=False):
     """Join one recorded wave's original operations onto its record and attempt row: saved results settle at $0, but a
     start its seats carried may be sent first, or re-submitted under its original key; ``read_only`` projects and
     dispatches nothing. Already-settled records are read after reconciling any deferred attempt row (#2779).
@@ -442,14 +471,15 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     from ouroboros.review_waiting import select_helpers
     select_helpers(ctx)  # Synchronous collectors also restore the saved selection.
     attach = record.get("surface") in {"change", "preflight"} and not attempt.raw_stripped
-    if record.get("state") == "settled" and (attach or not (
-            read_only and open_additional_seats(record) and not attempt.raw_stripped)):
+    late = open_additional_seats(record)
+    if record.get("state") == "settled" and not (read_only and late and not (attach or attempt.raw_stripped)):
         ctx._left_review_wait = None
-        gap = ""
-        if open_additional_seats(record):
-            record, gap = _recorded_producers(ledger_root(ctx), record, ctx=ctx,
-                                               attempt=attempt if attach else None)
+        record, gap, durable = (_recorded_producers(ledger_root(ctx), record, ctx=ctx,
+            attempt=attempt if attach else None, decide_claim=decide_late_claim)
+            if late else (record, "", True))
         result = {**review_result(record, reused=True), **({"continuation": continuation} if continuation else {})}
+        if not durable:
+            return {**result, **unwritten_collection(gap)}
         if gap and open_additional_seats(record):
             result["collection_gap"] = gap + "; a later read of the same reference retries at $0"
         result.update(offered_now(ctx, root, attempt, record) if result["continuable_seats"] else {})
@@ -471,8 +501,6 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     if attempt.tool_name != "commit_reviewed":  # a commit's collection keeps its own gate's stamp
         # A carried start this collection may send first pays the reserved row it collects, once, before that POST: its
         # coordinates are this row's, taken now, and a row gone or rekeyed refuses the send (``mark_review_attempt_paid``).
-        from functools import partial
-
         from ouroboros.review_dispatch import ReviewPaidStamp
         from ouroboros.review_state import mark_review_attempt_paid
         owed = not read_only and not attempt.paid and attempt.task_id == str(ctx.task_id)
@@ -498,37 +526,15 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
                           "raw_text": raw.get("raw_text") or raw.get("text") or ""})
     coordinates = {"record_id": record["record_id"], "drive_root": str(ctx.drive_root),
                    "canonical_root": str(ledger_root(ctx)), "retry_key": attempt.review_retry_key}
-    durable = True
-
-    def write_change(merge):
-        from ouroboros.review_ledger import RecordUnchanged
-        from ouroboros.tools.review_change import _write_outcome
-
-        # A failed read leaves the last verified record. Project answers once without writing new sources.
-        def preview(entered):
-            if entered:
-                return dict(record)  # the merge itself failed, so do not try it on older inputs
-            try:
-                return merge(record, retain=False)
-            except RecordUnchanged:
-                return dict(record)
-
-        nonlocal durable
-        payload, durable = _write_outcome(ledger_root(ctx), record["record_id"], merge, preview, rejoin=True)
-        return payload
-
-    writer = write_change if attach and not read_only and attempt.task_id == str(ctx.task_id) else None
-    settled = review_pause._settle_left_record(coordinates, seats, final=False, writer=writer)
+    settled, durable = _write_collected(ledger_root(ctx), record,
+        partial(review_pause._settle_left_record, coordinates, seats, final=False),
+        keep_preview=late or (attach and not read_only and attempt.task_id == str(ctx.task_id)))
     if settled is None:
         raise StoreError("the original review record could not be durably collected")
     ctx._review_detached_operations = collector._review_detached_operations
     handoff = {"record_id": record["record_id"], "state": settled.get("state"), "degraded_reasons": []}
     row_deferred, foreign = None, attempt.task_id != str(ctx.task_id)
-    if not durable:
-        # An answer for this caller cannot settle the attempt, free readers or claim a new listener.
-        ctx._left_review_wait = None
-        latest = None
-    else:
+    if durable:
         try:
             settle_collected_attempt(root, attempt, [s for s in seats if not _row_is_pending(s)] if read_only else seats,
                                      settled, **({"ledger": ledger_root(ctx)} if foreign else {}))
@@ -553,12 +559,13 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
         if wait is None:
             ctx._left_review_wait = None
         try:  # A concurrent settlement may have advanced the ledger while the attempt row was busy.
-            latest = load_record(ledger_root(ctx), record["record_id"])
+            settled = load_record(ledger_root(ctx), record["record_id"]) or settled
         except (OSError, StoreError, ValueError):
-            latest = None  # this call already has a durable canonical readback
-    final = latest or settled
-    result = review_result(final, reused=not continuation,
-                           cost=continued_bill(final, collector._review_continuation_sends))
+            pass  # this call already has a durable canonical readback
+    else:
+        ctx._left_review_wait = None  # a preview cannot settle the attempt, free readers or claim a listener
+    result = review_result(settled, reused=not continuation,
+                           cost=continued_bill(settled, collector._review_continuation_sends))
     result["rows"] = with_open_gaps(result["rows"], seats)  # after settlement and watch: their inputs stay the seats
     unbound = [f"{s['slot_id']} ({s['failure_code']}): {s.get('error') or ''}" for s in seats if not read_only
                and s.get("operation_state") == "in_flight" and s.get("failure_code")
@@ -571,9 +578,9 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     if "settlement" in handoff and result["state"] == "pending":
         result["settlement"] = handoff["settlement"]
     if not durable:
-        result["durable"] = False
+        result.update(unwritten_collection(result.get("collection_gap")) if late else {"durable": False})
     if result["continuable_seats"]:
-        result.update(offered_now(ctx, root, attempt, final if durable else record))
+        result.update(offered_now(ctx, root, attempt, settled if durable else record))
     if row_deferred:
         result["attempt_row"] = row_deferred
     return {**result, "continuation": continuation} if continuation else result
@@ -738,8 +745,10 @@ def attached_collection(ctx, root, attempt, record):
             "retry_key": str(attempt.review_retry_key or ""), "attempt": int(attempt.attempt or 0),
             "drive_root": str(root), "attempt_root": str(root), "canonical_root": str(ledger_root(ctx))}
     wave, seats, gap = review_pause._left_seats(left)
-    settled, gap = left_record(ctx, attempt, record, left, seats, gap)
+    settled, gap, durable = left_record(ctx, attempt, record, left, seats, gap)
     result = review_result(settled or record, reused=True)
+    if not durable:
+        return {**result, **unwritten_collection(gap)}
     result["rows"] = with_open_gaps(result["rows"], seats)  # a seat left open, unbound too, still says its start's gap
     if not commit:
         result["continuable_seats"] = []
@@ -756,8 +765,8 @@ def attached_collection(ctx, root, attempt, record):
     return result
 
 
-def _recorded_producers(root, record, *, ctx=None, attempt=None):
-    """Read reserved producers; an intact original roster also permits attach-only observation of its matching seat."""
+def _recorded_producers(root, record, *, ctx=None, attempt=None, decide_claim=False):
+    """Return (record, gap, durable) from reserved producers. Only an addressed change author may resolve an open claim."""
     from dataclasses import asdict
 
     from ouroboros.review_ledger import seat_open, settle_from_collected
@@ -769,9 +778,17 @@ def _recorded_producers(root, record, *, ctx=None, attempt=None):
     owner = record.get("root_task_id") or (record["task_id"] if record["surface"] == "skill" else "")
     retry, contract = fingerprints.get("retry_key"), fingerprints.get("review_contract")
     if not (owner and retry and contract):
-        return record, "the record lacks its original root, retry key or review contract"
+        return record, "the record lacks its original root, retry key or review contract", True
     roster = {(row.get("slot_id"), row.get("operation_id")): row
               for row in (attempt.triad_raw_results if attempt else ()) if isinstance(row, dict)}
+    decide_claim = (decide_claim and attempt is not None and record.get("surface") == "change"
+                    and attempt.tool_name == "review_change" and record["task_id"] == attempt.task_id == str(ctx.task_id)
+                    and (owner, retry, contract, fingerprints.get("binding")) == (
+                        attempt.root_task_id, attempt.review_retry_key, attempt.review_contract_fingerprint,
+                        attempt.pre_review_fingerprint)
+                    and len(roster) == len(attempt.triad_raw_results)
+                    and all((seat.get("seat_id"), seat["operation_id"]) in roster
+                            for seat in record["rows"] if seat.get("operation_id")))
     actors, gaps = [], []
     for seat in filter(seat_open, record["rows"]):
         slot_id, operation = seat.get("seat_id"), seat.get("operation_id")
@@ -786,7 +803,9 @@ def _recorded_producers(root, record, *, ctx=None, attempt=None):
                 row=row, retry_key=retry, root_task_id=owner, review_contract=contract)
             actor = recover_review_producer(root, request, slot, row, raise_unread=True)
             if addressed and slot.route == "agent_session" and (actor is None or actor.operation_state == "in_flight"):
-                actor = observe_recorded_review_start(root, request, slot, row, usage_ctx=ctx)
+                owned_claim = decide_claim and seat.get("additional") and not seat.get("superseded_operation_ids")
+                actor = observe_recorded_review_start(root, request, slot, row, usage_ctx=ctx,
+                                                      decision_attempt=attempt if owned_claim else None)
         except FileNotFoundError:
             gaps.append(f"{slot_id}: original assignment missing")
             continue
@@ -797,30 +816,30 @@ def _recorded_producers(root, record, *, ctx=None, attempt=None):
             gaps.append(f"{slot_id}: original assignment mismatched ({type(exc).__name__}: {exc})")
             continue
         if actor is None or actor.operation_state in {"pending_dispatch", "in_flight", "custody_lost"}:
-            why = (actor.error or actor.reported_cause) if actor is not None and actor.operation_state == "custody_lost" else ""
+            why = (actor.error or actor.reported_cause) if actor is not None and (
+                actor.operation_state == "custody_lost" or actor.failure_code == "review_subject_unavailable") else ""
             gaps.append(f"{slot_id}: no verified complete producer outcome" + (f" ({why})" if why else ""))
             continue
         actors.append({**asdict(actor), "model_id": actor.model, "cost_usd": reported_review_cost(actor.usage)})
-    if actors:
-        record = settle_from_collected(root, record["record_id"], actors) or record
-    return record, "; ".join(gaps)
+    settled, durable = (_write_collected(root, record, partial(settle_from_collected, root, record["record_id"], actors),
+                                         keep_preview=record.get("state") == "settled") if actors else (record, True))
+    return settled or record, "; ".join(gaps), durable
 
 
 def left_record(ctx, attempt, record, left, seats, gap):
-    """``(record, gap)`` an attached collection leaves: ``seats`` settled onto it, else ``None`` beside its ``gap``. A
-    settled wave's compacted row, whose exact reference the collection already proved, keeps no roster: an open
-    additional adviser's saved producer outcome closes onto the record (``settle_from_collected`` keeps the counted
-    answers and verdict), and the gap stays only while a seat is open."""
+    """Keep a late-adviser preview on write failure; a compacted row can still read saved producers."""
     from ouroboros import review_pause
     from ouroboros.review_ledger import ledger_root, open_additional_seats, seat_open
     from ouroboros.review_owner_custody import OPENED_SURFACES
 
     if not gap:
-        return review_pause._settle_left_record(left, seats, final=False), ""
+        settled, durable = _write_collected(ledger_root(ctx), record, partial(review_pause._settle_left_record, left, seats, final=False),
+                                            keep_preview=open_additional_seats(record))
+        return settled, "", durable
     if not attempt.raw_stripped or record.get("surface") not in OPENED_SURFACES:
-        return None, gap
-    record, missing = _recorded_producers(ledger_root(ctx), record) if open_additional_seats(record) else (record, "")
-    return record, "; ".join(filter(None, (gap, missing))) if any(map(seat_open, record["rows"])) else ""
+        return None, gap, True
+    record, missing, durable = _recorded_producers(ledger_root(ctx), record) if open_additional_seats(record) else (record, "", True)
+    return record, "; ".join(filter(None, (gap, missing))) if not durable or any(map(seat_open, record["rows"])) else "", durable
 
 
 def reviewed_subject(ctx, source):

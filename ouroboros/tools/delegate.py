@@ -96,6 +96,7 @@ from ouroboros.delegate_directory import (
     blocked_geometry_refusal, directory_execution_refusal, git_start_geometry_refusal, in_place_refusal,
     in_place_start, is_in_place_run, prepare_directory_execution, snapshot_checkout, started_receipt)
 from ouroboros.delegate_accepted import APART, apart_note, custody_lead, ended_note, held_apart, recorded_end
+from ouroboros.delegate_engine_claims import claim_error_facts, ordinary_sender, start_claim_policy
 from ouroboros.delegate_registration_policy import confirm_registration, minted_root, resolve_for_start, retire_unstarted
 from ouroboros.delegate_start_claims import PENDING_START_RETRY as _RETRY_HINT, claim_refusal_fields, use_delegate_computer
 from ouroboros.delegate_workspace_hold import start_workspace
@@ -114,7 +115,7 @@ from ouroboros.delegate_shared import (  # noqa: F401
 )
 from ouroboros.engine_facts import engine_pool_line
 from ouroboros.delegate_continuation import NO_CONTINUATION, payload_predecessor, start_binding
-from ouroboros.delegate_pending import RETRY_INPUTS_UNVERIFIED, check_replay_inputs, handoff_check
+from ouroboros.delegate_pending import RETRY_INPUTS_UNVERIFIED, start_input_handoff
 from ouroboros.delegate_start_claims import claimed_start_request
 # The C1 integration seam: mutation authority, execution snapshots, retry binding, terminal patch capture.
 from ouroboros.tools.delegate_integration import (  # noqa: F401
@@ -609,44 +610,44 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
         snapshot_facts = dict(snapshot_id=snapshot_id, baseline_sha=baseline_sha, target_root=target_root,
                               authority_source=authority_source, resource_ref=resource_ref,
                               execution_binding_fingerprint=binding_fingerprint, **continuation.custody, **engine)
-        requested, claim_refusal = claimed_start_request(
-            drive, actor_ctx=ctx, initial_bootstrap=_initial_bootstrap and not recovering,
-            serving_store_id=str(getattr(gateway, "store_identity", "") or ""), gateway=gateway,
-            registration_resolution=registration_resolution, first_start=not recovering,  # a replay keeps its record
-            run_id="", task_id=str(getattr(ctx, "task_id", "") or ""),
-            idempotency_key=key, invocation_id=invocation_id,  # claimed_start_request records store observations, not admission
-            max_seconds=seconds, max_seconds_basis=seconds_basis, request=request_body, project_id=project_id,
-            project_owned=bool(owned_project_id), project_persistent=project_persistent, route=route.route_id,
-            root_task_id=str(lineage.get("root_task_id") or ""), parent_task_id=str(lineage.get("parent_task_id") or ""),
-            **snapshot_facts,
-            execution_root=(root if snapshot_id or resource_ref.get("strategy") in ("direct", "in_place") else ""),
-            registration_workspace=used_workspace or "",  # "" (an older retried row): derived from body and root
-            # Recovery proves the original actor and compiled brief before adoption.
-            **actor_facts,
-            processing=processing_info, **({"row_processing": row_processing} if isinstance(row_processing, str) else {}),
-            prompt_cache_ttl=ttl_info, **documents.custody, **inputs.custody, **({"held_heads": held} if held else {}), **beside,
-            **({"linked_source_bindings": linked_sources} if linked_sources else {}),
-            **start_owner_evidence(None if recovering else continuation.owner_rows if continuation_token else start_rows))
-        registry_preparation.close()  # A landed START_REQUESTED takes over the preparation's hold.
-        if not requested or claim_refusal:
-            reason, detail, facts = claim_refusal_fields(claim_refusal, invocation_id if recovering else "", beside)
-            if reason == "registration_replaced":
-                owned_project_id = ""  # the old id no longer names this folder
-            settlement = _retire_orphaned_registration(
-                ctx, gateway, owned_project_id, project_persistent=project_persistent, history_facts=history_facts,
-                definite_refusal=not recovering, resolution=registration_resolution, reason=reason,
-                invocation_id=invocation_id, snapshot_id="" if recovering else snapshot_id)
-            return _fail("delegate_start", reason, detail, **facts, **settlement)
-        def submit():
-            nonlocal start_attempted
-            if replay_evidence:
-                check_replay_inputs(ctx, replay_evidence)
-            start_attempted = True  # The durable request is not physical submission.
-            remote_retry = recovering and getattr(gateway, "stages_workspace", False)
-            return gateway.start_run(request_body, idempotency_key=invocation_id, **(
-                {"recovering": True} if remote_retry else {}), **({"before_post": hook} if (hook := handoff_check(
-                    ctx, gateway, recovering, replay_evidence, held, linked_sources)) else {}))
-        handle = run_operation(ctx, checked_start(drive, str(ctx.task_id), invocation_id, submit))
+        claim_mode, claimed = start_claim_policy(gateway, first=not recovering)
+        with ordinary_sender(drive, invocation_id, str(ctx.task_id), claim_mode) as (sender, claim_fields):
+            requested, claim_refusal = claimed_start_request(
+                drive, actor_ctx=ctx, initial_bootstrap=_initial_bootstrap and not recovering,
+                serving_store_id=str(getattr(gateway, "store_identity", "") or ""), gateway=gateway,
+                registration_resolution=registration_resolution, first_start=not recovering,  # a replay keeps its record
+                run_id="", task_id=str(getattr(ctx, "task_id", "") or ""),
+                idempotency_key=key, invocation_id=invocation_id,  # claimed_start_request records store observations, not admission
+                max_seconds=seconds, max_seconds_basis=seconds_basis, request=request_body, project_id=project_id,
+                project_owned=bool(owned_project_id), project_persistent=project_persistent, route=route.route_id,
+                root_task_id=str(lineage.get("root_task_id") or ""), parent_task_id=str(lineage.get("parent_task_id") or ""),
+                **snapshot_facts, **claim_fields,
+                execution_root=(root if snapshot_id or resource_ref.get("strategy") in ("direct", "in_place") else ""),
+                registration_workspace=used_workspace or "",  # "" (an older retried row): derived from body and root
+                **actor_facts,  # Recovery proves the original actor and compiled brief before adoption.
+                processing=processing_info, **({"row_processing": row_processing} if isinstance(row_processing, str) else {}),
+                prompt_cache_ttl=ttl_info, **documents.custody, **inputs.custody, **({"held_heads": held} if held else {}), **beside,
+                **({"linked_source_bindings": linked_sources} if linked_sources else {}),
+                **start_owner_evidence(None if recovering else continuation.owner_rows if continuation_token else start_rows))
+            registry_preparation.close()  # A landed START_REQUESTED takes over the preparation's hold.
+            if not requested or claim_refusal:
+                reason, detail, facts = claim_refusal_fields(claim_refusal, invocation_id if recovering else "", beside)
+                if reason == "registration_replaced":
+                    owned_project_id = ""  # the old id no longer names this folder
+                settlement = _retire_orphaned_registration(
+                    ctx, gateway, owned_project_id, project_persistent=project_persistent, history_facts=history_facts,
+                    definite_refusal=not recovering, resolution=registration_resolution, reason=reason,
+                    invocation_id=invocation_id, snapshot_id="" if recovering else snapshot_id)
+                return _fail("delegate_start", reason, detail, **facts, **settlement)
+            def submit():
+                nonlocal start_attempted
+                hook = start_input_handoff(ctx, gateway, invocation_id, recovering, replay_evidence, held, linked_sources)
+                start_attempted = True  # The durable request is not physical submission.
+                remote_retry = recovering and getattr(gateway, "stages_workspace", False)
+                return gateway.start_run(request_body, idempotency_key=invocation_id, **(
+                    {"recovering": True} if remote_retry else {}), **({"before_post": hook} if hook else {}))
+            handle = run_operation(ctx, checked_start(drive, str(ctx.task_id), invocation_id, submit, first=not recovering,
+                                                       claimed=claimed, history=history_facts, ordinary=sender))
         run_id = str(handle.get("runId") or handle.get("jobId") or "")
         if not run_id:
             return _fail("delegate_start", "queued_without_run_id",
@@ -655,10 +656,10 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                          **service_gap_fact(beside),
                          **_retire_orphaned_registration(ctx, gateway, owned_project_id, project_persistent=project_persistent, history_facts=history_facts,
                              definite_refusal=False, reason="queued_without_run_id", invocation_id=invocation_id))
-    except StartHeld as exc:
-        return _held_start(str(exc), invocation_id, beside)
     except BaseException as exc:
         registry_preparation.close()
+        if isinstance(exc, StartHeld) and not (getattr(exc, "claim_create_error", None) or getattr(exc, "engine_claim", "") == "unsent"):
+            return _held_start(str(exc), invocation_id, beside)
         return _settle_failed_start(
             ctx, gateway, exc, recovering=recovering, start_attempted=start_attempted, requested=requested,
             invocation_id=invocation_id, owned_project_id=owned_project_id, project_persistent=project_persistent,
@@ -896,17 +897,19 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
     from ouroboros.remote_deadline import start_proven_unrun
 
     read_info: Dict[str, Any] = {}  # what the accepted-start read saw (``read_out``): a lookup, a binding elsewhere
-    remote_definite = (start_attempted and getattr(gateway, "stages_workspace", False)
-                       and start_proven_unrun(exc, recovering=recovering))
-    if (start_attempted and isinstance(exc, ClaudexorUnavailable) and not remote_definite
+    claim_fate = getattr(exc, "engine_claim", "")
+    remote_definite = start_attempted and start_proven_unrun(exc, recovering=recovering,
+                                                             staged=getattr(gateway, "stages_workspace", False))
+    lookup_error = getattr(exc, "claim_create_error", exc)
+    if (start_attempted and isinstance(lookup_error, ClaudexorUnavailable) and not remote_definite
             and drive is not None and inputs is not None and (accepted := accepted_refused_start(
-                drive, gateway, invocation_id, exc, request_body, inputs.selected,
+                drive, gateway, invocation_id, lookup_error, request_body, inputs.selected,
                 _start_lineage(request_body, invocation_id, authority, inputs, recovering), beside,
                 read_out=read_info)) is not None):
         return accepted
     typed = isinstance(exc, (ClaudexorUnavailable, OwnerPauseRefused))
     code = getattr(exc, "code", str(exc)) if typed else f"pre_custody_exit_{type(exc).__name__}"
-    if start_attempted and requested and not recovering and isinstance(exc, ClaudexorUnavailable):
+    if start_attempted and requested and not recovering and not claim_fate and isinstance(exc, ClaudexorUnavailable):
         meta = getattr(ctx, "task_metadata", None)
         settled = settle_pre_admission_continuation_rejection(
             custody.custody_root(ctx), task_id=str(getattr(ctx, "task_id", "") or ""),
@@ -918,19 +921,20 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
         if settled is not None:
             return _fail("delegate_start", code, str(exc), executor="blocked",
                          reset_at=getattr(exc, "reset_at", ""), **settled)
-    definite = not start_attempted or remote_definite  # sent != unsent past the branch above; recovery keeps its fate
-    sent = bool(remote_definite) and getattr(exc, "unsent", None) is not True  # its engine refused what it received
-    if definite and requested:
+    claim_closed = claim_fate in ("refused", "unsent")
+    definite = claim_closed or not start_attempted or remote_definite  # sent != unsent; a replay retains the earlier fate
+    sent = bool(remote_definite) and not claim_fate and getattr(exc, "unsent", None) is not True
+    if definite and requested and not claim_closed:  # its claim's receipt already closed it
         drive_root, member = custody.custody_root(ctx), str(ctx.task_id)
         definite = (close_sent_refusal(drive_root, member, invocation_id, code, history_facts) if sent
                     else close_unsent_start(drive_root, member, invocation_id, code))
     try:
-        cleanup = _retire_orphaned_registration(  # a sent refusal's own row is its one outcome: no second failure row
+        cleanup = ({} if claim_closed else _retire_orphaned_registration(
             ctx, gateway, owned_project_id, project_persistent=project_persistent,
             history_facts={**(history_facts or {}), **({"start_sent": True} if sent else {})},
             definite_refusal=definite, reason=code, resolution=registration_resolution,
             invocation_id="" if sent and definite and not owned_project_id else invocation_id,
-            snapshot_id=("" if recovering else snapshot_id))
+            snapshot_id=("" if recovering else snapshot_id)))
     except Exception:
         log.warning("Start cleanup failed for %s", invocation_id, exc_info=True)
         cleanup = {"project_id": owned_project_id, "project_retired": False,
@@ -944,7 +948,7 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
             {"pending_invocation_id": invocation_id, "retry_hint": _RETRY_HINT, **{key: read_info[key] for key in APART if key in read_info},
              **service_gap_fact(beside)} if invocation_id else {})
     return _fail("delegate_start", code, " ".join(filter(None, (str(exc), apart_note(read_info)))), executor="blocked",
-                 reset_at=getattr(exc, "reset_at", ""), **fate, **cleanup)
+                 reset_at=getattr(exc, "reset_at", ""), **fate, **cleanup, **claim_error_facts(exc))
 
 
 class MaxSecondsBound(NamedTuple):

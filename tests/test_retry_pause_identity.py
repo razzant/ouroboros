@@ -448,6 +448,49 @@ def test_queued_retry_checks_ordinary_resume_authority_before_accepting_a_start(
     assert decision["resuming_task_id"] == tid and decision["choice_id"] == choice
 
 
+def test_addressed_resume_of_a_queued_retry_resolves_the_logical_roots_original_claim(host, monkeypatch, clock, reaper):  # noqa: F811
+    from ouroboros import claudexor_daemon, delegate_custody as custody, delegate_engine_claims as claims
+    from ouroboros.delegate_invocation import CLAIM
+    from ouroboros.gateways import claudexor_start_claims as wire
+    from tests._owner_pause_ended_helpers import REQUEST, _resume
+    from tests.test_delegate_engine_claims import ClaimEngine
+
+    _hung_first_attempt(host, monkeypatch, clock)
+    engine, token = ClaimEngine(host.root), "lost-claim"
+    with engine.gateway() as gateway:
+        assert custody.record_start_requested(host.root, task_id="held", root_task_id="held",
+            invocation_id=token, idempotency_key=token, request=REQUEST, route="some-route",
+            handshake_store_id=engine.store, **claims.opt_in(gateway))
+        claim = wire.issue(gateway, wire.RUN, None, REQUEST, token)
+    claim.pop("state")
+    assert custody.emit(host.root, custody.ENGINE_CLAIM, {"invocation_id": token, "task_id": "held", CLAIM: claim})
+    historical_timeout_retry(clock)
+    [retry] = _successors(host)
+    assert request_owner_pause(retry["id"], request_id="retry-with-original-claim")["ok"]
+    fence_before = read_fence(host.root, "held")
+
+    def open_engine(*_a, **_kw):
+        assert not queue._queue_lock._is_owned(), "claim settlement must run off Q"
+        return engine.gateway()
+
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", open_engine)
+    assert not _resume("mind", selected=retry["id"])["ok"]
+    assert not engine.settle_requests and custody.invocation_record(host.root, token)["state"] == "pending"
+
+    resumed = _resume("owner", selected=retry["id"])
+    assert resumed["ok"] and resumed["owner_pause_released"], resumed
+    assert (resumed["task_id"], resumed["root_task_id"], resumed["never_started"]) == (retry["id"], "held", False)
+    fence_after = read_fence(host.root, "held")
+    assert (fence_after["fence_id"], fence_after["state"]) == (fence_before["fence_id"], "released")
+    assert fence_after["resume_grant"]["grant_id"] == resumed["grant_id"]
+    assert fence_after["resume_grant"]["generation"] == fence_before["generation"]
+    assert not fence_after["resume_grant"].get("accepted_start_risks")
+    assert custody.invocation_record(host.root, token)["state"] == "failed_definite"
+    assert engine.settle_requests == [(token, None)] and not engine.creates and not engine.cancels
+    [assigned] = _assign(host, monkeypatch)
+    assert (assigned["id"], assigned["_attempt"]) == (retry["id"], retry["_attempt"])
+
+
 @pytest.mark.parametrize("late_start", ["none", "after_grant", "after_new_owner_pause"])
 def test_pause_of_a_running_retry_stops_its_new_effects_and_one_resume_reopens_the_tree(  # noqa: F811
         host, monkeypatch, clock, reaper, late_start):  # noqa: F811

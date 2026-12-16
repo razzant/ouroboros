@@ -467,6 +467,8 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
     entry = read_run(root, run_id)
     if entry is None or (entry.review_owned and not allow_review):
         return {"status": "unavailable", "reason": "collection_owner_mismatch"}
+    if getattr(entry, "_pending_stop_binding", False):
+        return {"status": "pending", "reason": "custody_publication_unconfirmed"}
     if detail is not None:
         observe_run(root, entry, detail)
     entry = read_run(root, run_id)
@@ -1230,6 +1232,8 @@ class BodyRuntime:
     def _owing(self, stamp, entry, woken=None) -> _Held:
         from ouroboros.delegate_resume import ACTIVE, recovered_writers_changed
 
+        if getattr(entry, "_pending_stop_binding", False):  # remote Stop owns the temporary row until STARTED
+            return _Held(stamp, entry, False, False, self.runtime_id)
         if getattr(entry, "resume_start_state", None) in ACTIVE:
             # This row just changed (possibly in a worker), or the body restarted: its tree and each successor holding
             # it, read with the rest of its listing (``woken``) or at once.

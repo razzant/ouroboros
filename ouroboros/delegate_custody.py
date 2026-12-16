@@ -46,6 +46,9 @@ START_UNSENT = "delegate_run_start_handoff_refused"
 STARTED = "delegate_run_started"
 START_FAILED = "delegate_run_start_failed"
 START_HANDOFF = "delegate_run_start_handoff_entered"  # a selected review Continue's START may have left (one way)
+ENGINE_CLAIM = "delegate_run_engine_claim"  # the start claim a START saved before its create (delegate_engine_claims)
+ENGINE_CLAIM_OBSERVED = "delegate_run_engine_claim_observed"  # accepted, without a readable original command
+ENGINE_CLAIM_RETURNED = "delegate_run_engine_claim_returned"  # the exact claim writer left its send
 TERMINAL_OBSERVED = "delegate_run_terminal_observed"
 INTERACTIONS_OBSERVED = "delegate_run_interactions_observed"
 LEDGER_RECORDED = "delegate_run_ledger_recorded"
@@ -336,7 +339,7 @@ def emit(drive_root: Any, kind: str, payload: Dict[str, Any], *, propagate_conte
     the outbox row, which the next publication (or the boot door) appends; the chain
     fold dedups by ``event_id``. Discarding the fate is how a run could be reported as
     started, waited on and settled while the rows that ARE its custody never landed.
-    An unsent start owner may opt into proven pre-COMMIT contention, never flush replay.
+    Start admission and recovery may opt into proven pre-COMMIT contention, never flush replay.
     """
     try:
         from ouroboros.delegate_custody_current import publish
@@ -597,7 +600,8 @@ def _merge_started_into(entry: RunCustody, previous: RunCustody) -> None:
     entry.project_persistent = previous.project_persistent or entry.project_persistent
     for attr in _STARTED_FIRST_WINS_FACTS:
         prior = getattr(previous, attr)
-        if prior:
+        if prior and (attr != "category" or not getattr(previous, "_pending_stop_binding", False)):
+            # Older provisional Stop rows carried the default category without a STARTED fact.
             setattr(entry, attr, prior)
     for attr in _STARTED_OPTION_FIELDS:  # first non-None wins; only a recovered start's "unknown" yields to a later state
         prior = getattr(previous, attr)
@@ -691,6 +695,7 @@ def _apply(state: Dict[str, RunCustody], row: Dict[str, Any]) -> None:
             root_task_id=str(row.get("root_task_id") or ""), parent_task_id=str(row.get("parent_task_id") or ""),
             invocation_id=str(row.get("invocation_id") or ""),
             project_id=str(row.get("project_id") or ""), source=str(row.get("source") or ""),
+            category="" if row.get("_pending_stop_binding") is True else "subagent",
             engine_ref=copy.deepcopy(row["engine_ref"]) if isinstance(row.get("engine_ref"), dict) else {})
     if custody is None:
         return
@@ -803,6 +808,9 @@ def _apply(state: Dict[str, RunCustody], row: Dict[str, Any]) -> None:
     elif kind == CONTAINMENT_FAULT and not (row.get("yields") is True and custody.containment_fault):
         # a yielding row never replaces a standing incident; an owed remote stop outlasts other incidents
         custody.containment_fault = incident_after(custody.containment_fault, row)
+        if row.get("_pending_stop_binding") is True and not custody.started_ts:
+            custody._pending_stop_binding = True  # survives cancellation, never merges into a STARTED row
+            custody.daemon_store_id = str(row.get("daemon_store_id") or "")
     elif kind == CONTAINMENT_RESOLVED:
         if not row.get("expected_reason") or row["expected_reason"] == custody.containment_fault.get("reason"):
             custody.containment_fault = {}
@@ -1051,16 +1059,16 @@ def record_start_requested(drive_root: Any, *, gateway: Any = None, registration
 
 
 def record_started(drive_root: Any, custody: RunCustody,
-                   shape: Optional[Dict[str, Any]] = None, *, publish: bool = True) -> bool:
+                   shape: Optional[Dict[str, Any]] = None, *, publish: bool = True, propagate_contention: bool = False) -> bool:
     """Memoize the run and write its authoritative row. Returns whether the row LANDED.
 
     A start whose row did not land is custodied by this process only: after this
     worker dies nothing can name, wait on, cancel or settle the live run. ``publish=False``
     keeps it so on purpose (``delegate_accepted.bind_started`` without its decision lock).
     ``shape`` (access/mode/isolation/delegated/root) rides the SAME row — a shape
-    recorded separately can lose one half of itself to a crash between writes.
-    The memo update goes through the SAME first-wins merge the replay uses (gate
-    fix 8): a duplicate start must not diverge the in-process view from replay.
+    recorded separately can lose one half of itself to a crash between writes. Recovery with an admitting store or
+    retriable contention memoizes only after commit, so a rejected observation cannot displace another handle.
+    Duplicate starts use replay's first-wins merge so the memo cannot diverge from the durable facts.
     """
     # Fold the row-only shape onto the object first (the row spreads it last),
     # so the memo and a replay of this same row start from identical facts.
@@ -1078,7 +1086,9 @@ def record_started(drive_root: Any, custody: RunCustody,
                                                          or previous.daemon_store_id == custody.daemon_store_id)):
         _merge_started_into(custody, previous)
     custody.restrict_registration_owner()
-    _CUSTODY[custody.run_id] = custody
+    memo_on_commit = propagate_contention or (custody.window_started_at is not None and bool(custody.daemon_store_id))
+    if not memo_on_commit:
+        _CUSTODY[custody.run_id] = custody
     if not publish:
         return False
     # The C1 binding and the resource reference ride the SAME row (a binding
@@ -1096,7 +1106,9 @@ def record_started(drive_root: Any, custody: RunCustody,
         **{key: getattr(custody, attr) for attr, key in _STARTED_STR_FIELDS},
         **(shape or {}),
         **{key: getattr(custody, key) for key in _STARTED_OPTION_FIELDS if getattr(custody, key) is not None},
-    })
+    }, **({"propagate_contention": True} if propagate_contention else {}))
+    if landed and memo_on_commit:
+        _CUSTODY[custody.run_id] = custody
     if landed and custody.capture_id and custody.continuation_of:
         # The same hand-over the replay derives, and the disposition writer's
         # follow-up: the predecessor's owner stops disclosing its patch as debt.

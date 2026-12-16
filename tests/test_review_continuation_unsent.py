@@ -29,6 +29,8 @@ from ouroboros.review_ledger import ledger_root, load_record
 from ouroboros.review_state import load_state
 from tests._review_session_route_shared import _owned_gateway_uses_each_test_transport  # noqa: F401
 from tests._review_session_route_shared import elapse_during_review_preparation
+# Import before fake_route can replace the gateway class captured by ClaimEngine's transport.
+from tests.test_delegate_engine_claims import BASE, ClaimEngine
 from tests.test_receptive_commit_review import TASK, _git
 from tests.test_review_explicit_continuation import INDEX_REVIEW, _call, _commit_call, _seat, _wave
 from tests.test_review_explicit_continuation import author as _author, fake_route as _fake_route
@@ -193,6 +195,85 @@ def _start_recorded_then_crashed(a, monkeypatch, first):
     row = next(row for row in load_state(a.data).attempts[-1].triad_raw_results if row["slot_id"] == "second")
     assert row["operation_id"] == decision["supersedes"]
     return decision, start
+
+
+@pytest.mark.parametrize("carried,fact,may_close", [
+    (False, "absent", True),
+    (False, "local_refusal", True),
+    (False, "refused", False),
+    (False, "turn_sealed", False),
+    (True, "absent", False),
+    (True, "local_refusal", False),
+    (True, "unsent", True),
+    (True, "entered", False),
+    (True, "task_id", False),
+    (True, "slot_id", False),
+    (True, "operation_id", False),
+])
+def test_ended_review_continuation_closes_only_with_local_unsent_proof(tmp_path, carried, fact, may_close):
+    """Drive the preview and its locked attempt-row write against the real invocation reducer, not a predicate stub."""
+    from ouroboros import delegate_invocation as inv, review_state_custody as state_custody
+    from ouroboros.gateways.claudexor_start_claims import RUN, TURN
+    from ouroboros.review_state import CommitAttemptRecord, update_state
+    from ouroboros.task_results import write_task_result
+
+    decision = {"operation_id": "successor", "supersedes": "original", "invocation_id": "start", "surface": "multi_model_review"}
+    now = "2026-12-14T09:00:00Z"
+    row = {"slot_id": "seat", "operation_id": "successor" if carried else "original",
+           "operation_state": "in_flight" if carried else "settled"}
+    if carried:
+        row["pending_invocation_id"] = "start"
+    attempt = CommitAttemptRecord(now, "candidate", "reviewing", task_id="review-author", attempt=1,
+                                  triad_raw_results=[row])
+    update_state(tmp_path, lambda state: state.record_attempt(attempt))
+
+    ids = {"task_id": attempt.task_id, "slot_id": "seat", "operation_id": "successor"}
+    if fact in ids:
+        ids[fact] = "foreign"
+    receipt = None
+    if fact != "absent":
+        write_task_result(tmp_path, ids["task_id"], "running", root_task_id=ids["task_id"])
+        event = {**ids, "invocation_id": "start"}
+        body = {"prompt": "check", "access": "readonly"}
+        if fact == "turn_sealed":
+            body["_thread_id"] = "thread"
+        assert delegate_custody.record_start_requested(tmp_path, **event, surface=decision["surface"],
+            idempotency_key="start", request=body,
+            daemon_store_id="fixture-store", handoff=inv.HANDOFF_UNSENT, **{inv.MODE: True})
+        if fact in {"entered", "refused", "turn_sealed"}:
+            assert delegate_custody.emit(tmp_path, delegate_custody.START_HANDOFF, event)
+        if fact in {"refused", "turn_sealed"}:
+            turn = fact == "turn_sealed"
+            claim = {"claim_id": "sc-" + "1" * 32, "store_id": "fixture-store", "request_digest": "sha256:" + "a" * 64,
+                     "operation": TURN if turn else RUN, "thread_id": "thread" if turn else None}
+            assert delegate_custody.emit(tmp_path, delegate_custody.ENGINE_CLAIM, {**event, inv.CLAIM: claim})
+            receipt = {**claim, "status": fact, "decided_at": now,
+                       **({"turn_id": "retained-turn", "sealed_at": now} if turn else {})}
+        if fact == "local_refusal" or receipt is not None:
+            assert delegate_custody.emit(tmp_path, delegate_custody.START_FAILED, {
+                **event, "run_id": "", "definite": True, "reason": fact, **({inv.RECEIPT: receipt} if receipt else {})})
+            saved = delegate_custody.invocation_record(tmp_path, "start")
+            assert saved["state"] == "failed_definite" and saved.get(inv.RECEIPT) == receipt
+
+    def current_row():
+        return load_state(tmp_path).latest_attempt_for(task_id=attempt.task_id, attempt=1).triad_raw_results[0]
+
+    before = current_row()
+    key = ("seat", decision["operation_id"])
+    preview = state_custody.plan_unsent_continuation_rows(tmp_path, tmp_path, attempt, {"seat": decision},
+                                                        {"seat"}, {key} if carried else set(), set())
+    assert set(preview) == ({key} if may_close else set()) and current_row() == before
+    result = state_custody.confirm_unsent_continuation_row(tmp_path, tmp_path, attempt, "seat", decision)
+    if may_close:
+        after = current_row()
+        assert result and after["operation_state"] == "not_dispatched" and after["operation_id"] == key[1]
+        assert after["failure_code"] == review_continuation.START_UNSENT and not after.get("pending_invocation_id")
+        if fact != "absent":
+            assert delegate_custody.invocation_record(tmp_path, "start")["state"] == "failed_definite"
+    else:
+        assert result is None and current_row() == before
+        if receipt is not None:
+            assert delegate_custody.invocation_record(tmp_path, "start")[inv.RECEIPT] == receipt
 
 
 def test_a_recorded_start_its_roster_never_carried_is_not_first_sent_after_its_window(stopped_wave, monkeypatch):
@@ -737,6 +818,122 @@ def test_an_identical_reissue_after_a_crash_after_the_choice_sends_that_choice_n
     # #3418: it sent that successor, so it pays the successor's share, never the stopped one's nor a rejoin's blind $0.
     share = retained_bill(load_record(ledger_root(a.ctx), record_id), {seat["operation_id"]})
     assert again["cost"] == share != {"usd": 0.0, "unknown": False}, again
+
+
+@pytest.mark.parametrize("outcome", ["created", "refused", "already_consumed", "stopped_before_create"])
+def test_claimed_review_continuation_prices_only_this_calls_create(stopped_wave, monkeypatch, outcome):
+    """Issue can return a consumed claim or precede a Stop. Neither is this call's first paid create."""
+    from types import SimpleNamespace
+
+    import httpx
+
+    from ouroboros import claudexor_daemon, delegate_invocation, owner_pause
+    from ouroboros.delegate_resume import StartHeld
+    from tests._review_session_route_shared import FakeGateway
+
+    a = stopped_wave
+
+    class ReviewEngine(ClaimEngine):
+        successor_outcome = None
+
+        def __call__(self, request):
+            response = super().__call__(request)
+            if self.successor_outcome == "already_consumed" and request.url.path == BASE + "/runs":
+                # Another caller already created a job at the engine. Issue merely reports that fact.
+                key = request.headers["Idempotency-Key"]
+                claim = self.pending[key]
+                claim["job"] = self.accept(key, claim["body"], state="succeeded", spend=0.5)
+                return httpx.Response(200, json={**response.json(), "state": "consumed"})
+            return response
+
+    engine = ReviewEngine(a.data)
+
+    def create(key, body):
+        if engine.successor_outcome == "refused":
+            return httpx.Response(429, json={"code": "subscription_window_exhausted", "message": "Window spent"})
+        job = engine.pending[key]["job"] = engine.accept(key, body, state="succeeded", spend=0.5)
+        return httpx.Response(200, json={**engine._handle(job), "storeId": engine.store})
+
+    def gateway(**_kwargs):
+        # Reuse stopped_wave's catalog and outputs. The actual claimed POSTs, their identity and their
+        # settlement go through the real gateway to ClaimEngine's HTTP mock, not FakeGateway.start_run.
+        client, facts = engine.gateway(), FakeGateway()
+        client.agent_capabilities, client.harnesses = facts.agent_capabilities, facts.harnesses
+        client.find_project_id = lambda _root: "prj-existing"
+
+        def detail(run_id, **_kw):
+            result = a.engine.detail(SimpleNamespace(run_gets=[]), run_id)
+            result["summary"].update(effectiveAccess="readonly", runId=run_id)
+            return result
+
+        client.get_run = detail
+        return client
+
+    engine.before_create_reply = create
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", gateway)
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", gateway)
+    first = _wave(a)
+    assert len(engine.creates) == 1 and len(engine.commands) == 1 and first["continuable_seats"]
+    reference, record_id = first["review_reference"], first["record_id"]
+    original = _seat(a, record_id)
+    [offer] = first["continuable_seats"]
+    original_id = original["operation_id"]
+    assert offer["operation_id"] == original_id and offer["run_id"] == "run-1"
+    assert original["usd"] == 0.25 and offer["cost_so_far"] == {"usd": 0.25, "unknown": False}
+    engine.successor_outcome = outcome
+
+    if outcome == "stopped_before_create":
+        admit = owner_pause.admitted_again
+
+        def stop_at_create(*, create=False):
+            if create:
+                raise StartHeld("task_stopped")  # exact control-failure boundary, after issue and its local save
+            return admit(create=create)
+
+        monkeypatch.setattr(owner_pause, "admitted_again", stop_at_create)
+
+    reply = _call(a, review_reference=reference, continue_seats=_choice(first))
+    seat = _seat(a, record_id)
+    [decision] = seat["continuations"]
+    token = decision["invocation_id"]
+    start = delegate_custody.invocation_record(a.data, token)
+    assert seat["operation_id"] == decision["operation_id"] != original_id
+    assert decision["supersedes"] == original_id
+    [prior] = seat["prior_operations"]
+    assert (prior["operation_id"], prior["run_id"], prior["usd"]) == (original_id, "run-1", 0.25)
+    assert start[delegate_invocation.CLAIM]["claim_id"] == engine.pending[token]["echo"]["claimId"]
+    creates = [key for key, _store, _body in engine.creates]
+    assert engine.claim_requests.count(BASE + "/runs") == 2 and not engine.cancels
+
+    if outcome == "stopped_before_create":
+        assert start["state"] == "pending" and start[delegate_invocation.CLAIM_RETURNED]
+        assert len(creates) == 1 and not engine.settle_requests and not engine.pending[token]["sealed"]
+        assert reply["cost"] == {"usd": 0.0, "unknown": False}, reply
+        # A read-only retrieval cannot turn the saved claim into a new send.
+        reread = _call(a, review_reference=reference, read=True)
+        assert reread["cost"] == {"usd": 0.0, "unknown": False}, reread
+        assert [item[0] for item in engine.creates] == creates and not engine.pending[token]["sealed"]
+        return
+
+    assert reply["state"] == "settled", reply
+    if outcome == "refused":
+        assert creates[-1] == token and len(creates) == 2 and len(engine.commands) == 1
+        assert start["state"] == "failed_definite" and engine.settle_requests == [(token, None)]
+        assert seat["usd"] is None and seat["failure_details"]["claim_resolution"]["cost_kind"] == "unknown"
+        assert reply["cost"] == {"usd": 0.0, "unknown": True}, reply
+    else:
+        assert len(engine.commands) == 2 and (seat["status"], seat["usd"], start["state"]) == ("responded", 0.5, "started")
+        assert reply["cost"] == {"usd": 0.5 if outcome == "created" else 0.0, "unknown": False}, reply
+        if outcome == "created":
+            assert len(creates) == 2 and creates[-1] == token and not engine.settle_requests
+        else:
+            assert len(creates) == 1 and engine.settle_requests == [(token, None)]
+    rejoined = _call(a, review_reference=reference, **(
+        {"read": True} if outcome == "refused" else {"continue_seats": _choice(first)}))
+    if outcome != "refused":
+        assert rejoined["continuation"]["continued"][0]["rejoined"] is True, rejoined
+    assert rejoined["cost"] == {"usd": 0.0, "unknown": False}, rejoined
+    assert [item[0] for item in engine.creates] == creates and not engine.cancels
 
 
 @pytest.mark.parametrize("failure", ["write-after-merge", "read-without-stat", "persistent-read"])

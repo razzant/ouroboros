@@ -843,12 +843,16 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
         # The successor continues its stopped run (or that run's thread) where that run was admitted: the start is for that
         # store, and its first send or exact replay goes nowhere else (``replay_store_unproven``). A predecessor bound to
         # no store (an older engine or receipt) leaves "" and the earlier replay rule; never the cached handshake.
+        from ouroboros.delegate_engine_claims import opt_in  # its create goes only through a start claim (#5147)
+
         written = custody_module.record_start_requested(
             custody, gateway=gateway if uses_registration else None, registration_resolution=registration_resolution,
             run_id="", task_id=task_id, idempotency_key=token, invocation_id=token,
             daemon_store_id=predecessor_store, registration_workspace=workspace,
+            handshake_store_id=str(getattr(gateway, "store_identity", "") or ""),
             operation_id=decision["operation_id"], max_seconds=int(body.get("maxSeconds") or 0), request=body,
             handoff=HANDOFF_UNSENT,  # this newly selected START has left nowhere yet (``delegate_invocation``)
+            **opt_in(gateway),
             continuation_of="" if decision.get("thread_id") else str(decision.get("continues_run") or ""),
             surface=decision["surface"], slot_id=slot_id, route=str(source.get("route") or ""),
             project_id=project_id, project_owned=owned, work_order_source_request=facts,
