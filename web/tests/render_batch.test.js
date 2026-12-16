@@ -428,7 +428,10 @@ test('chat.js wires the replay flag around the replay and keeps live callsites i
     assert.ok(flagUp !== -1);
     // (search from flagUp: the earlier `let … = false;` declaration also matches)
     const replaySection = chatSource.slice(flagUp, chatSource.indexOf('_historyReplayActive = false;', flagUp));
-    assert.match(replaySection, /withStableViewport\(\(\) => \{/);
+    assert.match(replaySection, /batch\(\(\) => \{/);
+    // The viewport now wraps both the replay batch and its final typing geometry.
+    const status = readFileSync(new URL('../modules/chat_status.js', import.meta.url), 'utf8');
+    assert.match(status, /function withHistoryRoomUpdate\(write\)[\s\S]*withStableViewport\(\(\) => \{[\s\S]*value = write\(\)[\s\S]*paintChatStatus\(\)/);
     assert.match(replaySection, /messages\.forEach\(learnSubagentLineage\);/);
     assert.doesNotMatch(replaySection, /await /);
     // Both finished-transition paths share settleLiveCard; the task-bound

@@ -353,7 +353,7 @@ export function timelineScroll(record) {
     return { pinned: el.scrollHeight - el.scrollTop - el.clientHeight <= 24, top: el.scrollTop, newest: el.lastElementChild };
 }
 
-export function createLiveCardTimelineRenderer({ withStableViewport, buildTimelineItemHtml, isReplayActive = () => false }) {
+export function createLiveCardTimelineRenderer({ withStableViewport, buildTimelineItemHtml, isReplayActive = () => false, measureTimelinePin = measure }) {
     // Remember generated markup, not the enhanced DOM: a timestamp update must
     // not undo markdown controls or replace a body the reader has selected.
     const rendered = new WeakMap();
@@ -448,7 +448,7 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
             // written once the batch's writes are done, with every other card's (layout_batch.js).
             if (changed && scroll) {
                 owed.set(el, at);
-                measure(() => {
+                measureTimelinePin(() => {
                     owed.delete(el);
                     return scroll.pinned && el.lastElementChild !== scroll.newest ? el.scrollHeight : scroll.top;
                 }, (top) => { el.scrollTop = top; });

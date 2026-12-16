@@ -216,6 +216,20 @@ const versionHistory = (node) => (node.dataset.versionHistory || '').split(' ').
 /** Whether `node` shows history row `id`: its own row, or a later version its words took. */
 export const holdsHistory = (node, id) => node.dataset.historyId === id || versionHistory(node).includes(id);
 
+/** One operation's lookup of mounted history rows, in DOM order, including caption versions and duplicate copies. */
+export function indexHistoryNodes(feed, ids) {
+    const nodes = new Map();
+    for (const node of feed.querySelectorAll('[data-history-id]')) {
+        for (const id of [node.dataset.historyId, ...versionHistory(node)]) {
+            if (!ids.has(id)) continue;
+            if (!nodes.has(id)) nodes.set(id, []);
+            const matches = nodes.get(id);
+            if (matches.at(-1) !== node) matches.push(node);
+        }
+    }
+    return nodes;
+}
+
 /** The mounted bubble that shows another version of `row`'s words: its first row's, or one a version already took. */
 export function versionBubble(bubbles, row, keys) {
     const first = row?.version_of?.address || row?.row_address || '';
