@@ -460,7 +460,8 @@ def test_a_held_deepseek_choice_offers_the_keys_added_in_accounts_meanwhile(save
     source.select_option('deepseek')  # no DeepSeek key yet: the built-in one is said to be missing
     expect(key.locator('option')).to_have_text(['DeepSeek (no key)', _POINTER])
     open_settings(page, 'accounts')  # the unsaved page is put aside as it was left
-    task_settings.save_owner({**_KEYS, 'OUROBOROS_MODEL': 'openrouter::fixture-main', **_DEEPSEEK_KEYS})
+    # Adding a key in Accounts leaves the saved Web search pair and its edit conditions intact.
+    task_settings.save_owner({**_on_disk(), **_DEEPSEEK_KEYS})
     open_settings(page, 'models/role/websearch')
     expect(source).to_have_value('deepseek')
     expect(page.locator('[data-settings-page="models/role/websearch"] [data-editor-discard]')).to_be_visible()  # unsaved
@@ -470,7 +471,10 @@ def test_a_held_deepseek_choice_offers_the_keys_added_in_accounts_meanwhile(save
     key.select_option(label='DeepSeek · Work')
     key.scroll_into_view_if_needed()
     routes.roles.capture(page, 'search-deepseek-held-choice-new-key')
-    _save_and_reload(page)
+    actual = press_editor_save(page)
+    assert actual.startswith('Saved'), actual
+    page.reload()
+    open_settings(page, 'models/role/websearch')
     assert (_on_disk().get('OUROBOROS_WEBSEARCH_BACKEND'), _on_disk().get('OUROBOROS_WEBSEARCH_MODEL')) == ('deepseek', 'deepseek@work::')
     expect(key).to_have_value('api:deepseek@work')
     open_settings(page, 'models')  # the same words on the Models page's Web search row

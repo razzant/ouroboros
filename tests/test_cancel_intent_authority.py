@@ -113,12 +113,16 @@ def test_a2_the_no_intent_boolean_facade_is_gone(qenv, monkeypatch):
     any intent. A cascade over a tree nobody asked to cancel tears nothing down."""
     import inspect
 
-    assert list(inspect.signature(qenv.tl.cancel_task_by_id).parameters) == ["task_id"]
+    params = inspect.signature(qenv.tl.cancel_task_by_id).parameters
+    assert list(params) == ["task_id", "observation"]
+    assert params["observation"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert params["observation"].default is None
     assert not hasattr(qenv.q, "_cancel_task_by_id_single")
     monkeypatch.setattr(qenv.q, "_emit_cancel_task_done", lambda *_a, **_k: None)
     qenv.q.PENDING[:] = [{"id": "facade", "chat_id": 1}]
     write_task_result(qenv.drive, "facade", "scheduled")
     assert qenv.tl.cancel_task_by_id("facade") is False
+    assert qenv.tl.cancel_task_by_id("facade", observation=qenv.tl.CascadeObservation()) is False
     assert [t["id"] for t in qenv.q.PENDING] == ["facade"]
     assert load_task_result(qenv.drive, "facade")["status"] == "scheduled"
 
