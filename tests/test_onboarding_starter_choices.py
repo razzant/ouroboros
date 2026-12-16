@@ -114,7 +114,14 @@ def test_start_uses_current_endpoint_metadata_like_the_bootstrap(onboarding, mon
     finished = onboarding.client.post("/api/onboarding/complete", json=draft)
     assert finished.status_code == 200
     assert finished.json()["preset"]["reason"] == ("applied" if source == "projection-only" else "not_install_time")
-    assert {key: onboarding.saved().get(key, "") for key in fields} == (fields if operator else dict.fromkeys(fields, ""))
+    # The form chose the dedicated address. The unedited legacy address keeps following its launch source.
+    saved = onboarding.saved()
+    assert saved["OPENAI_COMPATIBLE_BASE_URL"] == state["compatibleBaseUrl"]
+    assert {key: config.load_settings()[key] for key in fields} == (fields if operator else dict.fromkeys(fields, ""))
+    if operator:
+        assert "OPENAI_BASE_URL" not in saved
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://moved.example.invalid/v1")
+        assert config.load_settings()["OPENAI_BASE_URL"] == "https://moved.example.invalid/v1"
     assert [ids for _drive, ids in onboarding.calls["starter"]] == [None]
     assert onboarding.calls["snapshot"] == 0
 

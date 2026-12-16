@@ -223,11 +223,14 @@ class _Run:
             facts[f"{theme}-320-not-set"] = self.measure(phone)
             phone.context.close()
         timeout = 605 if self.engine == 'chromium' else 606
-        self.unrelated_save(page, timeout)  # the first save writes what the read said, and the marker: never again
-        assert self.stored()[KEY] == "" and self.stored()[MARKER] == 1, (self.stored().get(KEY), self.stored().get(MARKER))
+        self.unrelated_save(page, timeout)
+        # The older default normalizes to blank. Only the owner's own cap edit writes the format marker.
+        held = self.stored()
+        assert held['OUROBOROS_TOOL_TIMEOUT_SEC'] == timeout
+        assert held[KEY] == "" and MARKER not in held and self.runtime_cap() == 0
         page.fill(FIELD, "3")  # typed now, a 3 is the owner's and stays
         self.save(page)
-        assert self.stored()[KEY] == 3 and self.runtime_cap() == 3
+        assert self.stored()[KEY] == 3 and self.stored()[MARKER] == 1 and self.runtime_cap() == 3
         self.reload(page, DESKTOP)
         assert page.input_value(FIELD) == "3"
         page.context.close()

@@ -465,6 +465,16 @@ def test_undo_recovers_text_through_private_worker_and_successor_carriers(docume
         assert config.load_settings()[key] == original
 
 
+def test_a_default_endpoint_leaves_the_child_sdk_to_choose_its_own_base_url(document, monkeypatch):
+    from ouroboros import config, settings_integrity as si
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    document.write_text("{}", encoding="utf-8")
+    config.apply_settings_to_env(config.load_settings())
+    child_base = si.runtime_environ().get("OPENAI_BASE_URL")
+    assert child_base is None
+
+
 @pytest.mark.parametrize("key,launch,replacement", [
     (OBJECTIVE, "launch-plan", "new plan"), (KEEP_ALIVE, "30m", "15m"),
     ("OPENAI_BASE_URL", "https://launch.example.invalid/v1", "https://saved.example.invalid/v1"),
@@ -498,7 +508,10 @@ def test_an_explicit_clear_shadows_launch_but_a_legacy_empty_document_does_not(d
         if key == "OPENAI_BASE_URL":
             from ouroboros.provider_models import legacy_openai_base_url
 
-            return legacy_openai_base_url()
+            value = legacy_openai_base_url()
+            child_base = si.runtime_environ().get(key)
+            assert child_base == (value or None)
+            return value
         if key == "OUROBOROS_WEBSEARCH_MODEL":
             from ouroboros.search_routes import resolve_web_search_route
 

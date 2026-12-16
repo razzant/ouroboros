@@ -246,7 +246,7 @@ class FakeHandle(int):
 def windows_transfer(monkeypatch, tmp_path, *, token="tx-1", base=r"C:\Python\python.exe", handle_error=None,
                      spawn_error=None, bind_error=None):
     """Run restart_current_process as a Windows direct parent with fake handle, spawn and binding."""
-    from ouroboros import config, process_custody
+    from ouroboros import config, process_custody, settings_integrity
 
     from supervisor.restart_retention import prepare_restart_returns
 
@@ -284,6 +284,7 @@ def windows_transfer(monkeypatch, tmp_path, *, token="tx-1", base=r"C:\Python\py
     monkeypatch.setattr(server_control, "os", SimpleNamespace(
         name="nt", environ=environment, getpid=os.getpid,
         execvpe=lambda *a: pytest.fail("Windows never enters CRT exec")))
+    monkeypatch.setattr(settings_integrity, "os", server_control.os)  # one parent environment for the handoff
     monkeypatch.setattr(server_control, "sys", SimpleNamespace(
         executable=r"C:\venv\Scripts\python.exe", _base_executable=base, argv=["server.py"]))
     monkeypatch.setattr(config, "load_settings", lambda: {})
