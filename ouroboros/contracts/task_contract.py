@@ -732,6 +732,8 @@ def build_task_contract(task: Mapping[str, Any] | None) -> Dict[str, Any]:
         if "input_sources" in source:
             contract["input_sources"] = normalize_input_sources(source["input_sources"])
             break
+    if isinstance(merged.get("inherited_attachment_paths"), list):
+        contract["inherited_attachment_paths"] = list(merged["inherited_attachment_paths"])
     if any(normalize_bool(source.get("review_answer")) for source in (merged, task, metadata)):
         contract["review_answer"] = True  # task review Required reviews the whole final answer (``review_answer_required``)
     # The task's own direct handbook answer, from its contract alone: a legacy top-level value is not copied in and means nothing.

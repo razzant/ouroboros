@@ -698,6 +698,81 @@ def owner_attachment_manifest(
     return manifests
 
 
+def _later_work_reply_attachments(drive_root, task_id, canonical_root, lower, entry, accounts):
+    """A direct Reply's original upload names the same staged basename as ``stage_quoted``.
+
+    Only name an existing copy in this recipient's store. The folderless materializer checks its bytes
+    against this identity as it copies; an upload in the chat store alone supplies no file.
+    """
+    from ouroboros.artifacts import _safe_attachment_name, task_artifact_dir_path
+    from ouroboros.chat_chain import _FULL_DIGEST
+    from ouroboros.chat_uploads import row_attachments, upload_id
+    from ouroboros.owner_held_state import attachment_after_cut
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.project_dialogue import owner_message_entry
+    from ouroboros.work_reply import verified_relay_rows
+
+    for _, row, source_root, _ in verified_relay_rows(canonical_root, entry, accounts):
+        if not (row.get("source") == "web" and row.get("attachments")
+                and pathlib.Path(source_root).resolve() == canonical_root):
+            continue
+        source, _ = owner_row_source(row)
+        if entry["msg_id"] != f"relay:work-reply:{source['row_sha256']}:{task_id}":
+            continue  # only the host's exact Reply delivery, not a quote about it
+        found = owner_message_entry(canonical_root, source, require_imported=False)
+        if found is None or not attachment_after_cut(lower, found.seq):
+            continue
+        base = task_artifact_dir_path(drive_root, task_id)
+        for item in row_attachments(found.row, canonical_root):
+            uid, digest, size = upload_id(item.get("upload")), item.get("sha256"), item.get("size")
+            if (not uid or item.get("unavailable") or not _FULL_DIGEST.fullmatch(str(digest or ""))
+                    or type(size) is not int or size < 0):
+                continue
+            relpath = f"attachments/{_safe_attachment_name(uid)}"
+            path = base / relpath
+            if not path.is_symlink() and path.is_file():
+                yield {"status": "staged", "root": "artifact_store", "relpath": relpath, "sha256": digest, "size": size}
+
+
+def later_addressed_attachments(drive_root: pathlib.Path, task_id: str, canonical_root: pathlib.Path,
+                                lower: int) -> Iterator[Dict[str, Any]]:
+    """Exact staged files of later owner text or a direct work Reply, without draining this mailbox.
+
+    The original chat coordinate distinguishes new ingress from older mail or replays independently of time.
+    Only typed addressed mail with an exact, resolvable owner row qualifies; a passive or teller relay is not delivery.
+    """
+    from ouroboros.artifacts import resolve_attachment_manifest
+    from ouroboros.owner_held_state import attachment_after_cut
+    from ouroboros.owner_relay import KIND_RELAY
+    from ouroboros.owner_words import owner_place_accounts, owner_row
+    from ouroboros.project_dialogue import owner_message_entry, owner_message_ref_is_valid
+
+    seen, accounts = set(), {}
+    canonical_key = str(canonical_root)
+    for entry in iter_mail_records(_mailbox_path(drive_root, task_id)):
+        key, kind = entry.get("msg_id"), entry.get("kind")
+        reply = kind == KIND_RELAY and entry.get("work_reply") is True and entry.get("host_carried") is None
+        if (kind != KIND_OWNER_TEXT and not reply) or not isinstance(key, str) or not key or key in seen:
+            continue
+        seen.add(key)
+        if reply:
+            yield from _later_work_reply_attachments(drive_root, task_id, canonical_root, lower, entry, accounts)
+            continue
+        if not (entry.get("attachment_manifest") or "attachment_manifest_ref" in entry):
+            continue
+        ref = entry.get("origin_message_ref")
+        if (not owner_message_ref_is_valid(ref) or "row_sha256" not in ref
+                or entry.get("client_message_id") != ref["client_message_id"]):
+            continue
+        found = owner_message_entry(canonical_root, ref, require_imported=False)
+        if found is None or not attachment_after_cut(lower, found.seq):
+            continue
+        if canonical_key not in accounts:
+            accounts[canonical_key] = owner_place_accounts(canonical_root)
+        if owner_row(found.row, canonical_root, accounts=accounts[canonical_key]):
+            yield from resolve_attachment_manifest(drive_root, task_id, entry)
+
+
 def promote_owner_attachments(parent: Any, child: Any, task_id: str, state: Dict[str, Any]) -> None:
     """Keep accepted follow-up inputs and their exact source refs after mailbox GC.
 

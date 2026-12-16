@@ -20,7 +20,7 @@ Tasks coordinate via `tree_note`/`tree_read`; a parent releases a child's constr
 
 **Selected first-input sources** (`context_input_selection.py`). Both modes carry the assignment, owner rules/words (`owner_words.py`: tree rows by value, room read at start, scheduled rows for sessions), marks and knowledge outline. Native children/nannies get SYSTEM/BIBLE, the same Body Map as every focus and applicable DESIGN; sessions get work orders and host references. Only `shared` adds claimed/linked note heads with what they bring a running work (§6.5, `held_note_relay.py`), native identity and room page (life account except nannies; a default API child's at the level its parent's memory fits at, whole where the parent held none, §6.5), never the room's whole dialogue. Signed drafts need acceptance. Selection changes no access or model/effort and cannot guarantee independence; tools/mail broaden evidence.
 
-**Selected inputs.** Files and commit/index ranges, per-reader bindings: DELEGATED_ADMISSION §3b. Sessions get whole `knowledge_notes`, even if declared; only their first start defaults to the selection. API children get addresses.
+**Selected inputs.** DELEGATED_ADMISSION §§3a–3b owns scheduled files, Git ranges and later delivery. `knowledge_notes`: API gets addresses; sessions get whole notes, declared too, and reselect after first start.
 
 **Engine inputs** (`delegate_documents.py`, `claudexor_uploads.py`): DELEGATED_ADMISSION §3a owns import identity, Continue and `runtime_retirement`/Keep.
 

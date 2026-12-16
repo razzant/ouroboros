@@ -36,6 +36,7 @@ import subprocess
 import tempfile
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
+from itertools import chain
 from typing import Any, Dict, List, NamedTuple, Optional
 
 from ouroboros.delegate_git_range import FIELDS, ROOTS, STAGED_INDEX, range_span, reader_root, validated_range
@@ -603,7 +604,7 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
     return receipt
 
 
-_LINEAGE_COPY_ADVICE = (". This start copies every lineage file it may read; a nonempty input_files "
+_LINEAGE_COPY_ADVICE = (". This start copies eligible lineage files; a nonempty input_files "
                         "selection replaces that automatic copy with the files it names")
 
 
@@ -680,7 +681,7 @@ def _staging_root(root: pathlib.Path, *, working_folder: bool = False):
 
 
 def start_inputs(ctx: Any, authority: Any, invocation_id: str, input_files: Any, prepared: Any,
-                 thread_folder: Optional[str] = None, *, configured_order: bool = False, scope_paths: Any = None):
+                 thread_folder: Optional[str] = None, *, actor: Optional[Dict[str, Any]] = None, scope_paths: Any = None):
     """Validate scope and selection before staging and recording the request.
     Omission/[] never gates a writer; plan turns keep ``thread_folder`` (``prepare_readonly_inputs``).
     Failures distinguish folder (``_folder_step``) and input preparation."""
@@ -704,11 +705,13 @@ def start_inputs(ctx: Any, authority: Any, invocation_id: str, input_files: Any,
             return NO_INPUTS._replace(selected=[] if asked else None), None
         if authority.investigation and thread_folder is None and (blocked := folderless_scope_refusal(ctx, scope_paths)):
             return NO_INPUTS, blocked
-        inputs = prepare_readonly_inputs(ctx, invocation_id, entries, prepared, thread_folder=thread_folder)
+        actor = actor or {}
+        bootstrap = getattr(ctx, "_configured_actor_bootstrap", None) or {}
+        inputs = prepare_readonly_inputs(ctx, invocation_id, entries, prepared, thread_folder=thread_folder,
+                                         **({"first_order": True} if actor.get("first_work_order_start") else {}))
         if authority.investigation and inputs.scope_root and not inputs.selected and _narrowed(scope_paths):
             inputs = inputs._replace(instruction=SCOPED_OUT, selection_note=SCOPED_OUT)
-        bootstrap = getattr(ctx, "_configured_actor_bootstrap", None) or {}
-        if configured_order and entries is not None and bootstrap.get("prepared_input_files"):
+        if actor.get("compiled_work_order") and entries is not None and bootstrap.get("prepared_input_files"):
             note = ("\nThis start's explicit input_files replaces the original schedule-time selection. "
                     + ("Use the selected copies above." if entries else "The effective explicit selection is empty ([])."))
             inputs = inputs._replace(instruction=inputs.instruction + note, selection_note=inputs.selection_note + note)
@@ -760,13 +763,13 @@ def replayed_lineage(request: Any, invocation_id: str, investigation: bool, sele
 
 def prepare_readonly_inputs(ctx: Any, invocation_id: str, entries: Optional[List[Dict[str, Any]]] = None,
                             prepared: Optional[List[Dict[str, Any]]] = None, *,
-                            thread_folder: Optional[str] = None) -> ReadonlyInputs:
+                            thread_folder: Optional[str] = None, first_order: bool = False) -> ReadonlyInputs:
     """This invocation's inputs: the explicit selection, which replaces folderless lineage copies, else those copies.
 
     ``entries`` are this call's ``input_files``; ``prepared`` a scheduled child's
     schedule-time receipt for its first start; either one, nonempty, is the whole set (no lineage
-    file is enumerated or copied). Without either the result equals the pre-selection behavior
-    exactly. A plan-thread turn (``thread_folder`` given) runs in the folder
+    file is enumerated or copied). Without either, the scheduled attachment selector can still narrow
+    automatic attachment copies. A plan-thread turn (``thread_folder`` given) runs in the folder
     its thread was created on, whose copies that start staged: the engine drops a turn's scope and
     no other field reaches a new folder, so the turn stages nothing, keeps that folder (as the
     engine's thread record names it) as its scope and registration identity, and names its
@@ -804,7 +807,7 @@ def prepare_readonly_inputs(ctx: Any, invocation_id: str, entries: Optional[List
             return ReadonlyInputs(scope, "\n" + note, outside, note, named)
         root = container / invocation_id
         with _staging_root(root, working_folder=True):
-            lineage = [] if rows else _lineage_copies(ctx, root)  # a nonempty selection is the whole set
+            lineage = [] if rows else _lineage_copies(ctx, root, **({"first_order": True} if first_order else {}))
             receipt = [{**row, "carrier": "scope"} for row in copy_selection(rows, root)]
             _write_manifest(root, lineage, receipt)
             if (delivered := _work_delivery(ctx, invocation_id, root, receipt, root)) is not None:
@@ -974,7 +977,42 @@ def _owned_container(base: pathlib.Path) -> pathlib.Path:
     return container
 
 
-def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
+def _late_attachment_paths(ctx, base, data) -> dict:
+    """Name later addressed files in a readable parent/root's store, not that store's attachment directory."""
+    from ouroboros.chat_chain import _FULL_DIGEST
+    from ouroboros.headless import ARTIFACTS_DIR
+    from ouroboros.owner_held_state import ATTACHMENT_SELECTION_UPPER
+    from ouroboros.owner_mailbox import later_addressed_attachments
+    from ouroboros.store import StoreError
+
+    metadata = getattr(ctx, "task_metadata", None) or {}
+    task_id = base.name
+    if (base.parts[-3:-1] != ARTIFACTS_DIR.parts
+            or task_id not in (metadata.get("parent_task_id"), metadata.get("root_task_id"))):
+        return {}
+    lower = metadata.get(ATTACHMENT_SELECTION_UPPER)
+    if type(lower) is not int or lower < 0 or (base / "attachments").is_symlink():
+        return {}
+    paths = {}
+    try:
+        for row in later_addressed_attachments(base.parents[2], task_id, data, lower):
+            relpath = str(row.get("relpath") or "")
+            rel = pathlib.PurePosixPath(relpath)
+            if (row.get("status") != "staged" or row.get("root") != "artifact_store" or rel.as_posix() != relpath
+                    or len(rel.parts) != 2 or rel.parts[0] != "attachments" or rel.name == ".." or "\\" in relpath):
+                continue
+            size, digest = row.get("size"), row.get("sha256")
+            if type(size) is not int or size < 0 or not _FULL_DIGEST.fullmatch(str(digest or "")):
+                continue
+            expected = {"size": size, "sha256": digest}
+            if paths.setdefault(base.joinpath(*rel.parts), expected) != expected:
+                raise InputUnavailable(f"addressed attachment {relpath} has conflicting captured identities")
+    except StoreError as exc:
+        raise InputUnavailable(f"the addressed attachments of {task_id} could not be verified: {exc}") from exc
+    return paths
+
+
+def _lineage_copies(ctx: Any, root: pathlib.Path, *, first_order: bool = False) -> List[Dict[str, Any]]:
     """Verified bytes on a separate inode, with ROOT's new-file mode, not the source's mode or times. A clone is
     atomic; a bounded stream refuses a changing source (``artifacts.copy_artifact_file``). Reserved task-relative
     container paths and files held only inside them (run captures) are never copied in any mode: use ``read_file``
@@ -983,6 +1021,7 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
     compressed record keeps its compression."""
     from ouroboros.artifact_storage import compression_supported, is_compressed
     from ouroboros.artifacts import copy_artifact_file
+    from ouroboros.delegate_documents import task_contract
     from ouroboros.record_compression import in_scope
     from ouroboros.task_source_store import drive_task_address, is_reserved_container_rel_path
     from ouroboros.tool_access import (
@@ -995,6 +1034,10 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
     from ouroboros.tool_access_reads import scheduled_origin
 
     reader = receiving_reader(ctx)
+    contract = task_contract(ctx)
+    limited_attachments = "inherited_attachment_paths" in contract
+    include_later = first_order and limited_attachments and contract.get("input_sources") != "declared"
+    own_task_id = str(getattr(ctx, "task_id", "") or "")
     manifest, data = [], canonical_data_root(ctx)
     preserve_compression = compression_supported()
     mode = stat.S_IMODE(root.stat().st_mode) & 0o666  # ROOT is this start's new folder: what a new file gets here
@@ -1014,10 +1057,13 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
                         raise OSError(f"lineage input container is not a directory: {base}")
                 except FileNotFoundError:
                     continue
+                excluded = limited_attachments and (label == "task_drive" or base.name != own_task_id)
                 if label == "artifact_store":
-                    _moved_slots(reader, base)
+                    _moved_slots(reader, base, skip_attachments=excluded)
                 seen = set()
-                for source in _input_files(base):
+                sources = _input_files(base, drive=label == "task_drive") if excluded else _input_files(base)
+                late = _late_attachment_paths(ctx, base, data) if include_later and excluded and label == "artifact_store" else {}
+                for source in chain(sources, late):
                     relative = source.relative_to(base)
                     seen.add(relative.as_posix())
                     if source.is_symlink() or is_reserved_container_rel_path(  # a task container's own files
@@ -1025,7 +1071,7 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
                         continue
                     binding = build_resolved_resource_binding(reader, root=label, operation="read", path=str(source),
                                                               allow_virtual=False)
-                    if label == "task_drive" and binding.target_path != source:  # e.g. a literal POSIX backslash
+                    if (label == "task_drive" or source in late) and binding.target_path != source:
                         raise InputUnavailable(f"a {label} lineage entry cannot be addressed exactly")
                     try:
                         admit_selected_source(reader, binding)
@@ -1038,21 +1084,22 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
                         raise InputUnavailable(f"{binding.target_path} is not a regular file")
                     local = pathlib.Path("inputs") / label / str(index) / relative
                     clone = not preserve_compression or not in_scope(data, binding.target_path) or is_compressed(info)
+                    expected = {"expected": late[source]} if source in late else {}
                     if guard is None:
                         guard = _input_space(root, _LINEAGE_COPY_ADVICE)
                     measured = copy_artifact_file(binding.target_path, root / local, mode=mode, clone=clone,
-                                                  guard=guard)  # fenced, verified, kept above the floor
+                                                  guard=guard, **expected)  # fenced, verified, kept above the floor
                     manifest.append({"root": label, "source": str(source), "local": local.as_posix(),
                                      "source_sha256": measured["sha256"], "source_size": measured["size"],
                                      "sha256": measured["sha256"], "size": measured["size"]})
                 if label == "artifact_store":
-                    _moved_slots(reader, base, seen)  # a Free begun while the crawl ran moved none it missed
+                    _moved_slots(reader, base, seen, skip_attachments=excluded)  # recheck Free after the crawl
     except InputUnavailable as exc:
         raise InputUnavailable(f"{exc}{_LINEAGE_COPY_ADVICE}") from exc
     return manifest
 
 
-def _moved_slots(reader: Any, base: pathlib.Path, seen: Optional[set] = None) -> None:
+def _moved_slots(reader: Any, base: pathlib.Path, seen: Optional[set] = None, *, skip_attachments: bool = False) -> None:
     """Before ``base``'s crawl (one task's file store), and again after it with the paths it ``seen``: each address
     its release record holds with no settled receipt (a Free still moving or accounted uncertain,
     ``PublicationReleases``) that no entry names now, or that the crawl never met, as ``release`` moves a slot after
@@ -1070,7 +1117,8 @@ def _moved_slots(reader: Any, base: pathlib.Path, seen: Optional[set] = None) ->
         raise InputUnavailable(f"{base}'s release record cannot be read now ({exc})") from exc
     for rel in sorted({*state.pending, *state.uncertain} - set(state.released)):
         parts, path = rel.split("/"), base / rel
-        if (CONTAINER in parts or (os.path.lexists(path) if seen is None else rel in seen)
+        if ((skip_attachments and parts[0] == "attachments")
+                or CONTAINER in parts or (os.path.lexists(path) if seen is None else rel in seen)
                 or any(base.joinpath(*parts[:depth]).is_symlink() for depth in range(1, len(parts)))):
             continue  # what the crawl reads or skips anyway
         try:
@@ -1085,7 +1133,12 @@ def _raise_walk_error(exc):
     raise exc
 
 
-def _input_files(base):
+def _input_files(base, *, drive: Optional[bool] = None):
     for folder, dirs, files in os.walk(base, followlinks=False, onerror=_raise_walk_error):
+        if drive is not None and "attachments" in dirs:
+            relative = pathlib.Path(folder).relative_to(base).parts
+            if (drive is False and not relative) or (
+                    drive is True and len(relative) == 3 and relative[:2] == ("task_results", "artifacts")):
+                dirs.remove("attachments")
         dirs[:] = sorted(name for name in dirs if name != CONTAINER and not pathlib.Path(folder, name).is_symlink())
         yield from (pathlib.Path(folder, name) for name in sorted(files))

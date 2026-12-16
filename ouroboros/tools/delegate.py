@@ -504,7 +504,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             start_prompt, assignment, start_rows = start_assignment(ctx, text, actor, actor_facts, continuation.owner_rows if continuation_token else None)
             instructions = _host_instructions(
                 authority, assignment, payload_skill=payload_skill, coordination_context="" if continuation_token else _coordination_context)
-            inputs, refusal = start_inputs(ctx, authority, invocation_id, input_files, _prepared_inputs, continuation.folder, configured_order=bool(actor.get("compiled_work_order")), scope_paths=scope_paths if directory_strategy != "direct" else None)
+            inputs, refusal = start_inputs(ctx, authority, invocation_id, input_files, _prepared_inputs, continuation.folder, actor=actor, scope_paths=scope_paths if directory_strategy != "direct" else None)
             if refusal:
                 return refusal
             readonly_root, root, instructions = inputs.scope_root, inputs.scope_root or root, instructions + inputs.instruction
@@ -1391,11 +1391,11 @@ def get_tools() -> List[ToolEntry]:
                 "continue_carrier": {"type": "string", "enum": ["auto", "packet"], "description":
                     "With continue_from: auto (default) reuses the session where possible; packet starts a new "
                     "session with retained evidence when the old session has gone astray. Omit for plan threads."},
-                **attachment_parameters("Until a scheduled child's first run starts, omitted attachment_paths keep its parent's selection. A continuation or replacement inherits none: pass them again. Omit both with retry_of."),
+                **attachment_parameters("On the scheduled work order's first start, omitted attachment_paths keep the parent's selection. Reselect for continuations and replacements. Omit both with retry_of."),
                 **input_files_parameter("continue_from retains its own new selection; nothing is inherited. Omit with retry_of: its result returns the original receipt."),
                 **knowledge_notes_parameter(
                     "Checked before sending. This start includes whole current notes, even with declared input. "
-                    "The first start of a scheduled child defaults to its saved selection. Continuations and "
+                    "The scheduled work order's first start defaults to its saved selection. Continuations and "
                     "replacements do not inherit it. [] selects none for this start; older text may remain in the "
                     "session. Omit with retry_of: it uses the recorded request and receipt, with no fresh read."),
                 "retry_of": {"type": "string", "description":

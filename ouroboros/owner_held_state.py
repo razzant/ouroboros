@@ -4,13 +4,14 @@ from __future__ import annotations
 import copy
 import logging
 
-from ouroboros.chat_chain import row_address
+from ouroboros.chat_chain import _FULL_DIGEST, row_address
 from ouroboros.context_budget import HOST_TEXT_SHA_KEY, OWNER_INPUT_STAMP_KEY, REPLY_SOURCE_SHA_KEY
 
 log = logging.getLogger(__name__)
 _MAPS = ("held_owner_messages", "open_relays")
 DIRECT = "_owner_direct_delivery"  # this work's own accepted chat input; never follows the quote to another work
 REPLY_RECEIPT = "schedule_reply_receipt"  # kept on host succession; stripped with carried when relaying the row
+ATTACHMENT_SELECTION_UPPER = "attachment_selection_chat_upper"  # exclusive canonical chat coordinate
 
 
 def uncarried(row) -> dict:
@@ -357,6 +358,44 @@ def keep_restored_reply_state(ctx, held: dict) -> bool:
     ctx._held_state_dirty = getattr(ctx, "_held_state_dirty", False) or getattr(ctx, "_held_state_persisted", None) != (
         held, ctx._open_relays)
     return True
+
+
+def schedule_attachment_owner_words(ctx, *, session: bool) -> dict:
+    """Fix the opening/later file boundary before reading owner words or copying files.
+
+    A session still freezes room words for its work order; an API child reads its room at start.
+    Neither read decides which file-bearing rows arrived later.
+    """
+    from ouroboros.held_note_sources import chat_upper
+    from ouroboros.owner_words import governing_words_for_schedule
+    from ouroboros.tool_access import canonical_data_root
+
+    upper = chat_upper(canonical_data_root(ctx))
+    return {**governing_words_for_schedule(ctx, session=session), ATTACHMENT_SELECTION_UPPER: upper}
+
+
+def attachment_after_cut(upper, seq) -> bool:
+    """Compare the first physical occurrence with the exclusive scheduling boundary."""
+    return type(upper) is int and type(seq) is int and 0 <= upper <= seq
+
+
+def attachment_source_after_cut(root, address, upper, *, digest: str) -> bool:
+    """Seek the exact first occurrence by its indexed address; missing evidence never makes it later."""
+    from ouroboros.chat_chain import parse_address, resolve_row
+    from ouroboros.store import StoreError
+
+    if type(upper) is not int or upper < 0 or not isinstance(digest, str) or not _FULL_DIGEST.fullmatch(digest):
+        return False
+    try:
+        if isinstance(address, str):
+            address = parse_address(address)
+        if not isinstance(address, dict) or not isinstance(prefix := address.get("row_sha256"), str) or not digest.startswith(prefix):
+            return False
+        # A hint may name a replay, not the earliest occurrence of the same row.
+        _, found = resolve_row(root, {**address, "row_sha256": digest, "hint": {}})
+    except (OSError, StoreError, ValueError):
+        return False
+    return attachment_after_cut(upper, found.get("seq"))
 
 
 def capture_held_rows(ctx) -> dict:
