@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import io
 import os
 import pathlib
 import subprocess
@@ -718,3 +719,104 @@ def test_work_timeout_only_proves_checkout_writer_gone_when_both_exits_are_measu
         assert not getattr(caught.value, "tree_ended", False)
         assert (caught.value.result.backend_settled, caught.value.result.cli_settled) == (backend, cli)
         assert caught.value.result.stdout == b"partial"
+
+
+def _work_read_spool(monkeypatch, cat, *, read_error=None, close_error=None):
+    @contextlib.contextmanager
+    def linked(spelling):
+        raise OSError(errno.ELOOP, "a link", spelling)
+        yield  # pragma: no cover
+
+    class Spool(io.BytesIO):
+        closes = 0
+
+        def read(self, size=-1):
+            if read_error is not None and self.tell():
+                raise read_error
+            return super().read(size)
+
+        def close(self):
+            self.closes += 1
+            super().close()
+            if close_error is not None:
+                raise close_error
+
+        def __exit__(self, *exc):
+            self.close()  # the old `with` must reproduce the close failure, not a missing protocol method
+
+    for name, value in (("work_spelling", str), ("container_path", str), ("_confined_parent", linked),
+                        ("run_in_work", cat)):
+        monkeypatch.setattr(work_domain, name, value)
+    spool = Spool()
+    monkeypatch.setattr(work_domain.tempfile, "TemporaryFile", lambda: spool)
+    return spool
+
+
+@pytest.mark.parametrize("ended", ["settled", "backend", "cli"])
+@pytest.mark.parametrize("stop", ["complete", "sink_full", "read_failed", "spool_read", "spool_close", "read_and_close"])
+def test_a_work_domain_read_names_its_unconfirmed_end_whatever_stopped_its_pour(monkeypatch, ended, stop):
+    """A settled end keeps the first error; an unconfirmed end keeps both the result and the first error."""
+    import hashlib
+
+    payload = b"x" * ((1 << 20) + 4)  # one MiB poured, then four bytes
+    result = subprocess.CompletedProcess(["cat", "--", "/work/x"], 1 if stop == "read_failed" else 0, None, b"")
+    result.backend_settled, result.cli_settled = ended != "backend", ended != "cli"
+    sink_error = OSError(errno.ENOSPC, "the copy has no room left") if stop == "sink_full" else None
+    read_error = OSError(errno.EIO, "the service spool cannot be read") if stop in ("spool_read", "read_and_close") else None
+    close_error = OSError(errno.ENOSPC, "service spool close failed") if stop in ("spool_close", "read_and_close") else None
+
+    def cat(argv, *, stdout, **_kwargs):
+        assert argv == result.args
+        stdout.write(payload)
+        return result
+
+    class Sink(io.BytesIO):
+        def write(self, chunk):
+            if sink_error is not None and self.tell():
+                raise sink_error
+            return super().write(chunk)
+
+    spool = _work_read_spool(monkeypatch, cat, read_error=read_error, close_error=close_error)
+    sink = Sink()
+    if stop == "complete" and ended == "settled":
+        assert work_domain.measure("/work/x", sink) == {"size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+    else:
+        with pytest.raises(OSError if ended == "settled" else work_domain.WorkDomainUnsettled) as caught:
+            work_domain.measure("/work/x", sink)
+        failure = caught.value
+        if ended != "settled":
+            assert failure.result is result
+            if stop != "complete":
+                stopped = failure.__context__
+                assert f"stopped by {type(stopped).__name__}: {stopped}" in str(failure)
+                failure = stopped
+        if stop == "read_failed":
+            assert type(failure) is OSError and failure.__cause__.errno == errno.ELOOP
+        elif stop != "complete":
+            assert failure is (sink_error or read_error or close_error)
+    expected = (b"" if stop == "read_failed" else payload[:1 << 20] if sink_error or read_error else payload)
+    assert sink.getvalue() == expected and spool.closed and spool.closes == 1
+
+
+@pytest.mark.parametrize("close_error", [False, True], ids=["clean-close", "failed-close"])
+@pytest.mark.parametrize("stopped", ["unsettled", "refused", "stop", "halt"])
+def test_a_work_domain_read_keeps_its_own_stop_when_its_spool_will_not_close(monkeypatch, stopped, close_error):
+    """If the runner never returned, its original exception reaches the caller even if closing also fails."""
+    from ouroboros.tools.shell_process import CommandStopped
+
+    raised = {
+        "unsettled": work_domain.WorkDomainUnsettled("unconfirmed start", subprocess.CompletedProcess([], None)),
+        "refused": work_domain.WorkDomainRefused("no managed execution domain"),
+        "stop": CommandStopped(["cat"], "", "", exit_observed=False),
+        "halt": KeyboardInterrupt("interrupted"),
+    }[stopped]
+
+    def cat(_argv, **_kwargs):
+        raise raised
+
+    spool = _work_read_spool(monkeypatch, cat, close_error=OSError(errno.EIO, "close failed") if close_error else None)
+    sink = io.BytesIO()
+    with pytest.raises(type(raised)) as caught:
+        work_domain.measure("/work/x", sink)
+    assert caught.value is raised and sink.getvalue() == b""
+    assert spool.closed and spool.closes == 1

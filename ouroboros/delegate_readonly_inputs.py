@@ -509,15 +509,18 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
     A retained row is verified against its recorded identity; ``root=None`` verifies it in
     place (no second copy). An occupied address keeps its bytes only when they are these exact
     bytes; anything else refuses, never overwritten. A scheduled receiver must also admit the actual
-    address before it is published. Any failure refuses the whole selection."""
-    from ouroboros import task_source_store as tss, work_domain
-    from ouroboros.artifact_storage import sparse_file_sink, temporary_sibling, unlink_owned_temp
+    address before it is published. Any failure refuses the whole selection; a lack of room at ``root``
+    (``_input_space``) leads its refusal's detail."""
+    from ouroboros import task_source_store as tss
+    from ouroboros import work_domain
+    from ouroboros.artifact_storage import CopySpaceError, sparse_file_sink, temporary_sibling, unlink_owned_temp
     from ouroboros.artifacts import ArtifactIdentityError, copy_artifact_file, stream_artifact_file
 
     def identity(row: Dict[str, Any]) -> Dict[str, Any]:
         """What a row selected: a range product's immutable range included, whether copied or not."""
         return {key: row[key] for key in ("root", "path", "source", "git_range", "read_as", "read_path") if key in row}
 
+    guard = None if root is None or not rows else _input_space(root)  # verification in place copies nothing
     receipt: List[Dict[str, Any]] = []
     for index, row in enumerate(rows):
         base = identity(row)
@@ -533,33 +536,36 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
             else:
                 staging = temporary_sibling(root / SELECTED_DIR / name)
                 origin = row.get("local") or row.get("_origin") or row["source"]
-                if row.get("_contained"):  # a capture only its task's container holds: its verified rows, staged
-                    staging.parent.mkdir(parents=True, exist_ok=True)
-                    with staging.open("xb") as sink:
+                contained = row.get("_contained")
+                if contained or work_domain.is_work(origin):
+                    with guard.destination():
+                        staging.parent.mkdir(parents=True, exist_ok=True)
+                    guard.check()
+                    with guard.open_new(staging) as sink:
                         owned = os.fstat(sink.fileno())
-                        with sparse_file_sink(sink) as output:
-                            for chunk in tss.iter_source_chunks(*row["_contained"][0]):
-                                output.write(chunk)
-                    measured = stream_artifact_file(staging, expected=expected)
-                elif work_domain.is_work(origin):
-                    # a work file's bytes: the streamed confined intake, never a service open
-                    staging.parent.mkdir(parents=True, exist_ok=True)
-                    with staging.open("xb") as sink:
-                        owned = os.fstat(sink.fileno())
-                        with sparse_file_sink(sink) as output:
-                            measured = work_domain.measure(origin, output)
-                    if any((expected or {}).get(key) not in (None, "") and expected[key] != measured[key]
-                           for key in ("sha256", "size")):
+                        with sparse_file_sink(sink, guard) as output:
+                            if contained:
+                                for chunk in tss.iter_source_chunks(*contained[0]):
+                                    output.write(chunk)
+                            else:
+                                # A work-domain read may fill a spool on this volume before the first data write.
+                                guard.remaining = 0
+                                measured = work_domain.measure(origin, output)
+                    if contained:
+                        measured = stream_artifact_file(staging, expected=expected)
+                    elif any((expected or {}).get(key) not in (None, "") and expected[key] != measured[key]
+                             for key in ("sha256", "size")):
                         raise ArtifactIdentityError(f"selected input changed: {origin}", source_path=None, source_stamp=())
                 else:
                     # Keep the source's mode without copying flags that can block rename or cleanup.
                     mode = stat.S_IMODE(pathlib.Path(origin).stat().st_mode)
-                    measured = copy_artifact_file(origin, staging, expected=expected, mode=mode)
+                    measured = copy_artifact_file(origin, staging, expected=expected, mode=mode, guard=guard)
                     owned = staging.lstat()
                 local = root / SELECTED_DIR / measured["sha256"][:ADDRESS_HEX] / name  # hash-stable, never positional
                 if receiving is not None:
                     _admit_copy_address(receiving, local)
-                local.parent.mkdir(parents=True, exist_ok=True)
+                with guard.destination():
+                    local.parent.mkdir(parents=True, exist_ok=True)
                 if local.exists() or local.is_symlink():  # a repeated selection's same bytes stay; others refuse
                     try:
                         if local.is_symlink():
@@ -568,7 +574,9 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
                     except OSError:
                         raise OSError(f"{local} already holds other bytes; nothing was overwritten") from None
                 else:
-                    staging.replace(local)
+                    guard.check()
+                    with guard.destination():
+                        staging.replace(local)
                     owned = None
         except BaseException as exc:
             failed = True
@@ -582,6 +590,8 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
             earlier = [{**identity(prepared), "size": prepared["size"], "sha256": prepared["sha256"],
                         "status": "not_delivered"} for prepared in receipt]
             raise InputSelectionError("input_files_unavailable", (
+                f"Selected input staging stopped: {exc}. No selected input was delivered. "
+                "A fresh attempt copies the selection again." if isinstance(exc, CopySpaceError) else
                 "A selected input could not be prepared unchanged. No selected input was delivered."),
                 [*earlier, {**base, "status": status, "detail": str(exc)}, *(
                     {**identity(later), "status": "not_attempted"} for later in rows[index + 1:])]) from exc
@@ -591,6 +601,20 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
         receipt.append({**base, "status": "prepared", "local": str(local),
                         "retained": str(row.get("retained") or local), **measured})
     return receipt
+
+
+_LINEAGE_COPY_ADVICE = (". This start copies every lineage file it may read; a nonempty input_files "
+                        "selection replaces that automatic copy with the files it names")
+
+
+def _input_space(root: pathlib.Path, advice: str = "") -> Any:
+    """The installation's free-space floor under this start's input copies into ``root``
+    (``runtime_limits.helper_input_reserve_bytes``); a refusal names its setting, then ``advice``."""
+    from ouroboros.artifact_storage import FreeSpaceFloor
+    from ouroboros.runtime_limits import HELPER_INPUT_RESERVE_KEY, helper_input_reserve_bytes
+
+    floor = helper_input_reserve_bytes()
+    return FreeSpaceFloor(root, floor, (f" ({HELPER_INPUT_RESERVE_KEY})" if floor else "") + advice)
 
 
 def _contained_capture(ctx: Any, binding: Any, target: Any) -> Optional[tuple]:
@@ -974,6 +998,7 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
     manifest, data = [], canonical_data_root(ctx)
     preserve_compression = compression_supported()
     mode = stat.S_IMODE(root.stat().st_mode) & 0o666  # ROOT is this start's new folder: what a new file gets here
+    guard = None
     try:
         try:  # read once for this crawl (``lineage_read_roots`` asks it again): an unread receipt is no absent origin
             scheduled_origin(ctx, strict=True)
@@ -1013,16 +1038,17 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
                         raise InputUnavailable(f"{binding.target_path} is not a regular file")
                     local = pathlib.Path("inputs") / label / str(index) / relative
                     clone = not preserve_compression or not in_scope(data, binding.target_path) or is_compressed(info)
-                    measured = copy_artifact_file(binding.target_path, root / local, mode=mode,
-                                                  clone=clone)  # fenced, verified
+                    if guard is None:
+                        guard = _input_space(root, _LINEAGE_COPY_ADVICE)
+                    measured = copy_artifact_file(binding.target_path, root / local, mode=mode, clone=clone,
+                                                  guard=guard)  # fenced, verified, kept above the floor
                     manifest.append({"root": label, "source": str(source), "local": local.as_posix(),
                                      "source_sha256": measured["sha256"], "source_size": measured["size"],
                                      "sha256": measured["sha256"], "size": measured["size"]})
                 if label == "artifact_store":
                     _moved_slots(reader, base, seen)  # a Free begun while the crawl ran moved none it missed
     except InputUnavailable as exc:
-        raise InputUnavailable(f"{exc}. This start copies every lineage file it may read; a nonempty input_files "
-                               "selection replaces that automatic copy with the files it names") from exc
+        raise InputUnavailable(f"{exc}{_LINEAGE_COPY_ADVICE}") from exc
     return manifest
 
 
