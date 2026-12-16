@@ -119,13 +119,13 @@ def private_answer_row(root, ref) -> dict:
 
 def _private_start_source_fields(row: dict, root=None) -> dict:
     """The private answer's event projection, shared by its producer and admission reader."""
+    from ouroboros.chat_uploads import upload_specs
     from ouroboros.dialogue_provenance import PRESENCE_BINDING_RELATION_KEY, private_contact
     from ouroboros.owner_relay import (
         origin_snapshot,
         owner_row_address,
         owner_row_source,
         source_placeholder_text,
-        upload_specs,
     )
 
     ref, words = owner_row_source(row)
