@@ -70,15 +70,15 @@ _SCHEDULE_PRECALL = (
     "no commits, tool self-grants or identity/scratchpad",
     "Cyber: bounded review/skill/runtime",
     "Same-round starts overlap",
-    "either input may pay a full cold prefix write",
+    "Either input risks a full cold prefix write",
     "Native: message any task in-tree",
-    "name interim reports, recipients and when to stop",
+    "set interim reports, recipients, when to stop",
     "Omit input_sources: shared room or inherited declared (blind only)",
     "Shared: inherited_attachment_paths=[] skips opening copies",
     "sessions/Continue may carry whole eligible linked rows",
     "First session start: persistent=owner's verbatim opt-in",
     "Owner picks computer",
-    "delegate_start(subagent_id=id,continue_from=run,prompt='') may repeat work",
+    "delegate_start(subagent_id=id,continue_from=run,prompt='') may redo work",
     "read the handoff",
 )
 
