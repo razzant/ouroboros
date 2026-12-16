@@ -107,6 +107,15 @@ def test_selection_matches_the_addressed_union(connection, records, stream, newe
             assert [r.end for r in actual] == [r.seq + 73 for r in expected]
 
 
+@pytest.mark.parametrize(("newest_first", "expected"), [(True, [522, 421]), (False, [118, 219])])
+def test_exact_origin_positions_share_the_winning_candidate_budget(connection, newest_first, expected):
+    measured = CountedConnection(connection)
+    rows = probe(measured, [("chat_id", 1)], seqs=(17, 118, 219, 421, 522, 522, 523, 724),
+                 lower=118, before=724, limit=3, max_bytes=74, newest_first=newest_first)
+    assert [row.seq for row in rows] == expected
+    assert measured.body_rows == 2, "the exact rows join before the byte cut and the crossing row is whole"
+
+
 @pytest.mark.parametrize("limit", [-1, 0, 2])
 def test_invalid_columns_are_rejected_even_when_no_rows_are_requested(connection, limit):
     for column in ("body", "seq", "task_id OR 1=1", "chat_id; DROP TABLE dialogue"):

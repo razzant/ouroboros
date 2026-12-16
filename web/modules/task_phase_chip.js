@@ -20,8 +20,12 @@ export function liveCardCountBits(notes, children) {
 
 // The count beside Details says those bits for the card's own notes and its direct child cards (a nested card
 // counts its own), written only on change.
+export const isSubagentCard = card => card.classList?.contains('chat-live-card') && card.classList.contains('subagent');
 function directSubagentCount(record) {
-    return record?.subagentsEl?.querySelectorAll(':scope > .chat-live-card.subagent').length || 0;
+    let count = 0;
+    // A progress frame can arrive per saved line: the card's subtree grows, its immediate team need not.
+    for (const card of record?.subagentsEl?.children || []) if (isSubagentCard(card)) count++;
+    return count;
 }
 
 export function updateLiveCardCount(record) {

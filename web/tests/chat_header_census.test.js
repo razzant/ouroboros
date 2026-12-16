@@ -26,7 +26,8 @@ const markOf = (chip) => {
     return mark && !mark.hidden ? `${mark.dataset.shape}/${mark.dataset.hue}` : 'none';
 };
 
-function makeInstance({ details = {}, calls = [], state = { census: null }, chatId = 1, asPanel = false, hook = null } = {}) {
+function makeInstance({ details = {}, calls = [], state = { census: null }, chatId = 1, asPanel = false, hook = null,
+    latest = () => null, readState = true } = {}) {
     const env = installDom(async (url) => {
         calls.push(String(url));
         // A test's own answer for one address (held, refused), else the fixture's.
@@ -66,8 +67,10 @@ function makeInstance({ details = {}, calls = [], state = { census: null }, chat
         state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 },
         updateUnreadBadge() {},
         stateSnapshots: {
-            begin: () => ({ generation: ++generation, requestedAt: Date.now() }), gate() { return Promise.resolve(this.begin()); },
+            begin: () => ({ generation: ++generation, requestedAt: Date.now() }),
+            gate() { return Promise.resolve(readState ? this.begin() : null); },
             isCurrent: () => true,
+            latest,
             // The page-wide sequencer fans a fetched census into the instance.
             apply: (request, data) => { inst?.hydrateStateSnapshot(data, request.requestedAt); },
         },
@@ -116,6 +119,92 @@ function makeInstance({ details = {}, calls = [], state = { census: null }, chat
         }), serverRoom, complete);
     }
 }
+
+function replayWait(revision, state = 'resolved', waitId = 'earlier') {
+    return { chat_id: 7, task_id: 'replay-model-access', role: 'main', system_type: 'task_model_wait',
+        wait_id: waitId, revision, task_attempt: 1, state, reason: 'quota', model: 'test', auto_continue: true,
+        ts: new Date(Date.UTC(2026, 9, 11, 0, 0, revision)).toISOString(), history_id: `wait:${waitId}:${revision}` };
+}
+
+const waitPage = (messages, cursor = 'page:recent', next = null) => ({
+    messages, page_cursor: cursor, has_more: next !== null, next_cursor: next, window: { complete: true },
+});
+
+for (const mode of ['shown', 'pending', 'hidden']) {
+    test(`history in a ${mode} room paints the final status and visits remote sessions a bounded number of times`, async t => {
+        let scans = 0;
+        const snapshot = { get computers() { scans++; return null; } };
+        const rows = [replayWait(1, 'waiting'),
+            ...Array.from({ length: 48 }, (_, index) => replayWait(index + 2)),
+            replayWait(50, 'waiting', 'current')];
+        const pages = new Map([['recent', waitPage(rows)]]);
+        const fx = makeInstance({ chatId: 7, asPanel: true, state: { pages }, latest: () => snapshot, readState: false,
+            hook(url) { if (mode === 'hidden' && url.startsWith('/api/chat/history')) document.hidden = true; } });
+        t.after(() => { fx.instance.destroy(); restoreDom(fx.prior); });
+        fx.census([], true, Infinity, room('idle'));
+        if (mode !== 'shown') fx.instance.closeTransient(false);
+        const feed = document.byId.get('chat-messages');
+        const statusWrites = fx.watchStatus();
+        scans = 0;
+        await fx.instance.refreshHistory({ revision: 1 });
+        assert.deepEqual(statusWrites, ['Online'], 'the nested newest-page draw and the newest read share the status paint');
+        // The surrounding load and read-receipt writes can still refresh the work list.
+        assert.ok(scans > 0 && scans < 12, `remote sessions were scanned ${scans} times for ${rows.length} rows`);
+        const card = fx.card('replay-model-access');
+        const waits = card.querySelector('.model-waits');
+        assert.equal(waits.querySelector('[data-wait-id="earlier"]'), null);
+        const editor = waits.querySelector('[data-wait-id="current"]');
+        assert.ok(editor?.isConnected, 'the final wait has a mounted editor');
+        assert.equal(card.dataset.modelWaiting, '1');
+        if (mode === 'hidden') {
+            assert.equal(feed.scrollTop, 0, 'hidden replay does not move the feed');
+            document.hidden = false;
+        }
+        statusWrites.length = 0;
+        fx.handlers.get('log')({ chat_id: 7, data: { ...replayWait(51, 'resolved', 'current'), type: 'task_model_wait' } });
+        assert.equal(editor.isConnected, false);
+        assert.equal(card.dataset.modelWaiting, '0');
+        assert.ok(statusWrites.length > 0, 'a live resolution paints immediately after replay');
+    });
+}
+
+test('a failed history draw reports the original error and leaves live status and retry available', async t => {
+    const fault = new Error('Interrupted history draw');
+    const pages = new Map([['recent', waitPage([replayWait(1, 'waiting'), {
+        role: 'assistant', text: 'Row whose paint fails', history_id: 'chat:broken', ts: '2026-10-11T00:01:00Z',
+    }])]]);
+    const fx = makeInstance({ chatId: 7, asPanel: true, state: { pages }, readState: false });
+    t.after(() => { fx.instance.destroy(); restoreDom(fx.prior); });
+    let attempts = 0;
+    const html = Object.getOwnPropertyDescriptor(ElementStub.prototype, 'innerHTML');
+    t.mock.setter(ElementStub.prototype, 'innerHTML', function (value) {
+        if (String(value).includes('Row whose paint fails')) { attempts++; throw fault; }
+        html.set.call(this, value);
+    });
+    const errors = t.mock.method(console, 'error', () => {});
+    const statusWrites = fx.watchStatus();
+    assert.equal((await fx.instance.refreshHistory({ revision: 1 })).painted, false);
+    assert.equal(attempts, 1, 'a failed draw of an admitted page is not drawn again by the fallback');
+    assert.ok(errors.mock.calls.some(({ arguments: args }) => args.includes(fault)));
+    assert.equal(fx.card('replay-model-access').dataset.modelWaiting, '1');
+    assert.ok(statusWrites.length > 0, 'settle the retained card change even when a later row fails');
+    statusWrites.length = 0;
+    fx.handlers.get('log')({ chat_id: 7, data: { ...replayWait(2), type: 'task_model_wait' } });
+    assert.ok(statusWrites.length > 0, 'failure releases the status deferral before the next live frame');
+    pages.set('recent', waitPage([replayWait(1, 'waiting'), replayWait(2), replayWait(3, 'waiting', 'retry')], 'page:retry', 'before:retry'));
+    pages.set('before:retry', waitPage([{ role: 'user', text: 'Older words', history_id: 'chat:older' }], 'page:older'));
+    const older = document.byId.get('chat-messages').querySelector('.chat-load-older-btn');
+    assert.equal(older.textContent, 'Retry loading messages');
+    const press = async () => { for (const handler of older.listeners.get('click')) await handler({ target: older }); };
+    statusWrites.length = 0;
+    await press();
+    assert.equal(fx.instance.hasPaintedHistory(), true);
+    assert.equal(statusWrites.length, 1);
+    assert.ok(fx.card('replay-model-access').querySelector('[data-wait-id="retry"]')?.isConnected);
+    await press();
+    assert.ok(fx.calls.some(url => url.includes('cursor=before%3Aretry')), 'Retry registered its real continuation');
+    assert.ok(document.byId.get('chat-messages').querySelector('[data-history-id="chat:older"]'));
+});
 
 for (const chatId of [1, 7]) {
     test(`plain direct work stays neutral and explicit legacy thinking survives (chat ${chatId})`, () => {

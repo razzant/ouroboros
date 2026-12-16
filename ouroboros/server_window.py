@@ -267,11 +267,14 @@ def read_root_window(base_url: str, model: str, headers: Optional[Dict[str, str]
 def local_health_window(model: str) -> int:
     """One live owned instance's window and process binding, never training metadata."""
     try:
+        from ouroboros.density_identity import owned_scope
         from ouroboros.local_model import get_manager
         evidence = get_manager().serving_context_evidence() or {}
         if evidence.get("confirmed") is True:
-            return MetadataWindow(max(0, int(evidence.get("context_window") or 0)), SOURCE_LOCAL_HEALTH,
-                                  str(evidence.get("process_id") or ""))
+            window = MetadataWindow(max(0, int(evidence.get("context_window") or 0)), SOURCE_LOCAL_HEALTH,
+                                    str(evidence.get("process_id") or ""))
+            window.density_scope = owned_scope(evidence)
+            return window
     except Exception:
         pass
     return 0
@@ -533,6 +536,8 @@ def ollama_window_request(provider, model, base_url, *, api_key, headers, target
         target = _ollama_window_target(provider, model, base_url, api_key=api_key, headers=headers)
     if not (target.get("api_key") or target.get("keyless")):
         return None
+    if not allow_fetch and "ollama_density_record" in target:
+        target = dict(target)  # cached sizing must not replace the prepared send's own selection
     identity = _identity(target)
     if target.get("bound_load_window") is not None:
         # Intent captured at task start, usable only if this route later proves native.

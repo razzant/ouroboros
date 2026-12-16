@@ -349,6 +349,70 @@ def test_a_standard_amount_and_the_meta_amount_settle_together(data_root, monkey
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["ordinary", "stream"])
+@pytest.mark.parametrize("disputed", [False, True], ids=["paid", "disputed"])
+def test_aimlapi_ledger_and_density_share_the_same_reply(data_root, monkeypatch, stream, disputed):
+    from ouroboros import capability_evidence as ce, usage_accounting as ua
+    from ouroboros.density_identity import target_scope
+    from tests._usage_store_testing import ledger_rows
+
+    meta = {"usd_spent": 0.0000935}
+    amounts = {"cost": 0.001, "total_cost": 0.005} if disputed else {}
+
+    def respond(_request):
+        head, body = _stream_frames(meta) if stream else (None, _ordinary_body(meta))
+        body["usage"].update(prompt_tokens=50_000, completion_tokens=5, total_tokens=50_005)
+        body["usage"].update(amounts)
+        if stream:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  content=_sse(head, body, "[DONE]").encode())
+        return httpx.Response(200, json=body)
+
+    seen = _recording_client(monkeypatch, respond)
+    target = resolve_target(_SONNET, {"AIMLAPI_API_KEY": _KEY})
+    revision = target["dispatch_account"] = "api:aimlapi@default#fixture"
+    tokenizer = target_scope(target)
+    assert tokenizer
+    cold = (ce.COLD_START_TOKEN_DENSITY, "cold_conservative")
+    assert ce.resolve_review_token_density(data_root, _SONNET, tokenizer=tokenizer) == cold
+    monkeypatch.setattr(ua, "_reservation_cost", lambda _: 1.0)
+    client = LLMClient()
+    sdk = client._new_remote_client(target)
+    kwargs = {
+        "model": target["resolved_model"],
+        "messages": [{"role": "user", "content": "word " * 32_000}],
+        "stream": stream,
+        "max_tokens": 16,
+    }
+    if stream:
+        kwargs["stream_options"] = {"include_usage": True}
+    received = client._create_chat_completion_with_retries(sdk.chat.completions.create, kwargs, target)
+    capture = ua.last_physical_attempt_capture()
+    row, = ledger_rows(data_root)
+    msg, usage = client._normalize_remote_response(
+        llm_routing._reply_dict(received, target), target, skip_cost_fetch=True, wire_completion=received,
+    )
+    assert len(seen) == 1 and msg["content"] == "ready"
+    assert capture.attempt_id == row["attempt_id"] and capture.connection_revision == revision
+    assert capture.prompt_tokens_bounded_estimate > 0
+    assert usage["provider"] == row["provider"] == "aimlapi"
+    assert usage["response_provider"] == row["response_provider"] == "opentree"
+    density = ce.resolve_review_token_density(data_root, _SONNET, tokenizer=tokenizer)
+    store = ce._read(data_root).get("token_density", {})
+    if disputed:
+        assert capture.state == row["state"] == "unresolved"
+        assert usage["cost"] is row.get("cost_usd") is None
+        assert not row.get("cost_final") and row["cost_invalid"]
+        assert capture.density_scope is None and store == {} and density == cold
+    else:
+        assert capture.state == row["state"] == "settled"
+        assert usage["cost"] == row["cost_usd"] == 0.0000935
+        assert row["cost_final"] and capture.density_scope == tokenizer
+        witness, = store[tokenizer]["pairs"]
+        assert witness["prompt_tokens"] == row["prompt_tokens"] == 50_000
+        assert density[1] == "measured"
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["ordinary", "stream"])
 @pytest.mark.parametrize("meta_usage", [{"usd_spent": 0}, {"credits_used": 187}], ids=["below-byok-fee", "fee-only"])
 def test_a_partial_wallet_bill_keeps_the_attempt_open(data_root, monkeypatch, stream, meta_usage):
     """A useful answer can arrive before a bill that covers even the gateway fee."""

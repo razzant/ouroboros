@@ -17,6 +17,69 @@ from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 log = logging.getLogger(__name__)
 
 
+def _status_root(ctx: ToolContext) -> pathlib.Path:
+    metadata = getattr(ctx, "task_metadata", {}) if isinstance(getattr(ctx, "task_metadata", {}), dict) else {}
+    return pathlib.Path(str(metadata.get("budget_drive_root") or getattr(ctx, "budget_drive_root", "") or ctx.drive_root))
+
+
+def ended_work_facts(ctx: ToolContext, task_id: str, data: dict | None = None) -> str:
+    """What is recorded about an ended work a letter cannot reach, as one sentence: its name, its room (by the room
+    rule now, else its recorded chat; none for the hidden chat), and each recorded continuation in turn (a Continue, a
+    Presence retry, a retry under another id) by the id its own record lives under, with that record's status, or that
+    it has no record yet; else that no continuation is recorded. ``data`` is its effective record when already read; a
+    work counts as ended when that record has a final status or is its retry's. Empty for a work not ended or unread,
+    when any read fails, and for a focus with no cross-focus catalogue (a place's; a helper's outside its own tree):
+    the refusal stands without it."""
+    try:
+        return _ended_work_facts(ctx, task_id, data)
+    except Exception:
+        log.debug("ended work facts unread for %s", task_id, exc_info=True)
+        return ""
+
+
+def _ended_work_facts(ctx: ToolContext, task_id: str, data: dict | None) -> str:
+    from ouroboros.dialogue_store import OWNER_ROOMS
+    from ouroboros.owner_continue import WORK_CHAIN_MAX_HOPS, continued_by_binding
+    from ouroboros.projects_registry import project_chat_for_task_tree, project_thread_name, task_presentation_name
+    from ouroboros.task_status import FINAL_STATUSES, load_effective_task_result
+    from ouroboros.task_results import resolve_ctx_lineage
+    from ouroboros.tool_access_roots import scoped_read_actor
+
+    def read(tid: str) -> dict:
+        return load_effective_task_result(root, tid, materialize_artifacts=False)
+
+    root, actor = _status_root(ctx), scoped_read_actor(ctx)
+    if actor in {"place", "unverified_place"}:
+        return ""
+    data = read(task_id) if data is None else data
+    attempt = str(data.get("task_id") or task_id)  # the effective record is its retry's (``effective_task_result``)
+    if not data or attempt == task_id and str(data.get("status") or "") not in FINAL_STATUSES:
+        return ""
+    if actor == "child" and resolve_ctx_lineage(ctx).get("root_task_id") != (data.get("root_task_id") or task_id):
+        return ""
+    project_chat = project_chat_for_task_tree(root, task_id, data.get("parent_task_id", ""),
+                                              data.get("root_task_id", ""), strict=True)
+    project, chat = project_thread_name(root, project_chat) if project_chat else None, data.get("chat_id")
+    room = (f'in Project "{project}"' if project else "in Main"
+            if type(chat) is int and OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1] else f"in chat {chat}" if chat else "")
+    name = task_presentation_name(data, fallback="")
+    where = " ".join(part for part in (f'"{name}"' if name else "", room) if part)
+    facts = [f"retried as task {attempt} ({data.get('status') or 'unknown'})"] if attempt != task_id else []
+    current, seen = data, {task_id, attempt}
+    while current and len(seen) <= WORK_CHAIN_MAX_HOPS:
+        successor = continued_by_binding(current).get("successor_task_id")
+        successor, kind = (successor, "Continue") if successor else (str(current.get("presence_retry_next") or ""), "retry")
+        if not successor or successor in seen:
+            break
+        current = read(successor)
+        living = str(current.get("task_id") or successor)  # a successor retried under another id lives there
+        seen |= {successor, living}
+        facts.append(f"{kind}: task {successor}" + (f", retried as task {living}" if living != successor else "") + (
+            f" ({current.get('status') or 'unknown'})" if current else " (no record of it yet)"))
+    return " Recorded about it: " + "; ".join([*([where] if where else []), *(facts or [
+        "no continuation is recorded (no Continue or retry)"])]) + "."
+
+
 def _forward_to_worker(
     ctx: ToolContext, task_id: str, message: str, relayed_from_task_id: str = "", reply_to: dict | None = None,
 ) -> str:
@@ -46,7 +109,7 @@ def _forward_to_worker(
             f"limit is {TASK_MESSAGE_MAX_CHARS} chars. Nothing was written — shorten the "
             "message (it is never truncated or spilled to an artifact).")))
     metadata = getattr(ctx, "task_metadata", {}) if isinstance(getattr(ctx, "task_metadata", {}), dict) else {}
-    status_drive_root = pathlib.Path(str(metadata.get("budget_drive_root") or getattr(ctx, "budget_drive_root", "") or ctx.drive_root))
+    status_drive_root = _status_root(ctx)
     data = load_effective_task_result(status_drive_root, tid)
     status = str(data.get("status") or "").lower()
     if not data:
@@ -60,7 +123,8 @@ def _forward_to_worker(
         read = (f" get_task_result(task_id={tid!r}) reads its result."
                 if repair_call_available(ctx, "get_task_result") and not promotion_intent_notice(tid, data) else "")
         return _publish_tool_result(ctx, ToolResult(status="blocked", code="LEGACY_BLOCKED", text=(
-            f"⚠️ TASK_NOT_ACTIVE: task {tid} is already {status}; the message was not delivered.{read}")))
+            f"⚠️ TASK_NOT_ACTIVE: task {tid} is already {status}; the message was not delivered."
+            f"{ended_work_facts(ctx, tid, data)}{read}")))
     # A requested child's mailbox exists in its recorded drive from the request on: its words are
     # read when it starts, or stay in its result as unread mail, the same receipt a queued one gives.
     if status not in (STATUS_RUNNING, STATUS_SCHEDULED, STATUS_REQUESTED):
@@ -96,10 +160,10 @@ def _forward_to_worker(
             provenance = PROVENANCE_PEER_TASK
         else:
             listed_root = independent_message_target(status_drive_root, tid, data)
-            if listed_root is None:
+            if listed_root is None:  # an ended root whose retry runs under another id says so
                 return (f"⚠️ TASK_FORBIDDEN: task {tid} is neither a descendant of the current task, nor a task "
                         "in its tree (the parent nor a sibling nor any task sharing its root), nor an active "
-                        "independent root the host lists or an inline Presence mailbox.")
+                        f"independent root the host lists or an inline Presence mailbox.{ended_work_facts(ctx, tid, data)}")
             if relayed_from:
                 return f"⚠️ TASK_FORBIDDEN: a relayed message reaches only your own descendants; task {tid} is an independent recipient."
             provenance = PROVENANCE_INDEPENDENT_TASK

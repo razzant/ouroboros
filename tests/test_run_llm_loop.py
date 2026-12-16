@@ -684,7 +684,7 @@ def test_a_red_last_check_alone_at_the_handoff_door_keeps_its_own_hold_cause(tmp
 
     assert result.startswith("The check did not pass") and len(requests) == 2, "the second finish is accepted"
     [door] = [row for row in requests[1] if "[SUBAGENT_RESULTS" in str(row.get("content") or "")]
-    assert "the last recorded check did not pass" in door["content"] and "`pytest -q` — exit code 1" in door["content"]
+    assert "The last recorded check did not pass, and" in door["content"] and "`pytest -q` — exit code 1" in door["content"]
     assert [(row["reason"], row["subreason"]) for row in holds(tmp_path)] == [("subagent_handoff", "red_check_notice")]
 
 

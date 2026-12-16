@@ -173,12 +173,16 @@ def test_mixed_delivery_keeps_full_file_and_exact_overflow_range(harness, monkey
     assert not (harness.workspace / ".ouroboros-review").exists()
 
 
-def test_a_session_with_a_resolved_window_is_fitted_and_without_one_is_whole(harness, monkeypatch):
-    """A session uses the shared route acknowledgement; unknown capacity keeps the whole dialogue."""
-    from types import SimpleNamespace
-    from ouroboros import capability_evidence as ce, config
-    from ouroboros.review_execution import ReviewRouteKind
+@pytest.mark.parametrize("use_local", [None, True], ids=["local-main", "explicit-local-hint"])
+def test_a_session_with_a_resolved_window_is_fitted_and_without_one_is_whole(harness, monkeypatch, use_local):
+    """Neither a local-only Main nor a stale slot's explicit local hint sizes the delegated session."""
+    from dataclasses import replace
+
+    from ouroboros import capability_evidence as ce, config, reviewer_window
+    from ouroboros.reviewer_slot_config import review_pool_slots
     from ouroboros.tools.plan_dialogue import attach_own_dialogue, dialogue_slot_inputs, render_dialogue
+    from ouroboros.tools.review_brief_coupling import BriefInputs, first_send_bound
+    from tests.review_pool_rosters import pool_roster, pool_seat
 
     ctx = harness.make_ctx()
     ctx.current_chat_id = 1
@@ -186,10 +190,31 @@ def test_a_session_with_a_resolved_window_is_fitted_and_without_one_is_whole(har
     dialogue_store.append(harness.drive, "chat", {"direction": "in", "chat_id": 1, "text": "LATEST CHOICE"})
     manifest = attach_own_dialogue(ctx, harness.drive, {}, _ASK, persist=True)
     packet = "## THE PLAN\n\nOutline first.\n\n".join(render_dialogue(manifest))
-    session = SimpleNamespace(slot_id="delegated", model="cursor=grok", role_hint="plan reviewer", use_local=False,
-                              session_profile="", route=ReviewRouteKind.AGENT_SESSION, retrieves=True, native_retrieval=False)
+    model = "cursor=grok"
+    settings = {"USE_LOCAL_MAIN": True, "OUROBOROS_SUBAGENTS": pool_roster(
+        pool_seat("delegated", model, kind="agent_session"))}
+    monkeypatch.setenv("USE_LOCAL_MAIN", "true")
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(harness.drive))
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_TOKENS", "65536")
+    monkeypatch.setattr(config, "runtime_settings", lambda: settings)
     monkeypatch.setattr(config, "DATA_DIR", harness.drive)
+    from ouroboros.provider_models import review_model_uses_local
+
+    assert review_model_uses_local(model, settings=settings) is True
+    [session] = review_pool_slots(snapshot=settings, role_hint="plan reviewer")
+    assert session.retrieves and not session.use_local
+    session = replace(session, use_local=use_local)
+    health = ce.MetadataWindow(16_384, ce.SOURCE_LOCAL_HEALTH, "fixture")
+    health.density_scope = "tokenizer-v1:owned:local-main"
+    monkeypatch.setattr(ce, "_local_health_window", lambda _model: health)
+    ce.record_token_density(harness.drive, model, prompt_chars=80_000, prompt_tokens=40_000,
+                            tokenizer=health.density_scope)
+    local = reviewer_window.resolve_reviewer_window(model, use_local=True).sizing_window()
+    assert local == 16_384 and reviewer_window.reviewer_tokenizer(model, local) == (health.density_scope, True)
     ack = ce.record_owner_ack(harness.drive, provider="agent_session", model=session.model, window_tokens=40_000)
+    delegated = reviewer_window.resolve_reviewer_window(model, session=True, use_local=use_local).sizing_window()
+    assert delegated == 40_000 and reviewer_window.reviewer_tokenizer(model, delegated, use_local=use_local) == ("", False)
+    assert first_send_bound(BriefInputs(model=model, delegated=True, use_local=use_local)) == 4 * int(30_000 / 1.65)
     fitted = dialogue_slot_inputs([session], system_prompt="g", user_content=packet, session_task=packet, manifest=manifest,
                                   slot_messages={}, native_mandatory_chars=len(packet), session_root=str(harness.workspace), task_id=ctx.task_id,
                                   output_contract=PLAN_REPLY_CONTRACT)

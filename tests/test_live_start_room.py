@@ -480,7 +480,8 @@ def test_nano_wire_reply_pricing_converges_across_digit_and_density_boundaries(h
     # Real local density witness valid for canonical and raw4 (raw4/2), dropping out at raw5: two fixed points
     # (8,192 refused at raw4 vs 5-digit reply fitting at raw5); top-down pricing picks the larger safe one.
     ce.record_token_density(host.ctx.drive_root, host.plan.model, prompt_chars=2 * raw4, prompt_tokens=raw4,
-        route_fp=host.plan.route_fp, basis=ce.MAIN_DENSITY_BASIS, view_kind=host.plan.view_kind)
+        route_fp=host.plan.route_fp, basis=ce.MAIN_DENSITY_BASIS, view_kind=host.plan.view_kind,
+        tokenizer=host.plan.density_scope)
     reply, allowed, raw = check(raw5 + 28_000)
     assert raw == raw5 and reply == allowed > 10_000
 

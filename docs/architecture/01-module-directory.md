@@ -207,7 +207,7 @@ ouroboros/ — agent core and shared runtime (§6)
   cost_projection.py — sole task-cost projection (`accounted_upper_bound_usd`, null ≠ $0.00) (§6 Budget tracking)
   synthesis_cost_text.py — task_summary cost fields
   store.py, store_access.py, store_connections.py, store_capture.py, store_checkpoint.py, store_empty.py, store_journal.py, store_task_cards.py, store_bindings.py, store_timing.py, store_import.py, store_switch.py, install_identity.py — `state/current.sqlite` (atomic `meta.commit_seq`), SQLite leases and acquisition policy, task-to-Project bindings, import/export/cutover (§2; §6 Project registry and lease; §9; PERSISTENCE.md; USAGE_STORE.md)
-  dialogue_store.py, dialogue_history_evidence.py, dialogue_retry.py, dialogue_import.py, dialogue_unpack.py, dialogue_positions.py — `state/dialog.sqlite` `append`, ordinals, cutover/export, offline unpack, first-Project evidence (§3; PERSISTENCE.md)
+  dialogue_store.py, dialogue_read_budget.py, dialogue_history_evidence.py, dialogue_retry.py, dialogue_import.py, dialogue_unpack.py, dialogue_positions.py — `state/dialog.sqlite` `append`, ordinals, read-byte bounds, cutover/export, offline unpack, first-Project evidence (§3; PERSISTENCE.md)
   storage.py, storage_deleted.py, storage_free.py, storage_free_view.py, storage_free_receipts.py, storage_removers.py, payload_release.py, payload_release_state.py — counts, Free plans/replies, release (§3; PERSISTENCE)
   llm.py — multi-provider LLM facade (function-shaped conversations; exact-route adaptation in request-wire leaves; §7)
   llm_routing.py, llm_route_options.py, openrouter_routing.py, openrouter_serving_fit.py, serving_preferences.py, route_health.py, llm_attempt.py, llm_messages.py, llm_capability_policy.py, llm_fallback.py, llm_pricing.py, llm_openai_compatible.py, openai_responses.py, opencode_go.py, compatible_profiles.py, qwencloud.py, kimi_code.py, llm_anthropic.py, llm_gigachat.py, llm_local.py, llm_ollama*.py, llm_claudexor.py, claudexor_model_recovery.py, llm_substitution.py — `llm.py` leaves: routes, prefs, connection health, attempt/cache, shaping, recovery, prices, wire (Go/QwenCloud/Kimi Code via compatible Chat), substitution (§6 Caller-owned subscription model calls)
@@ -273,7 +273,7 @@ ouroboros/ — agent core and shared runtime (§6)
   ouroboros/gateway/completion_gist.py — short UI projections of whole gists (§6)
   memory_floor.py, memory_forms.py, return_facts.py, memory_form_facts.py, memory_fold_receipt.py — distance-ordered fit, facts at human's word, form receipts/sources holding room, fold receipts (§6)
   chronicle_lead.py — lead instruction and tool-description delivery evidence (§6)
-  capability_evidence.py, response_limits.py, density_probe.py — sourced window/density/max-response evidence (windows grant no review authority), cold-start density probe (§6 Prompt size, density and windows)
+  capability_evidence.py, response_limits.py, density_identity.py, density_probe.py — window/density/reply evidence, tokenizer scope and cold calibration (§6 Prompt size, density and windows)
   reference_books.py — ordered book reader/validator; worktree balance vs cached merge-base (unknown if unavailable, nonblocking; DEVELOPMENT "Documentation contract")
   local_model_server.py — owned server: input measurement (with the Gemma 4 tail its prompt ends with), tool-argument retry (objects where a template fails on the text or, by a control call, leaves its value out of the text render and shows it in the object render (a call without arguments stays text); the Gemma 4 reader's calls as objects), a request's template arguments, child env
   local_model_checkpoints.py — the built-in hybrid model's saved partial states: a chat call reads again only what changed (§6 Streams and transport waits)
@@ -563,7 +563,7 @@ ouroboros/ — agent core and shared runtime (§6)
     core.py — `read_file`, `list_files`, `write_file`, `edit_text`, `send_photo`, `send_video`, `send_file`, `send_links`, `show_card`, `search_code`, `escalate`, `forward_to_worker`
     cards.py — `show_card` (stored before `send_card`; §4)
     core_file_tools.py, core_secret_paths.py, core_artifacts.py — file reads/lists (opt-in bounded tree), delegated action/runtime-secret helpers, human artifact delivery (§6 Credential mutation and diagnostic redaction)
-    core_task_mail.py — `forward_to_worker`'s handler: a task's message written to another task's mailbox
+    core_task_mail.py — `forward_to_worker`'s handler: a task's message written to another task's mailbox; `ended_work_facts`: an ended recipient's room and recorded Continue or retry in its and `tell_task`'s refusals
     secret_hitl.py — `showSecretHitl` (§11.1)
     shell.py — `run_command`/`run_script` (§9)
     shell_guards.py — process-path inspection/extractors (registry_guard_process.py admits) (§6)
@@ -602,7 +602,7 @@ ouroboros/ — agent core and shared runtime (§6)
     tool_discovery.py — `list_available_tools`/`enable_tools`/`call_tool` (+ legacy hidden `call_mcp_tool`, grants nothing)
     tool_result.py, tool_catalog.py, tool_resolution.py — `ToolResult`, descriptors, arg/target binding
     arg_feedback.py — ignored-arg disclosures, typed refusals (DEVELOPMENT "LLM-first affordances")
-    owner_delivery.py — live/sticky `pending_events`, room-naming receipts
+    owner_delivery.py — live/sticky `pending_events`, room-naming receipts, a stored file's link
     recent_tasks.py — read-only context recovery
     query_code.py — `query_code` (Code navigation)
     edit_ops.py — `apply_patch`/`edit_batch` syntax/diff backing `write_file`, diff pulse

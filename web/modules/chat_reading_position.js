@@ -3,7 +3,7 @@
  * No fetch, pager, message cache or timer lives here.
  */
 import { DRAG } from './drawer_drag.js';  // a touch's axis is decided by the drawer's own rule
-import { batch } from './layout_batch.js';  // reads the write defers run after it, before the place is restored
+import { batch, trackScrollRebase } from './layout_batch.js';  // deferred reads run before the place is restored
 import { isCoarsePointer, isStackLayout } from './layout.js';
 
 // A width that moves again within MOVE_FRAMES frames keeps moving (a drag, a live window resize). What then holds
@@ -946,19 +946,24 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         /** Where `node` lies in the feed's flow, in feed px from its top edge: the bookmark's measure too (chat.js). */
         flowTop,
         /** `keep` replaces the passing line with a node's flow position. A gesture retiring its own transform may give
-         * `keepViewportTop` instead: the node's drawn top at the press, in viewport CSS pixels, to restore in flow. */
+         * `keepViewportTop` instead: the node's drawn top at the press, in viewport CSS pixels, to restore in flow.
+         * `remoteContent: true` uses the write result; a grouped write can report arrival separately with a predicate. */
         mutate(write, { forceFollow = false, remoteContent = false, excludeAnchorNode = null, keep = null, keepViewportTop } = {}) {
             if (typeof write !== 'function') return undefined;
             if (!alive()) return false;
             if (mutationDepth) return write();
+            const arrived = result => typeof remoteContent === 'function' ? remoteContent() : remoteContent && result;
             if (intent || !visible()) {
                 // A pending bookmark owns placement. A hidden write keeps the live passage (words and fallbacks),
                 // but invalidates its observed box: reflow, not a size report or a scroll echo, puts it back.
                 if (intent) lastPlace = null;
                 else if (lastPlace) lastPlace.size = null;
-                const result = batch(write, afterWrite); afterWrite();
-                if (remoteContent && result && !state.stick) activity();
-                return result;
+                mutationDepth++;
+                try {
+                    const result = batch(write, afterWrite); afterWrite();
+                    if (!state.stick && arrived(result)) activity();
+                    return result;
+                } finally { mutationDepth--; reply = null; }
             }
             catchUp();
             // A follower held (a finger, a press, an animation on its way) has the passage kept as any reader's, and the
@@ -967,7 +972,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             const limited = !follow && !keep?.isConnected && !dragging && !excludeAnchorNode && heldByLimit(viewportAnchor);
             const keepDrawn = !follow && keep?.isConnected && !dragging && !pulled() && Number.isFinite(keepViewportTop);
             const anchor = follow ? null : keep?.isConnected ? { node: keep, offset: flowTop(keep) }
-                : limited ? viewportAnchor : anchors.capture(excludeAnchorNode);
+                : limited ? viewportAnchor : anchors.capture(excludeAnchorNode, { duringWrite: true });
             // Capture before the write. Only a newly drawn reply chooses this alternative;
             // the window, unlike the feed, does not grow when its content or scrollbar does.
             const currentWindow = remoteContent && limited && anchorWindow && mountedOrdinaryRow(anchor) && desktopWindow();
@@ -987,12 +992,16 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             if (passage?.next) passage.gap = flowTop(passage.next) - passage.flow;
             const height = feed.scrollHeight, top = reached();
             const box = !follow && viewportAnchor?.nested ? viewportAnchor.node : null, stood = box ? flowTop(box) : 0;
+            const finishRebase = !limited && anchor?.scrollBox ? trackScrollRebase(anchor.scrollBox) : null;
             mutationDepth++;
             let result;
             // The write's deferred reads (layout_batch.js) run once its rows have settled, before the place is restored.
             try { result = batch(write, afterWrite); afterWrite(); return result; }
             finally {
                 mutationDepth--;
+                // Exclude only the scroll the box spent keeping its line. Following newer lines and other inner
+                // movement still pass through restore as scroll. An older bookmark stays at its recorded position.
+                if (finishRebase) anchor.boxScrollTop += finishRebase();
                 const keepShown = shown && reply?.parentElement === feed;
                 reply = null;
                 if (visible()) {
@@ -1021,7 +1030,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     } else if (keepShown || !Number.isFinite(moved)) anchors.restore(keepShown ? shown : anchor);
                     // As a bookmark's row is put back (chat_render_batch.js restoreNode).
                     else if (Math.abs(moved) > 0.5) feed.scrollTop += moved;
-                    if (remoteContent && result && !staying) activity();
+                    if (!staying && arrived(result)) activity();
                     // The write's own move carries a held follower's edge (carry), once: following is set only where it
                     // begins or ends, as setting it puts the edge where the feed now stands.
                     state.top = reached();

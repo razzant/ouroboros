@@ -11,6 +11,8 @@ every diagnostic quotes.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from ouroboros.config import review_model_uses_local
 from ouroboros.provider_models import provider_for_model
 from ouroboros.reviewer_window import (
@@ -80,6 +82,7 @@ def scope_window(model: str, *, session: bool = False, model_role: str = "",
     model = str(model or "")
     if not session and use_local is None:
         use_local = review_model_uses_local(model)
+    resolved = ReviewerWindow(model=model, use_local=False if session else use_local, session=session)
     try:
         # Probe the scope slot, not the active main route (which honors USE_LOCAL_MAIN).
         # ``session`` is the ROW's configured delivery: a retrieving row's target is a
@@ -92,18 +95,15 @@ def scope_window(model: str, *, session: bool = False, model_role: str = "",
             **({"model_role": model_role, "credential_profile_id": credential_profile_id,
                 "model_route": model_route} if model_role or credential_profile_id is not None or model_route else {}),
         )
-        if int(resolved.window_tokens) > 0 or provider_for_model(model, use_local=use_local) == "claudexor":
-            return resolved
     except Exception:
         pass
-    if provider_for_model(model, use_local=use_local) == "claudexor":
-        return ReviewerWindow(model=model, use_local=use_local)
-    return ReviewerWindow(
+    if resolved.window_tokens > 0 or (not session and provider_for_model(model, use_local=use_local) == "claudexor"):
+        return resolved
+    return replace(resolved,
         window_tokens=(
             REVIEWER_FULL_WINDOW if is_designated_default_reviewer(model)
             else SCOPE_SIZING_FALLBACK_WINDOW
         ),
-        model=model,
     )
 
 

@@ -5,6 +5,7 @@ import { clearReloadParams } from './layers.js';
 import { fluentIcon } from './page_icons.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { createRoomHeader, roomBarHtml } from './chat_header.js';
+import { createChatStatus } from './chat_status.js';
 import { placeRoomEdges, ROOM_EDGE_HTML, watchRoomEdges } from './page_header.js';
 import { pageLabel } from './pages.js';
 import { showToast } from './toast.js';
@@ -27,8 +28,7 @@ import { createChatDecision } from './chat_decision.js';
 import { createRoomWork } from './room_work.js';
 import { SERVER_ANSWERS_EVENT } from './ws.js';
 import { disposeCardModel, followCardCatalogue, paintCardModel } from './card_model.js';
-import { applyCardWorkViews, cardControls, changedOffers, emptyWorkState, memberActivityEvidenced, memberState, noteControlQueue, ownStopPress, promoteChildCard, reconcileWorkState, roomStatusView, syncCardControls } from './work_status.js';
-import { statusMarkHtml } from './status_mark.js';
+import { applyCardWorkViews, cardControls, changedOffers, emptyWorkState, memberActivityEvidenced, memberState, noteControlQueue, promoteChildCard, reconcileWorkState, syncCardControls } from './work_status.js';
 import { createMainWaiting } from './main_waiting.js';
 import { createHostStart } from './host_starting_status.js';
 import { createModelWaitController, isModelWaitReference } from './model_wait.js';
@@ -40,7 +40,7 @@ import { onRefit } from './text_fit.js';
 import { createChatHistoryPager, historyCoverage, historyIslandAtEdge } from './chat_history.js';
 import { createProjectReadReceipt, isAtNewestMessage, newestMessageOffset, readBand } from './project_read_state.js';
 import { createSharedReadTracker } from './read_ahead.js';
-import { createReplayKeys, findPriorBubble, holdsHistory, messageIdentity, priorHistoryBubble, mergeHistoricalTimelineItem, historyNodeIsProtected, historyRowIds, historyStamps, stampHistoryNode, stampVersion, compareHistoryPosition, classifyHistoryStamps, addressedBubble, isRoutingAck } from './chat_history_replay.js';
+import { createReplayKeys, findPriorBubble, holdsHistory, indexHistoryNodes, messageIdentity, priorHistoryBubble, mergeHistoricalTimelineItem, historyNodeIsProtected, historyRowIds, historyStamps, stampHistoryNode, stampVersion, compareHistoryPosition, classifyHistoryStamps, retireHistoryNodes, addressedBubble, isRoutingAck } from './chat_history_replay.js';
 import { apiClient, apiFetch, fetchTaskDetailStrict, isStoreMigrating } from './api_client.js';
 import { readStateSnapshot } from './state_snapshots.js';
 import { syncHistoryRetentionItem } from './history_retention.js';
@@ -71,7 +71,7 @@ import { composerMarkup, createComposer } from './composer.js';
 import { composerHeightAtRest, syncShortRoom } from './composer_fold.js';
 import { mountEmptyChatWelcome } from './welcome_preference.js';
 import { createChatReplies } from './chat_reply.js';
-import { createHistoryReveal } from './chat_history_reveal.js';
+import { createHistoryReveal, protectedHistoryRows } from './chat_history_reveal.js';
 import { createChatRowMenu } from './chat_row_menu.js';
 import { clearTransientRoutingAnnotations } from './routing_receipt.js';
 import { attestedOutcome, takeExecution } from './standard_retry.js';
@@ -111,6 +111,7 @@ import {
     insertTimelineNode,
     liveCardProjectionChanged,
     keepSelection,
+    releaseTimelineLine,
     replayedEvidenceTs,
     syncLiveCardToggle,
     timelineScroll,
@@ -118,7 +119,7 @@ import {
     childProgressKey,
     upsertToolFoldRow,
 } from './chat_render_batch.js';
-import { measure } from './layout_batch.js';
+import { batch, measure } from './layout_batch.js';
 import { createTaskMaps } from './task_map.js';
 import { archiveDoor } from './room_archive.js';
 import { placeToolDiagnostic, placeReplayedEvidence } from './verification_presentation.js';
@@ -311,6 +312,7 @@ export function createChatInstance({
     const isReplayActive = () => _historyReplayActive;
     let _historyRow = null;
     let _historyAppending = false;
+    let historyInsertions = null;
     // During a page replay, the keys its mounted bubbles carry (createReplayKeys)...
     let replayKeys = null;
     // ...and the selection as the reader left it: every mounted row the page moves keeps it (one read per page, not
@@ -369,6 +371,7 @@ export function createChatInstance({
         record?.timelineDispose?.();
         if (record) releaseTimeline(record);
         record?.reviewController?.destroy();
+        if (record) reviewHydrator.invalidateApplied(id);
         record?.regions?.forEach((dispose) => dispose());
         const kept = episodes.release(record);
         if (record) disposeCardModel(record);
@@ -480,9 +483,14 @@ export function createChatInstance({
         }
     }
     let activeLiveGroupId = '';
+    const { mountTyping, seedStatus, syncChatStatus, updateRoomWork, withHistoryRoomUpdate, typingVisible,
+        historyUpdating, noteHistoryActivity, measureTimelinePin,
+        hideTypingIndicatorOnly } = createChatStatus({ statusBadge, ws, hostStart, workState: () => workState,
+        liveCardRecords, pendingSubmissions, catchingUp: () => catchUp.active, isAway: () => leaving,
+        withStableViewport, paintRoomWork: () => roomWork?.update() });
     // A return's or reconnect's read: status once out past its bound, ↓ Retry once it ends unconfirmed (shown only,
     // as a hidden feed reads as at its end).
-    const catchUp = createCatchUp(() => { syncChatStatus(); if (isInstanceVisible()) updateScrollButton(); }, 300, pendingSubmissions,
+    const catchUp = createCatchUp(() => { syncChatStatus(); if (!historyUpdating() && isInstanceVisible()) updateScrollButton(); }, 300, pendingSubmissions,
         () => ({ chatId, sessionId: chatSessionId, localOwnerRow: ownerSends.local }));
     let pendingRestartNotice = '';
     try {
@@ -496,16 +504,6 @@ export function createChatInstance({
             const oldest = messageKeyOrder.shift();
             if (oldest) seenMessageKeys.delete(oldest);
         }
-    }
-
-    function setStatus({ kind, text, step = '', tone, mark, owner, amber, title = '' }) {
-        // Replay frames never touch the badge; syncChatStatus writes it once.
-        if (!statusBadge) return;
-        statusBadge.className = `status-badge ${kind}`;
-        statusBadge.textContent = text;
-        statusBadge.title = title; // a failed boot step's cause, or the server-answers sentence; empty otherwise
-        Object.assign(statusBadge.dataset, { tone, mark, owner: owner ? '1' : '', amber, step });
-        roomWork?.update();
     }
 
     function syncHeaderControlState(data) {
@@ -526,7 +524,7 @@ export function createChatInstance({
                 && setLiveCardExpanded(record, false)) } });
     const currentActivity = (r) => isPortal(r) ? portals.activity(r) : activeDirectActivities.get(r?.groupId);
     const episodes = createTaskEpisodes({ records: liveCardRecords, isMain, reanchor: reanchorTaskCard, portals,
-        forget: forgetLiveCard, show: ensureLiveCardVisible, expanded: setLiveCardExpanded,
+        forget: forgetLiveCard, show: ensureLiveCardVisible, expanded: setLiveCardExpanded, protect: isProtected,
         renamed: (record) => (portals.relabel(record), syncCardHeadline(record)), activity: currentActivity,
         expand: (record) => { setLiveCardExpanded(record, true); hydrateShownDetails(record); revealChildDetails(record); }, meta: renderLiveCardMeta });
     const flowTop = (node) => reading.flowTop(node);
@@ -621,7 +619,7 @@ export function createChatInstance({
     const offRefit = onRefit((els) => { if (reading.stick && els.some((el) => messagesDiv.contains(el))) reading.reflow(); });
     const reading = createChatReadingPosition({
         feed: messagesDiv, alive: () => !destroyed, band, wakeRow: node => rowSleep.wake(node),
-        afterWrite: () => { rowSleep.flush(); roomWork?.update(); }, activity: () => { _hasNewActivity = true; },
+        afterWrite: () => { rowSleep.flush(); updateRoomWork(); }, activity: () => { _hasNewActivity = true; },
         updateButton: updateScrollButton,
         visible: () => !destroyed && isInstanceVisible(),
         ready: () => historyLoaded && anchorOwnersReady(reading.target?.historyAnchor, reviewHydrator.ready),
@@ -662,10 +660,11 @@ export function createChatInstance({
         appendTimelineItem,
         patchLastTimelineItem,
         patchTimelineItemAt,
-        oweTimeline, drawOwedTimelines, releaseTimeline,
+        oweTimeline, drawOwedTimelines, releaseTimeline, bindHeldTimelines,
     } = createLiveCardTimelineRenderer({
-        withStableViewport, buildTimelineItemHtml, isReplayActive,
+        withStableViewport, buildTimelineItemHtml, isReplayActive, measureTimelinePin, retainedRanges: () => self?.keptRanges,
     });
+    const unbindHeldTimelines = bindHeldTimelines(messagesDiv, isInstanceVisible);
 
     function insertMessageNode(node, options = {}) {
         if (!node) return false;
@@ -678,6 +677,9 @@ export function createChatInstance({
             const last = messagesDiv.lastElementChild;
             const typing = last?.classList?.contains('typing-bubble') ? last : messagesDiv.querySelector('.typing-bubble');
             insertTimelineNode(messagesDiv, node, typing, replaySelection, options.predecessor);
+            if (!isMounted && historyInsertions && _historyRow && !node.classList.contains('chat-live-card')) {
+                historyInsertions.set(node, _historyRow);
+            }
             noteBubbleKeys(node);
             replies.syncDerivedQuotes(node);  // a landing row may repeat, or stop repeating, the quote below it
             return true;
@@ -1004,7 +1006,7 @@ export function createChatInstance({
         hydrateRevealedCard(record, wasOpen, hydrateCardReviews, reviewHydrator.ready);
     }
 
-    function attachReviewFromRow(row, rawTs = '', showPointerAck = false) {
+    function attachReviewFromRow(row, rawTs = '', showPointerAck = false, requestCursor) {
         const pointer = classifyReviewLifecyclePointer(row);
         if (pointer.classification !== 'not_pointer') {
             return withStableViewport(() => {
@@ -1024,7 +1026,7 @@ export function createChatInstance({
                 return changed;
             });
         }
-        const historyGroup = reviewGroupFromHistoryRow(row);
+        const historyGroup = reviewGroupFromHistoryRow(row, requestCursor);
         if (historyGroup) {
             return withStableViewport(() => attachReviewGroup(
                 historyGroup, rawTs || row?.ts || row?.timestamp || '',
@@ -1229,19 +1231,8 @@ export function createChatInstance({
             discloseLiveCard(record, nowExpanded);
             if (nowExpanded) hydrateShownDetails(record);
         });
-        record.timelineDispose = bindLiveCardTimeline(record.timelineEl, (lineKey) => {
-            const nowExpanded = !record.expandedLineKeys.has(lineKey);
-            if (nowExpanded) record.expandedLineKeys.add(lineKey);
-            else record.expandedLineKeys.delete(lineKey);
-            renderLiveCardTimeline(record);
-            // Expand fetches full output once; failures retain the preview.
-            if (nowExpanded) {
-                const item = record.items.find((it) => it.lineKey === lineKey);
-                if (item && item.truncated && item.fullRef && !item.fetchedFull && !item._fetchingFull) {
-                    fetchFullLineOutput(item, record);
-                }
-            }
-        });
+        record.timelineDispose = bindLiveCardTimeline(record.timelineEl, key =>
+            discloseLine(record, key, !record.expandedLineKeys.has(key)));
         // While a part Details opens scrolls inside (style.css) it is a named region the keyboard reaches.
         record.regions = [[record.detailsEl, 'Scrollable task details'], [record.timelineEl, 'Scrollable task notes']]
             .map(([node, region]) => bindScrollFade(node, { region }));
@@ -1461,9 +1452,19 @@ export function createChatInstance({
         : (looks.focus(document), readReceipt.note({ discrete: true })));
     window.addEventListener?.('focus', handleFocus); window.addEventListener?.('blur', handleFocus);
 
+    function discloseLine(record, key, open = true) {
+        const keys = record.expandedLineKeys;
+        if (keys.has(key) !== open) {
+            if (open) keys.add(key); else keys.delete(key);
+            renderLiveCardTimeline(record);
+        }
+        if (!open) return;
+        const item = record.items.find(row => row.lineKey === key);
+        if (item?.truncated && item.fullRef && !item.fetchedFull) return item._fetchingFull ||= fetchFullLineOutput(item, record);
+    }
+
     async function fetchFullLineOutput(item, record) {
         const basis = item.childCause;
-        item._fetchingFull = true;
         item.fullReadError = '';
         let changed = false;
         try {
@@ -1553,7 +1554,7 @@ export function createChatInstance({
         const nextGroupId = groupId || activeLiveGroupId || 'active';
         const record = getLiveCardRecord(nextGroupId);
         const before = captureLiveCardProjection(record);
-        const typingBefore = typingEl.style.display;
+        const typingBefore = typingVisible();
         let timelineChanged = false;
         const nextPhase = summary.phase || '';
         const closedPhase = record.finished && !isTerminalTaskPhase(nextPhase, summary.terminal) ? replayTerminalPhase(record) : '';
@@ -1691,7 +1692,7 @@ export function createChatInstance({
         if (record.finished) settleLiveCard(record, wasFinished);
         syncChatStatus();
         return Boolean(timelineChanged
-            || typingBefore !== typingEl.style.display
+            || typingBefore !== typingVisible()
             || liveCardProjectionChanged(before, record));
     }
 
@@ -1724,7 +1725,7 @@ export function createChatInstance({
         const record = groupId ? liveCardRecords.get(groupId) : null;
         if (!record) return false;
         const before = captureLiveCardProjection(record);
-        const typingBefore = typingEl.style.display;
+        const typingBefore = typingVisible();
         setHistoricalUnavailable(record, false);
         markReviewAnchor(record);
         const wasFinished = record.finished;
@@ -1737,7 +1738,7 @@ export function createChatInstance({
         ensureLiveCardVisible(record);
         if (activeLiveGroupId === record.groupId) activeLiveGroupId = '';
         syncChatStatus();
-        return Boolean(typingBefore !== typingEl.style.display
+        return Boolean(typingBefore !== typingVisible()
             || liveCardProjectionChanged(before, record));
     }
 
@@ -2094,18 +2095,25 @@ export function createChatInstance({
         }
     }
     // `requestedAt` dates the question records in these rows.
-    function applyHistoryMessages(messages, { archived = false, direction = '', anchor = null, requestedAt, readOrder, quiet } = {}) {
+    function applyHistoryMessages(messages, { archived = false, direction = '', anchor = null, requestedAt, readOrder, quiet, coverage, requestCursor } = {}) {
         let sourceRows = messages;  // even rows withheld from replay carry their exact identity
+        const insertions = direction === 'older' || direction === 'around' ? new Map() : null;
+        let work = false;
         // ↓ hears only new words, not an older page or an adopted identity.
         const reportActivity = historyLoaded && !archived;
         const knownRows = reportActivity ? new Set(messagesDiv.children) : null;
-        const knownCards = new Map([...liveCardRecords].map(([id, record]) => [id, reportActivity
-            ? { projection: captureLiveCardProjection(record), items: record.items.length, source: record.latestSourceTs } : null]));
+        const head = r => r.episodeDisclosure?.isConnected ? r.episodeDisclosure.firstElementChild.textContent
+            : r.root.parentNode === messagesDiv && !r.root.hidden ? r.titleEl.textContent : null;
+        const knownCards = new Map([...liveCardRecords].map(([id, record]) => [id, reportActivity || insertions ? {
+            ...(reportActivity && { projection: captureLiveCardProjection(record), items: record.items.length, source: record.latestSourceTs }),
+            ...(insertions && { head: head(record) }),
+        } : null]));
+        historyInsertions = insertions;
         _historyReplayActive = true;
         _historyAppending = archived;
         liveCardBound.beginReplay();
         try {
-            withStableViewport(() => {
+            batch(() => {
                 preview.retire();
                 cardRowAnchors.beginPage(direction, anchor);
                 replayKeys = createReplayKeys();
@@ -2134,7 +2142,7 @@ export function createChatInstance({
                         noteToolMetrics(msg.task_id, msg, msg.ts, { attempt: endings.get(msg.task_id)?.stamp.attempt });
                     }
                     if (admitCardMetadata(msg) !== undefined) continue;
-                    if (attachReviewFromRow(msg, msg.ts || '') !== undefined) continue;
+                    if (attachReviewFromRow(msg, msg.ts, false, requestCursor) !== undefined) continue;
                     if (attachCardRow(msg, msg.ts || '', { suppressDomInsert: true }) !== undefined) {
                         cardRows.add(msg);  // pass 2 mounts it
                         continue;
@@ -2145,8 +2153,11 @@ export function createChatInstance({
                     if (!taskId || msg.peer_letter_card) continue;
                     if (msg.is_progress) {
                         applySuggestedName(msg, taskId);
+                        const count = coverage?.spans?.chat === null ? liveCardRecords.get(taskId)?.items.length ?? 0 : Infinity;
                         updateLiveCardFromProgressMessage(msg, { grantCancelAuthority: msg.project_mirror !== true });
                         const historyCard = liveCardRecords.get(taskId);
+                        // Untyped progress is legacy narration (log_events.js).
+                        work ||= (msg.narration === true || msg.narration === undefined) && historyCard?.items.length > count;
                         if (msg.review_overrides) noteTaskDetails(historyCard, msg);
                         if (historyCard && !historyCard.isSubagent && !isPortal(historyCard) && !activeDirectActivities.has(taskId)
                                 && !msg.task_terminal_status && msg.task_phase !== 'finalizing'
@@ -2190,7 +2201,7 @@ export function createChatInstance({
                     // Owner-bound reviews attached in pass 1 are not terminal bubbles.
                     if (
                         admitCardMetadata(msg) !== undefined
-                        || attachReviewFromRow(msg, msg.ts || '', true) !== undefined
+                        || attachReviewFromRow(msg, msg.ts, true, requestCursor) !== undefined
                         // A record minted after its row in pass 1 takes the row here.
                         || cardRows.has(msg) || attachCardRow(msg, msg.ts || '') !== undefined
                     ) { cardRows.add(msg); continue; }
@@ -2277,15 +2288,25 @@ export function createChatInstance({
                     if (!record) continue;
                     const revision = row.current_outcome?.revision;
                     if (revision && !(isoMicros(revision) < isoMicros(record.latestSourceTs))) record.latestSourceTs = revision;
-                    record.historyIds ||= new Set();
-                    for (const id of historyRowIds(row)) record.historyIds.add(id);
+                    for (const id of historyRowIds(row)) (record.historyIds ??= new Set()).add(id);
                 }
                 _historyReplayActive = false;
                 // The cards this page changed are drawn with the scroll and selection they had, read for all at once.
-                const dirty = [...liveCardRecords.values()].filter(record => record._timelineDirty);
+                const dirty = [];
+                for (const [id, record] of liveCardRecords) {
+                    if (record._timelineDirty) dirty.push(record);
+                    if (!insertions || work) continue;
+                    const words = head(record);
+                    work = words !== null && words !== knownCards.get(id)?.head && hasCardReadingContent(record);
+                }
                 measure(() => { const kept = keepSelection(document); return dirty.map(record => ({ scroll: timelineScroll(record), kept })); },
-                    (before) => dirty.forEach((record, index) => renderLiveCardTimeline(record, before[index])));
-                return reportActivity && ([...messagesDiv.children].some(node => node.classList.contains('chat-bubble') && !knownRows.has(node))
+                    (before) => dirty.forEach((record, index) => {
+                        const lines = insertions && before[index].scroll ? record.timelineEl.children.length : Infinity;
+                        renderLiveCardTimeline(record, before[index]);
+                        work ||= record.timelineEl.children.length > lines && record.timelineEl.isConnected
+                            && !record.timelineEl.closest('[hidden], details:not([open]), [data-map-place="off"]');
+                    }));
+                if (reportActivity && ([...messagesDiv.children].some(node => node.classList.contains('chat-bubble') && !knownRows.has(node))
                     || [...liveCardRecords].some(([id, record]) => {
                         const before = knownCards.get(id);
                         if (quiet?.has(id)) return false;  // repaired only
@@ -2293,18 +2314,24 @@ export function createChatInstance({
                         return record.root?.isConnected && (record.items.length > (before?.items || 0)
                             || (!before?.projection || isoMicros(record.latestSourceTs) > isoMicros(before.source))
                                 && liveCardProjectionChanged(before?.projection || null, record));
-                    }));
-            }, { remoteContent: reportActivity });
+                    }))) noteHistoryActivity();
+            }, () => rowSleep.flush());
         } finally {
             _historyRow = null;
             _historyReplayActive = false;
             _historyAppending = false;
+            historyInsertions = null;
             replayKeys = null; replaySelection = null;
             cardEvidence.replayed();
         }
         preview.placed(sourceRows);
         portals.refresh();
         syncChatStatus();
+        if (insertions) {
+            const landed = new Set([...insertions].filter(([node]) => node.parentNode === messagesDiv && !node.hidden).map(([, row]) => row));
+            const at = anchor ? sourceRows.findIndex(row => historyRowIds(row).includes(anchor.history_id)) : -1;
+            return { conversation: landed.size > 0, work, above: at > 0 && sourceRows.slice(0, at).some(row => landed.has(row)) };
+        }
     }
 
     async function syncHistory({ fromReconnect = false, ...tags } = {}) {
@@ -2340,23 +2367,21 @@ export function createChatInstance({
                 const rechainRecent = admitting && catchUp.wouldConfirm(data) && (!reader || returning) && pagerBeforeRecent.initialized
                     && (returning || pagerBeforeRecent.away && (fromReconnect || recovering || pagerBeforeRecent.retryReturn)
                         || !pagerBeforeRecent.canNewer && [...oldRecentIds].some(id => !nextIds.has(id)));
-                let admitted = false;
-                const result = historyPager.acceptRecent(data, rechainRecent && { fromReconnect }, () => {
-                    applyHistoryMessages(messages, { requestedAt: data.requestedAt, readOrder: data.readOrder });
-                    admitted = acceptRecentWindow(data, messages);
-                });
+                // Landed pages draw in applyPage; only a direct refresh needs its own draw here.
+                const result = historyPager.acceptRecent(data, rechainRecent && { fromReconnect }, () => withHistoryRoomUpdate(() => {
+                    applyHistoryMessages(messages, { requestedAt: data.requestedAt, readOrder: data.readOrder, requestCursor: data.page_cursor });
+                    acceptRecentWindow(data, messages);
+                }));
                 if (result.drawFailed) throw result.error;
-                if (result.status === 'applied') admitted = admitting;
-                withStableViewport(() => releaseHistoryIds(!admitted || rechainRecent || reader
-                    || historyPager.getState().canNewer ? [] : oldRecentIds));
+                if (admitting && !rechainRecent && !reader && !historyPager.getState().canNewer) releaseHistoryIds(oldRecentIds);
                 // Arrivals that landed meanwhile may lie past this page: read them again.
                 if (historyPager.arrivalsLanded() !== landedAtStart) void historyPager.read({ reason: tags.reason, decision: 'base_superseded' });
+                // Replay and typing must restore the reading place before eviction measures visibility.
                 if (armedAtStart) {
                     const represented = new Set(messages.map(row => row.presentation_owner_task_id || row.task_id));
                     for (const id of cardsAtStart) if (!represented.has(id)) pendingLiveEvictions.add(id);
                     withStableViewport(releaseLiveOverflow);
                 }
-                syncChatStatus();
 
                 composer.seedInputHistory(messages);
 
@@ -2629,19 +2654,12 @@ export function createChatInstance({
         const latest = stateSnapshots.latest?.();
         hostStart.read(latest);
         workState = reconcileWorkState(workState, latest, chatId, ws.isConnected?.() !== false);
-        const seed = deriveChatStatus();
-        if (ws.isConnected?.()) setStatus(seed);
+        seedStatus();
     }
     // Both Main and late panels hydrate once; each instance filters its chat. The page's poll is app.js's.
     refreshHeaderControlState();
 
-    const typingEl = document.createElement('div');
-    // A per-instance id (Main's stays 'typing-indicator'): open chat columns never share one.
-    typingEl.id = idPrefix === 'chat' ? 'typing-indicator' : `${idPrefix}-typing-indicator`;
-    typingEl.className = 'chat-bubble assistant typing-bubble';
-    typingEl.style.display = 'none';
-    typingEl.innerHTML = statusMarkHtml('typing-mark', { shape: 'moving', hue: 'ink' });
-    messagesDiv.appendChild(typingEl);
+    mountTyping(messagesDiv, idPrefix);
 
     const pageHistoryIds = new Map();
     let recentCoverage = null;
@@ -2665,64 +2683,47 @@ export function createChatInstance({
         else beforePartialIds ??= retainedHistoryIds();
         recentHistoryIds = new Set(messages.flatMap(historyRowIds));
         syncChatStatus();
-        if (isInstanceVisible()) updateScrollButton();
         return true;
     }
     const pendingHistoryEvictions = new Set();
     const historyNodes = (id) => Array.from(messagesDiv.querySelectorAll('[data-history-id]')).filter(node => holdsHistory(node, id));
     const retainedHistoryIds = () => new Set([...retainedRecentIds(),
         ...[...pageHistoryIds.values()].flatMap(ids => [...ids])]);
-    function isHistoryPageProtected(descriptor) {
-        const ids = pageHistoryIds.get(descriptor.id) || new Set();
-        if (historyStamps(messagesDiv).some(([id, node]) => ids.has(id) && isProtected(node))) return true;
-        return [...liveCardRecords.values()].some(record =>
-            [...(record.historyIds || [])].some(id => ids.has(id))
-            && (Boolean(record.modelEl?.querySelector?.('[aria-expanded="true"]'))
-                || [record.summaryButtonEl, record.footEl, record.reviewsHostEl, record.episodeDisclosure].some(isProtected)));
-    }
+    const protectedRows = stamps => protectedHistoryRows(messagesDiv, liveCardRecords, stamps);
 
-    // One retirement path per message node: media, decision views and markdown go with it.
-    function releaseMessageNode(node) {
-        sharedRead.release(node);
+    function releaseMessageResources(node) {
         replies.release(node);
-        chatMedia.release(node); chatDecision.releaseViews(node); destroyChatMarkdown(node); node.remove();
+        chatMedia.release(node); chatDecision.releaseViews(node); destroyChatMarkdown(node);
+    }
+    function releaseMessageNode(node) {
+        sharedRead.release(node); releaseMessageResources(node); node.remove();
     }
 
+    // Retire only after the history draw has painted typing and restored the anchor.
     function releaseHistoryIds(ids) {
-        if (!(ids.size || ids.length)) return;
+        if (ids.size || ids.length) withStableViewport(() => retireHistoryIds(ids));
+    }
+    function retireHistoryIds(ids) {
         const retained = retainedHistoryIds();
-        const released = new Set();
         // The page as the reader sees it decides, before any row leaves: a row or card read, focused or selected stays,
         // a card keeps its timeline's selection. All are read first, in one layout.
-        const { byId, due, held } = classifyHistoryStamps(messagesDiv, ids, retained);
+        const stamps = classifyHistoryStamps(messagesDiv, ids, retained, protectedRows);
+        const { byId, due } = stamps;
         const kept = keepSelection(document);
-        const heldCards = new Set([...liveCardRecords].filter(([, record]) => ([...(record.historyIds || [])].some(key => due.has(key))
-            || record.items.some(item => due.has(item.historyId || item.sourceHistoryId)))
-            && [record.root, record.episodeDisclosure].some(isProtected)).map(([id]) => id));
-        for (const id of ids) {
-            if (retained.has(id)) { pendingHistoryEvictions.delete(id); continue; }
-            const nodes = byId.get(id) || [];
-            if (held.has(id)) {
-                pendingHistoryEvictions.add(id); continue;
-            }
-            pendingHistoryEvictions.delete(id);
-            for (const node of nodes) {
-                const wrapper = node.closest('.chat-bubble');
-                if (node.dataset.letterPart) seenMessageKeys.delete(node.dataset.messageKey);
-                releaseMessageNode(node);
-                if (wrapper && wrapper !== node && !wrapper.querySelector('.chat-gallery-item, .chat-file-item, .chat-quiz-card')) {
-                    releaseMessageNode(wrapper);
-                }
-            }
-            seenMessageKeys.delete(`history:${id}`);
-            released.add(id);
+        // Capture before removing stamped lines: WebKit need not anchor an inner scroller for us.
+        const heldCards = new Set(), at = new Map();
+        for (const [id, r] of liveCardRecords) {
+            const lines = r.items.some(item => due.has(item.historyId || item.sourceHistoryId));
+            if (lines) at.set(id, { scroll: timelineScroll(r), kept, retiring: true });
+            if ((lines || [...(r.historyIds || [])].some(key => due.has(key)))
+                && [r.root, r.episodeDisclosure].some(isProtected)) heldCards.add(id);
         }
+        const released = retireHistoryNodes(ids, stamps, pendingHistoryEvictions, seenMessageKeys, {
+            release: releaseMessageNode, dispose: releaseMessageResources,
+            disposeLine: node => { sharedRead.release(node); releaseTimelineLine(node); },
+        });
         cardEvidence.retain(id => !released.has(id) && (retained.has(id) || byId.has(id)));
         if (!released.size) return;
-        // A timeline's scroll is read once its released lines have left (where the engine anchors scrolling, the line
-        // being read has stayed in place), for every card they left at once: one layout.
-        const at = new Map([...liveCardRecords].filter(([, record]) => record.items.some(item => released.has(item.historyId || item.sourceHistoryId)))
-            .map(([id, record]) => [id, { scroll: timelineScroll(record), kept }]));
         const affected = new Set();
         for (const [id, record] of liveCardRecords) {
             for (const key of record.historyIds || []) if (released.has(key) && record.historyIds.delete(key)) affected.add(id);
@@ -2758,41 +2759,54 @@ export function createChatInstance({
     const historyPager = createChatHistoryPager({
         fetchPage: fetchHistory,
         isAlive: () => !destroyed && !leaving,
-        applyPage: (messages, descriptor) => {
+        applyPage: (messages, descriptor, ids) => {
             if (foreignProfile()) return;  // another profile's history rows never paint here (#3294)
-            const oldRecentIds = retainedRecentIds();
-            const isRecent = descriptor.direction === 'recent' || descriptor.direction === 'latest';
-            applyHistoryMessages(messages, { ...descriptor, archived: !isRecent });
-            const admitted = isRecent && acceptRecentWindow(descriptor, messages);
-            pageHistoryIds.set(descriptor.id, new Set(messages.flatMap(historyRowIds)));
-            if (isRecent) pagerRecent = descriptor;
-            if (descriptor.direction === 'latest' && admitted) {
+            const latest = descriptor.direction === 'latest';
+            const oldRecentIds = latest ? retainedRecentIds() : null;
+            const isRecent = latest || descriptor.direction === 'recent';
+            let landing;
+            const admitted = withHistoryRoomUpdate(() => {
+                landing = applyHistoryMessages(messages, { ...descriptor, archived: !isRecent });
+                const admitted = isRecent && acceptRecentWindow(descriptor, messages);
+                pageHistoryIds.set(descriptor.id, ids);
+                if (isRecent) pagerRecent = descriptor;
+                if (!isRecent) {
+                    readReceipt.page(descriptor);
+                    catchUp.confirmPage(descriptor, messages);
+                }
+                return admitted;
+            });
+            if (latest && admitted) {
                 if (historyLoaded) lastHistorySyncSucceeded = true;
-                withStableViewport(() => releaseHistoryIds(new Set([...oldRecentIds,
-                    ...historyStamps(messagesDiv).map(([id]) => id)])));
-                readReceipt.settle();
-            } else if (!isRecent) {
-                readReceipt.page(descriptor);
-                catchUp.confirmPage(descriptor, messages);
+                releaseHistoryIds(new Set([...oldRecentIds, ...historyStamps(messagesDiv).map(([id]) => id)]));
+                if (!descriptor.rechained) readReceipt.settle();  // syncHistory settles its own rechain
             }
+            return landing;
         },
-        releasePage: descriptor => {
-            const ids = pageHistoryIds.get(descriptor.id) || [];
-            pageHistoryIds.delete(descriptor.id);
-            withStableViewport(() => releaseHistoryIds(ids));
+        releasePages: descriptors => {
+            const ids = new Set();
+            for (const { id } of descriptors) {
+                for (const row of pageHistoryIds.get(id) || []) ids.add(row);
+                pageHistoryIds.delete(id);
+            }
+            releaseHistoryIds(ids);
         },
         // Rows stored since the newest read join its window (and the saved preview).
         applyArrivals: (messages, { window, requestedAt, readOrder, repairs, quiet }) => {
             if (foreignProfile()) return;
-            applyHistoryMessages([...repairs, ...messages], { requestedAt, readOrder, quiet });
-            preview.append(messages);
-            for (const id of messages.flatMap(historyRowIds)) recentHistoryIds.add(id);
+            withHistoryRoomUpdate(() => {
+                applyHistoryMessages([...repairs, ...messages], { requestedAt, readOrder, quiet });
+                preview.append(messages);
+                for (const id of messages.flatMap(historyRowIds)) recentHistoryIds.add(id);
+            });
+            // A shared read can post synchronously, so sample after status and its viewport correction.
             readReceipt.arrived(window);
         },
         readNewest: syncHistory, newestInFlight: () => historySyncPromise, newestRead: () => [catchUp.newestRequest, recentApplied], catchingUp: () => catchUp.reconnecting,
         canArrive: () => !arrivalGate(), arrivalGate,
         rebaseOlderEdge: ({ canNewer, canOlder }) => historyWindow?.horizonGap && !canNewer && !(canOlder && readingHistory()),
-        isPageProtected: isHistoryPageProtected, mountedIds: () => new Set([...historyStamps(messagesDiv).map(([id]) => id),
+        isPageProtected: (_, ids, sample) => [...(sample.ids ??= protectedRows())].some(id => ids.has(id)),
+        mountedIds: () => new Set([...historyStamps(messagesDiv).map(([id]) => id),
             ...[...liveCardRecords.values()].flatMap(record => record.root?.isConnected ? [...(record.historyIds || [])] : [])]),
         // A changed view never re-anchors on a work card's line.
         edgeRows: () => [...new Set([...messagesDiv.querySelectorAll('[data-row-address]')].filter(node => node.dataset.originProjected !== '1'
@@ -2848,7 +2862,7 @@ export function createChatInstance({
         retryHistoricalUpserts();
         historyPager.trim();
         if (pendingLiveEvictions.size) withStableViewport(releaseLiveOverflow);
-        if (pendingHistoryEvictions.size) withStableViewport(() => releaseHistoryIds([...pendingHistoryEvictions]));
+        if (pendingHistoryEvictions.size) releaseHistoryIds([...pendingHistoryEvictions]);
         return true;
     }
     function navigateHistoryAtEdge(direction) {
@@ -2856,11 +2870,9 @@ export function createChatInstance({
         const snapshot = historyPager.getState();
         if (snapshot.loading || snapshot.error || !snapshot.initialized) return;
         if (direction < 0 && reading.fromStart < 80 && snapshot.canOlder) void historyPager.edge('older');
-        else if (direction > 0 && snapshot.canNewer) {
-            // Only an unambiguous page-owned island has a physical edge. A
-            // mixed card has no chronological boundary: use the same button.
-            const ids = pageHistoryIds.get(snapshot.firstPage?.id) || new Set();
-            if (historyIslandAtEdge(messagesDiv, ids, historyNodes)) void historyPager.edge('newer');
+        else if (direction > 0 && snapshot.canNewer
+                && historyIslandAtEdge(messagesDiv, ...historyPager.newerEdgeIds())) {
+            void historyPager.edge('newer');
         }
     }
     // Only the owner's own move toward older messages puts a phone keyboard away.
@@ -2871,45 +2883,12 @@ export function createChatInstance({
     // One compact Markdown binding, released with the column.
     bindCompactMarkdown(messagesDiv);
     function retryHistoricalUpserts() {
-        if (destroyed || leaving) return;
-        const ready = [...pendingHistoryUpserts.values()].filter(row =>
-            !historyNodes(row.history_id).some(isProtected));
-        if (ready.length) applyHistoryMessages(ready, { archived: true });
+        if (destroyed || leaving || !pendingHistoryUpserts.size) return;
+        const nodes = indexHistoryNodes(messagesDiv, pendingHistoryUpserts);
+        const ready = [...pendingHistoryUpserts.values()].filter(row => !nodes.get(row.history_id)?.some(isProtected));
+        if (ready.length) withHistoryRoomUpdate(() => applyHistoryMessages(ready, { archived: true }));
     }
     document.addEventListener('selectionchange', retryHistoricalUpserts);
-
-    // Active blocks host their own running indicator.
-    const foregroundCards = () => Array.from(liveCardRecords.values()).filter((r) => isForegroundLiveCard(r) && !r.modelWaiting);
-
-    // The server's room under this client's own facts.
-    function deriveChatStatus() {
-        return roomStatusView(workState, { connected: ws.isConnected ? ws.isConnected() : true,
-            serverAnswers: ws.serverAnswersWhileDown?.() === true, catchingUp: catchUp.active,
-            ready: hostStart.ready(),
-            boot: hostStart.status().bootPhase,
-            sending: pendingSubmissions.size > 0, stopping: ownStopPress(workState, liveCardRecords) });
-    }
-
-    // A room away draws no status: its paused socket view is no outage; it derives the status again on its return.
-    function syncChatStatus() {
-        if (leaving) return false;
-        const derived = deriveChatStatus();
-        setStatus(derived);
-        return setTypingIndicatorVisible(derived.mark === 'moving' && foregroundCards().length === 0);
-    }
-
-    function setTypingIndicatorVisible(visible) {
-        const display = visible ? '' : 'none';
-        if (typingEl.style.display === display) return false;
-        return withStableViewport(() => {
-            typingEl.style.display = display;
-            return true;
-        });
-    }
-
-    function hideTypingIndicatorOnly() {
-        return setTypingIndicatorVisible(false);
-    }
 
     function revokeManagedTaskCancelAuthority(taskId) {
         cancelableTaskIds.delete(taskId);
@@ -3306,12 +3285,14 @@ export function createChatInstance({
         taskId, quizId, projectId, chatId, appendQuizMessage, isInstanceVisible,
         () => { const current = reading.claim(); reading.stick = false; return current; }, reading.scroll, options);
     const historyReveal = createHistoryReveal({ pager: historyPager, reading, feed: messagesDiv, records: liveCardRecords,
-        present: isInstanceVisible, expand: discloseLiveCard,
+        present: isInstanceVisible, expand: discloseLiveCard, expandLine: discloseLine,
+        readReview: (id, missing) => reviewHydrator.pending(id) ?? (missing ? hydrateCardReviews(id) : null),
+        reviewReady: reviewHydrator.ready,
         hydrate: hydrateShownDetails, pin: cardRowAnchors.pin, surface: taskMaps.surface });
     roomWork = createRoomWork({ page, asPanel, ws, statusBadge, messagesDiv, reading, stateSnapshots, revealQuestion,
         works: () => workState, liveCardRecords, pendingSubmissions, pendingSuggestedNames,
         cancelRunFromCard, refreshHeaderControlState, captureVisibleTimelineAnchor, restoreVisibleTimelineAnchor,
-        historyPager, showLatest, search: replies.search, surfaceRow: taskMaps.surface, hostReady: hostStart.ready, hostBoot: () => hostStart.status().bootPhase, episodes });
+        historyReveal, showLatest, search: replies.search, hostReady: hostStart.ready, hostBoot: () => hostStart.status().bootPhase, episodes });
     // Main's bar: Restart, Panic, the budget and the consciousness chip; a Project's bar is app.js's.
     header = asPanel ? null : createRoomHeader({ bar: pageHeader, ws, shade: roomWork, openDashboardTab,
         refreshState: refreshHeaderControlState });
@@ -3403,6 +3384,7 @@ export function createChatInstance({
             window.removeEventListener('ouro:language-changed', handleHistoryLanguage);
             historyPager.destroy();
             disposeReadingGestures();
+            unbindHeldTimelines();
             document.removeEventListener('selectionchange', retryHistoricalUpserts);
             chatMedia.destroy();
             roomWork?.destroy();

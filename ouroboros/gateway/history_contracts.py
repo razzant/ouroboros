@@ -264,6 +264,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     text: Required[str]
     role: Required[Literal["user", "assistant", "system"]]
     ts: Required[str]  # the stored row's time, the same string its live frame carried
+    reading_at: str  # overrides ts for merging chronological portions, never for display
     is_progress: Required[bool]
     system_type: Required[str]  # the row's kind; "" for an ordinary message
     task_id: Required[str]
@@ -389,12 +390,15 @@ class ChatHistoryCoverage(TypedDict):
     """``coverage`` v1: which coordinates this response delivered, per stream. A span is
     ``{from, to, chain, gaps}``: the coordinate range ``[from, to)`` of the stream, the chain
     witness and the gaps inside it (a line the import could not store, a segment it could not
-    import); null when the stream was not read. Stored order counts bytes under the one chain
+    import); null when the stream was not read. A stream read and holding no row keeps an
+    empty span ``[from, from)``: the progress-only continuation of a batch whose conversation
+    reached its beginning parks chat this way. Stored order counts bytes under the one chain
     ``dialog``. A room with imported history counts its chat rows in time order under
-    ``dialog-chrono-<end>`` (``-at-<position>`` around a row), and its span adds ``keys``
+    ``dialog-chrono-<end>`` (``-at-<position>`` around a row), and the span of a chat that
+    delivered rows adds ``keys``
     ``{from, to, frozen}``: the reading key ``[time, order, position]`` of the first frozen row above
-    each cut (null: the beginning or the present) and the frozen end (CLIENT_CONTRACT §5). Coverage
-    never proves the conversation's start."""
+    each cut (null: the beginning or the present) and the frozen end; an empty span carries
+    none, claiming no key coverage (CLIENT_CONTRACT §5). Coverage never proves the conversation's start."""
 
     v: int
     view: str
@@ -452,6 +456,7 @@ class ChatHistoryResponse(TypedDict, total=False):
     has_more: Required[bool]
     next_before_ts: str  # legacy, no longer sent
     next_cursor: Required[Optional[str]]  # pass back as ?cursor= for the next older page
+    continues_page: bool  # present only as true when next_cursor continues this bounded older batch
     page_cursor: Optional[str]  # re-reads this same page
     after_cursor: str  # the newest page and every ``after`` read: pass back as ?cursor= for what arrived since
     repairs: List[ChatHistoryMessage]  # an ``after`` read asked ``repair=settled``: the rows the window holds of a task

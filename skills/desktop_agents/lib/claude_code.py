@@ -28,7 +28,7 @@ import shutil
 import subprocess
 import threading
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from . import common as c
 
@@ -200,21 +200,71 @@ def _mtime(path: Optional[pathlib.Path]) -> str:
         return ""
 
 
-def _turns(rows: list[dict]) -> list[dict]:
+def _turns(rows: list[dict], latest: bool = True) -> list[dict]:
+    """The chat's words: user and assistant rows, input given while a turn ran (a ``queued_command`` prompt; a
+    ``task-notification`` is the chat's own work reporting back), each input by its recorded author (``_author``),
+    and each ``AskUserQuestion`` card: answered, where its answer is, with its questions and the answers recorded
+    (``toolUseResult``); else, where it was asked, its questions alone. When ``rows`` hold no result for it and do not
+    end at the transcript's end (``latest``), its answer may stand on a later page, and the card says so."""
+    rows = [row for row in rows if not row.get("isSidechain")]  # a subagent's records are not this chat's
+    answered = {part.get("tool_use_id") for row in rows if _answers(row) for part in _parts(row)}
+    results = {part.get("tool_use_id") for row in rows if row.get("type") == "user" for part in _parts(row)
+               if part.get("type") == "tool_result"}
     turns = []
     for row in rows:
-        if row.get("isSidechain") or row.get("type") not in ("user", "assistant"):
+        where = {"at": row.get("timestamp", ""), c.OFFSET: row.get(c.OFFSET)}
+        queued = row.get("attachment") if row.get("type") == "attachment" else None
+        if isinstance(queued, dict) and queued.get("type") == "queued_command" and queued.get(
+                "commandMode") == "prompt" and c.text_of(queued.get("prompt")).strip():
+            turns.append({**_author(queued.get("origin"), "unattributed"),
+                          "text": c.redact(c.text_of(queued["prompt"]), None), **where})
+        if row.get("type") not in ("user", "assistant"):
             continue
         message = row.get("message") if isinstance(row.get("message"), dict) else {}
         text = c.text_of(message.get("content"))
         if text.strip():
-            turns.append({"role": row["type"], "at": row.get("timestamp", ""), "text": c.redact(text),
-                          c.OFFSET: row.get(c.OFFSET)})
+            who = (_author(row.get("origin"), "system" if row.get("isMeta") or row.get("isCompactSummary") else "user")
+                   if row["type"] == "user"
+                   else {"role": "assistant"})
+            turns.append({**who, "text": c.redact(text, None), **where})
+        if result := _answers(row):
+            answers = result["answers"] if isinstance(result.get("answers"), dict) else {}
+            turns.append({**c.card({**q, "answer": answers.get(q.get("question"))} for q in result["questions"]
+                                   if isinstance(q, dict)), **where})
+        for part in _parts(row) if row["type"] == "assistant" else ():
+            if part.get("type") == "tool_use" and part.get("name") == _ASK and part.get("id") not in answered:
+                asked = (part.get("input") or {}).get("questions") if isinstance(part.get("input"), dict) else None
+                later = "" if latest or part.get("id") in results else _ANSWERED_LATER
+                turns.append({**c.card((q for q in (asked if isinstance(asked, list) else []) if isinstance(q, dict)),
+                                       title=later), **where})
     return turns
 
 
+_ASK = "AskUserQuestion"
+_ANSWERED_LATER = "Asked here; an answer, if given, is on a later page."
+
+
+def _author(origin: Any, unknown: str) -> dict:
+    """Who gave an input, as Claude Code recorded it (``origin.kind``): the person (``user``), another session's
+    letter (``peer``, with its sender's ``from`` when named), another recorded kind by its name, else ``unknown``."""
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    name = (origin.get("name") or origin.get("from")) if kind == "peer" else None
+    return {"role": {"human": "user"}.get(kind, kind) if kind else unknown, **({"from": str(name)} if name else {})}
+
+
+def _parts(row: dict) -> list:
+    content = row.get("message", {}).get("content") if isinstance(row.get("message"), dict) else None
+    return [part for part in content if isinstance(part, dict)] if isinstance(content, list) else []
+
+
+def _answers(row: dict) -> Optional[dict]:
+    """The recorded result of an answered question card on its user row (``toolUseResult``), else None."""
+    result = row.get("toolUseResult") if row.get("type") == "user" else None
+    return result if isinstance(result, dict) and isinstance(result.get("questions"), list) else None
+
+
 def _preview(path: Optional[pathlib.Path]) -> str:
-    turns = _turns(c.jsonl_tail(path, 200_000)) if path else []
+    turns = [t for t in _turns(c.jsonl_tail(path, 200_000)) if t["role"] != "card"] if path else []
     return c.redact(turns[-1]["text"], 200) if turns else ""
 
 
@@ -235,7 +285,7 @@ def read(session_id: str, last_n: int, run=None, before: Optional[int] = None, p
     # The file was checked as this session's by its last rows; a row further back that names another session (a
     # copied history) is not this session's turn.
     return {"state": state, **c.transcript(path, lambda rows: _turns(
-        [r for r in rows if str(r.get("sessionId") or session_id) == session_id]), last_n, before)}
+        [r for r in rows if str(r.get("sessionId") or session_id) == session_id], before is None), last_n, before)}
 
 
 def _profiles(profile: str = "") -> list[pathlib.Path]:

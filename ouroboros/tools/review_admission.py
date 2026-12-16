@@ -72,7 +72,7 @@ DENSITY_PROBE_EVENT = "review_density_probe"
 
 
 def density_probe_before_size_refusal(ctx: Any, model: str, sample: str, *, surface: str,
-                                       window_binding: Optional[dict] = None) -> str:
+                                       window_binding: Optional[dict] = None, window=None) -> str:
     """The triad pack's cold-start density rung; returns the shared probe's
     typed outcome (``capability_evidence.cold_start_density_probe``) plus
     ``"budget_refused"`` and ``"unavailable"`` (no ctx/drive root to record a
@@ -87,7 +87,8 @@ def density_probe_before_size_refusal(ctx: Any, model: str, sample: str, *, surf
     ``LLMClient`` seam and any failure short of the ledger's refusal (a client
     that cannot be constructed included) is the typed ``failed`` outcome, never
     an untyped infra block of the whole gate."""
-    from ouroboros.capability_evidence import cold_start_density_probe
+    from ouroboros.capability_evidence import canonical_evidence_root, cold_start_density_probe
+    from ouroboros.reviewer_window import reviewer_tokenizer
     from ouroboros.tools import review as _rv
     from ouroboros.tools.review_helpers import emit_review_event, review_drive_root
     from ouroboros.usage_accounting import BudgetExceeded
@@ -102,13 +103,14 @@ def density_probe_before_size_refusal(ctx: Any, model: str, sample: str, *, surf
             pass
 
     try:
+        tokenizer, use_local = reviewer_tokenizer(model, window, **(window_binding or {}))
         outcome = cold_start_density_probe(
             review_drive_root(ctx), _rv.LLMClient(), _progress, str(model), sample,
             task_id=str(getattr(ctx, "task_id", "") or "") or "commit_review",
-            call_type=DENSITY_PROBE_CALL_TYPE, source="commit_gate_cold_start_probe",
+            call_type=DENSITY_PROBE_CALL_TYPE, evidence_root=canonical_evidence_root(),
+            tokenizer=tokenizer, use_local=use_local,
             model_role=(window_binding or {}).get("model_role", ""),
             model_account_override=(window_binding or {}).get("credential_profile_id"),
-            use_local=bool((window_binding or {}).get("use_local")),
         )
         reason = ""
     except BudgetExceeded as exc:
@@ -245,24 +247,23 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
     if slots is not None and len(slots) != len(api_models):
         raise ValueError("Triad capacity rows must align with the frozen packet models")
     bindings = [reviewer_window_binding(slot) for slot in slots] if slots is not None else [{} for _ in api_models]
-    keys = [binding["model_role"].removeprefix("reviewer:") for binding in bindings] if slots is not None else api_models
+    keys = [str((slot.get("slot_id") if isinstance(slot, dict) else getattr(slot, "slot_id", None)) or "")
+            for slot in slots] if slots is not None else api_models
     if slots is not None and (not all(keys) or len(set(keys)) != len(keys)):
         raise ValueError("Triad capacity requires unique stable slot IDs")
+    windows = {}
 
     def _slot_input_limit(index: int) -> int:
         slot_model = api_models[index]
-        window = _rv.reviewer_context_window(slot_model, **bindings[index])
-        output_reserve, tokenizer_margin = _rv.window_scaled_reserves(
-            window,
-            output_reserve=_rv._review_output_budget(), model_id=slot_model, binding=bindings[index],
-            tokenizer_margin=50_000,
-        )
+        window = windows[index] = _rv.reviewer_context_window(slot_model, **bindings[index])
+        output_reserve, tokenizer_margin = packet_slot_reserves(slot_model, window, bindings[index])
         return max(0, _rv.calibrated_input_token_limit(
             slot_model,
             context_window=window,
             output_reserve=output_reserve,
             tokenizer_margin=tokenizer_margin,
             budget_cap=_rv.REVIEW_PROMPT_TOKEN_BUDGET,
+            binding=bindings[index],
         ))
 
     estimate_tokens = _rv.estimate_tokens
@@ -320,8 +321,8 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
                 seat = slots[index] if slots else None  # the probe is this seat's own send, admitted by its row
                 with seated_review(seat):
                     outcomes.append(density_probe_before_size_refusal(
-                        ctx, m, prompt[:DENSITY_PROBE_SAMPLE_CHARS], surface="triad_review",
-                        window_binding={**bindings[index], **({"model_role": seat.model_role} if seat else {})}))
+                        ctx, m, prompt[:DENSITY_PROBE_SAMPLE_CHARS], surface="triad_review", window=windows[index],
+                        window_binding=bindings[index]))
         from ouroboros.review_records import apply_review_model_override
         from ouroboros.model_wait import current_model_wait
         waiter = current_model_wait()
@@ -558,6 +559,14 @@ def packet_request_tokens(prompt: str, stable_prefix_len: int, layer: str) -> in
                                        for message in messages for block in (
                                            message["content"] if isinstance(message["content"], list)
                                            else [message["content"]])))
+
+
+def packet_slot_reserves(model: str, window: int, binding: dict) -> tuple:
+    """The packet gate's reply reserve and tokenizer margin for this resolved recipient."""
+    from ouroboros.tools import review as _rv
+
+    return _rv.window_scaled_reserves(window, output_reserve=_rv._review_output_budget(), tokenizer_margin=50_000,
+                                     model_id=model, binding=binding)
 
 
 def packet_seats(row_plan: dict, api_indices: Sequence[int]) -> tuple:
@@ -822,7 +831,7 @@ def seat_vectors(row_plan: dict) -> dict:
 def retrieving_brief_for_seat(*, review_root: Any, governance_root: Any, path_subject: Any, managed_subject: Any,
                               diff_text: Optional[str], layer: str, checklist_section: str, commit_message: str,
                               intent: Any, parts: Sequence[str], delegated: bool, model: str, slot_id: str,
-                              session_profile: str = "", use_local: Optional[bool] = None,
+                              session_profile: str = "", use_local: Optional[bool] = None, subagent_id: str = "",
                               task_evidence_section: str = "", drive_root: Any = None, task_id: str = "",
                               source_root: str = "", review_words: Any = None, history_root: Any = None,
                               index_tree: str = "") -> Tuple[str, dict]:
@@ -849,7 +858,7 @@ def retrieving_brief_for_seat(*, review_root: Any, governance_root: Any, path_su
         touched_manifest=touched_manifest(repo_dir, touched, tree_sha=tree_sha), touched_paths=tuple(path for _s, path in touched),
         layer=layer, checklist_section=checklist_section, parts=tuple(parts), delegated=delegated, model=model,
         slot_id=slot_id, session_profile=session_profile, use_local=use_local, task_id=task_id, source_root=source_root,
-        history_root=history_root))
+        history_root=history_root, subagent_id=subagent_id))
 
 
 BRIEF_PREPARATION_FAILED_EVENT = "review_brief_preparation_failed"
@@ -901,6 +910,7 @@ def prepare_retrieving_seats(ctx: Any, row_plan: dict, models: list, row_routes:
 
     row_plan = dict(row_plan)
     session_tasks, session_policies, brief_shas = [""] * len(models), [None] * len(models), [""] * len(models)
+    actors = row_plan.get("subagent_ids") or []
     brief_texts: dict = {}
     retrieving_manifests: list = []
     path_subject = subject if subject is not None else frozen
@@ -919,7 +929,7 @@ def prepare_retrieving_seats(ctx: Any, row_plan: dict, models: list, row_routes:
                 review_root=target_repo, governance_root=governance_root, path_subject=path_subject,
                 managed_subject=subject, diff_text=diff_text, layer=layer, checklist_section=checklist_section,
                 commit_message=commit_message, intent=intent, parts=parts, delegated=delegated,
-                model=models[i], slot_id=str(row_plan["slot_ids"][i]),
+                model=models[i], slot_id=str(row_plan["slot_ids"][i]), subagent_id=str(actors[i]) if i < len(actors) else "",
                 session_profile=str(row_plan["session_profiles"][i] or ""), use_local=row_plan["use_local"][i],
                 drive_root=getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None),
                 task_id=str(getattr(ctx, "task_id", "") or "") or "commit_review",
@@ -1025,6 +1035,7 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
             managed_subject=frozen_subject.managed, diff_text=frozen_subject.diff_text, layer=layer,
             checklist_section=checklist_section, commit_message=commit_message, intent=intent, parts=parts,
             delegated=delegated, model=model, slot_id=slot_id, session_profile=str(_field("session_profile") or ""),
+            subagent_id=str(_field("subagent_id") or ""),
             use_local=_field("use_local", None), task_evidence_section=task_evidence_section, drive_root=drive_root,
             task_id=task_id, source_root=source_root or str(drive_root or ""),  # the gate's root by default (Astra RA4D)
             review_words=frozen_subject.review_words, history_root=frozen_subject.spec.root)
@@ -1133,6 +1144,7 @@ def commit_gate_paid_seats(prepared, exited) -> list:
     models = list(prepared.get("models") or row_plan.get("models") or [])
     routes = list(prepared.get("routes") or row_plan.get("routes") or [])
     slot_ids = list(row_plan.get("slot_ids") or [])
+    actors = row_plan.get("subagent_ids") or []
     tasks, policies = list(row_plan.get("session_tasks") or []), list(row_plan.get("session_policies") or [])
     profiles, local, tiers = (list(row_plan.get(key) or [])
                               for key in ("session_profiles", "use_local", "processing_preferences"))
@@ -1165,7 +1177,8 @@ def commit_gate_paid_seats(prepared, exited) -> list:
                 packet_chars = len(json.dumps({"messages": messages}, ensure_ascii=False, default=str))
             chars = packet_chars
         binding = reviewer_window_binding({"slot_id": slot_id, "session_profile": profiles[index] if index < len(profiles) else "",
-                                           "use_local": local[index] if index < len(local) else None})
+                                           "use_local": local[index] if index < len(local) else None,
+                                           "subagent_id": actors[index] if index < len(actors) else ""})
         assigned = row_plan.get("parts") or []
         surface = panel_reporting_surface(assigned[index] if index < len(assigned) else [])
         seats.append({"surface": surface, "slot_id": slot_id, "model": str(model or ""), "prompt_chars": chars,

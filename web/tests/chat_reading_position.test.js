@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createReviewHydrator } from '../modules/review_presentation.js';
 import { createChatReadingPosition } from '../modules/chat_reading_position.js';
-import { createTimelineAnchors } from '../modules/chat_render_batch.js';
+import { createLiveCardTimelineRenderer, createTimelineAnchors, timelineScroll } from '../modules/chat_render_batch.js';
+import { ElementStub } from './chat_dom_fixture.js';
+import { createChatStatus } from '../modules/chat_status.js';
+import { room } from './work_fixture.js';
 
 // The feed rests once two frames pass without a scroll, the last scroll's own frame not one of them; what the engine
 // animates after a gesture (a key's page, a wheel's or a finger's glide) once twelve do, unless it has met the feed's
@@ -384,7 +387,7 @@ for (const input of ['wheel', 'touch']) {
 
 // A card timeline the reader scrolled inside, in a feed the keyboard resizes (style.css: its max-height follows the viewport).
 // The box sits 680 px down the feed; its passage line 440 px down its own content; anchors capture the passing line.
-function nestedRoom(t) {
+function nestedRoom(t, { updateButton = () => {} } = {}) {
     const previous = globalThis.requestAnimationFrame, frames = [];
     globalThis.requestAnimationFrame = callback => frames.push(callback);
     t.after(() => { globalThis.requestAnimationFrame = previous; });
@@ -404,7 +407,7 @@ function nestedRoom(t) {
     const anchors = { capture: () => (place.passing ? { node: line, offset: line.getBoundingClientRect().top } : null),
         restore(anchor) { if (!anchor) return false; feed.scrollTop += anchor.node.getBoundingClientRect().top - anchor.offset; return true; } };
     const reading = createChatReadingPosition({ feed, visible: () => true, alive: () => true, ready: () => true,
-        anchors, changed() {}, afterWrite() {}, activity() {}, updateButton() {} });
+        anchors, changed() {}, afterWrite() {}, activity() {}, updateButton });
     reading.bindGestures(() => {});
     reading.stick = false; reading.remember(true);
     let at = 1000;
@@ -661,6 +664,82 @@ test('a state poll while the feed\'s limit holds a lifted box back keeps the pla
     assert.deepEqual([feed.scrollTop, passage()], [533, read + 140], 'the write moved the box 30 px down the screen');
     back();
     assert.deepEqual([box.scrollTop, passage()], [411, read + 30], 'the returning passage is those 30 px lower, no more');
+});
+
+test('replaying a finished card never clamps the feed below the timeline passage being read', t => {
+    const { reading, feed, box, swipeBox, passage } = nestedRoom(t);
+    let display;
+    const displayWrites = [];
+    const typing = { style: { get display() { return display; }, set display(next) {
+        display = next;
+        displayWrites.push(next);
+        feed.scrollHeight = next === 'none' ? 964 : 1000;
+        feed.scrollTop = feed.scrollTop;  // layout enforces the feed's limit as the typing row changes
+    } } };
+    feed.ownerDocument.createElement = () => typing;
+    feed.appendChild = () => {};
+    const status = createChatStatus({ ws: {}, hostStart: { ready: () => true, status: () => ({}) },
+        workState: () => ({ room: room('working') }), liveCardRecords: new Map([['finished', { finished: true }]]),
+        pendingSubmissions: new Set(), catchingUp: () => false, isAway: () => false,
+        withStableViewport: (write, options) => reading.mutate(write, options), paintRoomWork() {} });
+    status.mountTyping(feed, 'chat');
+    status.syncChatStatus();
+    feed.scrollTop = 600;
+    swipeBox(-24);
+    assert.deepEqual([feed.scrollTop, box.scrollTop, passage()], [600, 411, 109]);
+    assert.equal(status.typingVisible(), true, 'another turn still needs the typing fallback');
+    displayWrites.length = 0;
+
+    status.withHistoryRoomUpdate(() => reading.mutate(() => {
+        status.hideTypingIndicatorOnly();  // chat.js visits the terminal card before asking for its final status
+        return status.syncChatStatus();
+    }));
+    assert.deepEqual([feed.scrollTop, box.scrollTop, passage(), displayWrites], [600, 411, 109, []]);
+    status.hideTypingIndicatorOnly();
+    assert.equal(status.typingVisible(), false, 'outside history the hide still writes immediately');
+});
+
+test('a shrinking terminal and initially hidden typing share the original anchor and activity sample', t => {
+    let active = false;
+    const samples = [];
+    const { reading, feed, box, swipeBox, passage } = nestedRoom(t, { updateButton() {
+        samples.push([feed.scrollHeight, feed.scrollTop]);
+        active &&= !reading.nearBottom(6);
+    } });
+    let body = 1000, display;
+    const typing = { style: { get display() { return display; }, set display(next) {
+        display = next;
+        feed.scrollHeight = body + (display === 'none' ? 0 : 36);
+        feed.scrollTop = feed.scrollTop;
+    } } };
+    feed.ownerDocument.createElement = () => typing;
+    feed.appendChild = () => {};
+    const card = { root: { isConnected: true }, finished: false };
+    let badgePaints = 0, workPaints = 0;
+    const status = createChatStatus({ statusBadge: { dataset: {}, set textContent(_) { badgePaints++; } },
+        ws: {}, hostStart: { ready: () => true, status: () => ({}) }, workState: () => ({ room: room('working') }),
+        liveCardRecords: new Map([['ending', card]]), pendingSubmissions: new Set(), catchingUp: () => false,
+        isAway: () => false, withStableViewport: (write, options) => reading.mutate(write, options),
+        paintRoomWork: () => workPaints++ });
+    status.mountTyping(feed, 'chat');
+    status.syncChatStatus();
+    swipeBox(-24);
+    assert.deepEqual([display, feed.scrollTop, box.scrollTop, passage()], ['none', 600, 411, 109]);
+    samples.length = badgePaints = workPaints = 0;
+    active = true;
+    status.withHistoryRoomUpdate(() => status.withHistoryRoomUpdate(() => reading.mutate(() => {
+        card.finished = true;
+        feed.scrollHeight = body = 980;  // terminal's closing sentence is shorter
+        feed.scrollTop = feed.scrollTop;  // layout enforces the temporary limit
+        assert.equal(feed.scrollTop, 580);
+        status.hideTypingIndicatorOnly();
+        status.syncChatStatus();
+        return true;
+    })));
+    assert.deepEqual([display, feed.scrollTop, box.scrollTop, passage()], ['', 600, 411, 109]);
+    assert.deepEqual(samples, [[1016, 600]], 'the activity button never samples the clamped interim feed');
+    assert.equal(active, true);
+    assert.deepEqual([badgePaints, workPaints], [1, 1]);
 });
 
 test('a feed scrollbar drag follows where it leaves the feed and pages nothing', t => {
@@ -4618,4 +4697,189 @@ test('a handle dragged a step at a time keeps the same words read, not the words
     feed.clientWidth = feed.offsetWidth = 400; feed.scrollHeight -= 340;
     reading.reflow(); frame(); frame();
     assert.equal(wordTop(55), 0, 'a move of the reader\'s finds the words anew');
+});
+
+// The reading owner and the card's renderer in one write (chat_render_batch.js keepPlace): older Notes are prepended to an open
+// timeline, or released from above the line read, while the reader is inside it. The renderer keeps the line shown where it was
+// by scrolling the box; the outer feed then has nothing to take back. A scroll of the box the reader made stays the reader's.
+function timelineRoom(t, { noteInset = 0 } = {}) {
+    const prior = { frame: globalThis.requestAnimationFrame, rect: ElementStub.prototype.getBoundingClientRect,
+        matches: ElementStub.prototype.matches, closest: ElementStub.prototype.closest, queryAll: ElementStub.prototype.querySelectorAll };
+    const frames = [];
+    globalThis.requestAnimationFrame = callback => frames.push(callback);
+    t.after(() => { globalThis.requestAnimationFrame = prior.frame; ElementStub.prototype.getBoundingClientRect = prior.rect;
+        ElementStub.prototype.matches = prior.matches; ElementStub.prototype.closest = prior.closest;
+        ElementStub.prototype.querySelectorAll = prior.queryAll; });
+    const doc = { body: {}, documentElement: {}, addEventListener() {}, removeEventListener() {}, byId: new Map(), createElement: tag => new ElementStub(tag, doc),
+        defaultView: { getComputedStyle: box => ({ overflowY: box?.isBox ? 'auto' : '' }) } };
+    // A selector as the page's own parts use them here: a class, or a data attribute with or without its value.
+    ElementStub.prototype.matches = function (selector) {
+        return selector.split(',').some((part) => {
+            const data = /^\[data-([a-z-]+)(?:="([^"]*)")?\]$/.exec(part.trim());
+            if (data) { const key = data[1].replace(/-([a-z])/g, (_all, char) => char.toUpperCase());
+                return Object.hasOwn(this.dataset, key) && (data[2] === undefined || this.dataset[key] === data[2]); }
+            return part.trim().startsWith('.') && this.classList.contains(part.trim().slice(1));
+        });
+    };
+    ElementStub.prototype.closest = function (selector) {
+        for (let node = this; node; node = node.parentElement) if (node.matches?.(selector)) return node;
+        return null;
+    };
+    // The page's combined selectors (a card's parts, its transient notes) as a browser reads them: any one of their parts.
+    ElementStub.prototype.querySelectorAll = function (selector) {
+        if (!selector.includes(',')) return prior.queryAll.call(this, selector);
+        const all = this.children.filter(child => child.nodeType !== 3).flatMap(child => [child, ...child.querySelectorAll('*')]);
+        return all.filter(node => selector.split(',').some(part => node.matches?.(part.trim())));
+    };
+    const feed = new ElementStub('div', doc);
+    feed.isConnected = true;
+    // A Notes line gains leading space when it stops being :first-child, as in style.css.
+    const inset = node => node.classList.contains('chat-live-line') && node.previousElementSibling ? noteInset : 0;
+    const height = node => node === feed ? node.clientHeight : node.modelHeight
+        ?? (node.classList.contains('chat-live-line') ? 100 + inset(node) : 0);
+    ElementStub.prototype.getBoundingClientRect = function () {
+        const parent = this.parentElement, before = parent ? parent.children.slice(0, parent.children.indexOf(this)) : [];
+        const top = (parent ? parent.getBoundingClientRect().top - parent.scrollTop + inset(parent) : 0)
+            + before.filter(node => node.nodeType !== 3).reduce((sum, node) => sum + height(node), 0);
+        return { top, bottom: top + height(this), left: 0, right: 390, width: 390, height: height(this) };
+    };
+    const mount = (parent, h, box = false) => {
+        const node = new ElementStub('div', doc);
+        node.modelHeight = h; node.isBox = box;
+        node.clientHeight = node.offsetHeight = h;
+        Object.defineProperty(node, 'scrollHeight', { get: () => box ? node.children.reduce((sum, child) => sum + height(child), 0) : h, set() {} });
+        let top = 0;
+        Object.defineProperty(node, 'scrollTop', { get: () => top,
+            set: value => { top = Math.max(0, Math.min(value, Math.max(0, node.scrollHeight - node.clientHeight))); } });
+        parent.appendChild(node);
+        return node;
+    };
+    feed.clientHeight = feed.offsetHeight = 400;
+    feed.clientWidth = feed.offsetWidth = 390;
+    feed.getBoundingClientRect = () => ({ top: 0, bottom: 400, height: 400, left: 0, right: 390, width: 390 });
+    Object.defineProperty(feed, 'scrollHeight', { get: () => feed.children.reduce((sum, child) => sum + height(child), 0), set() {} });
+    let scrolled = 0;
+    Object.defineProperty(feed, 'scrollTop', { get: () => Math.min(scrolled, feed.scrollHeight - feed.clientHeight), set: value => { scrolled = Math.max(0, value); } });
+    mount(feed, 200);
+    const card = mount(feed, 600);
+    mount(card, 100);
+    const timeline = mount(card, 300, true);
+    timeline.dataset.liveTimeline = ''; card.classList.add('chat-live-card'); mount(card, 200); mount(feed, 1600);
+    card.dataset.expanded = card.dataset.taskId = '1';
+    const records = new Map([['1', { root: card, timelineEl: timeline, items: [] }]]);
+    const record = records.get('1');
+    const plain = createTimelineAnchors({ messagesDiv: feed, liveCardRecords: records, flowTop: node => reading.flowTop(node) });
+    const anchors = { capture: (...args) => plain.captureVisibleTimelineAnchor(...args),
+        restore: (anchor, ...args) => plain.restoreVisibleTimelineAnchor(anchor, ...args), serialize: () => plain.serializeTimelineAnchor() };
+    const reading = createChatReadingPosition({ feed, visible: () => true, alive: () => true, ready: () => true, anchors,
+        changed() {}, afterWrite() {}, activity() {}, updateButton() {} });
+    reading.stick = false;
+    const renderer = createLiveCardTimelineRenderer({ withStableViewport: fn => fn(),
+        // ElementStub preserves nested markup under a figure root.
+        buildTimelineItemHtml: item => `<figure class="chat-live-line" data-live-line-key="${item.key}"><div class="chat-live-line-head">${item.key}</div></figure>` });
+    const line = key => timeline.children.find(node => node.dataset.liveLineKey === key);
+    const render = (keys, before) => {
+        record.items = keys.map(key => ({ lineKey: key, key }));
+        return renderer.renderLiveCardTimeline(record, before);
+    };
+    render(['l1', 'l2', 'l3', 'l4', 'l5']);
+    reading.bindGestures(() => {});
+    return { feed, timeline, reading, render, plain, line,
+        append: key => { const item = { lineKey: key, key }; record.items.push(item); return renderer.appendTimelineItem(item, record); },
+        retire: key => {
+            const scroll = timelineScroll(record);
+            line(key).remove();
+            // The layout has already clamped the scroll before the renderer's deferred pass can restore it.
+            timeline.scrollTop = timeline.scrollTop;
+            return render(record.items.map(item => item.key).filter(item => item !== key), { scroll, retiring: true });
+        },
+        // The reader scrolls the box: its scroll is heard, and read on the frame after.
+        scrollBox: by => { timeline.scrollTop += by; feed.listeners.get('scroll')[0]?.({ target: timeline, timeStamp: 1000 }); frames.splice(0).forEach(fn => fn()); } };
+}
+
+test('older Notes prepended to an open timeline keep the reader\'s line and the outer feed still', t => {
+    const room = timelineRoom(t), line = () => room.line('l1');
+    room.feed.scrollTop = 250; room.timeline.scrollTop = 40; room.reading.remember(true);
+    const read = line().getBoundingClientRect().top;
+    room.reading.mutate(() => {
+        room.render(['old1', 'l1', 'l2', 'l3', 'l4', 'l5']);
+        room.render(['old2', 'old1', 'l1', 'l2', 'l3', 'l4', 'l5']);
+    });
+    assert.deepEqual([room.timeline.scrollTop, line().getBoundingClientRect().top], [240, read], 'the box takes the prepended lines');
+    assert.equal(room.feed.scrollTop, 250, 'the feed takes nothing back that the box already took');
+    // Released again: the box gives back what it took, as far as it can, and the feed still has nothing to take back.
+    room.reading.mutate(() => room.render(['l1', 'l2', 'l3', 'l4', 'l5']));
+    assert.deepEqual([room.timeline.scrollTop, room.feed.scrollTop, line().getBoundingClientRect().top], [40, 250, read]);
+});
+
+for (const release of [false, true]) {
+    test(`Notes first-child inset: ${release ? 'release' : 'prepend'} keeps the words and the outer feed`, t => {
+        const room = timelineRoom(t, { noteInset: 11 });
+        const next = ['old', 'l1', 'l2', 'l3', 'l4', 'l5'];
+        if (release) room.render(next);
+        room.timeline.scrollTop = release ? 111 : 0;
+        room.feed.scrollTop = release ? 289 : 300;
+        room.reading.remember(true);
+        const anchor = room.plain.captureVisibleTimelineAnchor(), line = room.line('l1');
+        assert.equal(anchor.node, line);
+        assert.equal(anchor.scrollBox, room.timeline);
+        assert.equal(line.getBoundingClientRect().top, 0, 'l1 starts on the feed boundary');
+        const head = line.firstElementChild, top = head.getBoundingClientRect().top;
+        assert.equal(top, release ? 11 : 0, 'the first-child rule positions the words inside the line');
+        room.reading.mutate(() => release ? room.retire('old') : room.render(next));
+        assert.equal(room.line('l1'), line, 'l1 stays mounted');
+        assert.deepEqual([room.timeline.scrollTop, room.feed.scrollTop, head.getBoundingClientRect().top],
+            [release ? 0 : 111, release ? 289 : 300, top], 'the box absorbs only its own layout change');
+    });
+}
+
+test('a box the reader scrolled keeps its scroll through a prepended portion, and the feed does not move', t => {
+    const room = timelineRoom(t), line = () => room.line('l3');
+    room.feed.scrollTop = 250; room.timeline.scrollTop = 100; room.reading.remember(true);
+    room.scrollBox(60);
+    const read = line().getBoundingClientRect().top;
+    room.reading.mutate(() => room.render(['old1', 'l1', 'l2', 'l3', 'l4', 'l5']));
+    assert.equal(room.timeline.scrollTop, 260, "the reader's 160 px stay, above the 100 px the box takes for the portion");
+    assert.deepEqual([room.feed.scrollTop, line().getBoundingClientRect().top], [250, read]);
+});
+
+for (const [path, newest] of [
+    ['append', room => room.append('l6')],
+    ['reconciliation', room => room.render(['l1', 'l2', 'l3', 'l4', 'l5', 'l6'])],
+    ['reconciliation with older lines', room => room.render(['old1', 'l1', 'l2', 'l3', 'l4', 'l5', 'l6'])],
+]) {
+    test(`a pinned Notes timeline follows a new line on ${path} without pulling the outer feed`, t => {
+        const room = timelineRoom(t);
+        room.feed.scrollTop = 350; room.timeline.scrollTop = 200; room.reading.remember(true);
+        const anchor = room.plain.captureVisibleTimelineAnchor();
+        const y = anchor.node.getBoundingClientRect().top;
+        assert.equal(anchor.scrollBox, room.timeline, 'the outer feed really anchors a line in the timeline');
+        room.reading.mutate(() => newest(room));
+        assert.equal(room.timeline.scrollTop, room.timeline.scrollHeight - room.timeline.clientHeight);
+        assert.equal(room.feed.scrollTop, 350);
+        assert.equal(anchor.node.getBoundingClientRect().top, y - 100, 'the old line moves inside the timeline');
+    });
+}
+
+test('pinned Notes retirement counts an early scroll clamp toward keeping the line', t => {
+    const room = timelineRoom(t);
+    room.feed.scrollTop = 350; room.timeline.scrollTop = 200; room.reading.remember(true);
+    const anchor = room.plain.captureVisibleTimelineAnchor();
+    const y = anchor.node.getBoundingClientRect().top;
+    assert.equal(anchor.scrollBox, room.timeline);
+    room.reading.mutate(() => room.retire('l1'));
+    assert.deepEqual([room.timeline.scrollTop, room.feed.scrollTop, anchor.node.getBoundingClientRect().top], [100, 350, y]);
+});
+
+test('real inner scroll during a write leaves compensation for geometry outside Notes only', t => {
+    const room = timelineRoom(t);
+    room.feed.scrollTop = 330; room.timeline.scrollTop = 100; room.reading.remember(true);
+    const anchor = room.plain.captureVisibleTimelineAnchor();
+    const y = anchor.node.getBoundingClientRect().top;
+    assert.equal(anchor.scrollBox, room.timeline);
+    room.reading.mutate(() => {
+        room.feed.firstElementChild.modelHeight += 35;
+        room.timeline.scrollTop += 60;
+    });
+    assert.deepEqual([room.timeline.scrollTop, room.feed.scrollTop, anchor.node.getBoundingClientRect().top], [160, 365, y - 60]);
 });

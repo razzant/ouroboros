@@ -160,9 +160,10 @@ function normalizeSkillAttempt(attempt, defaults = {}, ordinal = 0) {
     const skill = text(attempt.skill || defaults.skill);
     const jobId = text(attempt.job_id || attempt.jobId);
     const recordId = text(attempt.record_id || attempt.recordId);
+    const position = attempt.history_position;
     const id = attemptIdentity(attempt, [
         text(attempt.content_hash), text(attempt.review_round),
-        text(attempt.snapshot_attempt), String(ordinal + 1),
+        text(attempt.snapshot_attempt), text(attempt.history_id || attempt.row_address) || String(ordinal + 1),
     ].join(':'));
     if (!id) return null;
     const lifecycleStatus = text(attempt.lifecycle_status || attempt.job_status);
@@ -178,6 +179,10 @@ function normalizeSkillAttempt(attempt, defaults = {}, ordinal = 0) {
     const state = lifecycleOnly
         ? normalizedState(lifecycleStatus || explicitStatus, defaults.state || 'unavailable')
         : normalizedState(rawStatus, defaults.state || 'unavailable');
+    const label = [
+        attempt.review_round != null ? `round ${attempt.review_round}` : '',
+        attempt.snapshot_attempt != null ? `attempt ${attempt.snapshot_attempt}` : '',
+    ].filter(Boolean).join(' · ');
     return {
         id,
         surface: 'skill',
@@ -191,11 +196,12 @@ function normalizeSkillAttempt(attempt, defaults = {}, ordinal = 0) {
             attempt.ts || attempt.timestamp || attempt.finished_at
             || attempt.started_at || attempt.queued_at,
         ),
+        ...(position?.source === 'chat' && Number.isSafeInteger(position.offset) ? { historyOffset: position.offset } : {}),
+        ...(attempt.history_id ? { historyId: text(attempt.history_id) } : {}),
+        ...(attempt.history_id && defaults.pageCursor ? { historyPage: { id: text(attempt.history_id), cursor: defaults.pageCursor } } : {}),
         ordinal,
-        label: [
-            attempt.review_round != null ? `round ${attempt.review_round}` : '',
-            attempt.snapshot_attempt != null ? `attempt ${attempt.snapshot_attempt}` : '',
-        ].filter(Boolean).join(' · ') || `attempt ${ordinal + 1}`,
+        label: label || `attempt ${ordinal + 1}`,
+        ...(!label ? { pageOrdinalLabel: true } : {}),
         summary: text(attempt.summary || attempt.text || attempt.terminal_reason || attempt.error)
             || (lifecycleOnly ? 'Review verdict unavailable.' : ''),
         superseded: Boolean(attempt.superseded),
@@ -212,7 +218,7 @@ function normalizeSkillAttempt(attempt, defaults = {}, ordinal = 0) {
     };
 }
 
-function normalizeSkillGroup(group, row = {}, { allowRowTaskIdFallback = true } = {}) {
+function normalizeSkillGroup(group, row = {}, { allowRowTaskIdFallback = true, pageCursor = null } = {}) {
     if (!group || typeof group !== 'object' || text(group.surface) !== 'skill') return null;
     const id = text(group.id || group.group_id);
     const ownerTaskId = text(group.presentation_owner_task_id);
@@ -231,6 +237,7 @@ function normalizeSkillGroup(group, row = {}, { allowRowTaskIdFallback = true } 
             && groupVerdict.toLowerCase() === lifecycleStatus.toLowerCase()
             && LIFECYCLE_TERMINAL_STATES.has(lifecycleStatus.toLowerCase()));
     const defaults = {
+        pageCursor,
         skill: text(group.skill || row.skill),
         status: lifecycleOnly
             ? text(group.review_status || group.review_verdict)
@@ -288,7 +295,7 @@ function normalizeSkillGroup(group, row = {}, { allowRowTaskIdFallback = true } 
         summary: text(group.summary || latest?.summary)
             || (lifecycleOnly ? 'Review verdict unavailable.' : ''),
         lifecycleOnly,
-        lifecycleStatus,
+        lifecycleStatus: savedSkill(latest) ? latest.lifecycleStatus : lifecycleStatus,
         activeCount: finiteCount(group.active_count) ?? (state === 'queued' || state === 'running' ? 1 : 0),
         attemptCount: Math.max(count, attempts.length),
         countIsAuthoritative: group.count_is_authoritative === true,
@@ -296,8 +303,8 @@ function normalizeSkillGroup(group, row = {}, { allowRowTaskIdFallback = true } 
     };
 }
 
-export function reviewGroupFromHistoryRow(row) {
-    return normalizeSkillGroup(row?.review_group, row);
+export function reviewGroupFromHistoryRow(row, pageCursor) {
+    return normalizeSkillGroup(row?.review_group, row, { pageCursor });
 }
 
 export function classifyReviewLifecycle(row) {
@@ -910,6 +917,11 @@ export function reviewGroupsFromTaskDetail(detail, ownerTaskId = '') {
     ].filter(Boolean);
 }
 
+// Match the server's saved Skill fold: stored `ts` string, then chat stream position.
+const savedSkill = attempt => attempt?.historyOffset !== undefined;
+const compareSavedSkill = (a, b) => a.timestamp === b.timestamp ? a.historyOffset - b.historyOffset
+    : a.timestamp > b.timestamp ? 1 : -1;
+
 export function mergeReviewGroup(store, incoming) {
     if (!(store instanceof Map) || !incoming?.id || !incoming.presentationOwnerTaskId) return null;
     const prior = store.get(incoming.id);
@@ -934,6 +946,7 @@ export function mergeReviewGroup(store, incoming) {
         }
         const previousTerminal = previous?.state === 'terminal' || previous?.state === 'superseded';
         const incomingActive = attempt.state === 'queued' || attempt.state === 'running';
+        if (savedSkill(previous) && savedSkill(attempt) && compareSavedSkill(attempt, previous) < 0) continue;
         const replacesCompactedPlan = (
             incoming.surface === 'plan'
             && previous?.compact === true
@@ -996,12 +1009,16 @@ export function mergeReviewGroup(store, incoming) {
     }
     const priorIds = prior.attempts.map((attempt) => attempt.id);
     const priorOnly = priorIds.filter((id) => !incomingIds.has(id));
+    const incomingSaved = savedSkill(incoming.attempts.at(-1));
+    const allSaved = incomingSaved && [...mergedById.values()].every(savedSkill);
     // A projection that contains every known attempt owns their order (for
     // example, terminal Skill history arriving after one live row). A bounded
     // projection that omits a known attempt keeps established order; a new
     // timestamped identity is inserted before a later known timestamp.
     let order;
-    if (priorOnly.length === 0) {
+    if (allSaved) {
+        order = [...mergedById.values()].sort(compareSavedSkill).map(attempt => attempt.id);
+    } else if (priorOnly.length === 0) {
         order = incoming.attempts.map((attempt) => attempt.id);
     } else {
         order = [...priorIds];
@@ -1010,8 +1027,9 @@ export function mergeReviewGroup(store, incoming) {
             const timestamp = text(attempt.timestamp);
             const insertBefore = timestamp
                 ? order.findIndex((id) => {
-                    const existing = text(mergedById.get(id)?.timestamp);
-                    return existing && existing > timestamp;
+                    const existing = mergedById.get(id);
+                    return savedSkill(existing) && savedSkill(attempt) ? compareSavedSkill(existing, attempt) > 0
+                        : text(existing?.timestamp) > timestamp;
                 })
                 : -1;
             if (insertBefore >= 0) order.splice(insertBefore, 0, attempt.id);
@@ -1030,6 +1048,10 @@ export function mergeReviewGroup(store, incoming) {
         attempts: order.map((id) => mergedById.get(id)).filter(Boolean),
         attemptCount: Math.max(prior.attemptCount || 0, incoming.attemptCount || 0, mergedById.size),
     };
+    if (allSaved) merged.attempts = merged.attempts.map((attempt, ordinal) => ({ ...attempt, ordinal,
+        superseded: ordinal < order.length - 1,
+        label: attempt.pageOrdinalLabel ? `attempt ${ordinal + 1}` : attempt.label,
+    }));
     if (records) {
         const latest = merged.attempts.at(-1);
         merged.taskPhase = taskPhase;
@@ -1057,24 +1079,6 @@ export function mergeReviewGroup(store, incoming) {
         merged.verdict = active.verdict || (merged.lifecycleOnly ? '' : merged.state);
         merged.summary = active.summary || merged.summary;
         merged.activeCount = activeAttempts.length;
-    }
-    if (incoming.lifecycleOnly && incoming.attempts.length && !activeAttempts.length) {
-        // Project a lifecycle-only group from the latest merged attempt.  A
-        // late frame for an existing attempt inherits that attempt's typed
-        // verdict; a genuinely new attempt stays neutral instead of borrowing
-        // the previous attempt's group-level PASS.
-        const latestAttempt = merged.attempts.at(-1);
-        if (latestAttempt) {
-            merged.state = latestAttempt.state;
-            merged.tone = reviewTone(
-                latestAttempt.state,
-                latestAttempt.verdict,
-                latestAttempt.lifecycleStatus,
-            );
-            merged.verdict = latestAttempt.verdict || '';
-            merged.summary = latestAttempt.summary || merged.summary;
-            merged.lifecycleOnly = Boolean(latestAttempt.lifecycleOnly);
-        }
     }
     const priorLatestAttempt = prior.attempts.at(-1);
     const mergedLatestAttempt = merged.attempts.at(-1);
@@ -1109,21 +1113,23 @@ export function mergeReviewGroup(store, incoming) {
             || text(mergedLatestAttempt.timestamp) <= text(priorLatestAttempt.timestamp)
         )
     );
-    if (omittedLatestLifecycle || delayedSemanticProjection) {
-        // A stale refresh can omit the newest terminal lifecycle row or carry
-        // an older semantic row first seen after the newer one arrived live.
-        // Both keep the header on the newest proved attempt; an unresolved
-        // lifecycle still cannot borrow the older semantic verdict.
-        merged.state = priorLatestAttempt.state;
-        merged.tone = reviewTone(
-            priorLatestAttempt.state,
-            priorLatestAttempt.verdict,
-            priorLatestAttempt.lifecycleStatus,
-        );
-        merged.verdict = priorLatestAttempt.verdict || '';
-        merged.summary = priorLatestAttempt.summary || merged.summary;
-        merged.lifecycleOnly = Boolean(priorLatestAttempt.lifecycleOnly);
-        merged.lifecycleStatus = priorLatestAttempt.lifecycleStatus || merged.lifecycleStatus;
+    // The last response may be an older page. A lifecycle-only completion
+    // also cannot supply a semantic verdict that its attempt never had.
+    const savedHeader = incomingSaved && savedSkill(mergedLatestAttempt);
+    const headerAttempt = !activeAttempts.length && (
+        savedHeader ? mergedLatestAttempt
+            : (omittedLatestLifecycle || delayedSemanticProjection ? priorLatestAttempt
+                : (incoming.lifecycleOnly && incoming.attempts.length ? mergedLatestAttempt : null))
+    );
+    if (headerAttempt) {
+        merged.state = headerAttempt.state;
+        merged.tone = reviewTone(headerAttempt.state, headerAttempt.verdict, headerAttempt.lifecycleStatus);
+        merged.verdict = headerAttempt.verdict || '';
+        merged.summary = savedHeader ? headerAttempt.summary : headerAttempt.summary || merged.summary;
+        merged.lifecycleOnly = Boolean(headerAttempt.lifecycleOnly);
+        if (savedHeader || omittedLatestLifecycle || delayedSemanticProjection) {
+            merged.lifecycleStatus = savedHeader ? headerAttempt.lifecycleStatus : headerAttempt.lifecycleStatus || merged.lifecycleStatus;
+        }
     }
     merged.initiatorTaskId = uniformAttemptInitiator(
         merged.attempts,
@@ -1288,6 +1294,7 @@ export function createReviewHydrator({ fetchDetail, applyDetail, onState = () =>
             const state = states.get(taskId);
             return !state || (!state.inFlight && !state.migrationTimer && state.lastStatus !== 'error');
         },
+        pending: id => states.get(id)?.inFlight?.then(() => states.get(id)?.inFlight),
         // `fresh`: one more read after an in-flight read; a predicate can say that its answer already supplied the fact.
         hydrate(taskIdValue, revisionValue = null, { onDomWrite = null, fresh = false } = {}) {
             const taskId = text(taskIdValue);
@@ -1543,6 +1550,15 @@ export function createReviewPresentationController({
     return {
         groups,
         render,
+        // Back restores the reader's saved opening, not a new hydrate or a toggle of the current state.
+        restoreReading({ group, expanded, facts }) {
+            const openGroup = expanded && group && !state.expandedGroups.has(group);
+            if (openGroup) state.expandedGroups.add(group);
+            if (!state.sectionExpanded || openGroup) { state.sectionExpanded = true; render(); }
+            if (!facts) return;
+            const box = Array.from(host.querySelectorAll('[data-review-facts]')).find(node => node.dataset.reviewFacts === group);
+            if (box) box.open = true;
+        },
         update(group) {
             const prior = groups.get(group?.id), merged = mergeReviewGroup(groups, group);
             if (merged && merged !== prior) render();
