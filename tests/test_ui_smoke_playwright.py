@@ -2687,7 +2687,8 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                             const main = summary.querySelector('.chat-live-summary-main').getBoundingClientRect();
                             const side = slot(summary.querySelector('.chat-live-summary-side'));
                             const rect = card.getBoundingClientRect();
-                            const title = summary.querySelector('.chat-live-title').getBoundingClientRect();
+                            // A root's name stands on its own line under its status row, a child's in its identity row.
+                            const title = card.querySelector(':scope > .chat-live-summary-button [data-live-title]').getBoundingClientRect();
                             return {
                                 id,
                                 left: rect.left,
@@ -2819,7 +2820,7 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                         const summary = card.querySelector(':scope > .chat-live-summary-button .chat-live-summary');
                         const main = summary.querySelector('.chat-live-summary-main').getBoundingClientRect();
                         const side = slot(summary.querySelector('.chat-live-summary-side'));
-                        const title = summary.querySelector('[data-live-title]').getBoundingClientRect();
+                        const title = card.querySelector(':scope > .chat-live-summary-button [data-live-title]').getBoundingClientRect();
                         return {
                             panelWidth: panel.getBoundingClientRect().width,
                             columnWidth: feed.clientWidth - parseFloat(feedStyle.paddingInlineStart)

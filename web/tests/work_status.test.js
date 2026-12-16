@@ -12,7 +12,8 @@ import {
     TASK_CONTROL_LABELS, requestStopAll, taskControlTriggerLabel,
 } from '../modules/task_control_menu.js';
 import {
-    censusTaskPhase, desiredLiveCardPhase, followRuns, mappedRuns, observeChildPhase, pausePhaseLabel, taskActivityPresentation,
+    afterHold, censusTaskPhase, desiredLiveCardPhase, followRuns, holdPress, mappedRuns, observeChildPhase, pausePhaseLabel,
+    taskActivityPresentation,
 } from '../modules/task_phase_chip.js';
 import { markView } from '../modules/status_mark.js';
 import { clockTime } from '../modules/utils.js';
@@ -360,6 +361,7 @@ test('beside a standing map a root leaves its helpers to the map once it holds t
     const view = cardWorkView({ ...work('working_call'), tails });
     assert.deepEqual([view.secondary, view.beside, view.unmapped, view.helpers, view.runs],
         ['2 subagents and 1 external run still working', '', '2 subagents still working', ['h-1', 'h-2'], '1 external run']);
+    assert.equal(view.alone, '1 external run still working', 'with no map, its line without its helpers\' count');
     // The telemetry line (chat_activity.js renderLiveCardMeta, which keeps what it said) counts the runs while the chip
     // says the work's word, none while it says a word that confirms no work or a Stop on its way, and is painted again as
     // the two part or meet. It reads the chip's typed phase, so a chip word in another language counts the same.
@@ -381,6 +383,80 @@ test('beside a standing map a root leaves its helpers to the map once it holds t
     for (const other of [{ ...record, root: { dataset: {} } }, { ...record, finished: true }, { ...record, isSubagent: true }]) {
         assert.equal(mappedRuns(other), '');
     }
+});
+
+test('a held root keeps its line with or without its helpers\' count, and its runs, every count and its own sentence say their present', () => {
+    const tail = (code, word, n) => ({ code, count: n, text: `${n} ${word}${n === 1 ? '' : 's'} still working`,
+        ids: Array.from({ length: n }, (_, i) => `${code}-${i + 1}`) });
+    const helpers = (n) => tail('helpers_running', 'subagent', n), runs = (n) => tail('delegated_running', 'external run', n);
+    const full = (extra, ...tails) => cardWorkView({ ...work('working_call'), ...extra, tails })?.secondary || '';
+    // A root's card as its chip reads it: its shown line, its map's placed cards (`placed`) when one stands.
+    const root = (map = '', placed = [], facts = {}) => {
+        const card = { dataset: { taskMap: map }, querySelector: () => null }, shown = { textContent: '' };
+        const record = { ...facts, isSubagent: false, finished: false, root: card, phaseSecondaryEl: shown,
+            subagentsEl: { querySelectorAll: () => placed.map((id) => ({ dataset: { taskId: id } })) } };
+        const sayWith = (extra, ...tails) => {
+            record.workView = cardWorkView({ ...work('working_call'), ...extra, tails });
+            shown.textContent = desiredLiveCardPhase(record).secondary || '';
+            return shown.textContent;
+        };
+        const hold = (on) => { holdPress(card, on); if (!on) afterHold(); };
+        return { say: (...tails) => sayWith({}, ...tails), sayWith, hold };
+    };
+
+    // No map. Held on an empty line, the runs that come say themselves, and their count its present.
+    let { say, sayWith, hold } = root();
+    assert.equal(say(), '');
+    hold(true);
+    assert.equal(say(runs(2)), '2 external runs still working');
+    assert.equal(say(runs(1)), '1 external run still working');
+    // Its first helpers counted under the hold leave that line as it is, its runs' count still live, none kept gone.
+    assert.equal(say(helpers(1), runs(1)), '1 external run still working');
+    assert.equal(say(helpers(2), runs(2)), '2 external runs still working');
+    assert.equal(say(helpers(2)), '');
+    // Its own sentence changing is no form kept: the line says it whole at once.
+    const stop = { because: [{ code: 'stop_requested', text: 'Stop requested: it ends at its next step' }] };
+    assert.equal(sayWith(stop, helpers(2)), full(stop, helpers(2)));
+    assert.match(full(stop, helpers(2)), /^Stop requested/);
+    assert.equal(sayWith({}, helpers(2)), '2 subagents still working', 'its sentence gone, the line says its present');
+    hold(false);
+    assert.equal(say(helpers(2)), '2 subagents still working', 'let go, it says the count');
+    // The other way: a line saying its helpers keeps saying them, their live count with the runs that come, none kept gone.
+    hold(true);
+    assert.equal(say(helpers(3), runs(1)), full({}, helpers(3), runs(1)));
+    assert.equal(say(runs(1)), '1 external run still working');
+    hold(false);
+
+    // Plain work has no view, so a fresh card's empty line (a detached one's `in background`) was never said with one:
+    // the first update under a hold, helpers and runs at once, still says the runs alone, and the count when let go.
+    for (const [facts, plain] of [[{}, ''], [{ detached: true }, 'in background']]) {
+        ({ say, sayWith, hold } = root('', [], facts));
+        assert.equal(say(), plain);
+        hold(true);
+        assert.equal(say(helpers(2), runs(1)), '1 external run still working');
+        hold(false);
+        assert.equal(say(helpers(2), runs(1)), '2 subagents and 1 external run still working');
+        // That first update bringing a new own sentence too is no form kept: it says it whole at once.
+        ({ say, sayWith, hold } = root('', [], facts));
+        assert.equal(say(), plain);
+        hold(true);
+        assert.equal(sayWith(stop, helpers(2), runs(1)), full(stop, helpers(2), runs(1)));
+        assert.match(full(stop, helpers(2), runs(1)), /^Stop requested.*2 subagents and 1 external run still working$/);
+        hold(false);
+    }
+
+    // Beside a map holding one of them: the line beside it stays empty under the hold while the census counts two.
+    ({ say, hold } = root('fork', ['helpers_running-1']));
+    assert.equal(say(), '');
+    hold(true);
+    assert.equal(say(helpers(2), runs(1)), '');
+    hold(false);
+    assert.equal(say(helpers(2), runs(1)), '2 subagents still working', 'its runs are its telemetry\'s');
+    // A count falling to the one the map shows, under a hold, still says a count, its present one.
+    hold(true);
+    assert.equal(say(helpers(1)), '1 subagent still working');
+    hold(false);
+    assert.equal(say(helpers(1)), '');
 });
 
 test('a waiting Continue the server lets the owner check offers one Resume at its own card, in its menu beside Stop', () => {

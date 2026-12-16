@@ -5,11 +5,11 @@ A reader reaches any member, the last of a wide team and a grandchild included, 
 its field and its Last, and comes back by Back, Root and the fork's centre, with a mouse, a finger and the keyboard; Back
 gives the list back with its words, its scroll and its keyboard. The member read under the root's card keeps its place
 through its own ending, a background arrival, a Reply and another pick; a quote brings it back. A settled team waits
-behind its Team door unless its reader holds it; a live grandchild brings the fork back. The root's card keeps its words
-and commands beside the fork (above it on a narrow card) and its money in its Details while the map stands; its words
-growing move no row of the fork, and a member picked under its open Details comes into view. Beside its standing map its
-chip's line leaves the team to the map, its telemetry counts its external runs and Turn into project is a named glyph;
-Team and Back keep its card where its reader holds it. A background arrival keeps
+behind its Team door unless its reader holds it; a live grandchild brings the fork back. The root's words flow around
+the fork (stand above it on a narrow card), its commands in the band under both, its money in its Details while the map
+stands; its words growing move no row of the fork, and a member picked under its open Details comes into view. Beside
+its standing map its chip's line leaves the team to the map, its telemetry counts its external runs and Turn into
+project is a named glyph; Team and Back keep its card where its reader holds it. A background arrival keeps
 the fork its reader reads and fills only a free row, the line read below it staying where it is; a press on the member
 read that came to lead a team opens that team. A quote of a line or a card in an earlier episode opens that episode and
 selects the member that holds it, never its ancestor. Each member keeps its own Details through other picks and a late
@@ -92,11 +92,12 @@ def _live(*roots):
 
 # What one root's map shows: its Team door, whether its fork or its Team list stands (else it waits behind the door), the
 # member read under the map, every member's place, what the fork's rows and centre say, and where the keyboard is. The map
-# stands in its root's card after its foot; an earlier episode's heads its own container in its successor's history.
+# stands in its root's card, its open fork in the head on a wide card and after its foot otherwise; an earlier episode's
+# heads its own container in its successor's history.
 MAP = """id => {
     const box = document.querySelector(`.chat-subagents[data-map][data-subagents-for="${id}"]`);
-    const map = box && (box.querySelector(':scope > .task-map')
-        || box.parentElement.querySelector(`:scope > .task-map[data-map-for="${id}"]`));
+    const map = box && (box.querySelector(':scope > .task-map') || box.parentElement.querySelector(
+        `:scope > .task-map[data-map-for="${id}"], :scope > .chat-live-summary-button > .task-map[data-map-for="${id}"]`));
     if (!map) return null;
     const card = box.parentElement.matches('.chat-live-card') && box.parentElement.dataset.taskId === id ? box.parentElement : null;
     const page = map.querySelector('.task-map-page'), roster = map.querySelector('.task-map-roster');
@@ -113,7 +114,9 @@ MAP = """id => {
     for (const n of rows) {
         const name = n.querySelector('.task-map-name'), meta = [...n.querySelectorAll('.task-map-meta > span')];
         nodes[n.dataset.member] = {name: name?.textContent || '', meta: meta.map((p) => p.textContent),
-            label: n.getAttribute('aria-label') || '', cut: [name, ...meta].some(cut), buds: n.querySelectorAll('.task-map-bud').length,
+            label: n.getAttribute('aria-label') || '', cut: [name, ...meta].some(cut), metaCut: meta.some(cut),
+            nameLines: name ? Math.round(name.clientHeight / parseFloat(getComputedStyle(name).lineHeight)) : 0,
+            buds: n.querySelectorAll('.task-map-bud').length,
             harness: Boolean(n.querySelector('.task-map-token > svg.task-map-mark > path')),
             basis: n.querySelector('.task-map-token')?.dataset.model || ''};
     }
@@ -248,6 +251,17 @@ def _whole(facts):
         assert not node["cut"] and not any("…" in part for part in node["meta"]), (member, node)
         if node["meta"]:
             assert node["meta"][-1].removeprefix("req. ") in node["label"], (member, node)
+
+
+def _named(facts, long=()):
+    """Every row says its member (DESIGN §5): each part of its line whole, its name in at most two lines, which a long
+    name (each of `long`) fills, its accessible name saying it whole."""
+    for member, node in facts["nodes"].items():
+        if node.get("centre"):
+            continue
+        assert not node["metaCut"] and not any("…" in part for part in node["meta"]), (member, node)
+        assert node["nameLines"] == 2 if member in long else node["nameLines"] in (1, 2), (member, node)
+        assert node["label"].startswith(node["name"]), (member, node)
 
 
 WATCH_MAP_WRITES = """root => {
@@ -1209,7 +1223,7 @@ DEPTH = """() => {
     const r = (el) => { const b = el.getBoundingClientRect(); return {l: b.left, r: b.right, w: b.width}; };
     const root = feed.querySelector(':scope > .chat-live-card[data-task-id="d-root"]');
     const deep = feed.querySelector('.chat-live-card[data-task-id="d-10"]');
-    const map = root.querySelector(':scope > .task-map');
+    const map = root.querySelector(':scope > .task-map, :scope > .chat-live-summary-button > .task-map');
     const title = deep.querySelector(':scope > .chat-live-summary-button [data-live-title]');
     const out = [...map.querySelectorAll('.task-map-head > *, .task-map-lead, .task-map-fork > *, .task-map-rows > *')]
         .filter((el) => el.getClientRects().length).map((el) => [el.className.baseVal ?? el.className, r(el)])
@@ -1901,6 +1915,9 @@ PLACE = """() => { const a = document.activeElement, card = a?.closest?.('.chat-
 APPENDIX = [_say("q-lead", "Reading the appendix.", _at("22:24"), model="claude-opus-5-5")]   # its lineage not known yet
 APPENDIX_LINEAGE = [_kid("q-lead", "p-root", "p-root", "Appendix reader", "running", "Reading the appendix.", _at("22:25"),
                          model="claude-opus-5-5")]
+# Selects the whole name of a card and returns it.
+TITLE = """id => { const t = document.querySelector(`.chat-live-card[data-task-id="${id}"] [data-live-title]`);
+    getSelection().selectAllChildren(t); return t.textContent; }"""
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
@@ -1911,33 +1928,50 @@ def test_a_late_parent_keeps_the_keyboard_and_selection_inside_the_cards_it_take
     with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750, state=state) as room:
         page = room["page"]
         # The root's card stands in the feed before its coordinator's lineage arrives, or that lineage first brings it.
-        room["emit"]((LATE if root_shown else LATE[1:]) + APPENDIX)
+        # The appendix reader's name is already its role, so it reads the same as a member: only its place changes.
+        named = [_say("q-lead", "Reading the appendix.", _at("22:24"), model="claude-opus-5-5", suggested_name="Appendix reader")]
+        room["emit"]((LATE if root_shown else LATE[1:]) + named)
         page.evaluate("giveState", with_work_fields(state))
         _settle(page)
-        # The reader opens the read grandchild's report, keeps its Details door and selects its line.
+        # The reader opens the read grandchild's report, keeps its Details door and selects its line, then presses that
+        # door again and holds it while the lineage comes: a press holds helpers' paint, never the cards a parent takes
+        # in, so the door, its keyboard and the words stand at once. A context menu then takes the press over.
         pick_on_map(page, "p-g")
         _plate_is(page, "p-lead", "p-g")
         door = page.locator('.chat-live-card[data-task-id="p-g"] > .chat-live-summary-button [data-live-disclosure]')
         door.click()
+        page.mouse.down()
         door.focus()
         assert page.evaluate(SELECT, ["p-g", DETAIL])
         seen = {"root": page.locator('#chat-messages .chat-live-card[data-task-id="p-root"]').count()}
         room["emit"](LINEAGE)
         page.wait_for_function("() => document.querySelector('.chat-live-card[data-task-id=\"p-lead\"]')"
                                ".parentElement.dataset.subagentsFor === 'p-root'")
+        seen["held"] = page.evaluate(PLACE)
+        if shot := _evidence(f"task-map/{engine}-1100-late-parent-held-{'shown' if root_shown else 'new'}-root.png"):
+            page.screenshot(path=shot)
+        page.evaluate("() => window.dispatchEvent(new MouseEvent('contextmenu'))")
         seen["grandchild"] = [_landed(page, "p-root")["plate"], page.evaluate(PLACE)]
-        # A card with no team of its own, the keyboard on its Details door, taken in the same way: the map reads it, and
-        # the reader's newer place stays theirs, never the line selected before.
+        page.mouse.move(5, 5)   # released away from the door, so that release clicks nothing the reader holds
+        page.mouse.up()
+        # A card with no team of its own, its whole name selected, the keyboard on its Details door (or nowhere), taken in
+        # the same way: the map reads it, and the reader's newer place stays theirs, never the line selected before. Its
+        # name moves into its identity row, the words selected and the keyboard with it.
         appendix = page.locator('#chat-messages > .chat-live-card[data-task-id="q-lead"] > .chat-live-summary-button [data-live-disclosure]')
         appendix.click()
         appendix.focus()
+        if not root_shown:
+            page.evaluate("() => document.activeElement?.blur()")
+        title = page.evaluate(TITLE, "q-lead")
+        assert title, title
         room["emit"](APPENDIX_LINEAGE)
         page.wait_for_function("() => document.querySelector('.chat-live-card[data-task-id=\"q-lead\"]')"
                                ".parentElement.dataset.subagentsFor === 'p-root'")
         seen["card"] = [_landed(page, "p-root")["plate"], page.evaluate(PLACE)]
-        assert seen == {"root": int(root_shown),
+        assert seen == {"root": int(root_shown), "held": {"card": "p-g", "door": True, "shown": True, "words": DETAIL},
                         "grandchild": ["p-g", {"card": "p-g", "door": True, "shown": True, "words": DETAIL}],
-                        "card": ["q-lead", {"card": "q-lead", "door": True, "shown": True, "words": ""}]}, seen
+                        "card": ["q-lead", {"card": "q-lead" if root_shown else "", "door": root_shown, "shown": True,
+                                            "words": title}]}, seen
 
 
 APPENDIX_LINE = "Reading the appendix."
@@ -2193,8 +2227,8 @@ TEAMS = [_say("d-root", "Sorting two intake piles.", _at("22:30"), suggested_nam
          _kid("d-b", "d-lead", "d-root", "Pile reader B", "running", "Reading pile B.", _at("22:32:10"), model="qwen4-max")]
 
 
-def _kid_done(cid, parent, role, ts):
-    return [_kid(cid, parent, "d-root", role, "completed", "Done.", ts, model="glm-5.3", status="completed", result="Done."),
+def _kid_done(cid, parent, role, ts, root="d-root"):
+    return [_kid(cid, parent, root, role, "completed", "Done.", ts, model="glm-5.3", status="completed", result="Done."),
             _done(cid, ts)]
 
 
@@ -2552,14 +2586,18 @@ LEDGERS = [*[_say("c-root", f"Comparing the two delivery ledgers, pass {i + 1}: 
            _kid("c-b", "c-root", "c-root", "Ledger reader B", "running", "Reading the southern ledger.", _at("22:44:10"),
                 model="glm-5.3"),
            _done("c-root", _at("22:45"), **_cost(3.25))]
-# The root's card around its map: its layout state, its head (with its title, the number its Details door counts) and its
-# foot, its line, its Details facts, the fork's rows where they stand, and its team's list.
+# The root's card around its map: its layout state, its head (with its status row, its title, the number its Details door
+# counts) and its foot, its line, its Details facts, where the map stands, the fork's rows where they stand, and its team's
+# list.
 CARD = """id => { const card = document.querySelector(`#chat-messages > .chat-live-card[data-task-id="${id}"]`);
     const r = (el) => { if (!el || !el.getClientRects().length) return null; const b = el.getBoundingClientRect();
         return {l: b.left, t: b.top, r: b.right, b: b.bottom, w: b.width, h: b.height}; };
-    const head = card.querySelector(':scope > .chat-live-summary-button'), map = card.querySelector(':scope > .task-map');
+    const head = card.querySelector(':scope > .chat-live-summary-button');
+    const map = card.querySelector(':scope > .task-map, :scope > .chat-live-summary-button > .task-map');
     const notes = head.querySelector('.chat-live-notes'), owner = map?.querySelector('.task-map-owner');
-    return {state: card.dataset.taskMap || '', expanded: card.dataset.expanded === '1', card: r(card), head: r(head),
+    return {state: card.dataset.taskMap || '', band: card.dataset.band || '', expanded: card.dataset.expanded === '1',
+        card: r(card), head: r(head),
+        row: r(head.querySelector(':scope > .chat-live-summary')), seat: !map ? '' : map.parentElement === head ? 'head' : 'card',
         title: r(head.querySelector('[data-live-title]')), foot: r(card.querySelector(':scope > .chat-live-foot')), map: r(map),
         line: card.querySelector(':scope > .chat-live-foot > [data-live-meta]').textContent,
         notes: notes?.getClientRects().length ? notes.textContent : '',
@@ -2582,11 +2620,12 @@ def _rows_stay(before, after):
 @pytest.mark.parametrize("engine,theme,width,height,coarse", [("chromium", "dark", 1100, 750, False),
                                                              ("webkit", "light", 390, 844, True)])
 def test_the_roots_card_keeps_its_words_money_and_notes_beside_its_fork(engine, theme, width, height, coarse):
-    """The root's card stands its words and commands beside its fork on a wide card and the fork under them on a narrow
-    one. While the fork stands, its money says itself in its Details, never on its line, and its compact Details door
-    counts its notes. Its Details opening and its words growing move no row of the fork beside them; a member picked
-    under its open Details comes into view above the composer. Its team's list opens across the card under the root,
-    which names it, so the list names no owner of its own."""
+    """The root's words flow around its fork on a wide card, its commands in the band under both (or beside the fork in
+    the words' column, where the fork overhangs them by more than a command), and stand over the fork on a narrow one.
+    While the fork stands, its money says itself in its Details, never on its line, and its compact Details door counts
+    its notes. Its Details opening and its words growing move no row of the fork beside them;
+    a member picked under its open Details comes into view above the composer. Its team's list opens across the card
+    under the root, which names it, so the list names no owner of its own."""
     playwright = _skip_without_smoke()
     wide = width > 600
     with playwright.sync_playwright() as pw, card_room(pw, engine, theme, width, height, coarse=coarse) as room:
@@ -2600,7 +2639,10 @@ def test_the_roots_card_keeps_its_words_money_and_notes_beside_its_fork(engine, 
             (target.tap if coarse else target.click)()
 
         first = page.evaluate(CARD, "c-root")
-        beside = first["map"]["l"] >= first["head"]["r"] - 1 if wide else first["map"]["t"] >= first["foot"]["b"] - 1
+        beside = (first["seat"] == "head" and first["map"]["l"] >= first["row"]["r"] - 1
+                  and (first["foot"]["r"] <= first["map"]["l"] if first["band"] == "beside"
+                       else first["foot"]["t"] >= first["map"]["b"]) if wide
+                  else first["seat"] == "card" and first["map"]["t"] >= first["foot"]["b"] - 1)
         seen = {"first": [first["state"], beside, "3.25" in first["line"], first["notes"].isdigit() and int(first["notes"]) >= 2,
                           [m for m, _ in first["rows"]]]}
         # Its Details open: its money stands there; the rows beside its words stay where they were.
@@ -2744,11 +2786,13 @@ def test_the_roots_face_beside_its_map_says_each_fact_once_and_team_and_back_kee
             # wherever the card is 29rem wide: under it `Team N` ends its model's row and the others the next
             # (card_b._assert_b_root), and no row of a second line stands under the facts.
             standing = card_b._band_form(facts)
-            assert standing == (form if state == "fork" else form.replace("beside", "band")), (standing, facts["card"])
+            assert standing == ("beside" if facts["footBeside"] else form.replace("beside", "band")), (standing, facts["card"])
+            assert not facts["footBeside"] or (form, state) == ("beside", "fork"), facts
             row = facts["buttons"][1:] if standing == "rows" else facts["buttons"]
             assert facts["modelBox"] and all(abs(button["t"] - row[0]["t"]) <= 1 for button in row), facts["buttons"]
-            if standing == "band":
-                assert facts["footBox"]["h"] <= facts["modelBox"]["h"] + facts["metaBox"]["h"] + 9, ("a second row", facts)
+            if standing == "band":   # the card's closing inset under a wide fork's band aside
+                assert facts["footInnerBottom"] - facts["footBox"]["t"] <= facts["modelBox"]["h"] + facts["metaBox"]["h"] + 1, \
+                    ("a second row", facts)
             heights.setdefault(state, {"card": facts["card"]["h"], "foot": facts["footBox"]["h"], "width": facts["card"]["w"]})
             return facts
 
@@ -3001,6 +3045,1142 @@ def test_a_long_name_model_and_team_keep_the_band_one_row_and_the_list_inside_th
         assert page.locator('.task-map[data-map-for="h-root"] .task-map-roster [data-back]').is_visible() and page.evaluate(JUMP_SAYS, "Last")
         if path := _evidence("task-map/webkit-820-long-heights.json"):
             Path(path).write_text(json.dumps(seen))
+
+
+# ---- 23c. Whichever side is longer, the root's words flow around its fork and its targets stay ----------------------
+ORLA = ("Ranking of the ferries, harbour cafés and timetables along the northern and southern shores of Lake Orla, with "
+        "the corrections of every earlier season")
+ORLA_LINE = ("Comparing the tide gauge series with the ferry timetables season by season, then each harbour café against "
+             "the corrections the earlier days recorded.")
+ORLA_CREW = (("o-a", "Tides"), ("o-b", "Reader of the northern harbour timetables and their corrections"),
+             ("o-c", "Reader of the southern harbour timetables and their corrections"),
+             ("o-d", "Reader of the earlier seasons' fares, cafés and their corrections"))
+# The root's card in its own coordinates: where its map is seated (`head` while its words flow around the fork, else
+# `card`, after the foot), the head's shown parts in order, each line its words take (a text range's boxes: a block
+# beside a float spans under it, its lines never do), the fork's centre and rows, its commands' starts and ends, its foot,
+# its head, its card, and its band's form (`beside` the words' column beside the fork, '' the band under both).
+FLOW = """id => { const card = document.querySelector(`#chat-messages > .chat-live-card[data-task-id="${id}"]`);
+    const c = card.getBoundingClientRect(), head = card.querySelector(':scope > .chat-live-summary-button');
+    const at = (b) => ({l: b.left - c.left, t: b.top - c.top, r: b.right - c.left, b: b.bottom - c.top});
+    const map = card.querySelector(':scope > .task-map, :scope > .chat-live-summary-button > .task-map');
+    const lines = (el) => { const out = [], walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), range = document.createRange();
+        for (let n = walk.nextNode(); n; n = walk.nextNode()) { range.selectNodeContents(n);
+            out.push(...[...range.getClientRects()].filter((b) => b.width > 0.5).map(at)); }
+        return out; };
+    return {seat: !map ? '' : map.parentElement === head ? 'head' : 'card',
+        order: [...head.children].filter((el) => el.getClientRects().length).map((el) => el.classList[0]),
+        map: map && at(map.getBoundingClientRect()), foot: at(card.querySelector(':scope > .chat-live-foot').getBoundingClientRect()),
+        words: [...lines(head.querySelector('[data-live-title]')), ...lines(head.querySelector('[data-live-activity]'))],
+        rows: [...(map?.querySelectorAll('.task-map-hub, .task-map-rows > .task-map-row') || [])]
+            .map((b) => [b.dataset.member || b.dataset.hub, at(b.getBoundingClientRect())]),
+        ends: [...card.querySelectorAll(':scope > .chat-live-foot .chat-live-actions > *')].filter((b) => b.getClientRects().length)
+            .map((b) => at(b.getBoundingClientRect()).r),
+        starts: [...card.querySelectorAll(':scope > .chat-live-foot .chat-live-actions > *')].filter((b) => b.getClientRects().length)
+            .map((b) => at(b.getBoundingClientRect()).l),
+        head: at(head.getBoundingClientRect()), card: at(c), band: card.dataset.band || ''}; }"""
+
+
+def _under_float(flow):
+    """The lines of the root's words standing neither beside its fork nor under it (subpixel-safe): none may."""
+    m = flow["map"]
+    return [w for w in flow["words"] if not (w["r"] <= m["l"] + 0.5 or w["t"] >= m["b"] - 0.5)]
+
+
+def _still(was, now, key="rows"):
+    """Whether the fork's rows (`ends`, `starts`: the commands' ends, starts) stand where they stood in their card."""
+    if key in ("ends", "starts"):
+        return len(was[key]) == len(now[key]) and all(abs(a - b) <= 0.5 for a, b in zip(was[key], now[key]))
+    return [m for m, _ in was[key]] == [m for m, _ in now[key]] and all(
+        abs(a[k] - b[k]) <= 0.5 for (_, a), (_, b) in zip(was[key], now[key]) for k in ("l", "t"))
+
+
+@pytest.mark.parametrize("engine,theme", [("webkit", "dark"), ("chromium", "light")])
+def test_the_roots_words_flow_around_its_fork_whichever_is_longer_and_its_targets_stay(engine, theme):
+    """The owner's A2 on a wide card at both extremes, swapped: short words beside one helper, the same helper beside
+    words grown long, four helpers with long names (each row's name in its two lines, whole in its accessible name),
+    then short words beside those four. Every line of the root's words stands beside the fork or under it, there at
+    the card's whole width; the band closes the card under whichever side ends lower, unless the fork overhangs the
+    words by more than the Team door: then it is the words' column beside the fork, and the fork closes the card on its
+    inset, no hole between the words and the facts (card_b._assert_b_root; the owner's A2 again for short words beside
+    four helpers). The words growing or shrinking move no row, the helpers coming no command of a band under both
+    sideways. The fork stands in the head right after the status row, so the keyboard walks it where it is seen: Tab
+    from Details lands on its centre, its rows before the foot (Chromium's Tab reaches every button). A card narrowed
+    under the wide width, and Team's list, seat the map after the foot, the keyboard kept on its row; a wide card again
+    and Back seat it in the head, the commands where they stood before Team (and unmoved by it under a band)."""
+    playwright = _skip_without_smoke()
+    state = _ferry_state("o-a", root="o-root")
+    card = '#chat-messages > .chat-live-card[data-task-id="o-root"]'
+    with playwright.sync_playwright() as pw, card_room(pw, engine, theme, 1100, 750, state=state,
+                                                      raw=_asked("o-root")) as room:
+        page = room["page"]
+        room["emit"]([_say("o-root", "Ranking.", _at("22:40"), suggested_name="Ferries", model=card_b.MODEL, cancelable=True),
+                      card_b._log("o-root", "task_metrics_event", _at("22:41"), tool_calls=14, duration_sec=60, **card_b.UNKNOWN),
+                      _kid("o-a", "o-root", "o-root", "Tides", "running", "Working through its part.", _at("22:44"),
+                           model="glm-5.3")])
+        page.evaluate("giveState", with_work_fields(state, _asked("o-root")))
+        page.wait_for_function("() => (" + MAP + ")('o-root')?.open")
+        _settle(page)
+        page.locator(card).scroll_into_view_if_needed()
+        _settle(page)
+
+        def scene(name, helpers, words=None):
+            if words:
+                title, line = words
+                page.wait_for_function("""([sel, title, line]) => { const head = document.querySelector(sel);
+                    return head.querySelector('[data-live-title]').textContent === title
+                        && head.querySelector('[data-live-activity]').textContent.includes(line); }""",
+                                       arg=[f"{card} > .chat-live-summary-button", title, line])
+            _at_rest(page, "o-root")
+            facts, flow = room["facts"]("o-root"), page.evaluate(FLOW, "o-root")
+            card_b._assert_b_root(facts, buttons=(f"Team, {helpers} subagent{'s' if helpers > 1 else ''}",
+                                                  "Turn into project", "Stop…"))
+            assert facts["beside"] and flow["seat"] == "head", (name, flow)
+            assert flow["order"][:3] == ["chat-live-summary", "task-map", "chat-live-title"], (name, flow["order"])
+            assert not _under_float(flow), (name, _under_float(flow), flow["map"])
+            # The band beside the fork stands in the words' column, from its start, the fork closing the card under it.
+            if flow["band"] == "beside":
+                foot, m = flow["foot"], flow["map"]
+                assert foot["r"] <= m["l"] + 0.5 and foot["t"] < m["b"] and abs(flow["starts"][0] - flow["head"]["l"] - 20) <= 1.5 \
+                    and abs(flow["card"]["b"] - flow["card"]["t"] - 1 - max(foot["b"], m["b"] + 16)) <= 1.5, \
+                    (name, flow)
+            facts = _map(page, "o-root")
+            # A short name says itself whole; the crew's long names fill their two lines (their rows' own contract).
+            if helpers == 1:
+                _whole(facts)
+            _named(facts, long={kid for kid, _ in ORLA_CREW[1:]})
+            if shot := _evidence(f"task-map/{engine}-1100-flow-{name}.png"):
+                page.locator(card).screenshot(path=shot)
+            return flow
+
+        short = scene("short", 1)
+        # Its words grow long: the lines under the fork take the card's width, and no row moves.
+        room["emit"]([("task_named", {"task_id": "o-root", "suggested_name": ORLA}),
+                      _say("o-root", ORLA_LINE, _at("22:45"), model=card_b.MODEL, cancelable=True)])
+        grown = scene("long", 1, (ORLA, ORLA_LINE))
+        under = [w for w in grown["words"] if w["t"] >= grown["map"]["b"] - 0.5]
+        assert _still(short, grown) and any(w["r"] > grown["map"]["l"] + 1 for w in under), (short, grown)
+        assert grown["band"] == "", ("long words beside one helper keep the band under both", grown)
+        # Narrowed under the wide width, the long words beside one helper take the card's width over the map seated
+        # after the foot; wide again, they flow around the fork as before (each form shot).
+        for width, seat in ((820, "card"), (1100, "head")):
+            page.set_viewport_size({"width": width, "height": 750})
+            page.wait_for_function("([id, seat]) => (" + FLOW + ")(id).seat === seat", arg=["o-root", seat])
+            _at_rest(page, "o-root")
+            if shot := _evidence(f"task-map/{engine}-{width}-flow-long-one.png"):
+                page.locator(card).screenshot(path=shot)
+        page.locator(card).scroll_into_view_if_needed()
+        _at_rest(page, "o-root")
+        assert _still(grown, page.evaluate(FLOW, "o-root")), ("the switch and back move no row", grown)
+        # Three more helpers with long names come: the commands keep their ends.
+        room["state"].update(_ferry_state(*(kid for kid, _ in ORLA_CREW), root="o-root"))
+        room["emit"]([_kid(kid, "o-root", "o-root", role, "running", "Working through its part.", _at(f"22:46:{i}0"),
+                           model="glm-5.3") for i, (kid, role) in enumerate(ORLA_CREW[1:])])
+        page.evaluate("giveState", with_work_fields(room["state"], _asked("o-root")))
+        page.wait_for_function("() => (" + MAP + ")('o-root').drawn.length === 5")
+        crew = scene("crew", 4)
+        assert crew["band"] == "beside" or _still(grown, crew, "ends"), (grown["ends"], crew["ends"])
+        # Its words short again beside the four: no row moves, the band closes the card under the fork.
+        room["emit"]([("task_named", {"task_id": "o-root", "suggested_name": "Ferry ranks"}),
+                      _say("o-root", "Ranked.", _at("22:47"), model=card_b.MODEL, cancelable=True)])
+        tall = scene("tall", 4, ("Ferry ranks", "Ranked."))
+        assert _still(crew, tall) and tall["map"]["b"] > max(w["b"] for w in tall["words"]), tall
+        # The owner's case (reverse-a2): short words beside four long names keep the A2's column, no hole under the words.
+        assert tall["band"] == "beside" and tall["foot"]["t"] < tall["map"]["b"], ("a hole under the words", tall)
+
+        details = page.locator(f"{card} > .chat-live-summary-button [data-live-disclosure]")
+        if engine == "chromium":
+            details.focus()
+            page.keyboard.press("Tab")
+            first = page.evaluate(KEYS_AT)
+            page.keyboard.press("Shift+Tab")
+            stops = [first, page.evaluate(KEYS_AT)]
+            page.keyboard.press("Tab")
+            for _ in range(10):
+                page.keyboard.press("Tab")
+                stops.append(page.evaluate(KEYS_AT))
+                if stops[-1] == "Team door":
+                    break
+            mapped = [stop for stop in stops[2:] if stop.startswith("row ")]
+            assert stops[:2] == ["centre o-root", "Details o-root"] and len(mapped) == 4 \
+                and stops[2:2 + len(mapped)] == mapped and stops[-1] == "Team door", stops
+
+        # A card narrowed under the wide width seats the map after its foot, the keyboard kept on its row; wide again, in
+        # the head.
+        _row(page, "o-root", "o-b").focus()
+        for width, seat in ((820, "card"), (1100, "head")):
+            page.set_viewport_size({"width": width, "height": 750})
+            page.wait_for_function("([id, seat]) => (" + FLOW + ")(id).seat === seat", arg=["o-root", seat])
+            _at_rest(page, "o-root")
+            flow = page.evaluate(FLOW, "o-root")
+            placed = (flow["order"][:3] == ["chat-live-summary", "task-map", "chat-live-title"] and not _under_float(flow)
+                      if seat == "head" else "task-map" not in flow["order"] and flow["map"]["t"] >= flow["foot"]["b"] - 1)
+            assert placed and page.evaluate(KEYS_AT) == "row o-b", (width, flow, page.evaluate(KEYS_AT))
+            # The inverse of the long words beside one: short words beside four, in each form.
+            if shot := _evidence(f"task-map/{engine}-{width}-flow-short-four.png"):
+                page.locator(card).screenshot(path=shot)
+        # Team's list stands after the foot, the commands where they were; Back seats the fork in the head again.
+        page.locator(card).scroll_into_view_if_needed()
+        _settle(page)
+        fork = page.evaluate(FLOW, "o-root")
+        _door(page, "o-root").click()
+        page.wait_for_function("() => (" + MAP + ")('o-root').list")
+        _at_rest(page, "o-root")
+        listed = page.evaluate(FLOW, "o-root")
+        assert listed["seat"] == "card" and listed["band"] == "" and (fork["band"] == "beside" or _still(fork, listed, "ends")), \
+            (fork, listed)
+        page.locator('.task-map[data-map-for="o-root"] .task-map-roster [data-back]').click()
+        page.wait_for_function("() => (" + MAP + ")('o-root').open")
+        _at_rest(page, "o-root")
+        back = page.evaluate(FLOW, "o-root")
+        assert back["seat"] == "head" and back["band"] == fork["band"] and _still(fork, back) and _still(fork, back, "ends") \
+            and _still(fork, back, "starts"), (fork, back)
+
+
+# ---- 23d. A command held while the team grows stays under the pointer ------------------------------------------
+# The trusted presses the page sees, each by the button it reached (Team by its door, the model fact as Model, else its
+# words), and how many task control menus (Stop…'s) opened.
+NAMED = "(b) => b.dataset.team ? 'Team' : b.classList.contains('card-model-fact') ? 'Model' : b.textContent.trim()"
+PRESSES = """() => { const named = """ + NAMED + """; window.presses = []; window.menus = 0;
+    for (const type of ['pointerdown', 'pointerup', 'click']) {
+        document.addEventListener(type, (e) => { const b = e.target.closest?.('button');
+            window.presses.push([type, e.isTrusted, b ? named(b) : '']); }, true); }
+    new MutationObserver((records) => { for (const r of records) for (const n of r.addedNodes) {
+        if (n.classList?.contains('task-control-menu')) window.menus += 1; } })
+        .observe(document.body, {childList: true}); }"""
+# The root's commands and model fact (each by its name, whether it is a button, and where it stands in its card's own
+# pixels), what the point `at` reaches, whether it lies outside the card, and Stop…'s menu: its box and whether its first
+# command takes a press.
+HELD = """([id, at]) => { const named = """ + NAMED + """;
+    const card = document.querySelector(`#chat-messages > .chat-live-card[data-task-id="${id}"]`);
+    const c = card.getBoundingClientRect(), hit = at && document.elementFromPoint(at[0], at[1]);
+    const b = hit?.closest('button'), menu = document.querySelector('.task-control-menu'), first = menu?.querySelector('button:enabled');
+    const r = (el) => { const x = el.getBoundingClientRect(); return {l: x.left, t: x.top, r: x.right, b: x.bottom}; };
+    return {commands: [...card.querySelectorAll(':scope > .chat-live-foot .chat-live-actions > button, :scope > .chat-live-foot .card-model-fact')]
+            .filter((el) => el.getClientRects().length).map((el) => { const x = el.getBoundingClientRect();
+                return [named(el), el.matches('button'), x.left - c.left, x.top - c.top]; }),
+        hit: b ? named(b) : '', outside: Boolean(hit) && !card.contains(hit), menu: Boolean(menu),
+        menuBox: menu ? r(menu) : null, reaches: Boolean(first) && (() => { const x = first.getBoundingClientRect();
+            return first.contains(document.elementFromPoint(x.left + x.width / 2, x.top + x.height / 2)); })()}; }"""
+STOP_BOX = """id => { const b = [...document.querySelectorAll(`#chat-messages > .chat-live-card[data-task-id="${id}"] > .chat-live-foot .chat-live-actions > button`)]
+    .find((el) => el.textContent.trim() === 'Stop…').getBoundingClientRect(); return {l: b.left, t: b.top, r: b.right, b: b.bottom}; }"""
+OVERFLOWS = "() => { const f = document.querySelector('#chat-messages'); return f.scrollHeight > f.clientHeight + 200; }"
+
+
+@pytest.mark.parametrize("engine,theme", [("webkit", "dark"), ("chromium", "light")])
+def test_a_command_held_while_helpers_arrive_takes_its_press(engine, theme):
+    """The root's words flow around its fork, so a fork that grows moves the commands under them. A reader holding a
+    command of the root's card (Stop…, its model, Team) with a still pointer while helpers arrive, the first included,
+    keeps it under the pointer: the map's background paint waits for the press to end, then comes at once. In a feed
+    followed at its end, that paint keeps the end before the click, so Stop…'s menu opens at the command where it then
+    stands and stays open, holding the card as its trigger says until a deliberate scroll closes it. The model's press
+    opens its sheet; Team let go opens its
+    list with every helper come meanwhile, and Back draws them on the fork. A context menu taking a press over (WebKit
+    then sends no release) ends the wait, and so does a pointer leaving the command while its button is still down; its
+    release elsewhere presses nothing."""
+    playwright = _skip_without_smoke()
+    crew = (*ORLA_CREW, ("o-e", "Fares"), ("o-f", "Cafés"))
+    card = '#chat-messages > .chat-live-card[data-task-id="o-root"]'
+    state = _ferry_state(root="o-root")
+
+    def given():
+        """What /api/state answers now: the root's stored record has the server offer its model control there too."""
+        return with_work_fields(room["state"], room["raw"], **room["reads"])
+
+    with playwright.sync_playwright() as pw, card_room(pw, engine, theme, 1100, 750, state=state, raw=_asked("o-root"),
+                                                      reads=card_b._stored_running(_asked("o-root"))) as room:
+        page = room["page"]
+        # Earlier notes fill the feed; the reader follows its end, where the root is the newest card, with no helper yet.
+        early = [_say(f"o-early-{i}", "An earlier and unrelated delivery note, checked in full. " * 4, _at(f"22:2{i}"),
+                      model="model-bravo-5.5") for i in range(6)]
+        room["emit"]([*early, *(_done(f"o-early-{i}", _at(f"22:2{i}:30")) for i in range(6)),
+                      _say("o-root", ORLA_LINE, _at("22:40"), suggested_name=ORLA, model=card_b.MODEL, cancelable=True)])
+        page.evaluate("giveState", given())
+        _settle(page)
+        page.locator("#chat-messages").evaluate("f => { f.scrollTop = f.scrollHeight; }")
+        _settle(page)
+        assert page.evaluate(OVERFLOWS) and page.evaluate(AT_END) and _map(page, "o-root") is None
+        page.evaluate(PRESSES)
+
+        come = [0]   # how many helpers have come
+
+        def arrive(n):
+            """Helpers up to the `n`th come, their cards in the page."""
+            room["state"].update(_ferry_state(*(kid for kid, _ in crew[:n]), root="o-root"))
+            line = "Working through its part."
+            room["emit"]([_kid(kid, "o-root", "o-root", role, "running", line, _at(f"22:46:{i}0"), model="glm-5.3")
+                          for i, (kid, role) in enumerate(crew) if come[0] <= i < n])
+            come[0] = n
+            page.evaluate("giveState", given())
+            page.wait_for_function("id => document.querySelector(`.chat-live-card[data-task-id=\"${id}\"]`)",
+                                   arg=crew[n - 1][0])
+            _settle(page)
+
+        def hold(name, n):
+            """Presses `name` and holds it, still, while helpers up to the `n`th arrive: nothing it reads moves. Returns
+            the commands as they stood before the press."""
+            before = page.evaluate(HELD, ["o-root", None])
+            command = (_door(page, "o-root") if name == "Team" else page.locator(f"{card} > .chat-live-foot .card-model-fact")
+                       if name == "Model" else page.locator(f"{card} > .chat-live-foot .chat-live-actions > button", has_text=name))
+            box = command.bounding_box()
+            at = [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2]
+            page.mouse.move(*at)
+            page.mouse.down()
+            was = _map(page, "o-root") or {}
+            arrive(n)
+            held, facts = page.evaluate(HELD, ["o-root", at]), _map(page, "o-root") or {}
+            assert held["hit"] == name and held["commands"] == before["commands"], (name, before, held)
+            assert facts.get("drawn") == was.get("drawn") and facts.get("door") == was.get("door"), (name, was, facts)
+            if shot := _evidence(f"task-map/{engine}-1100-held-{name.rstrip('…')}-{n}.png"):
+                page.screenshot(path=shot)   # the window, not the card: an element's capture would scroll it
+            return before["commands"]
+
+        def clicks():
+            return [p for p in page.evaluate("window.presses") if p[0] == "click" and p[2]]
+
+        def outside():
+            c = page.locator(card).bounding_box()
+            return next(at for at in ([c["x"] - 8, c["y"] + 24], [c["x"] + c["width"] + 12, c["y"] + 24])
+                        if page.evaluate(HELD, ["o-root", at])["outside"])
+
+        # Stop… held while the first helper comes, the feed followed at its end. Let go, the fork comes and the end is
+        # kept before the click: Stop… stands elsewhere in its card (in the window it may not move, the end being kept),
+        # its menu opens once at the command where it now stands and stays open, its first command taking a press; the
+        # end is still followed. A scroll of the feed by the reader closes it.
+        commands = page.evaluate(HELD, ["o-root", None])["commands"]
+        assert ["Model", True] in [command[:2] for command in commands], ("the model's control is offered", commands)
+        start = hold("Stop…", 1)
+        page.mouse.up()
+        page.wait_for_function("() => (" + MAP + ")('o-root')?.open")
+        _at_rest(page, "o-root")
+        moved, after = page.evaluate(STOP_BOX, "o-root"), page.evaluate(HELD, ["o-root", None])
+        assert clicks() == [["click", True, "Stop…"]] and page.evaluate("window.menus") == 1, page.evaluate("window.presses")
+        was, now = (next(command for command in commands if command[0] == "Stop…") for commands in (start, after["commands"]))
+        assert max(abs(now[2] - was[2]), abs(now[3] - was[3])) > 4 and page.evaluate(AT_END), (was, now)
+        menu = after["menuBox"]
+        assert after["menu"] and after["reaches"] and abs(menu["r"] - moved["r"]) <= 2 \
+            and min(abs(menu["t"] - moved["b"]), abs(moved["t"] - menu["b"])) <= 12, (moved, after)
+        if shot := _evidence(f"task-map/{engine}-1100-held-Stop-menu.png"):
+            page.screenshot(path=shot)
+        feed = page.locator("#chat-messages").bounding_box()
+        page.mouse.move(feed["x"] + 40, feed["y"] + feed["height"] / 2)
+        page.mouse.wheel(0, -160)
+        page.wait_for_function("() => !document.querySelector('.task-control-menu')")
+
+        # The model fact held while two more come; let go, its press opens this card's Model sheet (its head drawn without
+        # the catalogue, card_model.js), the one sheet open and its own fact expanded. Escape closes it.
+        page.locator(card).scroll_into_view_if_needed()
+        _at_rest(page, "o-root")
+        page.evaluate("window.presses = []")
+        hold("Model", 3)
+        page.mouse.up()
+        page.wait_for_selector(".ui-popup.model-sheet .card-model-head", timeout=10_000)
+        assert clicks() == [["click", True, "Model"]], page.evaluate("window.presses")
+        assert _model_sheet(page) == ONE_SHEET, ("the press opens this card's Model", _model_sheet(page))
+        page.keyboard.press("Escape")
+        page.wait_for_function("() => !document.querySelector('.ui-popup.model-sheet')")
+        assert _command(page, "Model").get_attribute("aria-expanded") == "false"
+        _at_rest(page, "o-root")
+
+        # Team held while a fourth comes; let go, it opens its list with all four, and Back draws them on the fork.
+        page.locator(card).scroll_into_view_if_needed()
+        _at_rest(page, "o-root")
+        page.evaluate("window.presses = []")
+        hold("Team", 4)
+        page.mouse.up()
+        page.wait_for_function("() => (" + MAP + ")('o-root').list")
+        listed = _at_rest(page, "o-root")
+        assert sorted(listed["listed"]) == ["o-a", "o-b", "o-c", "o-d"] and listed["door"] == "Team, 4 subagents", listed
+        assert clicks() == [["click", True, "Team"]]
+        page.locator('.task-map[data-map-for="o-root"] .task-map-roster [data-back]').click()
+        page.wait_for_function("() => (" + MAP + ")('o-root').open")
+        drawn = _at_rest(page, "o-root")["drawn"]
+        assert drawn[0] == "o-root" and sorted(drawn[1:]) == ["o-a", "o-b", "o-c", "o-d"], drawn
+
+        # Team held while a fifth comes, then a context menu takes the press over: the door counts five with the button
+        # still down; the pointer leaves the card and its release out there presses nothing.
+        page.locator(card).scroll_into_view_if_needed()
+        _at_rest(page, "o-root")
+        page.evaluate("window.presses = []")
+        hold("Team", 5)
+        page.evaluate("() => window.dispatchEvent(new MouseEvent('contextmenu'))")
+        page.wait_for_function("() => (" + MAP + ")('o-root').door === 'Team, 5 subagents'")
+        page.mouse.move(*outside(), steps=4)
+        page.mouse.up()
+        _settle(page)
+        assert not _map(page, "o-root")["list"] and not clicks(), clicks()
+
+        # Team held while a sixth comes, then the pointer leaves the card: its door counts six with the button still down,
+        # and the release out there presses nothing.
+        page.locator(card).scroll_into_view_if_needed()
+        _at_rest(page, "o-root")
+        page.evaluate("window.presses = []")
+        hold("Team", 6)
+        page.mouse.move(*outside(), steps=4)
+        page.wait_for_function("() => (" + MAP + ")('o-root').door === 'Team, 6 subagents'")
+        page.mouse.up()
+        _settle(page)
+        assert not _map(page, "o-root")["list"] and not clicks(), clicks()
+
+
+
+# The 23d room's helpers, the census counting the first `n` (its ids before or after their cards), their cards from the
+# `first` to the `last`, and the room a reader follows at its end, its root the newest card with no helper yet.
+CREW = (*ORLA_CREW, ("o-e", "Fares"), ("o-f", "Cafés"))
+ROOT = '#chat-messages > .chat-live-card[data-task-id="o-root"]'
+
+
+def _census(room, n):
+    room["state"].update(_ferry_state(*(kid for kid, _ in CREW[:n]), root="o-root"))
+    room["page"].evaluate("giveState", with_work_fields(room["state"], room["raw"], **room["reads"]))
+
+
+def _cards(room, first, last):
+    frames = [_kid(kid, "o-root", "o-root", role, "running", "Working through its part.", _at(f"22:46:{i}0"), model="glm-5.3")
+              for i, (kid, role) in enumerate(CREW) if first <= i < last]
+    room["emit"](frames)
+    room["page"].wait_for_function("id => document.querySelector(`.chat-live-card[data-task-id=\"${id}\"]`)",
+                                   arg=CREW[last - 1][0])
+    return frames
+
+
+def _followed_root(pw, engine, theme, **room):
+    state = _ferry_state(root="o-root")
+    return card_room(pw, engine, theme, 1100, 750, state=state, raw=_asked("o-root"),
+                     reads=card_b._stored_running(_asked("o-root")), **room)
+
+
+def _follow(room):
+    page = room["page"]
+    early = [_say(f"o-early-{i}", "An earlier and unrelated delivery note, checked in full. " * 4, _at(f"22:2{i}"),
+                  model="model-bravo-5.5") for i in range(6)]
+    frames = [*early, *(_done(f"o-early-{i}", _at(f"22:2{i}:30")) for i in range(6)),
+              _say("o-root", ORLA_LINE, _at("22:40"), suggested_name=ORLA, model=card_b.MODEL, cancelable=True)]
+    room["emit"](frames)
+    _census(room, 0)
+    _settle(page)
+    page.locator("#chat-messages").evaluate("f => { f.scrollTop = f.scrollHeight; }")
+    _settle(page)
+    assert page.evaluate(OVERFLOWS) and page.evaluate(AT_END) and _map(page, "o-root") is None
+    page.evaluate(PRESSES)
+    return frames
+
+
+def _clicks(page):
+    return [p for p in page.evaluate("window.presses") if p[0] == "click" and p[2]]
+
+
+def _command(page, name):
+    return (_door(page, "o-root") if name == "Team" else page.locator(f"{ROOT} > .chat-live-foot .card-model-fact")
+            if name == "Model" else page.locator(f"{ROOT} > .chat-live-foot .chat-live-actions > button", has_text=name))
+
+
+def _near(a, b):
+    return all(abs(a[k] - b[k]) <= 0.5 for k in ("l", "t", "r", "b"))
+
+
+# The Model sheets open, the cards whose model fact is expanded and the root's own: one sheet, the root's, opened.
+ONE_SHEET = {"sheets": 1, "expanded": ["o-root"], "mine": "true"}
+
+
+def _model_sheet(page):
+    return page.evaluate("""(fact) => ({ sheets: document.querySelectorAll('.ui-popup.model-sheet').length,
+        expanded: [...document.querySelectorAll('.card-model-fact[aria-expanded="true"]')]
+            .map((node) => node.closest('.chat-live-card')?.dataset.taskId),
+        mine: document.querySelector(fact)?.getAttribute('aria-expanded') })""", f"{ROOT} > .chat-live-foot .card-model-fact")
+
+
+def _line_says(page, words):
+    """Waits for the root's visible line to say `words` (FACE reads only a line that is shown)."""
+    page.wait_for_function("words => (" + FACE + ")('o-root').line.includes(words)", arg=words)
+
+
+@pytest.mark.parametrize("engine,theme", [("webkit", "dark"), ("chromium", "light")])
+def test_an_open_popup_holds_its_card_while_helpers_arrive_until_it_closes(engine, theme):
+    """Stop…'s menu opened by a click (no press held any more) on the root of a feed followed at its end. Helpers arrive,
+    the first and then two more, each census before its cards: the map's paint and the root's line wait for the menu
+    (its trigger expanded), so Stop… and the menu stand where they stood and the end is still followed. A deliberate
+    scroll still closes the menu; then the fork draws all three at once. The Model's sheet opened the same way holds a
+    fourth the same, and Escape closing it, with no press anywhere, paints it."""
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, _followed_root(pw, engine, theme) as room:
+        page = room["page"]
+        _follow(room)
+        _command(page, "Stop…").click()
+        page.wait_for_selector(".task-control-menu")
+        before, face, stop = page.evaluate(HELD, ["o-root", None]), page.evaluate(FACE, "o-root"), page.evaluate(STOP_BOX, "o-root")
+        for first, last in ((0, 1), (1, 3)):
+            _census(room, last)
+            _cards(room, first, last)
+            _settle(page)
+            now = page.evaluate(HELD, ["o-root", None])
+            assert now["menu"] and now["reaches"] and _near(now["menuBox"], before["menuBox"]) \
+                and now["commands"] == before["commands"] and _near(page.evaluate(STOP_BOX, "o-root"), stop), (last, before, now)
+            assert page.evaluate(FACE, "o-root")["line"] == face["line"] and page.evaluate(AT_END) \
+                and _map(page, "o-root") is None, (last, face, page.evaluate(FACE, "o-root"))
+        if shot := _evidence(f"task-map/{engine}-1100-open-Stop-menu-3.png"):
+            page.screenshot(path=shot)
+        feed = page.locator("#chat-messages").bounding_box()
+        page.mouse.move(feed["x"] + 40, feed["y"] + feed["height"] / 2)
+        page.mouse.wheel(0, -160)
+        page.wait_for_function("() => !document.querySelector('.task-control-menu')")
+        page.wait_for_function("() => (" + MAP + ")('o-root')?.drawn.length === 4")
+        assert page.evaluate("window.menus") == 1 and _clicks(page) == [["click", True, "Stop…"]], page.evaluate("window.presses")
+
+        page.locator(ROOT).scroll_into_view_if_needed()
+        drawn = _at_rest(page, "o-root")
+        model = _command(page, "Model")
+        model.click()
+        page.wait_for_selector(".ui-popup.model-sheet .card-model-head", timeout=10_000)
+        place = model.bounding_box()
+        _census(room, 4)
+        _cards(room, 3, 4)
+        _settle(page)
+        held = _map(page, "o-root")
+        assert held["drawn"] == drawn["drawn"] and held["door"] == drawn["door"] == "Team, 3 subagents" \
+            and model.bounding_box() == place, (drawn, held)
+        page.keyboard.press("Escape")
+        page.wait_for_function("() => !document.querySelector('.ui-popup.model-sheet')")
+        page.wait_for_function("() => (" + MAP + ")('o-root')?.door === 'Team, 4 subagents'")
+        assert len(_at_rest(page, "o-root")["drawn"]) == 5
+
+
+@pytest.mark.parametrize("engine,theme", [("webkit", "dark"), ("chromium", "light")])
+def test_a_count_of_helpers_before_their_cards_moves_nothing_under_a_held_command(engine, theme):
+    """The census may count helpers before their cards come (their first frames on their way), and the root's line then
+    keeps that count until the map holds them; their cards may as well come first. The Model's sheet opened by a click
+    before any helper holds the line while the census counts the first two; Escape, with no card come and so no map
+    watching the card, lets it say that count. Either order then, under a held command of the root's card, moves nothing:
+    the Model held while their cards come; Team held while the census counts two more, then their cards; Team held while
+    two more cards come, then their census. The line keeps the form it shows, the commands where they stood and the map
+    as drawn. Let go, the map paints at the click's capture, before the click opens the Model's sheet from where its fact
+    then stands, or Team's list with every helper come meanwhile; the fork drawn again names the first four, the list
+    every one, and the line says no count the map already shows."""
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, _followed_root(pw, engine, theme) as room:
+        page = room["page"]
+        _follow(room)
+
+        def held_through(name, *steps):
+            box = _command(page, name).bounding_box()
+            at = [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2]
+            before, line, was = page.evaluate(HELD, ["o-root", None]), page.evaluate(FACE, "o-root")["line"], _map(page, "o-root") or {}
+            page.mouse.move(*at)
+            page.mouse.down()
+            for i, step in enumerate(steps):
+                step()
+                _settle(page)
+                now, facts = page.evaluate(HELD, ["o-root", at]), _map(page, "o-root") or {}
+                assert now["hit"] == name and now["commands"] == before["commands"] \
+                    and page.evaluate(FACE, "o-root")["line"] == line, (name, i, before, now, line, page.evaluate(FACE, "o-root"))
+                assert facts.get("drawn") == was.get("drawn") and facts.get("door") == was.get("door"), (name, i, was, facts)
+            page.mouse.up()
+            return line
+
+        _command(page, "Model").click()
+        page.wait_for_selector(".ui-popup.model-sheet .card-model-head", timeout=10_000)
+        line = page.evaluate(FACE, "o-root")["line"]
+        _census(room, 2)
+        _settle(page)
+        assert page.evaluate(FACE, "o-root")["line"] == line and "still working" not in line and _map(page, "o-root") is None
+        page.keyboard.press("Escape")
+        page.wait_for_function("() => !document.querySelector('.ui-popup.model-sheet')")
+        _line_says(page, "2 subagents still working")
+        assert _map(page, "o-root") is None
+
+        page.evaluate("window.presses = []")
+        held_through("Model", lambda: _cards(room, 0, 2))
+        page.wait_for_selector(".ui-popup.model-sheet .card-model-head", timeout=10_000)
+        drawn = _at_rest(page, "o-root")["drawn"]
+        assert drawn[0] == "o-root" and sorted(drawn[1:]) == ["o-a", "o-b"] and _model_sheet(page) == ONE_SHEET \
+            and _clicks(page) == [["click", True, "Model"]], (drawn, _model_sheet(page), page.evaluate("window.presses"))
+        assert "still working" not in page.evaluate(FACE, "o-root")["line"], page.evaluate(FACE, "o-root")
+        page.keyboard.press("Escape")
+        page.wait_for_function("() => !document.querySelector('.ui-popup.model-sheet')")
+        assert _at_rest(page, "o-root")["drawn"] == drawn
+
+        for n, steps in ((4, (lambda: _census(room, 4), lambda: _cards(room, 2, 4))),
+                         (6, (lambda: _cards(room, 4, 6), lambda: _census(room, 6)))):
+            page.locator(ROOT).scroll_into_view_if_needed()
+            _at_rest(page, "o-root")
+            page.evaluate("window.presses = []")
+            held_through("Team", *steps)
+            page.wait_for_function("() => (" + MAP + ")('o-root').list")
+            listed = _at_rest(page, "o-root")
+            crew = sorted(kid for kid, _ in CREW[:n])
+            assert sorted(listed["listed"]) == crew and listed["door"] == f"Team, {n} subagents" \
+                and _clicks(page) == [["click", True, "Team"]], (n, listed, page.evaluate("window.presses"))
+            page.locator('.task-map[data-map-for="o-root"] .task-map-roster [data-back]').click()
+            page.wait_for_function("() => (" + MAP + ")('o-root')?.open")
+            fork = _at_rest(page, "o-root")
+            # The fork names the centre and at most four rows (task_map_layout.js ROWS); Team counts and lists the rest.
+            assert fork["drawn"][0] == "o-root" and len(fork["drawn"]) == 1 + min(n, 4) \
+                and set(fork["drawn"][1:]) <= set(crew) and fork["door"] == f"Team, {n} subagents", (n, fork)
+            assert "still working" not in page.evaluate(FACE, "o-root")["line"], (n, page.evaluate(FACE, "o-root"))
+
+
+def test_a_finger_on_a_command_while_helpers_arrive_mid_tap_opens_it_where_it_stands():
+    """Chromium under a real finger (trusted touchStart and touchEnd apart, sent over CDP): it sends the release's
+    pointerup before touchend and hit-tests the tap's click after it. Stop… touched in a feed followed at its end, the
+    first helper's census and card arrive between touchStart and touchEnd: nothing moves under the finger; the tap's
+    click opens Stop…'s menu once, at the command where the fork's paint then put it, the end still followed. Team
+    touched while a second helper arrives, then the touch cancelled (no click): the hold lets go, the fork draws the
+    second, and nothing is pressed."""
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, _followed_root(pw, "chromium", "light", coarse=True) as room:
+        page = room["page"]
+        _follow(room)
+        cdp = page.context.new_cdp_session(page)
+
+        def finger(kind, at=None):
+            cdp.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": [{"x": at[0], "y": at[1], "id": 1}] if at else []})
+
+        try:
+            box = _command(page, "Stop…").bounding_box()
+            at = [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2]
+            start = page.evaluate(HELD, ["o-root", None])
+            finger("touchStart", at)
+            _census(room, 1)
+            _cards(room, 0, 1)
+            now = page.evaluate(HELD, ["o-root", at])
+            assert now["hit"] == "Stop…" and now["commands"] == start["commands"] and _map(page, "o-root") is None, (start, now)
+            finger("touchEnd")
+            page.wait_for_selector(".task-control-menu")
+            page.wait_for_function("() => (" + MAP + ")('o-root')?.open")
+            moved, after = page.evaluate(STOP_BOX, "o-root"), page.evaluate(HELD, ["o-root", None])
+            assert _clicks(page) == [["click", True, "Stop…"]] and page.evaluate("window.menus") == 1, page.evaluate("window.presses")
+            was, came = (next(c for c in commands if c[0] == "Stop…") for commands in (start["commands"], after["commands"]))
+            menu = after["menuBox"]
+            assert max(abs(came[2] - was[2]), abs(came[3] - was[3])) > 4 and page.evaluate(AT_END) and after["reaches"] \
+                and min(abs(menu["t"] - moved["b"]), abs(moved["t"] - menu["b"])) <= 12, (was, came, moved, after)
+            feed = page.locator("#chat-messages").bounding_box()
+            page.mouse.move(feed["x"] + 40, feed["y"] + feed["height"] / 2)
+            page.mouse.wheel(0, -160)
+            page.wait_for_function("() => !document.querySelector('.task-control-menu')")
+
+            page.locator(ROOT).scroll_into_view_if_needed()
+            drawn = _at_rest(page, "o-root")
+            page.evaluate("window.presses = []")
+            box = _door(page, "o-root").bounding_box()
+            finger("touchStart", [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2])
+            _census(room, 2)
+            _cards(room, 1, 2)
+            assert _map(page, "o-root")["drawn"] == drawn["drawn"]
+            finger("touchCancel")
+            page.wait_for_function("() => (" + MAP + ")('o-root')?.drawn.length === 3")
+            _settle(page)
+            assert not _map(page, "o-root")["list"] and not _clicks(page), page.evaluate("window.presses")
+        finally:
+            cdp.detach()
+
+
+# What a pen's first hover after its lift finds: the root's map drawn yet, and the command under it.
+PEN_HOVER = """() => { window.hover = null; addEventListener('pointermove', (e) => {
+    if (e.pointerType !== 'pen' || window.hover) return;
+    window.hover = [Boolean(document.querySelector('.task-map[data-map-for="o-root"]')),
+        document.elementFromPoint(e.clientX, e.clientY)?.closest('button')?.textContent.trim() || '']; }); }"""
+
+
+def test_a_pen_lifted_with_no_click_keeps_its_command_held_through_its_hover_for_a_taps_time():
+    """Chromium under a pen (CDP `pointerType: "pen"`, as test_project_pin_browser.py presses one). Stop… pressed in a
+    feed followed at its end while the first helper's census and card arrive; the pen lifts with no click (a tap whose
+    click comes late, if at all) and hovers in range: its hover leaves the hold standing, Stop… under it and the fork
+    not drawn. The tap's time lets go: the fork draws the helper, and nothing is pressed."""
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, _followed_root(pw, "chromium", "light") as room:
+        page = room["page"]
+        _follow(room)
+        cdp = page.context.new_cdp_session(page)
+        try:
+            box = _command(page, "Stop…").bounding_box()
+            pen = {"x": box["x"] + box["width"] / 2, "y": box["y"] + box["height"] / 2, "pointerType": "pen"}
+            cdp.send("Input.dispatchMouseEvent", {"type": "mousePressed", "button": "left", **pen})   # clickCount 0
+            _census(room, 1)
+            _cards(room, 0, 1)
+            _settle(page)
+            if shot := _evidence("task-map/chromium-1100-pen-held-Stop.png"):
+                page.screenshot(path=shot)
+            page.evaluate(PEN_HOVER)
+            cdp.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "button": "left", **pen})
+            cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", **pen, "x": pen["x"] + 3})
+            page.wait_for_function("() => window.hover")
+            assert page.evaluate("window.hover") == [False, "Stop…"], page.evaluate("window.presses")
+            page.wait_for_function("() => (" + MAP + ")('o-root')?.open")
+            _settle(page)
+            assert not _clicks(page) and page.evaluate("window.menus") == 0, page.evaluate("window.presses")
+        finally:
+            cdp.detach()
+
+
+# Children keep a card's opened notes short (style.css), and the notes lie under its commands: at a followed end, notes
+# that shorten send every line above them down. The root's notes as drawn, whether its card holds children, and the
+# count its Details names.
+NOTES_HEIGHT = f"() => document.querySelector('{ROOT} > .chat-live-timeline').getBoundingClientRect().height"
+CHILDREN = f"() => document.querySelector('{ROOT}').hasAttribute('data-children')"
+COUNT = f"() => document.querySelector('{ROOT} > .chat-live-summary-button [data-live-count]').textContent"
+# The same of any card (`sel`): its opened notes' height and whether it holds children.
+OPEN_NOTES = """sel => { const card = document.querySelector(sel);
+    return {height: card.querySelector(':scope > .chat-live-timeline').getBoundingClientRect().height,
+            children: card.hasAttribute('data-children')}; }"""
+ROOT_NOTES = [_say("o-root", f"Step {i}: one more harbour café checked against the ferry timetable. " * 2, _at(f"22:41:{i:02d}"))
+              for i in range(1, 15)]
+# How many of the opened notes of a card (`sel`) say `words`, each its own line.
+SAID_LINES = """([sel, words]) => [...document.querySelectorAll(`${sel} > .chat-live-timeline .chat-live-line`)]
+    .filter((line) => !line.hidden && line.textContent.includes(words)).length"""
+
+
+def _open_notes(room, card=ROOT, height=900, said=("harbour café checked", 14)):
+    """Opens the Details of `card` on its long notes at the end of the followed feed, in a window `height` tall (its
+    commands well inside the feed above the notes), once they show each of their `said` lines (words, how many); returns
+    the notes' height, no child held yet."""
+    page = room["page"]
+    page.set_viewport_size({"width": 1100, "height": height})
+    page.locator(f"{card} > .chat-live-summary-button [data-live-disclosure]").click()
+    page.wait_for_function(f"([sel, words]) => ({SAID_LINES})([sel, words]) === {said[1]}", arg=[card, said[0]])
+    _settle(page)
+    page.locator("#chat-messages").evaluate("f => { f.scrollTop = f.scrollHeight; }")
+    _settle(page)
+    notes = page.evaluate(OPEN_NOTES, card)
+    assert notes["height"] > 300 and not notes["children"] and page.evaluate(OVERFLOWS) and page.evaluate(AT_END), notes
+    page.evaluate("window.presses = []")
+    return notes["height"]
+
+
+@pytest.mark.parametrize("engine,theme,hold", [("webkit", "dark", "press"), ("chromium", "light", "menu")])
+def test_a_first_helper_shortens_the_open_notes_only_once_a_held_command_lets_go(engine, theme, hold):
+    """The root at the end of a followed feed reads fifteen notes with Details open. Stop… pressed and held (WebKit), or
+    its menu open (Chromium), while the first helper's census and card come: the notes keep their height, so Stop…, its
+    menu and the end stand. Let go, the notes shorten before the click opens the menu once at Stop… where it then
+    stands, the end followed; a scroll of the feed closing the menu shortens them the same."""
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, _followed_root(pw, engine, theme) as room:
+        page = room["page"]
+        _follow(room)
+        room["emit"](ROOT_NOTES)
+        tall = _open_notes(room)
+        box = _command(page, "Stop…").bounding_box()
+        at = [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2]
+        assert page.evaluate(HELD, ["o-root", at])["hit"] == "Stop…", box
+        if hold == "press":
+            page.mouse.move(*at)
+            page.mouse.down()
+        else:
+            page.mouse.click(*at)
+            page.wait_for_selector(".task-control-menu")
+        before, stop = page.evaluate(HELD, ["o-root", at]), page.evaluate(STOP_BOX, "o-root")
+        line = page.evaluate(FACE, "o-root")["line"]
+        _census(room, 1)
+        _cards(room, 0, 1)
+        _settle(page)
+        now = page.evaluate(HELD, ["o-root", at])
+        assert page.evaluate(NOTES_HEIGHT) == tall and not page.evaluate(CHILDREN) and page.evaluate(AT_END) \
+            and _map(page, "o-root") is None and "1 child" in page.evaluate(COUNT), (tall, page.evaluate(NOTES_HEIGHT))
+        kept = now["hit"] == "Stop…" if hold == "press" \
+            else now["menu"] and now["reaches"] and _near(now["menuBox"], before["menuBox"])
+        assert kept and _near(page.evaluate(STOP_BOX, "o-root"), stop) and now["commands"] == before["commands"] \
+            and page.evaluate(FACE, "o-root")["line"] == line, (stop, before, now)
+        if hold == "press":
+            page.mouse.up()
+            page.wait_for_selector(".task-control-menu")
+            page.wait_for_function("() => (" + MAP + ")('o-root')?.open")
+        else:   # in the feed's own gutter: a wheel over the notes scrolls their own box, which leaves Stop… where it is
+            feed = page.locator("#chat-messages").bounding_box()
+            page.mouse.move(feed["x"] + feed["width"] - 40, feed["y"] + feed["height"] / 2)
+            page.mouse.wheel(0, -160)
+            page.wait_for_function("() => !document.querySelector('.task-control-menu')")
+            page.wait_for_function("() => (" + MAP + ")('o-root')?.drawn.length === 2")
+        _at_rest(page, "o-root")
+        assert page.evaluate(CHILDREN) and page.evaluate(NOTES_HEIGHT) < tall - 100 and page.evaluate("window.menus") == 1 \
+            and _clicks(page) == [["click", True, "Stop…"]], (tall, page.evaluate(NOTES_HEIGHT), page.evaluate("window.presses"))
+        if hold == "press":
+            moved, after = page.evaluate(STOP_BOX, "o-root"), page.evaluate(HELD, ["o-root", None])
+            menu = after["menuBox"]
+            assert after["menu"] and after["reaches"] and page.evaluate(AT_END) and abs(menu["r"] - moved["r"]) <= 2 \
+                and min(abs(menu["t"] - moved["b"]), abs(moved["t"] - menu["b"])) <= 12, (moved, after)
+
+
+@pytest.mark.parametrize("engine,theme", [("webkit", "light"), ("chromium", "dark")])
+def test_a_press_on_the_model_closing_stops_menu_keeps_the_open_notes_until_its_one_click(engine, theme):
+    """Stop…'s menu stands open on the root reading fifteen notes at the end of a followed feed while the first helper
+    comes, so the notes keep their height. A press straight on the model fact closes the menu before the feed takes that
+    press, and the press then holds the card: the notes, the fact, the line and the end stand while it does. Let go, the
+    notes shorten at the click's capture, and that one click opens the root's Model sheet where its fact then stands."""
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, _followed_root(pw, engine, theme) as room:
+        page = room["page"]
+        _follow(room)
+        room["emit"](ROOT_NOTES)
+        tall = _open_notes(room)
+        _command(page, "Stop…").click()
+        page.wait_for_selector(".task-control-menu")
+        _census(room, 1)
+        _cards(room, 0, 1)
+        _settle(page)
+        model, line = _command(page, "Model"), page.evaluate(FACE, "o-root")["line"]
+        box = model.bounding_box()
+        at = [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2]
+        assert page.evaluate(NOTES_HEIGHT) == tall and page.evaluate(HELD, ["o-root", at])["hit"] == "Model", box
+        page.mouse.move(*at)
+        page.mouse.down()
+        page.wait_for_function("() => !document.querySelector('.task-control-menu')")
+        _settle(page)
+        held = page.evaluate(HELD, ["o-root", at])
+        assert page.evaluate(NOTES_HEIGHT) == tall and not page.evaluate(CHILDREN) and page.evaluate(AT_END) \
+            and held["hit"] == "Model" and model.bounding_box() == box and page.evaluate(FACE, "o-root")["line"] == line \
+            and _map(page, "o-root") is None, (tall, page.evaluate(NOTES_HEIGHT), box, model.bounding_box(), held)
+        if shot := _evidence(f"task-map/{engine}-1100-held-notes-Stop-Model.png"):
+            page.screenshot(path=shot)
+        page.mouse.up()
+        page.wait_for_selector(".ui-popup.model-sheet .card-model-head", timeout=10_000)
+        _at_rest(page, "o-root")
+        assert page.evaluate(CHILDREN) and page.evaluate(NOTES_HEIGHT) < tall - 100 and page.evaluate(AT_END) \
+            and _model_sheet(page) == ONE_SHEET and page.evaluate("window.menus") == 1 \
+            and _clicks(page) == [["click", True, "Stop…"], ["click", True, "Model"]], \
+            (page.evaluate(NOTES_HEIGHT), _model_sheet(page), page.evaluate("window.presses"))
+        if shot := _evidence(f"task-map/{engine}-1100-released-notes-Stop-Model.png"):
+            page.screenshot(path=shot)
+
+
+def test_team_held_while_unplaced_helpers_are_counted_keeps_their_count_and_one_click_opens_them_all():
+    """A 620px card whose fork draws the one helper come of the two the server counts, its line saying that count. Team
+    held while the missing helper's card and a third's come, then the census counts three: those cards wait unplaced
+    for the press, so the line keeps the server's count, now three, and Team stays under the pointer throughout. Let go,
+    one click opens Team's list with all three; Back draws them on the fork, and the line leaves the count to the map."""
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, _followed_root(pw, "webkit", "light") as room:
+        page = room["page"]
+        _follow(room)
+        assert abs(card_b._size_card(page, "o-root", 620) - 620) <= 1, page.viewport_size
+        _census(room, 2)
+        _cards(room, 0, 1)
+        page.wait_for_function("() => (" + MAP + ")('o-root')?.drawn.length === 2")
+        _line_says(page, "2 subagents still working")
+        page.locator(ROOT).scroll_into_view_if_needed()
+        was = _at_rest(page, "o-root")
+        box = _door(page, "o-root").bounding_box()
+        at = [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2]
+        before = page.evaluate(HELD, ["o-root", at])
+        assert before["hit"] == "Team" and was["door"] == "Team, 1 subagent", (before, was)
+        page.evaluate("window.presses = []")
+        page.mouse.move(*at)
+        page.mouse.down()
+        for step, count in ((lambda: _cards(room, 1, 3), "2 subagents still working"),
+                            (lambda: _census(room, 3), "3 subagents still working")):
+            step()
+            _settle(page)
+            now, facts, face = page.evaluate(HELD, ["o-root", at]), _map(page, "o-root"), page.evaluate(FACE, "o-root")
+            assert now["hit"] == "Team" and now["commands"] == before["commands"] and count in face["line"], \
+                (count, before, now, face)
+            assert facts["drawn"] == was["drawn"] and facts["door"] == was["door"], (count, was, facts)
+        page.mouse.up()
+        page.wait_for_function("() => (" + MAP + ")('o-root').list")
+        listed = _at_rest(page, "o-root")
+        assert sorted(listed["listed"]) == ["o-a", "o-b", "o-c"] and listed["door"] == "Team, 3 subagents" \
+            and _clicks(page) == [["click", True, "Team"]], (listed, page.evaluate("window.presses"))
+        page.locator('.task-map[data-map-for="o-root"] .task-map-roster [data-back]').click()
+        page.wait_for_function("() => (" + MAP + ")('o-root')?.open")
+        drawn = _at_rest(page, "o-root")["drawn"]
+        assert drawn[0] == "o-root" and sorted(drawn[1:]) == ["o-a", "o-b", "o-c"] \
+            and "still working" not in page.evaluate(FACE, "o-root")["line"], (drawn, page.evaluate(FACE, "o-root"))
+
+
+@pytest.mark.parametrize("engine,theme,hold", [("webkit", "light", "press"), ("chromium", "dark", "menu")])
+def test_the_member_read_keeps_its_open_notes_while_its_first_child_comes_under_a_hold_of_its_card(engine, theme, hold):
+    """The root and the member its fork reads are one layout. Tides, read under the root at the end of a followed feed,
+    has its Details open on fourteen saved notes of its own (the room's history read again: a live note replaces the one
+    before it) when its own first child comes, under a press on those Details (WebKit) or under Stop…'s menu of the root
+    (Chromium): its notes keep their height, so the pressed Details, or the menu and the end, stand. The pointer leaving
+    Details lets that press go with no click, Escape closes the menu: then its notes shorten."""
+    playwright = _skip_without_smoke()
+    member = '.chat-live-card.subagent[data-task-id="o-a"]'
+    disclosure = f"{member} > .chat-live-summary-button [data-live-disclosure]"
+    with playwright.sync_playwright() as pw, _followed_root(pw, engine, theme) as room:
+        page = room["page"]
+        frames = _follow(room)
+        _census(room, 1)
+        frames += _cards(room, 0, 1)
+        gauges = [_kid("o-a", "o-root", "o-root", "Tides", "progress", f"Gauge {i}: one more tide series checked. " * 3,
+                       _at(f"22:47:{i:02d}"), model="glm-5.3") for i in range(1, 15)]
+        room["rows"][:] = [{**row, "history_id": f"oh-{i:02d}"} for i, row in enumerate(_history(frames + gauges))]
+        page.evaluate("() => chat.refreshHistory({revision: 1})")
+        _settle(page)
+        pick_on_map(page, "o-a")
+        _plate_is(page, "o-root", "o-a")
+        # The root's commands too inside the feed above the member's notes.
+        tall = _open_notes(room, member, 1200, ("one more tide series", 14))
+        target = page.locator(disclosure) if hold == "press" else _command(page, "Stop…")
+        box, feed = target.bounding_box(), page.locator("#chat-messages").bounding_box()
+        at = [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2]
+        assert feed["y"] <= box["y"] and box["y"] + box["height"] <= feed["y"] + feed["height"], (box, feed)
+        if hold == "press":
+            page.mouse.move(*at)
+            page.mouse.down()
+        else:
+            page.mouse.click(*at)
+            page.wait_for_selector(".task-control-menu")
+        before = page.evaluate(HELD, ["o-root", None])
+        state = _ferry_state("o-a", "o-a1", root="o-root")
+        state["active_chat_activities"][-1]["parent_task_id"] = "o-a"
+        room["state"].update(state)
+        page.evaluate("giveState", with_work_fields(room["state"], room["raw"], **room["reads"]))
+        room["emit"]([_kid("o-a1", "o-a", "o-root", "Gauge reader", "running", "Reading one gauge.", _at("22:48"),
+                           model="glm-5.3")])
+        page.wait_for_function("() => document.querySelector('.chat-live-card[data-task-id=\"o-a1\"]')")
+        _settle(page)
+        now = page.evaluate(HELD, ["o-root", None])
+        if hold == "press":
+            kept = target.bounding_box() == box and page.evaluate(
+                "([x, y, sel]) => document.querySelector(sel).contains(document.elementFromPoint(x, y))", [*at, disclosure])
+        else:
+            kept = now["menu"] and now["reaches"] and _near(now["menuBox"], before["menuBox"]) and page.evaluate(AT_END)
+        assert kept and page.evaluate(OPEN_NOTES, member) == {"height": tall, "children": False}, \
+            (box, target.bounding_box(), before, now, page.evaluate(OPEN_NOTES, member))
+        if hold == "press":
+            page.mouse.move(5, 5)   # off Details and every card: the press lets go, and its release presses nothing
+        else:
+            page.keyboard.press("Escape")
+        page.wait_for_function("sel => document.querySelector(sel).hasAttribute('data-children')", arg=member)
+        if hold == "press":
+            page.mouse.up()
+        _settle(page)
+        assert page.evaluate(OPEN_NOTES, member)["height"] < tall - 100 \
+            and _clicks(page) == ([] if hold == "press" else [["click", True, "Stop…"]]), \
+            (tall, page.evaluate(OPEN_NOTES, member), page.evaluate("window.presses"))
+
+
+# The work moved to a Project: its census and its helpers' rows in that Project's chat.
+ORLA_PORTAL = {"task_bindings": {"o-root": {"project_id": "alpha", "chat_id": 7}}, "projects": PORTAL_ALPHA["projects"]}
+# Whether the point `at` reaches the fork's centre as the root's own team token.
+ON_CENTRE = "at => Boolean(document.elementFromPoint(at[0], at[1])?.closest('.task-map-hub[data-hub=\"o-root\"]'))"
+
+
+def _fork_of_one(room):
+    """The followed root whose fork draws its first helper, at rest in the window."""
+    page = room["page"]
+    _follow(room)
+    _census(room, 1)
+    _cards(room, 0, 1)
+    page.wait_for_function("() => (" + MAP + ")('o-root')?.drawn.length === 2")
+    page.locator(ROOT).scroll_into_view_if_needed()
+    _at_rest(page, "o-root")
+
+
+@pytest.mark.parametrize("engine,theme", [("webkit", "dark"), ("chromium", "light")])
+def test_a_root_moved_to_a_project_under_a_held_command_lets_its_map_go_at_once(engine, theme):
+    """Main's root whose fork draws its first helper. Stop… pressed and held while two more come keeps the fork as it
+    was; the census then moves the work to a Project: the card turns into its portal, and its map, its Team door and its
+    fork go at once with the press still down (a map whose root ended is no map a hold keeps). The pointer leaving Stop…
+    lets the press go with no click."""
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, _followed_root(pw, engine, theme) as room:
+        page = room["page"]
+        _fork_of_one(room)
+        box = _command(page, "Stop…").bounding_box()
+        at = [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2]
+        assert page.evaluate(HELD, ["o-root", at])["hit"] == "Stop…", box
+        page.mouse.move(*at)
+        page.mouse.down()
+        _census(room, 3)
+        _cards(room, 1, 3)
+        _settle(page)
+        assert _map(page, "o-root")["drawn"] == ["o-root", "o-a"], _map(page, "o-root")
+        moved = _ferry_state(*(kid for kid, _ in CREW[:3]), root="o-root")
+        for activity in moved["active_chat_activities"]:
+            activity.update(chat_id=7, project_id="alpha")
+        room["state"].clear()
+        room["state"].update({**moved, **ORLA_PORTAL})
+        page.evaluate("giveState", with_work_fields(room["state"], room["raw"], **room["reads"]))
+        page.wait_for_function(f"() => document.querySelector('{ROOT}')?.dataset.portal === '1'")
+        page.wait_for_function("() => !document.querySelector('.task-map[data-map-for=\"o-root\"], [data-team=\"o-root\"]')")
+        assert _map(page, "o-root") is None
+        page.mouse.move(5, 5)
+        page.mouse.up()
+        _settle(page)
+        assert not page.query_selector(".task-control-menu") and _clicks(page) == [], page.evaluate("window.presses")
+
+
+@pytest.mark.parametrize("engine,theme", [("webkit", "light"), ("chromium", "dark")])
+def test_a_still_press_on_the_forks_centre_closing_stops_menu_holds_it_until_its_one_click_opens_the_team(engine, theme):
+    """Stop…'s menu stands open on the root whose fork draws its first helper while two more come, so the fork keeps
+    them off. A still press on the fork's centre (the root's own token: its team) closes the menu before the feed takes
+    that press, and the press then holds the fork, the map's own control as any other of the card: the centre stays
+    under the pointer while it does. Let go, its one click reaches the centre, whose token the paint draws again only
+    after it, and opens Team's list with all three; Back draws the three on the fork."""
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, _followed_root(pw, engine, theme) as room:
+        page = room["page"]
+        _fork_of_one(room)
+        _command(page, "Stop…").click()
+        page.wait_for_selector(".task-control-menu")
+        _census(room, 3)
+        _cards(room, 1, 3)
+        _settle(page)
+        hub = page.locator('.task-map[data-map-for="o-root"] .task-map-hub')
+        box = hub.bounding_box()
+        at = [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2]
+        assert _map(page, "o-root")["drawn"] == ["o-root", "o-a"] and page.evaluate(ON_CENTRE, at), (box, _map(page, "o-root"))
+        page.mouse.move(*at)
+        page.mouse.down()
+        page.wait_for_function("() => !document.querySelector('.task-control-menu')")
+        _settle(page)
+        assert hub.bounding_box() == box and page.evaluate(ON_CENTRE, at) \
+            and _map(page, "o-root")["drawn"] == ["o-root", "o-a"], (box, hub.bounding_box(), _map(page, "o-root"))
+        page.mouse.up()
+        page.wait_for_function("() => (" + MAP + ")('o-root')?.list")
+        listed = _at_rest(page, "o-root")
+        assert sorted(listed["listed"]) == ["o-a", "o-b", "o-c"] and listed["door"] == "Team, 3 subagents", listed
+        page.locator('.task-map[data-map-for="o-root"] .task-map-roster [data-back]').click()
+        page.wait_for_function("() => (" + MAP + ")('o-root')?.open")
+        drawn = _at_rest(page, "o-root")["drawn"]
+        assert drawn[0] == "o-root" and sorted(drawn[1:]) == ["o-a", "o-b", "o-c"], drawn
+
+
+@pytest.mark.parametrize("engine,theme,census_first", [("webkit", "dark", True), ("chromium", "light", False)])
+def test_a_count_falling_to_the_helpers_drawn_under_held_details_still_says_a_count(engine, theme, census_first):
+    """A 620px card whose fork draws the one helper come of the two the server counts, its line saying that count, the
+    census come before the cards or after them. Details held while the census falls to the helper the fork draws: the
+    line still says a count, now one, so its words wrap as they did, and Details, the commands and the card stand. Let
+    go, the one click opens Details and the line leaves the team to the map. Two counted again and Details held again,
+    the census then counting none takes the count off the line at once, under the press; that press, taken over by a
+    context menu, presses nothing."""
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, _followed_root(pw, engine, theme) as room:
+        page = room["page"]
+        _follow(room)
+        assert abs(card_b._size_card(page, "o-root", 620) - 620) <= 1, page.viewport_size
+        arrive = (lambda: _census(room, 2), lambda: _cards(room, 0, 1))
+        for step in arrive if census_first else arrive[::-1]:
+            step()
+            _settle(page)
+        page.wait_for_function("() => (" + MAP + ")('o-root')?.drawn.length === 2")
+        _line_says(page, "2 subagents still working")
+        page.locator(ROOT).scroll_into_view_if_needed()
+        _at_rest(page, "o-root")
+        details = page.locator(f"{ROOT} > .chat-live-summary-button [data-live-disclosure]")
+        box, face = details.bounding_box(), page.evaluate(FACE, "o-root")
+        at = [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2]
+        before = page.evaluate(HELD, ["o-root", at])
+        page.evaluate("window.presses = []")
+        page.mouse.move(*at)
+        page.mouse.down()
+        _census(room, 1)
+        _settle(page)
+        now, held = page.evaluate(HELD, ["o-root", at]), page.evaluate(FACE, "o-root")
+        assert "1 subagent still working" in held["line"] and held["top"] == face["top"] and details.bounding_box() == box \
+            and now["commands"] == before["commands"], (face, held, box, details.bounding_box(), before, now)
+        if shot := _evidence(f"task-map/{engine}-620-held-partial-census.png"):
+            page.screenshot(path=shot)   # the page as it stands: an element's shot would scroll under the press
+        page.mouse.up()
+        page.wait_for_function("() => !(" + FACE + ")('o-root').line.includes('still working')")
+        _at_rest(page, "o-root")
+        details_once = ["Details"]   # the one click, by its button's last word (its count of notes before it)
+        assert [c[2].split()[-1] for c in _clicks(page)] == details_once \
+            and details.get_attribute("aria-expanded") == "true", page.evaluate("window.presses")
+        if shot := _evidence(f"task-map/{engine}-620-released-partial-census.png"):
+            page.locator(ROOT).screenshot(path=shot)
+        _census(room, 2)
+        _line_says(page, "2 subagents still working")
+        _at_rest(page, "o-root")
+        details.scroll_into_view_if_needed()
+        box = details.bounding_box()
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.mouse.down()
+        _census(room, 0)
+        page.wait_for_function("() => !(" + FACE + ")('o-root').line.includes('still working')", timeout=5_000)
+        page.evaluate("() => window.dispatchEvent(new MouseEvent('contextmenu'))")
+        page.mouse.move(5, 5)
+        page.mouse.up()
+        _settle(page)
+        assert [c[2].split()[-1] for c in _clicks(page)] == details_once, page.evaluate("window.presses")
+
+
+@pytest.mark.parametrize("engine,theme", [("webkit", "light"), ("chromium", "dark")])
+def test_a_count_gone_under_held_details_keeps_its_row_until_their_one_click(engine, theme):
+    """A 620px card at the end of a followed feed, its line counting two helpers on a row of its own under the chip.
+    Details held while the census comes to count none: the line and the chip's name count nobody at once, and the row
+    those words took stays, so Details and the commands stand where they stood and the feed's end is still followed. Let
+    go, the one click opens Details and the row goes."""
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, _followed_root(pw, engine, theme) as room:
+        page = room["page"]
+        _follow(room)
+        assert abs(card_b._size_card(page, "o-root", 620) - 620) <= 1, page.viewport_size
+        _census(room, 2)
+        _cards(room, 0, 1)
+        page.wait_for_function("() => (" + MAP + ")('o-root')?.drawn.length === 2")
+        _line_says(page, "2 subagents still working")
+        _at_rest(page, "o-root")
+        page.locator("#chat-messages").evaluate("f => { f.scrollTop = f.scrollHeight; }")
+        _at_rest(page, "o-root")
+        details, chip, line = (page.locator(f"{ROOT} > .chat-live-summary-button [data-live-{part}]")
+                               for part in ("disclosure", "phase", "phase-secondary"))
+        box, word, row = (part.bounding_box() for part in (details, chip, line))
+        assert row["y"] >= word["y"] + word["height"] and page.evaluate(OVERFLOWS) and page.evaluate(AT_END), (word, row)
+        before = page.evaluate(HELD, ["o-root", None])["commands"]
+        page.evaluate("window.presses = []")
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.mouse.down()
+        _census(room, 0)
+        page.wait_for_function("() => !(" + FACE + ")('o-root').line.includes('still working')", timeout=5_000)
+        _settle(page)
+        assert "still working" not in chip.get_attribute("aria-label"), chip.get_attribute("aria-label")
+        held = page.evaluate(HELD, ["o-root", None])["commands"]
+        assert details.bounding_box() == box and held == before and page.evaluate(AT_END), \
+            (box, details.bounding_box(), before, held)
+        if shot := _evidence(f"task-map/{engine}-620-held-count-gone.png"):
+            page.screenshot(path=shot)   # the page as it stands: an element's shot would scroll under the press
+        page.mouse.up()
+        _at_rest(page, "o-root")
+        assert [c[2].split()[-1] for c in _clicks(page)] == ["Details"] \
+            and details.get_attribute("aria-expanded") == "true" and line.is_hidden(), page.evaluate("window.presses")
+        if shot := _evidence(f"task-map/{engine}-620-released-count-gone.png"):
+            page.locator(ROOT).screenshot(path=shot)
+
+
+@pytest.mark.parametrize("engine,theme", [("webkit", "dark"), ("chromium", "light")])
+def test_a_finished_roots_stop_withdrawn_under_its_open_menu_lets_its_settled_team_wait_behind_its_door(engine, theme):
+    """A root that ended while its one helper still works keeps its work's Stop…, whose open menu holds the fork when that
+    helper ends too. The room reads its history again and is still; the next state then lists no work: Stop… goes in
+    that very delivery, its menu after it, and with no press, key or later frame the settled team waits behind its
+    door."""
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, _followed_root(pw, engine, theme) as room:
+        page = room["page"]
+        _fork_of_one(room)
+
+        def given():
+            return with_work_fields(room["state"], room["raw"], **room["reads"])
+
+        def ends(member, frames):
+            """`member` ends live; the map once the room is still, its history read again (700ms after a live end)."""
+            room["emit"](frames)
+            page.evaluate("giveState", given())
+            page.wait_for_function("id => document.querySelector(`.chat-live-card[data-task-id=\"${id}\"]`).dataset.finished === '1'",
+                                   arg=member)
+            page.wait_for_timeout(1_000)
+            return _at_rest(page, "o-root")
+
+        # The root's row and queue facts go and its stored record says it ended; its helper's row stays to the last state.
+        room["state"].update(active_chat_activities=_ferry_state("o-a", root="o-root")["active_chat_activities"][1:])
+        room["raw"].clear()
+        room["reads"]["results"]["o-root"].update(status="completed", chat_id=1)
+        facts = ends("o-root", [_done("o-root", _at("22:50"))])
+        assert facts["state"] == "fork", facts
+        page.evaluate("window.presses = []")
+        _command(page, "Stop…").click()
+        page.wait_for_selector(".task-control-menu")
+        facts = ends("o-a", _kid_done("o-a", "o-root", CREW[0][1], _at("22:51"), root="o-root"))
+        assert facts["state"] == "fork" and page.query_selector(".task-control-menu"), facts
+
+        room["state"].update(active_chat_activities=[])
+        assert page.evaluate("([state, stop]) => { giveState(state); return !document.querySelector(stop); }",
+                             [given(), f"{ROOT} > .chat-live-foot [data-cancel-run]"]), "Stop… goes with the work it stops"
+        page.wait_for_function("() => !document.querySelector('.task-control-menu') && (" + MAP + ")('o-root').state === 'fold'",
+                               timeout=5_000)
+        facts = _at_rest(page, "o-root")
+        assert facts["door"] == "Team, 1 subagent" and not facts["open"] and page.evaluate("window.menus") == 1 \
+            and _clicks(page) == [["click", True, "Stop…"]], (facts, page.evaluate("window.presses"))
+        if shot := _evidence(f"task-map/{engine}-1100-withdrawn-Stop-fold.png"):
+            page.locator(ROOT).screenshot(path=shot)
 
 
 # ---- 24. What a row and the door say of the team's outcomes; the list holds its reader through live changes and Back ----
