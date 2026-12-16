@@ -402,6 +402,25 @@ def _bounded_ask_block(label: str, text: str, page: int, task_id: str, *, source
     return f"{label} ({len(text):,} chars; exceeds one page — read {reader})."
 
 
+def _own_words_first(ctx: Any, words: str, page: int) -> str:
+    """This work's own rows (its tree: its opening, later words, its cards' answers, what it inherited) as they lead
+    ``words``, the rest of that document named with its size and exact continuation; "" where the tree has no rows,
+    its own rendering is not the document's exact start or leaves nothing after it, or with that line exceeds a page."""
+    from ouroboros.owner_words import _ctx_metadata, _tree_words, render_owner_words
+
+    try:
+        own = render_owner_words(_tree_words(ctx, read=True)[0], audience="reviewer",
+                                 root_task_id=str(_ctx_metadata(ctx).get("root_task_id") or getattr(ctx, "task_id", "") or ""))
+    except Exception:
+        log.debug("pre-delivery notice: this work's own rows unreadable apart", exc_info=True)
+        return ""
+    rest = (f"Further words of my human, in force for this work but not as its ask (its room's rows, rows that marks in "
+            f"force point to, rows held as context): {len(words) - len(own):,} chars; "
+            f"memory_read(owner_words=true, start={len(own)}).")
+    fits = own and words.startswith(own) and len(own) < len(words) and len(own) + len(rest) < page
+    return f"{own}\n{rest}" if fits else ""
+
+
 def ask_as_given_with_digest(ctx: Any, *, prev_ask_sha256: str = "") -> tuple[list[str], str]:
     """Re-read the ask beside the finish-door facts (owner 10.12, 3A) for every focus kind, returning
     ``(lines, digest)``. Deduplicates within one turn only when the ask digest is unchanged, so later
@@ -458,8 +477,8 @@ def ask_as_given_with_digest(ctx: Any, *, prev_ask_sha256: str = "") -> tuple[li
         # Use the default ("reviewer") rendering so page 1 and memory_read(owner_words=true, start=N) index one exact string.
         words = work_words_text(ctx)
         if words:
-            lines.append(words if len(words) <= page else result_window(
-                "My human's words for this work", words, 0, page, lambda n: f"memory_read(owner_words=true, start={n})"))
+            lines.append(_own_words_first(ctx, words, page) or (words if len(words) <= page else result_window(
+                "My human's words for this work", words, 0, page, lambda n: f"memory_read(owner_words=true, start={n})")))
     except Exception as exc:
         lines.append(f"My human's words could not be re-read here ({type(exc).__name__}); they remain in the conversation.")
     digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()

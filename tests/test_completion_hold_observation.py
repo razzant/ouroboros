@@ -1252,6 +1252,50 @@ def test_the_works_a_task_started_ride_a_due_notice_and_never_return_an_answer_a
     assert "r-own" in red_notice and "r-queued" in red_notice and "r-peer" not in red_notice
 
 
+def test_the_notice_shows_this_works_own_words_and_names_the_rest_by_its_exact_start(tmp_path, monkeypatch):
+    """The ask shows the rows of this work's tree as they lead the one document ``memory_read(owner_words=true)``
+    reads, and names the rest of it (room, marked and context rows) by size and the start of its first unshown
+    character. Where the tree's own rendering is not that document's start, or does not fit a page, the document's
+    first page stands as before."""
+    import re
+
+    import ouroboros.owner_words as owner_words
+    from ouroboros.loop_nudges import _pre_delivery_facts
+    from ouroboros.tool_capabilities import DEFAULT_TOOL_RESULT_LIMIT
+
+    tools, trace, _content = _nudge_case("pre_delivery_notice", tmp_path, monkeypatch)
+    monkeypatch.setattr("ouroboros.config.get_task_review_mode", lambda: "auto")
+    monkeypatch.setattr(owner_words, "schedule_items", lambda ctx: [])
+    tools._ctx.task_id, tools._ctx._owner_directives = "t", []
+
+    def row(text, source, carrier, minute):
+        return {"text": text, "source": source, "task_id": "t", "carrier": carrier,
+                "ts": f"2026-12-15T22:{minute:02d}:00Z", "ref": f"row:1@2026-12-15T22:{minute:02d}:00Z#{minute:012d}"}
+
+    tree = [row("pick up every stopped Cursor task", "origin_message", "origin_message", 10),
+            row("I am going to sleep, finish it", "owner_mailbox", "owner_mailbox", 59)]
+    marked = [row(f"an October standing note {i}", "marked_message", "marked", i) for i in range(5)]
+    monkeypatch.setattr(owner_words, "_tree_words", lambda ctx, *, read=False, also=(): (tree, tmp_path, {}))
+    monkeypatch.setattr(owner_words, "work_words", lambda ctx: (tree + marked, "", []))
+    words = owner_words.work_words_text(tools._ctx)
+
+    notice = _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0]
+    start = int(re.search(r"memory_read\(owner_words=true, start=(\d+)\)", notice).group(1))
+    assert words[:start] in notice and "finish it" in notice and "October standing note" not in notice
+    assert words[start:].startswith("\n\n") and f"{len(words) - start:,} chars" in notice
+    assert notice.index("finish it") < notice.index("Further words of my human") < notice.index("No confirmed check run")
+
+    first = dict(tree[0], reply_beside="(a later carrier's addition)")  # the first row as a later carrier left it
+    monkeypatch.setattr(owner_words, "work_words", lambda ctx: ([first, tree[1], *marked], "", []))
+    assert "October standing note 4" in _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0], "the page as before"
+
+    long_tree = [row("w" * DEFAULT_TOOL_RESULT_LIMIT, "owner_mailbox", "owner_mailbox", 30)]
+    monkeypatch.setattr(owner_words, "_tree_words", lambda ctx, *, read=False, also=(): (long_tree, tmp_path, {}))
+    monkeypatch.setattr(owner_words, "work_words", lambda ctx: (long_tree + marked, "", []))
+    paged = _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0]
+    assert "Further words of my human" not in paged and "My human's words for this work\nchars 0–" in paged
+
+
 @pytest.mark.parametrize("level", ["observe", "full"])
 def test_the_notice_offers_the_check_only_where_this_actor_can_call_it(tmp_path, monkeypatch, level):
     """An Observe wake is shown verify_and_record (an owner turn's schemas, В31=B) and refused the call: the notice
