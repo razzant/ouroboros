@@ -94,7 +94,7 @@ def _merge_head_sha() -> str:
 
 
 def quarantine_corrupt_update_tx_marker() -> Dict[str, Any]:
-    """Rename a readable corrupt tx byte-intact (#447); an unknown or live merge keeps the writer latch."""
+    """Rename a tx proved malformed by the locked boot reread; preserve bytes and any live merge (#447)."""
     from supervisor import update_merge as _m
 
     try:
@@ -108,17 +108,6 @@ def quarantine_corrupt_update_tx_marker() -> Dict[str, Any]:
         return {"finalized": False,
                 "reason": "corrupt tx marker over an in-flight merge — left for owner"}
     marker = _m._update_tx_marker_path()
-    try:
-        # "corrupt" conflates unreadable with unparseable (read_update_tx_strict:
-        # callers MUST fail closed). Only a marker we can actually READ is proven
-        # garbage; an unreadable one (permissions, transient I/O) may still be a
-        # valid live transaction — leave it in place, admission stays closed.
-        marker.read_bytes()
-    except OSError:
-        _m._log_supervisor({"type": "managed_update_tx_corrupt_on_boot",
-                            "unreadable": True})
-        return {"finalized": False,
-                "reason": "unreadable tx marker — left for owner (fail closed)"}
     quarantine = marker.with_name(f"{marker.name}.corrupt-{int(time.time())}")
     # POSIX rename REPLACES an existing destination and the timestamp has
     # one-second resolution: two quarantines in the same second would silently
@@ -946,9 +935,10 @@ def ensure_assisted_resolver_ready(expected_sha: str, timeout_sec: float = 90.0)
 
 
 def _boot_resolver_ready(timeout_sec: float) -> bool:
-    """Prove the boot's live children ready; an empty boot pool keeps its unproven enqueue path."""
+    """Prove the boot's live children ready, including a project resolver."""
     from supervisor import workers
     from supervisor.queue import _queue_lock
+    from supervisor.update_merge import _assisted_boot_stopping
     from supervisor.worker_chat_lane import hold_marker_window
     from supervisor.worker_pool_lifecycle import _WORKER_LIFECYCLE_LOCK, is_project_slot, is_worker_slot, worker_ready
 
@@ -960,10 +950,10 @@ def _boot_resolver_ready(timeout_sec: float) -> bool:
             children = [slot for slot in workers.WORKERS.values() if is_worker_slot(slot)]
             importing = any(slot.proc.is_alive() and not worker_ready(slot) for slot in children)
             resolver = any(is_project_slot(slot) and worker_ready(slot) for slot in children)
-            if time.monotonic() >= deadline:
+            if _assisted_boot_stopping() or time.monotonic() >= deadline:
                 return False
-            if not importing and (resolver or not children):
-                return hold_marker_window() or not children
+            if not importing and resolver:
+                return hold_marker_window()
         time.sleep(max(0, min(0.05, deadline - time.monotonic())))
     return False
 
@@ -983,11 +973,15 @@ def refuse_unready_boot_resolver(timeout_sec: float = 0.0) -> Dict[str, Any]:
     if _boot_resolver_ready(wait):
         return {}
     from supervisor import workers
-    from supervisor.update_merge import _log_supervisor, rollback_managed_update_on_boot
+    from supervisor.update_merge import _assisted_boot_stopping, _log_supervisor, rollback_managed_update_on_boot
 
+    if _assisted_boot_stopping():
+        return {"finalized": False, "reason": "assisted_boot_stopped"}
     blockers = workers.kill_workers_for_update(
         result_reason="Assisted update resolver did not become ready after the restart.",
         terminal_status="interrupted")
+    if _assisted_boot_stopping():
+        return {"finalized": False, "reason": "assisted_boot_stopped"}
     ok, msg = rollback_managed_update_on_boot("assisted_resolver_unready")
     _log_supervisor({"type": "managed_update_assisted_resolver_unready", "ok": ok, "msg": msg, "wait_sec": wait,
                      **({"blockers": blockers} if blockers else {})})

@@ -2,15 +2,150 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 import subprocess
-from typing import Any, Dict, Optional, Tuple
+from threading import Event
+from time import monotonic
+from typing import Any, Callable, Dict, Literal, Optional, Tuple
 
-from ouroboros.git_observation import local_git_objects
+from ouroboros.git_observation import local_git_objects, merge_head_record
 
 
 ABANDON_INTENT_CLEANUP = "replace_abandon_intent_cleanup_failed"
+ASSISTED_AWAITS_DISPATCH = "assisted_awaits_dispatch"
+_ASSISTED_AUTHORITY_FIELDS = (
+    "task_id",
+    "pre_update_sha",
+    "pre_update_branch",
+    "base_sha",
+    "target_sha",
+    "target_ref",
+    "update_channel",
+    "local_snapshot",
+)
+
+
+def assisted_authority_fingerprint(tx: Dict[str, Any]) -> str:
+    """Bind resolver privilege to the immutable task metadata created by the host."""
+    payload = {key: str(tx.get(key) or "") for key in _ASSISTED_AUTHORITY_FIELDS}
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def assisted_hold_identity(tx: Dict[str, Any]) -> tuple[str, str, str]:
+    from supervisor import git_ops as _g
+
+    repo = str(_g.current_repo_dir())
+    return (repo, str(tx.get("attempt_id") or ""), assisted_authority_fingerprint(tx)) if tx else (repo, "", "")
+
+
+@dataclass
+class AssistedAdmission:
+    """Server-only proof, stored on its captured lifespan, never used by a worker."""
+
+    body_stop: Event | None
+    pid: int
+    proof: tuple[str, str, str] | None = None
+
+
+@dataclass
+class AssistedBoot:
+    """One detached finalizer's read of a waiting resolver, revalidated under the Update lock."""
+
+    body_stop: Event
+    stopping: Callable[[], bool]
+    dispatch_ready: Callable[[], bool]
+    expected: tuple[str, str, str] | None = None
+    needs_slot: bool = False
+    slot_deadline: float | None = None
+
+    def defer(self, tx: dict, *, needs_slot: bool = False) -> dict:
+        self.expected, self.needs_slot = assisted_hold_identity(tx), needs_slot
+        return {"finalized": False, "reason": ASSISTED_AWAITS_DISPATCH}
+
+    def matches(self, tx: dict) -> bool:
+        from supervisor.update_merge import _ASSISTED_PHASES
+
+        return tx.get("phase") in _ASSISTED_PHASES and assisted_hold_identity(tx) == self.expected
+
+    def dispatch_status(self, needs_slot: bool) -> Literal["waiting", "ready", "slot_expired"]:
+        """Wait without a clock for dispatch; only its missing project slot has a deadline."""
+        if not self.dispatch_ready():
+            return "waiting"
+        if not needs_slot or resolver_slot_ready():
+            return "ready"
+        now = monotonic()
+        if self.slot_deadline is None:
+            from supervisor.worker_pool_lifecycle import WORKER_READY_CEILING_SEC
+
+            self.slot_deadline = now + WORKER_READY_CEILING_SEC
+        return "slot_expired" if now >= self.slot_deadline else "waiting"
+
+
+assisted_boot: ContextVar[AssistedBoot | None] = ContextVar("assisted_boot", default=None)
+
+
+def startup_provider_configured() -> bool | None:
+    """Read the local startup prerequisite, not provider health. Unreadable settings stay unknown."""
+    from ouroboros.config import load_settings
+    from ouroboros.server_runtime import has_startup_ready_provider
+
+    try:
+        return has_startup_ready_provider(load_settings(strict=True))
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def assisted_dispatch_refusal() -> str:
+    """Say what is needed when Apply cannot hand a conflict to the resolver."""
+    configured = startup_provider_configured()
+    if configured is False:
+        return "Set up a model provider in Settings, then try the update again. No merge was applied."
+    if configured is None:
+        return "Ouroboros could not read its model provider settings. No merge was applied."
+    return ("Assisted update can start once Ouroboros has finished starting and restored its saved "
+            "task queue; no merge was applied.")
+
+
+def resolver_slot_ready() -> bool:
+    from supervisor import workers
+    from supervisor.worker_pool_lifecycle import is_project_slot, worker_ready
+
+    return any(is_project_slot(slot) and worker_ready(slot) for slot in workers.WORKERS.copy().values())
+
+
+def assisted_writer_gate_reason_from_metadata(
+    task_metadata: Optional[Dict[str, Any]],
+) -> str:
+    managed = (
+        task_metadata.get("managed_update")
+        if isinstance(task_metadata, dict)
+        else None
+    )
+    fingerprint = (
+        str(managed.get("authority_fingerprint") or "")
+        if isinstance(managed, dict)
+        else ""
+    )
+    return f"managed_update:assisted:{fingerprint}" if fingerprint else ""
+
+
+def deferred_resolver_changed(boot: AssistedBoot) -> bool:
+    """Poll only the held transaction and its resolver's Stop; never run checkout recovery on a poll."""
+    from supervisor import git_ops as _g, update_merge as recovery
+
+    try:
+        status, tx = recovery.read_update_tx_strict()
+        if status == "absent" or (status == "valid" and not boot.matches(tx)):
+            return True
+        return status == "valid" and assisted_owner_control(_g.DRIVE_ROOT, str(tx.get("task_id") or "")) == "stop"
+    except (OSError, ValueError, RuntimeError):
+        return False  # unknown may not turn a wait into a new attempt or a rollback
 
 
 class ProjectionInventoryUnavailable(ValueError):
@@ -77,6 +212,46 @@ def assisted_owner_control(drive_root, task_id: str) -> str:
     if restore_custody_owns(drive_root, task_id) or owner_stopped(load_task_result(drive_root, task_id, strict=True)):
         return "stop"
     return "pause" if fence_closed(read_fence(drive_root, task_id)) else ""
+
+
+@local_git_objects()
+def assisted_head_state(tx: Dict[str, Any]) -> str:
+    """Classify HEAD: known merge, original base, other descendant, or unknown."""
+    from supervisor import git_ops as _g
+
+    pre = str(tx.get("pre_update_sha") or "")
+    target_sha = str(tx.get("target_sha") or "")
+    merge_commit = str(tx.get("merge_commit") or "")
+    rc_h, head, _he = _g.rescue_git_capture(["git", "rev-parse", "--verify", "HEAD"])
+    if rc_h != 0 or not head:
+        return "unknown"
+    if head == merge_commit:
+        return "committed"
+    if pre and head == pre:
+        return "in_progress"
+    if merge_commit:
+        rc = _g.rescue_git_capture(["git", "merge-base", "--is-ancestor", merge_commit, "HEAD"])[0]
+        if rc != 1:
+            return "committed" if rc == 0 else "unknown"
+    if pre and target_sha:
+        rc_p, parents, _pe = _g.rescue_git_capture(["git", "rev-list", "--parents", "-n", "1", "HEAD"])
+        descends = _g.rescue_git_capture(["git", "merge-base", "--is-ancestor", pre, "HEAD"])[0] == 0
+        if rc_p == 0 and parents.split()[:1] == [head] and descends:
+            return "committed" if target_sha in parents.split()[1:] else "diverged"
+    return "unknown"
+
+
+@local_git_objects()
+def assisted_boot_merge_head() -> str:
+    from ouroboros.update_channels import get_rescue_git_timeout_sec
+    from supervisor import git_ops as _g
+
+    repo = _g.current_repo_dir()
+    rc, path, _ = _g._run_git_process_bounded(["git", "rev-parse", "--git-path", "MERGE_HEAD"],
+        cwd=repo, env=_g.host_git_env(), text=False, timeout=get_rescue_git_timeout_sec())
+    if rc:
+        raise ValueError(f"Git could not locate MERGE_HEAD (exit {rc})")
+    return merge_head_record(repo, path)
 
 
 @local_git_objects()

@@ -30,8 +30,9 @@ from ouroboros.utils import utc_now_iso
 log = logging.getLogger(__name__)
 _lock = threading.Lock()
 _current: dict = {}
+_boot_owner: threading.Event | None = None  # the serving lifespan's one-shot stop, never cleared on reentry
 _boot_settled = threading.Event()
-_boot_deferred: list = []  # [halted] once this generation's boot left Update alone (``defer_boot``)
+_boot_deferred: list = []  # [halted, (kind, identity) or None] while this boot defers Update
 STATE_KEY = "managed_update_attempt"
 # Each is advanced immediately before worker/service teardown, and ``applying``
 # immediately before each lane's first repository step (pinned by source tests).
@@ -156,8 +157,10 @@ def _public(record: dict, tx: dict | None) -> dict:
     if view.get("outcome") or view.get("active"):
         return view
     # Something can still conclude it: this server's restart, the boot finalizer, or the bound transaction.
+    with _lock:
+        boot_pending = not _boot_settled.is_set() and not (_boot_owner is not None and _boot_owner.is_set())
     waiting = (view.get("result") in ("restart_requested", "restart_required") if here
-               else not _boot_settled.is_set()) or _bound(view, tx)
+               else boot_pending) or _bound(view, tx)
     if not waiting:
         view.update(outcome="unknown", reason=view.get("reason") or "no_completion_record")
     return view
@@ -197,23 +200,100 @@ def notify_changed() -> None:
         log.debug("Could not publish update status invalidation", exc_info=True)
 
 
-def defer_boot(halted) -> None:
+def defer_boot(halted, *, queue_tx: tuple[str, str] | None = None,
+               assisted_wait: tuple[str, tuple[str, str, str]] | None = None,
+               body_stop: threading.Event | None = None) -> bool:
     """This generation's boot left Update alone (store unpublished, boot unready). An in-process fact, never a
     conclusion of the attempt, its transaction or an adoption: a passive status read reports it (``boot_deferred``)
     while this generation serves, so a client that missed the cue still learns the boot is over. ``halted`` says
-    this generation is stopping; then, as after its next admitted attempt, it reports nothing."""
+    this generation is stopping; then, as after its next admitted attempt, it reports nothing. ``queue_tx`` binds a
+    wait for the saved queue to the update's own (attempt id, landed commit); ``assisted_wait`` binds the detached
+    finalizer's wait to its exact resolver transaction. Neither describes another active transaction. Only
+    an outstanding finalizer takes one: once ``observe_boot`` settled it, a supervisor revived later (a settings save)
+    would hide the restart its failed boot left behind a wait no one retires (#5136)."""
+    wait = ("saved_queue", queue_tx) if queue_tx is not None else assisted_wait
     with _lock:
-        _boot_deferred[:] = [halted]
+        if body_stop is not _boot_owner or _boot_settled.is_set() or (
+            body_stop is not None and body_stop.is_set()
+        ):
+            return False
+        if _boot_deferred == [halted, wait]:
+            return True  # polling the same fact is not a second status change
+        _boot_deferred[:] = [halted, wait]
+    notify_changed()
+    return True
+
+
+def clear_assisted_wait(body_stop: threading.Event) -> None:
+    """The detached finalizer is leaving its wait, not necessarily finishing recovery."""
+    with _lock:
+        if (body_stop is not _boot_owner or body_stop.is_set() or not _boot_deferred
+                or _boot_deferred[1] is None or _boot_deferred[1][0] == "saved_queue"):
+            return
+        _boot_deferred.clear()
     notify_changed()
 
 
-def boot_deferred() -> bool:
+def finalizer_started(body_stop: threading.Event | None = None) -> None:
+    """Register the serving lifespan before its detached finalizer or supervisor can publish (#5136)."""
+    global _boot_owner
     with _lock:
-        halted = _boot_deferred[0] if _boot_deferred else None
+        _boot_owner = body_stop
+        _boot_deferred.clear()
+        _boot_settled.clear()
+
+
+def finalizer_finished(body_stop: threading.Event | None, *, unobserved=None) -> None:
+    """Retire only this lifespan's finalizer. If it never decided, a serving lifespan reports that Update was left
+    alone (not a saved-queue wait and not a verdict). A later Settings revival cannot re-register a wait."""
+    with _lock:
+        if body_stop is not _boot_owner or _boot_settled.is_set() or (
+            body_stop is not None and body_stop.is_set()
+        ):
+            return
+        _boot_deferred[:] = [unobserved, None] if unobserved is not None else []
+        _boot_settled.set()
+    notify_changed()
+
+
+def finalizer_retired(body_stop: threading.Event) -> None:
+    """Drop the stopped lifespan's observations with no notice and no wait for its finalizer thread."""
+    global _boot_owner
+    with _lock:
+        if body_stop is _boot_owner:
+            _boot_owner = None
+            _boot_deferred.clear()
+            _boot_settled.set()
+
+
+def boot_deferred() -> bool:
+    return bool(boot_status(None, {}))
+
+
+def boot_status(tx: dict | None, progress: dict) -> dict:
+    """One read of the deferral, projected over this status read's own transaction and attempt."""
+    with _lock:
+        halted, wait = _boot_deferred or (None, None)
     try:
-        return halted is not None and not halted()
+        if halted is None or halted():
+            return {}
     except Exception:
-        return False
+        return {}
+    if wait is None or (tx is None and not progress):  # ordinary deferral, or a caller asking about the latch alone
+        return {"boot_deferred": True}
+    if not tx or progress.get("current_generation") is True:
+        return {}
+    kind, identity = wait
+    if kind == "saved_queue":
+        matches = tx.get("phase") == "pending_boot_smoke" and identity == (tx.get("attempt_id"), tx.get("merge_commit"))
+    else:
+        from ouroboros.contracts.schema_versions import read_schema_version
+        from supervisor.update_merge import UPDATE_TX_SCHEMA_VERSION, _ASSISTED_PHASES
+        from supervisor.update_recovery import assisted_hold_identity
+
+        matches = (tx.get("phase") in _ASSISTED_PHASES and read_schema_version(tx) <= UPDATE_TX_SCHEMA_VERSION
+                   and identity == assisted_hold_identity(tx))
+    return {"boot_deferred": True, "boot_waiting": kind} if matches else {}
 
 
 def begin(*, base_sha: str = "", target_sha: str = "") -> None:
@@ -325,7 +405,7 @@ def _finish(response, error: Exception | None) -> None:
         log.debug("Could not finish update progress", exc_info=True)
 
 
-def _conclude(seen: dict, result: dict, bootstrap_ok: bool) -> None:
+def _conclude(seen: dict, result: dict, bootstrap_ok: bool, *, halted) -> None:
     global _current
     from ouroboros.server_process import server_source_baseline
 
@@ -348,7 +428,7 @@ def _conclude(seen: dict, result: dict, bootstrap_ok: bool) -> None:
     concluded: dict = {}
 
     def mutate(stored: dict):
-        if stored.get("tx_attempt_id") != seen["attempt_id"] or stored.get("generation") == _generation():
+        if halted() or stored.get("tx_attempt_id") != seen["attempt_id"] or stored.get("generation") == _generation():
             return None  # another attempt, or this very server: no restart happened in between
         prior = dict(_BOOT_DETAIL) if stored.get("concluded_by") else {}
         current = {**prior, **change}
@@ -376,25 +456,30 @@ def _conclude(seen: dict, result: dict, bootstrap_ok: bool) -> None:
             mutate(stored)
     with _lock:
         # Kept live, as an unsaved executor attempt is; never over a newer attempt this server began.
-        if concluded and _current.get("operation_id") in (None, concluded["operation_id"]):
+        if not halted() and concluded and _current.get("operation_id") in (None, concluded["operation_id"]):
             _current = {**concluded, "retention_unconfirmed": True}
 
 
-def observe_boot(finalize, *, ready: bool, bootstrap_ok: bool) -> dict:
+def observe_boot(finalize, *, ready: bool, bootstrap_ok: bool, body_stop: threading.Event | None = None,
+                 halted=lambda: False) -> dict:
     """Run the existing boot finalizer unchanged, then conclude the attempt bound to the transaction
     the returning branch processed, from the meaning it named. Grants the finalizer nothing."""
-    result = finalize(supervisor_ready=ready)
+    returned = False
     try:
-        seen = (result or {}).get("observed")
-        if (isinstance(seen, dict) and seen.get("attempt_id") and seen.get("outcome") in _BOOT_OUTCOMES
-                and (seen["outcome"] != "failed" or seen.get("reason"))):
-            _conclude(seen, result, bootstrap_ok)
-    except Exception:
-        log.debug("Could not observe the boot update outcome", exc_info=True)
+        if halted():
+            return {}
+        result = finalize(supervisor_ready=ready)
+        returned = True
+        try:
+            seen = (result or {}).get("observed")
+            if (not halted() and isinstance(seen, dict) and seen.get("attempt_id") and seen.get("outcome") in _BOOT_OUTCOMES
+                    and (seen["outcome"] != "failed" or seen.get("reason"))):
+                _conclude(seen, result, bootstrap_ok, halted=halted)
+        except Exception:
+            log.debug("Could not observe the boot update outcome", exc_info=True)
+        return result
     finally:
-        _boot_settled.set()
-        notify_changed()
-    return result
+        finalizer_finished(body_stop, unobserved=None if returned else halted)
 
 
 def observe_result(execute):

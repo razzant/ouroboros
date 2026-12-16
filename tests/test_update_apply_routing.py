@@ -22,8 +22,14 @@ def _reset_writer_admission(monkeypatch):
     import supervisor.restart_retention as retention
     import supervisor.workers as workers
     from ouroboros import store_switch
+    from supervisor import queue, queue_publication, queue_snapshot
 
     monkeypatch.setattr(retention, "_update_returns", {})
+    monkeypatch.setattr(queue_snapshot, "_RESTORING", {})  # this process's boot owes or failed no restore (#5136)
+    monkeypatch.setattr(queue_snapshot, "_RESTORE_FAILED", {})
+    monkeypatch.setattr(queue, "INITIALIZED", True)
+    monkeypatch.setattr(queue_snapshot, "_RESTORED", {str(queue.QUEUE_SNAPSHOT_PATH.absolute())})
+    monkeypatch.setattr(queue_publication, "tick_publisher_alive", lambda: True)
     monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)  # real Git matrix: test_update_preconditions
     # The synthetic SHAs here name no tree: the subject is the ordinary door, whose target
     # carries the store (the authority switch of a store-less target: test_store_activation).
@@ -396,6 +402,154 @@ def test_assisted_update_refuses_before_mutation_when_budget_is_exhausted(monkey
 
     assert response.status_code == 409
     assert "needs model budget" in _body(response)["error"]
+
+
+@pytest.mark.parametrize("restore", ["pre_init", "owed", "running", "failed", "after_restore", "finishes_during_unwind"])
+def test_assisted_update_waits_for_the_saved_queue_restore_before_any_mutation(monkeypatch, restore):
+    """Unwind the refused assisted update without staging conflicts or starting any worker ahead of boot."""
+    import supervisor.git_ops as git_ops
+    from ouroboros import config
+    from supervisor import queue, queue_publication, queue_snapshot, update_merge, workers
+
+    monkeypatch.setattr(config, "load_settings", lambda **_: {}
+                        if restore == "pre_init" else {"OPENROUTER_API_KEY": "synthetic-key"})
+    key = str(queue.QUEUE_SNAPSHOT_PATH.absolute())
+    monkeypatch.setattr(queue_snapshot, "_RESTORED", set())  # no restore of this process decided it
+    ready = threading.Event()
+    monkeypatch.setattr(queue_publication, "tick_publisher_alive", ready.is_set)
+    monkeypatch.setattr(workers, "BOOT_POOL_STARTED", False)  # this generation's boot has not spawned its pool yet
+    if restore == "pre_init":  # the door serves before workers.init and in a service without a provider: none owed
+        monkeypatch.setattr(queue, "INITIALIZED", False)
+    elif restore == "failed":
+        monkeypatch.setattr(queue_snapshot, "_RESTORE_FAILED", {key: "unreadable"})
+    elif restore == "after_restore":
+        queue_snapshot._RESTORED.add(key)
+    else:  # owed by queue init, or being read on the boot thread
+        monkeypatch.setattr(queue_snapshot, "_RESTORING", {key: queue_snapshot._OWED if restore == "owed" else 0})
+    restored_stashes, spawned = [], []
+    tx = {"phase": "stashing_local_work", "stash_sha": "fixture-stash", "local_work_carrier": "stash"}
+    monkeypatch.setattr(update_merge, "active_update_tx", lambda: {})
+
+    def restore_stash(tx, context):
+        restored_stashes.append((tx["stash_sha"], context))
+        if restore == "finishes_during_unwind":  # the queue decided; the boot thread still owns its first spawn
+            queue_snapshot._RESTORED.add(key)
+        return SimpleNamespace(note="local work restored", complete=True)
+
+    monkeypatch.setattr(update_merge, "restore_stash_with_marker", restore_stash)
+    monkeypatch.setattr(update_merge, "clear_update_tx", lambda: True)
+    monkeypatch.setattr(workers, "WORKERS", {})
+    monkeypatch.setattr(workers, "RUNNING", {})
+    monkeypatch.setattr(workers, "spawn_workers", lambda *args, **kwargs: spawned.append((args, kwargs)))
+    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: (_ for _ in ()).throw(
+        AssertionError("the saved queue's wait refuses before rescue/materialization")))
+    workers.close_repo_writer_admission("managed_update:smart")
+
+    response = control._start_assisted_merge_fenced(_plan(
+        kind="conflicting", local_dirty_count=1, code_conflict_paths=["local.py"],
+    ), tx)
+
+    needed = "Set up a model provider in Settings" if restore == "pre_init" else "restored its saved task queue"
+    assert response.status_code == 409 and needed in _body(response)["error"]
+    assert _body(response)["stash_note"] == "local work restored"
+    assert restored_stashes == [("fixture-stash", "assisted_admission_failed")]
+    assert not workers.repo_writer_admission_closed()
+    assert spawned == []
+
+    queue_snapshot._RESTORING.clear()
+    queue_snapshot._RESTORE_FAILED.clear()
+    queue_snapshot._RESTORED.add(key)
+    monkeypatch.setattr(queue, "INITIALIZED", True)
+    assert queue_snapshot.saved_queue_decision() is False
+    workers.close_repo_writer_admission("managed_update:smart")
+    control._respawn_workers_after_failed_update()
+    assert spawned == [] and not workers.repo_writer_admission_closed(), "queue decided; boot still owns the first spawn"
+    monkeypatch.setattr(workers, "BOOT_POOL_STARTED", True)  # its boot spawned the pool; its loop has not ticked yet
+    workers.close_repo_writer_admission("managed_update:smart")
+    control._respawn_workers_after_failed_update()
+    assert len(spawned) == 1 and not ready.is_set() and not workers.repo_writer_admission_closed()
+
+
+@pytest.mark.parametrize("queue_state", ["undecided", "pre_init", "after_restore", "providerless"])
+def test_smart_apply_refuses_a_conflict_before_stopping_anything_while_the_queue_waits(monkeypatch, queue_state):
+    from ouroboros import config
+    from supervisor import queue, queue_publication, queue_snapshot, update_merge
+
+    monkeypatch.setattr(config, "load_settings", lambda **_: {}
+                        if queue_state == "providerless" else {"OPENROUTER_API_KEY": "synthetic-key"})
+    monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **kw: _plan(kind="conflicting"))
+    monkeypatch.setattr(update_merge, "active_update_tx", lambda: {})
+    monkeypatch.setattr(update_merge, "acquire_update_lock", lambda: object())
+    monkeypatch.setattr(update_merge, "release_update_lock", lambda lock: None)
+    monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)
+    if queue_state in ("pre_init", "providerless"):
+        monkeypatch.setattr(queue, "INITIALIZED", False)
+    elif queue_state == "after_restore":
+        monkeypatch.setattr(queue_publication, "tick_publisher_alive", lambda: False)
+    else:
+        monkeypatch.setattr(queue_snapshot, "saved_queue_decision", lambda: True)
+    monkeypatch.setattr(control, "_quiesce_repo_writers", lambda *a: pytest.fail("refusal must not prepare a new door"))
+    monkeypatch.setattr(control.update_progress, "begin", lambda **kw: pytest.fail("refusal is not an admitted attempt"))
+    reply = control._apply_smart_update_fenced(None, expected_base_sha=BASE, expected_target_sha=TARGET)
+    needed = "Set up a model provider in Settings" if queue_state == "providerless" else "restored its saved task queue"
+    assert reply.status_code == 409 and needed in _body(reply)["error"]
+
+
+@pytest.mark.parametrize("queue_state", ["undecided", "pre_init", "after_restore"])
+def test_a_dirty_conflict_is_stashed_and_its_clean_replan_applies_while_the_queue_waits(monkeypatch, queue_state):
+    """Only a conflict on an already clean base is refused before the stop: an unstaged edit that conflicts goes through
+    the stash, and the clean replan applies like any clean update; a conflict left after it meets the assisted refusal
+    (#5136)."""
+    from supervisor import queue, queue_publication, queue_snapshot
+
+    if queue_state == "pre_init":
+        monkeypatch.setattr(queue, "INITIALIZED", False)
+    elif queue_state == "after_restore":
+        monkeypatch.setattr(queue_publication, "tick_publisher_alive", lambda: False)
+    else:
+        monkeypatch.setattr(queue_snapshot, "saved_queue_decision", lambda: True)
+    dirty = _plan(kind="conflicting", local_dirty_count=2, merge_commit="", code_conflict_paths=["ouroboros/loop.py"])
+    stops = []
+    _wire_smart(monkeypatch, [dirty, _plan()])
+    monkeypatch.setattr(control, "_quiesce_repo_writers", lambda reason: stops.append(reason) or [])
+    monkeypatch.setattr(control, "_apply_clean_merge_fenced",
+                        lambda _request, plan, _tx: JSONResponse({"route": "clean", "target": plan["target_sha"]}))
+    monkeypatch.setattr(control, "_start_assisted_merge_fenced",
+                        lambda *_args: pytest.fail("a clean replan never reaches the assisted lane"))
+
+    response = asyncio.run(control._apply_smart_update(_Request(), expected_base_sha=BASE, expected_target_sha=TARGET))
+
+    assert _body(response) == {"route": "clean", "target": TARGET} and stops == ["smart"]
+
+
+def test_a_conflict_left_after_the_clean_replan_restarts_the_pool_its_boot_spawned_before_the_first_tick(monkeypatch):
+    """The boot restored the saved queue and made its only spawn; its loop has not ticked. A dirty conflict passes the
+    early refusal and stops that pool, its clean replan still conflicts and the assisted lane refuses on the queue's
+    wait: the unwind restarts the pool exactly once, as no later boot step would (R4-06, #5136)."""
+    from ouroboros import config
+    from supervisor import queue_publication, workers
+
+    monkeypatch.setattr(config, "load_settings", lambda **_: {"OPENROUTER_API_KEY": "synthetic-key"})
+    monkeypatch.setattr(queue_publication, "tick_publisher_alive", lambda: False)
+    monkeypatch.setattr(workers, "BOOT_POOL_STARTED", True)
+    monkeypatch.setattr(workers, "WORKERS", {})
+    monkeypatch.setattr(workers, "RUNNING", {})
+    spawned, stops = [], []
+    monkeypatch.setattr(workers, "spawn_workers", lambda *args, **kwargs: spawned.append((args, kwargs)))
+    conflict = {"kind": "conflicting", "merge_commit": "", "code_conflict_paths": ["ouroboros/loop.py"]}
+    _wire_smart(monkeypatch, [_plan(local_dirty_count=2, **conflict), _plan(**conflict)])
+
+    def quiesce(reason):  # the writer fence stops the pool behind a closed admission, as the real one does
+        stops.append(reason)
+        workers.close_repo_writer_admission(f"managed_update:{reason}")
+        return []
+
+    monkeypatch.setattr(control, "_quiesce_repo_writers", quiesce)
+
+    response = asyncio.run(control._apply_smart_update(_Request(), expected_base_sha=BASE, expected_target_sha=TARGET))
+
+    assert response.status_code == 409 and "restored its saved task queue" in _body(response)["error"]
+    assert stops == ["smart"] and len(spawned) == 1 and not workers.repo_writer_admission_closed()
 
 
 @pytest.mark.parametrize("remaining", [0.4, 0.0])

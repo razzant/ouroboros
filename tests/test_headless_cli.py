@@ -505,7 +505,7 @@ def test_queue_restore_accepts_headless_chat_zero(tmp_path, monkeypatch):
     monkeypatch.setattr(queue, "persist_queue_snapshot", lambda reason="": True)
     write_queue_document(queue.QUEUE_SNAPSHOT_PATH, {
         "ts": utc_now_iso(),
-        "pending": [{"task": {"id": "headless1", "type": "task", "chat_id": 0, "text": "x"}}],
+        "pending": [{"task": {"id": "headless1", "type": "task", "chat_id": 0, "text": "x"}}], "running": [],
     })
 
     assert queue.restore_pending_from_snapshot(max_age_sec=900) == 1

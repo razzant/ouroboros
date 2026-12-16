@@ -233,7 +233,7 @@ def test_the_supervisor_boot_calls_the_notices_after_the_queue_restore():
     and the state file are initialised, next to the other boot-time owner notices; the
     environment fact and then the review-pool report follow the retired-keys notice."""
     source = (pathlib.Path(__file__).resolve().parents[1] / "server.py").read_text(encoding="utf-8")
-    body = source.split("def _run_supervisor(settings: dict) -> None:", 1)[1].split("\ndef ", 1)[0]
+    body = source.split("def _run_supervisor(", 1)[1].split("\ndef ", 1)[0]
     assert "_startup_retired_settings_notice(settings)" in body
     assert "_startup_review_pool_notice(settings)" in body
     assert body.index("restore_pending_from_snapshot(") < body.index("_startup_retired_settings_notice(settings)")

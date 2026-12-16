@@ -830,9 +830,9 @@ def _remote_panic_step(data_dir: pathlib.Path, *, settle: bool = False) -> Any:
         from ouroboros.remote_stops import close_forwards
 
         return close_forwards(data_dir)
-    from ouroboros.delegate_recovery import remote_engines_named
+    from ouroboros import remote_stops
 
-    if not remote_engines_named(data_dir):  # the raw setting, else current custody: nothing remote is opened
+    if not remote_stops.remote_configured(data_dir):  # the raw setting, else current custody: nothing remote is opened
         return {"requested": True, "remote_engines": 0}
     from ouroboros.remote_stops import panic_stop_work
 

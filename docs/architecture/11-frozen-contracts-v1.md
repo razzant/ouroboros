@@ -48,7 +48,7 @@ I extend frozen client and code contracts (§11.1, `ouroboros/contracts/`) by ex
 
 ### 11.2 What is NOT frozen (intentionally)
 
-`ToolContext` is mutable beyond its protocol minimum. Pins lock shape keys, not WS/HTTP values; frontmatter, not `SKILL.md` bodies. State/queue writers stamp `_schema_version: 1` while readers accept unstamped v0; `current.sqlite` task rows use `task_result_schema.py` admission (§11.4).
+`ToolContext` is mutable beyond its protocol minimum. Pins lock shape keys, not WS/HTTP values; frontmatter, not `SKILL.md` bodies. State/queue writers stamp `_schema_version` 1/2 and readers accept unstamped v0; `current.sqlite` task rows use `task_result_schema.py` admission (§11.4).
 
 ### 11.3 What to do when extending
 

@@ -161,6 +161,13 @@ def _late_work_settled(root_drive: Any, root_task_id: str) -> bool:
         return False
 
 
+def _answered(root_drive: Any, root_task_id: str) -> bool:
+    """The root's own stored result is terminal; an unreadable one raises, so its caller's look stays owed."""
+    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
+
+    return (load_task_result(root_drive, root_task_id, strict=True) or {}).get("status") in _TRULY_TERMINAL_STATUSES
+
+
 def _running_members_locked(q: Any, root_task_id: str) -> List[Tuple[str, Dict[str, Any]]]:
     members = []
     for task_id, meta in q.RUNNING.items():
@@ -939,12 +946,19 @@ def settle_requested_owner_pauses(q: Any = None, *, stop_requested: Any = None) 
         changed = _CHANGED | recovered
         _CHANGED.clear()
         _LOOK_OWED[0] = False
-    # A recovered writer can close a fence after task_done removed the last queue carrier.
+    # A recovered writer can close a fence after task_done removed the last queue carrier. An answered root's own
+    # Pause has none either: a crash before any publication held its latch leaves only the fence, relatched where
+    # the restore would keep a saved latch (``owner_latch_holds``), for that same fence (#5136).
     for root_id in recovered:
         try:
+            seen = read_fence(q.DRIVE_ROOT, root_id)
+            own = (fence_closed(seen) and not seen.get("active_delegated_start")
+                   and root_id not in q.BUDGET_ROOT_FENCES and _answered(q.DRIVE_ROOT, root_id)
+                   and owner_latch_holds(q, root_id))
             with q._queue_lock, launch_lock(q.DRIVE_ROOT, root_id, wait=False), acquisition_budget(0):
                 fence = read_fence(q.DRIVE_ROOT, root_id)
-                projected = (fence_closed(fence) and fence.get("active_delegated_start")
+                same = own and fence.get("fence_id") == seen.get("fence_id")
+                projected = (fence_closed(fence) and (fence.get("active_delegated_start") or same)
                              and complete_owner_pause_latch(root_id, fence))
             if projected:
                 q.persist_queue_snapshot(reason="recovered_writer_observed")

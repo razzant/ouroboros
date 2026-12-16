@@ -96,32 +96,38 @@ def owns_live_queue(drive_root: Any) -> bool:
         return False
 
 
-def init(drive_root: pathlib.Path) -> None:
+def init(drive_root: pathlib.Path, *, restore_owed: bool = False) -> None:
     global DRIVE_ROOT, FINALIZATION_GRACE_SEC, INITIALIZED, OWNER_PID, QUEUE_SNAPSHOT_PATH, QUEUE_PUBLICATION
     from supervisor.queue_publication import reset as reset_publication
+    from supervisor.queue_snapshot import RESTORE_PUBLICATION, RESTORE_RETURN_BASIS, owe_restore
 
     same_queue = owns_live_queue(drive_root)  # read before this call rebinds the queue
+    # A latch the owner's Pause set before this process's first init, over this data, is still that command (#5136).
+    first = not INITIALIZED and pathlib.Path(DRIVE_ROOT).absolute() == pathlib.Path(drive_root).absolute()
     QUEUE_PUBLICATION = None
     reset_publication()  # nothing marked or published by this generation, no tick publisher yet
     with _queue_lock:
         if same_queue and PENDING:
             # Restore returns early over a live PENDING and never rereads the saved latches, so this
             # process's own latches and its debt to reread unreadable saved pauses stay as they are.
-            for key in PRIOR_DIRECT_ROOTS.keys() - {"retry_pausing_envelopes"}:
+            for key in PRIOR_DIRECT_ROOTS.keys() - {"retry_pausing_envelopes", RESTORE_PUBLICATION, RESTORE_RETURN_BASIS}:
                 del PRIOR_DIRECT_ROOTS[key]
         else:
-            BUDGET_ROOT_FENCES.clear()
+            if not first:
+                BUDGET_ROOT_FENCES.clear()
             PRIOR_DIRECT_ROOTS.clear()
-        DRIVE_ROOT = drive_root
+        DRIVE_ROOT, QUEUE_SNAPSHOT_PATH = drive_root, drive_root / "state" / "queue_snapshot.json"
+        if restore_owed:  # a boot that restores: nothing accepted before its restore replaces the saved queue
+            owe_restore(QUEUE_SNAPSHOT_PATH)
         INITIALIZED, OWNER_PID = True, os.getpid()
-        QUEUE_SNAPSHOT_PATH = drive_root / "state" / "queue_snapshot.json"
     FINALIZATION_GRACE_SEC = get_finalization_grace_sec()
-    # A previous process's direct-chat turns must not outlive it in the roster,
-    # and this clear is the last moment their ids exist: the roster is taken over
-    # here and handed to snapshot restore below, which fences them like any other
-    # row the stop caught. Durable direct rows of an ENDED server process that the
-    # roster never listed (a crash before its tick rewrote the fragment) join the
-    # same handover, so no direct result outlives the process that ran it.
+    # A previous process's direct-chat turns must not outlive it in the roster:
+    # the roster is taken over here and handed to snapshot restore, which fences
+    # them like any other row the stop caught and removes the fragment once what it
+    # decided is on disk (a stop, a failed write or an unread turn leaves it, #5136).
+    # Durable direct rows of an ENDED server process that the roster never listed
+    # (a crash before its tick rewrote the fragment) join the same handover, so no
+    # direct result outlives the process that ran it.
     from supervisor.direct_roots import adopt_orphaned_direct_results, take_direct_roots
 
     adopted = adopt_orphaned_direct_results(drive_root, take_direct_roots(drive_root))
@@ -173,6 +179,18 @@ _SETTLE_UNTIL: List[float] = [0.0]  # the monotonic end of the current stop's on
 _queue_lock = MeasuredRLock()
 
 
+class QueueReturnCut(list):
+    """The rows the door could actually see, and whether the saved queue still owed rows then."""
+
+    def __init__(self, rows, *, visible=None):
+        from supervisor.queue_snapshot import return_selection_during_restore
+
+        super().__init__(rows)
+        self.visible = frozenset(str(task.get("id") or "") for task in (self if visible is None else visible)
+                                 if isinstance(task, dict) and task.get("id"))
+        self.incomplete = return_selection_during_restore()
+
+
 def name_queue_returns(pending: Optional[List[Dict[str, Any]]] = None, door: str = "") -> List[Dict[str, Any]]:
     """Copy the queue a returning stop names, once the durable admissions already writing settled
     (``settle_durable_admissions``), in ONE Q step that also leaves the rest out of it (``close_durable_admissions``).
@@ -185,7 +203,7 @@ def name_queue_returns(pending: Optional[List[Dict[str, Any]]] = None, door: str
         close_durable_admissions()
         if door:
             RETURNS_NAMED["door"] = door
-        return list(PENDING if pending is None else pending)
+        return QueueReturnCut(PENDING if pending is None else pending)
 
 
 def settle_durable_admissions(*, late: bool = False) -> bool:

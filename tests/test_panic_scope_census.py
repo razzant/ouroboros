@@ -226,8 +226,12 @@ def test_launcher_completion_and_known_only_startup_keep_their_admission_and_exi
     assert "exclude\": {os.getpid(), os.getppid(), 1}" in panic_branch.replace("'", '"'), "the launcher and its parent are excluded"
     server = (REPO / "server.py").read_text(encoding="utf-8")
     main = server[server.index("def main() -> int:"):]
+    prepare = main.index("server_boot.prepare_process_scope(DATA_DIR)")
+    refuse = main.index("except ServerAdmissionRefused", prepare)
+    # The shared preparation seam finishes both local Panic duties before receiving the restart proof
+    # (test_remote_panic_order). The CLI must still take its refusal before checking a launch or serving.
     assert (main.index("admit_data_root(DATA_DIR, reset_launch=reset_launch)")
-            < main.index("process_scope.initialize_installation_scope(DATA_DIR)")
+            < prepare < refuse < main.index("return 2", refuse)
             < main.index("automatic_launch_allowed("))
     # Ordinary doors never sweep the installation scope: close, quit, planned and manual Restart.
     for path in ("ouroboros/server_restart.py", "ouroboros/owned_shutdown.py"):

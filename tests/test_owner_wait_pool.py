@@ -383,7 +383,12 @@ def test_stale_snapshot_keeps_only_verified_planned_owner_handoff(pool, monkeypa
     stamp["ts"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)).isoformat()
     stamp_path.write_text(json.dumps(stamp), encoding="utf-8")
     workers.PENDING.clear()
-    monkeypatch.setattr(owner_wait, "restore_owner_wait_allowed", lambda root, task: task["id"] == "resume")
+
+    def verified(root, task, *, boot_look):
+        assert boot_look.root == root
+        return task["id"] == "resume"
+
+    monkeypatch.setattr(owner_wait, "restore_owner_wait_allowed", verified)
     monkeypatch.setattr(queue, "enqueue_task", lambda task, **kwargs: workers.PENDING.append(task))
     assert queue.restore_pending_from_snapshot(max_age_sec=900) == 1
     assert [task["id"] for task in workers.PENDING] == ["resume"]

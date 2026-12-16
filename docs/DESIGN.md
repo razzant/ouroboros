@@ -816,15 +816,14 @@ inside it. `tests/test_appearance_static.py` holds both facts.
 A status has **an explicit foreground/background pair**, never a foreground
 derived from whatever generic opacity sits on the element.
 
-Until a complete server-ready observation confirms the supervisor can assign work,
-the connected Chat header says `Starting…`; a live socket proves only transport.
-`Chat ready` means messages are durably accepted while pooled work is not admitted.
-`Start failed` names an init failure that prevents readiness.
-The first running named step follows (`· loading extensions`,
-`· starting executors`, else, once the chat is ready, `· finishing startup`); a failure's cause replaces it.
-No hover is needed: the room's list shows whether a new message is saved, all running
-steps and failure causes. Settings shows the word with its step or failure cause,
-beside Restart on failure.
+A live socket proves only transport. Chat shows `Starting…` until chat can durably save
+messages, then `Chat ready` until the server confirms task readiness. It shows the first named
+running step (`· waiting for the saved queue` outranks `· loading extensions` or
+`· starting executors`), or `· finishing startup` once chat is ready. `Start failed` shows the cause
+instead. The room list shows all running steps, causes and whether messages are saved, without
+hover. Settings gives the status and step or cause, with Restart on failure. Name required
+backup restores. If a damaged queue is set aside, Main history names the copy and the risk to
+saved work.
 
 A ready generation losing its task core ends and restarts (ARCHITECTURE §9, Fault
 door): one `supervisor_failure` Main row, then the startup notice. `Online` means
