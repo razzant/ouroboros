@@ -1,0 +1,177 @@
+name: "#5129 recovery reader qualification"
+
+on:
+  push:
+    branches: [qa/recovery-reader-5129]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      PRODUCT_TREE: '7ccb8a75e390af1af6731b798d0bb4b1db5d2800'
+      PRODUCT_BASE: '1a87c5303d40a5781455f6a597476b3c61660271'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: false
+
+      - name: Bind the workflow commit and check out the product
+        id: subject
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/qa/recovery-reader-5129
+          [[ "$PRODUCT_BASE" =~ ^[0-9a-f]{40}$ && "$PRODUCT_TREE" =~ ^[0-9a-f]{40}$ ]]
+          wrapper="$(git rev-parse --verify HEAD)"
+          test "$wrapper" = "$GITHUB_SHA"
+          product="$(git rev-parse --verify "$wrapper^1")"
+          test "$(git rev-list --parents -n 1 "$wrapper")" = "$wrapper $product"
+          test "$(git rev-list --parents -n 1 "$product")" = "$product $PRODUCT_BASE"
+          test "$(git rev-parse --verify "$PRODUCT_BASE^{commit}")" = "$PRODUCT_BASE"
+          test "$(git rev-parse --verify "$product^{tree}")" = "$PRODUCT_TREE"
+          path=.github/workflows/qa-recovery-reader.yml
+          test "$(git diff --name-status --no-renames "$product" "$wrapper" --)" = "$(printf 'A\t%s' "$path")"
+          [[ "$(git ls-tree "$wrapper" -- "$path")" == '100644 blob '* ]]
+          git checkout --detach "$product"
+          test "$(git write-tree)" = "$PRODUCT_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          printf 'product=%s\n' "$product" >> "$GITHUB_OUTPUT"
+          printf 'wrapper=%s product=%s base=%s tree=%s run=%s attempt=%s\n' \
+            "$wrapper" "$product" "$PRODUCT_BASE" "$PRODUCT_TREE" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+
+      - name: Run the exact reader cases and size ratchet
+        env:
+          PRODUCT: ${{ steps.subject.outputs.product }}
+        run: |
+          .venv/bin/python - <<'PY'
+          from collections import Counter
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+
+          product, base, tree = (os.environ[k] for k in ("PRODUCT", "PRODUCT_BASE", "PRODUCT_TREE"))
+          evidence = Path(tempfile.mkdtemp(prefix="qa-5129-", dir=os.environ["RUNNER_TEMP"]))
+          identity = {k: os.environ[f"GITHUB_{k.upper()}"] for k in ("sha", "run_id", "run_attempt")}
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          def check_checkout():
+              require(
+                  git("rev-list", "--parents", "-n", "1", "HEAD") == f"{product} {base}"
+                  and git("rev-parse", "HEAD^{tree}") == git("write-tree") == tree
+                  and not git("status", "--porcelain", "--untracked-files=all"),
+                  "Product checkout, index or parent changed",
+              )
+
+          def verify(name, wanted, *, size=False):
+              check_checkout()
+              out = evidence / name
+              prefix = ["/usr/bin/env", "-u", "GITHUB_EVENT_NAME",
+                        f"OURO_SIZE_RATCHET_BASE_REF={base}", "OURO_BOOK_GROWTH_MODE=block"] if size else []
+              cmd = [
+                  *prefix, sys.executable, "-m", "pytest", "-o", "addopts=", "-o", "xfail_strict=true",
+                  "-p", "no:cacheprovider", "-q", "--tb=short", f"--ci-evidence-dir={out / 'pytest'}",
+                  *(["-m", "size_ratchet"] if size else []), *wanted,
+              ]
+              subprocess.run([sys.executable, "-I", "-S", "scripts/safe_test.py",
+                              "--timeout", "600", "--evidence-dir", str(out / "launcher"), "--", *cmd],
+                             check=True)
+              receipts = list((out / "launcher").glob("run-*/result.json"))
+              require(len(receipts) == 1, f"{name}: missing or ambiguous safe_test receipt")
+              receipt = json.loads(receipts[0].read_text(encoding="utf-8"))
+              source = json.loads((receipts[0].parent / "source/source.json").read_text(encoding="utf-8"))
+              require(receipt["execution"] == "executed" and receipt["returncode"] == 0
+                      and receipt["command"] == cmd and isinstance(receipt["cleanup"], dict)
+                      and not any(receipt[k] for k in ("source_gap", "evidence_error", "containment_error",
+                                                       "launch_error", "stopped"))
+                      and source["source_snapshot"] == "complete" and source["head"] == product
+                      and source["index"]["tree"] == source["worktree"]["tree"] == tree,
+                      f"{name}: incomplete launch or wrong product source")
+
+              facts = json.loads((out / "pytest/results.json").read_text(encoding="utf-8"))
+              selected = facts["selected_nodeids"]
+              expected = sum(wanted.values())
+              require(facts["github"] == identity and facts["environment"]["platform"] == "Linux"
+                      and facts["session_exit_code"] == 0 and not facts["collection_failures"]
+                      and not facts["collection_skips"] and not facts.get("worker_crash")
+                      and len(set(selected)) == len(selected) == facts["tests_collected"] == expected,
+                      f"{name}: incomplete session or wrong case count")
+              matched = Counter()
+              for node in selected:
+                  keys = [key for key in wanted if node == key or node.startswith((key + "[", key + "::"))]
+                  require(len(keys) == 1, f"{name}: unexpected or ambiguous case {node}")
+                  matched[keys[0]] += 1
+              reports = facts["reports"]
+              require(matched == wanted
+                      and all(r["outcome"] == "passed" and not r.get("is_subtest")
+                              and r.get("wasxfail") is None for r in reports)
+                      and Counter((r["nodeid"], r["phase"]) for r in reports)
+                      == Counter((node, phase) for node in selected for phase in ("setup", "call", "teardown")),
+                      f"{name}: wrong selection, skip, or incomplete verdict")
+              check_checkout()
+              print(f"{name}: {expected}/{expected} passed, zero skips; product={product} tree={tree}", flush=True)
+
+          native = "tests/test_workspace_file_outputs.py::"
+          delegated = "tests/test_delegate_retry_disposition.py::"
+          isolation = "tests/test_delegated_run_isolation.py::TestApplyIntentAmbiguity::"
+          verify("readers-and-structure", {
+              delegated + "test_git_disposition_write_failure_preserves_effect_and_never_applies_twice[busy]": 1,
+              isolation + "test_crash_between_apply_and_disposition_refuses_false_rejection": 2,
+              isolation + "test_unlanded_intent_row_refuses_to_mutate": 1,
+              "tests/test_isolated_copy_corrections.py::test_late_apply_crash_keeps_unknown_even_when_tree_can_be_read": 2,
+              "tests/test_delegated_run_isolation.py::TestAmbiguityAcknowledgment::test_a_busy_target_is_not_started_and_the_same_run_integrates_later": 1,
+              native + "test_a_failed_legacy_staging_undoes_text_patch_file_results_and_index": 2,
+              native + "test_native_saved_recovery_path_cannot_also_be_applied[exact]": 1,
+              native + "test_native_saved_recovery_path_cannot_also_be_applied[disjoint]": 1,
+              native + "test_native_saved_recovery_path_cannot_also_be_applied[regular_parent]": 1,
+              native + "test_native_saved_recovery_path_cannot_also_be_applied[distinct]": 1,
+              native + "test_native_saved_recovery_path_cannot_also_be_applied[hardlink]": 1,
+              native + "test_native_saved_recovery_path_cannot_also_be_applied[unverifiable]": 1,
+              delegated + "test_delegated_saved_recovery_path_cannot_also_be_applied[exact]": 1,
+              delegated + "test_delegated_saved_recovery_path_cannot_also_be_applied[disjoint]": 1,
+              delegated + "test_delegated_saved_recovery_path_cannot_also_be_applied[disjoint_receipt_retry]": 1,
+              delegated + "test_delegated_saved_recovery_path_cannot_also_be_applied[regular_parent]": 1,
+              delegated + "test_delegated_saved_recovery_path_cannot_also_be_applied[distinct]": 1,
+              delegated + "test_delegated_saved_recovery_path_cannot_also_be_applied[hardlink]": 1,
+              delegated + "test_delegated_saved_recovery_path_cannot_also_be_applied[unverifiable]": 1,
+              native + "test_recovery_overlap_does_not_descend_through_a_symlink": 1,
+              native + "test_recovery_overlap_leaves_file_to_directory_change_to_git": 1,
+              native + "test_recovery_overlap_does_not_guess_an_alias_for_absent_names": 1,
+              delegated + "test_git_apply_keeps_its_typed_effect_when_native_and_verdict_file_writes_fail": 1,
+              native + "test_backslash_recovery_published_through_disposition_and_drive_retirement[apply]": 1,
+              native + "test_backslash_recovery_published_through_disposition_and_drive_retirement[reject]": 1,
+              delegated + "test_legacy_backslash_recovery_lives_beside_published_patch[apply]": 1,
+              delegated + "test_legacy_backslash_recovery_lives_beside_published_patch[reject]": 1,
+              "tests/test_delegate_owner_facades.py::test_delegate_owner_facades_preserve_identity": 1,
+              "tests/test_domain_manifest.py::test_checker_cli_is_green_on_this_tree": 1,
+              "tests/test_domain_manifest.py::test_domain_map_is_byte_identical_to_its_regeneration": 1,
+          })
+          verify("size-ratchet", {
+              "tests/test_smoke.py": 4,
+              "tests/test_reference_book_budgets.py": 6,
+              "tests/test_repo_health_smoke.py": 1,
+          }, size=True)
+          PY
