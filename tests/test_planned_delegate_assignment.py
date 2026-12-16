@@ -768,7 +768,8 @@ def test_reselects_original_wait_and_holder_after_an_incomplete_return_then_a_co
 def test_one_restart_returns_saved_work_planned_session_owner_wait_and_project_hold(composed, monkeypatch,
                                                                                     variant):
     """S1 returns saved work/queue only to the exact successor; retained carriers use their own gates."""
-    from supervisor.events_budget import HOLD_SAVED_WORK, budget_hold_fact
+    from ouroboros.work_stop import current_stop
+    from supervisor.events_budget import HOLD_OWNER_RESTART, HOLD_SAVED_WORK, budget_hold_fact
 
     case = composed
     root = case.host.root
@@ -822,8 +823,16 @@ def test_one_restart_returns_saved_work_planned_session_owner_wait_and_project_h
         return
     # S1's saved work and queue are never lent to an unproven, stale, consumed or later reader.
     for task_id in ("saved-root", "queued"):
-        assert budget_hold_fact(rows[task_id])["reason"] == HOLD_SAVED_WORK
+        expected = HOLD_OWNER_RESTART if variant == "stale_preparation" and task_id == "queued" else HOLD_SAVED_WORK
+        assert budget_hold_fact(rows[task_id])["reason"] == expected
+        assert current_stop(rows[task_id])["release"] == "resume"
         assert task_id not in dispatched
+    if variant == "stale_preparation":
+        restriction = recovery.owner_restart_held(root)
+        assert (restriction["door"], restriction["generation"]) == ("owner_restart", "legacy")
+        assert recovery.restart_queue_source(root) == {}
+        assert rows["saved-root"]["_working_recovery"]["cause"] == "owner_restart"
+        assert rows["asker"]["_working_recovery"]["source_ref"] == case.wait["source_ref"]
     if variant == "later_process":
         assert transaction["status"] == "normal_exit_acknowledged" and not transaction.get("returns_restored_at")
         # The owner wait keeps its own gate; D1's holder needs the exact Windows successor.

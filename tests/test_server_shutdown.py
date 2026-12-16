@@ -731,6 +731,9 @@ def test_main_fault_exit_restarts_through_the_installs_own_restarter(monkeypatch
             pass
 
         def run(self, *, sockets):
+            assert PLANNED_RESTART_TRANSACTION_ENV not in os.environ, "boot must retire the stale inherited offer"
+            # Separate boot's consumption from the Fault door's handling of a later offer.
+            monkeypatch.setenv(PLANNED_RESTART_TRANSACTION_ENV, "late-tx")
             bound.append(sockets[0].getsockname()[1])
             server_process.latch_fault_stop("bus_lost")  # the loop's door, latched during the run
             return None
@@ -760,6 +763,7 @@ def test_main_fault_exit_restarts_through_the_installs_own_restarter(monkeypatch
     successor = {"fails": False}
 
     def restart(host, port, **kw):
+        assert PLANNED_RESTART_TRANSACTION_ENV not in os.environ, "no planned offer to the fault successor"
         calls.append(("restart", host, port, kw))
         if successor["fails"]:
             raise OSError("exec refused")
@@ -775,7 +779,7 @@ def test_main_fault_exit_restarts_through_the_installs_own_restarter(monkeypatch
     assert not server._restart_requested.is_set() and server_process.server_stop_source() == "bus_lost"
     if launcher_managed:
         assert code == 1 and calls == [("backstop", "bus_lost")]
-        assert os.environ[PLANNED_RESTART_TRANSACTION_ENV] == "stale-tx"  # not this branch's business
+        assert os.environ[PLANNED_RESTART_TRANSACTION_ENV] == "late-tx"  # not this branch's business
         return
     assert code == 0  # the exec never returns; a Windows successor's parent exit 0 is its handoff
     assert calls == [("backstop", "bus_lost"), ("cleanup",),

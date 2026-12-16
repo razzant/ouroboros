@@ -432,6 +432,13 @@ def test_periodic_bulk_work_does_not_block_drain_or_duplicate_sweep(roots, monke
     schedule_pass = threading.Lock()
     schedule_pass.acquire()  # a schedule pass already runs: this test pins the other cadences
     monkeypatch.setattr(maintenance, "_SCHEDULE_SWEEP_LOCK", schedule_pass)
+    # An owner Pause left by another test would start its own settlement thread on this tick.
+    from supervisor import queue, task_lifecycle
+    from tests._budget_pause_exact_helpers import _install_fresh_supervisor_memory
+
+    _install_fresh_supervisor_memory(monkeypatch)
+    monkeypatch.setattr(queue, "BUDGET_ROOT_FENCES", {})
+    monkeypatch.setattr(task_lifecycle, "BUDGET_ROOT_FENCES", queue.BUDGET_ROOT_FENCES)
     monkeypatch.setattr(maintenance, "_LAST_CANCEL_INTENT_SWEEP", [0.0])
     monkeypatch.setattr(maintenance, "time", SimpleNamespace(time=lambda: clock[0]))
 

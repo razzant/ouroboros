@@ -531,7 +531,8 @@ def test_a_certificate_out_of_its_writers_form_dates_nothing(tmp_path, monkeypat
     certified, now, ts = heartbeats == "map", time.time(), utc_now_iso()
     queue.QUEUE_SNAPSHOT_PATH.parent.mkdir(parents=True, exist_ok=True)
     queue.QUEUE_SNAPSHOT_PATH.write_text(json.dumps({"_schema_version": 2, "work_stop_format": 2, "generation": "g",
-        "pending": [], "running": [{"id": "r1", "started_at": now, "task": {"id": "r1", "type": "task"}}]}))
+        "pending": [], "running": [{"id": "r1", "started_at": now,
+                                   "task": {"id": "r1", "type": "task", "chat_id": 0}}]}))
     (queue.QUEUE_SNAPSHOT_PATH.parent / "queue.alive").write_text(json.dumps(
         {"generation": "g", "ts": ts, "heartbeats": {"r1": now} if certified else [123]}))
     found = read_saved_queue(tmp_path, schema_version=2)
@@ -1101,6 +1102,7 @@ def test_an_unread_queue_can_use_its_received_return_only_in_that_boot_or_a_prov
 @pytest.mark.parametrize("unreadable", ["active", "first"])
 @pytest.mark.parametrize("transport", ["launcher", "exec"])
 def test_restart_admission_refuses_enoent_if_the_receipt_is_still_present(tmp_path, monkeypatch, unreadable, transport):
+    import errno
     import os
 
     from ouroboros import delegate_recovery as dr, server_boot, server_entrypoint
@@ -1114,14 +1116,16 @@ def test_restart_admission_refuses_enoent_if_the_receipt_is_still_present(tmp_pa
     else:
         assert dr.acknowledge_observed_restart_exit(tmp_path, supervisor_pid=os.getpid(), exit_code=42)
     row = dr._restart_transaction_path(tmp_path, "first")
+    unreadable_path = dr._restart_transaction_path(tmp_path, unreadable)
     before = row.read_bytes()
     server_entrypoint.release_admission_for_tests()
     try:
         with monkeypatch.context() as fault:
-            _unreadable(fault, dr._restart_transaction_path(tmp_path, unreadable), FileNotFoundError(2, "false miss"))
+            _unreadable(fault, unreadable_path, FileNotFoundError(errno.ENOENT, "false miss"))
             assert server_entrypoint.admit_data_root(tmp_path, wait_sec=0), "the lock alone: Panic's duties come first"
             refusal = server_boot.restart_proof_refusal(tmp_path)  # main() then exits 2
-        assert refusal.startswith("Restart return could not be received before serving") and str(row.parent) in refusal
+        expected = FileExistsError(errno.EEXIST, "path present after failed read", str(unreadable_path))
+        assert refusal.startswith("Restart return could not be received before serving") and str(expected) in refusal
         assert row.read_bytes() == before
         if transport == "exec":
             assert os.environ[dr.PLANNED_RESTART_TRANSACTION_ENV] == "first"
@@ -1653,7 +1657,9 @@ def test_a_forwarding_door_keeps_its_reselected_names_only_for_the_same_applier(
                         {**read(root, tid, **kw), "prepared_at": "other"} if tid == "first" else read(root, tid, **kw))
         facts = dr.restart_receipt(tmp_path)
         assert facts["returns"] == {} and facts["unproved"] == "first"
-        assert restart_returns.unrestored_returns(tmp_path) == {}, "no substitute addresses or names for a mismatched source"
+        assert restart_returns.unrestored_returns(tmp_path) == {"received_from": records.identity(wrapper)}, (
+            "keep only the received door, never a queue offer or names from the mismatched source")
+        assert not dr.restart_handoff_source(tmp_path, spent)
 
     rr.record_named_returns(tmp_path, "third", extension_only=False, queue_ids=set())
     assert dr.active_restart_transaction(tmp_path)["carried_from"] == records.identity(wrapper)

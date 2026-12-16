@@ -656,6 +656,14 @@ function attemptAhead(ahead, behind) {
 const ATTEMPT_RECORDS = ['update_progress', 'update_tx'];
 const BOOT_ATTEMPT_FACTS = ['boot_waiting', 'boot_deferred'];
 const ATTEMPT_FACTS = [...ATTEMPT_RECORDS, ...BOOT_ATTEMPT_FACTS];
+// A complete reading clears waits it no longer reports. Keep the server's absent keys absent
+// even for consumers that test key membership (afterChannelSave).
+function withAttemptFacts(reading, carried) {
+    const next = { ...reading, ...carried };
+    for (const key of BOOT_ATTEMPT_FACTS) if (next[key] === undefined) delete next[key];
+    return next;
+}
+
 const sameFacts = (one, other, keys) => keys
     .every((key) => JSON.stringify(one?.[key] ?? null) === JSON.stringify(other?.[key] ?? null));
 // Whether one reading reads an update applied since the other: its attempt concluded `applied`, which the other reads
@@ -1155,7 +1163,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
             if (value !== undefined || (attempt && bootFact)) carried[key] = value;
         }
         if (unsaved) {  // take only live attempt facts; a different HEAD still needs a passive read
-            latest = { ...latest, ...carried };
+            latest = withAttemptFacts(latest, carried);
             return !otherHead;
         }
         if (refused) {
@@ -1171,7 +1179,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
             const same = Boolean(held.checked_at) && held.checked_at === status.checked_at && sameHead(held, status);
             const heldTip = {};
             if (same) for (const key of TIP_FACTS) if (key in held) heldTip[key] = held[key];
-            latest = { ...status, ...heldTip, ...checkoutObservations(status), ...carried };
+            latest = withAttemptFacts({ ...status, ...heldTip, ...checkoutObservations(status) }, carried);
             latestTicket = Math.max(latestTicket, ticket);
             readProven = true;
             return;
@@ -1185,7 +1193,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         for (const key of [...CHECK_FACTS, 'check_saved']) delete answer[key];
         const keep = {};
         if (sameHead(latest, status)) for (const key of CHECK_FACTS) if (key in (latest || {})) keep[key] = latest[key];
-        latest = { ...answer, ...keep, ...checkoutObservations(status), ...carried };
+        latest = withAttemptFacts({ ...answer, ...keep, ...checkoutObservations(status) }, carried);
         readProven = readProvesOffer(status);
     }
 
@@ -1409,7 +1417,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
                 if (taken) {
                     const kept = ahead || furtherStage(latest, status)
                         ? Object.fromEntries((refused ? ATTEMPT_RECORDS : ATTEMPT_FACTS).map((key) => [key, latest[key]])) : null;
-                    latest = { ...mergeRead(overUnreadStatus(latest, status)), ...kept };
+                    latest = withAttemptFacts(mergeRead(overUnreadStatus(latest, status)), kept);
                     readProven = readProvesOffer(status);
                     if (refused || !kept) latestTicket = ticket;
                     channelUnknown = false; // any readable status names the channel this install holds now

@@ -328,18 +328,42 @@ def test_restart_before_acknowledgement_lends_nothing_to_the_next_generation(dir
     assert case.killed == []
 
 
-@pytest.mark.parametrize("fault", ["wrong-pid", "recycled-pid", "stale-preparation"])
-def test_acknowledged_spawn_cannot_lend_its_return_to_a_later_process(direct_restart, fault):
+@pytest.mark.parametrize("fault", ["wrong-pid", "recycled-pid", "stale-preparation", "legacy-recycled-pid"])
+def test_acknowledged_spawn_cannot_lend_its_return_to_a_later_process(direct_restart, monkeypatch, fault):
+    from ouroboros.work_stop import current_stop
+    from ouroboros.working_checkpoint import recovery_source_for_task
+    from supervisor.events_budget import HOLD_OWNER_RESTART
+
     case = direct_restart
     case.prepare()
     case.transfer()
     case.successor()
-    assert dr.restart_queue_source(case.root)["ack_source"] == dr.WINDOWS_PARENT_ACK
+    assert dr.restart_queue_source(case.root) == {}, "passive observation must not take the offer"
+    legacy = fault == "legacy-recycled-pid"
+    if legacy:
+        assert dr._ack_direct_exec_successor(case.root)
+    else:
+        dr.receive_restart_return(case.root)
+    source = dr.restart_queue_source(case.root)
+    assert source["ack_source"] == dr.WINDOWS_PARENT_ACK
+    assert source["status"] == ("normal_exit_acknowledged" if legacy else "return_bound")
+    assert dr.PLANNED_RESTART_TRANSACTION_ENV not in case.env
     if fault == "wrong-pid":
         case.current += 1
-    elif fault == "recycled-pid":
+    elif fault == "recycled-pid" or legacy:
         case.birth = "later-process"
+        if not legacy:  # A bound receipt checks the generation; a legacy ACK checks the birth.
+            monkeypatch.setattr(dr, "_PROCESS_GENERATION", "later-process")
     else:
         active = active_path(case.root)
         active.write_text(json.dumps({**json.loads(active.read_text()), "prepared_at": "later-restart"}))
-    assert all(budget_hold_fact(row)["reason"] == HOLD_SAVED_WORK for row in case.restore().values())
+    assert dr.restart_queue_source(case.root) == {}
+    rows = case.restore()
+    assert set(rows) == {"saved-root", "queued"}
+    assert budget_hold_fact(rows["saved-root"])["reason"] == HOLD_SAVED_WORK
+    assert budget_hold_fact(rows["queued"])["reason"] == (
+        HOLD_OWNER_RESTART if fault == "stale-preparation" else HOLD_SAVED_WORK)
+    assert all(current_stop(row)["release"] == "resume" for row in rows.values())
+    saved = recovery_source_for_task(case.root, rows["saved-root"])
+    assert saved["messages"][-1] == {"role": "tool", "tool_call_id": "call_a", "content": "done a"}
+    assert not dr._read_restart_transaction(case.root, "direct-return").get("returns_restored_at")

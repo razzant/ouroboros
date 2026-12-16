@@ -821,13 +821,20 @@ def test_launcher_exit_42_returns_work_only_to_the_start_it_lends_to(composed, m
         launcher.start_agent(1)
     elif door == "source-launcher":
         handoff = {}
+        exec_source_launcher = launcher.exec_source_launcher
+
+        def exec_source_as_posix(*args, **kwargs):
+            # Emulate just the launcher image replacement, not the receipt's file locks.
+            with monkeypatch.context() as source_exec:
+                source_exec.setattr(platform_layer, "IS_WINDOWS", False)
+                return exec_source_launcher(*args, **kwargs)
 
         def replace(_binary, _argv, env):
             handoff.update(env)
             raise SystemExit("source launcher inherited the environment")
 
         monkeypatch.setattr(launcher_bootstrap, "source_launcher_importable", lambda *_a, **_k: True)
-        monkeypatch.setattr(platform_layer, "IS_WINDOWS", False)  # emulate the source exec, not a native Windows spawn
+        monkeypatch.setattr(launcher, "exec_source_launcher", exec_source_as_posix)
         monkeypatch.setattr(launcher, "release_pid_lock", lambda: None)
         monkeypatch.setattr(os, "execve", replace)
         with pytest.raises(SystemExit, match="source launcher inherited"):

@@ -772,11 +772,13 @@ def test_the_client_phase_readings_mirror_the_supervisor_phases():
     # The restart readiness: the phase the restart admits, read with the two check values every lane writes and the
     # status projects, by one reader both surfaces call.
     assert re.search(r"const RESTART_READY_PHASE = '([a-z_]+)';", source).group(1) in _RESTARTABLE_UPDATE_PHASES
-    reader = re.search(r"export function updateRestartReadiness\(tx\) \{(.*?)\n\}", source, re.S).group(1)
+    reader = re.search(r"export function updateRestartReadiness\(tx, bootWaiting = ''\) \{(.*?)\n\}", source, re.S).group(1)
     checks = (update_merge._PRE_RESTART_SMOKE_PENDING, update_merge._PRE_RESTART_SMOKE_PASSED)
     assert set(re.findall(r"smoke === '([a-z]+)'", reader)) == set(checks)
     assert f'in ("{checks[0]}", "{checks[1]}")' in inspect.getsource(control._managed_update_payload)
-    assert "updateRestartReadiness(data.update_tx)" in updates and "updateRestartReadiness(bound)" in source
+    assert "updateRestartReadiness(data.update_tx)" in updates
+    assert "updateRestartReadiness(data.update_tx, data.boot_waiting)" in updates
+    assert "updateRestartReadiness(bound," in source
 
 
 # R4 (Astra, rl-20261125T100917-7711b6c1fd40): every lane records pending_boot_smoke BEFORE its dependency and import
