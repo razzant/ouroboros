@@ -206,13 +206,17 @@ def validate_workspace_root(
     failure = ""
     try:
         run = work_domain.run if managed_picker else subprocess.run
+        argv = ["git", "rev-parse", "--is-bare-repository", "--show-toplevel"]
+        if managed_picker:
+            # Set the locale in the executor even if the service already uses C.
+            argv = ["env", "LC_ALL=C", *argv]
         res = run(
-            ["git", "rev-parse", "--is-bare-repository", "--show-toplevel"],
+            argv,
             cwd=str(root),
             capture_output=True,
             text=True,
             timeout=5,
-            **({"local_run": refuse_local, "env": {**os.environ, "LC_ALL": "C"}} if managed_picker else {}),
+            **({"local_run": refuse_local} if managed_picker else {}),
         )
     except FileNotFoundError:
         res, failure = None, "could not start git: executable or working directory not found"

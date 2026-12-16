@@ -54,6 +54,7 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
     const openButton = host.querySelector('[data-np-open]');
     const listing = host.querySelector('[data-np-listing]');
     const pending = host.querySelector('[data-np-pending]');
+    let driveTitle = null;
     let selectedDir = '';
     let loaded = false;
     let loading = false;
@@ -63,6 +64,8 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
     const labelGitRow = (row, name) => row.setAttribute('aria-label', fmt('{name} (Git repository)', { name }));
     const renderSelection = () => fmtInto(selectedEl, 'Selected folder: {path}', { path: selectedDir });
     const resay = () => {
+        if (driveTitle) fmtInto(driveTitle, 'Drives');
+        if (loaded && loading) fmtInto(pending, 'Opening folder…');
         if (selectedDir) renderSelection();
         gitRows.forEach((name, row) => labelGitRow(row, name));
     };
@@ -88,7 +91,7 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
         loading = true;
         listing.setAttribute('aria-busy', 'true');
         onError?.(null);
-        if (loaded) pending.textContent = fmt('Opening folder…');
+        if (loaded) fmtInto(pending, 'Opening folder…');
         else listEl.textContent = 'Loading…';
         try {
             const data = await apiClient.fsDirs(path);
@@ -97,6 +100,7 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
             const restoreFocus = listing.contains(document.activeElement);
             pathEl.textContent = '';
             const cur = document.createElement('strong');
+            driveTitle = data.path ? null : cur;
             if (data.path) {
                 cur.setAttribute('data-i18n-authored', '');
                 cur.textContent = data.path;

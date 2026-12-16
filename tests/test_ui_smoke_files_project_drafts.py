@@ -1810,12 +1810,6 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
             expect(at).to_have_text(start["parent"])
             open_path(selected.anchor)
             expect(select).to_have_count(0)
-            if os.name == "nt":
-                page.get_by_role("button", name=".. (up)", exact=True).click()
-                expect(at).to_have_text("Drives")
-                expect(page.get_by_role("button", name=selected.anchor, exact=True)).to_be_visible()
-            page.screenshot(path=str(frames / "roots.png"))
-            stage()
             def use_spanish(translate_selection=False):
                 page.evaluate("""async (translateSelection) => {
                     const i18n = await import('/static/modules/i18n.js');
@@ -1823,6 +1817,7 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
                     i18n.setMissTransport(({items}) => window.folderPickerMisses.push(...items.map(({key}) => key)));
                     i18n.applyPayload({language: 'es', entries: {
                         Settings: {text: 'Configuración'}, 'Open folder': {text: 'Abrir carpeta'},
+                        Drives: {text: 'Unidades'}, 'Opening folder…': {text: 'Abriendo carpeta…'},
                         'Details': {text: 'Detalles'},
                         '{name} (Git repository)': {text: 'Repositorio Git: {name}'},
                         ...(translateSelection ? {'Selected folder: {path}': {text: 'Carpeta elegida: {path}'}} : {}),
@@ -1836,6 +1831,20 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
                     const i18n = await import('/static/modules/i18n.js');
                     i18n.applyPayload({language: 'en'});
                 }""")
+
+            if os.name == "nt":
+                page.get_by_role("button", name=".. (up)", exact=True).click()
+                expect(at).to_have_text("Drives")
+                expect(page.get_by_role("button", name=selected.anchor, exact=True)).to_be_visible()
+                page.screenshot(path=str(frames / "roots.png"))
+                use_spanish()
+                page.screenshot(path=str(frames / "roots-es.png"))
+                expect(at).to_have_text("Unidades")
+                use_english()
+                expect(at).to_have_text("Drives")
+            else:
+                page.screenshot(path=str(frames / "roots.png"))
+            stage()
 
             def check_error(result, detail, frame):
                 expect(result.locator("[data-i18n-authored]")).to_contain_text(detail)
@@ -1888,15 +1897,23 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
             expect(directory_list).not_to_have_attribute("data-scroll-below", "")
             pending = page.locator("[data-np-pending]")
             waiting = []
-            page.route("**/api/fs/dirs?path=*", waiting.append, times=1)
+
+            def hold_listing(route):
+                waiting.append(route)
+
+            page.route("**/api/fs/dirs?path=*", hold_listing, times=1)
+            use_spanish()
             address.fill(str(selected.parent))
             before_pending = target.bounding_box()
             with page.expect_request(lambda req: urlsplit(req.url).path == "/api/fs/dirs"):
                 address.press("Enter")
-            expect(pending).to_have_text("Opening folder…")
+            expect(pending).to_have_text("Abriendo carpeta…")
             expect(at).to_have_text(str(selected))
             expect(target).to_have_text(f"Selected folder: {selected}")
             assert target.bounding_box() == before_pending
+            page.screenshot(path=str(frames / "new-project-opening-es.png"))
+            use_english()
+            expect(pending).to_have_text("Opening folder…")
             page.screenshot(path=str(frames / "new-project-opening.png"))
             waiting.pop().continue_()
             expect(at).to_have_text(str(selected.parent))

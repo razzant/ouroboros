@@ -587,7 +587,7 @@ def test_managed_picker_and_both_saves_use_the_mapping_union(client, data, manag
     repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(alternate)})
     assert repair.status_code == 200 and repair.json()["folder"]["folder"] == str(alternate)
     assert repair.json()["folder"]["state"] == "usable"
-    assert [cwd for argv, cwd in run if argv[:2] == ["git", "rev-parse"]] == [
+    assert [cwd for argv, cwd in run if argv[:4] == ["env", "LC_ALL=C", "git", "rev-parse"]] == [
         str(inside), str(alternate), str(alternate),
     ]
 
@@ -605,9 +605,13 @@ def _managed_picker_commands(monkeypatch):
         calls.append((argv, cwd))
         translated = [str(work_domain.mapped_host_path(word)) if word.startswith("/work/") else word
                       for word in argv]
+        child_env = {**os.environ, **(env or {})}
+        if translated[:2] == ["env", "LC_ALL=C"]:
+            translated = translated[2:]
+            child_env["LC_ALL"] = "C"
         result = subprocess.run(translated, cwd=cwd, input=stdin, stdout=stdout, stderr=stderr,
-                                env={**os.environ, **(env or {})}, timeout=timeout_sec)
-        if argv[:2] == ["git", "rev-parse"] and result.returncode == 0:
+                                env=child_env, timeout=timeout_sec)
+        if translated[:2] == ["git", "rev-parse"] and result.returncode == 0:
             bare, _, path = result.stdout.decode().rstrip("\n").partition("\n")
             result.stdout = f"{bare}\n{work_domain.container_path(path)}\n".encode()
         result.backend_settled = result.cli_settled = True
@@ -689,6 +693,7 @@ def test_managed_git_metadata_follows_executor_ancestry(client, managed_picker, 
 
     from ouroboros import deployment_policy, work_domain
 
+    monkeypatch.setenv("LC_ALL", "C")
     outer, separate = managed_picker
     inner = _folder(outer, "inner") if nested_on_host else separate
     backend = "/work/inner" if nested_on_host else "/work/outer/inner"
@@ -705,7 +710,7 @@ def test_managed_git_metadata_follows_executor_ancestry(client, managed_picker, 
     deployment_policy.reset_for_tests()
 
     def run(argv, *, cwd, **_kwargs):
-        assert argv[:2] == ["git", "rev-parse"]
+        assert argv[:4] == ["env", "LC_ALL=C", "git", "rev-parse"]
         assert work_domain.container_path(cwd) == backend + "/project"
         result = subprocess.CompletedProcess(argv, 128, b"", b"fatal: not a git repository")
         result.backend_settled = result.cli_settled = True
@@ -847,7 +852,7 @@ def test_managed_linked_worktree_uses_same_git_for_save_read_and_room_admission(
     calls = []
 
     def run(argv, *, cwd, **_kwargs):
-        assert argv == ["git", "rev-parse", "--is-bare-repository", "--show-toplevel"]
+        assert argv == ["env", "LC_ALL=C", "git", "rev-parse", "--is-bare-repository", "--show-toplevel"]
         calls.append(cwd)
         result = subprocess.CompletedProcess(argv, 0, f"false\n{backend_root}\n".encode(), b"")
         result.backend_settled = result.cli_settled = True
