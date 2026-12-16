@@ -458,6 +458,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/dialogue_words.py" = "D15"  # the one tokenization rule and word predicate over dialogue fields
 "ouroboros/dialogue_recall.py" = "D15"  # chat_history(words=…): the words reader over the conversation
 "ouroboros/effort_evidence.py" = "D07"
+"ouroboros/persistent_reasoning.py" = "D07"  # one delegated task in an agent session's Persistent reasoning mode
 "ouroboros/event_bus.py" = "D14"
 "ouroboros/event_token_totals.py" = "D16"
 "ouroboros/event_usage.py" = "D16"

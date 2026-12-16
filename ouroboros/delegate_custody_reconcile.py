@@ -582,7 +582,7 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
     task_id = str(record["task_id"])
     if _custody().review_owned_source(record.get("source")):
         return _retain_panel_invocation(drive_root, record)
-    from ouroboros.delegate_pending import request_body
+    from ouroboros.delegate_pending import RETRY_INPUTS_UNVERIFIED, replay_input_evidence, replay_store_unproven, request_body
     from ouroboros.evidence_packs import EvidenceUnavailable
     try:
         body = request_body(drive_root, record, raise_unavailable=True)
@@ -598,9 +598,9 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
     from types import SimpleNamespace
 
     from ouroboros.delegate_accepted import NO_REPLAY, accepted_after_refusal, bind_started, recover
-    from ouroboros.delegate_pending import RETRY_INPUTS_UNVERIFIED, replay_input_evidence, replay_store_unproven
     from ouroboros.delegate_resume import checked_start, LOOKUP_ONLY
     from ouroboros.owner_pause import OwnerPauseRefused, run_operation
+    from ouroboros.persistent_reasoning import replay_unsupported
     from ouroboros.subagent_route_health import family_admission
 
     held, looked = recover(drive_root, gateway, record) if may_read else (None, {"reason": "", "lookup": "not_read"})
@@ -630,7 +630,7 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
     if unproven := replay_store_unproven(record, getattr(gateway, "store_identity", ""), require_identity=True):
         # No row per pass: the pending request row stays the durable fact while that store is not served.
         return {**retained, "reason": "invocation_store_unproven", "detail": unproven}
-    if unadmitted := family_admission(gateway, body.get("model")):  # an engine unable to resolve it: kept unsent
+    if unadmitted := family_admission(gateway, body.get("model")) or replay_unsupported(gateway, body):  # an engine unable to resolve it or run its Persistent mode: kept unsent
         return {**retained, "reason": unadmitted}
     from ouroboros.delegate_registration_policy import registration_held
 

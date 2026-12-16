@@ -322,6 +322,7 @@ def _terminal_payload(run_id: str, detail: Dict[str, Any],
     from ouroboros.effort_evidence import terminal_prompt_cache_ttl
     from ouroboros.execution_domain import is_peer_ref
     from ouroboros.gateways.claudexor import final_attempt_facts
+    from ouroboros.persistent_reasoning import persistent_receipt
 
     summary = _delegate().custody.summary_of(detail)
     observed = final_attempt_facts(detail, run_id)
@@ -368,6 +369,8 @@ def _terminal_payload(run_id: str, detail: Dict[str, Any],
         )
     if ttl_facts is not None or "prompt_cache_ttl" in observed:
         payload["prompt_cache_ttl"] = ttl_facts
+    if (persistent := persistent_receipt(entry.request_event if entry is not None else None, observed)) is not None:
+        payload["persistent"] = persistent  # what the native turn says of the mode this run sent
     from ouroboros.delegate_continuation import terminal_continuity
 
     # The engine's own continuation facts: `resumable` (why the work stopped, its

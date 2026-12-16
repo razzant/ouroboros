@@ -649,6 +649,8 @@ SUBAGENT_INTENT_FIELDS: tuple[str, ...] = (
     # The parent's effort request (``schedule_subagent(effort=…)``; "" = none): dispatch
     # decides the level inside the owner's range and records the fact beside it.
     "requested_effort",
+    # My human's verified words choosing Persistent reasoning for this child (``persistent_reasoning``).
+    "persistent",
     # An ADMISSION fact carried as intent (F9): the lane an applicable
     # non-advisory `require_lane` delegation constraint verified this child
     # against at schedule time — the admission's durable evidence. No dispatch

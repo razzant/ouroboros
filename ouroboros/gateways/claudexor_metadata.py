@@ -13,10 +13,19 @@ import hashlib
 import pathlib
 import threading
 from concurrent.futures import Future, TimeoutError
+from typing import Any, Mapping
 
 STORE_IDENTITY = {"X-Claudexor-Store-Identity": "1"}  # opt-in ``storeId``: handshake, run start, thread turn
 _lock = threading.Lock()
 _generations = {}  # descriptor path -> [generation key, handshake body, catalog future]
+
+
+def has_native_turn_effort(report: Mapping[str, Any]) -> bool:
+    """Whether the validated resolution carries the native turn's own effort."""
+    # 2026-12-15: native Codex app-server 0.177.1 loopback with a mode-declaring catalog and scripted response.
+    # Claudexor records the owned turn's turn_context.effort, not a raw provider response. Recheck changed
+    # source schemas; an unrecognized source leaves this observation missing instead of falsely confirmed.
+    return report.get("observed") is not None and report.get("observedSource") == "codex.turn_context.effort"
 
 
 def descriptor_stamp(path):

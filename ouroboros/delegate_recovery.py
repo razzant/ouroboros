@@ -1273,9 +1273,10 @@ def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, id
     if error:
         return {**identity, "status": "deferred" if error == "custody_unreadable" else "refused", "reason": error}
     from ouroboros.delegate_accepted import APART, saved_start
-    from ouroboros.helper_receipt import service_gap_fact
+    from ouroboros.helper_receipt import recorded_start_metadata
 
-    identity.update(service_gap_fact(pending))  # every receipt below that leaves this start unbound says it
+    pending_metadata = recorded_start_metadata(pending)  # a recorded request, not an acceptance observation
+    identity.update(pending_metadata)
     said: dict = {}  # what the start's own answer said beside the binding adopted here: its replay's, else as saved
     replayed = bool(pending) and not saved
     if replayed:
@@ -1311,7 +1312,7 @@ def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, id
         if run.run_id in (parsed.get("run_id"), (parsed.get("bound_elsewhere") or {}).get("run_id")):
             said = {key: parsed[key] for key in ("lookup", *APART) if isinstance(parsed.get(key), dict)}
     known = saved_start(drive, run.invocation_id, run.run_id) if run is not None else {}
-    identity.update(service_gap_fact(known))  # the same validated fact is available if recording adoption fails
+    identity.update(recorded_start_metadata(known))  # still available if the adoption probe defers the holder
     apart = {key: known.pop(key) for key in APART if key in known}
     said = said if replayed else apart
     seen: dict = {}  # an end the probe's exact read below saw, for the first receipt (``_run_probe_error``)
@@ -1334,7 +1335,7 @@ def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, id
             **({"settled": run.settled, "terminal_state": run.terminal_state,  # the adopted run's own recorded end
                 **known, **seen} if run is not None else
                {"pending_invocation_id": pending["invocation_id"], "retry_of": pending["invocation_id"],
-                **service_gap_fact(pending)}),
+                **pending_metadata}),
             **said, **({"wake": wake} if wake else {})}
 
 

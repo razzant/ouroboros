@@ -198,16 +198,16 @@ def bootstrap_before_context(ctx: Any, task: Mapping[str, Any], dispatch: Any) -
         try:
             from ouroboros.delegate_accepted import saved_start
             from ouroboros.delegate_custody_current import task_snapshot
-            from ouroboros.helper_receipt import service_gap_fact
+            from ouroboros.helper_receipt import recorded_start_metadata
 
             known = task_snapshot(custody.custody_root(ctx), str(getattr(ctx, "task_id", "") or task.get("id") or ""))
             facts = {  # an uncollected run with what is saved of its end and of its start's own answer beside it
                 "runs": [{"run_id": run.run_id, "settled": run.settled, "terminal_state": run.terminal_state,
-                          "liveness": "unobserved", **(service_gap_fact(run.request_event) if run.settled else saved_start(
+                          "liveness": "unobserved", **(recorded_start_metadata(run.request_event) if run.settled else saved_start(
                               custody.custody_root(ctx), run.invocation_id, run.run_id))}
                          for run in known["runs"].values() if not run.review_owned],
                 "pending_invocations": [{"pending_invocation_id": item["invocation_id"],
-                                         "retry_of": item["invocation_id"], **service_gap_fact(item)}
+                                         "retry_of": item["invocation_id"], **recorded_start_metadata(item)}
                                         for item in known["pending"] if not custody.review_owned_source(item.get("source"))],
             }
         except Exception:
@@ -294,7 +294,6 @@ def _pre_start_leaf(
     waiting is the model's own ``delegate_wait`` decision, so owner messages,
     hurry controls and parallel children stay live for the whole run."""
 
-    from ouroboros.delegate_documents import first_start_selection
     from ouroboros.delegate_shared import delegate_payload
     from ouroboros.subagent_runtime import exact_start
 
@@ -302,11 +301,12 @@ def _pre_start_leaf(
     # carries the producer's own payload, never a stringified result object. An
     # UNREADABLE payload proves nothing about the run's absence, so it wakes the
     # model with the fault rather than claiming a $0 unrun terminal.
-    from ouroboros.delegate_bootstrap_identity import initial_receipt
+    from ouroboros.delegate_bootstrap_identity import assignment_inputs, initial_receipt
+    from ouroboros.store import StoreError
 
     try:
         prior = initial_receipt(ctx, actor_bootstrap)
-    except (OSError, ValueError, TimeoutError) as exc:  # the cause stays (an actor lock keeps its platform errno)
+    except (OSError, ValueError, StoreError) as exc:  # the cause stays (an actor lock keeps its platform errno)
         return json.dumps({"status": "configured_session_recovery_wake", "recovery": {
             "status": "recovery_required", "reason": "initial_invocation_unknown", "cause": f"{type(exc).__name__}: {exc}"}})
     if prior:
@@ -318,8 +318,7 @@ def _pre_start_leaf(
         "effort_fact": dict(actor_bootstrap.get("effort_fact") or {}), "_initial_bootstrap": True,
         **({"mode": actor_bootstrap["delegated_mode"]} if "delegated_mode" in actor_bootstrap else {}),
         **{key: actor_bootstrap[key] for key in ("directory_strategy", "scope_paths", "workspace") if key in actor_bootstrap},
-        **first_start_selection(actor_bootstrap),  # the parent's documents and schedule-time input copies
-        **({"_prepared_inputs": list(actor_bootstrap["prepared_input_files"])} if actor_bootstrap.get("prepared_input_files") else {}),
+        **assignment_inputs(actor_bootstrap, {}),  # the parent's documents and schedule-time input copies
     })
     try:
         payload = delegate_payload(started)
@@ -732,6 +731,8 @@ def _prepare_actor_first_bootstrap(
     ctx: Any, task: Mapping[str, Any], dispatch: Any,
 ) -> str:
     """Freeze exact actor authority while keeping a new physical start pending."""
+    from ouroboros.persistent_reasoning import dispatched_fact
+
     snapshot = task.get("configured_subagent") if isinstance(task.get("configured_subagent"), dict) else {}
     route = snapshot.get("route") if isinstance(snapshot.get("route"), dict) else {}
     versions = dict(work_order_versions(task))
@@ -757,11 +758,13 @@ def _prepare_actor_first_bootstrap(
         "exact_start_pending": True,
         "physical_started": False,
         # The dispatch's effort decision for the LEAF ({requested, applied, source}): the
-        # first physical start body carries exactly this level (``exact_start``).
-        "effort_fact": ({"requested": str(task.get("effort_requested") or ""),
-                         "applied": str(task.get("effort_level") or ""),
-                         "source": str(task.get("effort_source") or "")}
-                        if task.get("effort_source") else {}),
+        # first physical start body carries exactly this level (``exact_start``); a Persistent
+        # one keeps its origin and basis, read again from the task's scheduled intent.
+        "effort_fact": ((task.get("effort_source") == "persistent" and dispatched_fact(task))
+                        or ({"requested": str(task.get("effort_requested") or ""),
+                             "applied": str(task.get("effort_level") or ""),
+                             "source": str(task.get("effort_source") or "")}
+                            if task.get("effort_source") else {})),
         **({"delegated_mode": task["delegated_mode"]} if "delegated_mode" in task else {}),
         **{key: list(task[key]) if key in ("scope_paths", "attachment_paths") else task[key]
            for key in ("directory_strategy", "scope_paths", "workspace", "attachment_paths", "attachment_import",

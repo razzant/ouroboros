@@ -10,7 +10,7 @@ engine (``continueFrom``: the same native session, a session moved to another
 account, or an evidence packet); the host decides only WHETHER this task may
 continue that run and WHAT the continuing child is told.
 
-Four floor invariants, read from durable custody (each refusal is typed and a
+Floor invariants, read from durable custody (each refusal is typed and a
 definite no-run):
 
 1. own task line — the run is this task's, or this task is its host-confirmed
@@ -25,7 +25,9 @@ definite no-run):
 4. authority does not widen — native access is not wider than the run's
    recorded access, and a writing run writes for the target the old run held.
    An omitted ``access`` keeps that recorded access (``inherited_access``),
-   so a continuation never refuses itself; an explicit one is the caller's.
+   so a continuation never refuses itself; an explicit one is the caller's;
+5. a Persistent run keeps its mode and exact harness and model, regardless
+   of carrier (``persistent_reasoning``); this does not pin the account.
 
 Everything else is a FACT, never a refusal: the cause (any terminal cause), an
 unread result, the patch disposition, another actor, route or configuration, a
@@ -59,6 +61,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 from ouroboros import delegate_custody as custody
+from ouroboros.delegate_shared import SubagentSelectionError
 
 log = logging.getLogger(__name__)
 
@@ -272,26 +275,40 @@ def still_continuable(drive: Any, entry: Any, live_task_ids=None, *, recoverable
         return True
 
 
+def _read_predecessor(drive: Any, token: str) -> Tuple[Any, str]:
+    """Addressed custody row or read problem; a known missing row has no read problem."""
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.store import StoreError
+
+    try:
+        return run(drive, token), ""
+    except (StoreError, OSError, ValueError):
+        return None, f"The custody of run {token!r} could not be read; nothing was sent. Continue it again."
+
+
+def predecessor_for_start(ctx: Any, run_id: Any) -> Any:
+    """One selection read for inherited plan mode and reasoning mode, before the floor binds the run."""
+    prior, problem = _read_predecessor(custody.custody_root(ctx), str(run_id or "").strip())
+    if problem:
+        raise SubagentSelectionError(REFUSAL_SOURCE_UNKNOWN, problem, {"definitely_unrun": True})
+    return prior
+
+
 def bind_continuation(ctx: Any, drive: Any, run_id: str, *, actor: Dict[str, Any], route: Any,
                       authority: Any, target_root: str,
-                      canonical_work_order_fingerprint: str = "", plan_promotion: bool = False) -> Tuple[Dict[str, Any], str, str]:
-    """``(facts, refusal_code, detail)``: the four floors, from durable custody only.
+                      canonical_work_order_fingerprint: str = "", plan_promotion: bool = False,
+                      _prior: Any = None) -> Tuple[Dict[str, Any], str, str]:
+    """``(facts, refusal_code, detail)``: the floors, from durable custody only.
 
     Nothing here reads the engine, so a daemon that is gone cannot turn an
     unknown run into an admitted one; ``facts`` is complete only when
-    ``refusal_code`` is empty.
+    ``refusal_code`` is empty. ``start_binding`` passes the row just read for
+    this binding, so source, mode and snapshot decisions all use the same row.
     """
-    from ouroboros.delegate_custody_current import run
-
     rid = str(run_id or "").strip()
-    if custody.custody_log_unreadable(drive):
-        return {}, REFUSAL_SOURCE_UNKNOWN, (
-            f"The custody log cannot be read, so run {rid!r} cannot be proven this task's or settled.")
-    entry = run(drive, rid)
+    entry, problem = (_prior, "") if _prior is not None else _read_predecessor(drive, rid)
     if entry is None:
-        return {}, REFUSAL_SOURCE_UNKNOWN, (
-            f"No durable custody record names run {rid!r} on this drive; a continuation binds to a "
-            "run this task can prove it holds.")
+        return {}, REFUSAL_SOURCE_UNKNOWN, problem or _missing_predecessor(rid)
     from ouroboros.delegate_plan import promotion_permitted
 
     promoted = plan_promotion and promotion_permitted(
@@ -337,6 +354,11 @@ def bind_continuation(ctx: Any, drive: Any, run_id: str, *, actor: Dict[str, Any
         return {}, REFUSAL_TARGET_MISMATCH, (
             f"Run {rid} wrote for {entry.target_root or 'an unrecorded target'}; this task's present target is "
             f"{target_root or 'unrecorded'}. A writing continuation writes for the target the prior run held.")
+    from ouroboros.persistent_reasoning import continuation_refusal
+
+    code, detail = continuation_refusal(entry, actor, route, getattr(authority, "mode", None))
+    if code:
+        return {}, code, detail
     needs_disposition = bool(entry.snapshot_id or (
         ref.get("workspace_kind") == "directory" and ref.get("strategy") == "copy"))
     advice: List[str] = []
@@ -369,6 +391,11 @@ def bind_continuation(ctx: Any, drive: Any, run_id: str, *, actor: Dict[str, Any
         "advice": advice,
     }
     return facts, "", ""
+
+
+def _missing_predecessor(rid: str) -> str:
+    return (f"No durable custody record names run {rid!r} on this drive; a continuation binds to a "
+            "run this task can prove it holds.")
 
 
 def inherited_access(ctx: Any, run_id: Any) -> Optional[str]:
@@ -638,6 +665,27 @@ def with_run_binding(start: ContinuationStart, authority: Any, binding: str, wor
     return start._replace(prompt=prompt)
 
 
+def continuation_floors(ctx: Any, drive: Any, token: str, *, requested_mode: Any = None,
+                        **binding: Any) -> Tuple[Any, Dict[str, Any], str, str]:
+    """``(prior, facts, code, detail)``: ``bind_continuation``'s floors over one fresh read of the continued run.
+    Custody alone: ``_delegate_start`` binds them before any engine is reached, and ``start_binding`` again on its
+    own read once an engine serves the start."""
+    prior, problem = _read_predecessor(drive, token)
+    if prior is None:
+        return None, {}, REFUSAL_SOURCE_UNKNOWN, problem or _missing_predecessor(token)
+    return (prior, *bind_continuation(ctx, drive, token, plan_promotion=prior.mode == "plan" and requested_mode == "agent",
+                                      _prior=prior, **binding))
+
+
+def floor_refusal(ctx: Any, token: str, code: str, detail: str) -> Any:
+    """A continuation refused before any snapshot or registration: a definite no-run with its start-blocked row."""
+    from ouroboros.delegate_evidence import record_start_blocked
+    from ouroboros.delegate_shared import _fail
+
+    record_start_blocked(ctx, str(getattr(ctx, "task_id", "") or ""), code)
+    return _fail("delegate_start", code, detail, continue_from=token, definitely_unrun=True)
+
+
 def engine_continues(gateway: Any) -> bool:
     """Does the serving engine accept ``continueFrom`` (its run-start schema lists it)?"""
     keys = (gateway.agent_capabilities() or {}).get("runControlKeys")
@@ -658,16 +706,11 @@ def start_binding(ctx: Any, drive: Any, token: str, *, gateway: Any, actor: Dict
     evidence packet, or the plan thread) already holds, on a plan turn too; my
     human's rows ride beside it (``continuation_words``).
     """
-    from ouroboros.delegate_custody_current import runs as current_runs
-    from ouroboros.delegate_evidence import record_start_blocked
-    from ouroboros.delegate_shared import _fail
-
-    prior = current_runs(drive, "run_id=?", (token,)).get(token)
+    token = str(token or "").strip()
+    prior, facts, code, detail = continuation_floors(
+        ctx, drive, token, requested_mode=requested_mode, actor=actor, route=route, authority=authority,
+        target_root=target_root, canonical_work_order_fingerprint=canonical_work_order_fingerprint)
     plan_turn = prior is not None and prior.mode == "plan"
-    facts, code, detail = bind_continuation(
-        ctx, drive, token, actor=actor, route=route, authority=authority, target_root=target_root,
-        canonical_work_order_fingerprint=canonical_work_order_fingerprint,
-        plan_promotion=plan_turn and requested_mode == "agent")
     if not code and override_plan_readiness is not None and not plan_turn:
         code, detail = "plan_override_conflict", "override_plan_readiness requires a recorded plan predecessor."
     caller = coordination_context if bool(actor.get("compiled_work_order")) else text
@@ -689,8 +732,7 @@ def start_binding(ctx: Any, drive: Any, token: str, *, gateway: Any, actor: Dict
         except ClaudexorUnavailable as exc:
             code, detail = exc.code, str(exc)
     adopted = None
-    if not code:  # use the bound row even if it only became visible during the floor check
-        prior = current_runs(drive, "run_id=?", (token,))[token]
+    if not code:
         if prior.resource_ref.get("root") == "skill_payload":
             code, detail = _payload_baseline_refusal(prior, authority, requested_mode)
         if not code:
@@ -701,8 +743,7 @@ def start_binding(ctx: Any, drive: Any, token: str, *, gateway: Any, actor: Dict
             "not accept continueFrom, so the stopped run cannot be continued here. Start a plain new run whose "
             "prompt carries the remaining work, or continue after the engine is updated.")
     if code:
-        record_start_blocked(ctx, str(getattr(ctx, "task_id", "") or ""), code)
-        return NO_CONTINUATION, _fail("delegate_start", code, detail, continue_from=token, definitely_unrun=True)
+        return NO_CONTINUATION, floor_refusal(ctx, token, code, detail)
     entry = prior
     preference = str(carrier or "")
     facts.update(workspace="same_snapshot" if adopted else "fresh", carrier_preference=preference or "auto",
