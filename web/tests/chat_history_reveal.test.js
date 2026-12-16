@@ -203,6 +203,15 @@ test('a visible card heading does not pin unrelated pages; a clipped row is prot
         env.doc.getSelection = () => ({ isCollapsed: false, rangeCount: 1,
             getRangeAt: () => ({ intersectsNode: candidate => hidden === candidate }) });
         assert.deepEqual([...protectedHistoryRows(feed, records)].sort(), ['progress:12', 'progress:13', 'progress:9']);
+        root.dataset.laid = '1';
+        rect(root, 500, 900);
+        timeline.getBoundingClientRect = () => assert.fail('measured the contents of a sleeping card');
+        assert.deepEqual([...protectedHistoryRows(feed, records)], ['progress:12'], 'a selection still holds its line');
+        line.focus();
+        assert.deepEqual([...protectedHistoryRows(feed, records)].sort(), ['progress:12', 'progress:13']);
+        env.doc.getSelection = () => ({ isCollapsed: true });
+        env.doc.body.focus();
+        assert.deepEqual([...protectedHistoryRows(feed, records)], [], 'the unread card can retire');
     } finally { env.restore(); }
 });
 
