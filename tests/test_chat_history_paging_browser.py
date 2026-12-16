@@ -289,7 +289,12 @@ def test_delivered_attempt_survives_older_pages_and_reload(direct_server_with_da
                 _step(page, MAIN)
                 return next(r["body"] for r in _reads(page) if r["cursor"] == body["next_cursor"] and r.get("body"))
 
-            earlier = older(recent)
+            # The oversized message takes the first part of the older batch by itself.
+            crossing = older(recent)
+            assert crossing["continues_page"] is True
+            assert [r.get("text") for r in crossing["messages"]] == ["Keep the plant names."]
+            expect(child_phase).not_to_have_text("Done")
+            earlier = older(crossing)
             [hidden] = [r for r in earlier["messages"] if r.get("task_id") == child]
             assert hidden["summary_kind"] == "terminal_result_projection" and not hidden["text"]
             expect(child_phase).to_have_text("Done")
