@@ -160,6 +160,7 @@ class RetainedTier(TypedDict):
 
     tier: str
     launch: Dict[str, Any]
+    chosen: NotRequired[list[str]]  # entries edited individually, including a saved Default
 
 
 class SettingsNetworkMeta(TypedDict):
@@ -238,24 +239,31 @@ class OnboardingBootstrapResponse(TypedDict):
 
 
 class SettingsSaveRequest(TypedDict, total=False):
-    """Open partial settings; control fields, including the owner's consent to send to an engine, are never stored."""
+    """Open partial settings; control fields, including the owner's consent to send to an engine, are never stored.
+    ``undo`` presents a change receipt's proof when Undo restores a stored value no new save may write."""
     if_unchanged: Dict[str, str]
     unset: List[str]
     recipient_confirmation: RecipientConfirmation
+    undo: Dict[str, str]
+    role_options: Literal["fallback"]  # positional map entries only, with the chain's read tokens
 
 
 class SettingsChange(TypedDict, total=False):
-    """Sanitized commit facts. A secret has no token; a withheld value has no inverse."""
+    """Sanitized commit facts. A secret has no token; a withheld value has no inverse; ``undo``, the proof of
+    this change's inverse where its old value is one no new save may write."""
     old: Any
     new: Any
     old_absent: bool
+    undo_unset: bool  # when present, Undo uses this instead of old_absent to decide whether to remove the key
     token: str
+    undo: str
     withheld: Literal["secret", "structure"]
 
 
 class SettingsReceipt(TypedDict, total=False):
     changes: Dict[str, SettingsChange]
     receipt: Literal["unavailable"]
+    connection_edit: str  # the installed revision, only for a write conditioned on that connection's edit revision
 
 
 class SettingsTiming(TypedDict):
@@ -509,6 +517,11 @@ class OwnerSafetyRulesResponse(SettingsReceipt):
 class OwnerSafetyModelRequest(TypedDict):
     """An Agents form may include its computer map with the roster; both keys need read tokens.
 
+    A Vision or Consciousness form may combine its route/local choice with role maps under their read tokens.
+    An independent route without maps uses the generic Settings writer.
+
+    ``role_options`` scopes posted maps to one role. Each map must contain just its entry, with matching read tokens.
+
     ``project_retained_main_tier: true`` requires a Main model/local edit, the Main binding's read tokens,
     and only ``main`` (empty means Default) in the tier map. Under the write lock, the loader fills the
     other roles from launch and the kept old tier on their resulting routes. Without the flag, a map is
@@ -519,6 +532,7 @@ class OwnerSafetyModelRequest(TypedDict):
     if_unchanged: NotRequired[Dict[str, str]]
     recipient_confirmation: NotRequired[RecipientConfirmation]
     project_retained_main_tier: NotRequired[bool]
+    role_options: NotRequired[str]
 
 
 class OwnerSafetyModelResponse(SettingsReceipt):

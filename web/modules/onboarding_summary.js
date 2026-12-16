@@ -21,7 +21,10 @@ const lower = (text) => text.charAt(0).toLowerCase() + text.slice(1);
 const rowsHtml = (rows) => rows.map(([label, value]) => `<div class="summary-kv"><strong>${escapeHtml(label)}</strong><span>${escapeHtml(value)}</span></div>`).join('');
 // The keys a draft can hold, in Accounts' words; a value beside the label replaces «configured».
 const KEY_ROWS = [['anthropicKey', 'Anthropic'], ['zaiKey', 'Z.ai (GLM)'], ['deepseekKey', 'DeepSeek'], ['minimaxKey', 'MiniMax'],
-    ['cloudruKey', 'Cloud.ru'], ['openaiKey', 'OpenAI'], ['openrouterKey', 'OpenRouter']];
+    ['aimlapiKey', 'AI/ML API'], ['cloudruKey', 'Cloud.ru'], ['openaiKey', 'OpenAI'], ['openrouterKey', 'OpenRouter']];
+// A kind whose key's own note (the setup contract's field) says who routes its requests. Its field may stand folded in
+// More options or stay empty beside a key added under Accounts: Summary says it once before Start while a key can send.
+const ROUTING_NOTES = { aimlapi: 'AIMLAPI_API_KEY' };
 
 function localArtifact(draft) {
     // The direct file wins even if the draft still holds a filename from a Hub repository.
@@ -139,6 +142,12 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
         return { 'data-review-pool-warning': packetOnlyReviewPool(read.catalog) ? PACKET_ONLY_POOL_WARNING : '', 'data-recovery-note': recovery };
     }
 
+    // The routing words of every kind an enabled, configured key of this draft serves, each once.
+    const routingNotice = (read) => [...new Set(apiConnections(read.draft, profiles)
+        .filter((entry) => entry.enabled && entry.configured && ROUTING_NOTES[entry.kind])
+        .map((entry) => trim((contract.providerFields || []).find((field) => field.settingKey === ROUTING_NOTES[entry.kind])?.note)))]
+        .filter(Boolean).join(' ');
+
     function rememberNotes(notes) {
         const startsAsking = Object.entries(notes).some(([attr, text]) => text && !shownNotes[attr]);
         shownNotes = notes;
@@ -172,6 +181,7 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
             </div>
             ${noteHtml('data-tone="warn" data-review-pool-warning', notes['data-review-pool-warning'])}
             ${noteHtml('data-recovery-note', notes['data-recovery-note'])}
+            ${noteHtml('data-routing-notice', routingNotice(read))}
             ${languageBlockHtml({ onboarding: true })}`;
         },
         /** The owner's open or close of the assignments is kept across renders. */
@@ -194,6 +204,8 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
                 if (host && text !== shownNotes[attr]) Object.assign(host, { textContent: text, hidden: !text });
             }
             if (rememberNotes(notes)) details.open = true;
+            const routing = root.querySelector('[data-routing-notice]'), said = routingNotice(read);
+            if (routing && routing.textContent !== said) Object.assign(routing, { textContent: said, hidden: !said });
         },
     };
 }

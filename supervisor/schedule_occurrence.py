@@ -1021,7 +1021,8 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
                             continue
                     current.pop("admission", None)  # retire the legacy refusal witness
                     # An accepted receipt is immutable: its republication keeps the scope it froze, absence too.
-                    with q.prepared_root_billing(prepared_task, resolved=billing[item["schedule_id"]]), (
+                    with q.capture_admitted_closure(prepared_task) as admitted_closure, q.prepared_root_billing(
+                            prepared_task, resolved=billing[item["schedule_id"]]), (
                             q.host_readmission(occ["task_id"], "accepted_republish") if frozen
                             else contextlib.nullcontext()):
                         outcome = q.enqueue_task(prepared_task, consciousness_window=windows.get(item["schedule_id"]),
@@ -1037,7 +1038,7 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
                         continue
                     enqueued = True
                     item["task"] = outcome  # preserve host-stamped continuation and admission facts
-                    if not _write_receipt(item, record):
+                    if not _write_receipt(item, record, admitted_closure=admitted_closure):
                         _unqueue([str(occ["task_id"])])
                         set_hold(record, "receipt_failed", "the admission receipt could not be written and verified")
                         continue
@@ -1087,7 +1088,7 @@ def _refused(record: Dict[str, Any], block: str, outcome: Dict[str, Any]) -> Non
     set_hold(record, block, detail)
 
 
-def _write_receipt(item: Dict[str, Any], record: Dict[str, Any]) -> bool:
+def _write_receipt(item: Dict[str, Any], record: Dict[str, Any], *, admitted_closure: tuple | list = ()) -> bool:
     """The accepted occurrence's durable receipt, carrying its frozen task and the
     task's own room address (including an explicitly selected hidden chat 0).
 
@@ -1120,7 +1121,7 @@ def _write_receipt(item: Dict[str, Any], record: Dict[str, Any]) -> bool:
     try:
         stored = write_task_result(
             _queue().DRIVE_ROOT, str(task["id"]), STATUS_SCHEDULED, _field_projector=_accept,
-            strict_existing_dict=True,
+            strict_existing_dict=True, _admitted_closure=admitted_closure,
             root_task_id=str(task["id"]), actor_id="scheduler", delegation_role="root",
             chat_id=task.get("chat_id"), project_id=str(task.get("project_id") or ""),
             description=str(task.get("description") or task.get("text") or ""),
@@ -1379,7 +1380,8 @@ def own_receipt(task: Dict[str, Any], existing: Any) -> Dict[str, Any]:
 
 def restore_verdict(task: Dict[str, Any], *, waits_on: Any = None) -> str:
     """Snapshot restore's reading of one schedule-born pending row (``_restore_reading``). ``waits_on`` names the read
-    failures that answer ``busy`` (read again) rather than ``unknown``; the archive duty adds unanswered I/O."""
+    failures that answer ``busy`` (read again) rather than ``unknown``; selected first attempts and the archive
+    duty also defer unanswered I/O."""
     return _restore_reading(task, waits_on)[0]
 
 
@@ -1389,11 +1391,11 @@ def schedule_refusal_basis(verdict: str) -> str:
             "busy": "schedule_receipt_busy"}.get(verdict, "schedule_receipt_unverified")
 
 
-def _restore_reading(task: Dict[str, Any], waits_on: Any = None) -> tuple[str, Dict[str, Any]]:
+def _restore_reading(task: Dict[str, Any], waits_on: Any = None, *, read=None) -> tuple[str, Dict[str, Any]]:
     """``replay``: the receipt is readable, ours, still ``scheduled`` and never marked
     dispatchable. ``possible``: the receipt or row positively says a handoff may have
     happened and the task has not settled — restore holds it visibly, never replays
-    it. ``busy``: confirmed contention — read again by the occurrence reconcile, or for
+    it. ``busy``: contention or a read gap covered by the caller's retry policy — read again by reconciliation, or for
     a first attempt the snapshot calls possible, by the Project custody restore gates it with.
     ``settled`` (it ran) and ``unknown`` (missing, unreadable, foreign) are not
     replayed: custody owns a started run, and the scheduler's reconcile holds an
@@ -1403,9 +1405,11 @@ def _restore_reading(task: Dict[str, Any], waits_on: Any = None) -> tuple[str, D
     if occ is None:
         return ("unknown" if (task.get("metadata") or {}).get("schedule_id") else "replay"), {}
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
+    from ouroboros.working_checkpoint import _read_once
 
+    read = read or _read_once
     try:
-        existing = load_task_result(_queue().DRIVE_ROOT, str(task.get("id") or ""), strict=True) or {}
+        existing = read(load_task_result, _queue().DRIVE_ROOT, str(task.get("id") or ""), strict=True) or {}
     except Exception as exc:
         return ("busy" if waits_on(exc) else "unknown"), {}
     admission = own_receipt(task, existing)
@@ -1422,7 +1426,7 @@ def _restore_reading(task: Dict[str, Any], waits_on: Any = None) -> tuple[str, D
     try:
         from supervisor.queue_schedules import load_schedule_store
 
-        rows = load_schedule_store(_queue().DRIVE_ROOT).get("tasks") or []
+        rows = read(load_schedule_store, _queue().DRIVE_ROOT).get("tasks") or []
     except Exception as exc:
         return ("busy" if waits_on(exc) else "unknown"), existing
     if any((r.get("occurrence") or {}).get("token") == occ.get("token") and
@@ -1430,6 +1434,17 @@ def _restore_reading(task: Dict[str, Any], waits_on: Any = None) -> tuple[str, D
         return "possible", existing
     return ("replay" if str(existing.get("status") or "") == "scheduled" and admission.get("dispatch") == "none"
             else "unknown"), existing
+
+
+def restore_snapshot_dispatch(task: Dict[str, Any], *, waits_on=None, read=None) -> tuple[str, bool]:
+    """Boot's dispatch verdict and first-put proof from one occurrence observation, never a second receipt read."""
+    verdict, existing = _restore_reading(task, waits_on, read=read)
+    return verdict, verdict == "replay" and first_attempt(task) and _unstarted_receipt(existing)
+
+
+def _unstarted_receipt(existing: Dict[str, Any]) -> bool:
+    marked = existing.get("admitted_dispatch_attempt")
+    return not existing.get("started_at") and (marked is None or type(marked) is int and marked == 1)
 
 
 def first_dispatch_unsent(task: Dict[str, Any]) -> bool:
@@ -1445,9 +1460,7 @@ def first_dispatch_unsent(task: Dict[str, Any]) -> bool:
     if not first_attempt(task):
         return False
     verdict, existing = _restore_reading(task)
-    marked = existing.get("admitted_dispatch_attempt")
-    return (verdict == "replay" and not existing.get("started_at")
-            and (marked is None or type(marked) is int and marked == 1))
+    return verdict == "replay" and _unstarted_receipt(existing)
 
 
 def first_attempt(task: Dict[str, Any]) -> bool:

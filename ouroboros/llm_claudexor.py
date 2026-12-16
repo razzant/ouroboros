@@ -810,6 +810,10 @@ class _ModelInvocation:
                 log.warning("Model custody checkpoint unavailable: %s", type(error).__name__)
         if self.operation_observer is not None:
             detail, dispatch = self.detail, (self.detail.get("dispatch") or {}).get("state")
+            evidence = dispatch if self.operation_id and (
+                (dispatch == "started" and not phase and detail.get("state") == "running")
+                or (dispatch == "response_received" and phase in ("", "response_received"))
+            ) else None
             if not phase:
                 phase = ("preparing" if not self.operation_id else
                     "response_ready" if (detail.get("response") or {}).get("state") == "ready" else
@@ -825,6 +829,10 @@ class _ModelInvocation:
             observation = {"operation_id": self.operation_id, "invocation_id": self.invocation_id,
                            "request_ref": copy.deepcopy(self.request_ref),
                            "request_manifest_ref": copy.deepcopy(self.request_manifest_ref), "model_activity": activity}
+            if evidence:
+                # Keep timing evidence out of the presentation phases. A response may arrive between polls;
+                # the engine's start and response facts do not date provider delivery.
+                observation["dispatch_evidence"] = evidence
             if observation == self.last_observation:
                 return
             try:

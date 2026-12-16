@@ -9,8 +9,8 @@
 
 import { fmt } from './i18n.js';
 import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
-import { DOTS, formatBytes, isSize, number, plural, whenLabel } from './storage_format.js';
-import { filesWord, payloadConfirmCopy, payloadFacts, payloadHtml, payloadKnown, payloadOf } from './storage_payloads.js';
+import { DOTS, formatBytes, freeDeleting, freeFailed, freeNotStarted, freePhaseWords, freeRemovalWords, freeStopResult, freeStopping, freeStuck, isSize, number, plural, whenLabel } from './storage_format.js';
+import { filesWord, mayIncludePayloads, payloadConfirmCopy, payloadFacts, payloadHtml, payloadKnown, payloadOf, payloadOutcomeSize } from './storage_payloads.js';
 
 export { payloadConfirmCopy, payloadFacts, payloadOf };
 
@@ -78,6 +78,8 @@ export const KEPT_REASONS = {
     restart: 'stopped by a restart',
     capture_unproven: 'unique work not verified saved',
     unproven_excluded_inputs: 'a repository or files outside its patch could not be saved first',
+    checkout_ownership_unproven: 'without proof the folder belongs to this review copy',
+    checkout_git_locked: 'locked by Git',
     retained_evidence: 'marked as evidence, or could not be read through',
     undeclared_environment: 'no recorded owner',
     owner_keep: 'you asked to keep it',
@@ -128,13 +130,16 @@ export const OUTDATES_PLAN = new Set(['preview_outdated', 'unknown_group', 'unkn
 export const CAUSES = {
     task_live: 'the task has a live owner', liveness_unknown: 'whether the task is still in use could not be established',
     owner_paused: 'the task is paused', owner_processes_live: 'a process of this task is still running',
+    related_work_active: 'related work is still in progress', related_work_unreadable: 'related work’s status could not be confirmed',
+    continuation_pending: 'a continuation is still being prepared', task_process_exit_unconfirmed: 'a process’s exit could not be confirmed',
+    task_process_custody_unreadable: 'the record of an owned process could not be read',
     child_result_unadopted: 'the child result is not adopted yet', adoption_deferred: 'child adoption is queued for the next pass', child_refs_pending: 'some result files are not copied yet',
     call_inventory_pending: 'model call records are not saved yet', call_inventory_changed: 'model call records changed during cleanup',
     inputs_uncustodied: 'input files are not saved yet', unread_mailbox_uncustodied: 'messages are not saved yet',
     verification_receipts_uncustodied: 'verification records are not saved yet', canonical_changed: 'the task record changed during cleanup',
     drive_occupant_changed: 'the folder’s task owners changed during cleanup', canonical_not_settled: 'the task is not finished',
     post_work_open: 'post-task work is still open', custody_held: 'the result is still held by its run',
-    custody_busy: 'result publication is busy', mailbox_busy: 'the mailbox is busy', store_busy: 'the task store is busy',
+    custody_busy: 'result publication is busy', mailbox_busy: 'the mailbox is busy', store_busy: 'a store needed for cleanup was busy',
     review_custody_active: 'the review still has an active run', seat_checking: 'a reviewer still uses this copy',
     review_environment_held: 'a retained review copy still needs this environment',
     copy_source_in_use: 'a subagent’s copy or its kept Git refs still need it', copy_records_unreadable: 'the subagent copy records are unavailable or await import',
@@ -164,7 +169,7 @@ export const CAUSES = {
     nothing_unsaved: 'nothing in it is unsaved any more', nested_repository: 'a repository inside it cannot be saved as a patch',
     commits_unprotected: 'its commits are not held by a branch', generation_closed: 'stopped by a restart',
     removal_failed: 'its removal failed', younger_than_retention: 'it is still inside the retention days',
-    lent_to_receiver: 'a queued or running work may still load it, or the queue could not be read', no_call_records: 'the work’s model-call records are missing',
+    lent_to_receiver: 'a queued or running work may still load it, or the queue could not be read', no_call_records: 'without a verified model request in the task’s records',
     finish_time_unknown: 'when the work ended is not recorded', packs_unknown: 'an evidence pack that may hold its bytes could not be read',
     payload_changed: 'a proposed file changed after it was proposed', payload_missing: 'a proposed file is gone',
     payload_shared: 'a proposed file has another name', payload_linked: 'a proposed file is reached through a link',
@@ -177,6 +182,7 @@ export const CAUSES = {
     prior_workers_unconfirmed: 'closed log files waiting for the next app restart (the previous run’s background processes are not confirmed stopped)',
     closed_set_changed: 'closed log files waiting for the next app restart (their log’s archive changed since the last run saw it)',
     unlistable_directory: 'Git could not list a folder inside it',
+    populated_gitlink: 'a submodule folder holds contents this copy cannot save',
 };
 /** A code's words from the one map, `''` when it has none. */
 const causeWords = (code) => CAUSES[code] || KEPT_REASONS[code] || '';
@@ -214,12 +220,11 @@ const NOTICES = {
     lostDiscard: 'The answer to Discard was lost and the list has changed since; whether it removed anything is not known here. Nothing is sent again.',
 };
 /** The action whose answer was lost: 'Free' (saved groups), 'Discard' (copies by hand), else 'Remove' (the pool). */
-const lostAction = (postUnknown) => (postUnknown === 'Free' || postUnknown === 'Discard' ? postUnknown : 'Remove');
 export const lostNotice = (postUnknown) => (postUnknown === 'Free' ? 'lostFree' : postUnknown === 'Discard' ? 'lostDiscard' : 'lost');
 /** `counting`: a size count holds the server, so a new check cannot start yet and is not asked for until it ends. */
 export function attemptSentences(ui, counting = false) {
     if (!ui || ui.dismissed) return [];
-    const action = lostAction(ui.postUnknown);
+    const action = ui.postUnknown === 'Free' || ui.postUnknown === 'Discard' ? ui.postUnknown : 'Remove';
     const later = 'When the count ends or is stopped, a new list can be checked.';
     const lost = ui.confirming ? `The answer to ${action} was lost. Reading what the server says now; nothing is sent again.`
         : `The answer to ${action} was lost. It may still start, so nothing is sent again from this list. ${counting ? later : 'Check again for a new one.'}`;
@@ -230,8 +235,13 @@ export function attemptSentences(ui, counting = false) {
         ui.postUnknown ? fmt(lost) : '',
     ].filter(Boolean);
 }
-const attemptHtml = (ui, free) => attemptSentences(ui, free.state === 'measuring')
-    .map((sentence) => `<p class="ui-status storage-status" data-tone="warn" data-i18n-fmt="storage.free.attempt">${text(sentence)}</p>`).join('');
+const attemptHtml = (ui, free) => {
+    const stop = freeStopResult(free);
+    const tone = free.stop?.state === 'exit_unconfirmed' ? 'class="ui-status storage-status" data-tone="warn"' : 'class="storage-tray-text"';
+    return attemptSentences(ui, free.state === 'measuring')
+        .map((sentence) => `<p class="ui-status storage-status" data-tone="warn" data-i18n-fmt="storage.free.attempt">${text(sentence)}</p>`).join('')
+        + (stop ? `<p ${tone} data-i18n-fmt="storage.free.stop">${text(stop)}</p>` : '');
+};
 /** A Remove, Free, Discard or Count sizes is out, or a removal's answer was lost: the flow neither hides nor takes a new choice until the server says what happened. */
 export const heldFlow = (ui) => Boolean(ui?.sending || ui?.postUnknown);
 const askedCount = (ui) => ui.sending === 'count';  // Count sizes is out: the rest waits under its own words, for nothing says yet that the server counts
@@ -385,11 +395,11 @@ function pickRow(item, index, chosenIds, now, held = false, notYet = false) {
     </li>`;
 }
 
-/** An item that stays out of the pool: not sized by the server, so a missing size says nothing at all. */
+/** An item that stays out of the pool. Proposal bytes are logical, and the proposal screen has the labeled sizes. */
 function excludedRow(item) {
     return `<li class="storage-free-group" data-free-excluded="${attr(item.reason || 'other')}"${item.availability ? ` data-availability="${attr(item.availability)}"` : ''}>
         <span class="storage-free-label" data-i18n-authored>${text(item.name)}</span>
-        ${isSize(item.bytes) ? sizeCell(item) : ''}
+        ${item.kind !== 'payload' && isSize(item.bytes) ? sizeCell(item) : ''}
         <p class="storage-free-why" data-i18n-fmt="storage.free.item">${text(`${fmt(kindOf(item).label)} · ${reasonWords(item.reason, item.cause, item.cause_path)}${item.availability === 'manual_discard' ? ` · ${fmt('can be reviewed by hand')}` : ''}`)}</p>
         <p class="storage-free-why storage-free-path" data-i18n-authored>${text(item.path)}</p>
     </li>`;
@@ -401,7 +411,7 @@ function outcomeRow(item, notYet = false) {
         : `${item.outcome === 'removed' ? fmt('Released.') : OUTCOMES[item.outcome]()} ${fmt('Some files were left in place.')}`;
     return `<li class="storage-free-group" data-outcome="${attr(item.outcome || '')}">
         <span class="storage-free-label" data-i18n-authored>${text(item.name)}</span>
-        ${sizeCell(item, notYet)}
+        ${item.kind === 'payload' ? payloadOutcomeSize(item) : sizeCell(item, notYet)}
         <p class="storage-free-why" data-i18n-fmt="storage.free.item">${text(`${fmt(kindOf(item).label)} · ${said}`)}</p>
     </li>`;
 }
@@ -487,20 +497,18 @@ function excludedHtml(free, ui) {
     // reason row gives up only its own `manual_count`.
     const blocked = blockedRows(free.pool);
     const manual = manualOf(free);
-    const decisionRow = (label, entry, action, note, notYet = uncounted(free)) => {
-        const qualified = !isSize(entry?.bytes) || entry.bytes_complete === false;
-        return `<li class="storage-decision-row"><span class="storage-decision-label" data-i18n-fmt="storage.free.decision">${text(label)}<span class="storage-meta">${text(note)}</span></span><span class="storage-decision-size${qualified ? ' is-qualified' : ''}" data-i18n-fmt="storage.size">${text(sizeWords(entry, notYet))}</span>${action}</li>`;
+    const decisionRow = (label, entry, action, note) => {
+        const size = entry && `<span class="storage-decision-size${!isSize(entry.bytes) || entry.bytes_complete === false ? ' is-qualified' : ''}" data-i18n-fmt="storage.size">${text(sizeWords(entry, uncounted(free)))}</span>`;
+        return `<li class="storage-decision-row"><span class="storage-decision-label" data-i18n-fmt="storage.free.decision">${text(label)}<span class="storage-meta">${text(note)}</span></span>${size || ''}${action}</li>`;
     };
-    const proposals = manual ? Math.min(manual.payloads > 0 ? manual.payloads : 0, manual.count) : 0;  // their own row
+    const proposals = manual ? Math.min(manual.payloads > 0 ? manual.payloads : 0, manual.count) : 0;  // their own row; beside them `manual.bytes` mixes logical bytes in, so neither row says a size
     const byHand = manual ? manual.count - proposals : 0;
-    const copiesEntry = byHand && { bytes: proposals ? null : manual.bytes, bytes_complete: !proposals && manual.bytes_complete };
     const scratch = manual ? Math.min(manual.retained > 0 ? manual.retained : 0, byHand) : 0;
     const said = BY_HAND[holdsOf(byHand - scratch, scratch)];
     const label = byHand ? [byHand > scratch ? copiesLine(byHand - scratch) : '', scratch ? scratchLine(scratch) : ''].filter(Boolean).join(' · ') : '';
-    const copies = (byHand ? decisionRow(label, copiesEntry, button(said.choose, 'data-free-manual-open', 'btn-default', '', inert(heldFlow(ui))), fmt(said.note)) : '')
+    const copies = (byHand ? decisionRow(label, proposals ? null : manual, button(said.choose, 'data-free-manual-open', 'btn-default', '', inert(heldFlow(ui))), fmt(said.note)) : '')
         + (proposals ? decisionRow(plural(proposals, '{n} proposal to release heavy files of finished work', '{count} proposals to release heavy files of finished work'),
-            { bytes: byHand ? null : manual.bytes, bytes_complete: !byHand && manual.bytes_complete },
-            button('Choose files…', 'data-free-payload-open', 'btn-default', '', inert(heldFlow(ui))), fmt('Only if you choose; exactly the listed files go.'), false) : '');
+            null, button('Choose files…', 'data-free-payload-open', 'btn-default', '', inert(heldFlow(ui))), fmt('Only if you choose; exactly the listed files go.')) : '');
     const groupsEntry = saved.length && { bytes: freeSum(free, new Set(saved.map((g) => g.id))), bytes_complete: sumComplete(free, new Set(saved.map((g) => g.id))) };
     const groups = saved.length ? decisionRow(fmt('Saved work in {groups}', { groups: plural(saved.length, '{n} group', '{count} groups') }), groupsEntry, button('Choose groups…', 'data-free-saved', 'btn-default', '', inert(heldFlow(ui))), fmt('Only if you choose; a whole group is deleted permanently.')) : '';
     const each = reasons.length ? `<h4 class="storage-free-sub">Each item left out</h4>
@@ -531,16 +539,12 @@ function reviewActions(free, ui, facts) {
 
 const figure = (label, value, meta = '', quiet = false) => `<div class="storage-cleanup-figure${quiet ? ' is-quiet' : ''}"><span class="storage-kicker">${text(fmt(label))}</span><span class="storage-cleanup-amount" data-i18n-fmt="storage.size">${text(value)}</span>${meta ? `<span class="storage-meta" data-i18n-fmt="storage.free.figure">${text(meta)}</span>` : ''}</div>`;
 
-/** The optional count covers all groups, including whole folders inside a copy. The mounted tab updates this text in place. */
-export function countProgress({ done, total }) {
-    return total > 0 ? fmt('Counting sizes in every group · {done} of {total}. Nothing is removed.', { done: number(done), total: number(total) })
-        : fmt('Counting sizes. Nothing is removed.');
-}
+export const countProgress = (free) => freePhaseWords({ ...free, state: 'measuring' }, true);
 
 /** Stop stays available even on a lost answer. Only offer a count for items shown here; payloads already have sizes. */
 function sizesHtml(free, ui, saved = false) {
     if (free.state === 'measuring') {
-        return `<div class="storage-free-picks" data-free-sizes><p class="storage-meta storage-progress" data-i18n-fmt="storage.free.measuring">${DOTS}<span data-storage-moving>${ui.liveProgress ? '' : text(countProgress(free))}</span></p>${button('Stop', 'data-free-stop')}</div>`;
+        return `<div class="storage-free-picks" data-free-sizes><p class="storage-meta storage-progress" data-i18n-fmt="storage.free.measuring">${DOTS}<span data-storage-moving>${ui.liveProgress ? '' : text(countProgress(free))}</span></p>${button('Stop', 'data-free-stop', 'btn-default', '', inert(freeStopping(free)))}</div>`;
     }
     const manual = manualOf(free);
     const nested = saved || !(manual?.needs_count > 0) ? '' : uncounted(free)
@@ -587,7 +591,7 @@ function groupWhy(group, days, free) {
         said.loss ? fmt(said.loss) : '',
         group.id === 'service_folders' && overlapOf(free) ? overlapWords(overlapOf(free)) : '',
         group.inside_wait ? fmt('{n} of {total} folders finished less than {days} days ago.', { n: number(group.inside_wait), total: number(group.count), days }) : '',
-        group.in_use ? plural(group.in_use, '{n} stays; each item names its reason below.', '{count} stay; each item names its reason below.') : '',
+        group.in_use ? plural(group.in_use, '{n} stays. Choose Back to see Kept.', '{count} stay. Choose Back to see Kept.') : '',
         group.unreadable ? plural(group.unreadable, '{n} stays: its task record could not be read.', '{count} stay: their task record could not be read.') : '',
     ].filter(Boolean).join(' ');
 }
@@ -801,7 +805,7 @@ function manualHtml(free, ui) {
     const go = goWith(facts.count ? button(discardLabel(facts), 'data-free-manual-go', sendHeld(ui) ? 'btn-default' : 'btn-danger', 'storage.free.manual.go', inert(sendHeld(ui))) : '');
     const back = ui.postUnknown ? '' : button('Back', 'data-free-manual-back', 'btn-default', '', inert(ui.sending));
     if (ui.manualKind === 'payload') {  // the proposals' own screen, built from this form's pieces
-        return payloadHtml(free, { ...ui, manual: list }, { rows, held, button, inert, sizeCell, head: headHtml, attempt: attemptHtml(ui, free), back,  // proposals are sized: only a running count shows
+        return payloadHtml(free, { ...ui, manual: list }, { rows, held, button, inert, head: headHtml, attempt: attemptHtml(ui, free), back,  // proposals are sized: only a running count shows
             status: (ui.outdated || ui.postUnknown ? '' : status) + (free.state === 'measuring' ? sizesHtml(free, ui) : ''), go: goWith });
     }
     const scratch = list.complete ? list.items.filter(retainedOf).length : Math.min(free.pool?.manual?.retained || 0, total);
@@ -845,29 +849,24 @@ export function manualConfirmCopy(list, picked, notYet = false) {
 
 // --- Progress and the result ---
 
-const deletingSentence = (run) => (run?.deleting ? plural(run.deleting, '{n} is still being deleted.', '{count} are still being deleted.') : '');
-const stuckSentence = (run) => (run?.stuck ? plural(run.stuck, '{n} could not be deleted yet; the app retries at its next maintenance run.', '{count} could not be deleted yet; the app retries at its next maintenance run.') : '');
-const failedSentence = (run) => (run?.failed ? plural(run.failed, '{n} could not be deleted.', '{count} could not be deleted.') : '');
-const notStartedSentence = (run) => (run?.not_started ? plural(run.not_started, '{n} was not started and stays as it was.', '{count} were not started and stay as they were.') : '');
-
-/** The counted size of what was removed, `null` when there is none to say: a size never counted, or the zero of a list
- *  never counted (nothing of it counted yet, not nothing removed; a counted list's zero is said). A partial count is a floor. */
-const removedSize = (free, run) => (isSize(run?.removed_bytes) && !(uncounted(free) && !run.removed_bytes) ? run.removed_bytes : null);
+/** A partial count is a floor. The zero of an uncounted list and a total that might mix size bases are omitted. */
+const removedSize = (free, run) => (isSize(run?.removed_bytes) && !(uncounted(free) && !run.removed_bytes) && !mayIncludePayloads(free, run)
+    ? run.removed_bytes : null);
 
 function runningHtml(free) {
     const { run } = free;
     const counts = { done: number(run?.done), total: number(run?.selected || free.total) };
-    const sentence = removedSize(free, run) === null ? fmt('Removing · {done} of {total}. You can leave this tab.', counts)
+    const sentence = freeStopping(free) ? freePhaseWords(free)
+        : removedSize(free, run) === null ? fmt('Removing · {done} of {total}. You can leave this tab.', counts)
         : fmt(run.bytes_complete === false ? 'Removing · {done} of {total} · at least {size} of their counted size gone so far. You can leave this tab.'
             : 'Removing · {done} of {total} · {size} of their counted size gone so far. You can leave this tab.', { ...counts, size: formatBytes(run.removed_bytes) });
-    return `<p class="storage-progress" data-i18n-fmt="storage.free.running">${DOTS}<span>${text([sentence, deletingSentence(run)].filter(Boolean).join(' '))}</span></p>
-        <div class="storage-actions">${button('Stop', 'data-free-stop')}</div>`;
+    return `<p class="storage-progress" data-i18n-fmt="storage.free.running">${DOTS}<span>${text([sentence, freeDeleting(run)].filter(Boolean).join(' '))}</span></p>
+        <div class="storage-actions">${button('Stop', 'data-free-stop', 'btn-default', '', inert(freeStopping(free)))}</div>`;
 }
 
-function listingHtml() {
-    // Listing names every object and sizes none: the sizes are counted on request once the list is ready.
-    return `<p class="storage-progress" data-i18n-fmt="storage.free.listing">${DOTS}<span>${text(fmt('Checking for files to remove. Nothing is removed.'))}</span></p>
-        <div class="storage-actions">${button('Stop', 'data-free-stop')}</div>`;
+function listingHtml(free) {
+    return `<p class="storage-progress" data-i18n-fmt="storage.free.listing">${DOTS}<span>${text(freePhaseWords(free, true))}</span></p>
+        <div class="storage-actions">${button('Stop', 'data-free-stop', 'btn-default', '', inert(freeStopping(free)))}</div>`;
 }
 
 /** The result in the owner's words, what went wrong first: `{problems, lead, rest, spoken}`. The size is what the removed
@@ -876,21 +875,22 @@ function listingHtml() {
 export function resultSentences(free, volume = null, now = new Date()) {
     const run = free?.run;
     if (!run) return { problems: [], lead: '', rest: [], spoken: '' };
-    const removed = itemsWord(run.removed || 0);
-    const [pending, untouched] = [deletingSentence(run), notStartedSentence(run)];
+    const [pending, untouched] = [freeDeleting(run), freeNotStarted(run)];
     // A by-hand request where heavy files were offered may have released only part of some (said per item): no removal is claimed.
-    const byHand = Array.isArray(run.groups) && !run.groups.length && free.pool?.manual?.payloads > 0;
-    const lead = run.stopped ? [fmt(byHand ? 'Finished with {items}, then stopped.' : 'Removed {items}, then stopped.', { items: removed }), pending, untouched].filter(Boolean).join(' ')
-        : fmt(byHand ? 'Finished with {items}.' : 'Removed {items}.', { items: removed });
+    // Keep measured removals visible even if the command that was stopping may still be running.
+    const unconfirmed = free.stop?.phase === 'running' && free.stop.state === 'exit_unconfirmed';
+    const result = freeRemovalWords(run, mayIncludePayloads(free, run), unconfirmed);
+    const lead = run.stopped ? [result, pending, untouched].filter(Boolean).join(' ') : result;
     const kept = (run.kept || []).filter((row) => row.count > 0).map((row) => (
         plural(row.count, '{n} was kept: {reason}.', '{count} were kept: {reason}.').replace('{reason}', row.causes?.length ? row.causes.map((entry) => `${number(entry.count)} ${reasonWords(row.reason, entry.cause)}`).join(' · ') : reasonWords(row.reason))));
     const free_ = isSize(volume?.free_bytes)
         ? fmt('Free now: {size}, read {when}.', { size: formatBytes(volume.free_bytes), when: whenLabel(volume.observed_at, now) }) : fmt('Free space could not be read.');
     return {
         problems: [
+            unconfirmed ? fmt('A cleanup command may still be running after Stop. Check what was removed before trying again.') : '',
             run.error ? fmt('Freeing stopped: {reason}.', { reason: String(run.error).replace(/\.$/, '') }) : '',
-            failedSentence(run),
-            stuckSentence(run),
+            freeFailed(run),
+            freeStuck(run),
         ].filter(Boolean),
         lead,
         rest: [
@@ -901,7 +901,7 @@ export function resultSentences(free, volume = null, now = new Date()) {
             run.stopped ? '' : untouched,
             fmt('The next count will show the new total.'),
         ].filter(Boolean),
-        spoken: !pending ? lead : [fmt(run.stopped ? 'Removal stopped; some items are still being deleted.' : 'Removal ended; some items are still being deleted.'), run.stopped ? untouched : ''].filter(Boolean).join(' '),
+        spoken: !pending ? lead : [fmt(run.stopped && !unconfirmed ? 'Removal stopped; some items are still being deleted.' : 'Removal ended; some items are still being deleted.'), run.stopped ? untouched : ''].filter(Boolean).join(' '),
     };
 }
 
@@ -952,7 +952,7 @@ export function trayHtml(free, ui, days = 7, { volume = null, now = new Date() }
     }
     // Every other phase is the server's; a notice of the owner's last attempt stands before it.
     const notice = attemptHtml(held, free);
-    if (state === 'listing') return notice + listingHtml();
+    if (state === 'listing') return notice + listingHtml(free);
     // Not knowing a size yet, or having none to offer, is a sentence beside the door, never a figure (U070).
     if (state === 'empty') return `${notice}<p class="storage-tray-text">${text(fmt('No files of finished work are waiting.'))}</p>`;
     if (state === 'running') return notice + runningHtml(free);

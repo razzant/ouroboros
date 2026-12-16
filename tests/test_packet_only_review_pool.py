@@ -87,7 +87,10 @@ def _post(monkeypatch, body: dict, stored: dict | None = None, mode: str = "adva
 
     def _write(payload, *, allow_elevation=False, allow_context_lowering=False, authored_keys=(), boundary=None,
                expected_digest="", if_unchanged=None, unset=()):
-        saved.clear()
+        from ouroboros.gateway.owner_settings import DecidedSettings
+
+        if not isinstance(payload, DecidedSettings):
+            saved.clear()  # a whole document replaces the store; a Save's keys land on it
         saved.update(payload)
         if boundary is not None:
             boundary.commit()

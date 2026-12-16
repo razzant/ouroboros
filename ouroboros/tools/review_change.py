@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from ouroboros import review_frames, review_pause
+from ouroboros import review_frames, review_pause, review_records
 from ouroboros.config import (
     adaptive_quorum, get_finalization_grace_sec, get_llm_transport_read_timeout_sec,
     get_runtime_mode, get_task_abs_ceiling_sec,
@@ -468,17 +468,17 @@ def _prepare_wave(ctx: ToolContext, request: ReviewChangeRequest, frozen: Any, p
     if request.surface == RESULT:
         from ouroboros.tools.review_result import result_contract_fingerprint, result_rules
 
-        rules, contract = result_rules(), result_contract_fingerprint
+        rules = result_rules()
+        contract = functools.partial(result_contract_fingerprint, remote=any(seat.slot.engine for seat in panel.seats))
     elif request.surface == SKILL:
         from ouroboros.tools.review_skill import skill_contract_fingerprint, skill_rules
 
         rules, contract = skill_rules(), skill_contract_fingerprint
     else:
         # A change or preflight wave is held to its layer's change brief, as the commit gate is to the body's.
-        rules, contract = checklist_fingerprint(layer), functools.partial(commit_review_contract_fingerprint, layer=layer)
-    from ouroboros.review_records import RECORDED_REVIEW_AUTHORITY
-
-    enforcement = RECORDED_REVIEW_AUTHORITY
+        rules = checklist_fingerprint(layer)
+        contract = functools.partial(commit_review_contract_fingerprint, layer=layer,
+                                     packet_frames=review_frames.has_frozen_frames(frames))
     # A rejoin collects under the contract its dispatch recorded. The rules stay the record's
     # provenance (``_finish_record``), never identity (a): governance text buys no new wave.
     contract_fp = str(rejoin.review_contract_fingerprint or "") if rejoin is not None else str(contract() or "")
@@ -487,14 +487,14 @@ def _prepare_wave(ctx: ToolContext, request: ReviewChangeRequest, frozen: Any, p
     # retry key (c): a new rebuttal/question/brief/revision pair is a new wave and a
     # new physical operation; a retry of the same round rejoins the old one.
     round_sha = _round_sha(request, frozen, review_frames.frames_digest(frames))
-    reuse_key_of = functools.partial(review_reuse_key, layer=layer, assigned=panel.assigned, enforcement=enforcement,
-                                   contract_fp=contract_fp, round_sha=round_sha)
+    reuse_key_of = functools.partial(review_reuse_key, layer=layer, assigned=panel.assigned, round_sha=round_sha,
+                                   enforcement=review_records.RECORDED_REVIEW_AUTHORITY, contract_fp=contract_fp)
     # A subject may name the root task its paid-cycle allowance belongs to ("" = the manual lane,
     # counted per content version): a skill reviewed from the Skills page is nobody's task.
     ceiling_root = getattr(frozen, "ceiling_root", None)
     record_id = new_record_id()
     return _Wave(request=request, frozen=frozen, panel=panel, root=root, fact=fact, layer=layer, rules=rules,
-                 enforcement=enforcement, contract_fp=contract_fp, rebuttal_sha=rebuttal_sha,
+                 enforcement=review_records.RECORDED_REVIEW_AUTHORITY, contract_fp=contract_fp, rebuttal_sha=rebuttal_sha,
                  retry_key=review_retry_key(frozen, round_sha=round_sha), reuse_key=reuse_key_of(frozen),
                  legacy_reuse_key=legacy_index_reuse(frozen, reuse_key_of),
                  root_task_id=str(ceiling_root if ceiling_root is not None else resolve_root_task_id(ctx) or ""),

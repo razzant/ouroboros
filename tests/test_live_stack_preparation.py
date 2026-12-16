@@ -241,6 +241,106 @@ def test_a_failed_preparation_leaves_the_incumbent_serving_and_opens_nothing_mor
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('boundary', ['connector_settings', 'connector_deadline', 'post_open_read'])
+def test_owner_end_withdraws_sequential_replacement_before_adoption(host_world, monkeypatch, boundary):
+    """End beats the final native settings read and also closes an already-open wire while a probe is still owned."""
+    from contextvars import ContextVar
+    from threading import Event
+    from types import SimpleNamespace
+    import time
+
+    from ouroboros import config, live_connections, live_conversation, live_usage
+    from ouroboros.extension_plugin_api import PluginAPIImpl
+    from ouroboros.live_connections import PreparedConnection
+    from ouroboros.usage_ledger import UsageLockUnavailable
+
+    fit, check = PreparedConnection._fit, live_conversation.ConversationHost.check
+    settings, budget = PluginAPIImpl.get_settings, live_usage.check_live_budget
+    tagged, entered, unlock = ContextVar('replacement-check', default=False), Event(), Event()
+    second, receives = [], []
+    clock, busy = [0.0], []
+    if boundary == 'connector_deadline':
+        monkeypatch.setattr(config, 'get_task_idle_timeout_sec', lambda: 1)
+        monkeypatch.setattr(live_connections, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+
+    async def fitted(lease, *args, **kwargs):
+        await fit(lease, *args, **kwargs)
+        if lease.view.connection_number == 2:
+            second.append(lease)
+            assert not lease.ahead
+            receive = lease.session.receive
+
+            async def receiving():
+                receives.append(True)
+                return await receive()
+            lease.session.receive = receiving
+
+    def read_settings(api, keys):
+        values = settings(api, keys)
+        if (boundary != 'post_open_read' and second and list(keys) == ['XAI_API_KEY']
+                and asyncio.current_task() is second[-1].task and not entered.is_set()):
+            if boundary == 'connector_deadline':
+                assert busy == [True]
+                clock[0] = 2.0  # the adapter's final settings read crossed the existing wait window
+            else:
+                hub = second[-1].host.hub
+                hub.receive_control(hub.peers()[0].peer_id, {'type': 'bye', 'reason': 'owner_end'})
+            entered.set()
+        return values
+
+    async def checked(host):
+        if (boundary == 'connector_settings' or not second or asyncio.current_task() is not second[-1].task
+                or (boundary == 'post_open_read' and ('open_at' not in second[-1].connection
+                                                      or not second[-1].activate.done()))):
+            return await check(host)
+        token = tagged.set(True)
+        try:
+            return await check(host)
+        finally:
+            tagged.reset(token)
+
+    def held_read(**kwargs):
+        if tagged.get():
+            if boundary == 'post_open_read':
+                entered.set()
+                assert unlock.wait(25), 'test did not release its own read'
+            elif not busy:
+                busy.append(True)
+                refusal = UsageLockUnavailable('synthetic proved contention before the replacement', reason='contention')
+                refusal.rollback_confirmed = True
+                raise refusal
+        return budget(**kwargs)
+
+    monkeypatch.setattr(PreparedConnection, '_fit', fitted)
+    monkeypatch.setattr(PluginAPIImpl, 'get_settings', read_settings)
+    monkeypatch.setattr(live_conversation.ConversationHost, 'check', checked)
+    monkeypatch.setattr(live_usage, 'check_live_budget', held_read)
+
+    async def scenario():
+        async with stack(host_world, monkeypatch, 'grok') as run:
+            await run.wire.websocket.close(code=1012, reason='synthetic service restart')
+            try:
+                assert await asyncio.to_thread(entered.wait, 25), 'did not reach the selected admission phase'
+                if boundary == 'post_open_read':
+                    wire = run.wire
+                    assert wire.number == 2 and not wire.closed
+                    run.page.end()
+                    await asyncio.wait_for(wire.websocket.wait_closed(), 10)
+                    assert not run.running.done(), 'the wire closed, but this read is still owned'
+                elif boundary == 'connector_deadline':
+                    await asyncio.wait_for(asyncio.shield(run.running), 25)
+            finally:
+                unlock.set()
+        assert len(run.provider.connections) == (2 if boundary == 'post_open_read' else 1)
+        assert run.host.connection_number == 1 and not receives
+        assert 'switched_at' not in second[0].connection and all(t.done() for t in run.host._connection_tasks)
+        assert (run.result[1]['execution_status'], run.result[1]['reason_code']) == (
+            ('infra_failed', 'accounting_wait_expired') if boundary == 'connector_deadline' else ('ok', 'finished'))
+        assert all(wire.closed for wire in run.provider.connections)
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('ending', ['owner_end', 'owner_stop', 'panic', 'budget_exhausted'])
 @pytest.mark.parametrize('engine,thinking', chosen_rows(ROUTES, 0, 2))
 def test_owner_end_joins_preparation_and_closes_both_sockets(host_world, monkeypatch, engine, thinking, ending):

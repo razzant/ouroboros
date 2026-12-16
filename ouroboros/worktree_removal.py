@@ -1,4 +1,4 @@
-"""Exact Git worktree removal and checkout failure evidence, with retries on a changed root or process.
+"""Exact Git worktree and pin removal; checkout failure evidence with retries on a changed root or process.
 
 The registry keeps the first failure stamp and root identity. Only this process's
 observed failures suppress another attempt: a deep lock release need not change
@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import os
 import posixpath
+import re
 import stat
 import subprocess
 from pathlib import Path
@@ -55,6 +57,79 @@ def retired(row: Dict[str, Any], data_root: Any) -> None:
     artifact_changed(data_root, immediate=True)
 
 
+def delete_snapshot_refs(repo: Path, refs: Dict[str, str], *, git_dir: bool, before_delete=None) -> bool:
+    """Read exact pins; condition the whole Git transaction on those direct refs still naming their recorded objects."""
+    from ouroboros import work_domain
+    from ouroboros.subagent_worktrees import isolated_git_env
+    from ouroboros.work_domain_commands import checkpoint
+
+    if not refs:
+        return True
+    if not repo.is_absolute() or any(not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) for oid in refs.values()):
+        return False
+    git = ["git", "-c", "core.hooksPath="] + (["--git-dir", str(repo)] if git_dir else [])
+    opts = dict(cwd=str(repo), capture_output=True, env=isolated_git_env(), timeout=30)
+    listed = work_domain.run([*git, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(symref)", *refs], **opts)
+    checkpoint()
+    if listed.returncode or listed.stderr:
+        return False  # a skipped broken ref is not proof of absence
+    seen = set()
+    for line in listed.stdout.splitlines():
+        fields = os.fsdecode(line).split("\t")
+        if len(fields) != 3:
+            return False
+        ref, oid, symbolic = fields
+        if ref in refs:
+            if oid != refs[ref] or symbolic:
+                return False
+            seen.add(ref)
+    if not seen:
+        return True
+    changes = "".join(f"delete {ref} {oid}\n" if ref in seen else f"verify {ref} {'0' * len(oid)}\n"
+                      for ref, oid in refs.items()).encode("ascii")
+    if before_delete is not None:
+        before_delete()
+    return work_domain.run([*git, "update-ref", "--no-deref", "--stdin"], input=changes, **opts).returncode == 0
+
+
+def release_result_pins(root: Path, preview: Dict[str, Any], live, *, before_delete=None) -> str:
+    """Release an exact preview's pins without disposing its saved patch. Keep their addresses until Git proves removal."""
+    from ouroboros import delegate_custody as custody, subagent_worktrees as sw, work_domain
+    from ouroboros.delegate_custody_current import runs
+    from ouroboros.owner_keep import gate
+    from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
+
+    snap = preview["snapshot_id"]
+    entry = next((row for row in runs(root).values() if row.snapshot_id == snap), None)
+    if entry is None:
+        return "unreadable_record"
+    lock = custody.disposition_lock_path(root, entry)
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = acquire_exclusive_file_lock(lock, timeout_sec=0, owner_aware_stale=True)
+    if fd is None:
+        return "busy"
+    try:
+        if not sw._task_proven_over(str(preview.get("task_id") or ""), root, live):
+            return "in_use"
+        with sw._record_lock(preview["path"], root, op="release_pins", task_id=str(preview.get("task_id") or "")), \
+                gate(root, preview.get("task_id"), timeout_sec=0) as why:
+            if why:
+                return why
+            row = sw._record_at(preview["path"], root, op="release_pins")
+            if row != preview or work_domain.present(preview["path"]) is not False:
+                return "changed"
+            if snap not in custody.open_snapshot_ids(root):
+                return "other"  # disposition or custody GC owns it now
+            if not sw._unpin_snapshot(Path(str(row.get("target_root") or "")), row, before_delete=before_delete):
+                return "other"
+            sw._put_record({**{key: value for key, value in row.items()
+                               if key not in ("baseline_ref", "result_ref", "result_sha", "result_tree")},
+                            "pins_released": utc_now_iso()}, root)
+        return ""
+    finally:
+        release_exclusive_file_lock(lock, fd)
+
+
 def _worktree_field(path: Path, *, work: bool = False) -> str:
     """A Git metadata file's text; ``work``: a work-domain file, read only through its confined reader."""
     if work:
@@ -83,6 +158,20 @@ def worktree_gitdir(path: Path, *, work: bool = False) -> Path:
     return path / name
 
 
+def addressed_worktree_lock(admin: Path) -> Optional[str]:
+    """Read the lock of an already bound admin entry: no file means unlocked, empty content means no reason."""
+    from ouroboros import work_domain
+
+    path = admin / "locked"
+    work = work_domain.is_work(admin)
+    if work != work_domain.is_work(path) or work and not work_domain.identity(path):
+        raise ValueError("Git worktree lock is outside its domain")
+    try:
+        return _worktree_field(path, work=work).strip(" \t\r\n\v\f") or None
+    except FileNotFoundError:
+        return ""
+
+
 def worktree_admin_path(worktree: Path, *, work: bool = False) -> Path:
     """Compare a forward pointer by its registry's address without ever following its final admin entry."""
     from ouroboros import work_domain
@@ -92,6 +181,24 @@ def worktree_admin_path(worktree: Path, *, work: bool = False) -> Path:
     if not admin.name or admin.name == ".." or bool(spelling) != work:
         raise ValueError(f"Git worktree admin directory is outside its registry: {worktree}")
     return (Path(spelling) if work else admin.parent.resolve(strict=False)) / admin.name
+
+
+def worktree_linked_common(worktree: Path) -> Path:
+    """Read the addressed worktree's common-directory pointer, without asking Git."""
+    from ouroboros import work_domain
+
+    work = work_domain.is_work(worktree)
+    if work and not work_domain.identity(worktree):
+        raise ValueError(f"Git in the work domain names this registration at another address: {worktree}")
+    admin = worktree_admin_path(worktree, work=work)
+    field = admin / "commondir"
+    if (work != work_domain.is_work(field) or work and not work_domain.identity(field) or
+            not stat.S_ISDIR(work_domain.lstat(admin).st_mode)):
+        raise ValueError(f"Git worktree admin directory is not readable in its domain: {worktree}")
+    name = _worktree_field(field, work=work)
+    if not name or work != work_domain.is_work(admin / name):
+        raise ValueError(f"Git worktree common directory is outside its domain: {worktree}")
+    return work_domain.settle(admin / name, identical=True)
 
 
 def directory_identity(path: Path) -> list:
@@ -126,12 +233,15 @@ def _registry_entries(registry: Path, work: bool) -> List[Tuple[Path, str]]:
         return []
 
 
-def worktree_registration_identity(common: Path, worktree: Path) -> list:
+def worktree_registration_identity(common: Path, worktree: Path, *, linked_only: bool = False,
+                                   recorded_admin: Optional[Path] = None) -> list:
     """Bind a signed-off preparation to its exact admin entry, even before Git writes the forward link or after Git
     removed the entry a stale one names. An entry Git itself never lists (a file such as ``.DS_Store``, a folder
     without a readable ``gitdir``) is skipped; a link there, or a ``gitdir`` that is a link, a special file or too long
     to read, is evidence this cannot read and raises. A work-domain repository is read through the confined descent
-    and compared by spelling, which needs the container to spell both as the service does (else it raises)."""
+    and compared by spelling, which needs the container to spell both as the service does (else it raises).
+    With ``linked_only`` only the addressed forward and back links count. ``recorded_admin`` reads only that entry
+    and accepts a matching backlink without a forward link. Neither addressed mode lists the registry."""
     from ouroboros import work_domain
 
     work = bool(work_domain.work_spelling(common))
@@ -144,7 +254,8 @@ def worktree_registration_identity(common: Path, worktree: Path) -> list:
 
     def backlink(admin: Path) -> Optional[Path]:  # None: no gitdir Git can read, so Git lists this entry nowhere
         link = admin / "gitdir"
-        if admin.parent != registry or (work != work_domain.is_work(link)) or (work and not work_domain.identity(link)):
+        if (admin.parent != registry or admin.name == ".." or work != work_domain.is_work(link) or
+                work and not work_domain.identity(link)):
             raise ValueError(f"Git worktree admin directory is outside its registry: {worktree}")
         try:
             if not stat.S_ISDIR(work_domain.lstat(admin).st_mode):
@@ -160,12 +271,16 @@ def worktree_registration_identity(common: Path, worktree: Path) -> list:
         raise ValueError(f"Git worktree registry is outside its domain: {worktree}")
     spelling = work_domain.work_spelling(worktree)
     expected = Path(posixpath.join(spelling, ".git")) if spelling else worktree.resolve(strict=False) / ".git"
+    if recorded_admin is not None:
+        return directory_identity(recorded_admin) if backlink(recorded_admin) == expected else []
     try:
         admin = worktree_admin_path(worktree, work=work)
         target = backlink(admin)
     except FileNotFoundError:  # no forward link yet
         admin, target = None, None
     if target is None:
+        if linked_only:
+            return []
         matches = []
         for entry, kind in _registry_entries(registry, work):
             if kind == "link":
@@ -180,6 +295,162 @@ def worktree_registration_identity(common: Path, worktree: Path) -> list:
     if target != expected:
         raise ValueError(f"Git worktree links do not agree: {worktree}")
     return directory_identity(admin)
+
+
+def checkout_identity(path: Path, common: Path) -> list:
+    """Match a linked checkout in both directions; deletion may change the root's directory times."""
+    root = path.lstat()
+    if not stat.S_ISDIR(root.st_mode) or not root.st_ino or _junction(root):
+        raise ValueError("not a measurable checkout directory")
+    admin = worktree_gitdir(path).resolve(strict=True)
+    if admin.parent != common.resolve(strict=True) / "worktrees" or not (
+            admin / _worktree_field(admin / "gitdir")).samefile(path / ".git"):
+        raise ValueError("checkout registration does not match")
+    gitfile = (path / ".git").lstat()
+    if not stat.S_ISREG(gitfile.st_mode) or not gitfile.st_ino or _junction(gitfile):
+        raise ValueError("not a measurable Git link")
+    return [root.st_dev, root.st_ino, gitfile.st_dev, gitfile.st_ino, str(admin)]
+
+
+def _junction(info: os.stat_result) -> bool:
+    return not stat.S_ISLNK(info.st_mode) and bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def index_entries(path: Path) -> bytes:
+    from ouroboros.subagent_worktrees import _git_env, _host_env
+
+    return _git_env(path, "ls-files", "-s", "-z", env=_host_env(GIT_OPTIONAL_LOCKS="0")).stdout
+
+
+def direct_ref_target(repo: Path, ref: str) -> str:
+    from ouroboros.subagent_worktrees import _git
+
+    found = _git(repo, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(symref)", ref)
+    if found.stderr:
+        raise ValueError("Git could not read the retirement ref")
+    for line in found.stdout.splitlines():
+        name, oid, symbolic = line.split("\t")
+        if name == ref:
+            if symbolic or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid):
+                raise ValueError("not a direct retirement ref")
+            return oid
+    return ""
+
+
+def candidate_subject(row: Dict[str, Any], path: Path) -> Dict[str, Any]:
+    """The checkout and Git state that must survive a removal retry, apart from deleted files."""
+    from ouroboros.subagent_worktrees import _git
+
+    common = row.get("git_dir") or path / _git(path, "rev-parse", "--git-common-dir").stdout.strip()
+    checkout = checkout_identity(path, Path(common))
+    head = _git(path, "symbolic-ref", "-q", "HEAD", check=False)
+    if head.returncode not in (0, 1):
+        raise ValueError("Git HEAD identity is unreadable")
+    return {"checkout": checkout, "head_ref": head.stdout.strip(),
+            "tip": _git(path, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip(),
+            "branch": direct_ref_target(path, f"refs/heads/{row['branch']}") if row.get("branch") else "",
+            "index_sha256": hashlib.sha256(index_entries(path)).hexdigest()}
+
+
+def candidate_retry_holds(row: Dict[str, Any], path: Path, expected_pin: str) -> bool:
+    """Read-only revalidation of the first removal's proof, never a recapture."""
+    from ouroboros.subagent_worktrees import _git_env, _host_env
+
+    proof = row["retirement"]
+    pin, saved = proof["pin"], proof["commit"]
+    repo = Path(row["repo_dir"])
+    if bool(pin) != bool(saved) or (pin and (pin != expected_pin or direct_ref_target(repo, pin) != saved)):
+        return False
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True  # already gone; the caller only forgets its registration, and keeps its branch
+    subject = proof["subject"]
+    if candidate_subject(row, path) != subject:
+        return False
+    tree = _git_env(path, "ls-tree", "-r", "-t", "-z", saved or subject["tip"], env=_host_env()).stdout
+    return remaining_tree_matches(path, tree) and candidate_subject(row, path) == subject and (
+        not pin or direct_ref_target(repo, pin) == saved)
+
+
+def candidate_retry_refusal(row: Dict[str, Any], path: Path, pin_prefix: str) -> str:
+    """Free's passive preview uses the same survivor proof as removal without taking its locks or writing a pin."""
+    from ouroboros.work_domain_commands import checkpoint
+
+    proof = row.get("retirement")
+    if not isinstance(proof, dict) or not proof.get("subject"):
+        return "capture_incomplete"
+    try:
+        return "" if candidate_retry_holds(row, path, pin_prefix + row["candidate_id"]) else "changed"
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        checkpoint()
+        return "capture_incomplete"
+
+
+def _saved_blob(entry: os.DirEntry, info: os.stat_result, mode: bytes, oid: bytes) -> bool:
+    """Exact disk bytes (not Git's clean-filter answer); never open a link or special file as a stream."""
+    from ouroboros.work_domain_commands import checkpoint
+
+    digest = hashlib.sha1() if len(oid) == 40 else hashlib.sha256()
+    if stat.S_ISLNK(info.st_mode) and mode == b"120000":
+        link = os.fsencode(os.readlink(entry.path))
+        digest.update(f"blob {len(link)}\0".encode() + link)
+    elif stat.S_ISREG(info.st_mode) and mode in (b"100644", b"100755"):
+        if os.name != "nt" and bool(info.st_mode & stat.S_IXUSR) != (mode == b"100755"):
+            return False
+        digest.update(f"blob {info.st_size}\0".encode())
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(entry.path, flags), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return False
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                checkpoint()
+                digest.update(chunk)
+    else:
+        return False
+    return digest.hexdigest().encode() == oid
+
+
+def remaining_tree_matches(path: Path, tree_listing: bytes) -> bool:
+    """A live checkout can be retried only if every survivor still belongs to the saved Git tree.
+
+    Missing paths are expected. Added paths (even ignored ones), byte changes, and unknown types hold the copy.
+    The caller separately checks the administrative link, index and refs.
+    """
+    from ouroboros.work_domain_commands import checkpoint
+
+    expected = {}
+    for item in tree_listing.split(b"\0"):
+        checkpoint()
+        if item:
+            metadata, rel = item.split(b"\t", 1)
+            mode, _, oid = metadata.split()
+            expected[os.fsdecode(rel)] = (mode, oid)
+    pending = [(path, "")]
+    while pending:
+        folder, prefix = pending.pop()
+        own = os.lstat(folder)
+        if not stat.S_ISDIR(own.st_mode) or _junction(own):
+            return False
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                checkpoint()
+                if not prefix and entry.name == ".git":
+                    continue  # already bound to the registered admin dir
+                rel = prefix + entry.name
+                info = entry.stat(follow_symlinks=False)
+                mode, oid = expected.get(rel, (b"", b""))
+                if _junction(info):
+                    return False
+                if stat.S_ISDIR(info.st_mode) and mode == b"040000":
+                    pending.append((entry.path, rel + "/"))
+                elif stat.S_ISDIR(info.st_mode) and mode == b"160000":
+                    with os.scandir(entry.path) as contents:
+                        if next(contents, None) is not None:
+                            return False
+                elif not _saved_blob(entry, info, mode, oid):
+                    return False
+    return True
 
 
 def _repo_git(repo: Path):
@@ -283,6 +554,10 @@ def remove_worktree_registration(repo: Path, worktree: Path, *, git=None, overri
             return attempt(path, extra_force=True)
         return attempt(path) if path != want else why
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        from ouroboros.tools.shell_process import CommandStopped
+
+        if isinstance(exc, CommandStopped):
+            raise
         return f"{type(exc).__name__}: {exc}"
 
 

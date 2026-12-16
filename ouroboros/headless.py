@@ -22,8 +22,8 @@ from ouroboros.post_task_checkpoint import (
     canonical_keeps_replica_ending, project_replica_task_result_fields, replica_attempt_matches,
 )
 from ouroboros.delegate_named_evidence import published_workspace_evidence
-from ouroboros.history_retention import build_memory_export, recovery_memory_export
-from ouroboros.workspace_file_outputs import _directory_direct_artifacts
+from ouroboros.history_retention import build_memory_export, has_readable_memory_export, recovery_memory_export
+from ouroboros.workspace_file_outputs import UNAPPLIED_FILE_ARTIFACT, _directory_direct_artifacts
 from ouroboros.task_results import (
     STATUS_RUNNING, cancellation_blocks_child_result, load_task_result, task_result_ended as _ended,
     terminal_source_present, validate_task_id, write_task_result,
@@ -140,7 +140,7 @@ def prepare_task_drive(parent_drive_root: pathlib.Path, task_id: str, memory_mod
         },
         trailing_newline=True,
     )
-    from ouroboros.task_custody import record_drive_arrival
+    from ouroboros.drive_pruning import record_drive_arrival
 
     record_drive_arrival(parent, parent / HEADLESS_TASKS_DIR, task_id)  # the settlement lap looks at it alone
     return child
@@ -907,7 +907,6 @@ def _memory_export_artifact(directory, payload, task, *, fsync=False, staging=No
 def _preserve_memory_export(root, task_id, result, child):
     """An adopted capture needs its missing export, not a second workspace capture."""
     from ouroboros.artifacts import merge_artifact_records
-    from ouroboros.workspace_capture_result import has_readable_memory_export
 
     base = task_artifacts_dir(root, task_id)
     previous = result.get("artifacts") or []
@@ -972,15 +971,27 @@ def _finalize_task_artifacts_locked(parent_drive_root: pathlib.Path, task: Dict[
     artifact_base = task_artifacts_dir(parent_drive_root, task_id)
     workspace_root = _workspace_root_from_task(task)
     native = bool(native_capture_owner(parent_drive_root, task_id, workspace_root))
-    # A settled row's repeat rewrites in place only a capture never versioned (its manifest at the base); any other over
-    # a published one is a version, so no published address is rewritten (#3248).
-    manifests = [pathlib.Path(str(row.get("path") or "")).resolve()
-                 for row in existing.get("artifacts") or [] if row.get("kind") == "workspace_patch_manifest"]
-    in_place = (not startup and existing.get("status") in _FINAL_STATUSES
+    # A settled, unversioned capture without recovery evidence may still refresh at the base (#3248, #5129).
+    rows = existing.get("artifacts") or []
+    manifests = [row for row in rows if row.get("kind") == "workspace_patch_manifest"]
+    fixed = artifact_base.resolve() / "workspace_patch.json"
+    in_place = (not (startup or native or history_gap) and existing.get("status") in _FINAL_STATUSES
                 and _artifact_state(existing) in ARTIFACT_TERMINAL_STATUSES
-                and manifests == [artifact_base.resolve() / "workspace_patch.json"])
+                and not any(row.get("kind") == UNAPPLIED_FILE_ARTIFACT for row in rows)
+                and len(manifests) == 1 and pathlib.Path(str(manifests[0].get("path") or "")).resolve() == fixed)
+    if in_place:
+        from ouroboros.confined_files import confined_directory
+        from ouroboros.workspace_capture_result import checked_bytes
+        from ouroboros.workspace_patch_rules import unapplied_file_rows
+
+        try:
+            with confined_directory(fixed.parent) as held, held.open_for_read(fixed.name)[0] as source:
+                prior_manifest = json.loads(checked_bytes(source.read(), manifests[0]))
+            in_place = isinstance(prior_manifest, dict) and not any(unapplied_file_rows(prior_manifest))
+        except (OSError, ValueError, TypeError):
+            in_place = False  # unreadable evidence is not permission to overwrite it
     # A first capture still owed after retirement must not overwrite unbound pre-manifest bytes.
-    artifact_dir = (artifact_base if history_gap or in_place and not native else
+    artifact_dir = (artifact_base if history_gap or in_place else
                     _capture_version_dir(artifact_base, existing, force_version=retired_first))
     versioned = history_gap or native or artifact_dir != artifact_base
     status = str(existing.get("status") or "completed")
@@ -1184,7 +1195,7 @@ def _finalize_task_artifacts_locked(parent_drive_root: pathlib.Path, task: Dict[
 
 
 _CAPTURE_KINDS = {"workspace_patch", "workspace_patch_manifest", "workspace_file_outputs_manifest", "workspace_file_outputs",
-                  "named_evidence_manifest", "workspace_registered_output"}
+                  "named_evidence_manifest", "workspace_registered_output", UNAPPLIED_FILE_ARTIFACT}
 
 
 def current_workspace_manifest(root: pathlib.Path, task_id: str, result: Dict[str, Any]) -> pathlib.Path:

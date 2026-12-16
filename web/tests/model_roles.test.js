@@ -456,6 +456,7 @@ async function maximumProposalScene(t, only = null, responseHold = only ? null :
     assert.equal(field.value, responseHold?.({ model: a }, settings) ? '' : '2048');
     return Object.assign(scene, {
         field, row, refresh: editor.refreshResponseBindings, settle, note: () => row.querySelector('[data-response-note]').textContent,
+        readWindow(context) { editor.load({ ...settings, OUROBOROS_MODEL_CONTEXT_WINDOWS: { safety: context } }, contract); },
         async type(value) { field.value = value; await field.fire('input', { target: field }); },
         async apply() { await row.querySelector('[data-response-apply]').fire('click'); await settle(); },
         async remountFallbacks() {
@@ -481,6 +482,23 @@ async function maximumProposalScene(t, only = null, responseHold = only ? null :
         },
     });
 }
+
+test('Settings keeps a typed maximum when a clean context window changes underneath it', async (t) => {
+    const scene = await maximumProposalScene(t, { slot: 'safety' });
+    scene.row.querySelector('.model-role-details').open = true;
+    await scene.type('8192');
+    scene.field.focus();
+    scene.readWindow(72000);
+    await scene.settle();
+    assert.equal(scene.row.querySelector('[data-response-limit]'), scene.field);
+    assert.equal(scene.field.value, '8192');
+    assert.equal(scene.field.ownerDocument.activeElement, scene.field);
+    assert.equal(scene.row.querySelector('.model-role-details').open, true);
+    assert.equal(String(scene.row.querySelector('[data-model-role-context]').value), '72000');
+    assert.deepEqual(scene.writes, [], 'nothing confirmed by the settings read');
+    await scene.apply();
+    assert.deepEqual(scene.writes, [[scene.a, `fp-${scene.a}`, 8192]]);
+});
 
 test('setup waits for the selected source before reading, applying or clearing a capability', async t => {
     let hold = 'The selected file is still loading.';
@@ -579,6 +597,24 @@ for (const [name, retype] of [
         assert.deepEqual(reopened.map(role => role.field.value), ['8192', retype ? '8192' : '12288']);
     });
 }
+
+test('a saved maximum above every catalogue still reads as a limit after Apply, a read and reopening', async (t) => {
+    const scene = await maximumProposalScene(t, null, undefined, { OUROBOROS_MODEL: 'fixture/route-a' });
+    const main = scene.role('main');
+    const windowRequirement = /known context window.*room after input/i;
+    assert.match(scene.note(), /2,048 tokens.*your maximum/);
+    await scene.type('393216');
+    await scene.apply();
+    assert.deepEqual(scene.writes, [[scene.a, `fp-${scene.a}`, 393216]]);
+    assert.match(scene.note(), /393,216 tokens.*your maximum/);
+    assert.match(scene.note(), /server[’']s output limit/i);
+    assert.doesNotMatch(scene.note(), windowRequirement, 'Safety shares the route, not the Main hint');
+    assert.equal(main.field.value, '393216');
+    assert.match(main.note(), windowRequirement);
+    const [, reopened] = await scene.remountFallbacks();
+    assert.equal(reopened.field.value, '393216');
+    assert.match(reopened.note(), /393,216 tokens.*your maximum/);
+});
 
 test('a confirmed wizard maximum is not carried to a new inherited model', async (t) => {
     const scene = await maximumProposalScene(t);
@@ -1121,8 +1157,8 @@ test('a kept fallback preserves its unfinished field while source choices follow
         assert.match(editor.entry().errors[0], /context window must be a positive whole number/);
         assert.ok(choices().includes('api:openai'), 'the newly added account still reaches the kept form');
         assert.equal(editor.collect().OUROBOROS_MODEL, 'owner/new-main');
-        // Discarding the draft still takes the stored field anew, including a new numeric value.
-        editor.load({ ...settings, OUROBOROS_MODEL_CONTEXT_WINDOWS: { fallback: [0, 0, 32768] } }, contract);
+        // Discard uses reset, unlike a clean read on the same route. It drops the native invalid edit.
+        editor.load({ ...settings, OUROBOROS_MODEL_CONTEXT_WINDOWS: { fallback: [0, 0, 32768] } }, contract, { reset: true });
         assert.notEqual(host.querySelector('[data-model-role-context]'), field);
         assert.equal(editor.entry().context, 32768);
         assert.deepEqual(editor.entry().errors, []);

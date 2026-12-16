@@ -551,7 +551,8 @@ def test_the_parent_is_told_what_a_child_and_a_session_start_with():
     assert "Shared input adds claimed and linked note heads, not the whole room" in prompt
     assert "new start or Continue can carry eligible linked sources' whole rows" in prompt
     assert "refuses with ranges rather than cutting rows" in prompt
-    assert "selections work with declared input" in schedule["knowledge_notes"]["description"]
+    notes = schedule["knowledge_notes"]["description"]
+    assert "selections work with declared input" in notes
     assert "even with declared input" in start["knowledge_notes"]["description"]
 
     assert "See input_sources for what the host adds" in context and "does not attach the whole conversation" in context
@@ -564,7 +565,7 @@ def test_the_parent_is_told_what_a_child_and_a_session_start_with():
     assert selection.startswith("Every child starts with my human's words for the work verbatim and dated, ")
     common, modes = selection.split("Omit or shared:", 1)
     shared, rest = modes.split("declared:", 1)
-    declared, selected = rest.split("Either choice can select knowledge_notes:", 1)
+    declared, selected = rest.split("Either choice can select knowledge_notes.", 1)
     assert "SYSTEM/BIBLE" in common and "task authority" in common
     assert "the body map" in common and "the body map" not in shared
     assert "room-claiming and linked note heads" in shared
@@ -573,7 +574,8 @@ def test_the_parent_is_told_what_a_child_and_a_session_start_with():
     # Declared excludes the automatic heads and the other shared inputs, not the explicit selection.
     assert ("without automatically loaded note heads or other shared memory (identity, life account, room page), "
             "dialogue, inherited parent context or attachments" in declared)
-    assert "whole notes for the first session start, addresses only for API children" in selected
+    assert "The first session start uses these whole current notes" in notes
+    assert "An API child receives only the addresses" in notes
     assert "Other knowledge stays one read away" in selected
 
 

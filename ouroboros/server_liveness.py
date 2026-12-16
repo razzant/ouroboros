@@ -153,7 +153,9 @@ def drain_worker_events(event_q: Any, ctx: Any, liveness: list, *, on_restart: C
     object with two lanes (``supervisor/event_observation.py``) serving the oldest
     control event while any exists, else the oldest telemetry frame, FIFO inside each
     lane — the priority lives in the queue, so this ONE consumer takes whatever comes
-    out, never sorts, defers or re-puts. The pass takes its batch in ONE round trip
+    out, never sorts or re-puts a served event. Delegated activity can spend one
+    bounded room-read retry per pass before delivery, without yielding its place.
+    The pass takes its batch in ONE round trip
     (``drain``; a bus without it, a plain queue, is read one ``get_nowait`` at a time)
     and serves it in that order; a tail the pass did not serve — its time bound, or a
     raise out of this loop — goes back to the FRONT of its lanes (``restore_front``),
@@ -178,13 +180,14 @@ def drain_worker_events(event_q: Any, ctx: Any, liveness: list, *, on_restart: C
 def _drain_pass(event_q: Any, ctx: Any, liveness: list, on_restart: Callable[..., Any]) -> bool:
     from ouroboros.finalization_timing import stamp_finalization_dequeue
     from supervisor import loop_load
-    from supervisor.event_observation import event_lane
+    from supervisor.event_observation import activity_room_retry, event_lane
     from supervisor.events import dispatch_event
 
     deadline = time.monotonic() + SUPERVISOR_EVENT_BATCH_MAX_SEC
     take = getattr(event_q, "drain", None)
     batch = take(SUPERVISOR_EVENT_BATCH_MAX_EVENTS) if callable(take) else None
     drained, drained_at, waited = 0, time.monotonic(), None
+    retry = activity_room_retry.set(deadline)
     try:
         while drained < SUPERVISOR_EVENT_BATCH_MAX_EVENTS and time.monotonic() < deadline:
             if batch is None:
@@ -212,6 +215,7 @@ def _drain_pass(event_q: Any, ctx: Any, liveness: list, on_restart: Callable[...
                 loop_load.CONSUMER.note(kind, event_lane(evt), served, lag)
         return True
     finally:
+        activity_room_retry.reset(retry)
         if batch is not None and drained < len(batch):
             _restore_unserved(event_q, batch[drained:])
 
@@ -791,7 +795,7 @@ class BootDocument:
     from the caller at snapshot time so one latch serves the API and this document).
     ``supervisor_load``: the latest load row's ``ts`` and ``max_event_lag_sec``
     (None before this generation's first row). ``steps``: every named boot step in the order
-    it started, with its outcome. A failed
+    it started, with its outcome, and what a running one waits on (``wait``). A failed
     fail-soft step (an extension that did not load) is reported as such and does not fail the
     phase; a step that ends the boot calls ``fail``. The document is per generation
     (``reset`` at every lifespan start) and lives in memory: durable boot facts stay where
@@ -845,6 +849,17 @@ class BootDocument:
             if row is None:
                 row = self._steps[name] = {"name": name, "started_at": utc_now_iso()}
             row.update(state="failed" if error else "done", ended_at=utc_now_iso(), error=error or None)
+            row.pop("wait", None)
+
+    def step_waiting(self, name: str, wait: Optional[Dict[str, str]]) -> None:
+        """A running step's ``wait`` names a closed ``code`` and, for owner action, a ``step``
+        (server_boot.SavedQueueWait). None or the step's end clears it."""
+        with self._lock:
+            row = self._steps.get(name)
+            if row is not None and wait:
+                row["wait"] = dict(wait)
+            elif row is not None:
+                row.pop("wait", None)
 
     @contextlib.contextmanager
     def step(self, name: str) -> Iterator[None]:

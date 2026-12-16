@@ -458,6 +458,7 @@ def _triad_governance_context(ctx: ToolContext, touched_paths: list,
     declared already inline; ``subject_root`` is the reviewed repository whose
     own documents the navigation names. ``full_files`` is a packet's word on its
     own touched-file pack (``review_admission.pack_carries``)."""
+    from ouroboros.review_frames import has_frozen_frames
     from ouroboros.tools.governance_context import GovernanceContext, governance_context
 
     if not api_models:
@@ -479,6 +480,7 @@ def _triad_governance_context(ctx: ToolContext, touched_paths: list,
         subject_root=subject_root,
         review_words=review_words,
         full_files=full_files,
+        packet_frames=delivery == "packet" and has_frozen_frames(getattr(ctx, "_commit_review_frames", None)),
     )
 
 

@@ -161,6 +161,34 @@ def _handle_work_lead(evt: Dict[str, Any], ctx: Any) -> None:
         meta["_lead_request_id"] = evt.get("lead_request_id")
 
 
+def _record_turn_receipt(evt: Dict[str, Any], ctx: Any, phase: str, task_attempt: int, holder: Any) -> None:
+    """An owner turn's receipt rides its first dispatch frame by value. It is journalled here whatever its holder
+    says, as before, once per turn execution (``record_direct_turn``), a fast turn's whose holder is already gone
+    included. It becomes the after-update facts' observation (memory only; the display-projection duty publishes it
+    off this loop) only while it is this frame's own (its task, the basis this phase proves) and no live holder of the
+    task names another attempt, physical handoff or turn execution: a superseded execution lends nothing, a gone
+    turn's frame still counts. The receipt's ``execution_id`` is its
+    turn's (``TurnExecution``), never the frame's call execution. Frames arrive on this server process's own bus
+    (``workers.get_event_q``: a new server process makes a new one), so no earlier generation's frame reaches here."""
+    from supervisor.active_activity import dispatch_basis, record_direct_turn
+
+    receipt = evt["direct_turn"]
+    census = dict(receipt.get("census") or {})
+    for name, rows in (("running", getattr(ctx, "RUNNING", None)), ("pending", getattr(ctx, "PENDING", None))):
+        if hasattr(rows, "__len__"):
+            census[f"{name}_when_handled"] = len(rows)
+    basis = dispatch_basis(phase, evt)
+    current = bool(basis and receipt.get("dispatch") == basis and receipt.get("task_id") == evt.get("task_id"))
+    if current and holder is not None:
+        attempt, turn, generation = holder
+        try:
+            current = (int(attempt) == task_attempt and (not turn or turn == receipt.get("execution_id"))
+                       and (not generation or generation == receipt.get("phase_generation")))
+        except (TypeError, ValueError):
+            current = False  # an unreadable live attempt proves nothing
+    record_direct_turn({**receipt, "census": census}, drive_root=getattr(ctx, "DRIVE_ROOT", None), observe=current)
+
+
 def _handle_main_llm_call_state(evt: Dict[str, Any], ctx: Any) -> None:
     task_id = str(evt.get("task_id") or "")
     phase = str(evt.get("phase") or "").strip().lower()
@@ -182,33 +210,30 @@ def _handle_main_llm_call_state(evt: Dict[str, Any], ctx: Any) -> None:
         return
     if task_attempt < 1 or call_attempt < 1:
         return
-    # The turn's observer stamped its first dispatch in memory (update_generation_facts); the
-    # display-projection duty publishes it off this loop.
-    receipt = evt.get("direct_turn")
-    if isinstance(receipt, dict):  # the owner turn's receipt rides its first dispatch frame by value
-        from supervisor.active_activity import record_direct_turn
-
-        census = dict(receipt.get("census") or {})
-        for name, rows in (("running", getattr(ctx, "RUNNING", None)), ("pending", getattr(ctx, "PENDING", None))):
-            if hasattr(rows, "__len__"):
-                census[f"{name}_when_handled"] = len(rows)
-        record_direct_turn({**receipt, "census": census}, drive_root=getattr(ctx, "DRIVE_ROOT", None))
     running = getattr(ctx, "RUNNING", None)
     meta = running.get(task_id) if isinstance(running, dict) else None
-    direct = None
+    direct = owner = None
     if not isinstance(meta, dict):
         from supervisor.active_activity import get_direct_activity_registry
 
         direct = get_direct_activity_registry().get(task_id)
         context = getattr(getattr(getattr(direct, "actor", None), "tools", None), "_ctx", None)
         owner = getattr(context, "model_wait_context", None)
-        if owner is None or owner.closed or owner.task_id != task_id:
-            return
-        expected_attempt, active = owner.attempt, direct.active_llm_call
+        if owner is not None and (owner.closed or owner.task_id != task_id):
+            owner = None
+        # An entry whose model wait closed names no attempt; its turn execution still names itself.
+        holder = None if direct is None else (owner.attempt if owner is not None else task_attempt,
+                                              getattr(getattr(direct, "execution", None), "execution_id", ""), "")
+        expected_attempt = getattr(owner, "attempt", None)
     else:
         task = meta.get("task") if isinstance(meta.get("task"), dict) else {}
         expected_attempt = meta.get("attempt") if meta.get("attempt") is not None else task.get("_attempt")
-        active = meta.get("active_llm_call")
+        holder = (expected_attempt, meta.get("turn_execution"), meta.get("phase_generation"))
+    if isinstance(evt.get("direct_turn"), dict):
+        _record_turn_receipt(evt, ctx, phase, task_attempt, holder)
+    if not isinstance(meta, dict) and owner is None:
+        return
+    active = meta.get("active_llm_call") if isinstance(meta, dict) else direct.active_llm_call
     try:
         if int(expected_attempt) != task_attempt:
             return
@@ -301,6 +326,7 @@ from supervisor.events_evolution_done import (  # noqa: E402, F401 -- intentiona
     _handle_evolution_task_done,
 )
 from supervisor.events_project_routing import (  # noqa: E402, F401 -- intentional public re-exports
+    _dispatch_ensure_project_scope,
     _emit_routing_receipt,
     _handle_ensure_project_scope,
     _handle_project_digest,
@@ -455,7 +481,7 @@ EVENT_HANDLERS = {
     # pairing this closes.
     "schedule_subagent": _handle_schedule_task,
     "promote_chat_to_task": _handle_promote_chat_to_task,
-    "ensure_project_scope": _handle_ensure_project_scope,
+    "ensure_project_scope": _dispatch_ensure_project_scope,
     "steer_task": _handle_steer_task,
     "project_digest": _handle_project_digest,
     "cancel_task": _handle_cancel_task,

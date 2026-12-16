@@ -78,6 +78,7 @@ class InlineCarrier:
         self._started = False
         self.exitcode: Optional[int] = None
         self.stop_requested = False
+        self.stop_request_failed = False  # diagnostics only; a failed callback keeps the same Stop path
         self._on_stop = on_stop
 
     def start(self) -> None:
@@ -100,6 +101,7 @@ class InlineCarrier:
             try:
                 self._on_stop()
             except Exception:
+                self.stop_request_failed = True
                 log.debug("inline executor stop request failed", exc_info=True)
 
     kill = terminate
@@ -243,6 +245,9 @@ def start_inline_turn(meta: Dict[str, Any], *, executor: str, reason: str, agent
     agent.owner_wait_callback = partial(worker_owner_wait, wid, in_q, out_q)
     if realtime_turn is not None:
         agent._realtime_turn = realtime_turn
+    if task.get("admission_author"):
+        # The direct activity registry may outlive this task's RUNNING row.
+        agent._direct_turn_stamps = {"_task_id": task_id, "admission_author": task["admission_author"]}
     dispatched = {**task, "_phase_generation": str(meta.get("phase_generation") or "")}
     if meta.get("fresh_identity"):
         dispatched["_fresh_identity"] = True

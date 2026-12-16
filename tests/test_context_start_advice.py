@@ -496,6 +496,22 @@ def _small_core(*, owner_chars=70_000, fixed=""):
         memory_view=canonical_view(syn.snapshot(room_facts=syn.room("1", lane1=[words]))))
 
 
+@pytest.mark.parametrize(("source", "provider", "expected"), [
+    (ce.SOURCE_OWNER_ACK, "openai-compatible", 393_216),
+    (ce.SOURCE_OWNER_ACK, "local", 131_072),
+    (ce.SOURCE_OWNER_ACK, "claudexor", 131_072),
+    (ce.SOURCE_PROVIDER_METADATA, "openai-compatible", 131_072),
+])
+def test_the_start_advice_bounds_the_reply_where_the_send_does(source, provider, expected):
+    from ouroboros.context_start_advice import _reply_ceiling
+    from ouroboros.context_window import WindowLimit, WindowRecord
+
+    at = ce.utc_now_iso()
+    record = WindowRecord("route-a", total=WindowLimit(1_048_576, "total", ce.SOURCE_PROVIDER_METADATA, at),
+                          output=WindowLimit(393_216, "output", source, at), reserve=65_536)
+    assert _reply_ceiling(65_536, record, 0, provider=provider) == expected
+
+
 @pytest.mark.parametrize("late_row", ["registry", "manifest", "reply", "recovery"])
 def test_the_named_window_pays_for_the_known_first_request_row(main_loop, tmp_path, monkeypatch, late_row):
     """One captured Nano view, with no large optional section that could yield at retry. The advice without the row

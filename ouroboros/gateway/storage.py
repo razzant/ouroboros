@@ -82,9 +82,8 @@ def storage_routes(data_dir: pathlib.Path, *, repo_dir: Optional[Any] = None,
         return await answer(**outcome)
 
     async def api_storage_free_cancel(request: Request) -> JSONResponse:
-        """Stop the listing (nothing is kept), the count (the plan stays as it was) or the run (what was freed stays
-        freed) that ``{"operation": "<free.operation>"}`` names; another one is never stopped, and ``{}`` stops
-        whatever runs."""
+        """Request Stop of ``{"operation": "<free.operation>"}`` (or ``{}`` for the current one). The ordinary
+        projection carries ``free.stop`` while that Stop is requested and when it settles; a 202 is not a stop."""
         # Only an empty legacy request is unqualified. A malformed id (including JSON null)
         # must never turn a Stop from an old screen into a Stop of the current operation.
         try:

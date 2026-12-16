@@ -40,17 +40,26 @@ class LaunchCustody(NamedTuple):
     blind: str  # why a launch no row here names may exist (the set unreadable, a damaged copy nothing attributes)
     previous: bytes  # the ledger bytes its rows came from, for that ledger's compaction
     records: List[Dict[str, Any]]  # the ownership set as read
+    damaged: frozenset[str] = frozenset()  # pending record ids, including unmarked writers
 
 
-def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = False) -> LaunchCustody:
+def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = False, watch=None,
+                 ledger_reads=None, checkpoint=None) -> LaunchCustody:
     """A launch's row is its own drive's latest (one read per drive) or, once that is gone, its ownership copy's; what
     the copy names beside it comes with it (``process_custody._launch_target``). Rows are as stored, so a sweep's
     survivors still match its ledger. Without ``every_drive`` a launch of another drive stays out: a sweep compacts
     only this drive's ledger. What cannot be read makes its launch ``unknown``; what no row can attribute (a damaged
-    copy of a launch nothing else names, an unreadable set) makes the selection ``blind`` for every owner."""
-    from ouroboros.owned_shutdown import _ledgered_launch, owned_records
+    copy of a launch nothing else names, an unreadable set) makes the selection ``blind`` for every owner.
+    ``watch`` sees the exact carriers before each read (shared or a launch's own ledger)."""
+    from ouroboros.owned_shutdown import (
+        PENDING_DIRNAME, _ledgered_launch, installation_root, owned_processes_path, owned_records,
+    )
 
     here = pathlib.Path(drive_root).resolve(strict=False)
+    if watch is not None:
+        install = installation_root(here)
+        owner_set = owned_processes_path(install)
+        watch(pc.ledger_path(here), owner_set, owner_set.with_name(PENDING_DIRNAME), shared=True)
     readable, stored, previous = pc._read_ledger_records(pathlib.Path(drive_root), strict=strict)
     rows = list(stored)
     ledgers = {here: (readable, {pc.custody_key(row): row for row in rows})}
@@ -66,6 +75,8 @@ def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = Fa
         blind = "the ownership set cannot be read: it may name more launches"
         unknown.update(id(row) for row in rows if pc.custody_key(row)[0] == "launch")
     for record in records:
+        if checkpoint is not None:
+            checkpoint()
         if not _ledgered_launch(record):
             continue
         copy = record["ledger_entry"]
@@ -75,6 +86,8 @@ def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = Fa
         if home != here and not every_drive:
             continue
         if home not in ledgers:
+            if watch is not None:
+                watch(pc.ledger_path(home))
             found, other, _bytes = pc._read_ledger_records(home, strict=strict)
             ledgers[home] = (found, {pc.custody_key(row): row for row in other})
         found, by_key = ledgers[home]
@@ -90,7 +103,9 @@ def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = Fa
             unknown.add(id(launches[record_id]))
         elif record_id.startswith("launch-"):
             blind = f"a pending ownership copy ({record_id}) cannot be read, and no other store says whose launch it is"
-    return LaunchCustody(readable, rows, copies, unknown, blind, previous, records)
+    if ledger_reads is not None:
+        ledger_reads.update(ledgers)  # let a folder reader reuse its already addressed ledger
+    return LaunchCustody(readable, rows, copies, unknown, blind, previous, records, frozenset(damaged))
 
 
 def unsettled_rows(drive_root: Any, owners: Any, *, gaps: Optional[List[str]] = None) -> List[tuple]:
@@ -135,6 +150,118 @@ def unsettled_selection(drive_root: Any, entries: List[Dict[str, Any]], custody:
         elif alive(int(entry.get("pid") or 0)) or pc._service_group_survives_leader(entry):
             found.append((entry, "live"))
     return found
+
+
+def _legacy_retention(entry, identity):
+    from ouroboros.process_census import IDENTITY_ALIVE, IDENTITY_ZOMBIE
+
+    pid = int(entry["pid"])
+    if pid <= 0:
+        return "unreadable"
+    # A PID absent from a restricted table is not a positive exit observation.
+    ended = ((identity is not None and identity.state == IDENTITY_ZOMBIE)
+             or ((identity is None or identity.state != IDENTITY_ALIVE) and _exit_proven(pid)))
+    if not ended and pc.process_fingerprint_matches(entry, require_measured=True):
+        return "live"
+    if not pc.IS_WINDOWS and pc._service_group_survives_leader(entry):
+        return "live"
+    if ended or "start_time" in pc.measured_identity_mismatch(entry).get("mismatches", ()):
+        return ""
+    return "pending"  # a command change or failed identity read is not exit
+
+
+def _executor_retention(record, pid):
+    from ouroboros import workspace_executor as executor
+    from ouroboros.platform_layer import pid_provably_gone
+
+    if pid > 0 and not pid_provably_gone(pid):
+        return "pending"  # legacy local record names a PID, not a group or proven birth
+    if record["executor_type"] == "local":
+        return "" if pid > 0 else "pending"
+    if record["record_type"] == "foreground":
+        return "" if record.get("backend_completed") is True else "pending"
+    return {"running": "live", "exited": ""}.get(executor._docker_pid_state(
+        str(record["container_name"]), str(record["backend_pid"])), "pending")
+
+
+def retained_processes(drive_root, custody, *, matches, watch=None, checkpoint=lambda: None, read_spared_roots=None):
+    """Read-only retirement facts ``(owner, pid, live|pending|unreadable)``. Absence of a ledger
+    copy or a launch marker does not undo an executor, a legacy row or a pending stop. This
+    selection is for folder retention only; it grants neither stop scope nor signal authority."""
+    from ouroboros import workspace_executor as executor
+    from ouroboros.process_census import read_identities
+
+    if not custody.readable or custody.blind:
+        raise OSError("process custody is not readable")
+    rows = [row for row in custody.rows if row.get("owner_task") and matches(row["owner_task"], "")]
+    known_launches = {(pc.custody_key(row), row["owner_task"]) for row in rows if pc._owned_service_row(row)}
+    named = {pc.custody_record_id(row) for row in custody.rows}
+    named.update(str(entry.get("record_id") or "") for entry in custody.records if entry.get("owner_task") or entry.get("task_id"))
+    if custody.damaged - named:
+        raise OSError("a damaged pending record has no known owner")
+    owners = {id(row): str(row["owner_task"]) for row in rows}
+    found = []
+    for entry in custody.records:
+        checkpoint()
+        owner = str(entry.get("owner_task") or entry.get("task_id") or "")
+        if not owner or not matches(owner, str(entry.get("root_task_id") or "")):
+            continue
+        pid = int(entry.get("host_pid") or 0)
+        record_id = entry.get("record_id")
+        if record_id in custody.damaged:
+            found.append((owner, pid, "unreadable"))
+        if entry.get("unconfirmed_since"):
+            found.append((owner, pid, "pending"))
+        ledger = entry.get("ledger_entry")
+        if isinstance(ledger, dict):
+            if watch is not None:
+                watch(owner, pc.ledger_path(pathlib.Path(entry.get("drive_root") or drive_root).resolve(strict=False)))
+            key = pc.custody_key(ledger), owner
+            if key not in known_launches:
+                rows.append(ledger)
+                owners[id(ledger)] = owner
+                if pc._owned_service_row(ledger):
+                    known_launches.add(key)
+            continue
+        if entry.get("kind") not in {"foreground", "service"}:
+            continue
+        path = pathlib.Path(entry["record_path"]) if entry.get("record_path") else None
+        if path is not None and watch is not None:
+            watch(owner, path)
+        record = executor._load_process_record(path) if path is not None else None
+        if (not record or not executor._valid_process_record(path, record, check_identity=False)
+                or record.get("task_id") != owner or record.get("record_type") != entry["kind"]):
+            found.append((owner, 0, "unreadable"))
+        elif executor._recorded_launch(record):
+            row = executor._launch_row(record)
+            key = pc.custody_key(row), owner
+            if key not in known_launches:
+                rows.append(row)
+                owners[id(row)] = owner
+                known_launches.add(key)
+        elif state := _executor_retention(record, int(record.get("host_pid") or 0)):
+            found.append((owner, pid, state))
+
+    launches = [row for row in rows if pc._owned_service_row(row)]
+    legacy = [row for row in rows if not pc._owned_service_row(row)]
+    checkpoint()
+    # Never look for a legacy process by path or command. One addressed POSIX
+    # sample covers the old PIDs; Windows uses its native positive absence read.
+    identities = {} if pc.IS_WINDOWS or not legacy else read_identities(int(row["pid"]) for row in legacy)
+    shared = {"read_spared_roots": read_spared_roots} if read_spared_roots is not None else {}
+    for row, state in unsettled_selection(drive_root, launches, custody, **shared):
+        # An unobserved launch still holds the copy, but its old leader is not a confirmed live process.
+        pid, reason = (int(row["pid"]), "live") if state == "live" else (0, "pending")
+        found.append((owners[id(row)], pid, reason))
+    for row in rows:
+        if id(row) in custody.unknown or pc.custody_record_id(row) in custody.damaged:
+            found.append((owners[id(row)], 0, "unreadable"))
+    for row in legacy:
+        checkpoint()
+        pid = int(row["pid"])
+        if state := _legacy_retention(row, identities.get(pid)):
+            found.append((owners[id(row)], pid, state))
+    return list(dict.fromkeys(found))
 
 
 def name_ledger_debt(root: Any, timeout_sec: float) -> Dict[str, Any]:

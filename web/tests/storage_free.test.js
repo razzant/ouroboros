@@ -55,7 +55,23 @@ test('at rest the flow is empty and the door stands alone; every phase up to Don
     assert.match(listing, /Checking for files to remove\. Nothing is removed\./);
     assert.match(listing, /data-free-stop[^>]*>Stop</);
     assert.doesNotMatch(listing, /type="checkbox"|data-free-go|data-free-measure/, 'no list of technical groups while it lists');
-    assert.doesNotMatch(listing, /·|bytes|so far/, 'the listing names objects and counts nothing: no running size, never zero');
+    assert.doesNotMatch(listing, /·|bytes|so far/, 'a listing without a known count invents no progress figures');
+});
+
+test('the current listing shows a real stage; only its own Stop holds the progress line', () => {
+    const current = { stage: 'working_copies', operation: 'current', plan: null, pool: null, done: 4, total: 24 };
+    const old = { operation: 'earlier', phase: 'listing', state: 'requested' };
+    assert.match(trayHtml(free('listing', { ...current, stop: old }), read()), /Checking worktrees · 4 of 24/);
+    const pending = trayHtml(free('listing', { ...current, stop: { ...old, operation: 'current' } }), read());
+    assert.match(pending, /Stopping the check[\s\S]*data-free-stop[^>]+aria-disabled="true"/);
+    assert.doesNotMatch(pending, /data-free-go|Check stopped/);
+    const unresolved = free('idle', { ...current, operation: null, stop: { ...old, operation: 'current', state: 'exit_unconfirmed' } });
+    const warning = /<p [^>]*data-tone="warn"[^>]*>The check may still be running after Stop\. Check again before removing anything\.<\/p>/;
+    assert.match(trayHtml(unresolved, read()), warning);
+    assert.doesNotMatch(trayHtml(unresolved, read()), /Stopping the check|Check stopped/);
+    const stopped = trayHtml({ ...unresolved, stop: { ...unresolved.stop, state: 'stopped' } }, read());
+    assert.match(stopped, /Check stopped/);
+    assert.doesNotMatch(stopped, /data-tone="warn"|The check may still be running/);
 });
 
 test('ready names the exact composition and its observed size, one Remove last, the details folded', () => {
@@ -268,9 +284,9 @@ test('a page that would leave an item missing or counted twice is refused, a mov
 
 test('counts of one read as one: in use, kept, deleting, stuck, failed and not started', () => {
     const one = trayHtml(free('ready', { groups: [group('review_evidence', { count: 2, inside_wait: 0, in_use: 1, unreadable: 1 })] }), { ...read(), saved: true });
-    assert.match(one, /1 stays; each item names its reason below\. 1 stays: its task record could not be read\./);
+    assert.match(one, /1 stays\. Choose Back to see Kept\. 1 stays: its task record could not be read\./);
     const many = trayHtml(free('ready', { groups: [group('review_evidence', { count: 5, inside_wait: 0, in_use: 2, unreadable: 3 })] }), { ...read(), saved: true });
-    assert.match(many, /2 stay; each item names its reason below\. 3 stay: their task record could not be read\./);
+    assert.match(many, /2 stay\. Choose Back to see Kept\. 3 stay: their task record could not be read\./);
     assert.deepEqual(doneSentences(free('done', { run: run({ removed: 1, removed_bytes: 1e9, deleting: 1, deleting_bytes: 1e6, stuck: 1, failed: 1, not_started: 1,
         kept: [{ reason: 'in_use', count: 1 }] }) })), [
         '1 could not be deleted.', '1 could not be deleted yet; the app retries at its next maintenance run.',
@@ -333,6 +349,26 @@ test('what a screen reader hears of a result names a pending deletion without th
     assert.equal(spoken({ stopped: true, removed: 4, deleting: 0, not_started: 7 }), 'Removed 4 items, then stopped. 7 were not started and stay as they were.', 'settled, the figures are said');
     assert.equal(spoken({ removed: 1584, deleting: 3 }), 'Removal ended; some items are still being deleted.');
     assert.equal(spoken({ removed: 1587, deleting: 0 }), 'Removed 1,587 items.');
+});
+
+test('a run whose Stop could not confirm a read\'s exit says so first, beside what is gone and what stays, never as a clean stop', () => {
+    const stop = { operation: 'run-1', phase: 'running', state: 'exit_unconfirmed' };
+    const halted = free('stopped', { stop, groups: both(), run: run({ stopped: true, removed: 2, not_started: 7, deleting: 2, kept: [] }) });
+    const said = resultSentences(halted);
+    const warning = 'A cleanup command may still be running after Stop. Check what was removed before trying again.';
+    assert.deepEqual(said.problems, [warning]);
+    assert.equal(said.lead, 'Removed 2 items before Stop. 2 are still being deleted. 7 were not started and stay as they were.');
+    assert.equal(said.spoken, 'Removal ended; some items are still being deleted. 7 were not started and stay as they were.');
+    const html = trayHtml(halted, read());
+    assert.ok(html.indexOf('data-tone="warn"') < html.indexOf('Removed 2 items before Stop.'), 'the unconfirmed exit comes first');
+    assert.doesNotMatch(html, /then stopped|Nothing was removed/, 'neither a clean stop nor a listing\'s sentence for a run that removed items');
+    // Stop accepted after the last item: the run is done, what it removed stands, the exit is still said.
+    const after = resultSentences(free('done', { stop, run: run({ removed: 3, deleting: 0, kept: [] }) }));
+    assert.deepEqual([after.problems, after.lead], [[warning], 'Removed 3 items.']);
+    const unknown = resultSentences(free('stopped', { stop, run: run({ stopped: true, removed: 0, deleting: 0, kept: [] }) }));
+    assert.match(unknown.lead, /^No removals confirmed\./);
+    const clean = resultSentences(free('stopped', { stop: { ...stop, state: 'stopped' }, run: run({ stopped: true, removed: 2, not_started: 0, deleting: 0, kept: [] }) }));
+    assert.deepEqual([clean.problems, clean.lead], [[], 'Removed 2 items, then stopped.'], 'a confirmed Stop reads as before');
 });
 
 const LATER = 'When the count ends or is stopped, a new list can be checked.';
@@ -409,8 +445,13 @@ test('what the pool leaves out is named by reason, item by item, and the saved g
     ] };
     const html = trayHtml(free('ready', { groups: [...both(), ...saved()] }), { ...read(), excluded });
     assert.match(html, /Kept ·[\s\S]*2 unique work not verified saved · 1 still in use/);
-    const reasons = trayHtml(free('ready', { pool: pool({ excluded: [{ reason: 'unproven_excluded_inputs', count: 1 }, { reason: 'never_seen_before', count: 2 }] }) }), read());
+    const reasons = trayHtml(free('ready', { pool: pool({ excluded: [
+        { reason: 'unproven_excluded_inputs', count: 1 }, { reason: 'never_seen_before', count: 2 },
+        { reason: 'checkout_ownership_unproven', count: 1 }, { reason: 'checkout_git_locked', count: 1 },
+    ] }) }), read());
     assert.match(reasons, /1 a repository or files outside its patch could not be saved first · 2 for another reason/, 'a reason this client lacks words for is still counted');
+    assert.match(reasons, /1 without proof the folder belongs to this review copy/, 'Kept does not imply a live reader');
+    assert.match(reasons, /1 locked by Git/);
     assert.match(html, /data-free-excluded="capture_unproven"[\s\S]*Worktree · unique work not verified saved/);
     assert.match(html, /data-free-excluded="unreadable_record"[\s\S]*Other item · their task record could not be read[\s\S]*\/data\/state\/headless_tasks\/z\.json/);
     assert.doesNotMatch(html.split('data-free-excluded')[1], /size unknown/, 'an item the pool leaves out is not sized, which says nothing');
@@ -484,7 +525,7 @@ test('names from the server are escaped text; titles and accessible names are fi
 
 // Revision 4 of the backend contract (sections 2 and 3): every typed reason a page, a pool or a run's kept rows can carry.
 const CONTRACT_REASONS = ['results_pending', 'in_use', 'busy', 'unreadable_record', 'restart', 'other', 'capture_unproven', 'retained_evidence',
-    'undeclared_environment', 'owner_keep', 'changed', 'unproven_excluded_inputs', 'advanced_group', 'payload_offer'];
+    'undeclared_environment', 'owner_keep', 'changed', 'unproven_excluded_inputs', 'checkout_ownership_unproven', 'checkout_git_locked', 'advanced_group', 'payload_offer'];
 
 test('every reason the server can send has its own words; none falls through to "another reason"', () => {
     for (const reason of CONTRACT_REASONS.filter((name) => name !== 'other')) {
@@ -503,14 +544,16 @@ const CONTRACT_CAUSES = ['child_result_unadopted', 'adoption_deferred', 'child_r
     'artifact_source_missing', 'canonical_changed', 'drive_occupant_changed', 'canonical_not_settled', 'post_work_open',
     'artifacts_not_terminal', 'child_drive_mismatch', 'task_live', 'liveness_unknown', 'owner_processes_live', 'owner_not_terminal',
     'task_not_terminal', 'parent_not_terminal', 'parent_decision_pending', 'parent_unreadable', 'not_proven_over',
+    'related_work_active', 'related_work_unreadable', 'continuation_pending', 'task_process_exit_unconfirmed',
+    'task_process_custody_unreadable', 'populated_gitlink',
     'custody_held', 'owner_paused', 'review_custody_active',
-    'seat_checking', 'operation_live', 'review_environment_held', 'copy_source_in_use', 'copy_records_unreadable', 'copy_records_changed',
+    'seat_checking', 'operation_live', 'checkout_ownership_unproven', 'checkout_git_locked', 'review_environment_held', 'copy_source_in_use', 'copy_records_unreadable', 'copy_records_changed',
     'custody_busy', 'mailbox_busy', 'store_busy', 'record_busy',
     'task_result_unreadable', 'unread_mailbox_unreadable', 'record_unreadable', 'review_state_unreadable', 'marker_unreadable',
     'capture_unproven', 'capture_incomplete', 'retained_process_environment', 'undeclared_environment', 'producer_retained',
     'changed', 'nothing_unsaved', 'nested_repository', 'commits_unprotected', 'unproven_excluded_inputs', 'owner_keep',
     'generation_closed', 'in_use', 'run_open', 'seat_open', 'seat_busy', 'custody_unreadable', 'capture_failed', 'removal_failed',
-    'younger_than_retention', 'source_recovery_pending', 'closed_set_unrecorded', 'prior_workers_unconfirmed',
+    'younger_than_retention', 'no_call_records', 'source_recovery_pending', 'closed_set_unrecorded', 'prior_workers_unconfirmed',
     'closed_set_changed', 'child_container_changed', 'child_artifact_store_unsafe', 'child_artifact_store_unreadable',
     'owner_receipt_owed',
     'artifact_registration_unreadable', 'unlistable_directory'];
@@ -536,6 +579,23 @@ test('a saved state the queue holds is said true whether a work may load it or t
     const said = holdsPhrase({ holds: [{ class: 'lent_to_receiver', count: 2 }] }, NOW);
     assert.match(said, /^holding 2: 2 a queued or running work may still load it/);
     assert.match(said, /or the queue could not be read$/);
+});
+
+test('a saved state held without request proof implies neither absence nor a promised future check', () => {
+    // #5376: missing, unreadable or oversized history provides no proof, even if the task made many model requests.
+    for (const count of [1, 2]) {
+        const said = holdsPhrase({ holds: [{ class: 'no_call_records', count }] }, NOW);
+        assert.ok(said.startsWith(`holding ${count}: ${count} `), said);
+        assert.match(said, /\bwithout\b.*\bverified model request\b.*\btask’s records\b/);
+        assert.doesNotMatch(said, /\b(awaiting|waiting|yet|will|none)\b/);
+    }
+});
+
+test('a busy store hold does not identify which store was busy', () => {
+    // A proof read can meet contention in the call container or pack index even when the task store was readable.
+    const said = holdsPhrase({ holds: [{ class: 'store_busy', count: 2 }] }, NOW);
+    assert.match(said, /\ba store\b.*\bbusy\b/);
+    assert.doesNotMatch(said, /\b(?:task store|call container|pack index)\b/);
 });
 
 test('saved-group items the pool leaves out are counted by the saved groups, not under what cannot go', () => {

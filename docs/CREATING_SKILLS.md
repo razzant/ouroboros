@@ -740,13 +740,13 @@ Both lists use the same fields. Unknown keys or an ID repeated anywhere reject t
 - `task_session` and `browser_policy` control call lifetime (DEVELOPMENT §12).
   `browser_policy` requires `task_session: true`.
 
-When the skill is accepted for its current bytes, enabled, has its blocking grants and its packages are
-ready, its card offers **Connect tools**. The owner confirms the listed servers and
-any others that turning MCP on would start. Connect sets `MCP_ENABLED` and writes
-one row per declaration (`id`, `name`, `enabled`, `transport: stdio`, `skill`, both flags).
-It preserves other settings, skips identical writes and refuses ID conflicts.
-For `skill_owner_action(action="connect_mcp")`, use `preview: true` first, then the
-owner's answer as `owner_source` with the preview's `settings_digest`.
+Once the current bytes are accepted, the skill is on, blocking grants are in place and packages are ready,
+**Connect tools** asks the owner to confirm the declared servers and any other enabled servers that MCP
+would start. Connect sets `MCP_ENABLED` and keeps one row per declaration (`id`, `name`, `enabled`,
+`transport: stdio`, `skill`, both flags). Other settings stay as they were; inherited servers stay at launch,
+including their credentials. Connect skips identical writes and refuses ID conflicts.
+For `skill_owner_action(action="connect_mcp")`, use `preview: true` first, then the owner's answer as
+`owner_source` with the preview's `settings_digest` (CLIENT_CONTRACT §11).
 
 The row stores no command. Listing, Test and calls derive binary, entry, cwd and flags from the installed
 skill. Moving it or the runtime needs no reconnect. The skill supplies granted settings
@@ -2181,13 +2181,11 @@ this way, so its first named action needs no schema-enablement reconnect.
 loaded provider and its credential grants. Beta defaults off. No connection duration
 or per-call dollar limit exists; responses share the ordinary spending limit.
 
-`handler(host)` receives the `LiveHost` protocol in `contracts/live_conversation.py`. Additive `prepare_session(options)` (None on older hosts) returns a silent successor lease with async `run(consume)`/`close()` and `caught_up` (canonical arrivals delivered on adoption). Additive `ContextUpdate.respond` (default true; false delivers catch-up history without asking an answer). Providers opt in with `LiveSession.silent_context_updates=True` (absent: sequential renewal); `context_updates_carry_model_role=False`: an answer after a successor's seal earns one refit per renewal. Additive `take_mail_answer()` claims an unanswered durable mailbox delivery after cancellation; old hosts: false; returned mailbox rows still request an answer. Additive `take_mail_rows()` returns, once, what that waiter would have received (a fresh fit holds them; a native resume writes them before their pointer; old hosts: none). Additive `tool_requested(call)` records a provider's call as a host fact before its effect (old hosts: None); `record_fact(text)` records the call's own observations, such as a hearing gap (else `observe_context`).
-The host owns admission, current canonical history, ordinary context fitting, tools,
-mailbox, accounting and Stop. The feature owns call state, media, captions, languages
-and session renewal. It calls `session(consume, LiveOptions(...))`; every reopen
-refits current rows and schemas through the ordinary window ladder. Feature then owner
-instructions are in the fit. Known overflow the ladder cannot fit refuses
-with a typed sentence. Provider windows use the route's ordinary density
+`handler(host)` takes `LiveHost` (`contracts/live_conversation.py`). `prepare_session(options)` returns a silent lease with async `run(consume)`/`close()` and `caught_up` (arrivals delivered on adoption); older hosts return None. Use a wrapper from `opening_attempt()`, when available, as `await attempt(method, *args)` for prepare, refit or resume of the same unsent replacement. Discard it on adoption or returning to service. `ContextUpdate.respond=False` catches up silently (default true). Ahead prep requires `LiveSession.silent_context_updates=True`; `context_updates_carry_model_role=False` earns one refit per renewal for an answer after its seal. `take_mail_answer()` claims durable unanswered mail after cancellation (old hosts: false; returned rows still ask an answer). `take_mail_rows()` takes that read's rows once (fresh fits hold them; resume writes before their pointer; old hosts: none). `tool_requested(call)` records the engine's call before its effect (old hosts: None); `record_fact(text)` saves a call observation, such as a hearing gap (else `observe_context`).
+The host owns admission, context, history, tools, mailbox, accounting and Stop. The feature moves media,
+captions and languages and asks for renewals. `session(consume, LiveOptions(...))` fits current rows, schemas
+and feature then owner instructions at every open. An unserved lease yields to accepted End; bundled
+`connect_provider` checks again after adapter settings. Overflow refuses typed. Provider windows use ordinary density
 (cold 1.0); split text-input usage calibrates selected text only, never media. Estimator
 windows use raw chars/4 (Grok usage omits instructions, teaches no density) and renew before their line, except under
 the bundled call a `serves_past_window` session (Grok), whose reserve is live room, not a renewal point.
@@ -3139,8 +3137,9 @@ password values are not retained across renders. Table presentations are the
 closed number/status/link set and an unsafe URL renders as text. Charts keep
 unknown/non-finite values as `null`, use `spanGaps=false`, and expose an ARIA
 label plus an expandable same-data semantic table (also the Chart.js fallback).
-Kanban drag/drop and the native `Move to` control call the same `on_move` route
-with `{card_id, column_id}` and share busy/error state. A `status` component can
+Kanban drag/drop (a column takes only its own board's card, never a file or
+text) and the native `Move to` control call the same `on_move` route with
+`{card_id, column_id}` and share busy/error state. A `status` component can
 also observe `refreshing`: a background poll refetch that already has
 data keeps the content and shows a thin indicator instead of a loading swap —
 your declared `loading` label is reused unless you declare a `refreshing` one.

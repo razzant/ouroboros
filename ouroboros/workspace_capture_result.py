@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from ouroboros.confined_files import confined_directory, lexical_relative, physical_path, relative_parts, root_spellings
 from ouroboros.headless_status import ARTIFACT_READY_STATUSES, ARTIFACT_STATUS_FAILED, _FINAL_STATUSES
+from ouroboros.workspace_file_outputs import UNAPPLIED_FILE_ARTIFACT, unapplied_file_artifacts
 
 
 def _address(row):
@@ -21,7 +22,7 @@ def _address(row):
 
 
 _CAPTURE_FILES = {"workspace_patch_manifest", "workspace_patch", "workspace_file_outputs_manifest",
-                  "workspace_file_outputs", "workspace_registered_output"}
+                  "workspace_file_outputs", "workspace_registered_output", UNAPPLIED_FILE_ARTIFACT}
 
 
 def restored_store_spellings(root):
@@ -285,6 +286,14 @@ def _historical_generation(store, base, prefix, workspace, spellings, copied):
         if address in allowed and address != "workspace_patch.json":
             products[tuple(address.split("/"))] = (kind, size, sha)
 
+    if not directory:
+        # Read the recovery member beside this manifest, never its original path in the workspace.
+        for item in unapplied_file_artifacts(manifest):
+            relative = (item["name"],)
+            if relative in products:
+                raise ValueError(f"duplicate historical recovery member {item['name']!r}")
+            products[relative] = (item["kind"], item["size"], item["sha256"])
+
     for relative, (kind, size, digest) in products.items():
         if type(size) is not int or size < 0 or not re.fullmatch(r"[a-f0-9]{64}", str(digest or "")):
             continue
@@ -317,25 +326,6 @@ def rebuild_artifact_bundle(result):
     from ouroboros.outcomes import artifact_bundle_from_result
 
     return artifact_bundle_from_result({**result, "artifact_bundle": None})
-
-
-def has_readable_memory_export(root, base, rows):
-    """The adopted export already has its own readable canonical address."""
-    spellings = restored_store_spellings(root)
-    base = physical_path(spellings, base)
-    for row in rows:
-        if (row.get("kind") != "memory_export" or row.get("copy_status") or row.get("released")
-                or row.get("status") not in (None, "ready")):
-            continue
-        if address := lexical_relative(base, row.get("path"), spellings):
-            parts = address.split("/")
-            try:
-                with confined_directory(spellings[0], (*base.relative_to(spellings[0]).parts, *parts[:-1])) as held:
-                    held.open_for_read(parts[-1])[0].close()
-            except FileNotFoundError:
-                continue
-            return True
-    return False
 
 
 def _has_manifest(rows):
@@ -882,6 +872,12 @@ def checked_capture(result, read_manifest, verify_file, view, *, registered_addr
             if address == pointer or address in dependencies:
                 raise ValueError(f"duplicate capture dependency {address!r}")
             dependencies[address] = (item["sha256"], item["size"])
+    applicable = bool(dependencies or manifest.get("file_output_changes"))
+    for item in unapplied_file_artifacts(manifest):
+        address = str(folder / item["name"])
+        if address in dependencies:
+            raise ValueError(f"duplicate capture dependency {address!r}")
+        dependencies[address] = (item["sha256"], item["size"])
     if files.keys() != {pointer, *dependencies}:
         raise ValueError("current capture files disagree with the manifest: " +
                          ", ".join(sorted(files.keys() ^ {pointer, *dependencies})))
@@ -889,7 +885,7 @@ def checked_capture(result, read_manifest, verify_file, view, *, registered_addr
 
     if status == "ready" and patch and not old_ready:
         raise ValueError("capture reports no text changes but declares a patch")
-    if status == "ready_no_changes" and (dependencies or manifest.get("file_output_changes")):
+    if status == "ready_no_changes" and applicable:
         raise ValueError("capture reports no changes but declares changed files")
     if status == "ready_with_changes" and not (patch or manifest.get("file_output_changes")):
         raise ValueError("capture with changes contains neither a patch nor file changes")
@@ -907,7 +903,7 @@ def checked_capture(result, read_manifest, verify_file, view, *, registered_addr
 def local_capture(root, task_id, result, manifest_path, *, store_row):
     """Read the published generation, or the fixed-name manifest of a legacy unversioned result."""
     from ouroboros.artifacts import stream_artifact_file
-    from ouroboros.workspace_file_outputs import file_output_changes
+    from ouroboros.workspace_file_outputs import file_output_changes, verify_unapplied_file_artifacts
 
     view = {}
     file_locations = None
@@ -972,6 +968,7 @@ def local_capture(root, task_id, result, manifest_path, *, store_row):
                     raise
             elif view.get("patch_size") or view.get("status") == "ready_with_changes" and not view.get("file_output_changes"):
                 raise ValueError("workspace patch is missing")
+            verify_unapplied_file_artifacts(view, folder)
         try:
             file_rows = file_output_changes(view, folder, locations=file_locations)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
@@ -990,11 +987,11 @@ def local_capture(root, task_id, result, manifest_path, *, store_row):
 @contextmanager
 def patch_for_decision(source, manifest):
     """Give Git the same private bytes for its path check, apply and rollback, even if a publication changes."""
-    from ouroboros.artifacts import stream_artifact_file
+    from ouroboros.artifact_storage import sparse_file_sink, stream_artifact_file
 
     with tempfile.TemporaryDirectory(prefix="ouro-workspace-patch-") as temporary:
         patch = Path(temporary) / "workspace.patch"
         if digest := manifest.get("sha256"):
-            with patch.open("xb") as sink:
-                stream_artifact_file(source, sink, expected={"sha256": digest, "size": manifest.get("patch_size")})
+            with patch.open("xb") as sink, sparse_file_sink(sink) as output:
+                stream_artifact_file(source, output, expected={"sha256": digest, "size": manifest.get("patch_size")})
         yield patch

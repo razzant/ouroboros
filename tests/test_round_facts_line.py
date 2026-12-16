@@ -366,7 +366,8 @@ def test_changed_route_reprepare_refreshes_money_without_rereading_unchanged_fac
     assert len(reads) == 2
 
 
-def test_an_owner_turn_names_its_own_wait_so_far_and_a_wake_has_none(monkeypatch):
+@pytest.mark.parametrize("evidence", ["started", "response_received"])
+def test_an_owner_turn_names_its_own_wait_so_far_and_a_wake_has_none(monkeypatch, evidence):
     """The round line reads the turn's own execution from the process-local registry: accepted at T,
     this request N s later so far with the slowest phase; after the first observed dispatch, when it
     went out and on which basis. A wake (nobody awaits it) carries no such segment."""
@@ -392,9 +393,12 @@ def test_an_owner_turn_names_its_own_wait_so_far_and_a_wake_has_none(monkeypatch
         assert float(segment.split("this request ")[1].split(" s later")[0]) >= 20.0
         owner.execution.observe("main_llm_call_state", {"llm_call_id": "c", "phase": "started"})
         owner.execution.observe("main_llm_call_state", {"llm_call_id": "c", "phase": "observed",
-                                                        "model_activity": {"phase": "dispatching"}})
+                                                        "dispatch_evidence": evidence})
         fact = round_clock_fact(SimpleNamespace(task_id="owner-turn", task_metadata={}), now=T + 600)
-        assert "; my first request went out " in fact and " s later (observed_send); slowest phase so far " in fact
+        if evidence == "started":
+            assert "; engine dispatch start observed " in fact and " s later; slowest phase so far " in fact
+        else:
+            assert "; first response confirmed, send time unknown; slowest phase so far " in fact
 
         registry.register("wake", 1, reply_expected=False)
         fact = round_clock_fact(SimpleNamespace(task_id="wake", task_metadata={}), now=T + 600)

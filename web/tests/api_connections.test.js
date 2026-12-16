@@ -358,6 +358,9 @@ test('Kimi Code readiness and subscription defaults require the exact draft conn
     assert.equal(configured({ ...kimi, base_url: kimi.base_url + '/' }), 0);
     assert.equal(configured({ ...kimi, profile: '', api_key: '' }), 1, 'ordinary compatible server can still be keyless');
     assert.equal(setupProviderProfile(settings([kimi, { kind: 'deepseek', name: 'own', api_key: 'key' }])), 'deepseek');
+    // AI/ML API beside it, named or flat, decides as it does in the setup bootstrap (derive_provider_profile).
+    assert.equal(setupProviderProfile(settings([kimi, { kind: 'aimlapi', name: 'own', api_key: 'key' }])), 'aimlapi');
+    assert.equal(setupProviderProfile({ ...settings([kimi]), AIMLAPI_API_KEY: 'key' }), 'aimlapi');
     const options = { connections: apiConnections(settings([kimi])) };
     const main = 'openai-compatible@readable-name::k3.1-pro';
     assert.deepEqual(subscriptionSlotDefaults(main, 'openrouter::test/light', options), { light: '', fallback: '' });

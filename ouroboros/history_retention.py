@@ -92,6 +92,28 @@ def _memory_files_digest(payload):
     return hashlib.sha256(machine_json(payload["files"]).encode("utf-8")).hexdigest()
 
 
+def has_readable_memory_export(root, base, rows):
+    """The adopted export already has its own readable canonical address."""
+    from ouroboros.confined_files import confined_directory, lexical_relative, physical_path
+    from ouroboros.workspace_capture_result import restored_store_spellings
+
+    spellings = restored_store_spellings(root)
+    base = physical_path(spellings, base)
+    for row in rows:
+        if (row.get("kind") != "memory_export" or row.get("copy_status") or row.get("released")
+                or row.get("status") not in (None, "ready")):
+            continue
+        if address := lexical_relative(base, row.get("path"), spellings):
+            parts = address.split("/")
+            try:
+                with confined_directory(spellings[0], (*base.relative_to(spellings[0]).parts, *parts[:-1])) as held:
+                    held.open_for_read(parts[-1])[0].close()
+            except FileNotFoundError:
+                continue
+            return True
+    return False
+
+
 def recovery_memory_export(base, child, task, *, source):
     """Publish beside previous exports, outside workspace capture generations.
 
@@ -456,13 +478,11 @@ def call_inventory_custodied(parent: Path, child: Path, task_id: str,
     Compare that cheap revision here; scanning and copying calls remains off the
     completion path. The no-live custody check owns whether GC may proceed.
     """
-    from ouroboros.task_custody import attempt_basis, fence_publication, publication_fence, task_custody_lock
+    from ouroboros.task_custody import _calls_revision, attempt_basis, fence_publication, publication_fence, task_custody_lock
     from ouroboros.task_results import write_task_result
 
-    directory = child / "observability" / "calls" / task_id
-    try:
-        revision = directory.stat().st_mtime_ns
-    except FileNotFoundError:
+    revision = _calls_revision(child, task_id)
+    if revision is None:
         return True
     promotion = current.get("child_ref_promotion") or {}
     if promotion.get("call_inventory_preserved") is True and promotion.get("call_inventory_mtime_ns") == revision:

@@ -151,7 +151,8 @@ test('the pill is one of the composer pills: a button at the end of its row, hid
     const main = mainPage(t);
     assert.equal(main.pill.tagName, 'BUTTON');
     assert.equal(main.pill.type, 'button');
-    assert.equal(main.pill.className, 'chat-question-nav');
+    assert.ok(main.pill.classList.contains('chat-question-nav'));
+    assert.ok(main.pill.classList.contains('ui-hit-area'), 'the waiting pill keeps the shared touch reach');
     assert.equal(main.toolbar.children.indexOf(main.pill), 1, 'after the row\'s own pills');
     assert.deepEqual(main.pill.children.map(node => node.className).filter(Boolean),
         ['chat-question-nav-glyph', 'chat-question-nav-count', 'chat-question-nav-word', 'chat-question-nav-arrow']);

@@ -9,7 +9,9 @@ import pytest
 
 from ouroboros import delegate_collection, delegate_custody as custody, delegate_custody_current as current
 from ouroboros.delegate_continuation import ContinuationStart, NO_CONTINUATION, REFUSAL_SUPERSEDED
+from ouroboros.delegate_evidence import START_BLOCKED
 from ouroboros.delegate_plan import bind_start
+from ouroboros.delegate_shared import AGENT_FAULT_CODE
 from ouroboros.subagent_runtime import exact_start
 from ouroboros.subagents import DelegationRoute, delegated_run_shape
 from tests import _delegate_plan_shared
@@ -202,9 +204,27 @@ def test_plain_folder_plan_implements_in_place_only_with_directory_support(plan_
     folder.mkdir()
     p.ctx.workspace_root = str(folder)
     p.ctx.task_constraint = replace(p.ctx.task_constraint, write_root=str(folder))
-    geometry = p.start(mode="plan", directory_strategy="copy", scope_paths=["."])
-    assert geometry["reason"] == "directory_execution_unavailable"
-    assert "choose directory geometry" in geometry["detail"]
+    (folder / "reference.md").write_text("Planning reference", encoding="utf-8")
+
+    def unexpected_discovery(*args, **kwargs):
+        pytest.fail("Fresh Plan geometry must refuse before engine discovery")
+
+    options = {"mode": "plan", "directory_strategy": "copy", "scope_paths": ["."],
+               "input_files": [{"root": "active_workspace", "path": "reference.md"}]}
+    events = custody.event_log_path(p.root)
+    before = len(list(custody._iter_rows(events)))
+    with monkeypatch.context() as early:
+        early.setattr("ouroboros.execution_domain.start_engine", unexpected_discovery)
+        geometry = p.start(**options)
+        in_place = p.start(**options, workspace="in_place")
+    assert geometry["reason"] == "directory_execution_unavailable" and geometry["definitely_unrun"] is True
+    assert geometry["host_code"] == AGENT_FAULT_CODE and "choose directory geometry" in geometry["detail"]
+    assert "Omit directory_strategy and scope_paths" in geometry["detail"]
+    assert in_place["reason"] == "workspace_in_place_unavailable" and in_place["definitely_unrun"] is True
+    rows = list(custody._iter_rows(events))[before:]
+    assert [(row["task_id"], row["reason"]) for row in rows if row["type"] == START_BLOCKED] == [
+        (p.ctx.task_id, result["reason"]) for result in (geometry, in_place)]
+    assert not any(row["type"] in (custody.START_REQUESTED, custody.STARTED) for row in rows)
     prior = ready_plan(p)
     assert prior.target_root == str(folder) and not prior.snapshot_id
     assert p.engine.calls[0][1]["workspace"] == "in_place"

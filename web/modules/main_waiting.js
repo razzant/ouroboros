@@ -79,7 +79,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
     const owner = () => decision() || {};
     const pill = document.createElement('button');
     pill.type = 'button';
-    pill.className = 'chat-question-nav';
+    pill.className = 'chat-question-nav ui-hit-area';
     pill.hidden = true;
     pill.innerHTML = `${GLYPH}<span class="chat-question-nav-count"></span><span class="chat-question-nav-word"></span>${ARROW}`;
     toolbar?.append(pill);
@@ -574,7 +574,10 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         if (position) { position.claim(); position.stick = false; }
         messagesDiv.scrollTop += node.getBoundingClientRect().top - view().top - 12;
         position?.scroll();  // the app's own move: its place is where it put the feed, read at once
-        (door || node.querySelector('.chat-quiz-question') || node).focus?.({ preventScroll: true });
+        // An unconfirmed wait stays inert. Keep its place and focus its named section beside the controls.
+        const section = node.inert && node.closest('.model-waits');
+        if (section) section.tabIndex = -1;
+        (door || section || node.querySelector('.chat-quiz-question') || node).focus?.({ preventScroll: true });
     }
     // The action target's own Resume button while a press of it would act and can be made now: the owner's
     // current authority (`resumeEligible`) AND a shown, enabled button (a press keeps its own disabled until its

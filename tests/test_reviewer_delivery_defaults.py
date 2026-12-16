@@ -26,7 +26,7 @@ from tests.test_owner_settings_write_seam import isolated_settings  # noqa: F401
 def clean_env(monkeypatch):
     for key in ("OUROBOROS_SUBAGENTS", "OUROBOROS_REVIEW_MODELS", "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
                 "OPENAI_COMPATIBLE_BASE_URL", "OPENAI_BASE_URL", "OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT",
-                "MINIMAX_API_KEY", "DEEPSEEK_API_KEY", "ZAI_API_KEY", "CLOUDRU_FOUNDATION_MODELS_API_KEY",
+                "MINIMAX_API_KEY", "DEEPSEEK_API_KEY", "ZAI_API_KEY", "AIMLAPI_API_KEY", "CLOUDRU_FOUNDATION_MODELS_API_KEY",
                 "GIGACHAT_CREDENTIALS", "USE_LOCAL_MAIN"):
         monkeypatch.delenv(key, raising=False)
     return monkeypatch

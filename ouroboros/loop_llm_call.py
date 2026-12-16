@@ -9,7 +9,7 @@ import hashlib
 import pathlib
 import queue
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import logging
@@ -18,9 +18,10 @@ from ouroboros import model_concurrency, working_checkpoint
 from ouroboros.llm_observability import (
     SendRefusals, _remember_llm_call as _remember_llm_call, answered_receipt, emit_main_call_state as _emit_main_llm_call_state,
     emit_main_live_log, emit_main_round_finished, failed_call_last, host_step, persist_observed_call,
-    record_main_request, record_main_response, solve_send_mark, work_attempt,
+    record_main_request, record_main_response, short_error_text as _short_error_text, solve_send_mark, work_attempt,
 )
 from ouroboros.context_timing import timed
+from ouroboros.context_anchor import sent_reply_tokens
 from ouroboros.deadline_utils import (
     main_deadline_kwargs, owner_deadline_exhausted,
     main_transport_timeout_sec as _main_transport_timeout,
@@ -60,10 +61,10 @@ from ouroboros._usage_response import (CONTENT_REFUSAL_FINISH_REASONS, INTERMEDI
                                        TOOL_CALL_FINISH_REASONS, output_exhaustion_facts, provider_answer, refusal_failure_payload,
                                        reply_usability, response_finish_reason, typed_values, usage_reply_usability)
 from ouroboros.usage_accounting import PhysicalAttemptContext, PhysicalAttemptPreconditionFailed, UsageAccountingError, bind_physical_attempt_context, current_usage_scope, last_physical_attempt_capture, physical_attempt_capture_from_exception
-from ouroboros.physical_attempt_context import observe_dispatch
+from ouroboros.physical_attempt_context import OBSERVED, observe_dispatch
 from ouroboros.effort_evidence import asked_and_sent_effort
 from ouroboros.transcript_prefix import note_prefix_answer, refresh_attempt_prefix, served_account_fields, settle_rewrite_reread
-from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
+from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS, MAIN_REPLY_RESERVE_TOKENS
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, event_token_counts
 from ouroboros.utils import (
     append_jsonl,
@@ -510,13 +511,6 @@ class LlmErrorClassification:
     untyped: bool = False
 
 
-def _short_error_text(value: Any, limit: int = 220) -> str:
-    text = " ".join(sanitize_tool_result_for_log(str(value or "")).split()).strip()
-    if len(text) <= limit:
-        return text
-    return text[: limit - 3] + "..."
-
-
 from ouroboros.context_budget import (  # one overflow vocabulary for every seam
     CONTEXT_OVERFLOW_CODES as _STRUCTURED_CONTEXT_OVERFLOW_CODES,
     OUTPUT_OR_BODY_SIZE_MARKERS, SIZE_REFUSAL_STATUSES,
@@ -871,6 +865,9 @@ def _record_llm_call_error(
         failure["connection_revision"] = refused_dispatch_account(error, ctx.model, ctx.use_local)
         if isinstance(error, ProviderStreamError) or http_response_on_chain(error):
             failure["connection_refusal_unproven"] = raised_refusal_conflicts(error, classification.status_code)
+    capture = _own_capture(_capture_on_chain(error), ctx.prior_attempt_id)
+    if getattr(capture, "state", None) in OBSERVED and (reply := sent_reply_tokens(capture)) > 0:
+        failure["physical_reply_allowance"] = reply
     if isinstance(error, LocalContextTooLargeError) and getattr(error, "refused_candidate", None) and not custody_fields:
         failure["size_refused_before_dispatch"] = True  # exact sizing before a reservation, not released custody
     if isinstance(error, ProviderNotDispatched):
@@ -1409,13 +1406,16 @@ def call_llm_with_retry(
                 "type": "llm_round_started", "task_id": task_id, "task_type": task_type, **call_ids, "task_attempt": task_attempt,
                 "model": model, "reasoning_effort": effort, "use_local": bool(use_local),
             }, now=utc_now_iso)
+            if ((grant := accumulated_usage.get(TIMEOUT_REPEAT_KEY) or {}).get("round_id") == round_id
+                    and physical_context is not None and max_tokens > MAIN_REPLY_CEILING_TOKENS):
+                physical_context = replace(physical_context, repeat_reply_cap=(grant.get("first") or {}).get("physical_reply_allowance", 0))
             kwargs = {
                 "messages": send_messages, "tools": tools, "model": model,
                 "chat_conversation_id": task_chat_conversation_id(task_id),
                 "model_role": model_role, "model_turn_state": model_turn_state,
                 "model_operation_observer": lambda fact, identity=call_identity, prior=prior: _emit_main_llm_call_state(
                     event_queue, identity, "observed", fact.get("model_activity"),
-                    _own_capture(last_physical_attempt_capture(), prior)),  # sent: its own attempt's fact
+                    _own_capture(last_physical_attempt_capture(), prior), dispatch_evidence=fact.get("dispatch_evidence")),
                 **send_options, "model_account_override": account,
                 **({"work_role": work_role} if work_role else {}),
                 "reasoning_effort": effort,

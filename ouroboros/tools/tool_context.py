@@ -84,8 +84,10 @@ class ToolContext:
     last_push_succeeded: bool = False
     last_reviewed_commit_sha: str = ""
     # The real binder accepts keyword facts (``narration=True`` for a tool that relays
-    # the model's own words); an unbound context must swallow them the same way.
-    emit_progress_fn: Callable[[str], None] = field(default=lambda _text, **_kw: None)
+    # the model's own words); an unbound context must swallow them the same way. It answers
+    # False when it took nothing (``delegate_progress._hand_over`` keeps that frame pending);
+    # None is the legacy acceptance.
+    emit_progress_fn: Callable[..., Optional[bool]] = field(default=lambda _text, **_kw: None)
 
     # LLM-driven model/effort switch.
     active_model_override: Optional[str] = None

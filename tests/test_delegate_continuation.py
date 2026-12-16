@@ -1,8 +1,9 @@
 """Continuation of a finished delegated run: ``delegate_start(continue_from=<run_id>)``.
 
-Four floor invariants gate it (own task line, observed terminal, no pending-ambiguous
-apply, authority does not widen); every other fact — any terminal cause, an
-unread result, another actor, a changed or partial work order — is ADVICE in
+Five floor invariants gate it: own task line, observed terminal without a successor,
+no ambiguous apply, no widening of authority, and the same harness and model for
+Persistent. Other facts — terminal cause, unread result, another compatible actor,
+a changed or partial work order — are ADVICE in
 the continuing child's prompt and a fact in the parent's started payload. The
 engine continues the stopped work (``continueFrom``); a writing continuation
 runs in the predecessor's undisposed snapshot and supersedes its capture, so
@@ -129,7 +130,7 @@ def test_settle_run_records_the_engines_typed_outcome_reason(tmp_path, monkeypat
     assert custody.replay(tmp_path)["run-s"].terminal_reason == "wall_clock_exceeded"
 
 
-# --------------------------------------------------------------------------- the four floors
+# --------------------------------------------------------------------------- continuation floors (Persistent cases: test_delegate_persistent.py)
 
 def test_any_settled_cause_is_admitted_and_copied_into_the_facts(tmp_path):
     """Limit, crash, host restart, cancel, wall clock, a question, no reason at all (#1489)."""

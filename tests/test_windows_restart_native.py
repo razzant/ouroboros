@@ -52,11 +52,10 @@ def write_receipt(name, facts):
 _SUCCESSOR = _STDIO_AND_RECEIPTS + '''from ouroboros import delegate_recovery as recovery
 from ouroboros.config import DATA_DIR
 from ouroboros.platform_layer import process_start_time
-from supervisor.restart_retention import fresh_return_transaction
 parent = recovery.observe_restart_parent()
 recovery._ack_direct_exec_successor(DATA_DIR)
 transaction = recovery._read_restart_transaction(DATA_DIR, "native-proof")
-fresh = fresh_return_transaction(DATA_DIR).get("transaction_id", "")
+fresh = recovery.restart_queue_source(DATA_DIR).get("transaction_id", "")
 streams = standard_streams()
 input_text = None if sys.stdin is None else sys.stdin.read()
 print("successor-stdout", flush=True)
@@ -102,8 +101,8 @@ os._exit(int(args[4]))
 
 _LATER = '''import json, sys
 from ouroboros.config import DATA_DIR
-from supervisor.restart_retention import fresh_return_transaction
-print(json.dumps({"fresh": fresh_return_transaction(DATA_DIR).get("transaction_id", "")}))
+from ouroboros.delegate_recovery import restart_queue_source
+print(json.dumps({"fresh": restart_queue_source(DATA_DIR).get("transaction_id", "")}))
 '''
 
 

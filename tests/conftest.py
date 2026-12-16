@@ -1070,8 +1070,9 @@ def _reset_display_projection_memory_between_tests(monkeypatch):
     Left behind, they make the next test's maintenance tick find that duty due and start a pass that
     test never set up (``display_projections``); so do the loop context a supervisor run bound and the
     close an exit's last pass made (a restart census), which would leave every later look starting
-    nothing. Read from ``sys.modules``: a test that never imported them has nothing to reset, and
-    importing them here would load the server's process facts."""
+    nothing. The held first dispatch goes too: a later receipt counts only if it is newer than that one.
+    Read from ``sys.modules``: a test that never imported them has nothing to reset, and importing them
+    here would load the server's process facts."""
     from collections import deque
 
     if (projections := sys.modules.get("ouroboros.display_projections")) is not None:
@@ -1080,6 +1081,8 @@ def _reset_display_projection_memory_between_tests(monkeypatch):
         monkeypatch.setattr(projections, "_CLOSED", threading.Event())
     if (facts := sys.modules.get("ouroboros.update_generation_facts")) is not None:
         monkeypatch.setattr(facts, "_pending", False)
+        monkeypatch.setattr(facts, "_retry_at", None)
+        monkeypatch.setattr(facts, "_direct", None)
 
 
 @pytest.fixture(autouse=True)
@@ -1425,7 +1428,7 @@ def _scrub_inherited_subagent_selection(monkeypatch):
 
 
 def restored_os_environ():
-    """Snapshot os.environ, yield, restore it IN PLACE (clear + update).
+    """Restore os.environ in place and the private inputs behind its mirrors.
 
     Restoring on the real os._Environ preserves the C-level putenv sync that
     spawned subprocesses inherit from — swapping a plain dict in (the removed
@@ -1433,14 +1436,22 @@ def restored_os_environ():
     directly testable without pytest plumbing.
     """
     saved = dict(os.environ)
-    yield
-    os.environ.clear()
-    os.environ.update(saved)
+    module = sys.modules.get("ouroboros.settings_launch_inputs")
+    shadows = dict(module.process_shadows()) if module is not None else {}
+    try:
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+        # If this test was the first to import it, the initial image was empty.
+        module = sys.modules.get("ouroboros.settings_launch_inputs")
+        if module is not None:
+            module.set_process_shadows(shadows)
 
 
 @pytest.fixture(autouse=True)
 def _os_environ_isolation():
-    """Restore the EXACT pre-test os.environ after every test.
+    """Restore the EXACT pre-test os.environ and private launch shadows after every test.
 
     Tests exercise apply_settings_to_env(), owner-settings writers, and ad-hoc
     os.environ mutation — the benchmark launchers write it directly

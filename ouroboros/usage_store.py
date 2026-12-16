@@ -51,6 +51,7 @@ from ouroboros.store import (
 )
 from ouroboros.store_capture import Captured, capture
 from ouroboros.store_connections import remaining_wait
+from ouroboros.store_access import published_usage_reads
 from ouroboros.usage_ledger import (
     HTTP_REFUSED, LEDGER_REL, LOCK_REL, QUARANTINE_REL, USAGE_LOCK_TIMEOUT_SEC, UsageAccountingError, UsageExportInProgress,
     UsageLedgerCorrupt, UsageLockUnavailable,
@@ -968,6 +969,8 @@ def hold(root: pathlib.Path | str, *, timeout_sec: float = USAGE_LOCK_TIMEOUT_SE
     """BEGIN IMMEDIATE for writes, separate reader drain at COMMIT; receipts follow transaction and lock release.
     Contention is UsageLockUnavailable; ``remaining_sec`` narrows acquisition to the caller's deadline.
     An export mark refuses writes and offline inspections; only export/abandonment pass ``exporting=True``."""
+    if not write and published_usage_reads():
+        migrate, inspect_only = False, True
     if inspect_only and (write or migrate or exporting):
         raise ValueError("usage inspection cannot write, migrate or export")
     root = pathlib.Path(root)

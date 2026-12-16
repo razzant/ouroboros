@@ -166,13 +166,15 @@ def test_the_model_has_no_argument_that_could_widen_the_profile():
     from ouroboros.tools import delegate
 
     entry = next(e for e in delegate.get_tools() if e.name == "delegate_start")
-    properties = set(entry.schema["parameters"]["properties"])
+    schema = entry.schema["parameters"]
+    properties = set(schema["properties"])
     # `retry_of` names an INVOCATION, not authority (ownership-checked replay);
     # `continue_from` names a settled run of this task's line (custody-checked; access
     # never wider) and `continue_carrier` only how the engine re-briefs it;
     # root/bucket/skill_name are a SELECTOR resolved through the same
     # ResolvedResourceBinding authorizer as ordinary writes (R1 item 9); `effort` is reasoning
     # depth inside the owner's effort range (a pin or a level in the model name keeps its own).
+    # `persistent` quotes the owner's opt-in for a fresh direct session's reasoning mode; it grants no access.
     # D2 exposes ask/plan/agent and explicit readiness override; the retained ceiling still governs.
     # `workspace` (owner 25.10, Q2-A) names WHERE a Git writer works inside the task's own write root,
     # a private copy (default) or that root in place; it is never a path and never wider access.
@@ -190,7 +192,7 @@ def test_the_model_has_no_argument_that_could_widen_the_profile():
     # anything is queued or sent, and the choice grants no new access.
     assert properties == {
         "prompt", "subagent_id", "max_seconds", "retry_of", "continue_from", "continue_carrier", "root",
-        "bucket", "skill_name", "directory_strategy", "scope_paths", "access", "effort", "mode",
+        "bucket", "skill_name", "directory_strategy", "scope_paths", "access", "effort", "persistent", "mode",
         "override_plan_readiness", "workspace", "attachment_paths", "attachment_import", "input_files",
         "knowledge_notes", "computer", "computer_confirmation",
     }
@@ -206,6 +208,9 @@ def test_the_model_has_no_argument_that_could_widen_the_profile():
     assert entry.schema["parameters"]["properties"]["workspace"]["enum"] == ["copy", "in_place"]
     from ouroboros.settings_scales import EFFORT_SCALE
     assert entry.schema["parameters"]["properties"]["effort"]["enum"] == ["auto", *EFFORT_SCALE]
+    persistent = schema["properties"]["persistent"]
+    assert persistent["type"] == "string" and "default" not in persistent
+    assert "persistent" not in schema.get("required", ())
     assert entry.schema["parameters"]["properties"]["continue_carrier"]["enum"] == ["auto", "packet"]
     assert entry.schema["parameters"]["properties"]["root"]["enum"] == ["active_workspace", "skill_payload"]
     assert entry.schema["parameters"]["properties"]["access"]["enum"] == ["readonly", "workspace_write"]

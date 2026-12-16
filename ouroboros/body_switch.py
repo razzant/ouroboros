@@ -178,7 +178,7 @@ def _states(root, rows, tracked):
     filters apply: an untouched CRLF checkout still equals its blob. Their paths
     ride argv, never ``--stdin-paths``: Git answers each path as it reads, and on a
     spent macOS pipe budget both sides can wait past the timeout
-    (``work_domain._stdin_source``). Each argv holds paths of ONE ``_CHUNK`` group
+    (``work_domain_commands.stdin_source``). Each argv holds paths of ONE ``_CHUNK`` group
     of rows, the groups ``_index_states`` and ``_dirty`` already pass, so it is
     never longer than theirs. No call hashes more than ``_CHUNK`` files. A group
     with a newline in a name keeps one call and timeout per file, as before.

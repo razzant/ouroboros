@@ -221,6 +221,7 @@ async def _query_model(
     session_access: str = "", checking_source: dict = None, preflight_execution: dict = None,
     processing_preference: str | None = None, parts: Any = None,
     additional: bool = False, severity_policy: dict = None, engine: str = "", authored_frames: dict = None,
+    host_sources: dict = None,
 ):
     slot = None
     try:
@@ -283,6 +284,7 @@ async def _query_model(
             retry_key=str(retry_key or ""),
             reconcile_only=bool(getattr(ctx, "_review_reconcile_only", False)),
             checking_source=dict(checking_source or {}) if delegated else {},
+            session_host_sources=dict(host_sources or {}) if delegated else {},  # sent only where a start is staged
             # The owner deadline is a bound of every retrieving episode; it
             # reaches the row here exactly as the advisory passes it.
             deadline_at=_rev()._owner_deadline_at(ctx),
@@ -383,6 +385,9 @@ async def _multi_model_review_async(content: str, prompt: str,
     row_tasks = _row_vector("session_tasks", lambda idx: "")
     row_policies = _row_vector("session_policies", lambda idx: None)
     row_roots = _row_vector("session_roots", lambda idx: "")
+    # One wave's typed host files (``review_result``), never a vector a seat drop could misalign: only a seat whose
+    # engine stages its start sends them (``review_session_preparation.prepare_review_session_request``).
+    host_sources = dict((row_plan or {}).get("session_host_sources") or {})
     # Pack assembly follows the RETRIEVES class, not the route name: a native
     # api row retrieves with its own tools and must never trigger (or be counted
     # into) the assembled pack. The class is the plan's explicit ``retrieves``
@@ -447,7 +452,7 @@ async def _multi_model_review_async(content: str, prompt: str,
                      retry_key=retry_key, subagent_id=row_actors[idx], use_local=row_local[idx], task_evidence=task_evidence,
                      preflight_execution=preflight_execution, authored_frames=authored_frames,
                      resolved_wave_id=fan_out_wave, session_access=row_access[idx], checking_source=checking_source,
-                     engine=row_engines[idx],
+                     engine=row_engines[idx], host_sources=host_sources,
                      native_retrieval=row_retrieves[idx] and row_routes[idx] is ReviewRouteKind.API_CHAT)
         for idx, m in enumerate(models)
     ]

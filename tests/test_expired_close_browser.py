@@ -125,8 +125,8 @@ def spa(_spa_browser):
     browser, port = _spa_browser
     opened = []
 
-    def open_page(core, *, viewport=DESKTOP, theme="dark", ready="#chat-messages"):
-        context = browser.new_context(viewport=viewport)
+    def open_page(core, *, viewport=DESKTOP, theme="dark", ready="#chat-messages", touch=False):
+        context = browser.new_context(viewport=viewport, has_touch=touch, is_mobile=touch)
         page = context.new_page()
         opened.append(context)
         errors: list[str] = []
@@ -485,7 +485,8 @@ def test_activity_preserves_stop_on_non_close_expired_helper_without_enabling_un
         },
     )
     stoppable_work = work(
-        root_with_stop, "Release coordinator", activity="working", controls=[stop(root_with_stop)],
+        root_with_stop, "Release coordinator", activity="working",
+        controls=[stop(root_with_stop), {"action": "hurry", "target": root_with_stop, "scope": "single"}],
         members={
             "ids": [root_with_stop, helper_unknown, helper_stale],
             "states": {
@@ -551,13 +552,49 @@ def test_activity_preserves_stop_on_non_close_expired_helper_without_enabling_un
         assert denied.locator("button", has_text="Resume").count() == 0
     shot(page, "activity-expired-helper-stop-r2", page.locator(section))
     # Narrow dark viewport: named expired, healthy and stale rows stay readable without horizontal overflow.
-    narrow, narrow_errors = spa(core, viewport=PHONE, theme="dark")
+    narrow, narrow_errors = spa(core, viewport=PHONE, theme="dark", touch=True)
     narrow.locator('[data-mobile-nav-toggle]').first.click()
     narrow.locator('#primary-sidebar [data-nav-page="dashboard"]').click()
     narrow.locator('[data-dashboard-tab="activity"]').click()
     narrow.locator(f'{section} details[data-open-key="expired"]').wait_for(state="visible", timeout=30_000)
     assert narrow.evaluate("() => document.scrollingElement.scrollWidth <= document.scrollingElement.clientWidth")
     shot(narrow, "activity-expired-helper-narrow-dark", narrow.locator(section))
+
+    from playwright.sync_api import expect
+    from tests.test_shell_drawer_browser import swipe_with
+
+    first = narrow.locator(f'{section} [data-act="task-control"][data-id="{root_with_stop}"]')
+    second = narrow.locator(f'{section} [data-act="task-control"][data-id="{helper_stop}"]')
+    menu = narrow.locator("body > .task-control-menu")
+    question = narrow.get_by_role("dialog", name="Stop this work now?")
+    expect(first).to_have_text("Stop…")
+    first.scroll_into_view_if_needed()
+    origin = first.evaluate("el => { const r = el.getBoundingClientRect(); return [r.left + 8, r.top + r.height / 2]; }")
+    end = [origin[0] + 20, origin[1]]
+    assert first.evaluate("(el, p) => el.contains(document.elementFromPoint(...p))", origin)
+    assert first.evaluate("(el, p) => el.contains(document.elementFromPoint(...p))", end)
+    first.evaluate("""el => document.addEventListener('touchmove', event => {
+        if (el.contains(event.target) && event.defaultPrevented &&
+            document.getElementById('primary-sidebar').classList.contains('dragging')) el.__drawerGrabbed = true;
+    }, {passive: true})""")
+    swipe_with(narrow, origin, end, steps=4)
+    assert first.evaluate("el => el.__drawerGrabbed === true"), "the real shell did not claim the horizontal drag"
+    assert not narrow.locator("#primary-sidebar").evaluate("el => el.classList.contains('open')")
+    expect(menu).to_have_count(0)
+    expect(question).to_have_count(0)
+    first.tap()
+    expect(menu).to_be_visible()  # the next independent touch is not swallowed
+    narrow.keyboard.press("Escape")
+    expect(first).to_be_focused()
+    second.tap()
+    expect(question).to_be_visible()
+    question.get_by_role("button", name="Cancel").tap()
+    expect(second).to_be_focused()  # the touch did not perform the opener's native focus action
+    first.press("Enter")
+    expect(menu).to_be_visible()
+    narrow.keyboard.press("Escape")
+    expect(menu).to_have_count(0)
+    assert not core.cancels and not core.resumes and not core.writes
     assert not narrow_errors
 
     # Clicking the helper's Stop confirms and posts the exact ordinary immediate-Stop cancel target/body

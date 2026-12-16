@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+from ouroboros.persistent_reasoning import persistent_parameter, scheduled_intent
 
 VALID_SUBTASK_MEMORY_MODES = frozenset({"forked", "empty"})
 # The fields a parent may widen a child's memory view by: the ones its description offers, no other ViewSpec field.
@@ -64,8 +65,8 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             )},
         "objective": {"type": "string", "description": "Give the outcome and scope. A session child forwards the assignment to its run. A script here can read as orders to execute natively."},
         "expected_output": {"type": "string", "description": "Child's concrete handoff."},
-        "role": {"type": "string", "description": "Freeform lineage/UI role (e.g. architecture-reviewer). Omit for no role."},
-        "context": {"type": "string", "description": "Purpose, prior decisions, material paths and recipes for reference. Sessions get this in their work order. See input_sources for host inputs. The whole conversation is never attached."},
+        "role": {"type": "string", "description": "Freeform lineage/UI role, e.g. architecture-reviewer; omit for none."},
+        "context": {"type": "string", "description": "Reference, not instructions: purpose, prior decisions, paths and recipes. Sessions get this in their work order, not the whole conversation. See input_sources."},
         "input_sources": {
             "type": "string", "enum": ["shared", "declared"],
             "description": (
@@ -81,9 +82,8 @@ def schedule_subagent_properties() -> Dict[str, Any]:
                     'objective/context/constraints without automatically loaded note heads or other shared memory '
                     '(identity, life account, room page), dialogue, inherited parent context or attachments. Give the '
                     "question and common raw material without my answer or peers' conclusions. Either choice can select "
-                    'knowledge_notes: whole notes for the first session start, addresses only for API children. Other '
-                    'knowledge stays one read away. A declared parent passes declared by omission and refuses shared. '
-                    'Selection lasts this task. The assignment defines retention/collaboration; results/messages may '
+                    'knowledge_notes. Other knowledge stays one read away. A declared parent passes declared by omission '
+                    'and refuses shared. Selection lasts this task. The assignment defines retention/collaboration; results/messages may '
                     'broaden input. It prescribes no exchange sequence or transport, provides no access isolation and '
                     'implies nothing about provider context or priors.'
                 )
@@ -112,11 +112,10 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "enum": sorted(VALID_SUBTASK_MEMORY_MODES),
             "description": (
                 (
-                    'Execution-drive seed. forked (default) copies stable identity/WORLD/registry/knowledge, except '
-                    'knowledge for Project children. empty seeds that drive with nothing, not a blank context: ordinary '
-                    'context retains canonical governance (BIBLE/SYSTEM/reference books) and shared data-root memory. '
-                    'shared is disabled for live local subagents. input_sources=declared selects automatic inputs '
-                    'independently.'
+                    'Execution-drive seed. forked (default) copies stable identity/WORLD/registry/knowledge; Project '
+                    'children skip copying knowledge. empty seeds that drive with nothing, not a blank context: canonical '
+                    'governance (BIBLE/SYSTEM/reference books) and shared data-root memory remain. shared is disabled for live local '
+                    'subagents. input_sources=declared is independent.'
                 )),
         },
         "workspace_root": {"type": "string", "description": "Parent-readable existing start folder (default parent's), including Git subdirectories for native readers. self_worktree copies a Git worktree root. external_workspace accepts either root or both equal. For genesis, omit workspace_root. No access grant."},
@@ -135,11 +134,11 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "write_root": {"type": "string", "description": "external_workspace project directory, with or without Git; never runtime data, including installed skills. Omit for a new cooperative shared Git tree. Ignored for self_worktree (source: workspace_root), read_only and genesis (own empty root)."},
         "directory_strategy": {
             "type": "string", "enum": ["direct", "copy"],
-            "description": "Agent-session ordinary folders: direct (default/omitted) works there; copy uses a separate scope_paths copy and returns changes for application. Choose for the task/owner preference. Acting children only; non-acting children omit this and scope_paths (direct without scope also means omitted). Native/API children use shared files, never copy.",
+            "description": "Acting Agent sessions on ordinary folders: direct (default) edits the source; copy stages scope_paths and returns changes for apply. Omit both for read-only, Ask or Plan (direct without scope equals omission). Native/API children use shared files.",
         },
         "workspace": {
             "type": "string", "enum": ["copy", "in_place"],
-            "description": "Agent-session Git writers (an acting write_surface): copy (default) gives the harness a private copy whose diff the parent applies or rejects; in_place lets it work directly in the child's own write root, for example a self_worktree copy that is already private: its edits land at once, nothing is captured for apply or reject, undo is through git, and two in-place writers in one folder mix their edits.",
+            "description": "Acting Agent sessions on Git: copy (default) returns a private diff; in_place writes in the child's own root with no capture. Undo through Git; writers can mix edits. Omit for Ask or Plan.",
         },
         "scope_paths": {
             "type": "array", "items": {"type": "string"},
@@ -175,23 +174,23 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "max_children": {"type": "integer", "default": 0, "description": "Optional cap on how many direct children this child may have admitted in its whole lifetime, finished ones included; a start past it is refused (0 = inherit your cap; never above it)."},
         "requested_depth": {
             "type": "integer", "default": 0,
-            "description": "Intended absolute nesting depth from root=0 (children=1, grandchildren=2, great-grandchildren=3). Recorded as your request and reported as requested/permitted/achieved on the root result; never changes configured caps. 0/omitted means no request.",
+            "description": "Intended absolute nesting depth from root=0 (child=1, grandchild=2, great-grandchild=3). Recorded as your request; never changes configured caps. Root reports requested/permitted/achieved. 0/omitted: no request.",
         },
         "required_capabilities": {
             "type": "array",
             "items": {"type": "string", "enum": list(SUBAGENT_CAPABILITIES)},
-            "description": "Required capabilities (e.g. shell/vcs/write/service), reconciled with the selected profile before spawning. Use this enum, not prose.",
+            "description": "Required capabilities (e.g. shell/write); select by enum, not prose. Checked against the selected profile before spawning.",
         },
         "effort": {
             "type": "string", "enum": ["auto", *EFFORT_SCALE], "default": "auto",
             # `auto` is the provider-safe spelling of omission (a strict schema may fill it).
             "description": (
-                "This child's reasoning effort: auto/omitted = the level I work at, clamped into its "
-                "helper bounds. A level in the model name always holds; otherwise in Cyber Pro my request is applied "
-                "as asked; otherwise a row my human pinned keeps its level; otherwise a request beyond the bounds "
-                "runs at the nearest bound. The result says so. For a session row this is the delegated run's level."
+                "Model-named effort wins. Otherwise Cyber Pro applies an explicit request as asked; other modes honor the "
+                "owner pin or clamp to helper bounds. auto/omitted keeps the pin or inherits my working level within bounds. "
+                "The receipt says so; for sessions this is the delegated run's effort."
             ),
         },
+        "persistent": persistent_parameter(),
         "deadline_at": {
             "type": "string",
             "description": "ISO-8601 UTC instant after which this child's work is no longer useful. NARROWING ONLY: the earlier of this and the parent's deadline wins; omission inherits the parent's.",
@@ -200,8 +199,8 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "Checkable done claims as strings. Contract assigns claim_1..N in order. verify_and_record links "
-                "receipts by criterion_id for absorption. No parent claims inherit. Omitted, empty or blank means no claims."
+                "Checkable strings become contract claims claim_1..N in order. verify_and_record links receipts by "
+                "criterion_id at absorption. Parent claims never inherit. Omitted/empty/blank means no claims."
             ),
         },
         "route_options": {
@@ -337,6 +336,16 @@ def _relative_paths(paths: Any) -> bool:
         or PureWindowsPath(path).root or ".." in PurePosixPath(path).parts for path in paths)
 
 
+def readonly_placement_refusal(options: Dict[str, Any], selection: str) -> str:
+    """A read-only session cannot honor a writer's placement. Reject it before queuing the child."""
+    from ouroboros.delegate_directory import default_shaped_directory_options
+
+    if options.get("workspace") == "in_place" or not default_shaped_directory_options(
+            options.get("directory_strategy"), options.get("scope_paths")):
+        return one_refusal([f"{selection} is read-only: omit directory_strategy and scope_paths; do not use workspace='in_place'"])
+    return ""
+
+
 def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
                                unsupported: Any = ()) -> tuple[Dict[str, Any], str]:
     """Normalize and validate the public schedule_subagent fields.
@@ -359,14 +368,23 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
         item.strip() for item in (params.get("acceptance_claims") or []) if isinstance(item, str) and item.strip()
     ]
     requested_effort = requested_child_effort(params.get("effort"), "schedule_subagent")[0]
+    persistent, refusal = scheduled_intent(ctx, params.get("persistent"), requested_effort, params.get("mode"))
+    if refusal:
+        return {}, refusal
     directory_options = {}  # the folder fields' own values passed the shape pass
     if "directory_strategy" in params:
         directory_options["directory_strategy"] = params["directory_strategy"]
     if "scope_paths" in params:
         directory_options["scope_paths"] = list(params["scope_paths"])
+    from ouroboros.delegate_directory import DIRECTORY_OPTIONS_NEED_WRITE, default_shaped_directory_options
+
+    has_geometry = not default_shaped_directory_options(
+        directory_options.get("directory_strategy"), directory_options.get("scope_paths"))
+    mode, workspace = params.get("mode"), params.get("workspace")
+    if mode in ("ask", "plan") and (error := readonly_placement_refusal(params, f"mode={mode!r}")):
+        return {}, error
     if directory_options.get("directory_strategy") == "copy" and not directory_options.get("scope_paths"):
         return {}, "⚠️ TOOL_ARG_ERROR (schedule_subagent): copy requires scope_paths; use ['.'] to select the whole folder."
-    from ouroboros.delegate_directory import DIRECTORY_OPTIONS_NEED_WRITE, default_shaped_directory_options
 
     if "attachment_paths" in params or "attachment_import" in params:  # membership is checked while copying
         from ouroboros.delegate_documents import DocumentSelectionError, selection_options
@@ -387,12 +405,11 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
         if directory_options["input_files"] and str(params.get("write_surface") or "").strip().lower() not in {"", "read_only"}:
             return {}, ("⚠️ TOOL_ARG_ERROR (schedule_subagent): input_files_readonly_only: input_files prepares inputs "
                         "for a read-only child; omit it or write_surface.")
-    if params.get("workspace") == "in_place":  # the documented default geometry is no folder request, as at delegate_start
+    if workspace == "in_place":  # the documented default geometry is no folder request, as at delegate_start
         surface = str(params.get("write_surface") or "").strip().lower()
         in_the_way = [] if surface in {"self_worktree", "external_workspace", "genesis"} else [
             f"write_surface={params['write_surface']!r}" if params.get("write_surface") else "no write_surface"]
-        if not default_shaped_directory_options(directory_options.get("directory_strategy"),
-                                                directory_options.get("scope_paths")):
+        if has_geometry:
             in_the_way += ["directory_strategy='copy'"] * (directory_options.get("directory_strategy") == "copy") + [
                 "scope_paths"] * bool(directory_options.get("scope_paths"))
         if in_the_way:
@@ -407,10 +424,7 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
     # costs the parent one argument fix instead. `read_only` is the provider-safe
     # alias for omitting the surface, so both spellings take the read-only path the
     # scheduler's own constraint selector takes.
-    if str(params.get("write_surface") or "").strip().lower() in {"", "read_only"} and (
-        not default_shaped_directory_options(
-            directory_options.get("directory_strategy"), directory_options.get("scope_paths"))
-    ):
+    if has_geometry and str(params.get("write_surface") or "").strip().lower() in {"", "read_only"}:
         return {}, "⚠️ TOOL_ARG_ERROR (schedule_subagent): " + DIRECTORY_OPTIONS_NEED_WRITE
     from ouroboros.contracts.task_contract import normalize_resource_policy
     from ouroboros.presence_authority import presence_ceiling_from_context
@@ -478,7 +492,7 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
         **({"named_note_selection": selections["named_note_selection"]} if "named_note_selection" in selections else {}),
         **({"route_options": selections["route_options"]} if "route_options" in selections else {}),
         **input_source_fields,
-        **directory_options,
+        **directory_options, **persistent,
     }, ""
 
 

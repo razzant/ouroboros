@@ -965,6 +965,44 @@ test('closed, the capsules keep their names while the line holds them; a narrowe
     m.controls.destroy();
 });
 
+test('a feed lane fits closed names in the same turn without relaying out an open strip', async () => {
+    const m = mountPair();
+    const names = () => [m.contextEl.dataset.nameFit, m.effortEl.dataset.nameFit];
+    let width = 307;
+    m.row.getBoundingClientRect = () => ({ width });
+    m.contextEl.querySelector('.chat-capsule-name').getBoundingClientRect = () => ({ width: 52 });
+    m.effortEl.querySelector('.chat-capsule-name').getBoundingClientRect = () => ({ width: 40 });
+    m.effortEl.getBoundingClientRect = () => {
+        const top = width < 307 && m.contextEl.dataset.nameFit !== 'off' ? 40 : 0;
+        return { top, bottom: top + 32, width: 130 };
+    };
+    try {
+        m.controls.fit();
+        assert.deepEqual(names(), [undefined, undefined]);
+        width = 295; // only the inner line narrowed, with no box observer or state update
+        m.controls.fit();
+        assert.deepEqual(names(), ['off', undefined]);
+        assert.equal(m.effortEl.getBoundingClientRect().top, 0);
+
+        width = 307;
+        m.controls.fit();
+        await m.press(m.contextHead, 0);
+        assert.equal(m.contextHead.getAttribute('aria-expanded'), 'true');
+        const focus = m.doc.activeElement, fit = m.contextEl.dataset.fit;
+        let layouts = 0;
+        m.controls.context.capsule.relayout = () => { layouts++; };
+        width = 295;
+        m.controls.fit();
+        assert.deepEqual(names(), [undefined, undefined]);
+        assert.equal(layouts, 0, 'leave the open strip to its own geometry observer');
+        assert.equal(m.contextEl.dataset.fit, fit);
+        assert.equal(m.contextHead.getAttribute('aria-expanded'), 'true');
+        assert.equal(m.doc.activeElement, focus);
+    } finally {
+        m.controls.destroy();
+    }
+});
+
 test('closed names give way one at a time, the longest first: two equal values keep the words that tell them apart (U123)', () => {
     const m = mountPair();
     const name = (capsule) => capsule.querySelector('.chat-capsule-name');
@@ -989,28 +1027,36 @@ test('closed names give way one at a time, the longest first: two equal values k
     m.controls.destroy();
 });
 
-// A row laid out by numbers: each closed capsule is its glyph, its name while it has one and its value as the row's
-// fit leaves it (cut to the cap, or folded away with the glyphs); the last capsule drops to a second line while the
-// four, with the row's `gap` between them, are wider than the row.
-function layRow(m, { width, values, names = { model: 30, subagents: 70, context: 52, effort: 40 }, gap = 0 }) {
+// Real widths are supplied separately for the tier and computer; their fixed signs and spacing don't ellipsize.
+function layRow(m, { width, values, names = { model: 30, subagents: 70, context: 52, effort: 40 }, gap = 0,
+    tier: tierNatural = 0, computer: computerNatural = 0 }) {
     const GLYPH = 34;
     const els = { model: m.modelEl, subagents: m.subagentsEl, context: m.contextEl, effort: m.effortEl };
     const kinds = Object.keys(els).filter((kind) => els[kind].parentNode === m.row && els[kind].children.length);
-    const cap = () => { const said = m.row.style.getPropertyValue('--capsule-value-cap'); return said ? parseFloat(said) : Infinity; };
+    const cap = (which = 'value') => parseFloat(m.row.style.getPropertyValue(`--capsule-${which}-cap`) || 'Infinity');
+    const tier = m.modelEl.querySelector('.chat-capsule-tier');
+    const computer = m.modelEl.querySelector('.computer-mark-name');
+    const tierWidth = () => tier?.hidden ? 0 : Math.min(tierNatural, cap());
+    const computerWidth = () => Math.min(computerNatural, cap('computer'));
     const valueWidth = (kind) => (m.row.dataset.ownerGlyphs === 'true' && kind !== 'model' ? 0
         : m.row.dataset.ownerCompact === 'values' ? Math.min(values[kind], cap()) : values[kind]);
     const nameWidth = (kind) => (els[kind].dataset.nameFit === 'off' ? 0 : names[kind]);
-    const capsuleWidth = (kind) => GLYPH + nameWidth(kind) + valueWidth(kind);
+    const suffixes = () => tierWidth() + computerWidth() + (tierNatural && !tier?.hidden ? 8 : 0) + (computerNatural ? 22 : 0);
+    const capsuleWidth = (kind) => GLYPH + nameWidth(kind) + valueWidth(kind) + (kind === 'model' ? suffixes() : 0);
     const total = () => kinds.reduce((sum, kind) => sum + capsuleWidth(kind), 0)
         + (typeof gap === 'function' ? gap() : gap) * Math.max(0, kinds.length - 1);
     m.row.getBoundingClientRect = () => ({ top: 0, bottom: 32, left: 0, right: width, width, height: 32 });
     for (const kind of kinds) {
         const last = kind === kinds.at(-1);
         els[kind].getBoundingClientRect = () => { const top = last && total() > width ? 40 : 0; return { top, bottom: top + 32, width: capsuleWidth(kind) }; };
+        els[kind].querySelector('.chat-capsule-head').getBoundingClientRect = () => ({ width: capsuleWidth(kind) - 2 });
         els[kind].querySelector('.chat-capsule-name').getBoundingClientRect = () => ({ top: 0, bottom: 20, width: nameWidth(kind) });
         els[kind].querySelector('.chat-capsule-value').getBoundingClientRect = () => ({ top: 0, bottom: 20, width: valueWidth(kind) });
     }
-    return { total, said: () => [m.row.dataset.ownerCompact, m.row.dataset.ownerGlyphs, m.row.style.getPropertyValue('--capsule-value-cap')] };
+    if (tier) tier.getBoundingClientRect = () => ({ width: tierWidth() });
+    if (computer) computer.getBoundingClientRect = () => ({ width: computerWidth() });
+    return { total, said: () => [m.row.dataset.ownerCompact, m.row.dataset.ownerGlyphs, m.row.style.getPropertyValue('--capsule-value-cap')],
+        modelWords: () => [valueWidth('model'), tierWidth(), computerWidth()] };
 }
 
 test('the model keeps its value: where the cap would cut it, Subagents, Context and Effort fold to their glyphs first (owner 10.11)', () => {
@@ -1041,6 +1087,39 @@ test('the model keeps its value: where the cap would cut it, Subagents, Context 
     assert.deepEqual(line.said(), ['values', undefined, '74px']);
     m.controls.destroy();
     assert.deepEqual([m.row.dataset.ownerCompact, m.row.dataset.ownerGlyphs], [undefined, undefined]);
+});
+
+test('a closed server model fits all its words, retaining the destination last even on Standard', () => {
+    const store = createModelCatalogStore({ readCatalog: async () => ({ items: [] }), readPreferences: async () => ({}) });
+    const win = { ...hoverWindow(false), getComputedStyle: () => ({ columnGap: '8px', fontSize: '12px' }) };
+    const m = mountPair({ subagents: true, model: { store }, win });
+    const model = 'claudexor@vps::codex=gpt-6-astra';
+    const values = { model: 80, subagents: 40, context: 30, effort: 50 };
+    const computers = { engines: [{ name: 'vps', label: 'Long destination', trusted: true }] };
+    const update = (tier) => m.controls.syncState({ main_route: { model, use_local: false }, computers,
+        main_chat: { model_choice: { kind: 'main' }, processing_choice: tier } });
+    const fit = (tier, width) => {
+        update(tier);  // mount the genuine suffix before giving the layRow DOM its measurements
+        const line = layRow(m, { width, values, gap: 8, tier: 112, computer: 160 });
+        m.controls.fit();
+        assert.ok(line.total() <= width, `${tier} ${width}px`);
+        return line.modelWords();
+    };
+    const where = () => m.row.style.getPropertyValue('--capsule-computer-cap');
+    assert.deepEqual(fit('fast', 445), [47, 47, 160], 'computer stays whole after the shorter words give way');
+    assert.equal(where(), '');
+    assert.deepEqual(fit('fast', 315), [24, 24, 76], 'simultaneously clipped tier, model and computer share one budget');
+    assert.equal(m.row.dataset.ownerGlyphs, 'true');
+    assert.deepEqual(fit('standard', 315), [24, 0, 108], 'hiding the tier frees its words and spacing for the destination');
+    // With no tier, the initial cap would be 117px: only the 160px destination reaches it.
+    assert.deepEqual(fit('standard', 500), [80, 0, 160], 'fold the other rings to keep both words whole');
+    assert.equal(m.row.dataset.ownerGlyphs, 'true');
+    assert.equal(where(), '');
+    assert.deepEqual(fit('standard', 900), [80, 0, 160], 'wide refit clears both caps');
+    assert.equal(where(), '');
+    assert.deepEqual(fit('fast', 242), [17, 17, 17], 'when all prefixes cannot fit, the same scarce budget still includes the computer');
+    m.controls.destroy();
+    assert.deepEqual([where(), m.row.style.getPropertyValue('--capsule-value-cap')], ['', '']);
 });
 
 test('folded touch rings give their reach spacing back before Model is cut, and regain it as the row grows', () => {

@@ -500,8 +500,8 @@ HTTP_SHAPES: dict[str, Shape] = {
                                     query="view provider_id source_id harness_id credential_profile_id processing_model",
                                     note="read-only; a provider that failed is an errors row, not a failed read; "
                                          "processing_model answers ModelProcessingResponse for that one route"),
-    "POST /api/providers/test": Shape("200:ProviderTestResponse 400:ErrorResponse", "ProviderTestRequest",
-                                      note="a failed probe is 200 with ok false; nothing is saved"),
+    "POST /api/providers/test": Shape("200:ProviderTestResponse 400,409:ErrorResponse", "ProviderTestRequest",
+                                      note="an outdated edit refuses before discovery; a failed probe is 200 with ok false; nothing is saved"),
     "POST /api/tasks": Shape(
         f"200:TaskCreateResponse {_TASK_ERRORS} 422:TaskCreateResponse", "TaskCreateRequest",
         note="task_id is the operation identity; 503 status unconfirmed is an unknown outcome: never resend under a new id"),
@@ -749,7 +749,7 @@ HTTP_SHAPES: dict[str, Shape] = {
                                             note="counts the ready plan's sizes, nothing else; a complete count is its next revision"),
     "POST /api/storage/free": Shape("202:StorageResponse", "StorageFreeRequest",
                                     note="frees exactly the previewed items, the named groups, or the manual discards with accept_loss at free.version; started/reason say whether it ran"),
-    "POST /api/storage/free/cancel": Shape("202:StorageResponse", "StorageFreeCancelRequest", note="stops the listing, the count (the plan stays) or the run free.operation names; what was freed stays freed"),
+    "POST /api/storage/free/cancel": Shape("202:StorageResponse", "StorageFreeCancelRequest", note="requests Stop of free.operation; free.stop reports intent and outcome; what was freed stays freed"),
     "GET /api/storage/free/items": Shape("200:StorageFreeItemsResponse 400,409:ErrorResponse", query="plan view cursor limit version",
                                          note="one page of the held plan; version moved: 409 view_changed, restart from cursor 0"),
     "GET /api/services/kept": Shape("200:KeptServicesResponse",

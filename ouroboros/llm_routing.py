@@ -14,13 +14,17 @@ from __future__ import annotations
 
 import copy
 import contextlib
-import functools
 import contextvars
 import hashlib
 import json
 import logging
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from ouroboros.llm_route_options import (  # noqa: F401 -- preserve the router's existing exports
+    _OR_PROVIDER_PRESETS, _WORK_ROUTE_OPTIONS, _or_provider_value, _resolve_or_provider,
+    current_work_route_binding, current_work_route_options, openrouter_chat_routing,
+    openrouter_host_pins, with_work_route_options,
+)
 from ouroboros.request_wire_recovery import request_wire_scoped
 from ouroboros.model_wait import dispatch_deadline_remaining_sec
 from ouroboros import compatible_profiles, kimi_code, opencode_go
@@ -38,6 +42,7 @@ from ouroboros.provider_connections import (
 )
 from ouroboros.provider_models import (
     ACTIVE_MODEL_SETTING_KEYS,
+    AIMLAPI_BASE_URL,
     CONNECTIONS_KEY,
     DEEPSEEK_BASE_URL,
     RouteParts,
@@ -58,188 +63,6 @@ from ouroboros.config import runtime_setting
 # Asks OpenRouter to report its upstream attempts, so a router's final status
 # cannot hide the cause an upstream returned (the attribution headers stay their own SSOT).
 OPENROUTER_METADATA_HEADERS = {"X-OpenRouter-Metadata": "enabled"}
-
-from ouroboros.openrouter_routing import OPENROUTER_PROVIDER_PRESETS as _OR_PROVIDER_PRESETS
-
-
-_WORK_ROUTE_OPTIONS: contextvars.ContextVar = contextvars.ContextVar("llm_routing_work_route_options", default=None)
-
-
-@contextlib.contextmanager
-def with_work_route_options(
-    route_options: Optional[Mapping[str, Any]],
-    *,
-    route: str = "",
-    by: str = "mind",
-    runtime_mode: str = "",
-):
-    """Bind work-local or per-child OpenRouter ``route_options`` (and optional authority/mode) for ``route``."""
-    bound_opts = copy.deepcopy(dict(route_options)) if route_options is not None else None
-    token = _WORK_ROUTE_OPTIONS.set((
-        str(route or "").strip(),
-        bound_opts,
-        str(by or "mind").strip(),
-        str(runtime_mode or "").strip(),
-    ))
-    try:
-        yield
-    finally:
-        _WORK_ROUTE_OPTIONS.reset(token)
-
-
-def current_work_route_binding(route: str = "") -> Tuple[Optional[Dict[str, Any]], str, str]:
-    """Return ``(options_or_None, by, runtime_mode)`` matching ``route`` (empty route matches unbound work)."""
-    bound = _WORK_ROUTE_OPTIONS.get()
-    if not isinstance(bound, tuple) or len(bound) < 2:
-        return None, "mind", ""
-    bound_route = bound[0]
-    opts = bound[1]
-    by = str(bound[2] if len(bound) >= 3 else "mind") or "mind"
-    rt_mode = str(bound[3] if len(bound) >= 4 else "") or ""
-    if opts is None:
-        return None, by, rt_mode
-    if not bound_route:
-        return copy.deepcopy(opts), by, rt_mode
-    from ouroboros.serving_preferences import canonical_route_key
-
-    if canonical_route_key(bound_route) == canonical_route_key(route):
-        return copy.deepcopy(opts), by, rt_mode
-    return None, "mind", rt_mode
-
-
-def current_work_route_options(route: str = "") -> Optional[Dict[str, Any]]:
-    """Return active work-local ``route_options`` matching ``route``, or ``None``."""
-    opts, _by, _rt = current_work_route_binding(route)
-    return opts
-
-
-def openrouter_host_pins(model: str, messages: Optional[list] = None) -> Dict[str, Any]:
-    """Protocol-level host pins for an OpenRouter call (shared by pre-checks and send dispatch)."""
-    from ouroboros.reasoning_artifacts import sealed_reasoning_is_portable, transcript_has_sealed_reasoning
-
-    norm = str(model or "").strip().lstrip("~")
-    if "::" in norm:
-        norm = norm.split("::", 1)[1].strip().lstrip("~")
-    pins: Dict[str, Any] = {"require_parameters": True} if norm.startswith("anthropic/") else {}
-    pin_fallbacks = (
-        not sealed_reasoning_is_portable(norm)
-        if messages is None
-        else transcript_has_sealed_reasoning(messages, norm)
-    )
-    if pin_fallbacks:
-        pins["allow_fallbacks"] = False
-    return pins
-
-
-def _or_provider_value(raw: Any) -> Dict[str, Any]:
-    """One routing value: a preset name, raw JSON object text, or an object (copied)."""
-    if isinstance(raw, dict):
-        return copy.deepcopy(raw)
-    raw = str(raw or "").strip()
-    if not raw:
-        return {}
-    preset = _OR_PROVIDER_PRESETS.get(raw.lower())
-    if preset is not None:
-        return dict(preset)
-    try:
-        parsed = json.loads(raw)
-    except (ValueError, TypeError):
-        return {}
-    return dict(parsed) if isinstance(parsed, dict) else {}
-
-
-def _resolve_or_provider(connection_routing: Any = None) -> Dict[str, Any]:
-    """Resolve ``OUROBOROS_OR_PROVIDER`` (a preset name or a raw JSON object) into an
-    OpenRouter ``provider`` routing dict, with a connection's own ``provider_routing``
-    (same vocabulary) merged over it for that connection's requests only.
-    Empty/unset/invalid -> ``{}`` (no routing)."""
-    return {**_or_provider_value(runtime_setting("OUROBOROS_OR_PROVIDER")),
-            **_or_provider_value(connection_routing)}
-
-
-def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list], *, drive_root: Any = None,
-                            tools: Any = None, reply_tokens: int = 0, parameters: frozenset = frozenset(),
-                            mind: bool = True) -> Dict[str, Any]:
-    """Chat provider filters composed through the single OpenRouter composer.
-
-    Authority precedence:
-    - Outside Cyber Pro: ``host protocol pins > owner Settings floor > owner_words > mind``
-      (work-local replaces standing within mind authority).
-    - Inside Cyber Pro: ``host protocol pins > owner_words > mind`` over inherited Settings defaults.
-    - Fork 2B: standing preferences in ``state/serving_preferences.json`` apply to every call matching exact ``(connection, model)``.
-
-    A pricing projection without a transcript (None) bounds both possible sends: a continuity
-    pin can widen Flex's price pool unless this family can replay even sealed reasoning anywhere.
-    The adapter supplies its send copy with its tools, sent ``parameters`` and reply allowance: a mind layer whose
-    pool serves that request worse than the owner's route yields for it (``openrouter_serving_fit.serving_shortfall``,
-    counted and bounded as the send counts and bounds them). ``mind=False``: the owner's route a budget is planned on.
-    OpenRouter publishes the accepted fields per endpoint at ``/api/v1/models/{author}/{slug}/endpoints``.
-    The ``anthropic/`` ``require_parameters`` pin rests on that list (undated; declared in
-    ``tests/test_model_name_invariance.py``). If stale: excess filtering narrows failover; a
-    missing filter lets an endpoint drop or refuse fields.
-    """
-    from ouroboros.config import get_runtime_mode
-    from ouroboros.llm_helper_window import wire_input_tokens, wire_reply_ceiling
-    from ouroboros.model_slots import resolve_processing_preference
-    from ouroboros.openrouter_routing import compose_openrouter_routing_for_dispatch, merge_owner_words_layers
-    from ouroboros.response_limits import response_limit_for_target
-    from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
-    from ouroboros.serving_preferences import (
-        attach_mind_layer_shed_context, canonical_route_key, prepare_dispatch_refusal_layers, stamp_refusal_drop_provenance,
-    )
-
-    model = str(target.get("resolved_model") or target.get("model") or "").strip().lstrip("~")
-    route_model = str(target.get("usage_model") or (target.get("capability_route") or {}).get("model") or model)
-    pins = openrouter_host_pins(model, messages)
-
-    owner_floor = _resolve_or_provider(target.get("provider_routing"))
-    route_key = canonical_route_key(route_model)
-    ctx_work_opts, ctx_work_by, ctx_rt_mode = current_work_route_binding(route_key)
-    if isinstance(target, Mapping) and "work_route_options" in target and target["work_route_options"] is not None:
-        work_opts, work_by = copy.deepcopy(target["work_route_options"]), str(target.get("work_route_options_by") or "mind").strip() or "mind"
-    else:
-        work_opts, work_by = ctx_work_opts, ctx_work_by
-    conn_rev, owner_words_opts, standing_opts, work_opts, standing_refused, work_refused = prepare_dispatch_refusal_layers(
-        route_model, route_key, target, drive_root=drive_root, work_opts=work_opts, work_by=work_by)
-    if not mind:  # the mind's layers may yield at the send: a planned budget never rests on them
-        standing_opts, work_opts = None, work_opts if work_by == "owner_words" else None
-    # Fast path preserving legacy owner-authored OpenRouter dicts byte-for-byte; its provenance is
-    # the composer's (a Settings value the pin repeats keeps its name beside the pin).
-    if not owner_words_opts and not standing_opts and work_opts is None:
-        provenance = {key: "host_pin" for key in pins}
-        for key, value in owner_floor.items():
-            provenance[key] = "owner_settings+host_pin" if key in pins and pins[key] == value else provenance.get(key, "owner_settings")
-            pins.setdefault(key, value)
-        stamp_refusal_drop_provenance(provenance, standing_refused, work_refused)
-        if isinstance(target, dict):
-            target["_routing_provenance"] = provenance
-            attach_mind_layer_shed_context(target, route_model=route_model, route_key=route_key, conn_rev=conn_rev,
-                drive_root=drive_root, composed_provider=pins, owner_baseline_provider=pins, eff_work_mind=None, standing_opts=None)
-        return pins
-
-    # Work-scoped verified owner_words merge with non-conflicting standing owner_words (Fork 1A/2B)
-    # and suppress mind standing ({} != None) so mind preferences cannot veto owner_words.
-    eff_owner_words, eff_work_mind = (merge_owner_words_layers(owner_words_opts, work_opts), {}) if work_by == "owner_words" and work_opts is not None else (owner_words_opts, work_opts)
-    effective_mode = str(target.get("effective_runtime_mode") or ctx_rt_mode or get_runtime_mode() or "").strip()
-    proc_mode = str((target["processing_preference"] if isinstance(target, Mapping) and "processing_preference" in target else resolve_processing_preference()) or "").strip()
-    limit = functools.cache(lambda: response_limit_for_target(target))
-    common = dict(route_model=route_model, route_key=route_key, host_pins=pins, owner_floor=owner_floor,
-                  owner_words_options=eff_owner_words, cyber_pro=mode_has_unrestricted_agency(effective_mode), processing_mode=proc_mode)
-    composed = compose_openrouter_routing_for_dispatch(
-        **common, standing_options=standing_opts, work_options=eff_work_mind,
-        request_input=(lambda: wire_input_tokens(target, messages, tools)) if messages else None, reply_tokens=reply_tokens,
-        request_parameters=parameters,
-        reply_for=(lambda routing: wire_reply_ceiling(reply_tokens, limit(), target, routing)) if messages and reply_tokens else None)
-    if isinstance(target, dict):
-        prov = dict(composed.provenance)
-        stamp_refusal_drop_provenance(prov, standing_refused, work_refused)
-        target["_routing_provenance"] = prov
-        base_prov = compose_openrouter_routing_for_dispatch(**common, standing_options=None, work_options=None).provider if (eff_work_mind or standing_opts) else composed.provider
-        attach_mind_layer_shed_context(target, route_model=route_model, route_key=route_key, conn_rev=conn_rev,
-            drive_root=drive_root, composed_provider=composed.provider, owner_baseline_provider=base_prov,
-            eff_work_mind=eff_work_mind, standing_opts=standing_opts, provenance=prov)
-    return composed.provider
-
 
 def _resolver_route(model: str) -> RouteParts:
     """The route the resolver reads: always the network's, where a trailing `` (local)`` is part of the model id."""
@@ -412,13 +235,10 @@ class OriginalNotHeld(ProviderNotDispatched):
 
 
 def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -> Tuple[Any, Dict[str, str]]:
-    """The keepalive client and default headers for ``target``'s SDK client.
-
-    Dedicated OpenRouter binds credentials and identity to its endpoint; OpenCode Go
-    cannot omit its conversation header; a send carrying an attached original goes to the
-    resolved address or nowhere. Only other routes keep the old unlabelled
-    SDK fallback if a redirect-free transport cannot be built. A route to the person's own model takes a client whose
-    sends can be cut (``net_transport.sdk_http_client``)."""
+    """The keepalive client and default headers for ``target``'s SDK client. Dedicated OpenRouter, OpenCode Go, a send
+    carrying an attached original and each profiled client (``net_transport.profiled_client``: QwenCloud, Kimi Code,
+    AI/ML API) refuse an SDK fallback; other routes may drop app identity to take the SDK's default. The person's own
+    model takes a client whose sends can be cut (``net_transport.sdk_http_client``)."""
     from ouroboros.net_transport import sdk_http_client
 
     single_send = single_physical_send_active()
@@ -439,9 +259,10 @@ def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -
             # Go requires the conversation headers, so the SDK's ordinary fallback
             # (which may follow redirects) cannot serve this route.
             raise RuntimeError("the OpenAI SDK cannot build a redirect-free client for OpenCode Go")
-        logging.getLogger(__name__).warning(
-            "openai SDK cannot build a client that refuses redirects; OpenRouter app attribution omitted")
-        headers = {key: value for key, value in headers.items() if key not in OPENROUTER_APP_HEADERS}
+        if OPENROUTER_APP_HEADERS.keys() & headers.keys():
+            logging.getLogger(__name__).warning(
+                "openai SDK cannot build a client that refuses redirects; OpenRouter app attribution omitted")
+            headers = {key: value for key, value in headers.items() if key not in OPENROUTER_APP_HEADERS}
     return http_client, headers
 
 
@@ -488,11 +309,12 @@ def _kind_target(provider: str, get: Any, connection: str, configured: Any) -> D
         # accepted for foreign turns — probed 2026-09-01).
         return {"api_key": get("api_key", ""), "base_url": DEEPSEEK_BASE_URL, "default_headers": {},
                 "requires_reasoning_echo": True, **_DIRECT_LANE}
-    if provider == "zai":
-        # Plan-selected official endpoint (PAYG default; the Coding Plan endpoint is
-        # intended for supported tools only).
+    if provider == "zai":  # the plan selects the endpoint (provider_models.ZAI_PLAN_ENDPOINTS)
         return {"api_key": get("api_key", ""), "base_url": resolve_zai_base_url(get("plan", "")),
                 "default_headers": {}, **_DIRECT_LANE}
+    if provider == "aimlapi":  # fixed: its key goes only to AIMLAPI_BASE_URL, which answers no redirect
+        return {"api_key": get("api_key", ""), "base_url": AIMLAPI_BASE_URL, "default_headers": {},
+                "follow_redirects": False, **_DIRECT_LANE}
     if provider == "cloudru":
         return {"api_key": get("api_key", ""),
                 "base_url": (get("base_url", "") or "").strip() or "https://foundation-models.api.cloud.ru/v1",
@@ -867,7 +689,7 @@ class _ProviderRoutingMixin:
             return resolved_model
         if provider == "claudexor":
             return f"claudexor::{resolved_model}"
-        known = provider in {"openai", "anthropic", "cloudru", "gigachat", "minimax", "deepseek", "zai"}
+        known = provider in {"openai", "anthropic", "cloudru", "gigachat", "minimax", "deepseek", "zai", "aimlapi"}
         return f"{provider if known else 'openai-compatible'}/{resolved_model}"
 
     def _resolve_remote_target(

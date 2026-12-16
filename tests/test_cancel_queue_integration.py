@@ -554,6 +554,25 @@ def test_drop_cancelled_pending_retains_custody_until_task_done_is_published(
         ("drop-event-gap", STATUS_CANCELLED),
     ]
 
+def _repeat_pending_stop(drive, task_id):
+    first = ci.active_intent(drive, task_id)
+    second = ci.request_cancel(drive, task_id, source="http_single", stop_action_id="press-2")
+    assert first["state"] == ci.INTENT_CLAIMED
+    assert (second["request_id"], second["generation"]) == (first["request_id"], first["generation"])
+    assert second["followup_stop"]["control_id"] != first["followup_stop"]["control_id"]
+    return first, second
+
+
+def _assert_pending_release_press(drive, task_id, presses, error):
+    original, latest = presses
+    rows = [json.loads(line) for line in (drive / "logs/supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
+    [released] = [row for row in rows if row.get("type") == "cancel_intent" and row.get("task_id") == task_id
+                  and row.get("event") == "claim_released" and row.get("error") == error]
+    assert (released["request_id"], released["control_id"]) == (
+        original["request_id"], original["followup_stop"]["control_id"])
+    assert ci.active_intent(drive, task_id)["followup_stop"] == latest["followup_stop"]
+
+
 @pytest.mark.parametrize("settle_failure", ["returns_none", "raises"])
 def test_drop_cancelled_pending_releases_a_failed_intent_claim(
     qenv, monkeypatch, settle_failure,
@@ -577,7 +596,11 @@ def test_drop_cancelled_pending_releases_a_failed_intent_claim(
         lambda reason="": True,
     )
 
+    task_id = "drop-settle-gap"
+    presses = []
+
     def failed_settle(*_args, **_kwargs):
+        presses.append(_repeat_pending_stop(qenv.drive, task_id))
         if settle_failure == "raises":
             raise OSError("intent projection temporarily unavailable")
         return None
@@ -592,10 +615,9 @@ def test_drop_cancelled_pending_releases_a_failed_intent_claim(
     monkeypatch.setattr(ci, "settle_intent", failed_settle)
     monkeypatch.setattr(ci, "release_claim", release_claim)
 
-    task_id = "drop-settle-gap"
     qenv.q.PENDING[:] = [{"id": task_id, "chat_id": 1, "depth": 0}]
     write_task_result(qenv.drive, task_id, "scheduled")
-    ci.request_cancel(qenv.drive, task_id, reason="parent stopped the plan")
+    ci.request_cancel(qenv.drive, task_id, source="http_single", stop_action_id="press-1")
 
     workers._drop_cancelled_pending()
 
@@ -605,6 +627,8 @@ def test_drop_cancelled_pending_releases_a_failed_intent_claim(
     assert intent["state"] == ci.INTENT_REQUESTED
     assert "claim_owner" not in intent
     assert intent["last_error"] == "pending-drop intent settlement failed"
+    [overlap] = presses
+    _assert_pending_release_press(qenv.drive, task_id, overlap, intent["last_error"])
     retry = qenv.q.PENDING[0]["_terminalization_retry"]
     assert retry["status"] == STATUS_CANCELLED
     assert retry["trigger"] == "pending_cancel_event"
@@ -637,7 +661,7 @@ def test_drop_cancelled_pending_does_not_assume_settled_when_settle_helper_missi
 
     qenv.q.PENDING[:] = [{"id": task_id, "chat_id": 1, "depth": 0}]
     write_task_result(qenv.drive, task_id, "scheduled")
-    ci.request_cancel(qenv.drive, task_id, reason="parent stopped the plan")
+    ci.request_cancel(qenv.drive, task_id, source="http_single", stop_action_id="press-1")
 
     real_settle = ci.settle_intent
     real_release = ci.release_claim
@@ -658,11 +682,21 @@ def test_drop_cancelled_pending_does_not_assume_settled_when_settle_helper_missi
     # without emitting a second terminal event.
     monkeypatch.setattr(ci, "settle_intent", real_settle)
     monkeypatch.setattr(ci, "release_claim", real_release)
+    real_terminalize = workers._settle_terminalization_task
+    presses = []
+
+    def terminalize_after_second_press(*args, **kwargs):
+        presses.append(_repeat_pending_stop(qenv.drive, task_id))
+        return real_terminalize(*args, **kwargs)
+
+    monkeypatch.setattr(workers, "_settle_terminalization_task", terminalize_after_second_press)
     assert workers._retry_terminalization_pending() == ([task_id], [])
     assert qenv.q.PENDING == []
     intent = ci.active_intent(qenv.drive, task_id)
     assert intent is not None and intent["state"] == ci.INTENT_REQUESTED
     assert emitted == [(task_id, STATUS_CANCELLED)]
+    [overlap] = presses
+    _assert_pending_release_press(qenv.drive, task_id, overlap, "terminalization retry completed")
 
 def test_drop_cancelled_pending_leaves_the_intent_open_when_the_write_fails(
     qenv, monkeypatch,

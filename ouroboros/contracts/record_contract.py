@@ -64,9 +64,10 @@ PLANES: Mapping[str, str] = {
     "drive_logs": (
         "The task's own log directory: the canonical file for Main turns and pooled roots; for every subagent "
         "and forked-memory task its child drive <data>/state/headless_tasks/<task_id>/data/logs/<log>.jsonl, "
-        "found through the task's store row (get_task_result / query_data) child_drive_root. A child drive is never rotated and is "
-        "deleted once its task is terminal and older than OUROBOROS_GC_RETENTION_DAYS, at once for a "
-        "cancelled subagent, or when the owner frees it from the storage page (the storage_free event names it)."
+        "found through the task's store row (get_task_result / query_data) child_drive_root. Child logs are not rotated. "
+        "A child drive stays until related work ends and custody clears. Automatic removal checks "
+        "OUROBOROS_GC_RETENTION_DAYS, except a cancelled subagent with no related work can be freed earlier. "
+        "An owner Free names the drive in the storage_free event."
     ),
     "both": "The task's log directory and the canonical file receive the same row (see REPLICA_RULE).",
 }

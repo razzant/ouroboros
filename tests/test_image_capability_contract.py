@@ -72,7 +72,7 @@ def cold(monkeypatch, tmp_path):
         "OPENROUTER_API_KEY": "k", "OPENAI_API_KEY": "k", "OPENAI_COMPATIBLE_API_KEY": "k",
         "OPENAI_COMPATIBLE_BASE_URL": "http://gateway.invalid/v1", "MINIMAX_API_KEY": "k",
         "DEEPSEEK_API_KEY": "k", "ZAI_API_KEY": "k", "CLOUDRU_FOUNDATION_MODELS_API_KEY": "k",
-        "ANTHROPIC_API_KEY": "k",
+        "ANTHROPIC_API_KEY": "k", "AIMLAPI_API_KEY": "k",
         "OUROBOROS_DATA_DIR": str(tmp_path / "data"),
         "OUROBOROS_IMAGE_INPUT_MODE": "auto",
         "OUROBOROS_MODEL": "acme/main-unknown",
@@ -310,6 +310,7 @@ UNKNOWN_ROUTES = (
     pytest.param("deepseek::acme-never-listed-1", id="deepseek"),
     pytest.param("zai::acme-never-listed-1", id="zai"),
     pytest.param("cloudru::acme/never-listed-1", id="cloudru"),
+    pytest.param("aimlapi::acme/never-listed-1", id="aimlapi"),
     pytest.param("anthropic::acme-never-listed-1", id="direct-anthropic"),
 )
 

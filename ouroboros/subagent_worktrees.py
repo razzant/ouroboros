@@ -73,9 +73,6 @@ _BASELINE_REF_PREFIX = "refs/ouroboros/delegated/"
 _RESULT_REF_PREFIX = "refs/ouroboros/delegated-result/"
 
 
-# --------------------------------------------------------------------------- #
-# Paths and records
-# --------------------------------------------------------------------------- #
 def _data_dir(data_dir: Optional[Any] = None) -> Path:
     return Path(data_dir or os.environ.get("OUROBOROS_DATA_DIR") or DATA_DIR)
 
@@ -281,9 +278,6 @@ def import_legacy_registry(data_dir: Optional[Any] = None) -> Optional[Dict[str,
         release_exclusive_file_lock(lock, fd)
 
 
-# --------------------------------------------------------------------------- #
-# Locking
-# --------------------------------------------------------------------------- #
 class WorktreeOpsLockBusy(TimeoutError):
     """One copy's record lock stayed held for the whole wait.
 
@@ -351,9 +345,6 @@ def _update_record(path: Any, change: Callable[[Dict[str, Any]], Optional[Dict[s
         return new
 
 
-# --------------------------------------------------------------------------- #
-# git helpers
-# --------------------------------------------------------------------------- #
 class GitFailed(subprocess.CalledProcessError):
     """A git command failed; its text carries the command and git's own stderr,
     so a refusal says what git said instead of "exit status 128"."""
@@ -438,12 +429,18 @@ def _mark_removal_failed(match: Dict[str, Any], data_dir: Optional[Any]) -> None
             _put_record(failed, data_dir)
 
 
-def _unpin_snapshot(repo: Path, row: Dict[str, Any]) -> None:
-    """Drop a snapshot's baseline and result pins (only refs this module owns)."""
-    for key in ("baseline_ref", "result_ref"):
-        ref = str(row.get(key) or "")
-        if ref.startswith((_BASELINE_REF_PREFIX, _RESULT_REF_PREFIX)):
-            _git_quiet(repo, "update-ref", "-d", ref)
+def _unpin_snapshot(repo: Path, row: Dict[str, Any], *, before_delete=None) -> bool:
+    refs: Dict[str, str] = {}
+    for key, prefix in (("baseline", _BASELINE_REF_PREFIX), ("result", _RESULT_REF_PREFIX)):
+        if ref := row.get(f"{key}_ref"):
+            if not row.get("snapshot_id") or ref != prefix + _safe_name(row["snapshot_id"]):
+                return False
+            refs[ref] = str(row.get(f"{key}_sha") or "")
+    common = row.get("git_dir")
+    try:
+        return worktree_removal.delete_snapshot_refs(Path(common) if common else repo, refs, git_dir=bool(common), before_delete=before_delete)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False  # a later pass still has both addresses; the Free owner's Stop unwinds separately
 
 
 def _discard_snapshot_checkout(row: Dict[str, Any], *, root: Path, data_dir: Optional[Any]) -> None:
@@ -457,16 +454,13 @@ def _discard_snapshot_checkout(row: Dict[str, Any], *, root: Path, data_dir: Opt
             work_domain.remove_tree(wt_path, local=_force_rmtree)
         repo = Path(str(row.get("git_dir") or row.get("target_root") or "."))
         _forget_checkout(repo, wt_path)
-        _unpin_snapshot(repo, row)
-        _drop_record(wt_path, data_dir)
+        if _unpin_snapshot(repo, row):
+            _drop_record(wt_path, data_dir)
     except Exception:
         log.warning("Failed to discard execution snapshot %s after a provisioning failure",
                     row.get("snapshot_id"), exc_info=True)
 
 
-# --------------------------------------------------------------------------- #
-# Public API
-# --------------------------------------------------------------------------- #
 @dataclass(frozen=True)
 class WorktreeHandle:
     task_id: str
@@ -1317,15 +1311,13 @@ def remove_execution_snapshot(
     holds: Optional[Callable[[Dict[str, Any]], bool]] = None,
     reasons: Optional[Dict[str, str]] = None,
 ) -> bool:
-    """Remove a disposed snapshot: its checkout (if still there), its baseline and result pins and its record. Call only
-    after explicit disposition or GC's ownership/custody proof. A surviving tree, or one outside the worktree root, keeps
-    its record and pins; unchanged failures wait until a new process. The record read under the lock decides, with ``holds``
-    (GC's proof) and the owner's keep, also after apply or reject. ``reasons`` receives the keep gate's refusal by the
-    copy's path, as in ``prune_orphans``.
-    """
+    """Retire a disposed snapshot under its record and Keep gates. A surviving tree or unproved pin release keeps
+    its record. Unchanged tree-removal failures wait until a new process; pin failures remain eligible to retry."""
+    from ouroboros.work_domain_commands import checkpoint
     entry = find_execution_snapshot(snapshot_id, data_dir)
     if entry is None or worktree_removal.unchanged(entry):
         return False
+    reasons = {} if reasons is None else reasons
     wt_path = Path(str(entry.get("path") or ""))
     root = _resolve_root(worktree_root, wt_path)
     with _record_lock(wt_path, data_dir, op="remove", task_id=str(entry.get("task_id") or "")):
@@ -1334,13 +1326,14 @@ def remove_execution_snapshot(
             return False
         with owner_keep.gate(_data_dir(data_dir), entry.get("task_id")) as why:
             if why:
-                if reasons is not None:
-                    reasons[str(wt_path)] = why
+                reasons[str(wt_path)] = why
                 return False
             if _deletable(wt_path, root) and work_domain.exists(wt_path):
+                checkpoint()
+                reasons[str(wt_path)] = "other"
                 work_domain.remove_tree(wt_path, local=_force_rmtree)
             if work_domain.exists(wt_path) if _deletable(wt_path, root) else work_domain.lexists(wt_path):
-                # It survived its removal, or lies outside this worktree root: record and pins stay.
+                checkpoint()  # Stop during removal: keep the survivor and its pins retryable.
                 _mark_removal_failed(entry, data_dir)
                 return False
             if not entry.get("standalone"):
@@ -1348,9 +1341,11 @@ def remove_execution_snapshot(
                 # deleted; a Git snapshot also owns an admin dir and pins in the TARGET repository.
                 target = Path(str(entry.get("git_dir") or entry.get("target_root") or "."))
                 _forget_checkout(target, wt_path)
-                _unpin_snapshot(target, entry)
+                if not _unpin_snapshot(target, entry):
+                    return False  # no failure stamp: these pins are still addressable on the next pass
             _drop_record(wt_path, data_dir)
     worktree_removal.retired(entry, _data_dir(data_dir))
+    reasons.pop(str(wt_path), None)  # A completed removal is no longer a possible partial effect.
     return True
 
 
@@ -1449,33 +1444,42 @@ def remove_worktree(
 
 def _retire_worktree(match: Dict[str, Any], root: Path, data_dir: Any, branch: str,
                      lock_wait_sec: Optional[float] = None, holds: Optional[Callable[[Dict[str, Any], str], Optional[str]]] = None,
-                     reasons: Optional[Dict[str, str]] = None) -> bool:
-    """Retire one copy under its own record lock, only while its record still equals ``match`` and
-    ``holds`` (the deciding owner's current proof, asked inside task custody) still answers the branch to
-    drop, not ``None``. An own-body candidate is marked retiring inside the gate, at the effect: a keep or a
-    busy gate leaves its record as it was."""
+                     reasons: Optional[Dict[str, str]] = None, verdict: Optional[Dict[str, Any]] = None) -> bool:
+    """Recheck the row and branch under the record and Keep gates."""
+    from ouroboros.work_domain_commands import checkpoint
     if worktree_removal.unchanged(match):
         return False
+    reasons = {} if reasons is None else reasons
     wt_path = Path(match.get("path") or "")
-    root = _resolve_root(root, wt_path) if work_domain.is_work(wt_path) else root  # a work copy: its staging root
+    if work_domain.is_work(wt_path):
+        root = _resolve_root(root, wt_path)
     with _record_lock(wt_path, data_dir, op="remove_worktree", task_id=str(match.get("task_id") or ""),
                       timeout_sec=lock_wait_sec):
         if _record_at(wt_path, data_dir, op="remove_worktree") != match:
-            if reasons is not None:
-                reasons[str(wt_path)] = "changed"
+            reasons[str(wt_path)] = "changed"
             return False  # another writer changed ownership since the decision
         with owner_keep.gate(_data_dir(data_dir), match.get("task_id")) as why:
             if why:
-                if reasons is not None:
-                    reasons[str(wt_path)] = why
+                reasons[str(wt_path)] = why
                 return False
             branch = holds(match, branch) if holds else branch
             if branch is None:
                 return False
-            if match.get("kind") == _KIND_BODY_CANDIDATE and not match.get("retiring"):
-                _put_record({**match, "retiring": True}, data_dir)  # no resume takes it now, even if its removal fails
-            if _deletable(wt_path, root) and work_domain.exists(wt_path):
+            remove = _deletable(wt_path, root) and work_domain.exists(wt_path)
+            checkpoint()  # holds and the path proof may finish after Stop
+            marking = remove and match.get("kind") == _KIND_BODY_CANDIDATE and not match.get("retiring")
+            if marking:
+                _put_record({**match, "retiring": True, "retirement": (verdict or {}).get("retirement")}, data_dir, fsync=True)
+            try:
+                checkpoint()
+            except BaseException:
+                if marking:  # only this checkpoint precedes all deletion; a partial tree is not resumable
+                    _put_record(match, data_dir, fsync=True)
+                raise
+            if remove:
+                reasons[str(wt_path)] = "other"
                 work_domain.remove_tree(wt_path, local=_force_rmtree)
+                checkpoint()  # Stop inside the attempt, before touching the sibling or returning a refusal.
             from ouroboros import body_candidate
             body_candidate.discard_scratch(match)  # an own-body copy's sibling process environment, unless retained
             if not _remove_paths(Path(match.get("git_dir") or match.get("repo_dir") or "."), wt_path,
@@ -1484,6 +1488,7 @@ def _retire_worktree(match: Dict[str, Any], root: Path, data_dir: Any, branch: s
                 return False
             _drop_record(wt_path, data_dir)
     worktree_removal.retired(match, _data_dir(data_dir))
+    reasons.pop(str(wt_path), None)
     return True
 
 
@@ -1504,10 +1509,8 @@ def prune_orphans(
     its unique work is proven saved (``workspace_residual``). Without a probe or with an unknown answer, age alone deletes
     nothing. ``only`` restricts the pass to those task ids (the free action's previewed rows), leaving every other copy
     untouched. ``only_rows`` (path -> the record previewed) names exact objects: one whose record changed stays.
-    Each decision is rechecked under that copy's record lock; a checkout that survives removal keeps its first failure
-    stamp and pin; a new process or directory identity retries it. ``reasons``, when given, receives by copy path the typed
-    answer a kept copy got from this pass (a body verdict's reason, a busy or unreadable record, the keep gate's refusal);
-    a proof that no longer holds names none: the caller reads that fresh.
+    Recheck under the record lock. Retry a surviving checkout (first failure stamp and pin kept) only in a new process
+    or at a new directory identity. ``reasons`` maps paths to named refusals; the caller rechecks any unnamed hold.
     """
     reasons = {} if reasons is None else reasons
     retention = retention_days if retention_days is not None else get_gc_retention_days()
@@ -1543,7 +1546,7 @@ def prune_orphans(
     def body_branch(verdict: Dict[str, Any], match: Dict[str, Any], branch: str) -> Optional[str]:
         if body_candidate.verdict_holds(match, verdict, data_dir=data_dir):
             return "" if verdict.get("keep_branch") else branch
-        reasons[str(match.get("path") or "")] = "changed"
+        reasons[str(match.get("path") or "")] = verdict.get("refusal", "changed")
         return None
 
     removed = 0
@@ -1561,8 +1564,7 @@ def prune_orphans(
                         reasons[path] = verdicts[path]["reason"]
                         continue
                 else:
-                    path_exists = bool(entry.get("path")) and work_domain.exists(Path(entry["path"]))
-                    if path_exists and float(entry.get("created_at") or 0) >= cutoff:
+                    if float(entry.get("created_at") or 0) >= cutoff and work_domain.exists(Path(path)):
                         continue  # the retention term's wait: no hold
                     if not _task_proven_over(str(entry.get("task_id") or ""), data_dir, live):
                         reasons[path] = "not_proven_over"
@@ -1579,8 +1581,9 @@ def prune_orphans(
             if answer is not False:
                 reasons[path] = "liveness_unknown" if answer is None else str(getattr(answer, "cause", "task_live"))
                 continue
-        removed += bool(_retire_worktree(entry, root, data_dir, branch, holds=partial(body_branch, verdicts[path]) if entry.get(
-            "kind") == _KIND_BODY_CANDIDATE else partial(plain_copy_branch, root=root, data_dir=data_dir, live=lambda _: False), reasons=reasons))
+        removed += bool(_retire_worktree(entry, root, data_dir, branch, reasons=reasons, verdict=verdicts.get(path),
+                                       holds=partial(body_branch, verdicts[path]) if path in verdicts else partial(
+                                           plain_copy_branch, root=root, data_dir=data_dir, live=lambda _: False)))
     return {"removed": removed, "kept": len(_records(data_dir, op="prune_orphans"))}
 
 

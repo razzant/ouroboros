@@ -825,3 +825,91 @@ def test_a_title_update_at_the_manual_resume_barrier_is_not_assignment(tmp_path,
         assert task in workers.PENDING and _TID not in workers.RUNNING
     finally:
         queue_publication.stop_queue_writer()
+
+
+@pytest.mark.parametrize("while_reporting", ["queued", "assignment", "revocation", "journal"])
+def test_durable_manual_resume_reporting_does_not_keep_the_queue(tmp_path, monkeypatch, while_reporting):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
+    from supervisor import exact_resume_publication, worker_assignment
+
+    q, _, _ = _install_queue(tmp_path, monkeypatch)
+    task, _ = _parked(tmp_path, monkeypatch, task_id=_TID, extra={"drive_root": str(tmp_path)})
+    neighbour, _ = _parked(tmp_path, monkeypatch, task_id="neighbour")
+    write_task_result(tmp_path, _TID, STATUS_SCHEDULED, resource_limit=task["_budget_pause"])
+    entered, release = threading.Event(), threading.Event()
+    project, append = exact_resume_publication.project_resume, q.append_jsonl
+    q_held = []
+
+    def block():
+        q_held.append(q._queue_lock._is_owned())
+        entered.set()
+        assert release.wait(20), "the test must release the report"
+
+    def project_late(root, row, *args):
+        if row is task and while_reporting != "journal":
+            block()
+        return project(root, row, *args)
+
+    def append_late(path, event, *args, **kwargs):
+        if (event.get("type") == "budget_task_explicitly_resumed" and event.get("task_id") == _TID
+                and while_reporting == "journal"):
+            block()
+        return append(path, event, *args, **kwargs)
+
+    def press(task_id):
+        with owner_door("api_task_resume"):
+            return q.resume_budget_paused_task(task_id)
+
+    monkeypatch.setattr(exact_resume_publication, "project_resume", project_late)
+    monkeypatch.setattr(q, "append_jsonl", append_late)
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        pending = caller.submit(press, _TID)
+        try:
+            assert entered.wait(10), "the first Resume must reach reporting"
+            # The old implementation reaches the same reporting code but still holds Q here.
+            assert q_held == [False]
+            live_grant = task["_budget_pause_resume"]["grant_id"]
+            saved = {row["id"]: row["task"] for row in load_queue_document(tmp_path, fresh=True)["pending"]}
+            assert saved[_TID]["_budget_pause_resume"]["grant_id"] == live_grant and not pending.done()
+            other = press(neighbour["id"])
+            assert other["ok"] and other["grant_id"] != live_grant and not pending.done()
+            assert not press(_TID)["ok"]  # a second press cannot mint while the first reply still waits
+            if while_reporting == "assignment":
+                worker_assignment._mirror_assigned_running_status(task)  # real write before put/consumption
+                assert load_task_result(tmp_path, _TID, strict=True)["status"] == "running"
+            elif while_reporting == "revocation":
+                with q._queue_lock:
+                    assert budget_resume.revoke_exact_budget_resume(task, "budget_exhausted_before_dispatch")
+        finally:
+            release.set()
+        answer = pending.result(timeout=10)
+    assert answer["ok"] and answer["grant_id"] == live_grant
+    result = load_task_result(tmp_path, _TID, strict=True)
+    if while_reporting == "assignment":
+        assert result["status"] == "running"  # without the owner check the late write rolls it back to scheduled
+    elif while_reporting == "revocation":
+        assert result["budget_pause"]["state"] == budget_pause.STATE_PAUSED
+        assert result["budget_pause"]["grant"]["revoked_at"]
+        assert (result.get("resource_limit") or {}).get("grant_id") != live_grant
+    else:
+        assert result["resource_limit"]["grant_id"] == live_grant
+
+
+def test_an_overtaken_queue_capture_cannot_attest_its_resume_grant(tmp_path, monkeypatch):
+    """A private pre-encoded Resume capture would need proof stronger than the barrier's bool."""
+    q, _, _ = _install_queue(tmp_path, monkeypatch)
+    task, row = _parked(tmp_path, monkeypatch, task_id=_TID)
+    proposed = {"pause_id": row["pause_id"], "grant_id": "proposed", "authority": "explicit_resume"}
+    with q._queue_lock:
+        task["_budget_pause_resume"] = proposed
+        capture = queue_publication._capture("proposed_resume")
+        del task["_budget_pause_resume"]  # the live queue (including its pause) never committed this proposal
+    # A neighbour's barrier can capture the live rows and get to the writer first.
+    neighbour, _ = _parked(tmp_path, monkeypatch, task_id="neighbour")
+    assert q.publish_queue_snapshot(reason="neighbour_published") is True
+    assert queue_publication._publish(capture) is True  # accepted as superseded, never written
+    saved = {item["id"]: item["task"] for item in load_queue_document(tmp_path, fresh=True)["pending"]}
+    assert neighbour["id"] in saved and saved[_TID]["_budget_pause_resume"] is None
+    assert saved[_TID]["_budget_pause"]["checkpoint"]["pause_id"] == proposed["pause_id"]

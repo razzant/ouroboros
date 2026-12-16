@@ -66,7 +66,7 @@ test('accountRows never synthesizes a native pseudo-row, whatever the payload sa
             ...(flag === undefined ? {} : { unified_accounts: flag }) };
         const rows = store.accountRows(payload);
         assert.deepEqual(rows.map((row) => [row.harness, row.profile_id, row.kind]), [['claude', 'work-research', 'profile']]);
-        assert.equal(store.accountLoginConfirmed(payload, 'claude', ''), false, 'no empty-id row can confirm a login');
+        assert.equal(store.accountLoginOutcome(payload, 'claude', ''), '', 'no empty-id row can confirm a login');
     }
 });
 

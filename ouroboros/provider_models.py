@@ -37,6 +37,26 @@ def resolve_minimax_base_url(region: str = "") -> str:
 # the fingerprint is already unique per provider+model).
 DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
 
+# AI/ML API serves one OpenAI-compatible endpoint (chat/completions, models) with a
+# Bearer key. Fixed on purpose, like DeepSeek: the key only ever goes to this host;
+# a proxy or mirror belongs to the generic openai-compatible slot.
+AIMLAPI_BASE_URL = "https://api.aimlapi.com/v1"
+
+
+def aimlapi_reply_meta(body: Any, provider: str, *path: str) -> Any:
+    """A field of AI/ML API's own ``meta`` on one reply, error body or stream frame, read on that route only: no
+    other route's nested claim names an upstream or an amount. Sources, read 2026-12-10, conditional on this route:
+    the vendor's docs (docs.aimlapi.com/capabilities/request-tracing-and-cost.md: a stream's final SSE frame carries
+    ``meta.usage``) and its OpenAPI schema for openai/chat-completions (``meta.usage.usd_spent``: the amount in USD);
+    the PR #5240 contributor (2026-12-09) reports ``meta.provider`` on automatic and forced routes. That label is
+    the gateway's own report of its upstream, not proof of the serving company or of its data handling; our tests'
+    frames are synthetic, not a recorded reply."""
+    value = body.get("meta") if provider == "aimlapi" and isinstance(body, dict) else None
+    for key in path:
+        value = value.get(key) if isinstance(value, dict) else None
+    return value
+
+
 # Z.ai (Zhipu / GLM) serves one OpenAI-compatible API surface on two plans that
 # share the same key: pay-as-you-go and the subscription Coding Plan. The plan
 # selects the endpoint (analogous to MiniMax regions); the PAYG endpoint is the
@@ -181,6 +201,7 @@ PROVIDER_KINDS: dict[str, KindSpec] = {
     "deepseek": KindSpec("DeepSeek", (("api_key", "DEEPSEEK_API_KEY", True),)),
     "zai": KindSpec("Z.ai (GLM)", (("api_key", "ZAI_API_KEY", True), ("plan", "ZAI_PLAN", False))),
     "minimax": KindSpec("MiniMax", (("api_key", "MINIMAX_API_KEY", True), ("region", "MINIMAX_REGION", False))),
+    "aimlapi": KindSpec("AI/ML API", (("api_key", "AIMLAPI_API_KEY", True),)),
     "cloudru": KindSpec("Cloud.ru Foundation Models", (
         ("api_key", "CLOUDRU_FOUNDATION_MODELS_API_KEY", True),
         ("base_url", "CLOUDRU_FOUNDATION_MODELS_BASE_URL", False))),
@@ -517,18 +538,17 @@ def declared_model_settings(
     *,
     include_claude_sdk_defaults: bool = True,
 ) -> dict[str, str]:
-    """Return the model slots a settings mapping DECLARES, with runtime defaults filled in.
+    """Declare configured slots, including shipped defaults for absent choices.
 
-    An absent or empty slot is not "unused": the server falls back to
-    ``config.SETTINGS_DEFAULTS`` for it, so the default's provider is genuinely reachable and
-    must be declared.  ``include_claude_sdk_defaults`` is a RETIRED no-op kept for caller
-    compatibility: the Claude-SDK transport and its dedicated model slots are gone, so both
-    values declare the same set."""
+    Blank Main uses its default; blank optional roles follow another slot or disable a chain.
+    ``include_claude_sdk_defaults`` is a retired no-op: those dedicated slots are gone."""
+    settings = settings or {}
     declared: dict[str, str] = {}
     for key in MODEL_SETTING_KEYS:
-        value = str((settings or {}).get(key) or "").strip()
-        if not value:
-            value = str(SETTINGS_DEFAULTS.get(key) or "").strip()
+        default = SETTINGS_DEFAULTS.get(key, "")
+        value = str(settings.get(key, default) or "").strip()
+        if not value and key == "OUROBOROS_MODEL":
+            value = str(default).strip()
         if value:
             declared[key] = value
     return declared
@@ -598,23 +618,26 @@ def provider_credential_plan(
     """Derive WHICH provider credentials a settings mapping's declared models actually need.
 
     Returns ``{declared_model_slots, providers, planned_keys, fail_open}``.  ``fail_open`` is
-    the disclosed escape hatch: when nothing resolves (a settings mapping with no model slot
-    at all) the plan is the FULL credential universe, because a benchmark that dies on a
-    missing key at hour six is worse than one that carries a spare.  The optional
+    the disclosed legacy escape hatch: when nothing resolves the plan carries the full credential
+    universe, except when an authored blank displaces a network default. The optional
     ``include_claude_sdk_defaults`` switch is RETIRED (no-op): the Claude-SDK transport and
     its dedicated model slots are gone, so both values produce the same plan. The web search
     Model is planned as the routes its configured search sends (``_search_route_models``),
     never by reading its value as a chat route."""
     from ouroboros.model_slots import MODEL_ROLE_SETTINGS
 
+    settings = settings or {}
     declared = declared_model_settings(settings)
     search_key = MODEL_ROLE_SETTINGS["websearch"]
     chat = {key: value for key, value in declared.items() if key != search_key}
-    providers = providers_for_declared_models({**chat, search_key: ",".join(_search_route_models(settings or {}))})
+    providers = providers_for_declared_models({**chat, search_key: ",".join(_search_route_models(settings))})
     planned = credential_keys_for_providers(providers)
     if any(parse_model_route(model).connection for models in providers.values() for model in models):
         planned += (CONNECTIONS_KEY,)  # a named connection travels as its row, not as flat keys
-    fail_open = not planned
+    # Respecting an authored blank must never increase the grant over filling that blank with the default.
+    fail_open = not planned and not any(
+        key in settings and key not in declared and SETTINGS_DEFAULTS.get(key) for key in MODEL_SETTING_KEYS
+    )
     if fail_open:
         planned = tuple(sorted(ALL_PROVIDER_CREDENTIAL_KEYS))
     return {
@@ -714,6 +737,19 @@ DEEPSEEK_DIRECT_DEFAULTS = {
     # for explicit owner selection only.
 }
 
+AIMLAPI_DIRECT_DEFAULTS = {
+    # Ids from the live catalog (GET https://api.aimlapi.com/v1/models?include=all, read 2026-12-07), rows of
+    # type openai/chat-completions. Both list tools, streaming and image input; the light model is the cheap one.
+    "main": "aimlapi::anthropic/claude-sonnet-5.5",
+    "heavy": "",
+    "light": "aimlapi::google/gemini-3.8-flash",
+    "fallback": "aimlapi::google/gemini-3.8-flash",
+    # No vision default: an empty Vision follows Main as usual (an image goes to Main), and only a model the owner
+    # chooses there receives a video, audio or PDF original (tools/vision.py); a saved choice, empty too, stays.
+    # No deep_self_review default: no window measurement of this route exists yet, so the slot follows the
+    # MiniMax/Z.ai clear-instead-of-fill path; owners can opt in manually.
+}
+
 ANTHROPIC_DIRECT_DEFAULTS = {
     "main": "anthropic::claude-opus-5-5",
     "heavy": "",
@@ -733,6 +769,7 @@ DIRECT_PROVIDER_DEFAULTS = {
     "minimax": MINIMAX_DIRECT_DEFAULTS,
     "deepseek": DEEPSEEK_DIRECT_DEFAULTS,
     "zai": ZAI_DIRECT_DEFAULTS,
+    "aimlapi": AIMLAPI_DIRECT_DEFAULTS,
 }
 
 # Review panels are declared as provider ROLE sequences, one seat per role, then
@@ -749,6 +786,7 @@ DIRECT_PROVIDER_REVIEW_ROLES = {
     "minimax": ("main", "light", "light"),
     "deepseek": ("main",),
     "zai": ("main",),
+    "aimlapi": ("main",),
 }
 
 # Direct-provider id spellings (with ``migrate_model_value``), shipped: a catalog confirms a current id, never a
@@ -957,10 +995,13 @@ def choice_error(kind: str, field: str, value: Any) -> str:
     return f"must be {choices[1]}" if choices and text and text not in choices[0] else ""
 
 
-def normalize_builtin_choices(settings: dict) -> str:
-    """Lower-case the built-in connections' closed choices in place; the first invalid one's message, else ''."""
+def normalize_builtin_choices(settings: dict, keys=None) -> str:
+    """Lower-case the built-in connections' closed choices in place, of ``keys`` only where given (what a save chose:
+    another value it carries stays as its author wrote it); the first invalid one's message, else ''."""
     for kind, field in _KIND_CHOICES:
         key = PROVIDER_KINDS[kind].flat_key(field)
+        if keys is not None and key not in keys:
+            continue
         if error := choice_error(kind, field, settings.get(key)):
             return f"{key} {error}."
         settings[key] = str(settings.get(key) or "").strip().lower()

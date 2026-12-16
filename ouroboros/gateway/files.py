@@ -149,19 +149,9 @@ def _is_owner_only_settings_file(target: pathlib.Path) -> bool:
     """Settings and the named deployment policy, including symlink and hardlink aliases, are control files."""
     from ouroboros import config as _cfg
     from ouroboros.deployment_policy import POLICY_ENV
+    from ouroboros.settings_launch_inputs import settings_control_path
 
-    for raw in (_cfg.SETTINGS_PATH, os.environ.get(POLICY_ENV, "").strip()):
-        if not raw:
-            continue
-        path = pathlib.Path(raw).expanduser()
-        try:
-            if target.exists() and path.exists() and target.samefile(path):
-                return True
-            if target.parent.resolve() == path.parent.resolve() and target.name.lower() == path.name.lower():
-                return True
-        except OSError:
-            continue
-    return False
+    return settings_control_path(target, _cfg.SETTINGS_PATH, policy_path=os.environ.get(POLICY_ENV, "").strip()) is not None
 
 
 def _is_owner_only_file(target: pathlib.Path) -> bool:

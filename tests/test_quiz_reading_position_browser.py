@@ -1519,14 +1519,20 @@ READ_PAST = """quiz => new Promise(done => {
     const band = (""" + BAND + """)(feed), steps = [];
     const row = [...feed.querySelectorAll('.chat-bubble')].find(b => !b.contains(card) && b.getBoundingClientRect().top >= band.top);
     let gone = 0;
+    // An animation frame can see the new box height before the feed restores the passage.
+    // Sample each frame after its resize handlers, including the first frame at zero height.
+    const sample = () => {
+        const seen = new ResizeObserver(() => { seen.disconnect(); look(); });
+        seen.observe(feed);
+    };
     const look = () => {
         const slot = card.querySelector('.chat-settle-slot');
         steps.push({top: row.getBoundingClientRect().top, height: slot ? slot.getBoundingClientRect().height : null,
             running: !!slot?.getAnimations().some(a => a.playState === 'running')});
         gone += slot ? 0 : 1;
-        if (gone < 8 && steps.length < 360) requestAnimationFrame(look); else done(steps);
+        if (gone < 8 && steps.length < 360) requestAnimationFrame(sample); else done(steps);
     };
-    look();
+    sample();
 })"""
 
 

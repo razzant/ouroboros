@@ -17,8 +17,8 @@ import { openConfirmDialog } from './confirm_dialog.js';
 import { haptic } from './haptics.js';
 import { formatUsd } from './storage_format.js';
 import { showToast } from './toast.js';
-import { fmt, tr, tx } from './i18n.js';
-import { bindScrollFade, restoreFocusWithoutReveal } from './scroll_fade.js';
+import { fmt, tr, translateNow, tx } from './i18n.js';
+import { bindScrollFade, restoreFocusWithoutReveal, revealPastFade } from './scroll_fade.js';
 import { popupScrollBody } from './ui_interactions.js';
 
 export const ACTION_FINALIZE = 'finalize';
@@ -161,8 +161,9 @@ const UNBOUND_STOP_BODY = 'Stop is requested at once. It cannot reach a subagent
     + 'if that subagent is found running later and still needs stopping, use Stop on its work in Activity.';
 
 function stopConfirm(action, anchor) {
-    return action === ACTION_STOP_NOW && anchor?.dataset?.unboundStart === '1'
-        ? { ...STOP_CONFIRMS[action], body: UNBOUND_STOP_BODY } : STOP_CONFIRMS[action];
+    const copy = STOP_CONFIRMS[action];
+    const unbound = action === ACTION_STOP_NOW && anchor.dataset.unboundStart === '1';
+    return { ...copy, body: unbound ? UNBOUND_STOP_BODY : copy.body, returnFocus: anchor };
 }
 
 /**
@@ -659,15 +660,12 @@ export async function requestStopAll(targets, action, { stopOne = requestStop, t
 let openMenu = null;
 let openTrigger = null;
 let stopMenuWatcher = null;
+let refitMenu = null;
 let focusReturnTimer = null;
 let disposeMenuFade = null;
 
 const MENU_MARGIN = 8;
 const MENU_GAP = 4;
-
-function clamp(value, minimum, maximum) {
-    return Math.min(Math.max(value, minimum), Math.max(minimum, maximum));
-}
 
 function positionTaskControlMenu(anchor, menu, body) {
     if (!anchor?.isConnected || !menu?.isConnected) {
@@ -695,11 +693,8 @@ function positionTaskControlMenu(anchor, menu, body) {
     const top = openUpwards
         ? Math.max(MENU_MARGIN, anchorRect.top - MENU_GAP - effectiveHeight)
         : anchorRect.bottom + MENU_GAP;
-    const left = clamp(
-        anchorRect.right - menuRect.width,
-        MENU_MARGIN,
-        window.innerWidth - menuRect.width - MENU_MARGIN,
-    );
+    const left = Math.max(MENU_MARGIN, Math.min(anchorRect.right - menuRect.width,
+        window.innerWidth - menuRect.width - MENU_MARGIN));
 
     menu.style.setProperty('--tcm-top', `${Math.round(top)}px`);
     menu.style.setProperty('--tcm-left', `${Math.round(left)}px`);
@@ -707,9 +702,78 @@ function positionTaskControlMenu(anchor, menu, body) {
     return true;
 }
 
-function watchTaskControlMenu(anchor, menu) {
+function watchTaskControlMenu(anchor, menu, body) {
     const isCurrentMenu = () => openMenu === menu && openTrigger === anchor;
-    const openedAt = anchor.getBoundingClientRect();
+    let openedAt = anchor.getBoundingClientRect();
+    let moveFrame = 0;
+    const unmoved = () => {
+        const now = anchor.isConnected && anchor.getBoundingClientRect();
+        return Boolean(now) && ['top', 'right', 'bottom', 'left'].every(edge => Math.abs(now[edge] - openedAt[edge]) < 0.5);
+    };
+    // Its owner's repaint can move the trigger without a scroll or a resize (a row above re-worded, its own words
+    // re-wrapped): the menu follows it there, the new place the one a later scroll is measured from. A trigger the
+    // repaint hid closes it here; one it dropped is no longer inside its view, so its observer closes it a frame later,
+    // as everywhere. While a scroll's frame is still to measure the trigger, that frame decides: the repaint never moves
+    // its base and so never absorbs a scroll that moved the trigger.
+    // A primary press anywhere on the menu holds it where it was pressed until that press ends (released, cancelled,
+    // lost with the window) and through its click: the browser's click then lands where the press was, on the item
+    // pressed or, after a drag out, on none, and the menu moves after it (DESIGN principle 6). Any other pointer or
+    // button leaves the menu's layout free. A focused item the reader could see stays clear of the fade when the menu
+    // gets shorter; one they scrolled out of sight stays where they left it.
+    let pressId = null, heldPlace = false, releaseTimer = 0, press = null;
+    const place = () => {
+        const focused = body.contains(document.activeElement) ? document.activeElement : null;
+        const box = focused && body.getBoundingClientRect(), at = focused?.getBoundingClientRect();
+        const seen = Boolean(focused) && at.top >= box.top && at.bottom <= box.bottom;
+        const before = body.clientHeight;
+        const pressedAt = press && [menu.offsetLeft, menu.offsetTop, body.scrollTop];
+        if (!positionTaskControlMenu(anchor, menu, body)) return;
+        if (seen && body.clientHeight < before) revealPastFade(body, focused);
+        if (pressedAt && [menu.offsetLeft, menu.offsetTop, body.scrollTop].some((value, i) => value !== pressedAt[i])) press.moved = true;
+    };
+    refitMenu = () => {
+        if (!isCurrentMenu() || moveFrame || unmoved()) return;
+        openedAt = anchor.getBoundingClientRect();
+        if (pressId !== null || releaseTimer) heldPlace = true; else place();
+    };
+    const onPress = (event) => {
+        // Its padding and a disabled item too: a finger's tap is clicked on whatever lies under it once recognised.
+        if (!event.isPrimary || event.button !== 0) return;
+        window.clearTimeout(releaseTimer);  // a newer press holds the place an earlier release would have moved
+        releaseTimer = 0;
+        pressId = event.pointerId;
+        press = { item: event.target.closest('.task-control-item'), moved: false };
+    };
+    const settle = (delay = 0) => {
+        pressId = null;
+        window.clearTimeout(releaseTimer);
+        releaseTimer = window.setTimeout(() => {
+            releaseTimer = 0;
+            if (!heldPlace) return;
+            heldPlace = false;
+            if (isCurrentMenu()) place();
+        }, delay);
+    };
+    // A mouse clicks in the release task. A tap can hit-test in a later task; keep the menu still for that click.
+    // A long press or a disabled item may send no click at all. The fallback only repositions, never activates.
+    const onRelease = (event) => {
+        if (pressId === null || event.pointerId !== pressId) return;
+        settle(event.type === 'pointercancel' || event.pointerType === 'mouse' ? 0 : 600);
+    };
+    const onEnd = (event) => {
+        if (event.type === 'click') {
+            if (!menu.contains(event.target)) return;
+            // After a move a late click must not run a neighbour; without a move, native tap adjustment still applies.
+            if (press?.moved && event.detail && event.target.closest('.task-control-item') !== press.item) event.stopPropagation();
+        }
+        if (pressId !== null || releaseTimer) settle();
+        press = null;
+    };
+    menu.addEventListener('pointerdown', onPress);
+    document.addEventListener('pointerup', onRelease, true);
+    document.addEventListener('pointercancel', onRelease, true);
+    document.addEventListener('click', onEnd, true);  // don't make the portal's padding itself a tap target
+    window.addEventListener('blur', onEnd);
     const closeForViewportChange = (event) => {
         // A height-clamped portal is its own scrollport. Scrolling it does not
         // move the trigger, so keep it open; ancestor/page scroll may move it.
@@ -724,15 +788,13 @@ function watchTaskControlMenu(anchor, menu) {
         if (event.type === 'scroll' && event.target?.nodeType === 1) {
             moveFrame ||= requestAnimationFrame(() => {
                 moveFrame = 0;
-                const now = anchor.isConnected && anchor.getBoundingClientRect();
-                if (now && ['top', 'right', 'bottom', 'left'].every(edge => Math.abs(now[edge] - openedAt[edge]) < 0.5)) return;
+                if (unmoved()) return;
                 if (isCurrentMenu()) closeTaskControlMenu();
             });
             return;
         }
         if (isCurrentMenu()) closeTaskControlMenu();
     };
-    let moveFrame = 0;
     document.addEventListener('scroll', closeForViewportChange, true);
     window.addEventListener('resize', closeForViewportChange);
 
@@ -746,12 +808,31 @@ function watchTaskControlMenu(anchor, menu) {
     observer.observe(anchor);
 
     return () => {
+        refitMenu = null;
+        if (releaseTimer) window.clearTimeout(releaseTimer);
+        menu.removeEventListener('pointerdown', onPress);
+        document.removeEventListener('pointerup', onRelease, true);
+        document.removeEventListener('pointercancel', onRelease, true);
+        document.removeEventListener('click', onEnd, true);
+        window.removeEventListener('blur', onEnd);
         if (moveFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(moveFrame);
         observer.takeRecords();
         observer.disconnect();
         document.removeEventListener('scroll', closeForViewportChange, true);
         window.removeEventListener('resize', closeForViewportChange);
     };
+}
+
+/** After a repaint inside `within` settles (its rows and the status lines above them): an open menu whose trigger
+ *  the repaint moved is placed beside it again, once any press on the menu is released. The trigger is measured in
+ *  the words the overlay shows there (`translateNow`), never in the English the repaint wrote, which the overlay
+ *  rewrites, and re-wraps, a frame later. Nothing is translated or measured unless the open trigger is inside
+ *  `within`, the menu moves only if its trigger did, and a trigger the repaint dropped (no longer inside) is left to
+ *  its observer, so one view's repaint never touches another view's menu. */
+export function refitTaskControlMenu(within) {
+    if (!openTrigger || !within?.contains?.(openTrigger)) return;
+    translateNow(within);
+    refitMenu?.();
 }
 
 function clearPendingFocusReturn() {
@@ -874,7 +955,7 @@ export function openTaskControlMenu(anchor, {
     document.body.appendChild(menu);
     openMenu = menu;
     openTrigger = anchor;
-    stopMenuWatcher = watchTaskControlMenu(anchor, menu);
+    stopMenuWatcher = watchTaskControlMenu(anchor, menu, body);
     if (!positionTaskControlMenu(anchor, menu, body)) return null;
     // A height-clamped menu scrolls its own items; the cue follows them (the portal is its own scrollport).
     disposeMenuFade = bindScrollFade(body);

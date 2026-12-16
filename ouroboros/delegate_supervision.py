@@ -747,13 +747,13 @@ def unseen_wake_view(payload: dict[str, Any], seen: Any, ctx: Any = None, transc
     """The delivered wake without text mail this attempt's transcript already holds.
 
     Only the view narrows; the pending wake keeps every mailbox id for its ACK. Given the transcript, mail a
-    still-present view showed only cut stays in it (``delegate_recovery.seen_without_cut_mail``).
+    still-present view showed only cut stays in it (``delegate_cut_mail.seen_without_cut_mail``).
     """
     events = payload.get("wake_events")
     if not seen or not isinstance(events, list):
         return payload
     if ctx is not None:
-        from ouroboros.delegate_recovery import seen_without_cut_mail
+        from ouroboros.delegate_cut_mail import seen_without_cut_mail
 
         seen = seen_without_cut_mail(ctx, seen, canonical or payload, transcript)
     kept = [event for event in events if not any(item in seen for item in _text_mailbox_ids([event]))]

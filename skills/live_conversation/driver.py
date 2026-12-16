@@ -21,7 +21,7 @@ from .call_setup import (NEXT_CONNECTION, RECONNECTING, hold_instead, languages_
                          session_options)
 from .input_source import InputSources
 from ouroboros.contracts.realtime import RealtimeSetupError
-from ouroboros.realtime_session import joined
+from ouroboros.realtime_session import joined, transport_loss
 
 
 # A transport bound, not a judgment: a session that keeps dropping before an answer completes or is interrupted is
@@ -41,13 +41,10 @@ CANDIDATE_CODES = ('prepared_stale', 'provider_closed', 'provider_error', 'rate_
                    'item_order', 'setup_mutated', 'setup_response', 'wire', 'tool_identity', 'audio_format')
 TOLD_REFUSALS = {'authentication': 'its engine refused the key for another connection',
                  'rate_limit': 'its engine limited opening another connection',
-                 'engine_unavailable': 'its engine was unavailable'}
+                 'engine_unavailable': 'its engine was unavailable',
+                 'accounting_wait_expired': 'its host could not check spending in time'}
 
 
-def candidate_failed(exc):
-    if isinstance(exc, RealtimeSetupError):
-        return exc.code in CANDIDATE_CODES
-    return isinstance(exc, (OSError, ConnectionClosed, asyncio.TimeoutError))
 # How long a recognition-language change waits for its engine's acknowledgement before the list goes the renewal way
 # (a transport bound on one echo, not a judgment).
 LANGUAGE_ECHO_S = 10
@@ -126,7 +123,7 @@ class _Call:
         self.unproven_resumes = 0  # provider drops since the last completed/interrupted answer
         self.offer_wait_event = None
         self.session_ended = asyncio.Event()  # set when the current connection is gone
-        self.preparing = None
+        self.preparing = self.open_attempt = None
         self.preparing_options = None
         self.language_policy = None
         self.failed_preparation_revision = None
@@ -184,13 +181,12 @@ class _Call:
         finally:
             self.attention.revisit_at = None
             self.pending_offers[:] = [row for row in self.pending_offers if not row.get("_requested_look")]
-            await self.close_preparation()
             self.timing("offer_idle")  # teardown is no longer waiting for a turn
             # A resume never cancels tools. Actual call teardown owns and joins
             # them; the host also joins any already-dispatched side effects.
             for task in workers:
                 task.cancel()
-            await joined(asyncio.gather(*workers, return_exceptions=True))
+            await joined(asyncio.gather(*workers, self.close_preparation(), return_exceptions=True))
             try:
                 await joined(self.finalize())
             finally:
@@ -200,12 +196,17 @@ class _Call:
         if self.hub.ended_by_ouroboros and not self.hub.ended_by_owner and not self.hub.closed:
             self.hub.send_state(cp.STATE_CLOSED, "ouroboros_bye")
 
+    def ending(self):
+        return self.hub.closed or self.hub.ended_by_owner or self.hub.ended_by_ouroboros
+
+    async def open_candidate(self, open_, *args):
+        if self.open_attempt is None and (begin := getattr(self.host, 'opening_attempt', None)) is not None:
+            self.open_attempt = begin()
+        return await (self.open_attempt(open_, *args) if self.open_attempt is not None else open_(*args))
+
     async def connections(self):
         handle = ""
-        while True:
-            await self.host.check()
-            if self.hub.closed or self.hub.ended_by_owner or self.hub.ended_by_ouroboros:
-                return
+        while not self.ending():  # each host lease checks its opening; an already-open lease checks adoption
             if self.tool_refit.is_set():
                 if not self.resume: handle = ""
                 self.tool_refit.clear()
@@ -231,21 +232,18 @@ class _Call:
                     # The serving one is gone: a lost route, a stale or a late capacity refusal leaves one sequential
                     # fit with current values; the engine's typed refusal of this open ends the call, buying no attempt.
                     # An End accepted meanwhile is the call's ending, whatever the candidate met.
-                    from ouroboros.realtime_session import transport_loss
-                    if self.hub.closed or self.hub.ended_by_owner or self.hub.ended_by_ouroboros:
+                    if self.ending():
                         return
                     if isinstance(exc, ConnectionClosed) and not transport_loss(exc):
                         raise RealtimeSetupError('provider_closed', 'provider refused the prepared connection') from exc
                     if not (isinstance(exc, (OSError, ConnectionClosed, asyncio.TimeoutError))
                             or getattr(exc, 'code', None) in ('prepared_stale', 'context_capacity')):
                         raise
-            if self.hub.closed or self.hub.ended_by_owner or self.hub.ended_by_ouroboros:
-                if lease is not None:
-                    await lease.close()
-                return  # an End accepted while the candidate finished opening: nothing new opens
-            if lease is not None and self.preparing_options != session_options(self.host, handle):
-                await lease.close()
-                lease = None  # promised options changed: one sequential fit with current values
+            if lease is not None and (self.ending() or self.preparing_options != session_options(self.host, handle)):
+                await getattr(lease, 'retire', lease.close)()
+                lease = None  # no stale adoption; unless End took it, refit with the current options
+            if self.ending():
+                return  # End also owns a withdrawal during retire
             opening = self.session_ended
             try:
                 if lease is not None:
@@ -258,11 +256,12 @@ class _Call:
                         await lease.close()
                         if exc.code != 'prepared_stale':
                             raise
-                        lease = None
+                        lease = None  # this transport had already opened
                 if lease is None:
+                    if self.ending(): return
                     if not handle:  # a fresh session's recognition holds the recorded list it opens with
                         self.host.state["recognition"] = tuple(self.host.state.get("languages", ()))
-                    result = await self.host.session(self.consume, session_options(self.host, handle))
+                    result = await self.open_candidate(self.host.session, self.consume, session_options(self.host, handle))
             except RealtimeSetupError as exc:
                 if exc.code != 'prepared_stale' or not handle:
                     raise
@@ -278,6 +277,7 @@ class _Call:
             handle = result
 
     async def consume(self, session):
+        self.open_attempt = self.renewal_deadline = None  # adoption ends the previous opening and its quiet hint
         previous = self.last_session
         if self.resume:
             self.inputs.retire(resumed=True)  # the new clock starts only once the resume succeeds
@@ -326,7 +326,6 @@ class _Call:
             else:
                 self.owe_room_answer()
         self.renewing = self.resume = self.provider_closed = False
-        self.renewal_deadline = None
         self.input_rate = self.output_rate = 0
         self.timed_audio = False
         resumed = replacing = False
@@ -352,8 +351,7 @@ class _Call:
                 # have started since the peer loop observed its boundary; retain
                 # its reader and receipt instead of cancelling a newly busy turn.
                 quiet = self.refit_ready() if self.tool_refit.is_set() else self.quiet()
-                if (self.renewing and not self.provider_closed and not (quiet and self.handoff_proven())
-                        and not (self.hub.closed or self.hub.ended_by_owner or self.hub.ended_by_ouroboros)):
+                if self.renewing and not self.provider_closed and not (quiet and self.handoff_proven()) and not self.ending():
                     if peers in done:
                         children.remove(peers)
                         peers = asyncio.create_task(self.peers())
@@ -361,11 +359,10 @@ class _Call:
                     continue
                 break
             # Queued and running calls need no wait: their requests are host facts in the fit.
-            if self.tool_refit.is_set() and self.hub.ended_by_ouroboros:
-                await peers  # a queued end_call still owns goodbye playback
+            if self.ending():
+                if self.tool_refit.is_set() and self.hub.ended_by_ouroboros: await peers  # goodbye playback
                 self.renewing = False
-            elif (self.tool_refit.is_set() and not self.resume) or (self.renewing and self.resume and not (
-                    self.hub.closed or self.hub.ended_by_owner or self.hub.ended_by_ouroboros) and not self.resume_allowed()):
+            elif self.tool_refit.is_set() and not self.resume or self.renewing and self.resume and not self.resume_allowed():
                 # A capacity/catalog obligation needs a fresh fit; so does a handle the reader withdrew during the join.
                 self.resume = False
                 self.request_renewal()
@@ -458,6 +455,7 @@ class _Call:
             record(phase)
 
     def request_renewal(self, *, resuming=False, within=None):
+        if self.ending(): return False
         if not resuming and not self.cannot_serve() and self.failed_preparation_revision is not None and (
                 self.failed_preparation_snapshot is None and self.failed_preparation_revision == getattr(
                     self.host, '_history_version', 0) or self.release_first
@@ -488,11 +486,11 @@ class _Call:
     async def prepare_after_answer(self, prepare):
         """Gemini cannot take a late answer as its own words (E3): a candidate seals once the answer in flight is a row,
         read as refit_ready reads it (a response only awaiting a withheld result, or left IN_PROGRESS, is none)."""
-        while not getattr(self.session, 'context_updates_carry_model_role', True) and (
+        while not self.ending() and not getattr(self.session, 'context_updates_carry_model_role', True) and (
                 self.rows.qsize() or self.pending_spoken or self.spoken_rows or self.unheard()
                 or self.active_responses - self.tool_responses):
             await asyncio.sleep(.01)  # the staleness check (one refit per renewal) stays the net after the seal
-        return await prepare(self.preparing_options)
+        return None if self.ending() else await self.open_candidate(prepare, self.preparing_options)
 
     async def take_languages(self, languages):
         """The serving connection takes recorded languages in place when its adapter offers ``update_languages``;
@@ -548,7 +546,7 @@ class _Call:
         self.failed_preparation_snapshot = measured if measured is not None else self.preparing_snapshot
         if not self.cannot_serve():  # a loss, or a wedged writer, keeps its compulsory switch
             self.renewing = self.resume = False
-            self.renewal_deadline = None
+            self.open_attempt = self.renewal_deadline = None
         note, restore = None, getattr(self.host, 'restore_serving_catalog', None)
         try:
             if restore is not None and rejected is not None:
@@ -637,6 +635,7 @@ class _Call:
             return True
         if self.request_renewal() is False:  # the replacement stays this renewal; none may be asked: it ends here
             self.renewing = False
+            self.open_attempt = None
             self.host.state.pop('refit', None)
             self.tool_refit.clear()
         self.delivery_due.set()  # until the next candidate is ready the incumbent serves what is owed (typed words)
@@ -655,8 +654,10 @@ class _Call:
     def settles(self, exc):
         """A candidate's own failure is settled; with no incumbent able to serve, the engine's typed refusal ends the call
         (the compulsory open would meet it again), and only a lost route or a stale lease leaves a sequential fit."""
-        return candidate_failed(exc) and not (self.cannot_serve() and isinstance(exc, RealtimeSetupError)
-                                              and exc.code != 'prepared_stale')
+        if isinstance(exc, RealtimeSetupError):
+            return exc.code == 'prepared_stale' or not self.cannot_serve() and (exc.code in CANDIDATE_CODES or (
+                exc.code == 'accounting_wait_expired' and getattr(exc, 'incumbent_checked', False)))
+        return isinstance(exc, (OSError, ConnectionClosed, asyncio.TimeoutError))
 
     def cannot_serve(self):
         """Only a switch helps an incumbent that is lost, or whose language update outlived its wait unanswered."""
@@ -671,7 +672,7 @@ class _Call:
             return
         self.latch()  # held while its facts are recorded; stamped again once they are
         self.renewing = self.resume = False
-        self.renewal_deadline = None
+        self.open_attempt = self.renewal_deadline = None  # recording can yield to a new renewal
         self.host.state.pop('refit', None)
         self.tool_refit.clear()
         if code in TOLD_REFUSALS and (self.conversation, code) not in self.told_refusals:
@@ -830,9 +831,9 @@ class _Call:
             return
         if not task.done():
             task.cancel()
-        result = await joined(asyncio.gather(task, return_exceptions=True))
-        if not isinstance(result[0], BaseException) and result[0] is not None:
-            await result[0].close()
+        [lease] = await joined(asyncio.gather(task, return_exceptions=True))
+        if lease is not None and not isinstance(lease, BaseException):
+            await getattr(lease, 'retire', lease.close)()
 
     def refit_ready(self):
         return (self.preparation_ready() and not self.input_unsettled()
@@ -1150,12 +1151,11 @@ class _Call:
             await self.context_update(frames)
 
     async def provider(self):
-        while True:
+        while not (self.hub.closed or self.hub.ended_by_owner):
             refusal = None
             try:
                 events = await self.session.receive()
             except (OSError, ConnectionClosed) as exc:
-                from ouroboros.realtime_session import transport_loss
                 if not transport_loss(exc):
                     received = getattr(exc, 'rcvd', None)
                     detail = f'{received.code} {received.reason}'.strip() if received else 'provider ended the live connection'
@@ -1410,16 +1410,12 @@ class _Call:
         # Awaiting those store reads here makes owner audio queue and overflow.
         while True:
             self.track_offer_wait()
-            if self.hub.closed or self.hub.ended_by_owner:
-                return  # read before a failed candidate can speak for the call, write a fact or ask another open
+            if self.hub.closed or self.hub.ended_by_owner or self.provider_closed:
+                return  # End owns the call; a lost incumbent leaves its pending successor to connections()
             await self.check_preparation()
-            if self.hub.closed or self.hub.ended_by_owner:
+            if self.hub.closed or self.hub.ended_by_owner or self.provider_closed:
                 return
             self.tell_beyond_window()  # an obligation that cleared here (a retired call, a silent look) lets it go
-            if self.provider_closed:
-                # The ended transport owns this resume transition. Keep any
-                # pending refit for the resumed response's quiet boundary.
-                return
             if self.hub.peers():
                 self.ever_attached = True
                 self.empty_since = time.monotonic()

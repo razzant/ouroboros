@@ -69,12 +69,14 @@ _SCHEDULE_PRECALL = (
     "no commits, tool self-grants or identity/scratchpad",
     "Cyber children inherit bounded review/skill/runtime tools",
     "Same-round starts run concurrently",
-    "Either input: cold parallel starts may pay a full prefix write",
+    "either input may pay a full cold prefix write",
     "Native children message any task in-tree",
     "name interim reports, recipients and when to stop",
     "Omit input_sources: share room context or inherit declared (blind starts only)",
-    "Shared session start or Continue can carry eligible linked sources' full words",
+    "Shared session starts/Continue may carry whole eligible linked rows",
     "Continue: delegate_start(subagent_id=id, continue_from=run_id, prompt=''); work may repeat",
+    "First session start: persistent=owner's verbatim opt-in",
+    "Owner picks computer",
     "read the handoff",
 )
 
@@ -97,7 +99,7 @@ def test_schedule_readonly_choice_survives_custom_projection(tmp_path, constrain
     description = catalog.wire_tools()[0]["custom"]["description"]
     assert description.startswith(" ".join(function["description"].split()) + "\n")
     assert "access='readonly' forces read-only" in description
-    assert "Non-acting sessions keep configured access in private evidence-only copies" in description
+    assert "Non-acting sessions: configured access, private evidence-only copies" in description
     for condition in _SCHEDULE_PRECALL:
         assert condition in description, condition
     assert catalog.schema_binding("schedule_subagent").schema() == function["parameters"]
@@ -165,6 +167,7 @@ _SQL_ONLY = "db, query, max_rows, snapshot and timeout_sec are op=sql only"
 # without it: delegate_start f08b11bb73f9a737 / 722bc912841f2df4, schedule_subagent f770c5c50794d5a2 / 89f5c5b9ba37c901.
 # schedule_subagent: + route_options (an untyped object: one child's OpenRouter serving options from its first send),
 # #4941/#4951; its lead paid the custom-tool budget again; removing that field recovers 2bb58993832cf642 / 0577ce360cb9e221.
+# Both starts add optional persistent: verify the exact owner citation and type separately, then pin the legacy shape.
 _STRUCTURE = {
     "query_data": {"full": "d7100565e686c951", "readonly": "d7100565e686c951", "acting": "d7100565e686c951"},
     "delegate_start": {"full": "f4e4295d5c48857e", "readonly": "28495bc74dbc3f5a", "acting": "28495bc74dbc3f5a"},
@@ -198,6 +201,10 @@ def test_prose_edits_keep_structure_and_deliver_conditions_in_every_profile(tmp_
             assert isinstance(raw_field.get("description"), str) and raw_field["description"].strip()
             assert "computer_confirmation" not in stripped.get("required", ())
             assert stripped["properties"].pop("computer_confirmation") == {"type": "string"}
+            persistent = function["parameters"]["properties"]["persistent"]
+            assert "Quote my human's exact words choosing Persistent for this task." in persistent["description"]
+            assert "persistent" not in stripped.get("required", ())
+            assert stripped["properties"].pop("persistent") == {"type": "string"}
         if name == "schedule_subagent":
             description = function["parameters"]["properties"]["route_options"]["description"]
             assert "for this child alone" in description and "descendants never inherit them" in description
@@ -301,7 +308,7 @@ def test_nano_selected_schedule_lead_stands_without_other_delegation_leads(subte
             custom = next(tool["custom"]["description"] for tool in project_function_tools_to_openai_custom(schemas).wire_tools()
                           if tool["custom"]["name"] == "schedule_subagent")
             assert custom.startswith(" ".join(function["description"].split()) + "\n")
-            for condition in (*_SCHEDULE_PRECALL, "write_root, else workspace_root, else new Git tree",
+            for condition in (*_SCHEDULE_PRECALL, "write_root, else workspace_root (match if both), else new Git tree",
                               "Default native READ-ONLY", "no other writes or shell/review/runtime/skills",
                               "ACTING write_surface: self_worktree",
                               "access='readonly' forces read-only", "private evidence-only copies"):

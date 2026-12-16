@@ -327,11 +327,11 @@ Caller-owned raw connections must also close before rename on every platform.
 At normal interpreter exit the pool closes before Python clears the inode registry
 and its locks; thread exit closes that thread's connections earlier.
 
-- `enforced`: SQLite's own file locks. Pre-send reservation and the local
-  dispatch claim probe `usage_store.hold` without waiting; `_usage_wait.retry_presend`
-  paces proven contention after rollback and release. A direct turn rechecks its bound after sleep;
-  expiry in the final local submission wait proves no handoff and permits release of the claim.
-  Maintenance keeps its own wait and ordinary COMMIT can drain readers; the claim commits without waiting.
+- `enforced`: SQLite locks. Reservations and local claims probe `hold` immediately;
+  `_usage_wait.retry_presend` paces rolled-back contention off locks. Direct turns recheck their bound.
+  Final submission expiry proves no handoff and permits release. Unsent Live replacements (§13) read
+  published money under that same bound; open sockets do not. Delivery claims commit without waiting;
+  ordinary COMMIT can drain readers and maintenance retains its own wait.
 - `name` (the probe's name tier: Drive, FUSE, NFS without kernel locks):
   SQLite opens with `unix-none`/`win32-none` (no locking of its own) and EVERY
   access, reads included, runs inside the existing name-protocol money lock
@@ -547,7 +547,10 @@ Received prices, zero included, outrank missing counts and error shape. The ledg
 to the gateway charge (`cost_basis: byok_gateway_plus_upstream`), or stays unknown without a valid upstream figure.
 Other replies keep their own charge (that field repeats it), without rewriting settled history. Invalid cash
 (`_usage_response.provider_cost_value`) stays unknown despite tariffs; `cost_invalid` survives settlement, loop and
-Safety. Raised HTTP, returned body errors and SSE read the envelope's and nested error's usage and routing metadata
+Safety. AI/ML API uses reported prices only: a usable standard bill (zero included) takes precedence, else its
+`meta.usage.usd_spent`. A provisional zero does not price work; an unreadable amount with no valid bill sets
+`cost_invalid`. The bounded `meta.provider` can survive independently as `response_provider`, even on failure.
+Raised HTTP, returned body errors and SSE read the envelope's and nested error's usage and routing metadata
 together for billing and pre-work refusal. A BYOK label alone does not show work. Partial charges constrain a whole
 bill and keep its late-receipt right. An attributed, fully read typed refusal can support a wire repair, while its
 routing evidence still vetoes a bare `usage.cost: 0`. A consistent
@@ -558,8 +561,8 @@ OpenRouter's sealed `unpriced_add_on` needs a reported total even after reconcil
 `provider_reported_cost_only` (non-public namespaces, compatible or relocated endpoints) bars public rates for
 reserves, estimates and Costs ratios. Where a catalog cannot price, `OUROBOROS_MANUAL_PRICING` can pin a live owner
 tariff per candidate (`manual_pricing.attempt_fields`) for all three purposes; a missing write rate or a non-finite
-amount does not bound a request. No manual price for Cloud.ru or DeepSeek (relocated too), public OpenRouter, OpenCode
-Go Chat or Z.ai Coding Plan. Settlement's `cost_evidence.tariff_pricing` rules out pricing by text counts that cannot
+amount does not bound a request. No manual price for Cloud.ru or DeepSeek (relocated too), AI/ML API, public
+OpenRouter, OpenCode Go Chat or Z.ai Coding Plan. Settlement's `cost_evidence.tariff_pricing` rules out pricing by text counts that cannot
 carry the bill: an asked or reported server tool, media, special or conflicting mode, partial bill, absent or
 inconsistent total, or cache reads and writes beyond the prompt.
 The client returns the last top-level `service_tier` of a Chat stream, including an explicit null.

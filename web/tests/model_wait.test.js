@@ -415,6 +415,89 @@ test('Sign in again opens the provider page that holds the sign-in card; Setting
     assert.equal(logins.length, 1);
 });
 
+test('Sign in on a named engine opens its Settings page without a local login; this computer keeps its sign-in card', async (t) => {
+    const env = installDom();
+    t.after(() => restoreDom(env.prior));
+    const root = document.createElement('div');
+    const timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    (document.getElementById('content') || document.body).appendChild(root);
+    const opened = [];
+    const logins = [];
+    const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }),
+        openSettings: async (path) => { opened.push(path); return true; },
+        login: async (harness, profile) => { logins.push([harness, profile]); } });
+    t.after(() => controller.destroy());
+    const show = (model, revision, extra = {}) => controller.observe('task', { model_waits: { 'wait-light':
+        row({ reason: 'auth', model, revision, worker_slot_held: false, ...extra }) } });
+    const signIn = () => root.querySelector('[data-wait-login]');
+    const settle = () => new Promise((done) => setTimeout(done, 0));
+    show('claudexor@build-box::codex=gpt-6', 1);
+    signIn().click();
+    await settle();
+    assert.deepEqual([opened, logins], [['engines/build-box'], []]);
+    assert.match(signIn().textContent, /Remote/);
+    assert.match(root.querySelector('[data-wait-reset]').textContent, /remote computer/);
+    // The separate Settings button keeps its own way to the accounts and keys.
+    root.querySelector('[data-wait-settings]').click();
+    assert.equal(opened.at(-1), 'accounts');
+    show('claudexor@second::codex=gpt-6', 2, { credential_harness: '', credential_profile_id: '' });
+    signIn().click();
+    await settle();
+    assert.deepEqual([opened.at(-1), logins], ['engines/second', []]);
+    const beforeAccounts = opened.length;
+    show('claudexor@second::codex=gpt-6', 3, { reason: 'auth_quota', access_reason: 'auth_quota',
+        credential_harness: '', credential_profile_id: '' });
+    assert.equal(signIn().hidden, true);
+    root.querySelector('[data-wait-settings]').click();
+    await settle();
+    assert.deepEqual([opened.slice(beforeAccounts), logins], [['engines/second'], []]);
+    show('claudexor@default::codex=gpt-6', 4);
+    assert.equal(signIn().textContent, 'Sign in again');
+    assert.doesNotMatch(root.querySelector('[data-wait-reset]').textContent, /remote computer/);
+    signIn().click();
+    await settle();
+    assert.deepEqual([opened.at(-1), logins], ['accounts/codex', [['codex', 'personal']]]);
+    show('claudexor@default::codex=gpt-6', 5, { reason: 'auth_quota', access_reason: 'auth_quota' });
+    root.querySelector('[data-wait-settings]').click();
+    assert.equal(opened.at(-1), 'accounts');
+});
+
+test('the sign-in card matches the page that opened, whatever the row became while it opened', async (t) => {
+    const env = installDom();
+    t.after(() => restoreDom(env.prior));
+    const root = document.createElement('div');
+    const timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    (document.getElementById('content') || document.body).appendChild(root);
+    const opened = [];
+    const logins = [];
+    let release = null;
+    let answer = true;
+    const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }),
+        openSettings: (path) => { opened.push(path); return new Promise((done) => { release = () => done(answer); }); },
+        login: async (harness, profile) => { logins.push([harness, profile]); } });
+    t.after(() => controller.destroy());
+    const show = (revision, harness, profile) => controller.observe('task', { model_waits: { 'wait-light':
+        row({ reason: 'auth', revision, credential_harness: harness, credential_profile_id: profile, worker_slot_held: false }) } });
+    const settle = () => new Promise((done) => setTimeout(done, 0));
+    show(1, 'codex', 'personal');
+    root.querySelector('[data-wait-login]').click();
+    // The worker names another harness for the same wait while the page opens.
+    show(2, 'claude', 'work');
+    release();
+    await settle();
+    assert.deepEqual([opened, logins], [['accounts/codex'], [['codex', 'personal']]],
+        'the card is the one the opened page holds, not an account on a page nobody opened');
+    // A page that did not open starts no sign-in.
+    show(3, 'claude', 'work');
+    answer = false;
+    root.querySelector('[data-wait-login]').click();
+    release();
+    await settle();
+    assert.deepEqual([opened, logins], [['accounts/codex', 'accounts/claude'], [['codex', 'personal']]]);
+});
+
 test('saving a new Main model from its wait card says once, before Apply, that Main\'s current tier stays on it, whatever another tab set', async (t) => {
     const env = installDom();
     t.after(() => restoreDom(env.prior));

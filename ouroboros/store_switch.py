@@ -76,6 +76,8 @@ class UnappliedCheckout(NamedTuple):
 class SwitchIntentPending(RuntimeError):
     """``record_switch_intent`` refused before writing: the earlier intent stays its own door's."""
 
+    before_tree_effects = True
+
 
 class UnappliedSwitch(NamedTuple):
     """The same switch result shape, preserving proof of refusal before tree effects."""
@@ -83,6 +85,7 @@ class UnappliedSwitch(NamedTuple):
     ok: bool
     message: str
     deferred: bool
+    before_tree_effects = True
 
 
 def _progress(root: pathlib.Path, phase: str, **facts: Any) -> None:
@@ -404,20 +407,28 @@ def switch_or_reset(root: Any, repo_dir: Any, *, target_sha: str, target_ref: st
     accepted wake transitions are written in the form a target without their reader reads (best effort, its
     outcome logged: ``_export_wake_transitions``). Remote handoff follows a confirmed checkout, not the intent.
     Direct Replace keeps its restart check after smoke. Returns ``(ok, message, deferred)``."""
-    if refusal := reset_profile_refusal(root, repo_dir, target_sha):
-        return UnappliedSwitch(False, refusal, False)
-    needs = switch_needs(repo_dir, target_sha)
-    if any(needs.get(name) for name in _DEFERRING):
+    try:
+        if refusal := reset_profile_refusal(root, repo_dir, target_sha):
+            return UnappliedSwitch(False, refusal, False)
+        needs = switch_needs(repo_dir, target_sha)
+        deferred = any(needs.get(name) for name in _DEFERRING)
+        if not deferred:
+            wakes_out = lacks_wake_chain_reader(repo_dir, target_sha)
+            bindings_out = lacks_bindings_reader(repo_dir, target_sha)
+            kind = _target_kind(repo_dir, target_sha)
+    except Exception as exc:
+        exc.before_tree_effects = True  # only these probes precede both an intent publication and reset
+        raise
+    if deferred:
         record_switch_intent(root, target_sha=target_sha, target_ref=target_ref, reason=reason, door=door,
                              attempt_id=attempt_id)
         return True, (f"authority switch to {target_sha[:12]} recorded: the facts are exported and the checkout "
                       "moves at the restart exit"), True
-    if lacks_wake_chain_reader(repo_dir, target_sha):
+    if wakes_out:
         exported = _export_wake_transitions(pathlib.Path(root))
         log.info("Accepted wake transitions before the %s door's reset to %s: %s", door, target_sha[:12],
                  exported.get("status"))
     root = pathlib.Path(root)
-    bindings_out = lacks_bindings_reader(repo_dir, target_sha)
     if bindings_out:  # under the registry writer lock: the last admitted bind is in it, later binds wait (its fence)
         try:
             log.info("Task bindings for the %s door's reset to %s: %s", door, target_sha[:12],
@@ -425,7 +436,6 @@ def switch_or_reset(root: Any, repo_dir: Any, *, target_sha: str, target_ref: st
         except Exception as exc:
             log.warning("Task bindings not exported; the %s switch is refused", door, exc_info=True)
             return _bindings_refused(door, exc)
-    kind = _target_kind(repo_dir, target_sha)
     if kind is not None:  # before the reset, by the body that still runs: a kill after it leaves the export done
         export_sources_for_older_body(root, kind, head=target_sha)
     handoff = handoff if handoff is not None else current_history_handoff()

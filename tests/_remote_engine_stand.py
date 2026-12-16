@@ -310,6 +310,8 @@ class _Engine(BaseHTTPRequestHandler):
                     state.setdefault("run_states", {})[run_id] = "completed"
                     state.setdefault("deadline_states", {})[run_id] = "closed"
             return self._reply(200, _snapshot(state, run_id, current))
+        if url.path == "/v2/agent-capabilities" and method == "GET":
+            return self._reply(200, {"harnesses": [{"id": "codex"}]})
         if url.path == "/v2/harnesses":
             return self._reply(200, {"harnesses": [{"id": "codex"}]})
         if url.path == "/v2/operations":
@@ -330,6 +332,7 @@ class _Engine(BaseHTTPRequestHandler):
                 "jobId": held["runId"], "runId": held["runId"], "runDir": f"/host/runs/{held['runId']}",
                 "state": state.get("run_states", {}).get(held["runId"], state.get("run_state", "completed"))}})
         if url.path == "/v2/credential-profiles":
+            state.setdefault("profile_reasons", []).append(self.headers.get("X-Claudexor-Profile-Reasons"))
             if state.get("profiles_error"):
                 return self._reply(503, {"code": "accounts_unavailable", "message": "roster unreadable"})
             return self._reply(200, state.get("profiles", {"profiles": [], "accountPools": []}))
@@ -348,6 +351,8 @@ class _Engine(BaseHTTPRequestHandler):
         if url.path == "/v2/runs" and method == "POST":
             explicit = isinstance((body or {}).get("deadline"), dict)
             key = self.headers.get("Idempotency-Key")
+            if "start_bytes" in state:
+                state["start_bytes"].append(raw)
             prior = next((run for run in runs if run["key"] == key), None)
             held = state.get("deadlines", {}).get(prior["runId"]) if prior else None
             if explicit and held and _deadline_state(state, prior["runId"], held) == "expired":

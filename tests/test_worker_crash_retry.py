@@ -937,6 +937,7 @@ def test_dead_detection_queues_without_result_reads_or_cost_scans(tmp_path, monk
 def test_child_terminal_survives_dead_worker_without_retry(tmp_path, monkeypatch, exitcode):
     import supervisor.queue as q
     import supervisor.workers as W
+    from supervisor.events_task_done import _handle_task_done
     from supervisor.worker_health import recover_confirmed_dead_worker
     from ouroboros.task_results import load_task_result, write_task_result
     from ouroboros.observability import persist_call, read_blob_ref
@@ -967,7 +968,19 @@ def test_child_terminal_survives_dead_worker_without_retry(tmp_path, monkeypatch
     from ouroboros.headless import remove_subagent_task_drive, retry_child_task_refs
 
     retry_child_task_refs(tmp_path, child, job['task_id'])
-    assert remove_subagent_task_drive(tmp_path, job['task_id'], live=lambda _task: False)
+    # The mocked respawn replaces the dead slot. Its queued completion still owns the drive.
+    assert W.WORKERS[0] is job["worker"]
+    W.WORKERS[0] = _make_worker(alive=True, busy_task_id=None, exitcode=None)
+    assert not remove_subagent_task_drive(tmp_path, job["task_id"], live=lambda _task: False)
+    assert child.is_dir()
+    monkeypatch.setattr("supervisor.events._checkpoint_coop_roots_on_root_done", lambda *_: None)
+    _handle_task_done(done, SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING=q.RUNNING, WORKERS=W.WORKERS,
+                                            bridge=MagicMock(), persist_queue_snapshot=q.persist_queue_snapshot))
+    assert job["task_id"] not in W.RUNNING
+    q.enqueue_task.assert_not_called()
+    delivery.assert_called_once()
+    assert remove_subagent_task_drive(tmp_path, job["task_id"], live=q.task_settlement_liveness,
+                                       guard=q.task_settlement_interlock)
     assert not child.exists() and read_blob_ref(tmp_path, promoted)['result'] == 'FULL ORIGINAL SOURCE'
     assert events.empty() and load_task_result(tmp_path, job['task_id'])['accounted_upper_bound_usd'] == 1.25
 
@@ -1581,6 +1594,135 @@ def test_a_dead_carriers_turn_retries_on_its_lane_never_through_pending(tmp_path
     assert retry["client_message_id"] == "cm-1" and retry["reply_expected"] is True
     assert retry["worker_id"] == spare.wid and spare.busy_task_id == task["id"]
     assert [queued["id"] for queued in dispatched_tasks(spare)] == [task["id"]]
+
+
+@pytest.mark.parametrize(("order", "explicit"), [("before_retry", False), ("before_retry", True),
+                                              ("after_lookup", False), ("during_touch", False),
+                                              ("after_publication", False)])
+def test_conversation_crash_retry_publishes_and_hands_off_the_readmitted_workspace(
+    tmp_path, tmp_path_factory, monkeypatch, order, explicit,
+):
+    import json
+    from contextlib import contextmanager
+
+    from ouroboros import project_placement as placement, projects_registry as registry, store_bindings
+    from ouroboros.task_carrier import EXECUTOR_WORKER, LANE_CONVERSATION
+    from supervisor import conversation_lane as lane, queue as q, workers as w
+    from supervisor.task_reaper import TerminalFileRecoveryPending
+    from supervisor.worker_health import recover_confirmed_dead_worker
+    from tests.conversation_carrier_support import dispatched_tasks, install_lane_spare
+
+    work = tmp_path_factory.mktemp("lane-retry-resources")
+    original, previous, latest = (work / name for name in ("main", "earlier", "latest"))
+    for folder in (original, previous, latest):
+        folder.mkdir()
+    room = registry.create_project(tmp_path, "new-room", working_dir=str(previous))
+    task = {**_make_task("placed-lane-crash"), "_is_direct_chat": True, "_project_scope_none": True,
+            "workspace_root": str(original), "workspace_mode": "external",
+            "task_contract": {"objective": "keep the opening", "workspace": {"root": str(original), "mode": "external"}},
+            "metadata": {"resource_intent": {"kind": "explicit_resource", "root": str(original)} if explicit
+                         else {"kind": "room_default"}},
+            "_execution_owner": {"kind": "direct", "lane": LANE_CONVERSATION, "executor": EXECUTOR_WORKER}}
+    carrier = _make_worker(busy_task_id=task["id"], exitcode=0)
+    carrier.lane = LANE_CONVERSATION
+    w.WORKERS[0] = carrier
+    dead = w.RUNNING[task["id"]] = {"task": task, "attempt": 1, "worker_id": 0, "lane": LANE_CONVERSATION,
+                                   "started_at": time.time(), "client_message_id": "opening", "reply_expected": True}
+    spare = install_lane_spare(w)
+    monkeypatch.setattr(w, "QUEUE_MAX_RETRIES", 1)
+    monkeypatch.setattr(w, "respawn_worker", MagicMock())
+    monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda _frame: None))
+    monkeypatch.setattr("ouroboros.headless.prepare_terminal_task_files", lambda *_a: {"terminal_source_present": False})
+    w.ensure_workers_healthy()
+    job = q._reap_queue.get_nowait()
+    jobs, moved = [], []
+    monkeypatch.setattr(placement, "submit_project_write", lambda fn, **_: jobs.append(fn) or True)
+
+    def move():
+        moved.append(placement.move_task_to_project(tmp_path, task["id"], room["id"],
+            origin={"absent": "mid_task_no_origin"}, basis=placement.placement_basis(tmp_path, task["id"], room["id"]),
+            running=w.RUNNING, pending=w.PENDING))
+        assert moved[0]["status"] == "delivered"
+
+    if order == "after_lookup":
+        read = q.bindings_before_q
+
+        @contextmanager
+        def lose_read(root, *, fresh=False):
+            with read(root, fresh=fresh):
+                if fresh and not moved:
+                    move()  # a completed move invalidates this read even though the next Q hasn't been taken
+                yield
+
+        monkeypatch.setattr(q, "bindings_before_q", lose_read)
+        with pytest.raises(TerminalFileRecoveryPending, match="placement changed"):
+            recover_confirmed_dead_worker(job)
+        assert w.RUNNING[task["id"]] is dead and not spare.in_q
+    elif order == "during_touch":
+        touch = registry.touch_project
+
+        def delayed_touch(*args, **kwargs):
+            assert registry.project_binding_for_task(tmp_path, task["id"])["project_id"] == room["id"]
+            registry.update_project(tmp_path, room["id"], working_dir=str(latest))
+            with pytest.raises(TerminalFileRecoveryPending, match="placement changed"):
+                recover_confirmed_dead_worker(job)  # the move still owns its handoff fence
+            assert w.RUNNING[task["id"]] is dead and not spare.in_q
+            return touch(*args, **kwargs)
+
+        monkeypatch.setattr(registry, "touch_project", delayed_touch)
+        move()
+        monkeypatch.setattr(registry, "touch_project", touch)
+    elif order == "after_publication":
+        publish = lane.publish_awaiting_rows
+
+        def after_barrier():
+            result = publish()
+            if result and not moved:
+                assert not w.RUNNING[task["id"]].get("_unpublished")
+                registry.update_project(tmp_path, room["id"], working_dir=str(latest))
+                move()  # the saved retry still names Main; a revised tuple needs its own barrier
+                assert w.RUNNING[task["id"]]["_unpublished"]
+            return result
+
+        monkeypatch.setattr(lane, "publish_awaiting_rows", after_barrier)
+    else:
+        move()
+        registry.update_project(tmp_path, room["id"], working_dir=str(latest))
+
+    if order == "after_lookup":
+        registry.update_project(tmp_path, room["id"], working_dir=str(latest))
+    read_bindings = store_bindings._current
+
+    def outside_q(*args, **kwargs):
+        assert not q._queue_lock._is_owned(), "a backing binding read may not run under Q"
+        return read_bindings(*args, **kwargs)
+
+    monkeypatch.setattr(store_bindings, "_current", outside_q)
+    recover_confirmed_dead_worker(job)
+    retry = w.RUNNING[task["id"]]
+    assert retry["worker_id"] is None and retry["attempt"] == 2 and not spare.in_q and not w.PENDING
+    if order == "after_publication":
+        assert not jobs
+    else:
+        [prepare] = jobs
+        prepare()
+    assert lane.publish_awaiting_rows() is True  # the barrier saves the readmitted tuple before any put
+    saved = next(row["task"] for row in json.loads(q.QUEUE_SNAPSHOT_PATH.read_text(encoding="utf-8"))["running"]
+                 if row["id"] == task["id"])
+    lane.dispatch_admitted_turn(retry)
+    lane.dispatch_admitted_turn(retry)
+    [packet] = dispatched_tasks(spare)
+    current_room = registry.get_project(tmp_path, room["id"])
+    for placed in (saved, packet):
+        assert (placed["id"], placed["project_id"], placed["chat_id"], placed["_attempt"]) == (
+            task["id"], room["id"], room["chat_id"], 2)
+        assert placed["_project_admission"] == registry.project_admission_basis(room["id"], current_room, frozen=True)
+        assert placed["placement_applied_at"] == moved[0]["binding"]["bound_at"]
+        assert placed["task_contract"]["workspace"] == {"root": str(original if explicit else latest), "mode": "external"}
+        assert placed["workspace_root"] == placed["task_contract"]["workspace"]["root"]
+        assert "_launch_claim" not in placed and "_project_scope_none" not in placed
+    assert retry["worker_id"] == spare.wid and packet["_phase_generation"] == retry["phase_generation"]
+    assert task["chat_id"] == 1 and task["workspace_root"] == str(original) and "placement_applied_at" not in task["metadata"]
 
 
 def test_a_signal_killed_presence_carrier_settles_its_host_waiter_and_reads_as_a_settled_loss(tmp_path, monkeypatch):

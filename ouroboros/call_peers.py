@@ -18,6 +18,7 @@ import threading
 import time
 from array import array
 from collections import OrderedDict, deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -235,6 +236,7 @@ class LiveCallHub(cp.CallHub):
         self._closed = False
         self._owner_bye = False
         self._ouroboros_bye = False
+        self._opening_watchers = set()
         # Born preparing: the call's turn is reading memory before any engine socket exists.
         self._state = {"type": "state", "state": cp.STATE_PREPARING, "reason": "", "engine": spec.engine,
                        "phase": "memory"}
@@ -254,7 +256,7 @@ class LiveCallHub(cp.CallHub):
 
     @property
     def ended_by_owner(self) -> bool:
-        """The owner's surface said bye: a driver that has not opened its engine yet never opens it."""
+        """The owner's surface said bye: no further connection is admitted."""
         with self._condition:
             return self._owner_bye
 
@@ -267,6 +269,30 @@ class LiveCallHub(cp.CallHub):
     def end_by_ouroboros(self) -> None:
         with self._condition:
             self._ouroboros_bye = True
+            self._notify_opening_end()
+
+    @property
+    def opening_ended(self) -> bool:
+        with self._condition:
+            return self._closed or self._owner_bye or self._ouroboros_bye
+
+    @contextmanager
+    def watch_opening_end(self, wake):
+        """Wake an owned opening across loops; ``wake`` only schedules work on its own loop."""
+        with self._condition:
+            if self.opening_ended:
+                wake()
+            else:
+                self._opening_watchers.add(wake)
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._opening_watchers.discard(wake)
+
+    def _notify_opening_end(self):
+        while self._opening_watchers:
+            self._opening_watchers.pop()()
 
     def _live(self) -> None:
         if self._closed:
@@ -473,6 +499,7 @@ class LiveCallHub(cp.CallHub):
                     peer.speaking.pop(label, None)
             if kind == "bye" and peer.info.role == cp.PEER_OWNER:
                 self._owner_bye = True
+                self._notify_opening_end()
             if kind == "mute":
                 peer.muted = message["muted"]
                 if peer.muted:
@@ -677,6 +704,7 @@ class LiveCallHub(cp.CallHub):
             if self._closed:
                 return False
             self._closed = True
+            self._notify_opening_end()
             self._grants.clear()
             for peer in self._audio_peers():
                 self._discard_tracks(peer, "call_closed")

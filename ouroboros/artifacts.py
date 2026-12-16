@@ -15,7 +15,7 @@ from hashlib import sha256
 from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
 from ouroboros.artifact_storage import (
-    ArtifactIdentityError, copy_artifact_file, is_atomic_temp, stream_artifact_file, temporary_sibling,
+    ArtifactIdentityError, copy_artifact_file, is_atomic_temp, sparse_file_sink, stream_artifact_file, temporary_sibling,
 )
 from ouroboros.utils import atomic_write_json, read_json_dict, update_json_locked, write_bytes_atomic
 from ouroboros.headless import ARTIFACT_STATUS_FAILED, ARTIFACT_STATUS_READY, SCRATCH_MANIFEST_NAME, task_artifacts_dir
@@ -775,16 +775,17 @@ def stream_actor_source(drive_root: Union[pathlib.Path, str], task_id: str, *, c
                         extension: str, fill: Any, expected: Optional[Dict[str, Any]] = None,
                         admit_target: Optional[Callable[[pathlib.Path], None]] = None) -> Dict[str, Any]:
     """``store_actor_source_bytes`` for bytes too large to hold: ``fill(sink)`` streams them into a temporary
-    sibling, hashed here, and the file is published write-once under its digest name only when the measured
-    bytes match ``expected`` (``size``/``sha256`` where given). ``admit_target`` can refuse the exact measured
+    sibling, skipping zero blocks on POSIX. The file is published write-once under its digest name only when the
+    measured bytes match ``expected`` (``size``/``sha256`` where given). ``admit_target`` can refuse the exact measured
     address before publication or reuse. A mismatch, denial or failed ``fill`` publishes nothing."""
     folder = task_artifact_dir_path(drive_root, task_id, create=True) / _SOURCE_HANDLES_SUBDIR / str(category)
     folder.mkdir(parents=True, exist_ok=True)
     temporary = temporary_sibling(folder / f"{validate_task_id(task_id)}.stream")
     try:
         with temporary.open("xb") as handle:
-            sink = _HashingSink(handle)
-            fill(sink)
+            with sparse_file_sink(handle) as output:
+                sink = _HashingSink(output)
+                fill(sink)
             handle.flush()
             os.fsync(handle.fileno())
         measured = {"size": sink.size, "sha256": sink.digest.hexdigest()}
@@ -935,14 +936,14 @@ def read_task_result_source_bytes(
 
 def persist_exact_text_source(
     drive_root: Union[pathlib.Path, str], task_id: str, *,
-    source_id: str, text: str,
+    source_id: str, text: str, loose: bool = False,
 ) -> tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Persist and immediately verify one exact redacted text source."""
     ref: Dict[str, Any] = {}
     try:
         ref = store_actor_source_bytes(
             drive_root, task_id, category="tool_results", source_id=source_id,
-            data=str(text).encode("utf-8"), extension="txt",
+            data=str(text).encode("utf-8"), extension="txt", loose=loose,
         )
         exact = read_actor_source_bytes(drive_root, task_id, ref).decode("utf-8")
         return exact, ref, {}
@@ -1344,8 +1345,8 @@ def _copy_work_file_to_task_artifacts(ctx: Any, source: pathlib.Path, *, kind: s
     try:
         staged = private / source.name
         try:
-            with staged.open("xb") as sink:  # streamed in bounded chunks, never held whole
-                work_domain.measure(source, sink)
+            with staged.open("xb") as sink, sparse_file_sink(sink) as output:
+                work_domain.measure(source, output)
         except OSError as exc:  # absent, or not a regular file: as a missing service file is
             staged.unlink(missing_ok=True)
             if not isinstance(exc, FileNotFoundError) and exc.errno != errno.EINVAL:

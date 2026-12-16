@@ -83,11 +83,12 @@ export function createModelControl({
     el.setAttribute('aria-label', 'Model');
     el.dataset.known = 'false';
     // The head's words are written by render(): the mark, whose model this is, the model, and its tier when not Standard.
-    el.innerHTML = '<button type="button" class="chat-capsule-head ui-hit-area chat-model-head" aria-expanded="false" aria-haspopup="dialog"><span class="chat-capsule-glyph" aria-hidden="true"></span><span class="chat-capsule-name"></span><span class="chat-capsule-value" data-i18n-skip></span><span class="chat-capsule-tier" data-i18n-skip hidden></span><span class="chat-capsule-computer" hidden></span></button>';
+    el.innerHTML = '<button type="button" class="chat-capsule-head ui-hit-area chat-model-head" aria-expanded="false" aria-haspopup="dialog"><span class="chat-capsule-glyph" aria-hidden="true"></span><span class="chat-capsule-name"></span><span class="chat-capsule-value" data-i18n-skip></span><span class="chat-capsule-sep chat-capsule-tier-sep" aria-hidden="true" data-i18n-skip hidden></span><span class="chat-capsule-tier" data-i18n-skip hidden></span><span class="chat-capsule-computer" hidden></span></button>';
     const head = el.querySelector('.chat-model-head');
     const glyph = el.querySelector('.chat-capsule-glyph');
     const name = el.querySelector('.chat-capsule-name');
     const value = el.querySelector('.chat-capsule-value');
+    const tierSep = el.querySelector('.chat-capsule-tier-sep');
     const tierWordEl = el.querySelector('.chat-capsule-tier');
     const computerEl = el.querySelector('.chat-capsule-computer');  // the computer whose engine answers, beside the model
 
@@ -217,8 +218,11 @@ export function createModelControl({
         // A tier other than Standard is said beside the model, closed too (owner 12.11: the word only when not Standard).
         const tier = resolved();
         const tierText = tierNamed(tier) ? tierWord(tier) : '';
-        if (tierWordEl.textContent !== tierText) tierWordEl.textContent = tierText;
-        tierWordEl.hidden = !tierText;
+        if (tierWordEl.textContent !== tierText) {
+            tierWordEl.textContent = tierText;
+            tierSep.textContent = tierText ? '·' : '';
+        }
+        tierSep.hidden = tierWordEl.hidden = !tierText;
         el.dataset.tier = tier || 'default';
         // The computer whose engine answers a server engine's model, by its saved name (a rename too), beside the model
         // and in the head's name: the mark the list draws for it.

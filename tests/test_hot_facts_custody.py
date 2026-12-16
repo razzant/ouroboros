@@ -159,7 +159,7 @@ def test_activity_and_boot_read_current_custody_without_replaying_closed_history
             current.open_work_custody(r), hot.recovered_owner_pause_roots(r)))
         ((runs, starts, unreadable), recovered) = result
         assert sorted(runs) == ["held"] and starts == {"tree": [("lost", True)]} and not unreadable
-        assert recovered == ["tree"]  # no released history or independent owner Pause was selected
+        assert recovered == ["tree"]  # no released history or live root's own Pause was selected
         assert measured["unrelated_bytes"] == 0
         counts.append(measured)
     assert counts[0]["statements"] == counts[1]["statements"]
@@ -244,9 +244,25 @@ def test_boot_fence_discovery_reads_an_older_writers_body_kept_fence(tmp_path):
             "state": "requested", "active_delegated_start": {"root_task_id": "modern-tree"}}})
         _legacy_task(txn, "legacy-tree", owner_pause=fence)
         txn.store_task({"task_id": "legacy-quiet", "status": "completed", "owner_pause": {
-            "state": "requested"}})  # a closed fence without an active delegated start names no root
+            "state": "requested"}})  # a closed fence naming neither a start nor its own root names no root
     assert owner_pause.fence_closed(owner_pause.read_fence(tmp_path, "legacy-tree"))
     assert sorted(hot.recovered_owner_pause_roots(tmp_path)) == ["legacy-tree", "modern-tree"]
+
+
+def test_boot_fence_discovery_finds_an_answered_roots_own_pause(tmp_path):
+    """#5136: no queue row carries an answered root's own Pause, so a crash before any publication held its latch
+    leaves only the fence: discovery finds it, from derived columns and an older writer's body alike. A live root's
+    Pause stays its rows' (their launch gates read it); a released one is history."""
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.store_task({"task_id": "answered", "status": "completed", "owner_pause": {
+            "state": "paused", "root_task_id": "answered"}})
+        _legacy_task(txn, "legacy-answered", status="failed",
+                     owner_pause={"state": "requested", "root_task_id": "legacy-answered"})
+        txn.store_task({"task_id": "live", "status": "running", "owner_pause": {
+            "state": "requested", "root_task_id": "live"}})
+        txn.store_task({"task_id": "released", "status": "completed", "owner_pause": {
+            "state": "released", "root_task_id": "released"}})
+    assert hot.recovered_owner_pause_roots(tmp_path) == ["answered", "legacy-answered"]
 
 
 def test_boot_fence_discovery_skips_a_fenced_tree_whose_body_read_fails(tmp_path):

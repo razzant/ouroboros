@@ -230,7 +230,7 @@ def test_a_failed_read_after_the_kill_keeps_what_earlier_waits_carried(tmp_path,
     """The read after the kill is best effort: when it raises, each stream keeps the latest value an earlier wait
     carried, also when later slices read nothing because the command closed its pipes and kept running."""
     killed, kill, communicate = [], shell_process._kill_process_group, subprocess.Popen.communicate
-    monkeypatch.setattr(shell_process, "_kill_process_group", lambda proc: killed.append(proc) or kill(proc))
+    monkeypatch.setattr(shell_process, "_kill_process_group", lambda proc, **kw: killed.append(proc) or kill(proc, **kw))
 
     def failing_after_the_kill(self, *args, **kwargs):
         if any(self is proc for proc in killed):

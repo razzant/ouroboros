@@ -11,18 +11,16 @@ bounded timeline windows: text kind, delta, severity and actor stay typed for ev
   reach this reader whole; no text joins across such a gap, nor across a keyed piece the
   preview left out (``speech_omitted``, ``_left_out``). A joined part names each
   fragment's seq and Unicode code point offset (``cuts``). Within the disclosed cut/run budgets a reader
-  can present each ``(run_id, seq)`` once however two records' ranges overlap; beyond
-  them it discloses possibly repeated text/counts with the retained source. Equal
-  texts or timestamps are never merged, and a range
-  is never counted as if every seq in it were an event.
-* **Retained originals.** The redacted lines exactly as served, one LF-ended JSONL record
-  each, are stored as a task source handle (``artifacts.store_actor_source_bytes``,
-  category ``delegated_activity``, in the canonical custody store) and the record names
-  that ref; the task-file route serves it by its content address
-  (``gateway.task_archive.serve_task_source``).
+  can present each ``(run_id, seq)`` once however two records' ranges overlap; beyond them it
+  discloses possibly repeated text/counts with the retained source. Equal texts or timestamps
+  are never merged, and a range is never counted as if every seq in it were an event.
+* **Retained originals.** A task source keeps redacted SSE data as served, one LF per event; opaque
+  payloads keep their observed id (``artifacts.store_actor_source_bytes``, category ``delegated_activity``,
+  canonical custody store); the task-file route serves refs by content address (``gateway.task_archive.serve_task_source``).
 * **Commit after emission.** The per-run cursor moves only when the caller reports the
   frame emitted. A process that lost it resumes at the last retained range, re-reading
-  that range once; a reader's seq identity keeps it shown once.
+  that range once; a reader's seq identity keeps it shown once. A terminal replay shows
+  only the retained seqs no accepted frame carried (``retained_observations``).
 * **Honest gaps.** Unreadable or missing events inside a served range stay explicit gaps.
   The body follows the journal through its terminal tail (``Feed.follow``); failed reads keep
   its cursor for retry. An engine without the stream keeps the window view. The engine's
@@ -56,8 +54,10 @@ import logging
 import os
 import re
 import threading
+from bisect import bisect_left
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.utils import truncate_within_limit
@@ -108,6 +108,8 @@ class _RunMemo:
     speech_whole: Optional[bool] = None
     pending_drafts: Optional["OrderedDict[str, Tuple[str, Any, int, Optional[int]]]"] = None
     refused: Optional[Dict[str, Any]] = None  # the engine's refusal of the stream for good: never read again
+    # Per set of source names: verified holes and unresolved legacy framing, neither asked for again.
+    unserved: Optional[Tuple[Tuple[str, ...], List[Tuple[int, int]], List[Tuple[int, int]]]] = None
 
 
 _MEMO: "OrderedDict[Tuple[str, str], _RunMemo]" = OrderedDict()
@@ -149,12 +151,14 @@ def _actor(harness: Any, attempt: Any) -> str:
 
 
 def _safe_run(run_id: str) -> str:
-    # ``store_actor_source_bytes`` normalizes a source id this way; the seq suffix is never stripped.
+    # Mirrors ``store_actor_source_bytes``'s source-id normalization; the seq suffix is never stripped.
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(run_id)).lstrip("._")
 
 
-def _source_id(run_id: str, first: int, last: int) -> str:
-    return f"{_safe_run(run_id)}-{first}-{last}"[:160]
+def _source_id(run_id: str, first: int, last: int, *, single: bool = False) -> str:
+    # Opaque data cannot verify its own run id. Bind its source to the exact addressed run, not a sanitized alias.
+    key = hashlib.sha256(run_id.encode()).hexdigest() if single else _safe_run(run_id)
+    return f"{key}-{first}-{last}{'-sse' if single else ''}"[:160]
 
 
 # -- classification (typed fields only) ------------------------------------------------
@@ -391,8 +395,8 @@ def _displayed(drafts: "OrderedDict[str, Tuple[str, Any, int, Optional[int]]]", 
 
 def _holes(after: int, through: int, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The seqs of an exact range that did not reach this reader whole, as gaps inside it:
-    ``not_served`` (the stream skipped them) or ``unreadable`` (a line or speech fact). Past
-    ``_MAX_PARTS`` runs the rest is one ``not_read`` run, which may span read events too."""
+    ``not_served`` (the stream skipped them) or ``unreadable`` (a line or speech fact), each
+    named: ``_frames`` keeps a record to ``_MAX_PARTS`` of them."""
     holes: List[Dict[str, Any]] = []
 
     def add(first: int, last: int, reason: str) -> None:
@@ -408,9 +412,6 @@ def _holes(after: int, through: int, items: List[Dict[str, Any]]) -> List[Dict[s
         if item.get("unreadable"):
             add(item["seq"], item["seq"], "unreadable")
         previous = item["seq"]
-    if len(holes) > _MAX_PARTS:
-        holes[_MAX_PARTS - 1:] = [{"after_seq": holes[_MAX_PARTS - 1]["after_seq"],
-                                   "through_seq": holes[-1]["through_seq"], "reason": "not_read"}]
     return holes
 
 
@@ -519,7 +520,8 @@ def _fit(record: Dict[str, Any]) -> Dict[str, Any]:
 
 # -- the observation record --------------------------------------------------------------
 
-def _persist(ctx: Any, task_id: str, run_id: str, events: List[Any]) -> Dict[str, Any]:
+def _persist(ctx: Any, task_id: str, run_id: str, events: List[Any], *, first: Optional[int] = None,
+             single: bool = False) -> Dict[str, Any]:
     """Retain the served redacted lines as one task source handle; ``{}`` when it failed."""
     try:
         from ouroboros.artifacts import store_actor_source_bytes, task_id_for_artifacts
@@ -530,7 +532,7 @@ def _persist(ctx: Any, task_id: str, run_id: str, events: List[Any]) -> Dict[str
         data = "".join(event.data + "\n" for event in events).encode("utf-8")
         ref = store_actor_source_bytes(
             custody_root(ctx), task_id, category=SOURCE_CATEGORY,
-            source_id=_source_id(run_id, events[0].seq, events[-1].seq), data=data, extension="jsonl")
+            source_id=_source_id(run_id, first or events[0].seq, events[-1].seq, single=single), data=data, extension="jsonl")
         return {key: ref[key] for key in ("kind", "root", "path", "size", "sha256")}
     except Exception:
         log.warning("delegated activity source for %s could not be retained", run_id, exc_info=True)
@@ -545,11 +547,13 @@ def _retained_sources(ctx: Any, task_id: str, run_id: str) -> List[Tuple[int, in
 
         base = task_artifact_dir_path(custody_root(ctx), task_id)
         directory = base / "source_handles" / SOURCE_CATEGORY
-        pattern = re.compile(re.escape(_safe_run(run_id)) + r"-(\d+)-(\d+)-([0-9a-f]{64})\.jsonl")
+        span, digest = r"-(\d+)-(\d+)", r"-([0-9a-f]{64})\.jsonl"
+        plain = re.compile(re.escape(_safe_run(run_id)) + span + digest)
+        single = re.compile(hashlib.sha256(run_id.encode()).hexdigest() + span + "-sse" + digest)
         ranges = []
         with os.scandir(directory) as entries:
             for entry in entries:
-                match = pattern.fullmatch(entry.name)
+                match = plain.fullmatch(entry.name) or single.fullmatch(entry.name)
                 if match:
                     ranges.append((int(match[1]), int(match[2]), {
                         "kind": "task_source", "root": "artifact_store",
@@ -650,35 +654,125 @@ def stream_observations(ctx: Any, run_id: str, read: Any, *, after: int, through
     task_id = str(getattr(ctx, "task_id", "") or "")
     memo = _memo(task_id, run_id)
     memo.refused = dict(read.problem) if read.problem is not None and not read.problem["retryable"] else memo.refused
-    availability = not read.events and through is None and memo.refused is not None
-    if not read.events and through is None and not (availability and after > 0):
+    availability = bool(not read.events and through is None and memo.refused)
+    if not read.events and through is None and not (availability and after):
         return
     through = max(read.through_seq, after) if through is None else through
-    source: Dict[str, Any] = {"kind": "timeline_window" if availability else "run_events", "read_through": read.through_seq, "events": len(read.events)}
+    source: Dict[str, Any] = {"ended": True} if read.ended else {}
     if read.problem is not None:
         source.update(reason=f"stream_error:{read.problem['code']}", retryable=read.problem["retryable"])
-    if read.ended:
-        source["ended"] = True
-    if read.events:
-        ref = _persist(ctx, task_id, run_id, read.events)
-        source.update({"ref": ref} if ref else {"retained": False})
+    batches = list(_retain_batches(ctx, task_id, run_id, after, read.events)) or [(read.through_seq, [], {})]
     if memo.refused is not None and memo.pending is not None:
         yield from retained_observations(ctx, run_id)
         after = max(after, int(memo.shown_through or 0))
-    record = _record(task_id, run_id, 0 if availability else int(after), max(int(through), int(after)),
-                     [_event_item(event.seq, event.value) for event in read.events if event.seq > after], source, gaps or [], memo)
-    yield record, _commit(memo, record, through if memo.refused is not None and gaps else read.through_seq)
+    for i, (end, items, evidence) in enumerate(batches, 1):
+        tail = i == len(batches)
+        if not tail and end <= after:
+            continue
+        selected = [item for item in items if item["seq"] > after]
+        facts = {"kind": "timeline_window" if availability else "run_events", **evidence,
+                 "read_through": end, "events": len(selected)}
+        yield from _frames(task_id, run_id, 0 if availability else after, max(through, after) if tail else end,
+                           selected, {**facts, **source} if tail else facts, (gaps or []) if tail else [], memo,
+                           through if tail and memo.refused and gaps else end)
+        if memo.pending is not None:
+            return
+        after = end
 
 
-def retained_observations(ctx: Any, run_id: str):
-    """Replay unshown local sources; readiness never waits for the engine journal."""
+def _exact_event(value: Any, seq: int, run_id: str) -> Optional[Dict[str, Any]]:
+    return value if (isinstance(value, dict) and type(value.get("seq")) is int and value["seq"] == seq
+                     and value.get("run_id") == run_id) else None
+
+
+def _retain_batches(ctx: Any, task_id: str, run_id: str, after: int, events: List[Any]):
+    """Persist before publication. Ordinary JSON lines stay together; an opaque or multiline payload keeps its SSE id."""
+    def opaque_id(event: Any) -> Optional[int]:
+        return event.seq if "\n" in event.data or _exact_event(event.value, event.seq, run_id) is None else None
+
+    for opaque, group in groupby(events, key=opaque_id):
+        batch = list(group)
+        ref = _persist(ctx, task_id, run_id, batch, first=after + 1, single=opaque is not None)
+        items = [_event_item(event.seq, _exact_event(event.value, event.seq, run_id)) for event in batch]
+        after = batch[-1].seq
+        yield after, items, {"ref": ref} if ref else {"retained": False}
+
+
+def _frames(task_id: str, run_id: str, after: int, through: int, items: List[Dict[str, Any]], source: Dict[str, Any],
+            gaps: List[Dict[str, Any]], memo: _RunMemo, shown: Optional[int]):
+    """Split exact coverage at the gap cap: a folded gap would mask carried seqs and replay them at terminal.
+    Only the last frame carries the fence/stream facts; an uncommitted frame ends this read."""
+    holes = (_holes(after, source["read_through"], items)  # each item adds two holes at most, the end one more
+             if source["kind"] == "run_events" and 2 * len(items) >= _MAX_PARTS else [])
+    start = end = 0
+    for hole in holes[_MAX_PARTS::_MAX_PARTS]:
+        cut = hole["after_seq"]
+        while end < len(items) and items[end]["seq"] <= cut:
+            end += 1
+        piece = items[start:end]
+        record = _record(task_id, run_id, after, cut, piece, {
+            **{key: source[key] for key in ("kind", "ref", "retained") if key in source},
+            "read_through": cut, "events": len(piece)}, [], memo)
+        yield record, _commit(memo, record, cut)
+        if memo.pending is record:
+            return
+        after, start = cut, end
+    items = items[start:]
+    record = _record(task_id, run_id, after, through, items,
+                     {**source, "events": len(items)} if len(holes) > _MAX_PARTS else source, gaps, memo)
+    yield record, _commit(memo, record, shown)
+
+
+def _retained_events(ctx: Any, task_id: str, run_id: str, first: int, last: int, ref: Dict[str, Any]):
+    """Decode verified source framing, or None for a legacy range whose record boundaries cannot be proven."""
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.delegate_custody import custody_root
 
+    raw = read_actor_source_bytes(custody_root(ctx), task_id, ref)
+    # Only LF terminates records (not e.g. U+2028). A writer-stamped SSE source holds exactly one opaque
+    # payload and its observed id, ``last``. Never take its identity from an invalid or foreign body.
+    single = ref["path"].endswith(f"-sse-{ref['sha256']}.jsonl")
+    try:
+        text = raw.decode("utf-8").removesuffix("\n")
+        rows = [json.loads(line) for line in ([text] if single else text.split("\n"))]
+    except ValueError:
+        return [(last, None)] if single else None
+    if single:
+        return [(last, _exact_event(rows[0], last, run_id))]
+    previous, events = first - 1, []
+    for row in rows:
+        seq = row.get("seq") if isinstance(row, dict) else None
+        if type(seq) is not int or not previous < seq <= last or row.get("run_id") != run_id:
+            return None
+        events.append((seq, row))
+        previous = seq
+    return events if previous == last else None
+
+
+def _within(spans: List[Tuple[int, int]], first: int, last: int) -> List[Tuple[int, int]]:
+    """Intersect sorted disjoint inclusive spans with one source's range."""
+    index = bisect_left(spans, (first,))
+    if index and spans[index - 1][1] >= first:
+        index -= 1
+    stop = bisect_left(spans, (last + 1,), lo=index)
+    return [(max(lo, first), min(hi, last)) for lo, hi in spans[index:stop]]
+
+
+def retained_observations(ctx: Any, run_id: str, uncarried: Any = None):
+    """Replay locally, without waiting for the engine. ``uncarried`` names uncovered seqs; None uses the local cursor.
+    With coverage, a pending retained frame stays the feed's. Cache proved holes separately from ambiguous legacy
+    ranges; retry read and verification failures."""
+    from supervisor.event_observation import merge_spans, minus_spans
+
     task_id = str(getattr(ctx, "task_id", "") or "")
     memo = _memo(task_id, run_id)
-    if memo.pending is not None:
-        record = memo.pending
+    sources = _retained_sources(ctx, task_id, run_id)
+    names = tuple(ref["path"] for _first, _last, ref in sources)
+    unserved, ambiguous = memo.unserved[1:] if memo.unserved and memo.unserved[0] == names else ([], [])
+    missing = (uncarried(task_id, minus_spans([(first, last) for first, last, _ref in sources], [*unserved, *ambiguous]))
+               if uncarried and sources else None)
+    record = memo.pending
+    if record is not None and (missing is None or not record["source"].get("ref")):
         source = record["source"]
         refused = any(gap.get("retryable") is False for gap in record.get("gaps") or [])
         shown = (None if source.get("provisional") else record["through_seq"] if refused
@@ -686,37 +780,77 @@ def retained_observations(ctx: Any, run_id: str):
         yield record, _commit(memo, record, shown)
         if memo.pending is record:
             return  # the caller did not commit; never advance past that undelivered frame
+    if missing is not None:
+        learned = yield from _undelivered(ctx, task_id, run_id, sources, missing, unserved)
+        if learned is not None:
+            holes, unknown = learned
+            memo.unserved = (names, merge_spans([*unserved, *holes]), merge_spans([*ambiguous, *unknown]))
+        return
     after = int(memo.shown_through or 0)
-    for first, last, ref in _retained_sources(ctx, task_id, run_id):
+    for first, last, ref in sources:
         if last <= after or first > after + 1:
             continue  # Missing ranges stay unshown, never an invented cursor advance.
-        raw = read_actor_source_bytes(custody_root(ctx), task_id, ref)
-        # ``_persist`` ends each served line with LF, the one record separator: U+0085,
-        # U+2028 and U+2029, where ``str.splitlines`` also cuts, are text in a JSON line.
-        text = raw.decode("utf-8")
-        events = [json.loads(line) for line in text.removesuffix("\n").split("\n")] if text else []
-        if not events or any(not isinstance(row, dict) or not isinstance(row.get("seq"), int)
-                             or row.get("run_id") != run_id for row in events):
-            continue
-        selected = [row for row in events if after < row["seq"] <= last]
+        events = _retained_events(ctx, task_id, run_id, first, last, ref)
+        selected = [_event_item(seq, row) for seq, row in events or [] if seq > after]
         if not selected:
             continue
-        record = _record(task_id, run_id, after, last,
-                         [_event_item(row["seq"], row) for row in selected],
-                         {"kind": "run_events", "read_through": last, "events": len(selected),
-                          "ref": ref}, [], memo)
-        yield record, _commit(memo, record, last)
+        yield from _frames(task_id, run_id, after, last, selected,
+                           {"kind": "run_events", "read_through": last, "events": len(selected), "ref": ref}, [], memo, last)
         after = int(memo.shown_through or 0)
 
 
-def window_observations(ctx: Any, run_id: str, advance: Any, *, after_seq: int):
-    """The body's window fallback after it found no journal or a permanent refusal.
+def _undelivered(ctx: Any, task_id: str, run_id: str, sources: List[Tuple[int, int, Dict[str, Any]]],
+                 missing: List[Tuple[int, int]], unserved: List[Tuple[int, int]]):
+    """Replay uncovered seqs under their original refs, with a separate draft/recap view. Cached holes shape slices
+    at either edge and inside, never cross carried events or trigger a read alone. Only fully inspected, absent
+    seqs become new holes; ambiguous framing is not evidence that the journal skipped a seq."""
+    from supervisor.event_observation import activity_spans, merge_spans, minus_spans
 
-    Replay unshown local words first, then commit the new window only after emission. No engine
-    read belongs here: ``Feed.follow`` owns the journal, including its terminal tail. A refused
-    journal's gap names its range without promising a later read; an unlisted journal claims no
-    exact coverage. Window rows have no sequence identity of their own.
-    """
+    memo, carried, present, ambiguous, unread = _RunMemo(), [], [], [], []
+    for first, last, ref in sources:
+        # Sources start in order: discard earlier claims and only subtract the overlap with this ref.
+        carried = _within(carried, first, carried[-1][1]) if carried else []
+        wanted = minus_spans(_within(missing, first, last), carried)
+        if not wanted:
+            continue
+        try:
+            events = _retained_events(ctx, task_id, run_id, first, last, ref)
+        except (OSError, ValueError):  # no verified bytes now; this range is not proof of a hole
+            log.debug("retained activity of %s could not be read", run_id, exc_info=True)
+            unread.append((first, last))
+            continue
+        if events is None:
+            ambiguous.append((first, last))
+            continue
+        present.extend((seq, seq) for seq, _row in events)
+        for lo, hi in merge_spans([*wanted, *_within(unserved, first, last)]):
+            start = bisect_left(events, (lo,))
+            end = bisect_left(events, (hi + 1,), lo=start)
+            selected = [_event_item(seq, row) for seq, row in events[start:end]]
+            if not selected:
+                continue
+            view = memo.drafts, memo.speech_whole, memo.latest_message
+            if lo - 1 != (memo.shown_through or 0):
+                memo.drafts, memo.speech_whole, memo.latest_message = OrderedDict(), False, {}
+            for record, commit in _frames(task_id, run_id, lo - 1, hi, selected,
+                                          {"kind": "run_events", "read_through": hi, "events": len(selected),
+                                           "ref": ref}, [], memo, hi):
+                yield record, commit
+                if memo.pending is record:
+                    return None  # the caller did not commit; never advance past that undelivered frame
+                carried.extend(activity_spans(record))
+            if (memo.shown_through or 0) > hi:
+                memo.drafts, memo.speech_whole, memo.latest_message = view
+        carried = merge_spans(carried)
+    unresolved = minus_spans(missing, [*present, *unread])
+    holes = minus_spans(unresolved, ambiguous)
+    return holes, minus_spans(unresolved, holes)
+
+
+def window_observations(ctx: Any, run_id: str, advance: Any, *, after_seq: int):
+    """Replay local words before the fallback window. Only ``Feed.follow`` reads the engine journal, including its
+    terminal tail. A refusal names its unread range without promising a later read; no window row owns an exact seq.
+    The window commits only after emission."""
     task_id = str(getattr(ctx, "task_id", "") or "")
     memo = _memo(task_id, run_id)
     shown_cursor(ctx, task_id, run_id, after_seq)

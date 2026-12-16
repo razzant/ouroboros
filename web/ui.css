@@ -293,7 +293,7 @@
     --sidebar-min-width: 270px;
     /* The widest sidebar column (style.css adds --nav-rail-extra for the docked box; panel_widths.js reads this). */
     --sidebar-max-width: 560px;
-    /* A docked room holds the fully folded composer, a question count and Latest's reserved end on one line. */
+    /* A docked room holds the folded composer and a question count on one line; Latest floats above the narrow line. */
     --room-min-width: 320px;
     /* A wide room's reading column (DESIGN "A wide room reads in one column"): px like the type, so a line keeps its
        characters; 960 keeps the left voice's 760px measure, its 80 %. */
@@ -1046,6 +1046,7 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
      page never hides the reserved line or words a result by hand.
    - .ui-disclosure — main vs Details, on a details element: a quiet summary with one caret. A page draws no marker
      of its own.
+   - .harness-login-card — shared sign-in card in Setup and Settings; exact profile identifiers wrap rather than clip.
    - .ui-caret — that caret on any other fold (a button or a grid row saying aria-expanded, a summary with its own
      layout): the set's chevron from --ui-caret at --ui-caret-size, to the line's end while closed, down when open;
      one rule for its turn, reduced motion and forced colours. A page gives it its place, never its drawing.
@@ -2484,6 +2485,8 @@ html[data-layout="stack"] { --search-h: 44px; }
     min-width: 0;
     overflow-wrap: anywhere;
 }
+/* Setup and Settings show the same card: keep an exact account identifier readable in both its heading and lead. */
+.harness-login-card { min-inline-size: 0; overflow-wrap: anywhere; }
 
 /* ---- The shared dialog (confirm_dialog.js and every dialog drawn on these classes) ---------------------------------
    One veil and one box. The backdrop is the theme's --scrim over the whole window (U020), and it scrolls a dialog
@@ -2635,9 +2638,10 @@ body.keyboard-open .ui-modal { margin-block: 0 auto; }
    page's own small control adds .ui-hit-area, style.css gives a page's links the same extension, and in the product
    documents every disclosure's summary has it (a summary that draws its own ::after caret keeps it: that rule is as
    specific and later). Where a reach would cover a neighbour or be clipped, the minimum is the control's own height
-   instead (DESIGN "Touch and containment"): a row that wraps on a phone and a strip that scrolls set it through the
+   instead (DESIGN "Touch and containment"): rows that wrap and strips that scroll set it through the
    control tokens on their scope (--control-h, and --control-h-sm for the small capsules in it; the lock writes the
-   box); a disclosure's summary, words without a body, takes it below, and so does a field. */
+   box); a disclosure's summary, words without a body, takes it below, and so does a field and, as its least width, a
+   filter chip (a longer label keeps its own: the rail scrolls or wraps it). */
 .ui-hit-area, .btn, .app-tab, .filter-chip, .theme-choice, .ui-segment,
 :root:where(.ouro-ui) summary { position: relative; }
 @media (pointer: coarse) {
@@ -2646,6 +2650,11 @@ body.keyboard-open .ui-modal { margin-block: 0 auto; }
         content: "";
         position: absolute;
         inset: var(--ui-hit-inset);
+    }
+    .filter-chip {
+        min-width: var(--touch-target-min);
+        flex-shrink: 0;
+        justify-content: center;
     }
     /* A disclosure stacked under controls or under another one: its line of words is the minimum tall, so its reach
        covers neither (its look stays a line: the summary has no body). A menu's items stack the same way. A field is a

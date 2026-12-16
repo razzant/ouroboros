@@ -160,9 +160,9 @@ def test_the_saved_copy_answers_at_once_while_a_refresh_runs_and_a_failure_keeps
     else:
         # The new tag names an already measured commit: its README enrichment is
         # outside the per-commit try, so a failed batch keeps the saved snapshot.
-        from supervisor import git_ops
-        temporary = git_ops.tempfile.TemporaryFile
-        monkeypatch.setattr(git_ops.tempfile, "TemporaryFile",
+        from ouroboros import work_domain
+        temporary = work_domain.tempfile.TemporaryFile
+        monkeypatch.setattr(work_domain.tempfile, "TemporaryFile",
                             lambda **kw: (_ for _ in ()).throw(OSError("disk full")))
     snapshot_bytes = (data / eh.SNAPSHOT_REL).read_bytes()
     assert owner.projection(str(repo), str(data))["refresh"]["state"] == "running"
@@ -175,7 +175,7 @@ def test_the_saved_copy_answers_at_once_while_a_refresh_runs_and_a_failure_keeps
     assert owner.projection(str(repo), str(data))["refresh"]["state"] == "failed", "the same tags are not retried by themselves"
     monkeypatch.setattr(eh, "refresh", real)
     if failure == "prepared_stdin":
-        monkeypatch.setattr(git_ops.tempfile, "TemporaryFile", temporary)
+        monkeypatch.setattr(work_domain.tempfile, "TemporaryFile", temporary)
     assert owner.projection(str(repo), str(data), force=True)["refresh"]["state"] == "running"
     owner.join(10)
     assert len(owner.projection(str(repo), str(data))["versions"]) == 5

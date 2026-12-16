@@ -233,7 +233,8 @@ def test_a_pool_worker_frees_the_cycles_of_an_ended_turn_before_it_waits_again(t
         gc.enable()
 
 
-def test_a_pooled_task_publishes_its_start_phases_until_its_first_call(tmp_path):
+@pytest.mark.parametrize("dispatch_evidence", [None, "started"])
+def test_a_pooled_task_publishes_its_start_phases_until_its_first_call(tmp_path, dispatch_evidence):
     """#2862: a pooled root's endpoint feeds the same start-phase producer as a carried turn (``TurnPhaseFrames``):
     one execution, its attempt, forward only, nothing after its body ended and no direct-turn receipt."""
     from supervisor.worker_process import run_worker_task
@@ -250,7 +251,8 @@ def test_a_pooled_task_publishes_its_start_phases_until_its_first_call(tmp_path)
         turn.put({"type": "log_event", "data": {"type": "context_building_finished", "task_id": tid}})
         turn.put({"type": "main_llm_call_state", "task_id": tid, "llm_call_id": "c1", "phase": "started"})
         turn.put({"type": "main_llm_call_state", "task_id": tid, "llm_call_id": "c1", "phase": "observed",
-                  "model_activity": {"phase": "awaiting_response"}})
+                  "model_activity": {"phase": "awaiting_response"},
+                  **({"dispatch_evidence": dispatch_evidence} if dispatch_evidence else {})})
         turn.put({"type": "log_event", "data": {"type": "context_building_started", "task_id": tid}})  # a later round
         return []
 
@@ -261,8 +263,8 @@ def test_a_pooled_task_publishes_its_start_phases_until_its_first_call(tmp_path)
     held["endpoint"].put({"type": "log_event", "data": {"type": "context_building_started", "task_id": "pooled-root"}})
     phases = [frame for frame in captured if frame.get("type") == "direct_turn_phase"]
     # Its first frame leaves at the start (the slot's row says Preparing and is bound to this execution at once).
-    assert [frame["phase"] for frame in phases] == ["started", "context_building", "context_built", "requested",
-                                                    "dispatched"]
+    expected = ["started", "context_building", "context_built", "requested"]
+    assert [frame["phase"] for frame in phases] == expected + (["dispatched"] if dispatch_evidence else [])
     assert {(frame["task_id"], frame["task_attempt"], frame["worker_id"]) for frame in phases} == {("pooled-root", 2, 3)}
     assert len({frame["execution_id"] for frame in phases}) == 1
     assert not any("direct_turn" in frame for frame in captured), "a pooled execution leaves no direct-turn receipt"

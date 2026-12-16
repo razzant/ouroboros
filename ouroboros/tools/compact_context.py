@@ -9,9 +9,11 @@ import json
 import math
 import threading
 from collections import Counter
+from dataclasses import asdict
 from pathlib import Path
 from typing import List
 
+from ouroboros.store_connections import StoreBusy
 from ouroboros.tools.registry import ToolEntry
 
 log = logging.getLogger(__name__)
@@ -35,12 +37,79 @@ def receipt_head(receipt: dict, observed, candidate: list) -> dict:
     candidate and was not in the observed view; a refused request or a transfer that reused a note names none)."""
     from ouroboros.context_source_view import fold_note_position
 
-    wrote = (observed is not None and fold_note_position(candidate, receipt) is not None
-             and fold_note_position(observed, receipt) is None)
     if receipt["status"] == "selection_not_exposed":
         return {"status": receipt["status"], "reason": "Full delivery was not established for a unit needed by this choice; "
                 "no note or replacement was applied. Inspect the current view before selecting again."}
+    if receipt["status"] == "selection_failed":  # fixed words; the error itself stays on the receipt and its event
+        reason = receipt.get("reason") or "Fold not applied. The view and review selection are unchanged."
+        if receipt.get("retry_later"):
+            reason += " Store busy. Inspect the current view before a fresh fold; no new review needed."
+        return {"status": receipt["status"], "reason": reason}
+    wrote = (observed is not None and fold_note_position(candidate, receipt) is not None
+             and fold_note_position(observed, receipt) is None)
     return {"status": receipt["status"], **({"note": "view:" + receipt["selection_fingerprint"]} if wrote else {})}
+
+
+SELECTION_FAILURES = (OSError, ValueError, TypeError, KeyError, StoreBusy)  # ``selection_failure`` sorts them
+RECEIPT_RETENTION_FAILURES = (OSError, ValueError, StoreBusy)
+
+
+def receipt_retention_error(exc: BaseException) -> str:
+    """A busy canonical read doesn't invalidate the already saved local receipt."""
+    from ouroboros.review_history import read_refusal
+
+    refusal = read_refusal(exc)
+    if isinstance(refusal, StoreBusy) and refusal.reason != "contention":
+        raise refusal
+    return f"{type(exc).__name__}: {exc}"
+
+
+def selection_failure(receipt: dict, exc: BaseException, *, publishing: bool = False) -> dict:
+    """``selection_failed``: reading, retaining or publishing the fold's review selection failed, so nothing of the fold
+    applies. Report only the input's identity, retained source addresses and the refusal, independent of the candidate's
+    fields. Before publication there is no selection write. At publication a busy write with unconfirmed rollback
+    propagates; a non-contention StoreBusy also propagates."""
+    from ouroboros.review_history import read_refusal
+
+    refusal = read_refusal(exc)
+    if isinstance(refusal, StoreBusy) and (refusal.reason != "contention" or (
+            publishing and getattr(refusal, "rollback_confirmed", None) is not True)):
+        raise refusal
+    return {"status": "selection_failed", "review_selection_error": f"{type(exc).__name__}: {exc}",
+            **{key: receipt[key] for key in ("before_transcript_sha256", "observed_view_revision", "checkpoint_ref",
+                                             "source_refs") if receipt.get(key)},
+            **({"retry_later": True} if refusal is not None else {})}
+
+
+def materialize_authored_view(messages, *, request, **inputs):
+    """Apply Main's required-read rule while restoring sources, before selecting or publishing anything."""
+    from ouroboros.context_compaction import compact_tool_history_llm
+    from ouroboros.review_history import complete_reads, read_refusal
+
+    try:
+        with complete_reads():
+            candidate, receipt = compact_tool_history_llm(messages, request=request, **inputs)
+    except SELECTION_FAILURES as exc:
+        if read_refusal(exc) is None:
+            raise  # unrelated errors are not fold refusals
+        return messages, selection_failure({
+            "before_transcript_sha256": request.transcript_sha256,
+            "observed_view_revision": request.expected_view_revision,
+            "source_refs": request.restore_unit_refs,
+        }, exc)
+    return candidate, asdict(receipt)
+
+
+def kept_view(messages: list, receipt: dict, measure) -> list:
+    """The next request after a fold that did not apply (``selection_failed``): the view as it was, every arrival with
+    it, and the receipt row (``receipt_head``) when ``measure`` (the current memory form and tools) fits them; else the
+    view alone, the status kept. Nothing of the discarded candidate (note, saving, measurement, address) is in the row."""
+    told = [*messages, receipt_row(receipt_head(receipt, None, messages))]
+    try:
+        fit = measure(copy.deepcopy(told))
+        return told if fit.get("accepted") is True and fit.get("capacity_deficit_tokens") in (0, None) else messages
+    except Exception:  # noqa: BLE001 -- a row whose fit cannot be measured is not sent
+        return messages
 
 
 _WROTE_NOTE = receipt_row({"status": "applied", "note": ""})["content"][:-2]  # the row's head up to the note's id

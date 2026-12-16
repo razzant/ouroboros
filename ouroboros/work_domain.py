@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import io
 import logging
 import os
@@ -38,6 +39,8 @@ import tarfile
 import tempfile
 import uuid
 from typing import Any, BinaryIO, Dict, Iterator, List, Optional, Sequence, Tuple
+
+from ouroboros.work_domain_commands import local_runner, stdin_source, work_runner
 
 log = logging.getLogger(__name__)
 
@@ -58,8 +61,8 @@ class WorkDomainRefused(ValueError):
 
 
 class WorkDomainUnsettled(OSError):
-    """A work-domain process ended without the container confirming its group ended. Its executor record is kept
-    for settlement (Panic, shutdown); what it produced stands in ``result`` and its effect may have happened."""
+    """The container group or the service's CLI tree did not confirm exit. Custody stays with that side;
+    what arrived stands in ``result`` and the effect may have happened."""
 
     process_not_started = False
 
@@ -68,18 +71,24 @@ class WorkDomainUnsettled(OSError):
         self.result = result
 
 
+def exit_unconfirmed(error: Exception) -> bool:
+    """A process may still use its staging, even if the caller treats the operation as best effort."""
+    return (isinstance(error, WorkDomainUnsettled) or getattr(error, "exit_observed", None) is False
+            or getattr(error, "process_not_started", None) is False)
+
+
 class Link(str):
     """A symbolic link's own text: a member ``import_tree`` places as a link, never a file of these bytes."""
 
 
 def _confirmed(result: subprocess.CompletedProcess, what: str) -> subprocess.CompletedProcess:
-    """``result`` when the container confirmed its group ended; else ``WorkDomainUnsettled`` carrying it, so no
-    consumer reads an unconfirmed end as an ordinary one."""
-    if getattr(result, "backend_settled", True):
+    """Keep the result, but never treat an unconfirmed process tree as an ordinary exit."""
+    backend, cli = getattr(result, "backend_settled", True), getattr(result, "cli_settled", True)
+    if backend and cli:
         return result
-    raise WorkDomainUnsettled(f"the work domain's {what} ended (exit {result.returncode}) without the container "
-                              "confirming its process group ended; its effect may have happened, and its executor "
-                              "record is kept for settlement", result)
+    unseen = " and ".join(side for side, seen in (("container process group", backend), ("local CLI tree", cli)) if not seen)
+    raise WorkDomainUnsettled(f"the work domain's {what}: exit of its {unseen} is unconfirmed; "
+                              "custody stays open and its effect may have happened", result)
 
 
 # --- which domain a path belongs to ---------------------------------------------------------------------------
@@ -168,6 +177,19 @@ def container_path(path: Any) -> str:
     return posixpath.join(backend, rest) if rest else backend
 
 
+def mapped_host_path(address: str) -> pathlib.Path:
+    """Reverse an exact work-domain POSIX address without resolving a service-side path."""
+    from ouroboros.workspace_executor_paths import map_backend_path_lexical
+
+    domain = _domain()
+    if domain is None:
+        raise WorkDomainRefused("No managed work-domain mapping; nothing was started")
+    path = map_backend_path_lexical(domain.executor, address, posix_names=True)
+    if container_path(path) != address:
+        raise WorkDomainRefused(f"{address!r} does not round-trip through the work-domain mappings")
+    return path
+
+
 def identity(path: Any) -> bool:
     """Whether the container spells this work path as the service does (an identical mapping): what Git prints
     there, and what a native run's engine reads, is then the service's spelling too."""
@@ -190,27 +212,6 @@ def staging_path(*parts: str) -> str:
 
 # --- one process in the work container, under the executor's custody ------------------------------------------
 
-def _stdin_source(stdin: Any) -> Tuple[Any, Optional[BinaryIO]]:
-    """``(Popen stdin, file this call owns)``: bytes ride an unlinked temporary file, never a pipe the wait writes
-    into: once macOS's system-wide pipe memory (16 MB) is spent it calls a small pipe writable while a write into it
-    blocks, so a command answering each line it reads (``git hash-object --stdin-paths``, ``check-ignore --stdin``)
-    waits on its unread answers while the wait waits on its input, past any timeout. A readable file goes as it is,
-    nothing is an empty stream."""
-    if stdin is None or stdin is subprocess.DEVNULL:
-        return subprocess.DEVNULL, None
-    if isinstance(stdin, (bytes, bytearray, str)):
-        owned = tempfile.TemporaryFile()
-        try:
-            owned.write(stdin.encode("utf-8") if isinstance(stdin, str) else bytes(stdin))
-            owned.seek(0)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                owned.close()
-            raise
-        return owned, owned
-    return stdin, None
-
-
 def run_in_work(argv: Sequence[Any], *, cwd: Any = None, env: Optional[Dict[str, str]] = None, stdin: Any = None,
                 stdout: Any = subprocess.PIPE, stderr: Any = subprocess.PIPE, timeout_sec: Optional[float] = None,
                 stop: Any = None) -> subprocess.CompletedProcess:
@@ -221,13 +222,13 @@ def run_in_work(argv: Sequence[Any], *, cwd: Any = None, env: Optional[Dict[str,
     a readable file; ``stdout``/``stderr`` PIPE (captured), a writable file (streamed) or DEVNULL. Before the start
     a refusal (no CLI, an unmapped folder, a ``network: none`` breach) says nothing started. After it the deadline
     or Stop now stops the launch's whole group in the container first (``AttachedLaunch.settle``), then the CLI;
-    ``backend_settled`` on the result says whether the container confirmed the group ended (False keeps the
-    executor's record, which Panic and shutdown settle)."""
+    ``backend_settled`` and ``cli_settled`` describe separate custody, which Panic and shutdown can settle."""
     from ouroboros.execution_domain import attached_launch
     from ouroboros.platform_layer import subprocess_new_group_kwargs
     from ouroboros.tool_custody import external_handoff
     from ouroboros.tools.shell_process import (
-        _kill_process_group,
+        CommandAdmissionClosed,
+        CommandStopped,
         communicate_or_stop,
         contained_popen,
         retire_tracked,
@@ -235,6 +236,12 @@ def run_in_work(argv: Sequence[Any], *, cwd: Any = None, env: Optional[Dict[str,
     )
 
     words = [os.fspath(part) if isinstance(part, os.PathLike) else str(part) for part in argv]
+
+    def check_start():
+        if stop is not None and stop() is True:
+            raise CommandAdmissionClosed("Stop closed this work-domain command before it started")
+
+    check_start()
     where = [container_path(cwd)] if cwd is not None else []
     script = ('cd -- "$1" 2>/dev/null || { printf "the work domain cannot enter %s\\n" "$1" >&2; exit 125; }; '
               'shift; exec env "$@"' if where else 'exec env "$@"')
@@ -243,58 +250,66 @@ def run_in_work(argv: Sequence[Any], *, cwd: Any = None, env: Optional[Dict[str,
     if launch is None:
         raise WorkDomainRefused("no managed execution domain: a work-domain process has nowhere to run")
     launch.require_cli()
-    launch.adopt()
     confirmed = external_handoff("work_domain_process")
-    source, owned = _stdin_source(stdin)
-    proc = None
+    proc = owned = None
     try:
+        source, owned = stdin_source(stdin)
+        check_start()
+        launch.adopt()
         with tracked_start() as publish:
+            check_start()  # adoption or admission may have waited; a no-start abandons the record
             proc = contained_popen(subprocess.Popen, launch.argv, env=launch.env, stdin=source, stdout=stdout,
                                    stderr=stderr, **subprocess_new_group_kwargs())
             publish(proc)
-    except BaseException:
-        if proc is None:  # Popen returned nothing: positive proof that no CLI, so nothing in the container, ran
-            confirmed()
-            launch.abandon()
+    except BaseException as exc:
         if owned is not None:
             owned.close()
+        if proc is None and getattr(exc, "process_not_started", True):
+            confirmed()
+            launch.abandon()
+        elif isinstance(exc, Exception):
+            if proc is not None:
+                with contextlib.suppress(CommandStopped):
+                    communicate_or_stop(proc, 0, lambda: True, launch.settle, tracked=True)
+            raise WorkDomainUnsettled("the work domain's CLI start or custody publication is unconfirmed",
+                                      subprocess.CompletedProcess(words, None)) from exc
         raise
     settled: Optional[bool] = None
 
-    def end() -> bool:  # Stop now, or the deadline: the container's group first, then the CLI
+    def end_backend() -> bool:  # the container's group first; communicate_or_stop requests the CLI's end next
         nonlocal settled
+        settled = False  # a failed control is unknown; do not send it again in this call
         settled = launch.settle()
-        _kill_process_group(proc)
         return settled
 
     try:
         try:
-            out, err = communicate_or_stop(proc, timeout_sec, stop, end)
-        except subprocess.TimeoutExpired as exc:  # the wait ran ``end``; what arrived before the kill rides on it
-            if not settled:
-                # The same CompletedProcess every other writer of this error carries; the command's own exit is
-                # unknown (None), never the host's kill and never an invented zero.
-                observed = subprocess.CompletedProcess(words, None, exc.output, exc.stderr)
-                observed.backend_settled, observed.timed_out = False, True
-                raise WorkDomainUnsettled("the work domain timed out without the container confirming its process "
-                                          "group ended; its effect may have happened, and its executor record is "
-                                          "kept for settlement", observed) from exc
-            exc.tree_ended = True
+            out, err = communicate_or_stop(proc, timeout_sec, stop, end_backend, tracked=True)
+        except CommandStopped as exc:
+            exc.tree_ended = exc.exit_observed
             raise
+        except Exception as exc:
+            observed = subprocess.CompletedProcess(words, None, getattr(exc, "output", None), getattr(exc, "stderr", None))
+            observed.backend_settled, observed.cli_settled = bool(settled), getattr(exc, "local_exit_observed", False)
+            observed.timed_out = isinstance(exc, subprocess.TimeoutExpired)
+            try:
+                _confirmed(observed, "interrupted command")
+            except WorkDomainUnsettled as unconfirmed:
+                raise unconfirmed from exc
+            exc.tree_ended = True  # both backend and CLI, not just a returned CLI status
+            raise
+        result = subprocess.CompletedProcess(words, proc.returncode, out, err)
+        result.cli_settled = retire_tracked(proc)
+        try:
+            result.backend_settled = end_backend()
+        except Exception as exc:
+            raise WorkDomainUnsettled("the work domain's container process group did not confirm exit", result) from exc
+        return result
     finally:
-        retire_tracked(proc)
         if proc.poll() is not None:
-            confirmed()
-        if settled is None:  # the CLI's end is not the group's: confirmed in the container, else kept recorded
-            settled = launch.settle()
+            confirmed()  # the handoff names the local root; tracked retirement owns its tree
         if owned is not None:
             owned.close()
-    result = subprocess.CompletedProcess(words, proc.returncode, out, err)
-    result.backend_settled = bool(settled)
-    if not settled:
-        log.warning("Work-domain process %s ended without the container confirming its group ended; its executor "
-                    "record is kept for settlement", words[:3])
-    return result
 
 
 def _forwarded(env: Optional[Dict[str, str]]) -> Dict[str, str]:
@@ -354,27 +369,26 @@ def _work_location(cmd: Sequence[Any], cwd: Any, env: Optional[Dict[str, str]]) 
     return spellings[0] if cwd is not None else work_spelling(base) or spellings[0]
 
 
-def run(cmd: Sequence[Any], *, local_runner=None, **kwargs: Any) -> subprocess.CompletedProcess:
+def run(cmd: Sequence[Any], *, local_run: Any = None, stop: Any = None, **kwargs: Any) -> subprocess.CompletedProcess:
     """``subprocess.run`` for a command that may act on a work folder: unchanged (the very same call, ``input`` bytes
-    read from a file as in the work domain, ``_stdin_source``, or from the stdlib's pipe when no temporary file can be
+    read from a file as in the work domain, ``stdin_source``, or from the stdlib's pipe when no temporary file can be
     made) unless its folder is the work domain's (``_work_location``); then it runs there (``run_in_work``) with its
     own options — ``input``/``stdin``, captured or streamed output, ``text``/``encoding``/``errors``, ``timeout`` and
     ``check`` —
-    and only Git's and the locale's variables crossing (``_forwarded``). Absolute work paths in its arguments take
-    the container's spelling. ``local_runner`` selects a custodied local executor after the same domain check."""
+    and only Git's and the locale's variables crossing (``_forwarded``). Absolute work paths take the container's
+    spelling. ``stop`` is the container wait's reader; a caller owning the local process supplies ``local_run``."""
     where = _work_location(cmd, kwargs.get("cwd"), kwargs.get("env"))
-    if not where and local_runner is not None:
-        return local_runner(cmd, **kwargs)
     if not where:
+        local_run = local_run or local_runner(subprocess.run)
         if isinstance(kwargs.get("input"), (bytes, bytearray)) and kwargs.get("stdin") is None:
             try:
-                source, owned = _stdin_source(kwargs["input"])
+                source, owned = stdin_source(kwargs["input"])
             except OSError:
                 log.debug("No temporary file for a command's input; it rides the stdlib's pipe", exc_info=True)
             else:
                 with owned:
-                    return subprocess.run(cmd, **{**kwargs, "input": None, "stdin": source})
-        return subprocess.run(cmd, **kwargs)
+                    return local_run(cmd, **{**kwargs, "input": None, "stdin": source})
+        return local_run(cmd, **kwargs)
     capture = kwargs.pop("capture_output", False)
     stdout = subprocess.PIPE if capture else kwargs.pop("stdout", None)
     stderr = subprocess.PIPE if capture else kwargs.pop("stderr", None)
@@ -386,7 +400,6 @@ def run(cmd: Sequence[Any], *, local_runner=None, **kwargs: Any) -> subprocess.C
     check, timeout = kwargs.pop("check", False), kwargs.pop("timeout", None)
     env = _forwarded(kwargs.pop("env", None))
     kwargs.pop("cwd", None)
-    stop = kwargs.pop("stop", None)
     for ignored in ("close_fds", "start_new_session", "creationflags", "startupinfo"):
         kwargs.pop(ignored, None)
     if kwargs:
@@ -394,16 +407,16 @@ def run(cmd: Sequence[Any], *, local_runner=None, **kwargs: Any) -> subprocess.C
     words = [str(part) for part in cmd]
     words = [container_path(word) if word.startswith("/") and word != os.devnull and work_spelling(word) else word
              for word in words]
-    result = run_in_work(words, cwd=where, env=env, stdin=stdin, stdout=stdout, stderr=stderr,
-                         timeout_sec=timeout, stop=stop)
+    result = work_runner(run_in_work)(words, cwd=where, env=env, stdin=stdin, stdout=stdout, stderr=stderr,
+                                      timeout_sec=timeout, stop=stop)
+    _confirmed(result, " ".join(words[:2]))  # preserve undecoded output when either exit is unconfirmed
     out, err = result.stdout, result.stderr
     if text:
         decode = lambda raw: (raw.decode(encoding or "utf-8", errors or "strict").replace("\r\n", "\n").replace("\r", "\n")  # noqa: E731
                               if isinstance(raw, bytes) else raw)
         out, err = decode(out), decode(err)
     completed = subprocess.CompletedProcess(list(cmd), result.returncode, out, err)
-    completed.backend_settled = result.backend_settled
-    _confirmed(completed, " ".join(words[:2]))  # an unconfirmed end raises, its bytes in the exception's result
+    completed.backend_settled = completed.cli_settled = True
     if check and completed.returncode:
         raise subprocess.CalledProcessError(completed.returncode, list(cmd), out, err)
     return completed
@@ -431,13 +444,12 @@ def run_into(sink: BinaryIO, cmd: Sequence[Any], **kwargs: Any) -> Tuple[subproc
 
 # --- files in the work domain ---------------------------------------------------------------------------------
 
-def _effect(verb: str, path: str, argv: List[str], *, data: Any = None, timeout_sec: float = _WRITE_TIMEOUT_SEC) -> None:
-    result = run_in_work(argv, stdin=data, timeout_sec=timeout_sec)
+def _effect(verb: str, path: str, argv: List[str], *, data: Any = None, timeout_sec: float = _WRITE_TIMEOUT_SEC,
+            run_work: Any = None) -> None:
+    result = (run_work or work_runner(run_in_work))(argv, stdin=data, timeout_sec=timeout_sec)
     if result.returncode != 0:
         detail = (result.stderr or b"").decode("utf-8", "replace").strip()[:300] or str(result.returncode)
-        if not result.backend_settled:
-            raise WorkDomainUnsettled(f"the work domain did not {verb} {path} ({detail}), and the container did not "
-                                      "confirm its process group ended; its executor record is kept", result)
+        _confirmed(result, f"{verb} of {path} ({detail})")
         raise OSError(f"the work domain did not {verb} {path} ({detail})")
     _confirmed(result, f"{verb} of {path}")
 
@@ -485,20 +497,20 @@ def remove(path: Any) -> None:
     _effect("remove", str(path), ["rm", "-f", "--", container_path(path)])
 
 
-def remove_tree(path: Any, *, local: Any = None) -> None:
+def remove_tree(path: Any, *, local: Any = None, run_work: Any = None) -> None:
     """Remove a folder and everything in it: a work folder AS the work domain (``rm -rf``), any other by the caller's
     own ``local`` removal (``shutil.rmtree`` by default)."""
     if not work_spelling(path):
         return (local or shutil.rmtree)(path)
-    _effect("remove", str(path), ["rm", "-rf", "--", container_path(path)])
+    _effect("remove", str(path), ["rm", "-rf", "--", container_path(path)], run_work=run_work)
 
 
-def copy_file(source: Any, target: Any) -> None:
+def copy_file(source: Any, target: Any, *, run_work: Any = None) -> None:
     """``shutil.copy2`` (mode and times kept); between work paths ``cp -p`` AS the work domain."""
     if not (work_spelling(source) or work_spelling(target)):
         shutil.copy2(source, target)
         return
-    _effect("copy", str(source), ["cp", "-p", "--", container_path(source), container_path(target)])
+    _effect("copy", str(source), ["cp", "-p", "--", container_path(source), container_path(target)], run_work=run_work)
 
 
 def remove_empty_dir(path: Any) -> None:
@@ -514,47 +526,59 @@ def make_dir(path: Any, *, mode: Optional[int] = None) -> None:
                               "--", container_path(path)])
 
 
-def make_dirs(path: Any, *, mode: Optional[int] = None) -> None:
+def make_dirs(path: Any, *, mode: Optional[int] = None, run_work: Any = None) -> None:
     """``Path.mkdir(parents=True, exist_ok=True)``; work uses ``mkdir -p`` there, with mode only for a new leaf."""
     if not work_spelling(path):
         return pathlib.Path(path).mkdir(mode=mode if mode is not None else 0o777, parents=True, exist_ok=True)
     _effect("make", str(path), ["mkdir", "-p", *(["-m", format(mode & 0o7777, "o")] if mode is not None else []),
-                              "--", container_path(path)])
+                              "--", container_path(path)], run_work=run_work)
 
 
-def private_dir(beside: Any, prefix: str) -> pathlib.Path:
+def private_dir(beside: Any, prefix: str, *, run_work: Any = None) -> pathlib.Path:
     """A fresh private folder in ``beside``'s domain (``discard`` removes it): under the staging root's ``tmp``, made
     AS the work domain, for a work path; else ``tempfile.mkdtemp(prefix=prefix)`` as before."""
     if not work_spelling(beside):
         return pathlib.Path(tempfile.mkdtemp(prefix=prefix))
     folder = pathlib.Path(staging_path("tmp", f"{prefix}{uuid.uuid4().hex}"))
-    make_dirs(folder)
+    try:
+        make_dirs(folder, run_work=run_work)
+    except Exception as exc:
+        log.warning("Work-domain temporary directory %s was not confirmed created (%s)", folder, type(exc).__name__)
+        raise
     return folder
 
 
-def discard(folder: Any) -> None:
+def discard(folder: Any, *, run_work: Any = None) -> None:
     """Best-effort removal of a private folder: ``shutil.rmtree(ignore_errors=True)``, or AS the work domain."""
     with contextlib.suppress(Exception):
-        remove_tree(folder, local=lambda path: shutil.rmtree(path, ignore_errors=True))
+        remove_tree(folder, local=lambda path: shutil.rmtree(path, ignore_errors=True), run_work=run_work)
 
 
 def rename(source: Any, target: Any) -> None:
     _effect("rename", str(source), ["mv", "-f", "--", container_path(source), container_path(target)])
 
 
-def read_in_work(path: Any, *, limit: Optional[int] = None) -> bytes:
+def read_in_work(path: Any, *, limit: Optional[int] = None, timeout_sec: float = _READ_TIMEOUT_SEC) -> bytes:
     """A work file's bytes as the work domain reads it (its links followed in the container)."""
     target = container_path(path)
     argv = ["head", "-c", str(int(limit)), "--", target] if limit is not None else ["cat", "--", target]
-    result = run_in_work(argv, timeout_sec=_READ_TIMEOUT_SEC)
+    result = work_runner(run_in_work)(argv, env={"LC_ALL": "C", "QUOTING_STYLE": "literal"}, timeout_sec=timeout_sec)
+    _confirmed(result, f"read of {path}")
     if result.returncode != 0:
-        detail = (result.stderr or b"").decode("utf-8", "replace").strip()
-        if "No such file" in detail or "not found" in detail.lower():
+        # Do not turn launcher errors or diagnostics for another operand into ENOENT.
+        name = os.fsencode(target)
+        names = [name, b"'" + name + b"'"] if b"'" not in name and b"\\" not in name else [name]
+        subjects = [argv[0].encode("ascii") + b": " + field for field in names]
+        if argv[0] == "head":
+            subjects.extend(b"head: cannot open " + field + b" for reading" for field in names)
+        if result.returncode == 1 and not result.stdout and any(
+                result.stderr == subject + b": No such file or directory\n" for subject in subjects):
             raise FileNotFoundError(errno.ENOENT, "no such work file", str(path))
-        if "Is a directory" in detail:
+        detail = (result.stderr or b"").decode("utf-8", "replace").rstrip("\n")
+        if detail.endswith(": Is a directory"):
             raise IsADirectoryError(errno.EISDIR, "a work folder, not a file", str(path))
         raise OSError(f"the work domain did not read {path} ({detail[:300] or result.returncode})")
-    return _confirmed(result, f"read of {path}").stdout
+    return result.stdout
 
 
 def _confined_link(rel: str, link: str) -> bool:
@@ -636,8 +660,6 @@ def export_tree(root: Any, rels: Sequence[str], destination: Any, *, links: bool
     Every member is written by plain names from the destination's held descriptor: no received link (nor composed
     links, nor a name swapped beside the intake) is ever followed by a write, a folder creation or a copy.
     Returns ``[{path, size, sha256}]`` (a link: ``{path, link}``) as received."""
-    import hashlib
-
     wanted = [rel for rel in rels if rel]
     for rel in wanted:
         parts = pathlib.PurePosixPath(rel).parts
@@ -652,7 +674,7 @@ def export_tree(root: Any, rels: Sequence[str], destination: Any, *, links: bool
     with contextlib.ExitStack() as cleanup, tempfile.TemporaryFile() as raw:
         cleanup.callback(lambda: [os.close(fd) for fd in [top, *held.values()]])
         # macOS tar would add AppleDouble ``._*`` metadata members (refused as unrequested); others ignore this
-        result = run_in_work(["tar", "-c", "-f", "-", "-C", container_path(root), "--", *wanted],
+        result = work_runner(run_in_work)(["tar", "-c", "-f", "-", "-C", container_path(root), "--", *wanted],
                              env={"COPYFILE_DISABLE": "1"}, stdout=raw, timeout_sec=_READ_TIMEOUT_SEC * 5)
         if result.returncode != 0:
             detail = (result.stderr or b"").decode("utf-8", "replace").strip()[:300]
@@ -785,8 +807,6 @@ def measure(path: Any, sink: Any = None, *, strict: bool = False) -> Dict[str, A
     (regular files only, its identity checked after the open), else, for a link on its path, the work domain's own
     read streamed through a service temporary. ``strict`` (a policy-checked member) never falls back: a link or
     an unreadable folder on its path is the member's ``OSError``, as the service's own member check refuses it."""
-    import hashlib
-
     spelling = work_spelling(path)
     if not spelling:
         raise WorkDomainRefused(f"{path} is not a work-domain path")
@@ -815,13 +835,29 @@ def measure(path: Any, sink: Any = None, *, strict: bool = False) -> Dict[str, A
     except OSError as exc:
         if strict or exc.errno not in (errno.ELOOP, errno.EACCES, errno.EPERM, errno.ENOTDIR) or size:
             raise
-        with tempfile.TemporaryFile() as spool:
-            result = run_in_work(["cat", "--", container_path(spelling)], stdout=spool, timeout_sec=_READ_TIMEOUT_SEC)
-            if result.returncode != 0:
-                raise OSError(f"the work domain did not read {path}") from exc
-            spool.seek(0)
-            pour(spool)
-            _confirmed(result, f"read of {path}")  # the bytes poured into ``sink`` stand either way
+        result = None
+        spool = tempfile.TemporaryFile()
+        poured = False
+        try:
+            try:
+                result = work_runner(run_in_work)(["cat", "--", container_path(spelling)], stdout=spool, timeout_sec=_READ_TIMEOUT_SEC)
+                if result.returncode != 0:
+                    raise OSError(f"the work domain did not read {path}") from exc
+                spool.seek(0)
+                pour(spool)
+                poured = True
+            finally:
+                try:
+                    spool.close()
+                except OSError:
+                    if poured:  # close is the first failure; otherwise do not replace the read failure or Stop
+                        raise
+                    log.debug("The service spool did not close while unwinding a work-domain read", exc_info=True)
+        except Exception as failure:
+            if result is not None:
+                _confirmed(result, f"read of {path}, stopped by {type(failure).__name__}: {failure}")
+            raise
+        _confirmed(result, f"read of {path}")  # the bytes poured into ``sink`` stand either way
     return {"size": size, "sha256": digest.hexdigest()}
 
 
@@ -847,7 +883,7 @@ def is_wal_index(path: Any) -> bool:
         return False
 
 
-def exists(path: Any) -> bool:
+def exists(path: Any, *, run_work: Any = None) -> bool:
     """Whether a path exists (a link counts as itself). A work path is asked through the confined descent, a link
     on its path being the work domain's to answer."""
     spelling = work_spelling(path)
@@ -860,7 +896,7 @@ def exists(path: Any) -> bool:
         return False
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EACCES):
-            answer = run_in_work(["test", "-e", container_path(spelling)], timeout_sec=_READ_TIMEOUT_SEC)
+            answer = (run_work or work_runner(run_in_work))(["test", "-e", container_path(spelling)], timeout_sec=_READ_TIMEOUT_SEC)
             return _confirmed(answer, f"look at {path}").returncode == 0
         raise
 
@@ -877,9 +913,9 @@ def present(path: Any) -> Optional[bool]:
         return None
 
 
-def is_file(path: Any) -> bool:
+def is_file(path: Any, *, run_work: Any = None) -> bool:
     """``Path.is_file``; a work path by its own metadata (``kind``: a link there is not followed)."""
-    return kind(path) == "file" if work_spelling(path) else pathlib.Path(path).is_file()
+    return kind(path, run_work=run_work) == "file" if work_spelling(path) else pathlib.Path(path).is_file()
 
 
 def is_dir(path: Any) -> bool:
@@ -887,9 +923,9 @@ def is_dir(path: Any) -> bool:
     return kind(path) == "dir" if work_spelling(path) else pathlib.Path(path).is_dir()
 
 
-def lexists(path: Any) -> bool:
+def lexists(path: Any, *, run_work: Any = None) -> bool:
     """``os.path.lexists``; a work path through the confined descent (``exists``: a link counts as itself)."""
-    return exists(path) if work_spelling(path) else os.path.lexists(path)
+    return exists(path, run_work=run_work) if work_spelling(path) else os.path.lexists(path)
 
 
 def readlink(path: Any) -> str:
@@ -901,7 +937,7 @@ def readlink(path: Any) -> str:
         return os.readlink(name, dir_fd=directory.handle)
 
 
-def kind(path: Any) -> str:
+def kind(path: Any, *, run_work: Any = None) -> str:
     """``file``, ``dir``, ``link``, ``other`` or ``missing``, from a path's own metadata (never followed). A link
     on a work path's way (a folder made a link) makes it the work domain's own answer, resolved in its container."""
     try:
@@ -914,8 +950,8 @@ def kind(path: Any) -> str:
             raise
         script = ('if [ -L "$1" ]; then echo link; elif [ -d "$1" ]; then echo dir; elif [ -f "$1" ]; then echo file; '
                   'elif [ -e "$1" ]; then echo other; else echo missing; fi')
-        result = _confirmed(run_in_work(["sh", "-c", script, "sh", container_path(spelling)],
-                                        timeout_sec=_READ_TIMEOUT_SEC), f"look at {path}")
+        observed = (run_work or work_runner(run_in_work))(["sh", "-c", script, "sh", container_path(spelling)], timeout_sec=_READ_TIMEOUT_SEC)
+        result = _confirmed(observed, f"look at {path}")
         answer = (result.stdout or b"").decode("utf-8", "replace").strip()
         if result.returncode != 0 or answer not in ("link", "dir", "file", "other", "missing"):
             raise OSError(f"the work domain did not report the kind of {path}") from exc

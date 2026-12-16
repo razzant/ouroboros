@@ -28,16 +28,16 @@
   "version": "0.1.25"
  },
  "live_conversation": {
-  "content_hash": "2849875c43cb943cefaa34741d1abd653d0798e67a92456386ca5e64d72e5422",
-  "version": "0.1.59"
+  "content_hash": "4e925c6d71dc7f47586b558b74f0e20911e808c900e9c9eedec7889349622e32",
+  "version": "0.1.60"
  },
  "openai_realtime": {
   "content_hash": "89fb740bdb88cf45ec190adf781594e19e6b80f0073a1b3fa5752b7a9b13a680",
   "version": "0.1.21"
  },
  "telegram": {
-  "content_hash": "4ccea5b309232b0ce158a36ff357084ed02edd79c39d08e19e9cb6661a9e677c",
-  "version": "1.6.9"
+  "content_hash": "2a7c479c3c2652200bc8ddbabcd4f7ab019560c0a72d4e39f6923c846c074310",
+  "version": "1.6.10"
  },
  "templates": {
   "content_hash": "618fdf09134e2700d1a7fd2aefe51dde4d23e0c1ec30db7824852bbcb2016f62",

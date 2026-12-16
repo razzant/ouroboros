@@ -26,6 +26,21 @@ with these facts kept under its own mutex and nothing else:
   queued or in-flight original is never duplicated and never counted as a
   retry. Volatile: a new server generation starts empty; the durable outbox
   stays the authority on what is owed.
+* **Delivered activity.** Per delegated run (task, run), the journal seqs that
+  typed ``delegated_activity`` frames accepted here carried (``activity_spans``):
+  each queued or in-flight frame's exactly (the last drain's batch is in flight
+  until the next drain), the handled ones as a few disjoint spans. A frame whose room the
+  store was too busy to name can retry its binding read before sending (``activity_room_available``);
+  one the consumer finally could not place withdraws its own. A terminal
+  delivery samples this before reading retained ranges; its conditional put checks again
+  under this mutex. On overlap the caller re-frames off-lock; ordinary Feed puts keep their
+  stream facts. Like delivery membership, this index is volatile. Handled spans are bounded per run and in runs, dropping the
+  oldest when a batch retires, which only makes a later replay recover more. A frame whose send failed after the send
+  seam's door (its row written or retained, its transport begun) stays counted,
+  never sent again. A frame shown live whose row the store never kept (the
+  retry buffer's overflow, ``dialogue_retry``) stays counted, and a withdrawal
+  after a task's last terminal read is seen by no replay: both are accepted
+  best-effort losses.
 * **Lane depth and age.** Each envelope keeps the manager process's own
   monotonic stamp of its put; ``lane_facts`` answers per lane how many wait
   and how long the oldest has (the per-minute ``supervisor_load`` row reads
@@ -34,16 +49,36 @@ with these facts kept under its own mutex and nothing else:
 """
 from __future__ import annotations
 
+import contextvars
 import logging
 import queue
 import time
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
+from dataclasses import dataclass
 from multiprocessing.managers import SyncManager
 from typing import Any
 
 from supervisor.event_taxonomy import CONTROL_LANE, TELEMETRY_LANE, disposition_for
 
 log = logging.getLogger(__name__)
+
+_ACTIVITY_RUNS = 1024  # delegated runs whose delivered spans the bus keeps; the least recently put is dropped first
+_ACTIVITY_SPANS = 64  # disjoint spans kept per run; the lowest, the likeliest already stored, is dropped first
+activity_room_retry = contextvars.ContextVar("activity_room_retry", default=None)
+
+
+@dataclass
+class RetainedActivityPut:
+    """One recovery frame's local handoff through the progress callback, even through a wrapper that discards
+    its return. Never serialized as progress metadata. None: no conditional call; False: no acceptance receipt;
+    a list: overlap (empty when accepted)."""
+
+    run: tuple[str, str]
+    result: list[tuple[int, int]] | bool | None = None
+
+
+retained_activity_put: contextvars.ContextVar[RetainedActivityPut | None] = contextvars.ContextVar(
+    "retained_activity_put", default=None)
 
 
 def idle_input_addresses(event: Any) -> frozenset[str]:
@@ -101,6 +136,66 @@ def answers_delivery_key(task_id: str) -> str:
     return f"answers:{task_id}"
 
 
+def merge_spans(spans: Any) -> list[tuple[int, int]]:
+    """Inclusive seq spans as sorted disjoint ones; only touching or overlapping spans join, a hole never fills."""
+    merged: list[tuple[int, int]] = []
+    for first, last in sorted(spans):
+        if merged and first <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], last))
+        else:
+            merged.append((first, last))
+    return merged
+
+
+def minus_spans(spans: Any, cuts: Any) -> list[tuple[int, int]]:
+    """The seqs of ``spans`` outside every span of ``cuts``, as sorted disjoint inclusive spans."""
+    left, remaining = [], iter(merge_spans(cuts))
+    cut = next(remaining, None)
+    for first, last in merge_spans(spans):
+        while cut is not None and cut[0] <= last:
+            if cut[1] >= first:
+                if cut[0] > first:
+                    left.append((first, cut[0] - 1))
+                first = cut[1] + 1
+                if cut[1] >= last:
+                    break  # a cut can also cover one or more later spans
+            cut = next(remaining, None)
+        if first <= last:
+            left.append((first, last))
+    return left
+
+
+def activity_spans(record: Any) -> list[tuple[int, int]]:
+    """The journal seqs a typed ``delegated_activity`` record shows exactly (``ouroboros/delegate_activity.py``): its
+    ``(after_seq, source.read_through]`` outside its own gaps, as inclusive spans. Nothing for a window or provisional
+    record, a malformed one or one without its run: never the observed fence (``through_seq``), a hole, or its text.
+    An ``unreadable`` gap is a served line this reader could not use, the same in every range that holds it: shown as
+    such, it is carried. A seq not served (``not_served``) stays out for a later range to fill, and so does an older
+    record's folded ``not_read`` run (``delegate_activity._frames`` writes none), which may span seqs not served."""
+    source = record.get("source") if isinstance(record, dict) else None
+    if not isinstance(source, dict) or source.get("kind") != "run_events" or source.get("provisional"):
+        return []
+    after, through, gaps = record.get("after_seq"), source.get("read_through"), record.get("gaps") or []
+    if not (type(after) is int and type(through) is int and 0 <= after < through and isinstance(gaps, list)
+            and all(isinstance(record.get(key), str) and record[key] for key in ("task_id", "run_id"))):
+        return []
+    holes = [(gap.get("after_seq"), gap.get("through_seq")) for gap in gaps if isinstance(gap, dict)]
+    if len(holes) != len(gaps) or any(type(a) is not int or type(b) is not int or a >= b for a, b in holes):
+        return []
+    return minus_spans([(after + 1, through)],
+                       [(a + 1, b) for (a, b), gap in zip(holes, gaps) if gap.get("reason") != "unreadable"])
+
+
+def carried_activity(event: Any) -> tuple[tuple[str, str], list[tuple[int, int]]] | None:
+    """A progress send's typed delegated-activity record of the frame's own task: its (task, run) and the seqs it
+    shows; None for anything else (another send, a record of another task)."""
+    typed = isinstance(event, dict) and event.get("type") == "send_message" and event.get("is_progress") is True
+    meta = event.get("progress_meta") if typed else None
+    record = meta.get("delegated_activity") if isinstance(meta, dict) else None
+    spans = activity_spans(record) if isinstance(record, dict) and record.get("task_id") == event.get("task_id") else []
+    return ((record["task_id"], record["run_id"]), spans) if spans else None
+
+
 class ObservedEventQueue(queue.Queue):
     """The manager's ordinary FIFO with two lanes and two indexes, not another bus."""
 
@@ -108,6 +203,9 @@ class ObservedEventQueue(queue.Queue):
         self._lanes: dict[str, deque] = {CONTROL_LANE: deque(), TELEMETRY_LANE: deque()}
         self._pending: Counter[str] = Counter()
         self._outstanding: Counter[str] = Counter()
+        self._activity: OrderedDict[tuple[str, str], list[tuple[int, int]]] = OrderedDict()  # handled, bounded
+        self._carrying: dict[tuple[str, str], Counter[tuple[int, int]]] = {}  # queued frames' spans, exact
+        self._taken: list[tuple[tuple[str, str], list[tuple[int, int]]]] = []  # the last drain's, in flight
 
     def _qsize(self) -> int:
         return sum(len(lane) for lane in self._lanes.values())
@@ -116,7 +214,7 @@ class ObservedEventQueue(queue.Queue):
         addresses = idle_input_addresses(item)
         # Retain the addresses by value: an in-process producer may keep or
         # mutate its original dict, while the manager transport copies it.
-        self._lanes[event_lane(item)].append((item, addresses, time.monotonic()))
+        self._lanes[event_lane(item)].append((item, addresses, time.monotonic(), self._carry(carried_activity(item))))
         self._pending.update(addresses)
         delivery_id = outstanding_delivery_id(item)
         if delivery_id:
@@ -124,16 +222,39 @@ class ObservedEventQueue(queue.Queue):
         if task_id := outstanding_answers_task(item):
             self._outstanding[answers_delivery_key(task_id)] += 1  # released by the consumer's same per-event receipt
 
+    def _carry(self, carried: Any, step: int = 1) -> Any:
+        """Count a queued frame's spans in (``step`` 1) or out (-1) of ``_carrying``; the frame's claim, unchanged."""
+        if carried:
+            counts = self._carrying.setdefault(carried[0], Counter())
+            for span in carried[1]:
+                counts[span] += step
+                if counts[span] <= 0:
+                    del counts[span]
+            if not counts:
+                del self._carrying[carried[0]]
+        return carried
+
+    def _retire(self) -> None:
+        """The consumer took a new batch, so the last one was handled: its claims join the bounded handled spans."""
+        for run, spans in self._taken:
+            self._activity[run] = merge_spans([*self._activity.pop(run, ()), *spans])[-_ACTIVITY_SPANS:]
+            if len(self._activity) > _ACTIVITY_RUNS:
+                self._activity.popitem(last=False)
+        self._taken = []
+
     def _take(self) -> tuple:
         lane = self._lanes[CONTROL_LANE] or self._lanes[TELEMETRY_LANE]
-        item, addresses, put_at = lane.popleft()
+        item, addresses, put_at, carried = lane.popleft()
         for address in addresses:
             self._pending[address] -= 1
             if not self._pending[address]:
                 del self._pending[address]
+        if self._carry(carried, -1):
+            self._taken.append(carried)
         return item, put_at
 
     def _get(self) -> Any:
+        self._retire()
         return self._take()[0]
 
     def drain(self, max_items: int) -> list:
@@ -148,6 +269,7 @@ class ObservedEventQueue(queue.Queue):
         is untouched (the consumer releases each send after its handler, as before).
         """
         with self.mutex:
+            self._retire()
             taken, now = [self._take() for _ in range(min(max(0, int(max_items)), self._qsize()))], time.monotonic()
             taken = [(item, put_at, round(now - put_at, 3)) for item, put_at in taken]
             if taken:
@@ -162,8 +284,10 @@ class ObservedEventQueue(queue.Queue):
         """
         with self.mutex:
             for item, put_at, *_waited in reversed(list(envelopes)):
-                addresses = idle_input_addresses(item)
-                self._lanes[event_lane(item)].appendleft((item, addresses, put_at))
+                addresses, carried = idle_input_addresses(item), carried_activity(item)
+                if carried in self._taken:  # queued again, not handled: exact until it is taken and retired
+                    self._taken.remove(carried)
+                self._lanes[event_lane(item)].appendleft((item, addresses, put_at, self._carry(carried)))
                 self._pending.update(addresses)
             if envelopes:
                 self.not_empty.notify(len(envelopes))
@@ -207,6 +331,48 @@ class ObservedEventQueue(queue.Queue):
             else:
                 self._outstanding.pop(key, None)
 
+    def delivered_activity(self, task_id: str, run_id: str) -> list[tuple[int, int]]:
+        """The seq spans of TASK's delegated RUN that frames accepted by this bus carried (``carried_activity``)."""
+        with self.mutex:
+            return self._activity_under_mutex((str(task_id), str(run_id)))
+
+    def _activity_under_mutex(self, run: tuple[str, str]) -> list[tuple[int, int]]:
+        return merge_spans([*self._activity.get(run, ()), *self._carrying.get(run, ()),
+                            *(span for taken, spans in self._taken if taken == run for span in spans)])
+
+    def put_retained_activity(self, event: Any) -> list[tuple[int, int]]:
+        """Accept a recovery frame only if none of its seqs are already carried. Return just the intersecting
+        spans on refusal, leaving the queue alone: the reader alone knows how to re-frame text, gaps and counts.
+        An empty list confirms acceptance. Uses the same nowait admission and accounting as outbox replay."""
+        carried = carried_activity(event)
+        with self.not_full:
+            if carried is not None:
+                run, spans = carried
+                missing = minus_spans(spans, self._activity_under_mutex(run))
+                if missing != spans:
+                    return minus_spans(spans, missing)
+            self._put_nowait_under_mutex(event)
+        return []
+
+    def _put_nowait_under_mutex(self, event: Any) -> None:
+        if 0 < self.maxsize <= self._qsize():
+            raise queue.Full
+        self._put(event)
+        self.unfinished_tasks += 1
+        self.not_empty.notify()
+
+    def forget_activity(self, task_id: str, run_id: str, spans: list) -> None:
+        """The consumer's receipt for a frame that reached no room: its spans no longer count as delivered. A frame
+        in flight (the batch being handled until the next drain) gives up only its own claim; the seqs a handled frame
+        showed earlier stay carried. Once its batch retired, the same receipt cuts them."""
+        run = (str(task_id), str(run_id))
+        with self.mutex:
+            if (claim := (run, [(first, last) for first, last in spans])) in self._taken:  # the frame in flight
+                self._taken.remove(claim)  # its own claim goes; another frame's of the same seqs stays
+                return  # what retired was other frames' own
+            if run in self._activity:  # a hole cut inside splits a span: the bound holds here too
+                self._activity[run] = minus_spans(self._activity[run], spans)[-_ACTIVITY_SPANS:]
+
     def put_unless_outstanding(self, event: Any) -> bool:
         """Enqueue atomically unless a send of the same ``delivery_id`` is queued or in flight.
 
@@ -218,11 +384,7 @@ class ObservedEventQueue(queue.Queue):
             delivery_id = outstanding_delivery_id(event)
             if delivery_id and self._outstanding.get(delivery_id):
                 return False
-            if 0 < self.maxsize <= self._qsize():
-                raise queue.Full
-            self._put(event)
-            self.unfinished_tasks += 1
-            self.not_empty.notify()
+            self._put_nowait_under_mutex(event)
             return True
 
 
@@ -279,6 +441,112 @@ def answers_delivery_outstanding(event_queue: Any, task_id: str) -> bool | None:
     except Exception:
         log.warning("Supervisor answer delivery is unobservable for %s", task_id, exc_info=True)
         return None
+
+
+def delivered_activity(event_queue: Any, task_id: str, run_id: str) -> list[tuple[int, int]] | None:
+    """``ObservedEventQueue.delivered_activity`` read outside Q, through any endpoint that forwards it (a worker's
+    ``TurnEventQueue``). ``None`` = unobservable: a terminal replay then proves nothing delivered and recovers."""
+    try:
+        spans = event_queue.delivered_activity(str(task_id or ""), str(run_id or ""))
+        if spans is None:
+            return None
+        spans = [(first, last) for first, last in spans]
+        if any(type(first) is not int or type(last) is not int or first > last for first, last in spans):
+            raise ValueError("invalid supervisor activity observation")
+        return spans
+    except Exception:
+        log.debug("Delivered activity of %s is unobservable", run_id, exc_info=True)
+        return None
+
+
+def revoke_activity(event_queue: Any, event: Any) -> None:
+    """Withdraw what a typed delegated-activity frame that reached no room claimed delivered. A bus that cannot be
+    told keeps the claim, logged; a lost bus takes it along, its successor starting empty."""
+    carried = carried_activity(event)
+    if carried is not None:
+        try:
+            event_queue.forget_activity(*carried[0], carried[1])
+        except Exception:
+            log.warning("Delivered activity of %s could not be withdrawn", carried[0][1], exc_info=True)
+
+
+def withdraw_activity(ctx: Any, event: Any) -> None:
+    """``revoke_activity`` on the server's bus (the events context names none): a frame that reached no room, or
+    one whose send failed before it began, no longer counts as carried, so a terminal replay recovers its seqs."""
+    from supervisor import workers
+
+    try:
+        bus = getattr(ctx, "EVENT_Q", None) or workers.get_event_q(create=False)
+    except Exception:
+        log.warning("Delivered activity could not be withdrawn: no bus", exc_info=True)
+        return
+    revoke_activity(bus, event)
+
+
+def direct_activity_follows_placement(
+    chat_id: Any, meta: dict, is_progress: bool, *, direct_carrier: bool = False,
+) -> bool:
+    """An owner-range direct activity frame can follow only its exact task's explicit binding.
+
+    The carrier keeps its starting chat after conversion, including an owner transport chat.
+    The range excludes hidden, A2A and Place ids; it grants no transport audience.
+    """
+    if not (is_progress and (direct_carrier or meta.get("_is_direct_chat") is True) and meta.get("delegated_activity")):
+        return False
+    if type(chat_id) not in (int, str):
+        return False
+    from ouroboros.dialogue_store import OWNER_ROOMS
+
+    try:
+        return OWNER_ROOMS[0] <= int(chat_id) <= OWNER_ROOMS[1]
+    except ValueError:
+        return False
+
+
+def activity_room_available(ctx: Any, event: dict, *, carried: bool) -> bool:
+    """Warm the strict binding of a carried frame or direct owner activity (even without journal seqs)
+    before the zero-budget send, off Q and in FIFO order.
+
+    ``one_read`` shares success with the sender. Only contention can spend the drain's one wait slice.
+    Any failed warm-up must withdraw a carried claim: no effect could have begun here.
+    """
+    meta = event.get("progress_meta")
+    if not isinstance(meta, dict) or not event.get("task_id"):
+        return True
+    from ouroboros import store_bindings
+    from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+    from ouroboros.project_dialogue import ROOM_FIXED_ROW_TYPES
+    from ouroboros.store import StoreBusy, StoreError, acquisition_budget, published_transactions
+
+    available = False
+    try:
+        deadline = activity_room_retry.get()
+        root = getattr(ctx, "DRIVE_ROOT", None)
+        if deadline is not None and root and str(event.get("system_type") or "") not in ROOM_FIXED_ROW_TYPES:
+            direct_carrier = event.get("_is_direct_chat") is True
+            eligible = carried
+            if direct_carrier or meta.get("_is_direct_chat") is True:
+                eligible = direct_activity_follows_placement(event.get("chat_id"), meta, True, direct_carrier=direct_carrier)
+            if not eligible:
+                available = True
+                return True
+            try:
+                with acquisition_budget(0):
+                    store_bindings.projection(root)
+            except StoreBusy:
+                activity_room_retry.set(None)  # consume the wait even on failure or expiry
+                wait = min(ACQUISITION_SLICE_SEC, deadline - time.monotonic())
+                if wait <= 0:
+                    return False
+                with acquisition_budget(wait), published_transactions():
+                    store_bindings.projection(root)
+        available = True
+        return True
+    except (StoreError, ValueError):
+        return False
+    finally:
+        if not available and carried:
+            withdraw_activity(ctx, event)
 
 
 def lane_observations(event_queue: Any) -> dict[str, dict[str, Any]] | None:

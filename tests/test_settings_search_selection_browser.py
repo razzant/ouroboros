@@ -48,6 +48,8 @@ def test_anthropic_settings_selection_and_untouched_legacy_dispatch(route_ui, mo
     field = page.locator('#s-websearch-model')
     expect(field).to_have_value('claude-opus-4-6')
     if edit in {'model', 'same_model'}:
+        if edit == 'same_model':
+            field.fill('')  # actually re-enter the legacy ID (some engines skip input for an equal fill)
         field.fill('claude-future-native' if edit == 'model' else 'claude-opus-4-6')
         field.blur()
     elif edit == 'source':
@@ -64,6 +66,10 @@ def test_anthropic_settings_selection_and_untouched_legacy_dispatch(route_ui, mo
     saved = ui['settings']
     if edit == 'untouched':
         assert not [body for path, body in ui['posts'] if path == '/api/settings']
+    else:
+        [(path, body)] = [(path, body) for path, body in ui['posts'] if path == '/api/settings']
+        assert body['OUROBOROS_WEBSEARCH_MODEL'] == f'anthropic::{expected}'
+        assert set(body['if_unchanged']) == {'OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL'}
     assert saved['OUROBOROS_WEBSEARCH_BACKEND'] == 'anthropic'
     assert saved['OUROBOROS_WEBSEARCH_MODEL'] == (
         'claude-opus-4-6' if edit == 'untouched' else f'anthropic::{expected}')
@@ -454,7 +460,8 @@ def test_a_held_deepseek_choice_offers_the_keys_added_in_accounts_meanwhile(save
     source.select_option('deepseek')  # no DeepSeek key yet: the built-in one is said to be missing
     expect(key.locator('option')).to_have_text(['DeepSeek (no key)', _POINTER])
     open_settings(page, 'accounts')  # the unsaved page is put aside as it was left
-    task_settings.save_owner({**_KEYS, 'OUROBOROS_MODEL': 'openrouter::fixture-main', **_DEEPSEEK_KEYS})
+    # Adding a key in Accounts leaves the saved Web search pair and its edit conditions intact.
+    task_settings.save_owner({**_on_disk(), **_DEEPSEEK_KEYS})
     open_settings(page, 'models/role/websearch')
     expect(source).to_have_value('deepseek')
     expect(page.locator('[data-settings-page="models/role/websearch"] [data-editor-discard]')).to_be_visible()  # unsaved
@@ -464,7 +471,10 @@ def test_a_held_deepseek_choice_offers_the_keys_added_in_accounts_meanwhile(save
     key.select_option(label='DeepSeek · Work')
     key.scroll_into_view_if_needed()
     routes.roles.capture(page, 'search-deepseek-held-choice-new-key')
-    _save_and_reload(page)
+    actual = press_editor_save(page)
+    assert actual.startswith('Saved'), actual
+    page.reload()
+    open_settings(page, 'models/role/websearch')
     assert (_on_disk().get('OUROBOROS_WEBSEARCH_BACKEND'), _on_disk().get('OUROBOROS_WEBSEARCH_MODEL')) == ('deepseek', 'deepseek@work::')
     expect(key).to_have_value('api:deepseek@work')
     open_settings(page, 'models')  # the same words on the Models page's Web search row
@@ -491,14 +501,17 @@ def test_a_source_chosen_while_a_landed_save_is_read_back_saves_its_model_too(sa
     def hold_reads_after_the_post(route):  # the Save's own read stays pending until released below
         if route.request.method == 'POST':
             posted.append(route.request.url)
-        if route.request.method == 'GET' and posted:
+        if route.request.method == 'GET' and posted and not urlsplit(route.request.url).query:
             held.append(route)
+            page.evaluate('window.searchReadBackHeld = true')
         else:
             route.fallback()
     for pattern in ('**/api/settings', '**/api/settings?*'):
         page.route(pattern, hold_reads_after_the_post)
     save.click()
-    expect(discard).to_be_hidden()  # the write landed; hidden right before the page reads its settings back
+    page.wait_for_function('window.searchReadBackHeld === true')
+    expect(save).to_have_attribute('aria-busy', 'true')
+    expect(discard).to_be_disabled()
     assert held and (_on_disk().get('OUROBOROS_WEBSEARCH_BACKEND'), _on_disk().get('OUROBOROS_WEBSEARCH_MODEL')) == (
         'deepseek', 'deepseek@work::')
     source.select_option('openai')  # chosen while the read-back is pending

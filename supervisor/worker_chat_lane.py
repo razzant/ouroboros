@@ -1339,7 +1339,7 @@ def conversation_turn_live() -> bool:
         return live_turn_count() > 0
 
 
-def _remote_after_panic(root) -> None:
+def _remote_after_panic(root, identity) -> None:
     """Send best-effort model-operation cancels after the receipt, off the boot path. No local forward cleanup."""
     import threading
 
@@ -1347,7 +1347,7 @@ def _remote_after_panic(root) -> None:
         try:
             from ouroboros.remote_stops import cancel_open_model_operations
 
-            cancel_open_model_operations(root)
+            cancel_open_model_operations(root, panic_identity=identity)
         except Exception:
             log.warning("Remote model cancels after Panic did not complete", exc_info=True)
 
@@ -1376,22 +1376,15 @@ def _unemptied_input(root, received: dict, *, receiving: bool = False):
 
 
 def auto_resume_after_restart() -> None:
-    """Consume boot doors only after their work stops and controls are durable."""
+    """Consume boot doors only after their work stops and controls are durable: the owner restart consumed is the
+    one this start's queue restore applied (``owner_restart_held``), an old input it held unread as what this look
+    translated it to; one no restore here applied stays, and nothing resumes over it (#5136)."""
     try:
-        from ouroboros.delegate_recovery import import_legacy_restart, pending_owner_restart, consume_owner_restart
+        from ouroboros.delegate_recovery import (consume_owner_restart, import_legacy_restart, owner_restart_held,
+                                                 pending_owner_restart)
         from ouroboros.installation_stop import PANIC_RECEIPT, extinguish_input, held_input, panic_input, panic_received
         from supervisor.queue import publish_queue_snapshot
         root = _pool().DRIVE_ROOT
-        unread = import_legacy_restart(root)
-        restart = pending_owner_restart(root)
-        if restart:
-            if publish_queue_snapshot(reason="owner_restart_holds") is not True:  # barrier (LB)
-                log.error("Owner restart holds are not durable; its door is kept.")
-                return
-            from supervisor.followup_policy import record_restart, restart_schedule_transaction
-            with restart_schedule_transaction(root):
-                record_restart(root)
-                consume_owner_restart(root, restart)
         try:
             identity = panic_input(root)
         except OSError:  # never a receipt, an emptying or an automatic resume over an input it cannot read (#5015)
@@ -1416,9 +1409,9 @@ def auto_resume_after_restart() -> None:
             from supervisor.state import update_state
 
             update_state(_panic_controls, confirm=PANIC_CONTROL_KEYS)
-            from ouroboros.delegate_recovery import remote_engines_named
+            from ouroboros import remote_stops
 
-            remote = remote_engines_named(root)  # no connection and no recorded remote work: nothing remote waited on
+            remote = remote_stops.remote_configured(root)  # no connection and no recorded remote work: nothing remote waited on
             if remote:
                 try:  # a launcher's Panic never ran the server's remote step: the owed stops are durable first
                     from ouroboros.remote_stops import record_owed_stops
@@ -1437,13 +1430,27 @@ def auto_resume_after_restart() -> None:
                 return
             update_state(lambda state: state.update({PANIC_RECEIPT: identity}), confirm=(PANIC_RECEIPT,))
             if remote:
-                _remote_after_panic(root)
+                _remote_after_panic(root, identity)
             if not extinguish_input(root, identity):
                 _unemptied_input(root, identity, receiving=True)  # named once; a newer input holds the next start
             return
+        # A restart receipt, including a failed read or write, cannot stand before Panic's independent receipt.
+        unread, restart = import_legacy_restart(root), owner_restart_held(root)
+        if restart.get("old_input") and not unread:
+            translated = pending_owner_restart(root)
+            if translated.get("generation") == "legacy":
+                restart = owner_restart_held(root, translated)
+        if restart.get("transaction_id"):
+            if publish_queue_snapshot(reason="owner_restart_holds") is not True:  # barrier (LB)
+                log.error("Owner restart holds are not durable; its door is kept.")
+                return
+            from supervisor.followup_policy import record_restart, restart_schedule_transaction
+            with restart_schedule_transaction(root):
+                record_restart(root)
+                consume_owner_restart(root, restart)
         if unread:  # it may hold an owner's restart without resuming (#5015)
             log.error("An old %s input was unreadable at this start; nothing resumes.", unread)
-        if restart or unread:
+        if restart or unread or pending_owner_restart(root):
             return
 
         from supervisor.state import control_value

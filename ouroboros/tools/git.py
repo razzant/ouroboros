@@ -92,6 +92,7 @@ def _free_cycle_gate(
 ) -> Optional[Dict[str, Any]]:
     """Collect paid identity before preflight (an open attempt, a reference, or the usable verdict of the round's
     completed wave, whose replays end when it formed none); only new work reads today's pool or cycle limits."""
+    from ouroboros.review_frames import has_frozen_frames
     from ouroboros.review_records import RECORDED_REVIEW_AUTHORITY
 
     if getattr(ctx, "_review_cyber_pending", "") and cyber_review_authority():
@@ -101,7 +102,9 @@ def _free_cycle_gate(
     pending = getattr(ctx, "_pending_review_attempt", None)
     contract_fp = ((str(getattr(pending, "review_contract_fingerprint", "") or "")
                     if bool(getattr(ctx, "_review_resume_pending", False)) else "")
-                   or commit_review_contract_fingerprint())
+                   or (commit_review_contract_fingerprint(packet_frames=True)
+                       if has_frozen_frames(getattr(ctx, "_commit_review_frames", None))
+                       else commit_review_contract_fingerprint()))
     ctx._current_review_rebuttal_sha256 = rebuttal_sha
     ctx._current_review_contract_fingerprint = contract_fp
     root_task_id = resolve_root_task_id(ctx)
@@ -502,8 +505,8 @@ def _preflight_and_tests_gate(
         exhibit = {"status": "not_run", "reason": (
             f"tests not started: deterministic preflight refused ({reason}): {message}")}
     else:
-        exhibit = execution_exhibit(ctx, staged=staged, otherwise="tests preflight did not pass" if reason == (
-            "tests_preflight_blocked") else "skipped by the author (skip_tests)" if skip_tests and not _managed_needs_proof else "")
+        exhibit = execution_exhibit(ctx, staged=staged, skipped=skip_tests and not _managed_needs_proof,
+                                    otherwise="tests preflight did not pass" if reason == "tests_preflight_blocked" else "")
     ctx._preflight_execution = with_author_request(exhibit, ctx, skip_tests=skip_tests)
     if message and cyber_review_authority():
         from ouroboros.tools.review import _handle_review_block_or_warning
@@ -1492,14 +1495,14 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("vcs_restore", {
             "name": "vcs_restore",
             "description": (
-                'Restore all uncommitted changes, or paths, to HEAD in index and files. Deletes new files in scope, '
-                "staged or not; ignored files stay. confirm=false previews; true executes. Dirty protected paths in "
-                "Ouroboros's own repository are refused."
+                "Reset index/files to HEAD in the bound checkout; no new copy or backup. "
+                "Drops edits and nonignored untracked files. confirm=false previews. Body write rights apply. "
+                "Record BIBLE/P3 target review status first (P9)."
             ),
             "parameters": {"type": "object", "properties": {
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo"], "default": "active_workspace", "description": "Omit for the active project workspace; use system_repo for Ouroboros source."},
-                "confirm": {"type": "boolean", "description": "false previews; true executes."},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Specific files to restore"},
+                "confirm": {"type": "boolean", "description": "false previews; true applies."},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Relative paths/globs; omit or [] for all."},
             }, "required": ["confirm"]},
         }, _restore_to_head, is_code_tool=True, mutates_worktree=True),
         ToolEntry("vcs_revert", {

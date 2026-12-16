@@ -310,6 +310,14 @@ export function moduleResizeScript(frameFloor, maxHeight, borderReserve,
                 movingEcho = false;
                 probing = false;
             };
+            // The parent may unmount this document after accepting the last look, before its
+            // frame answers. Carry that confirmed excess in both the immediate and delayed cases.
+            const beginProbe = (excess) => {
+                endEpisode();
+                echoed = excess;
+                carried = false;
+                probing = true;
+            };
             // The board's window (above); the height last asked, as asked or as the parent lays it out.
             const onBoard = (inner) => (awaitedFrame ? near(inner, awaitedFrame)
                 : [namedFrame, seenInner, ceiling, lastHeight, Math.min(ceiling, Math.max(floor, lastHeight + reserve))]
@@ -339,8 +347,8 @@ export function moduleResizeScript(frameFloor, maxHeight, borderReserve,
                         moved = false;
                     }
                     held = null;
-                    endEpisode();
-                    probing = looked;
+                    if (looked) beginProbe(excess);
+                    else endEpisode();
                 }
                 const asked = near(inner, lastHeight);
                 const answers = asked && inner !== received;
@@ -370,14 +378,10 @@ export function moduleResizeScript(frameFloor, maxHeight, borderReserve,
                     // A finite transition can end between the two echoes or before confirmation.
                     // Take its one last look now, while there is still a measurement to give it.
                     if (movingEcho && !moving) {
-                        // A remount before the frame answers must continue from this confirmed request.
-                        endEpisode();
-                        echoed = excess;
-                        carried = false;
-                        probing = true;
+                        beginProbe(excess);
                         return false;
                     }
-                    held = { inner, excess, height: lastHeight, moving };
+                    held = { inner, excess, height: lastHeight, moving, final: probing };
                     endEpisode();
                     setVerticalOverflowSuppressed(false);
                     tell(lastHeight, { held: excess });
@@ -476,8 +480,29 @@ export function moduleResizeScript(frameFloor, maxHeight, borderReserve,
             // A change in a board document is measured once a frame (nextFrame), and reported only when it moved that;
             // the report goes on from that same measure. A stop that waits to be looked at once nothing moves is
             // measured whatever moved (followsItsFrame looks at it if this is its window).
-            const scheduleChange = () => {
-                if (disposed || changeFrame !== null) return;
+            // A transition can pass between samples of getAnimations(). Match its own end to its
+            // start before coalescing changes. A transition begun at an existing stop cannot reopen
+            // that stop, and the stop after the final look stays final. Removed elements are not kept.
+            const transitions = new WeakMap();
+            const scheduleChange = (event) => {
+                if (disposed) return;
+                if (event?.type === 'transitionstart' || event?.type === 'transitionend' || event?.type === 'transitioncancel') {
+                    const key = event.pseudoElement + '/' + event.propertyName;
+                    const starts = transitions.get(event.target);
+                    if (event.type === 'transitionstart') {
+                        const active = starts || new Map();
+                        active.set(key, held);
+                        transitions.set(event.target, active);
+                        return;
+                    }
+                    if (starts?.has(key)) {
+                        const before = starts.get(key);
+                        starts.delete(key);
+                        if (held && held !== before && !held.final) held.moving = true;
+                        else if (!held && !probing && !carried && echoed !== null) movingEcho = true;
+                    }
+                }
+                if (changeFrame !== null) return;
                 changeFrame = nextFrame((measurable) => {
                     changeFrame = null;
                     if (!measurable || !root || !document.body) return;
@@ -509,7 +534,8 @@ export function moduleResizeScript(frameFloor, maxHeight, borderReserve,
             // whenever anything in it changes, when a transition or an animation ends or an image or a video gets its
             // size, and when the pointer or the focus moves, which a :hover or :focus-within rule may answer by
             // showing a box (a menu) without any change to the document.
-            const layoutCues = ['transitionend', 'animationend', 'load', 'loadedmetadata', 'pointerover', 'pointerout',
+            const layoutCues = ['transitionstart', 'transitionend', 'transitioncancel', 'animationend',
+                'load', 'loadedmetadata', 'pointerover', 'pointerout',
                 'focusin', 'focusout'];
             // A measurement the timer gave up in a hidden tab is taken once the tab is shown again.
             const onVisible = () => {

@@ -11,16 +11,19 @@ import copy
 import time
 from collections import deque
 from contextlib import ExitStack
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import replace
+from functools import partial
 
 from websockets.exceptions import ConnectionClosed
 
 from ouroboros.contracts.live_conversation import ContextUpdate
 from ouroboros.contracts.realtime import RealtimeSetupError, canonical_json
-from ouroboros.realtime_session import joined
+from ouroboros.realtime_session import JsonSession, before_provider_connect, joined
 
 CURRENT = ContextVar('live_connection', default=None)
+OPENING_CHECK = ContextVar('live_opening_check', default=None)
+_OPENING_ATTEMPT = ContextVar('live_opening_attempt', default=None)
 FIELDS = ('plan', '_physical_context', '_renewal_window', '_renewal_facts', '_held_input', '_held_status', '_growth',
           '_history_at_receipt', '_serving_history_at_receipt', '_selected_text_estimate', '_selected_raw_estimate', '_session_instructions',
           '_density_input', '_engine_input_tokens', '_connection_quote', '_connection_accounting', '_meter_watermark', 'connection_number',
@@ -46,6 +49,50 @@ def publish(host, view):
     host.ctx.active_context_mode = view.plan.initial_mode
 
 
+class OpeningEnded(Exception):
+    """An accepted End withdrew an unserved opening, not an error on the call."""
+
+
+class OpeningBudgetExpired(RealtimeSetupError):
+    def __init__(self):
+        super().__init__('accounting_wait_expired', 'Could not check spending in time to open the next connection.')
+        self.incumbent_checked = False
+
+
+class OpeningBudgetWait:
+    """One unsent replacement's window, owned by its caller across preparation and retries."""
+
+    def __init__(self, *, successor):
+        self.successor = successor
+        self.until = None
+
+    async def run(self, host, open_, *args):
+        token = _OPENING_ATTEMPT.set((host, self))
+        try:
+            return await open_(*args)
+        finally:
+            _OPENING_ATTEMPT.reset(token)
+
+    @classmethod
+    def for_open(cls, host, *, ahead=False):
+        scoped = _OPENING_ATTEMPT.get()
+        if scoped is not None and scoped[0] is host:
+            return scoped[1]
+        return cls(successor=ahead or host._session_opened)
+
+    def contended(self, owner):
+        if self.successor and self.until is None:
+            from ouroboros._usage_wait import direct_accounting_wait_bound
+
+            started = time.monotonic()
+            if (bound := direct_accounting_wait_bound(owner)) is not None:
+                self.until = started + bound
+
+    def check_time(self):
+        if self.until is not None and time.monotonic() >= self.until:
+            raise OpeningBudgetExpired()
+
+
 class WaitingReader:
     """Keep the native reader/meter alive until adoption, without dispatching events.
 
@@ -62,7 +109,9 @@ class WaitingReader:
 
     async def _read(self):
         from ouroboros.realtime_session import transport_loss
-        while not self.lease.activate.done():
+        host = self.lease.host
+        check = getattr(host, 'check_opening', host.check)
+        while not self.lease.activate.done() and not getattr(host.hub, 'opening_ended', False):
             try:
                 events = await self.native_receive()
             except (OSError, ConnectionClosed) as exc:
@@ -75,7 +124,10 @@ class WaitingReader:
                     raise RealtimeSetupError(code, event.data.get('detail') or 'prepared connection closed')
             if events:
                 self.batches.append(events)
-            await self.lease.host.check()  # the same ledger/limit, including this connection's meter
+            try:
+                await check()  # same ordinary limit, including this connection's meter, without an unsent deadline
+            except OpeningEnded:
+                return
 
     async def receive(self):
         if not self.batches:
@@ -97,14 +149,20 @@ class PreparedConnection:
     the retired one drains its final accounting. Host.finish joins every lease.
     """
 
-    def __init__(self, host, options, *, ahead=False):
+    def __init__(self, host, options, *, ahead=False, budget_wait=None):
+        from ouroboros.realtime_setup import _LoopWork
+
         self.host, self.options, self.ahead = host, options, ahead
+        self.budget_wait = budget_wait or OpeningBudgetWait.for_open(host, ahead=ahead)
         loop = asyncio.get_running_loop()
         self.ready, self.activate, self.result = (loop.create_future() for _ in range(3))
         for future in (self.ready, self.result):
             future.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+        self._wire_retired, self._wire_close = asyncio.Event(), None
+        self._closing = self._ended_opening = False
+        self.work = _LoopWork()
         self.caught_up, self._catchup = False, None
-        self.task = asyncio.create_task(self._lifetime())
+        self.work.task = self.task = asyncio.create_task(self._lifetime())
         self.task.add_done_callback(self._cleanup_result)
         host._connection_tasks.append(self.task)
 
@@ -112,6 +170,7 @@ class PreparedConnection:
         # Retired close may outlive its consumer. Observe its outcome even when
         # the active successor, rather than the original waiter, ends the call.
         error = None if task.cancelled() else task.exception()
+        self._wire_retired.set()  # includes cancellation before the lease began
         if error is None and hasattr(self, 'view'):  # a close cancelled after its own write failed keeps that evidence
             error = self.host._connection_ledger.failures.get(str(self.view.connection_number))
         if error is not None and hasattr(self, 'connection'):
@@ -125,13 +184,16 @@ class PreparedConnection:
     async def run(self, consume):
         # The adopted consumer polls before this connection declares its rates. Capture stays in the hub from
         # here until that Ready alone releases it; preparing ahead never withholds audio from the serving one.
-        self.host.hub.pause_input()
-        await asyncio.shield(self.ready)
-        self.activate.set_result(consume)
         try:
+            if not self.host.hub.opening_ended:
+                self.host.hub.pause_input()
+            if await asyncio.shield(self.ready) is None or self.host.hub.opening_ended:
+                await self.retire()
+                return None
+            self.activate.set_result(consume)
             return await asyncio.shield(self.result)
         except asyncio.CancelledError:
-            await self.close()
+            await self.retire()
             raise
 
     def stale(self):
@@ -210,7 +272,9 @@ class PreparedConnection:
         await joined(asyncio.to_thread(held_note_changes, self.host, plan=self.view.plan, measure=measure,
                                        mandatory=measure is not None))
 
-    async def close(self):
+    def _retire(self):
+        if self.task.done() or self._closing or self.work.cancel_requested:
+            return
         # A healthy candidate dropped unadopted because an answer came after its seal spends its renewal's one such refit
         # (keyed to the renewal's number, so a renewal that ends without adoption leaves the next one its own): the next
         # ready candidate is adopted with today's catch-up. Without the bound an owner who answers sooner than a fit plus
@@ -221,17 +285,41 @@ class PreparedConnection:
         if unadopted and healthy and any(map(self._refit_row, tail)) and not any(
                 r.get('tool_calls') or r.get('role') == 'tool' for r in tail):
             self.host.state['answer_refit_spent'] = getattr(self.host, '_renewal_number', 0)
-        if not self.task.done():
-            self.task.cancel()
+        self.work._cancel_once()
+
+    async def retire(self):
+        """Stop this lease and join its transport, leaving its ledger tail with the call owner."""
+        self._retire()
+        await joined(self._wire_retired.wait())
+
+    async def close(self):
+        self._retire()
         await joined(asyncio.gather(self.task, return_exceptions=True))
 
+    def _end_before_serving(self):
+        if self.host._serving_lease is self or self._wire_retired.is_set() or self.task.done():
+            return
+        if not self._closing and not self.work.cancel_requested:
+            self._ended_opening = True
+            self.work._cancel_once()
+            if self.reader is not None:
+                self.reader.task.cancel()
+        if getattr(self, 'connection', {}).get('open_at') or (
+                isinstance(self.session, JsonSession) and self.session.ws is not None):
+            self._start_wire_close()  # an owned read or history join must not delay closing this socket
+
+    def _start_wire_close(self):
+        if self._wire_close is None:
+            self._wire_close = asyncio.create_task(self.session.close())
+        return self._wire_close
+
     async def _close_session(self):
-        """Its connected time, closing tail included, is on the ledger once the connection has closed; its connected
-        time that could not be written fails the close, as a write inside the session's close did."""
+        """Wake transport waiters before joining this lease's last spent receipts; a write failure stays observable."""
         ledger, key = self.host._connection_ledger, str(self.view.connection_number)
         try:
-            await self.session.close()
+            await self._start_wire_close()
         finally:
+            self._wire_retired.set()
             await asyncio.to_thread(ledger.flush, key)
         if key in ledger.failures:
             raise ledger.failures[key]
@@ -333,6 +421,7 @@ class PreparedConnection:
                 view._selected_text_estimate = text_input_estimate([*view.messages, *tail], view.schemas)
                 view._density_input = 0  # the initial wire and catch-up are distinct text envelopes
                 view.observe('host', canonical_json({'type': 'call.catchup', 'rows': tail, 'fit': evidence['fit']}))
+            host.require_opening()  # last awaited history/measurement step before publishing the adopted view
             host.messages[:] = [*view.messages, *tail]
             if not self.options.resume_handle:
                 from ouroboros.context_images import evict_stale_image_blocks
@@ -357,37 +446,54 @@ class PreparedConnection:
             self.host.timing_event('switched')
             self.connection['switched_at'] = time.time()
             if tail:
+                host.require_opening()
                 await self.session.send(ContextUpdate(tuple(rows_for_engine(tail, vision=host.model.vision, schemas=view.schemas)), respond=False))
                 view._fitted_frame_rows.extend(tail)  # these pixels reached the new connection before consume
                 self.caught_up = True
             if not self.options.resume_handle:
                 host.tool_results_delivered(host.messages)
             if hasattr(self.session, 'before_answer_context'):
-                from functools import partial
                 from ouroboros.live_context_view import native_answer_rows
 
                 self.session.before_answer_context = partial(native_answer_rows, view)
 
     async def _lifetime(self):
+        _OPENING_ATTEMPT.set(None)  # the lease took its wait; its consumer's own openings need their own scope
         with ExitStack() as scope:
+            # End can arrive from the gateway; a closing receipt belongs to the call's usage scope.
+            scope.enter_context(self.host.hub.watch_opening_end(
+                partial(self.work.loop.call_soon_threadsafe, self._end_before_serving, context=copy_context())))
             await self._owned_lifetime(scope)
+
+    def _before_dispatch(self):
+        from ouroboros.contracts.realtime import RealtimeControl
+        from ouroboros.deadline_utils import task_deadline, seconds_until
+        from ouroboros.model_wait import dispatch_deadline_remaining_sec
+
+        self.host.require_opening()
+        if dispatch_deadline_remaining_sec() == 0 or seconds_until(task_deadline(self.host.task)) == 0:
+            raise RealtimeControl('deadline', 'ordinary task control ended the call')
+        self.budget_wait.check_time()
+
+    def _connect_boundary(self):
+        self._before_dispatch()
+        self.budget_wait.until = None  # a connection handed to the provider has no local accounting-wait cap
 
     async def _owned_lifetime(self, scope):
         from ouroboros.extension_registry_state import extension_work_scope
         from ouroboros.loop_model_call import _presend_context_fit
         from ouroboros.realtime_credentials import capture_session_credentials
-        from ouroboros.realtime_setup import loaded_provider, _LoopWork
+        from ouroboros.realtime_setup import loaded_provider
         from ouroboros.response_limits import positive_limit, resolve_response_limit
         from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
         host = self.host
         self.session = self.reader = None
         try:
-            await host.check()
+            await host.check_opening(self.budget_wait)
             self.provider = loaded_provider(host.turn.provider)
             if self.provider['extension_generation'] != host.turn._generation:
                 raise RealtimeSetupError('provider_changed', 'selected loaded generation changed; start a new call')
-            work = _LoopWork(); work.task = asyncio.current_task()
-            scope.enter_context(extension_work_scope(self.provider, work))
+            scope.enter_context(extension_work_scope(self.provider, self.work))
             from ouroboros.capability_breakage import _TOLD
             from ouroboros.live_context_view import drain_exposure, withdraw_unsent_held_rows
             await drain_exposure(host)
@@ -427,7 +533,8 @@ class PreparedConnection:
             with _presend_context_fit() as admit:
                 if not admit(self.request):
                     raise PhysicalAttemptPreconditionFailed('context_capacity')
-                await host.check()
+                # A settings change while accounting waits belongs to the new opening, not the fitted account.
+                await host.check_opening(self.budget_wait)
                 latest = capture_session_credentials(host.turn, self.provider)
                 if latest.scope != credentials.scope:
                     discarded, self.session = self.session, None
@@ -436,11 +543,8 @@ class PreparedConnection:
                     await self._fit(credentials, rebound=True)
                     if not admit(self.request):
                         raise PhysicalAttemptPreconditionFailed('context_capacity')
-                    await host.check()
-                if host.hub.ended_by_owner and not host._session_opened:  # the owner's End came during the first fit
-                    self.ready.set_result(None)
-                    self.result.set_result(None)
-                    return
+                    await host.check_opening(self.budget_wait)  # fresh after the final fit on the pinned account
+                host.require_opening()
                 view = self.view
                 view._connection_quote = copy.deepcopy(host.quote)
                 view._connection_accounting = True
@@ -457,13 +561,12 @@ class PreparedConnection:
                 checked = getattr(self.session, 'checks_rows_at_write', False) is True
                 host._rows_checked_at_write = checked
                 if checked:
-                    from functools import partial
-
                     self.session._before_context_write = partial(queued_context_rows, view)
-                await opening_still_heard(view)  # a link unheard during the fit: fit again, never send its row
+                await opening_still_heard(view)  # a link unheard during the fit or budget wait: fit again
                 if checked:  # again inside an opening write that carries one
                     guard_opening_writes(view, self.session)
-                with credentials.activate():
+                self._before_dispatch()
+                with credentials.activate(), before_provider_connect(self._connect_boundary):
                     try:
                         await self.session.open()
                     except ConnectionClosed as exc:
@@ -476,8 +579,10 @@ class PreparedConnection:
                         raise RealtimeSetupError('provider_closed', ' '.join(filter(None, (
                             str(rcvd.code) if rcvd else '', (rcvd.reason or '') if rcvd else ''))) or
                             'provider closed the prepared connection') from exc
+                self.budget_wait.until = None  # adapters without the connector hook have now opened too
                 self.connection['open_at'] = time.time()
                 host.timing.setdefault('session_open_at', self.connection['open_at'])
+                host.require_opening()
                 if self.ahead:
                     host.timing_event('prepared_ready')
                     self.reader = WaitingReader(self)
@@ -487,7 +592,7 @@ class PreparedConnection:
                     if self.reader.task.done():
                         await self.reader.task  # failure closes and settles immediately, even while waiting for quiet
                 consume = await self.activate
-                await host.check()
+                await host.check_opening()  # no unsent window applies to an already-open wire
                 try:
                     await self._adopt()
                 except (OSError, ConnectionClosed) as exc:
@@ -495,11 +600,15 @@ class PreparedConnection:
                     if self.ahead and transport_loss(exc):
                         raise RealtimeSetupError('prepared_stale', 'prepared transport closed before handoff') from exc
                     raise
+                host.require_opening()
+                host._serving_lease = self
                 token = CURRENT.set(view)
                 try:
                     result = await consume(self.session)
                 finally:
                     CURRENT.reset(token)
+                    if host._serving_lease is self:
+                        host._serving_lease = None
                 self.result.set_result(result)
         except BaseException as exc:
             if (isinstance(exc, RealtimeSetupError) and exc.code == 'input_refused'
@@ -511,8 +620,12 @@ class PreparedConnection:
                 exc.proposed_schemas = getattr(self, 'source_schemas', None)  # the refused proposal, compared by value
             for future in (self.ready, self.result):
                 if not future.done():
-                    future.set_exception(exc)
+                    if isinstance(exc, OpeningEnded) or self._ended_opening and isinstance(exc, asyncio.CancelledError):
+                        future.set_result(None)
+                    else:
+                        future.set_exception(exc)
         finally:
+            self._closing = True
             try:
                 try:
                     if self.reader is not None:
@@ -521,6 +634,7 @@ class PreparedConnection:
                     if self.session is not None:
                         await joined(self._close_session())
             finally:
+                self._wire_retired.set()
                 if hasattr(self, 'connection'):
                     self.connection['closed_at'] = time.time()
                 if host._prepared_successor is self:

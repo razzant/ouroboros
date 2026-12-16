@@ -20,6 +20,7 @@ from tests._source_scan import parse
 REPO = Path(__file__).resolve().parents[1]
 # (path, qualified function, shape): (number of sites, reason)
 EXCEPTIONS = {
+    ("ouroboros/cli_interactive.py", "Session.new_send", "envelope"): (1, "Terminal client forwards the owner's input to the gateway, which assigns the role. test_cli_interactive_session checks the submitted text and its explicit retry."),
     ("ouroboros/live_conversation.py", "ConversationHost.caption.write", "envelope"): (1, "Projects the durable owner/model/participant caption row with its recorded role and system_type; test_live_host_captions pins both spoken voices."),
     ("supervisor/message_ingress.py", "handle_web_message", "envelope"): (1, "Echoes the accepted canonical row: owner words remain user, host call openings retain system/call_open; test_call_open_ingress pins both paths."),
     ("ouroboros/upgrade_notices.py", "startup_upgrade_notices", "call"): (1, "Host notice uses literal system role and a type from its finite owed-notice tuples; test_reviewer_delivery_defaults and test_legacy_memory_notice pin every emitted type."),
@@ -190,7 +191,7 @@ HOST_ROW_CLASSES = {
     "project_closure": ("runtime_state", 1),  # the mind's reversible project decision, in its room
     "project_handoff": ("main_lifecycle", 1),
     "project_started": ("main_lifecycle", 1),
-    "promotion_notice": ("runtime_state", 5),  # refusals (deployment-held body, stale claim, moved branch), failure, success
+    "promotion_notice": ("runtime_state", 4),  # deployment refusal, stale claim, failure (including a moved branch), success
     "reminder": ("signed_words", 1),
     "remote_downgrade": ("runtime_state", 1),  # before the next body: remote choices it does not read, and what was asked to stop
     "restart_notice": ("runtime_state", 8),  # includes the saved-for-Restart input acknowledgement
@@ -206,7 +207,7 @@ HOST_ROW_CLASSES = {
     "skill_notice": ("signed_words", 1),
     "project_notice": ("signed_words", 1),
     "skill_repair": ("owner_act_receipt", 1),  # the owner's Repair; marketplace auto-repair is retired
-    "startup_notice": ("runtime_state", 3),  # the boot notice, the storage switch, a fault boot's no-turn row
+    "startup_notice": ("runtime_state", 4),  # the boot notice, the storage switch, a fault boot's no-turn row, a saved queue the boot waits for (#5136)
     "steer_not_delivered": ("not_started", 1),
     "storage_switch_notice": ("runtime_state", 2),  # a refused switch's outcome; an expected bindings return missing
     "storage_free_notice": ("runtime_state", 1),  # the mind's Free receipt is a Main System row

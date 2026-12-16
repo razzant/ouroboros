@@ -869,7 +869,7 @@ def test_a_refused_retry_without_room_marks_nothing_of_its_own(change, main_call
     raised = []  # the reply a route whose maximum is proven may ask past the reserve (#4392)
     monkeypatch.setattr(context_measurement.MainFitMeasurement, "raised_reply_tokens",
                         property(lambda _fit: raised[-1] if raised else 0))
-    monkeypatch.setattr(llm_helper_window, "main_wire_ceiling", lambda asked, *_proof: asked)
+    monkeypatch.setattr(llm_helper_window, "main_wire_ceiling", lambda asked, *_proof, **_offer: asked)
     if change == "a_caption_at_last":
         monkeypatch.setenv("OUROBOROS_IMAGE_INPUT_MODE", "caption")
         monkeypatch.setenv("OUROBOROS_MODEL_VISION", "google/gemini-3.5-flash")

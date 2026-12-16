@@ -1,47 +1,16 @@
-"""Dashboard -> Storage -> Temporary space: the owner's free-space action (B).
+"""Storage → Free: one owner of the preview, optional count and run (CLIENT_CONTRACT §15, Temporary space).
 
-A *preview* lists eligible work folders (G1) and working copies (G2). A direct or helper drive needs a terminal row,
-a supervisor probe proving the task is no longer live, and no Continue loan (``source_loan_probe``). Plain worktrees also need their
-unique work saved (``workspace_residual``); delegated snapshots need ``subagent_worktrees.snapshot_released``
-(task over, custody closed and readable); body candidates need a terminal owner with no live lineage process.
-Preview reads task facts without the drive pass's projection fill: no data-root write, event or settlement.
-Its in-memory plan has an id, names, exact item ids and groups. Uncounted sizes are ``None``, never zero.
-``measure`` counts that same plan with progress and Stop. The storage child (``python -m ouroboros.storage
---size-paths``, one JSON string per line each way) and Git for result pins publish together in the next ``revision``:
-only the pool, excluded and manual page versions change, not ids, groups or choices. Stop or failure preserves the plan;
-a folder the child cannot list keeps an unknown size and its group says so.
+The passive preview reads retirement facts without filling the drive projection. Only the complete named list admits
+removal. Its ordinary pool is finished work folders, proven copies and declared temporary environments. An optional
+count publishes a new revision of the same ids and groups; an unfinished count leaves that plan intact. Local listing
+Git reads are bounded and held by this owner, not individually written to the process ledger. Work-domain Git remains
+under the work executor. Stop follows one operation through discovery, naming, counting or removal.
 
-A *run* sends only the selected preview items, counted or not, to the existing retirers with zero wait (Q1 = A;
-background passes keep their days). Its thread checks ``_closed`` between items for owner Stop, server stop or a
-closed supervisor generation. The retirers' locks govern concurrency; there is no reconcile latch.
-G1: ``headless.prune_task_drives``/``prune_headless_task_drives`` move proven drives via ``settle_child_drive``
-into ``state/custody_trash``. We ask ``maintenance.child.request(lane="trash")`` from the first move on.
-A move is deleting until its entry disappears, stuck if the child records a hold or failure (retried next pass).
-A manually discarded scratch must itself disappear too: a hold can move only its record to a new entry.
-G2: ``subagent_worktrees.prune_orphans``/``prune_execution_snapshots`` decide one copy at a time under its record
-lock, where pin and body-candidate checks live; moving it aside would need a second record state. Each projection
-reads free space afresh. We report ids, counts, sizes and typed reasons; labels and loss sentences live in the client.
-
-The ordinary action works on exact objects: the *pool* (``storage_free_view``) is every offered work folder,
-working copy and declared temporary environment (``copy_environments``), each addressed alone; everything else
-is listed with its reason. Selecting by ``items`` retires those objects, each re-judged under its retirer's own
-lock and the owner's keep (``owner_keep``); the dashboard still exposes saved groups below, with their own words.
-``manual`` is a third, separate form: exact finished copies whose work no capture holds, session scratch its run
-marked to keep (a ``producer_retained`` custody-trash handoff, sized by the scratch it holds) and the heavy files of
-a finished task the mind proposed (``stored_payloads``, ``payload_release``), each named with what it would lose
-(``view=manual``) and sent with ``accept_loss``; nothing else reaches them
-(``workspace_residual.discard_offer``, ``workspace_residual.discard_unsaved_copy``). A folder in such a copy's
-inventory is one loss with all it holds, named at once and sized only by Count sizes; until it is counted whole the
-copy is not sent, and once counted its discard carries the ``version`` whose bytes the owner accepted.
-
-Five more groups hold what no background retirer removes, so only the owner's press frees them
-(the client starts those holding saved work unchecked): G3, reviewer seat homes of tasks proven
-over whose copy is gone (``review_checking_prune.finished_seat_homes``; moved into the custody
-trash like G1); G4, isolated review checkouts no task owns (``orphan_review_checkouts``); G5,
-folders in the copies' root no copy record names; G6, the environment folder of a copy that is
-gone and finished test-run records there; G7, the two Git pins of a writer's saved result whose
-task is over without applying or rejecting it (sized by ``git rev-list --disk-usage``; the
-record and the saved patch stay, the space returns at Git's next prune).
+A run rechecks the chosen ids through existing retirers and Keep at zero retention wait; background terms are unchanged.
+Moves to custody trash invite its own remover immediately, pending until the exact entry goes. The record of a scratch
+handoff can move without its scratch. Copies are judged and removed under their own locks; there is no global pause.
+The owner alone can choose the saved groups or explicit discards, which need a loss acknowledgement and, for folders
+only offered after a full count, that measured version. Entry words and loss explanations are client projections.
 """
 
 from __future__ import annotations
@@ -58,14 +27,20 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
+from functools import partial
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+from ouroboros.storage_free_receipts import (  # noqa: F401 -- legacy job name
+    RECEIPT_UNREADABLE, REQUEST_JOB, effect_answered, finish_receipt, queue_receipt, write_receipt,
+)
 from ouroboros.storage_free_view import (  # noqa: F401 -- public re-exports
     StorageFree, StorageFreeCancelRequest, StorageFreeEntry, StorageFreeGroup, StorageFreeItem, StorageFreeItemsResponse,
-    StorageFreeKept, StorageFreeManual, StorageFreeMeasureRequest, StorageFreePool, StorageFreeRequest, StorageFreeRun, RUN_EVIDENCE, VIEWS,
-    group_view, held_offer, loss, manual_ids, needs_count, ordinary_ids, outcomes, page, pool, request_sentence, run_view, version_of,
+    StorageFreeKept, StorageFreeManual, StorageFreeMeasureRequest, StorageFreePool, StorageFreeRequest, StorageFreeRun, StorageFreeStop, RUN_EVIDENCE, VIEWS,
+    counted_plan, group_view, held_offer, loss, manual_ids, needs_count, ordinary_ids, outcomes, page, pool, rank_plan,
+    request_sentence, run_view, version_of,
 )
 from ouroboros.utils import utc_now_iso
+from ouroboros.work_domain_commands import CommandOwner, own_commands
 
 log = logging.getLogger(__name__)
 
@@ -91,25 +66,33 @@ _KEPT_REASONS = {
                         "owner_receipt_owed"),
     "in_use": ("task_live", "liveness_unknown", "owner_processes_live", "owner_not_terminal", "task_not_terminal", "parent_not_terminal",
                "not_proven_over", "custody_held", "owner_paused", "review_custody_active", "seat_checking", "operation_live", "review_environment_held", "copy_source_in_use",
-               "task_not_proven_over", "tree_live", "tree_unsettled", "review_open", "custody_open", "continuable"),  # a work's closure
+               "task_not_proven_over", "tree_live", "tree_unsettled", "review_open", "custody_open", "continuable",
+               "related_work_active", "continuation_pending", "task_process_exit_unconfirmed"),
     "busy": ("custody_busy", "mailbox_busy", "store_busy", "busy", "record_busy", "release_pending", "copy_records_changed"),
     "unreadable_record": ("task_result_unreadable", "unread_mailbox_unreadable", "record_unreadable", "review_state_unreadable", "marker_unreadable",
                           "tree_unreadable", "tree_unresolved", "census_unknown", "custody_unreadable", "continuation_unverified",
+                          "related_work_unreadable", "task_process_custody_unreadable", "drive_occupant_unknown",
                           "proposal_unreadable", "released_source_unproven", "copy_records_unreadable", "child_artifact_store_unreadable", "child_artifact_store_unsafe", "artifact_registration_unreadable"),
-    "capture_unproven": ("capture_unproven", "capture_incomplete", "unlistable_directory"),
+    "capture_unproven": ("capture_unproven", "capture_incomplete", "unlistable_directory", "populated_gitlink"),
     "retained_evidence": ("retained_process_environment", "undeclared_environment", "producer_retained", "release_unexplained"),
     "changed": ("changed", "nothing_unsaved", "nested_repository", "commits_unprotected", "payload_changed", "payload_missing",
                 "payload_shared", "payload_linked", "payload_not_regular", "payload_protected", "payload_unreadable",
                 "retained_changed", "retained_by_other_offer", "retained_is_released", "release_partial"),
     "unproven_excluded_inputs": ("unproven_excluded_inputs",),
+    "checkout_ownership_unproven": ("checkout_ownership_unproven",),
+    "checkout_git_locked": ("checkout_git_locked",),
     "owner_keep": ("owner_keep",),
     "restart": ("generation_closed",),
 }
-_RETIRER_STAMPS = ("scratch_retention", "retiring", "removal_failed", "removal_failed_identity")  # no change of ownership
+_RETIRER_STAMPS = ("scratch_retention", "retiring", "retirement", "removal_failed", "removal_failed_identity")  # no change of ownership
 
 
-class _Stopped(Exception):
-    """The owner or the generation stopped the preview or the run."""
+class _Stopped(BaseException):
+    """Control unwind, not a failed copy proof. Keep a child whose exit was not observed."""
+
+    def __init__(self, *, unconfirmed: bool = False, interrupted: bool = False) -> None:
+        self.unconfirmed = unconfirmed
+        self.interrupted = interrupted  # an item recorded on unwind, but not completely processed
 
 
 class _Candidate:
@@ -204,34 +187,10 @@ def _free_bytes(root: pathlib.Path) -> Optional[int]:
         return None
 
 
-REQUEST_JOB = "storage_free"  # the mind's last Free request and its receipt (``FreeSpace.request``), a job row
 NOT_STARTED = "The system could not start it now; try again."  # no thread under resource pressure (``start_failed``)
 
 
-def maintenance_jobs_receipt(root: pathlib.Path) -> Dict[str, Any]:
-    """The receipt of the last request the mind made (``{}`` when none, or when the store cannot be read)."""
-    from ouroboros import maintenance_jobs
-
-    try:
-        return maintenance_jobs.job(root, REQUEST_JOB) or {}
-    except Exception:
-        return {}
-
-
-def _write_receipt(root: pathlib.Path, receipt: Dict[str, Any]) -> None:
-    from ouroboros import maintenance_jobs, store
-
-    try:
-        with store.open_store(root, write=True) as txn:
-            previous = txn.meta(maintenance_jobs.PREFIX + REQUEST_JOB)
-            if isinstance(previous, dict):  # one request, one receipt: the previous one is history (events.jsonl)
-                maintenance_jobs.forget_in(txn, REQUEST_JOB, *previous)
-            maintenance_jobs.record_in(txn, REQUEST_JOB, **receipt)
-    except Exception:
-        log.warning("storage_free receipt not recorded", exc_info=True)
-
-
-def _name_items(root: pathlib.Path, items: List["_Candidate"]) -> None:
+def _name_items(root: pathlib.Path, items: List["_Candidate"], checkpoint: Callable[[], None]) -> None:
     """Every listed object's name: its task's title when it has one, else the folder's; one display read
     (no bulky evidence) per page of ids."""
     from ouroboros.task_store import display_documents
@@ -239,11 +198,13 @@ def _name_items(root: pathlib.Path, items: List["_Candidate"]) -> None:
     tasks = sorted({item.task for item in items if item.task})
     documents: Dict[str, Dict[str, Any]] = {}
     for start in range(0, len(tasks), 500):
+        checkpoint()
         try:
             documents.update((task, json.loads(text)) for task, text in display_documents(root, tasks[start:start + 500]).items())
         except Exception:
             log.debug("Task titles unreadable: folder names stand", exc_info=True)
     for item in items:
+        checkpoint()
         document = documents.get(item.task) or {}
         item.name = str(document.get("title") or document.get("suggested_name") or item.task or item.path.name).strip() or item.path.name
 
@@ -286,12 +247,17 @@ class FreeSpace:
         self._admitting: Optional[threading.Thread] = None  # the thread inside an admission (``_admission``)
         self._process = None
         self._survivors: list = []  # earlier children not seen to exit (``_release``); replaced whole, never edited
+        self._unseen: list = []  # this operation's children among the survivors
+        self._unconfirmed_exits = 0  # operation total; individual items compare their own before/after
         self._state: str = "idle"
         self._plan: Optional[Dict[str, Any]] = None
         self._run: Optional[Dict[str, Any]] = None
         self._error: Optional[str] = None
         self._progress = {"done": 0, "total": 0}
+        self._stage: Optional[str] = None
+        self._last_stop: Optional[StorageFreeStop] = None
         self._request: Optional[Dict[str, Any]] = None  # the mind's request this preview/run serves
+        self._last_admitted_request = None  # includes the window before the writer records its terminal reply
 
     # ---- the probe and the interlock ------------------------------------------------------
 
@@ -313,6 +279,10 @@ class FreeSpace:
         """The owner's Stop, the server's stop, or a closed supervisor generation."""
         return self._cancel.is_set() or self._stopped.is_set() or generation_closed()
 
+    def _checkpoint(self, *, unconfirmed: bool = False) -> None:
+        if self._closed():
+            raise _Stopped(unconfirmed=unconfirmed)
+
     @contextlib.contextmanager
     def _admission(self) -> Iterator[bool]:
         """The lock for one listing or run admission, refused after the server's stop or in a closed generation.
@@ -331,11 +301,13 @@ class FreeSpace:
         root = pathlib.Path(data_root)
         with self._lock:
             state, plan, run, error, operation = self._state, self._plan, self._run, self._error, self._operation
-            progress = dict(self._progress)
+            progress, stage, stop = dict(self._progress), self._stage, self._last_stop
             if state == "ready" and self._request is not None and self._busy():
                 state, plan = "listing", None  # the mind's request decides on this list first: no choice of it is offered
+            if state in ("listing", "measuring", "running") and operation and self._cancel.is_set():
+                stop = {"operation": operation, "phase": state, "state": "requested"}
         groups = [group_view(group) for group in plan["groups"]] if plan else []
-        shown = run_view(*self._settled(root, run), _free_bytes(root)) if run else None
+        shown = run_view(*self._settled(root, run), _free_bytes(root), say_payloads=True) if run else None
         view: StorageFree = {
             "state": state,  # type: ignore[typeddict-item]
             "plan": plan["id"] if plan else None,
@@ -349,6 +321,7 @@ class FreeSpace:
             "pool": pool(plan) if plan else None,
             "run": shown,
             "error": error,
+            **({"stage": stage} if state == "listing" and stage else {}), **({"stop": stop} if stop else {}),
         }
         return view
 
@@ -361,6 +334,8 @@ class FreeSpace:
             return {"error": "bad_view"}
         if plan is None or str(plan_id or "") != plan["id"]:
             return {"error": "preview_outdated"}
+        if view != "outcomes" and version and str(version) != version_of(plan):
+            return {"error": "view_changed"}
         rows = outcomes(*self._settled(root, run)) if view == "outcomes" and run else None
         answer = page(plan, str(view), rows, cursor, limit)
         return {"error": "view_changed"} if version and str(version) != answer["version"] else answer
@@ -457,17 +432,20 @@ class FreeSpace:
         """Start the one worker thread in STATE, under the admission lock: a fresh Stop, no error, its own progress and
         ``operation`` (the mind's run, started from its own listing, keeps that listing's: one Stop reaches both).
         False when the system refuses a thread: nothing runs, and what stood before stands."""
-        before = (self._state, self._error, self._progress, self._thread, self._operation)
-        self._cancel.clear()
-        self._state, self._error, self._progress = state, None, {"done": 0, "total": total}
+        before = (self._state, self._error, self._progress, self._thread,
+                  self._operation, self._unseen, self._unconfirmed_exits)
         if self._thread is not threading.current_thread():
-            self._operation = uuid.uuid4().hex[:12]
+            self._cancel.clear()
+            self._operation, self._unseen, self._unconfirmed_exits = uuid.uuid4().hex[:12], [], 0
+        self._state, self._error, self._progress = state, None, {"done": 0, "total": total}
         self._thread = threading.Thread(target=target, args=args, name=f"storage-free-{state}", daemon=True)
         try:
             self._thread.start()
         except RuntimeError:  # no thread under resource pressure: no state may claim a worker
-            self._state, self._error, self._progress, self._thread, self._operation = before
+            (self._state, self._error, self._progress, self._thread,
+             self._operation, self._unseen, self._unconfirmed_exits) = before
             return False
+        self._stage, self._last_stop = None, None
         return True
 
     def preview(self, data_root: Any, repo_dir: Any) -> bool:
@@ -479,12 +457,16 @@ class FreeSpace:
         """One listing and whose it is, decided under one admission: the owner's preview never serves the mind's
         request, and the mind's request never rides a listing the owner started. "" when it started, else why not."""
         with self._admission() as admitted:
+            if request and self._last_admitted_request == request["request_id"]:
+                return "duplicate"
             if not admitted or self._busy():
                 return "busy"
             if not self._go("listing", self._list, (root, repo_dir)):
                 self._state, self._plan, self._run, self._error = "failed", None, None, NOT_STARTED
                 return "start_failed"
             self._request, self._plan, self._run = request, None, None  # the listing publishes only under this lock
+            if request:
+                self._last_admitted_request = request["request_id"]
         return ""
 
     def measure(self, data_root: Any, repo_dir: Any, plan_id: Any) -> Dict[str, Any]:
@@ -526,12 +508,12 @@ class FreeSpace:
                 if refusal:
                     return {"started": False, "reason": refusal}
                 chosen = [group["id"] for group in self._plan["groups"]
-                          if any(item.key in selected for item in group["candidates"])]
+                          if any(item.ordinary and item.key in selected for item in group["candidates"])]
             elif not chosen or any(group not in known for group in chosen):
                 return {"started": False, "reason": "unknown_group" if chosen else "nothing_selected"}
-            return self._launch(sum(sum(1 for item in group["candidates"] if selected is None or item.key in selected)
-                                    for group in self._plan["groups"] if group["id"] in chosen),
-                                pathlib.Path(data_root), self._plan, chosen, selected)
+            total = len(selected) if selected is not None else sum(len(group["candidates"])
+                                                                   for group in self._plan["groups"] if group["id"] in chosen)
+            return self._launch(total, pathlib.Path(data_root), self._plan, chosen, selected)
 
     def _launch(self, total: int, *run: Any) -> Dict[str, Any]:
         """Start the run under the admission lock, unless the server stopped or the generation closed while the
@@ -552,11 +534,11 @@ class FreeSpace:
             return "unknown_item", set()
         if not items:
             return "nothing_selected", set()
-        pooled = ordinary_ids(plan)
-        known = {item.key for group in plan["groups"] for item in [*group["candidates"], *group["excluded"]]}
-        if any(item not in known for item in items):
+        selected = set(items)
+        found = [(item, lane) for group in plan["groups"] for lane in ("candidates", "excluded") for item in group[lane] if item.key in selected]
+        if len(found) != len(selected) or {item.key for item, _lane in found} != selected:
             return "unknown_item", set()
-        return ("not_offered", set()) if any(item not in pooled for item in items) else ("", set(items))
+        return ("not_offered", set()) if any(not item.ordinary or lane != "candidates" for item, lane in found) else ("", selected)
 
     @staticmethod
     def _exact_manual(plan: Dict[str, Any], ids: Any, accept_loss: Any, version: Any = None) -> Tuple[str, set]:
@@ -584,25 +566,25 @@ class FreeSpace:
     # ---- the mind's request (owner Q3 = A, 05.11.2026) --------------------------------------
 
     def request(self, data_root: Any, repo_dir: Any, *, actor: str, request_id: str,
-                dry_run: bool = False, notify: Optional[Callable[[str], Any]] = None) -> Dict[str, Any]:
-        """The same Free the owner presses, asked by the mind (``free_storage``): one preview with the same
-        probes, then a run of the ordinary pool (every work folder, working copy and declared temporary
-        environment the retirers' proofs offer), never waiting for sizes; a ``dry_run`` stops after the
-        preview. The owner's Keep and every retirer proof hold exactly as for the owner. Its receipt is the
-        ``storage_free`` job row (``request_id``, ``actor``, the preview's pool and exclusions, the run's
-        outcome) and ``notify`` is told one sentence for Main when it ends. Refused while a listing, a count or
-        a run is under way (``busy``) or when no thread can start (``start_failed``), the receipt saying so, and for
-        a request id already answered."""
+                dry_run: bool = False, notify: Optional[Callable[[str], Any]] = None,
+                refusal_writer: Optional[Callable] = None) -> Dict[str, Any]:
+        """Preview the ordinary pool and, unless dry, run it with the Dashboard's Keep and custody checks.
+        Settle this request's receipt by id; ``notify`` tells Main when an admitted request ends."""
         root = pathlib.Path(data_root)
-        if maintenance_jobs_receipt(root).get("request_id") == request_id:
+        with self._lock:
+            if self._last_admitted_request == request_id:
+                return {"started": False, "reason": "duplicate"}
+        answered = effect_answered(root, request_id)
+        if answered:
             return {"started": False, "reason": "duplicate"}
-        refusal = self._begin(root, pathlib.Path(repo_dir), {"request_id": request_id, "actor": actor, "dry_run": bool(dry_run),
-                                                              "notify": notify, "requested_at": utc_now_iso()})
-        if not refusal:
-            return {"started": True, "reason": ""}
-        _write_receipt(root, {"request_id": request_id, "actor": actor, "state": "failed", "refusal": refusal,
-                              "requested_at": utc_now_iso()})
-        return {"started": False, "reason": refusal}
+        request = {"request_id": request_id, "actor": actor, "dry_run": dry_run,
+                   "notify": notify, "requested_at": utc_now_iso()}
+        refusal = RECEIPT_UNREADABLE if answered is None else self._begin(root, pathlib.Path(repo_dir), request)
+        if refusal and refusal != "duplicate":
+            writer = refusal_writer or (queue_receipt if refusal == RECEIPT_UNREADABLE else write_receipt)
+            writer(root, {"request_id": request_id, "actor": actor, "state": "failed",
+                          "refusal": refusal, "requested_at": request["requested_at"]})
+        return {"started": not refusal, "reason": refusal}
 
     def _continue_request(self, root: pathlib.Path, repo_dir: pathlib.Path, plan: Optional[Dict[str, Any]]) -> None:
         """After the request's preview: start its run, or settle a dry run / an empty pool / a failed listing / the
@@ -630,30 +612,38 @@ class FreeSpace:
         """Record the request's receipt once, then tell Main (the mind's run is the owner's to see)."""
         with self._lock:
             request, self._request = self._request, None
+            if request is not None and self._state == "ready" and self._cancel.is_set():
+                self._stop_finished("listing")  # the complete list stands, its pending request did not run
+                facts.update(state="failed", refusal="stopped")
+            if request is not None and self._last_stop:  # this request's Stop as the tray says it, an unconfirmed exit kept
+                facts["stop"] = dict(self._last_stop)
         if request is None:
             return
         notify = request.pop("notify", None)
-        receipt = {**{key: value for key, value in request.items() if key != "preview"},
-                   **({"preview": request["preview"]} if "preview" in request else {}), **facts, "finished_at": utc_now_iso()}
-        _write_receipt(root, receipt)
-        if notify is not None:
-            try:
-                notify(request_sentence(receipt))
-            except Exception:
-                log.debug("storage_free request notice not delivered", exc_info=True)
+        finish_receipt(root, {**request, **facts, "finished_at": utc_now_iso()}, notify)
 
     def cancel(self, operation: Any = None) -> bool:
         """Stop the listing (nothing is kept), the count (the plan stays as it was) or the run (what was freed stays
         freed); a request's run that has not begun yet never begins. OPERATION (``free.operation``) stops only that
         one: a Stop meant for one that ended never reaches the next; none named stops whatever runs."""
         with self._lock:
-            current = self._operation if self._busy() else None
+            active = self._state in ("listing", "measuring", "running") or (self._state == "ready" and self._request is not None)
+            current = self._operation if active and self._busy() else None
             if current is None or (operation is not None and operation != current):
                 return False
             self._cancel.set()
             process = self._process
         self._signal(process)
         return True
+
+    def _stop_finished(self, phase: Any, unconfirmed: bool = False) -> None:
+        """Under the owner lock, publish the end for the same operation that accepted Stop, however it ended (stopped,
+        failed or done). Its own child not seen to exit keeps it ``exit_unconfirmed`` whichever path reports it."""
+        if self._operation and self._cancel.is_set():
+            unconfirmed = unconfirmed or bool(self._unconfirmed_exits) or any(
+                child is not None and self._running(child) for child in (self._process, *self._unseen))
+            self._last_stop = {"operation": self._operation, "phase": phase,
+                               "state": "exit_unconfirmed" if unconfirmed else "stopped"}
 
     def stop(self) -> None:
         self._stopped.set()  # never under the lock a page request holds: Panic must not wait
@@ -672,6 +662,8 @@ class FreeSpace:
         with self._lock:
             process = self._process
             self._survivors = [child for child in (*self._survivors, process) if child is not None and self._running(child)]
+            if any(child is process for child in self._survivors):
+                self._unseen = [*self._unseen, process]  # this operation's: its Stop may not say "stopped"
             self._process = None
 
     def live_children(self) -> list:
@@ -693,15 +685,34 @@ class FreeSpace:
 
     @staticmethod
     def _signal(process) -> None:
-        if process is not None:  # not published yet, or already reaped
+        if process is not None:
+            if hasattr(process, "_ouroboros_group_held") or getattr(process, "_ouroboros_containment_attempted", False):
+                from ouroboros.tools.shell_process import _kill_process_group
+                _kill_process_group(process)  # no witness wait in a request; the reading owner can retry
+                return
             with contextlib.suppress(OSError):
                 process.kill()
 
     # ---- the preview ------------------------------------------------------------------------
 
+    def _phase(self, stage: str, total: int = 0) -> None:
+        self._checkpoint()
+        with self._lock:
+            self._stage, self._progress = stage, {"done": 0, "total": total}
+
+    def _checked(self, rows: Any, stage: str = "") -> Iterator[Any]:
+        if stage:
+            self._phase(stage, len(rows))
+        for done, row in enumerate(rows, 1):
+            self._checkpoint()
+            yield row
+            if stage:
+                with self._lock:
+                    self._progress["done"] = done
+
     def _candidates(self, root: pathlib.Path) -> List[Dict[str, Any]]:
-        from ouroboros import body_candidate, owner_keep
-        from ouroboros.workspace_residual import discard_offer, is_nested_repository_entry, plain_copy_verdict
+        from ouroboros import body_candidate, owner_keep, worktree_removal
+        from ouroboros.workspace_residual import IndexControl, discard_offer, is_nested_repository_entry, plain_copy_verdict
         from ouroboros.copy_environments import environment_verdict, scratch_owner
         from ouroboros.headless import HEADLESS_TASKS_DIR, TASK_DRIVES_DIR, drive_candidates
         from ouroboros.private_copy_read import _copy_owner, read_records
@@ -715,6 +726,7 @@ class FreeSpace:
         from ouroboros.test_environment import SCRATCH_MARKER
         from ouroboros.tools.kept_service_outputs import owed_declarations, owed_output_hold
 
+        self._phase("work_folders")
         owed = owed_declarations(root)  # one read of the kept-output debts for this whole preview
         live = self._probe()
         days = get_gc_retention_days()
@@ -725,7 +737,11 @@ class FreeSpace:
             return {"id": group_id, "candidates": [], "excluded": [], "in_use": 0, "unreadable": 0}
 
         if GROUP_WORK_FOLDERS in self._offered:
+            from ouroboros.drive_use import DriveUse
+            from ouroboros.task_custody import drive_use_observation
+
             group = new_group(GROUP_WORK_FOLDERS)
+            use = DriveUse(root, live, stop=self._closed)
             lent = source_loan_probe(root)  # the retirer's loan gate: the loans are read once for every folder below
             for layout, base in (("headless", root / HEADLESS_TASKS_DIR), ("direct", root / TASK_DRIVES_DIR)):
                 if not base.is_dir():
@@ -736,14 +752,22 @@ class FreeSpace:
                     item = _Candidate(GROUP_WORK_FOLDERS, f"{layout}:{task_id}", base / task_id, layout, inside_wait=inside, task=task_id)
                     item.eligible_after = _eligible_after(at, days)
                     # No readable row: shown, never freed.
-                    alive = live(task_id) if fact and status in FINAL_STATUSES else False
+                    alive = use.liveness(task_id) if fact and status in FINAL_STATUSES else False
                     cause = "task_result_unreadable" if not fact else "task_not_terminal" if status not in FINAL_STATUSES else (
                         "liveness_unknown" if alive is None else "task_live" if alive else "")
-                    cause = cause or lent(base / task_id / "data" if layout == "headless" else base / task_id)
+                    if not cause:
+                        drive = item.path / "data" if layout == "headless" else item.path
+                        proof = drive_use_observation(use, drive, task_id)
+                        cause = proof.reason or lent(drive)
+                        if proof.related and proof.ended:
+                            item.eligible_after = _eligible_after(max(at or 0, proof.ended), days)
+                            item.inside_wait |= proof.ended > cutoff
                     _sorted_into(root, group, "unreadable" if not fact else "in_use" if cause else "offer", item, cause)
             groups.append(group)
-        read = read_records(root)  # one passive read per copy: no import, no event row; unreadable ones are named
-        rows = list(read.rows)
+        self._phase("copy_records")
+        read = read_records(root, checkpoint=self._checkpoint)
+        rows = read.rows
+        inventory = {"run": partial(self._read_git, root), "index_control": IndexControl(self._checkpoint, self._read_work)}
         open_ids: Optional[set] = None
         if any(row.get("kind") == "delegated_exec" for row in rows):
             try:
@@ -755,9 +779,7 @@ class FreeSpace:
         copies_group: Optional[Dict[str, Any]] = None
         if GROUP_WORKING_COPIES in self._offered:
             group = copies_group = new_group(GROUP_WORKING_COPIES)
-            for row in rows:
-                if self._closed():
-                    raise _Stopped()
+            for row in self._checked(rows, "working_copies"):
                 path = pathlib.Path(str(row.get("path") or ""))
                 if not row.get("path") or not path.exists():
                     continue  # nothing on disk to free; the cadence forgets the row
@@ -780,22 +802,35 @@ class FreeSpace:
                     root, task_id) and not body_candidate._capture_owed(row, root, owed)
                 reason, verdict = "", {}
                 if over and kind == "body_candidate":
-                    reason = ("retained_evidence" if body_candidate._retained_scratch(row, classify=True, record_witness=False)
-                              else "unproven_excluded_inputs" if any(is_nested_repository_entry(path, rel) for rel in
-                                                                     body_candidate.unique_work(row).get("ignored") or ()) else "")
+                    if body_candidate._retained_scratch(row, classify=True, record_witness=False):
+                        reason = "retained_evidence"
+                    elif row.get("retiring"):
+                        with own_commands(CommandOwner(self._checkpoint, self._closed, inventory["run"], self._read_work)):
+                            reason = worktree_removal.candidate_retry_refusal(row, path, body_candidate.PIN_PREFIX)
+                    else:
+                        work = body_candidate.unique_work(row, **inventory)
+                        if gitlinks := work.get("held_gitlinks"):
+                            reason, item.cause_path = "populated_gitlink", gitlinks[0]
+                        elif not work.get("readable"):
+                            reason = "capture_incomplete"
+                        elif any(is_nested_repository_entry(path, rel) for rel in work.get("ignored") or ()):
+                            reason = "unproven_excluded_inputs"
                 elif over:
                     over = live(task_id) is False
-                    verdict = plain_copy_verdict(row, root) if over else {}
+                    verdict = plain_copy_verdict(row, root, **inventory) if over else {}
                     reason = "capture_unproven" if verdict.get("reason") == "capture_unproven" else ""
                     item.cause_path = verdict.get("unlistable_directory")
                 reason = "owner_keep" if reason and owner_keep.is_kept(root, task_id) else reason  # the keep is what holds it now
+                if reason == "owner_keep":
+                    item.cause_path = None
                 _sorted_into(root, group, "in_use" if not over or reason else "offer", item, reason)
                 if reason == "capture_unproven" and item.cause_path:  # the folder Git could not list is what holds it
                     item.cause = "unlistable_directory"
                 if reason == "capture_unproven":  # the verdict's Git read, no second listing or size walk (the marker check still walks)
-                    offer = discard_offer(row, root, live, _resolve_root(), work=verdict.get("work"), walk=False)
+                    offer = discard_offer(row, root, live, _resolve_root(), work=verdict.get("work"), walk=False, **inventory)
                     item.manual = None if offer["refusal"] else held_offer(offer)  # for the plan's life: the largest paths only
             groups.append(group)
+        self._phase("other_folders")
         if {GROUP_REVIEW_EVIDENCE, GROUP_REVIEW_CHECKOUTS} & set(self._offered):
             from ouroboros import review_checking_prune as seats
 
@@ -803,18 +838,16 @@ class FreeSpace:
             homes = seats.finished_seat_homes(root, live, self._closed, causes=seat_causes)  # one proof per seat task (per home for a pseudo owner) for both groups
             if GROUP_REVIEW_EVIDENCE in self._offered:
                 group = new_group(GROUP_REVIEW_EVIDENCE)
-                for home, verdict, task_id in homes:
+                for home, verdict, task_id in self._checked(homes):
                     _sorted_into(root, group, verdict, _Candidate(GROUP_REVIEW_EVIDENCE, f"seat:{home.name}", home, "seat", task=task_id),
                                  seat_causes.get(home, ""))
                 groups.append(group)
             if GROUP_REVIEW_CHECKOUTS in self._offered:
                 group = new_group(GROUP_REVIEW_CHECKOUTS)
                 causes: dict = {}
-                for entry, verdict in seats.orphan_review_checkouts(root, live, homes, causes=causes):
+                for entry, verdict in self._checked(seats.orphan_review_checkouts(root, live, homes, causes=causes, stop=self._closed)):
                     _sorted_into(root, group, verdict, _Candidate(GROUP_REVIEW_CHECKOUTS, f"checkout:{entry.name}", entry, "checkout"), causes.get(entry, ""))
                 groups.append(group)
-            if self._closed():
-                raise _Stopped()
         from ouroboros.unindexed import COPIES
 
         # Older copies sit at the root, new ones in COPIES, each with its environment and test runs beside it:
@@ -823,12 +856,12 @@ class FreeSpace:
         listing = [entry for folder in folders if folder.is_dir() and not folder.is_symlink()
                    and {GROUP_LOST_COPIES, GROUP_SERVICE_FOLDERS} & set(self._offered)
                    for entry in sorted(folder.iterdir()) if entry.name != COPIES]
-        recorded = {str(pathlib.Path(str(row["path"])).resolve(strict=False)) for row in rows if row.get("path")}
+        recorded = {str(pathlib.Path(str(row["path"])).resolve(strict=False)) for row in self._checked(rows) if row.get("path")}
         named_unreadable: set = set()
         if GROUP_LOST_COPIES in self._offered:
             # A copy's record precedes its folder, so a folder no record names is no copy being made.
             group = new_group(GROUP_LOST_COPIES)
-            for entry in listing:
+            for entry in self._checked(listing):
                 if (entry.name.startswith(".") or entry.name.endswith(".env") or entry.is_symlink()
                         or not entry.is_dir() or str(entry.resolve(strict=False)) in recorded):
                     continue
@@ -848,7 +881,7 @@ class FreeSpace:
                              _Candidate(GROUP_WORKING_COPIES, f"record:{name}", _records_dir(root) / name, "record"))
         if GROUP_SERVICE_FOLDERS in self._offered:
             group = new_group(GROUP_SERVICE_FOLDERS)
-            for entry in listing:  # a copy's environment folder beside it, once the copy is gone
+            for entry in self._checked(listing):  # a copy's environment folder beside it, once the copy is gone
                 if entry.name.endswith(".env") and entry.is_dir() and not entry.is_symlink() \
                         and not os.path.lexists(entry.with_name(entry.name[:-len(".env")])):
                     declared = str((scratch_owner(entry) or {}).get("task_id") or "")
@@ -861,7 +894,7 @@ class FreeSpace:
                         item.eligible_after = _eligible_after((entry / SCRATCH_MARKER).stat().st_mtime, days)
                     _sorted_into(root, group, "in_use" if live(owner) is not False else "offer", item, why if why == "in_use" else "")
             for runs in (folder / ".test-evidence" for folder in folders):  # runs inside copies without a task drive
-                for run in sorted(runs.iterdir()) if runs.is_dir() and not runs.is_symlink() else ():
+                for run in self._checked(sorted(runs.iterdir()) if runs.is_dir() and not runs.is_symlink() else ()):
                     if run.is_dir() and not run.is_symlink():
                         _sorted_into(root, group, "offer" if _run_finished(run) else "in_use",
                                      _Candidate(GROUP_SERVICE_FOLDERS, f"test_run:{_record_name(run)}", run, "test_run"))
@@ -869,7 +902,7 @@ class FreeSpace:
             # words and the loss are shown in the existing explicit-discard form.  One row per
             # handoff entry keeps the trash remover's whole-entry boundary intact.
             producer_entries: Dict[pathlib.Path, List[Dict[str, Any]]] = {}
-            for row in scratch_records(root, include_holds=False):  # no task's hold is judged for a trash row
+            for row in self._checked(scratch_records(root, include_holds=False)):  # no task's hold is judged for a trash row
                 record = pathlib.Path(str(row.get("record") or ""))
                 if row.get("holder") != "trash" or not row.get("valid") or not row.get("path") or len(record.parents) < 3:
                     continue
@@ -893,7 +926,7 @@ class FreeSpace:
         if GROUP_RESULT_PINS in self._offered:
             # Held by custody (no disposition) while its task is over and its checkout is gone: only the pins remain.
             group = new_group(GROUP_RESULT_PINS)
-            for row in rows:
+            for row in self._checked(rows):
                 snap = str(row.get("snapshot_id") or "")
                 if row.get("kind") != "delegated_exec" or not (row.get("baseline_ref") or row.get("result_ref")) \
                         or os.path.lexists(str(row.get("path") or "")) or (open_ids is not None and snap not in open_ids):
@@ -905,6 +938,7 @@ class FreeSpace:
             groups.append(group)
         if GROUP_STORED_PAYLOADS in self._offered:  # each proposal one manual object (``payload_release.free_group``)
             from ouroboros.payload_release import free_group
+            self._checkpoint()
             groups.append(free_group(root, live, new_group(GROUP_STORED_PAYLOADS), lambda key, path, task: _Candidate(
                 GROUP_STORED_PAYLOADS, key, path, "payload", task=task)))
         return groups
@@ -933,8 +967,7 @@ class FreeSpace:
                 by_path.setdefault(str(part), []).append(item)
         if not by_path:
             return sizes
-        if self._closed():  # nothing starts after a Stop
-            raise _Stopped()
+        self._checkpoint()  # nothing starts after a Stop
         try:  # published by the spawn itself: a refused custody record raises with the child perhaps alive
             process = spawn_maintenance_job(root, repo_dir, PURPOSE, args=("--size-paths",), stdin=subprocess.PIPE, on_spawn=self._publish)
             if self._closed():
@@ -968,115 +1001,169 @@ class FreeSpace:
                     raise RuntimeError(str(line.get("message") or "The sizes could not be read."))
 
             exit_code = read_job_lines(process, on_line, self._signal)
-        finally:
+        finally:  # a Stop outranks the count's own failure and says whether its child was seen to exit
+            child = self._process
             self._release()
-        if self._closed():
-            raise _Stopped()
+            self._checkpoint(unconfirmed=child is not None and self._running(child))
         if exit_code != 0:
             raise RuntimeError("The sizes could not be read.")
         return sizes
 
     def _pins_size(self, root: pathlib.Path, row: Dict[str, Any]) -> Optional[int]:
-        """Bytes of the objects only this copy's pins reach (Git 2.31+); None when Git cannot say or takes over 120 s. A mapped
-        work folder's Git (a released checkout keeps its source's ``git_dir``) runs only as the work domain, Stop polled, never
-        retried here; the service's own is supervised and published like the count child, so Stop and Panic end it at once."""
-        from ouroboros import work_domain
-        from ouroboros.process_custody import spawn_supervised
+        """Bytes of the objects only these pins reach (Git 2.31+), or None when Git cannot say within 120 s."""
         from ouroboros.subagent_worktrees import isolated_git_env
 
         refs = [str(row.get(key) or "") for key in ("baseline_ref", "result_ref") if row.get(key)]
         cmd = ["git", "rev-list", "--disk-usage", "--objects", *refs, "--not", *(f"--exclude={ref}" for ref in refs), "--all"]
         where, env = str(row.get("git_dir") or row.get("target_root") or "."), {**isolated_git_env(), "GIT_OPTIONAL_LOCKS": "0"}
-        process, out, code = None, "", None
         try:
-            mapped = work_domain.work_spelling(where)  # an unreadable policy raises: run nowhere
-            if self._closed():
-                raise _Stopped()
-            if mapped:
-                done = work_domain.run(cmd, cwd=mapped, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, stop=self._closed)
-                out, code = done.stdout or "", done.returncode
-            elif mapped == "":
-                process = spawn_supervised(cmd, drive_root=root, purpose="storage_free_pins", scope="session", on_spawn=self._publish, cwd=where,
-                                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
-                if self._closed():
-                    self._signal(process)
-                out, code = process.communicate(timeout=120)[0] or "", process.returncode
-        except _Stopped:
-            raise
-        except subprocess.TimeoutExpired:  # a read that will not end: Git cannot say, and the count goes on
-            if process is not None:  # a managed launch has its own stop and census
-                self._signal(process)
-                with contextlib.suppress(Exception):
-                    process.communicate(timeout=5)
-        except Exception:  # no Git or no folder, a refused start, no custody record, Stop in the work domain: unknown
+            done = self._read_git(root, cmd, purpose="storage_free_pins", cwd=where, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=120)
+            out = (done.stdout or "").strip()
+            size = int(out) if done.returncode == 0 and out.isdigit() else None
+        except Exception:
             log.debug("Pins of %s not sized", row.get("snapshot_id"), exc_info=True)
-        finally:
-            self._release()  # the published handle: a refused custody record raises before ``process`` is set
+            size = None
+        self._checkpoint()  # a normal return can race Stop; do not replace an already witnessed _Stopped
+        return size
+
+    @contextlib.contextmanager
+    def _watch_command(self):
+        """Record unknown exit before best-effort readers can swallow it. A completed effect returns its result."""
+        from ouroboros.work_domain import exit_unconfirmed
+
         if self._closed():
-            raise _Stopped()
-        return int(out.strip()) if code == 0 and out.strip().isdigit() else None
+            stopped = _Stopped()
+            stopped.process_not_started = True
+            raise stopped
+        try:
+            yield
+        except Exception as exc:
+            unconfirmed = exit_unconfirmed(exc) or getattr(exc, "tree_ended", None) is False
+            self._unconfirmed_exits += unconfirmed
+            if self._closed():
+                stopped = _Stopped(unconfirmed=unconfirmed)
+                stopped.tree_ended = getattr(exc, "tree_ended", None)
+                stopped.process_not_started = getattr(exc, "process_not_started", None) is True
+                raise stopped from exc  # retain proof while unwinding past best-effort readers
+            raise
+
+    def _read_work(self, argv, *, stop=None, **options):
+        """A mapped command's CLI and backend both belong to this operation's Stop."""
+        from ouroboros import work_domain
+
+        with self._watch_command():
+            stopped = self._closed if stop is None else lambda: self._closed() or stop() is True
+            return work_domain._confirmed(work_domain.run_in_work(argv, stop=stopped, **options), argv[0])
+
+    def _read_git(self, root: pathlib.Path, cmd: list, *, purpose="storage_free_listing", timeout=300, **options) -> subprocess.CompletedProcess:
+        """One owned Git tree per read, including pin sizing; mapped reads also own the container group."""
+        from ouroboros import work_domain
+        from ouroboros.install_identity import require_owned_root
+        from ouroboros.platform_layer import merge_hidden_kwargs, subprocess_new_group_kwargs
+        from ouroboros.process_custody import record_process
+        from ouroboros.tools.shell_process import CommandStopped, communicate_or_stop, contained_popen, retire_tracked, tracked_start
+
+        def local(words, *, timeout, input=None, check=False, capture_output=False, **kwargs):
+            if capture_output:
+                kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            kwargs.setdefault("stdin", subprocess.DEVNULL if input is None else subprocess.PIPE)
+            self._checkpoint()
+            pins_root = require_owned_root(root) if purpose == "storage_free_pins" else None
+            try:
+                with tracked_start() as publish:
+                    flags = merge_hidden_kwargs({**subprocess_new_group_kwargs(), **kwargs})
+                    self._checkpoint()
+                    proc = contained_popen(subprocess.Popen, words, **flags)
+                    self._publish(publish(proc))
+                if pins_root is not None:
+                    try:
+                        record_process(pins_root, pid=proc.pid, cmd=words, purpose=purpose, scope="session")
+                    except Exception as exc:
+                        try:
+                            communicate_or_stop(proc, 0, lambda: True, tracked=True)
+                        except CommandStopped as ended:
+                            exc.exit_observed = ended.exit_observed
+                        raise
+                out, err = communicate_or_stop(proc, timeout, self._closed, tracked=True, input_data=input)
+                if not retire_tracked(proc):
+                    exc = OSError("Git output arrived, but its process tree did not confirm exit")
+                    exc.exit_observed = False
+                    raise exc
+                result = subprocess.CompletedProcess(words, proc.returncode, out, err)
+                if check:
+                    result.check_returncode()
+                return result
+            finally:
+                self._release()
+
+        with self._watch_command():
+            result = work_domain.run(cmd, local_run=local, stop=self._closed, timeout=timeout, **options)
+            if result.returncode:
+                self._checkpoint()
+            return result  # a confirmed effect must reach its caller before another checkpoint
 
     def _measure(self, root: pathlib.Path, repo_dir: pathlib.Path, plan: Dict[str, Any]) -> None:
         """Count every object PLAN offers and every one it offers by hand (a payload offer is sized by its files
         already), and each folder inside a copy offered by hand: its loss names those bytes once read whole, else the
         folder waits for the next count. A complete count is published at once as the plan's next revision: the
-        same objects, as copies with their sizes. Stop or a failure publishes nothing: the plan stays as it was."""
+        same objects, as copies with their sizes. Stop or a failure publishes nothing: the plan stays as it was. A Stop
+        this count accepted ends it as stopped even when it also failed: the failure is only logged."""
         counted = [item for group in plan["groups"] for item in group["candidates"]] + [
             item for group in plan["groups"] for item in group["excluded"] if item.manual and item.layout != "payload"]
         parts = {id(item): [(rel, _Candidate(item.group, item.key, item.path / rel, "nested")) for rel in item.manual["nested"]]
                  for item in counted if item.manual and item.manual.get("nested")}
-        sizes: Optional[Dict[int, Tuple[Optional[int], int]]] = None
-        error = None
+        ready = None
+        error, unconfirmed = None, False
         try:
             sizes = self._sizes(root, repo_dir, counted + [part for listed in parts.values() for _rel, part in listed])
-        except _Stopped:
-            pass
+            self._checkpoint()
+            ready = counted_plan(plan, sizes, parts)
+        except _Stopped as exc:
+            unconfirmed = exc.unconfirmed
         except Exception as exc:
             log.warning("Storage free count failed", exc_info=True)
             error = _failure(exc)
         with self._lock:
-            if sizes is not None and not self._closed():  # a Stop accepted once the count ended still keeps the plan
-                known = {id(item) for item in counted}
-
-                def twin(item: _Candidate) -> _Candidate:
-                    if id(item) not in known:
-                        return item
-                    sized = item.sized(*sizes.get(id(item), (None, 0)))
-                    if id(item) in parts:  # a new offer: the published plan never changes under a page being read
-                        whole = {rel: sizes.get(id(part), (None, 1)) for rel, part in parts[id(item)]}
-                        sized.manual = {**item.manual, "nested": {rel: None if unread else size
-                                                                  for rel, (size, unread) in whole.items()}}
-                    return sized
-
-                self._plan = {**plan, "revision": plan["revision"] + 1, "groups": [
-                    {**group, "candidates": [twin(item) for item in group["candidates"]],
-                     "excluded": [twin(item) for item in group["excluded"]]} for group in plan["groups"]]}
+            if ready is not None and not self._closed():
+                self._plan = ready
+            elif self._closed():
+                self._stop_finished("measuring", unconfirmed)
+                error = None
             self._state, self._error = "ready", error
 
     def _list(self, root: pathlib.Path, repo_dir: pathlib.Path) -> None:
-        """Discovery only: every object named and sorted, ready with no size (``measure`` counts on request)."""
-        started = utc_now_iso()
+        """Discovery only: every object named and sorted, ready with no size (``measure`` counts on request). A Stop
+        this listing accepted ends it as stopped even when it also failed: nothing is published either way."""
+        started, unconfirmed = utc_now_iso(), False
         try:
             groups = self._candidates(root)
-            _name_items(root, [item for group in groups for item in [*group["candidates"], *group["excluded"]]])
+            self._phase("names")
+            _name_items(root, [item for group in groups for item in [*group["candidates"], *group["excluded"]]], self._checkpoint)
+            self._checkpoint()
+            ready = rank_plan({"id": uuid.uuid4().hex[:12], "revision": 0, "started_at": started,
+                               "finished_at": utc_now_iso(), "groups": groups})
             with self._lock:
-                if self._closed():  # a Stop while the names were read: nothing is published, nothing runs (#3991)
-                    raise _Stopped()
-                self._plan = ready = {"id": uuid.uuid4().hex[:12], "revision": 0, "started_at": started,
-                                      "finished_at": utc_now_iso(), "groups": groups}
-                self._state = "ready"
-        except _Stopped:
-            with self._lock:
-                self._state, self._plan = "idle", None
-            self._finish_request(root, {"state": "failed", "refusal": "stopped"})
-            return
+                self._checkpoint()  # #3991: a Stop during naming publishes nothing
+                self._plan, self._state = ready, "ready"
+        except _Stopped as exc:
+            unconfirmed = exc.unconfirmed
         except Exception as exc:
             log.warning("Storage free preview failed", exc_info=True)
             with self._lock:
-                self._state, self._plan, self._error = "failed", None, _failure(exc)
-            self._continue_request(root, repo_dir, None)
+                failed = not self._closed()
+                if failed:
+                    self._state, self._plan, self._error = "failed", None, _failure(exc)
+            if failed:
+                self._continue_request(root, repo_dir, None)
+                return
+        else:
+            self._continue_request(root, repo_dir, ready)  # the mind's request, if this preview served one
             return
-        self._continue_request(root, repo_dir, ready)  # the mind's request, if this preview served one
+        with self._lock:
+            self._state, self._plan = "idle", None
+            self._stop_finished("listing", unconfirmed)
+        self._finish_request(root, {"state": "failed", "refusal": "stopped"})
 
     # ---- the run ----------------------------------------------------------------------------
 
@@ -1086,7 +1173,7 @@ class FreeSpace:
 
         started = time.monotonic()
         # The run's own copies: a cause it meets or the bytes a release moved never change the plan's pages or order.
-        lists = {group["id"]: [copy.copy(item) for item in group["candidates"] if selected is None or item.key in selected]
+        lists = {group["id"]: [copy.copy(item) for item in group["candidates"] if selected is None or (item.ordinary and item.key in selected)]
                  for group in plan["groups"] if group["id"] in chosen}
         manual = [copy.copy(item) for group in plan["groups"] for item in group["excluded"] if item.key in (discards or ())]
         for item in manual:
@@ -1100,22 +1187,28 @@ class FreeSpace:
                                "stopped": False, "error": None}
         with self._lock:
             self._run = run
+        unconfirmed = False
         try:
-            for group_id, listed in lists.items():
-                free = {GROUP_WORK_FOLDERS: self._free_drives, GROUP_WORKING_COPIES: self._free_copies,
-                        GROUP_REVIEW_EVIDENCE: self._free_seats, GROUP_REVIEW_CHECKOUTS: self._free_checkouts,
-                        GROUP_RESULT_PINS: self._free_pins}.get(group_id, self._free_leftovers)
-                free(root, listed, run)
-            self._free_manual(root, manual, run)
-        except _Stopped:
-            run["stopped"] = True
+            with own_commands(CommandOwner(self._checkpoint, self._closed, partial(self._read_git, root),
+                                           self._read_work, self._watch_command)):
+                for group_id, listed in lists.items():
+                    free = {GROUP_WORK_FOLDERS: self._free_drives, GROUP_WORKING_COPIES: self._free_copies,
+                            GROUP_REVIEW_EVIDENCE: self._free_seats, GROUP_REVIEW_CHECKOUTS: self._free_checkouts,
+                            GROUP_RESULT_PINS: self._free_pins}.get(group_id, self._free_leftovers)
+                    free(root, listed, run)
+                self._free_manual(root, manual, run)
+                self._checkpoint()
+        except _Stopped as exc:
+            run["stopped"] = run["done"] < run["selected"] or exc.interrupted
+            unconfirmed = exc.unconfirmed
         except Exception as exc:
             log.warning("Storage free run failed", exc_info=True)
-            run["error"] = f"{type(exc).__name__}"
+            run["stopped"], run["error"] = (True, None) if self._closed() else (False, type(exc).__name__)
         if run["moved"]:
             _ask_trash()  # once more as the run ends, stopped or failed alike: what moved is the trash lane's to delete
         with self._lock:
             self._state = "stopped" if run["stopped"] else "failed" if run["error"] else "done"
+            self._stop_finished("running", unconfirmed)  # a Stop accepted after the last item too: the run stays done
             self._plan = {**plan, "finished_at": utc_now_iso()}
         run, settled = self._settled(root, run)
         view = run_view(run, settled, _free_bytes(root))
@@ -1228,13 +1321,13 @@ class FreeSpace:
             attempted += len(reached)
 
     def _free_copies(self, root: pathlib.Path, candidates: List[_Candidate], run: Dict[str, Any]) -> None:
-        """One retirer call per copy, so Stop lands between copies and each record-lock hold covers
-        one checkout; a stop leaves the remaining copies as they were."""
+        """Rejudge and retire each copy under its record lock; an accepted Stop starts no next copy."""
+        from ouroboros.work_domain import present
         from ouroboros.subagent_worktrees import (
             SubagentWorktreeRegistryCorrupt, WorktreeOpsLockBusy, find_execution_snapshot, prune_execution_snapshots, prune_orphans,
         )
 
-        live, stop = self._probe(), self._closed
+        live = self._probe()
         open_ids: Optional[set] = None
         if any(item.layout == "delegated" for item in candidates):
             try:
@@ -1244,21 +1337,42 @@ class FreeSpace:
             except Exception:
                 open_ids = None  # unreadable custody: no snapshot is freed
         for item in candidates:
-            if stop():
-                raise _Stopped()
-            task_id, path, reasons = item.task, str(item.row.get("path") or ""), {}
-            try:
-                if item.layout == "delegated":
-                    snapshot = item.key.split(":", 1)[1]
-                    if open_ids is not None and find_execution_snapshot(snapshot, root) == item.row:
-                        prune_execution_snapshots(open_ids, data_dir=root, only=[snapshot], live=live, reasons=reasons)
-                else:
-                    prune_orphans(data_dir=root, retention_days=0, live=live, only_rows={path: item.row}, reasons=reasons)
-            except WorktreeOpsLockBusy:  # one held copy stays with its reason: the run goes on
-                reasons[path] = "record_busy"
-            except SubagentWorktreeRegistryCorrupt:
-                reasons[path] = "record_unreadable"
-            self._settle(run, item, self._copy_stays(root, item, task_id, live, reasons.get(path, "")) if item.path.exists() else "")
+            self._checkpoint()
+            path, reasons = str(item.row.get("path") or ""), {}
+            with self._copy_effect(run, item, reasons):
+                try:
+                    if item.layout == "delegated":
+                        snapshot = item.key.split(":", 1)[1]
+                        if open_ids is not None and find_execution_snapshot(snapshot, root) == item.row:
+                            prune_execution_snapshots(open_ids, data_dir=root, only=[snapshot], live=live, reasons=reasons)
+                    else:
+                        prune_orphans(data_dir=root, retention_days=0, live=live, only_rows={path: item.row}, reasons=reasons)
+                except WorktreeOpsLockBusy:
+                    reasons[path] = "record_busy"
+                except SubagentWorktreeRegistryCorrupt:
+                    reasons[path] = "record_unreadable"
+                if not reasons.get(path):  # Stop before any fresh proof, not before counting a returned refusal.
+                    self._checkpoint()
+                if not self._closed() and present(item.path) is not False:
+                    reasons[path] = self._copy_stays(root, item, item.task, live, reasons.get(path, ""))
+
+    @contextlib.contextmanager
+    def _copy_effect(self, run, item, reasons):
+        """Count confirmed absence even if Git unregister was stopped. A partial/unknown effect is not untouched."""
+        from ouroboros.work_domain import present
+
+        path, before = str(item.row.get("path") or item.path), self._unconfirmed_exits
+        try:
+            yield
+        except (Exception, _Stopped) as exc:
+            gone = present(item.path) is False
+            if gone or self._unconfirmed_exits != before or reasons.get(path) == "other":
+                self._settle(run, item, "" if gone else "other")
+                if not gone and isinstance(exc, _Stopped):
+                    exc.interrupted = True
+            raise
+        self._settle(run, item, "" if present(item.path) is False else reasons.get(path) or "other")
+        self._checkpoint()  # Stop after a settled item cannot interrupt it.
 
     def _free_manual(self, root: pathlib.Path, candidates: List[_Candidate], run: Dict[str, Any]) -> None:
         """The owner's exact discards, one retirer call per copy: a copy that stays says the retirer's reason."""
@@ -1268,8 +1382,7 @@ class FreeSpace:
 
         live = self._probe()
         for item in candidates:
-            if self._closed():
-                raise _Stopped()
+            self._checkpoint()
             if item.layout == "producer_retained":  # its exact entry: a moved drive's keeps its suffix (``_settled``)
                 self._settle(run, item, self._free_producer_retained(root, item), moved=True, trash={item.key: item.path.name})
                 continue
@@ -1281,14 +1394,14 @@ class FreeSpace:
                 self._settle(run, item, "" if moved else reason, moved=True)
                 continue
             path, reasons = str(item.row.get("path") or ""), {}
-            try:
-                discard_unsaved_copy(item.row, item.manual["signature"], data_dir=root, live=live, reasons=reasons,
-                                     nested=item.manual.get("nested"))
-            except WorktreeOpsLockBusy:
-                reasons[path] = "record_busy"
-            except SubagentWorktreeRegistryCorrupt:
-                reasons[path] = "record_unreadable"
-            self._settle(run, item, (reasons.get(path) or "other") if item.path.exists() else "")
+            with self._copy_effect(run, item, reasons):
+                try:
+                    discard_unsaved_copy(item.row, item.manual["signature"], data_dir=root, live=live, reasons=reasons,
+                                         nested=item.manual.get("nested"))
+                except WorktreeOpsLockBusy:
+                    reasons[path] = "record_busy"
+                except SubagentWorktreeRegistryCorrupt:
+                    reasons[path] = "record_unreadable"
 
     @staticmethod
     def _free_producer_retained(root: pathlib.Path, item: _Candidate) -> str:
@@ -1328,20 +1441,18 @@ class FreeSpace:
         from ouroboros import delegate_custody
         from ouroboros.workspace_residual import CAPTURE_UNPROVEN, plain_copy_verdict
         from ouroboros.owner_keep import OWNER_KEEP, is_kept
-        from ouroboros.private_copy_read import checkout_registration
-        from ouroboros.subagent_worktrees import _record_at, _task_proven_over, snapshot_released, SubagentWorktreeRegistryCorrupt
+        from ouroboros.private_copy_read import record_at
+        from ouroboros.subagent_worktrees import _task_proven_over, snapshot_released
 
         def owned(row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             return {key: value for key, value in (row or {}).items() if key not in _RETIRER_STAMPS}
 
         if is_kept(root, task_id):
             return OWNER_KEEP
-        if checkout_registration(item.path, root) == "unknown":
-            return "unreadable_record"
         try:
-            if owned(_record_at(item.path, root, op="free_copy")) != owned(item.row):
+            if owned(record_at(item.path, root)) != owned(item.row):
                 return "changed"
-        except SubagentWorktreeRegistryCorrupt:
+        except (OSError, ValueError):
             return "unreadable_record"
         if named:
             return named
@@ -1354,10 +1465,9 @@ class FreeSpace:
                 return "unreadable_record"
         if not _task_proven_over(task_id, root, live):
             return "in_use"
-        if item.layout == "body_candidate":
-            return "other"
-        reason = plain_copy_verdict(item.row, root)["reason"]
-        return reason if reason == CAPTURE_UNPROVEN else "other"
+        if item.layout != "body_candidate" and plain_copy_verdict(item.row, root)["reason"] == CAPTURE_UNPROVEN:
+            return CAPTURE_UNPROVEN
+        return "other"
 
     def _settle(self, run: Dict[str, Any], item: _Candidate, reason: str, *, moved: bool = False, trash: Optional[Dict[str, str]] = None) -> None:
         """One attempted item: removed, or moved into the trash (whose lane is asked once the run says so; TRASH names
@@ -1387,14 +1497,18 @@ class FreeSpace:
     def _free_checkouts(self, root: pathlib.Path, candidates: List[_Candidate], run: Dict[str, Any]) -> None:
         """G4: re-judged once under the review prune's pass lock, then removed one by one."""
         from ouroboros.review_checking_prune import retire_orphan_checkouts
+        from ouroboros.tools.shell_process import CommandStopped
 
-        outcome = retire_orphan_checkouts(root, [item.path for item in candidates], self._probe(), self._closed)
-        for item in candidates:
-            if item.path in outcome:
-                reason = outcome[item.path]
-                self._settle(run, item, "unreadable_record" if reason == "unreadable" else reason)
-        if len(outcome) < len(candidates):
-            raise _Stopped()
+        outcome = {}
+        try:
+            retire_orphan_checkouts(root, [item.path for item in candidates], self._probe(), self._closed, outcome=outcome)
+        except CommandStopped as exc:
+            raise _Stopped(unconfirmed=not exc.exit_observed, interrupted=getattr(exc, "interrupted", False)) from exc
+        finally:
+            for item in candidates:
+                if (reason := outcome.get(item.path)) is not None:
+                    self._settle(run, item, "unreadable_record" if reason == "unreadable" else reason)
+        self._checkpoint()
 
     def _free_leftovers(self, root: pathlib.Path, candidates: List[_Candidate], run: Dict[str, Any]) -> None:
         """G5/G6: folders in the copies' root, each re-checked, then removed in this thread (a linked
@@ -1423,69 +1537,38 @@ class FreeSpace:
                 holds = live(item.owner) is not False or registration == "registered" or (
                     item.layout == "env" and os.path.lexists(path.with_name(name[:-len(".env")])))
             reason = "unreadable_record" if registration == "unknown" else "in_use" if holds else ""
-            if not reason and os.path.lexists(path):  # gone already counts as removed
-                try:
-                    with gate(root, item.owner, timeout_sec=0) as why:
-                        reason = why
-                        if not why:
-                            if not _deletable(path, copies):
+            with self._copy_effect(run, item, outcomes := {str(path): reason}):
+                if not reason and os.path.lexists(path):
+                    try:
+                        with gate(root, item.owner, timeout_sec=0) as why:
+                            if not why and not _deletable(path, copies):
                                 raise CheckingAreaUnavailable(f"{path} is not inside the copies' root")
-                            _remove_checking_area(path)
-                except (CheckingAreaUnavailable, OSError):
-                    reason = "other"
-            self._settle(run, item, reason)
+                            outcomes[str(path)] = why
+                            if not why:
+                                _remove_checking_area(path)
+                    except (CheckingAreaUnavailable, OSError):
+                        outcomes[str(path)] = "other"
 
     def _free_pins(self, root: pathlib.Path, candidates: List[_Candidate], run: Dict[str, Any]) -> None:
         """G7: each held result's two pins, dropped under its disposition and record locks."""
+        from ouroboros.worktree_removal import release_result_pins
+
         live = self._probe()
         for item in candidates:
-            if self._closed():
-                raise _Stopped()
+            self._checkpoint()
+            attempted = []
             try:
-                reason = _release_pins(root, item.key.split(":", 1)[1], live)
+                reason = release_result_pins(root, item.row, live, before_delete=lambda: attempted.append(True))
+            except _Stopped as exc:
+                if attempted:
+                    self._settle(run, item, "other")
+                    exc.interrupted = True
+                raise
             except Exception:
                 log.warning("Pins of %s were not released", item.key, exc_info=True)
                 reason = "other"
             self._settle(run, item, reason)
-
-
-def _release_pins(root: pathlib.Path, snapshot_id: str, live: Callable[[str], Optional[bool]]) -> str:
-    """Drop one finished writer's baseline and result pins while custody still holds its result
-    undisposed; the record says so and keeps the rest, the saved patch stays. Why not, or ``""``."""
-    from ouroboros import delegate_custody as custody
-    from ouroboros import subagent_worktrees as sw
-    from ouroboros.delegate_custody_current import runs
-    from ouroboros.owner_keep import gate
-    from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
-
-    entry = next((row for row in runs(root).values() if row.snapshot_id == snapshot_id), None)
-    if entry is None:
-        return "unreadable_record"
-    lock = custody.disposition_lock_path(root, entry)
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    fd = acquire_exclusive_file_lock(lock, timeout_sec=0, owner_aware_stale=True)
-    if fd is None:
-        return "busy"  # an apply, a reject or a collection holds this result
-    try:
-        row = sw.find_execution_snapshot(snapshot_id, root)
-        if row is None or not (row.get("baseline_ref") or row.get("result_ref")):
-            return ""  # already gone
-        if os.path.lexists(str(row.get("path") or "")) or snapshot_id not in custody.open_snapshot_ids(root):
-            return "other"  # a checkout came back, or custody let it go: the custody GC owns it now
-        if not sw._task_proven_over(str(row.get("task_id") or ""), root, live):
-            return "in_use"
-        with sw._record_lock(row["path"], root, op="release_pins", task_id=str(row.get("task_id") or "")), \
-                gate(root, row.get("task_id"), timeout_sec=0) as why:
-            if why:
-                return why
-            current = sw._record_at(row["path"], root, op="release_pins") or row
-            sw._unpin_snapshot(pathlib.Path(str(current.get("git_dir") or current.get("target_root") or ".")), current)
-            sw._put_record({**{key: value for key, value in current.items()
-                               if key not in ("baseline_ref", "result_ref", "result_sha", "result_tree")},
-                            "pins_released": utc_now_iso()}, root)
-        return ""
-    finally:
-        release_exclusive_file_lock(lock, fd)
+            self._checkpoint()
 
 
 free = FreeSpace()

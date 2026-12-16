@@ -7,7 +7,7 @@ import { createCapsule } from '../modules/capsule.js';
 import { ElementStub } from './chat_dom_fixture.js';
 import { hoverWindow, sleep, stubDocument } from './composer_controls_fixture.js';
 
-function capsule({ parts, hover = true } = {}) {
+function capsule({ parts, hover = true, onLayout, onSettled } = {}) {
     const doc = stubDocument();
     const row = doc.createElement('div');
     row.getBoundingClientRect = () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 });  // not laid out: no fit
@@ -23,7 +23,7 @@ function capsule({ parts, hover = true } = {}) {
     const inside = doc.createElement('div');
     panel.appendChild(inside);
     const control = createCapsule({ el, row, kind: 'test', strip, segs: [], render() {}, focusTarget: () => null,
-        ...(parts === false ? {} : { parts: () => [parts === 'gone' ? null : panel] }), win: hoverWindow(hover), doc });
+        ...(parts === false ? {} : { parts: () => [parts === 'gone' ? null : panel] }), onLayout, onSettled, win: hoverWindow(hover), doc });
     const fire = (node, type, event) => { for (const fn of node.listeners.get(type) || []) fn(event); };
     return { control, doc, el, panel, inside, head: el.querySelector('.chat-capsule-head'),
         press: () => fire(el.querySelector('.chat-capsule-head'), 'click', { detail: 1 }),
@@ -32,6 +32,28 @@ function capsule({ parts, hover = true } = {}) {
         move: (x, y) => doc.fire('pointermove', { pointerType: 'mouse', clientX: x, clientY: y }),
         down: (target) => doc.fire('pointerdown', { target }) };
 }
+
+test('closing reports the layout once, after the closed fit, including the end of an inline collapse', () => {
+    for (const fit of ['solo', 'overflow', 'inline']) {
+        const order = [];
+        const c = capsule({ hover: false, onLayout: () => order.push('read'), onSettled: () => order.push('fit') });
+        try {
+            c.press();
+            assert.deepEqual(order.splice(0), ['read']);
+            c.el.dataset.fit = fit;
+            c.press();
+            if (fit === 'inline') {
+                assert.deepEqual(order, [], 'do not measure the temporary width during the collapse');
+                const body = c.el.querySelector('.chat-capsule-body');
+                for (const fn of body.listeners.get('transitionend')) fn({ target: body, propertyName: 'max-width' });
+            }
+            assert.deepEqual(order, ['fit', 'read'], fit);
+            assert.equal(c.control.isSettled(), true);
+        } finally {
+            c.control.destroy();
+        }
+    }
+});
 
 test('a press on a part is a press in the capsule; a press anywhere else still closes it', () => {
     const c = capsule();

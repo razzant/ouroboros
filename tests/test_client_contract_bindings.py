@@ -249,10 +249,21 @@ def test_model_mcp_and_control_routes_answer_their_published_shapes(client, monk
     assert preflight.json()["state"] == "hard_block" and preflight.json()["ok"] is False
 
 
-def test_the_update_status_review_pool_and_spend_answer_their_published_shapes(client, monkeypatch):
+def test_the_update_status_review_pool_and_spend_answer_their_published_shapes(client, monkeypatch, tmp_path):
+    from supervisor import git_ops
+    from tests._workspace_git import git_repository
+
     # A row's price is measured from the process data root's usage ledger, which this disposable
     # root does not own; the shape does not need it, so every row reads as unpriced.
     monkeypatch.setattr("ouroboros.review_price.review_price_table", lambda *_a, **_kw: {})
+    # Passive status distinguishes an unverified directory from a checkout awaiting its first check.
+    monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
+    refused = client.get("/api/update/status")
+    assert assert_bound("GET /api/update/status", refused) == "UpdateStatusResponse"
+    assert refused.json()["check_ok"] is False and refused.json()["available"] is False
+    assert any(w.startswith("git_checkout_unverified:") for w in refused.json()["warnings"])
+
+    monkeypatch.setattr(git_ops, "REPO_DIR", git_repository(tmp_path / "repo"))
     status = client.get("/api/update/status")
     assert assert_bound("GET /api/update/status", status) == "UpdateStatusResponse"
     assert status.json()["check_ok"] is None and status.json()["update_tx"]["active"] in {True, False}

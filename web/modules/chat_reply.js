@@ -15,6 +15,7 @@ import { fullText } from './text_fit.js';
 import { askedWords, bindBubbleActions } from './message_actions.js';
 import { revealTimelineNode } from './chat_render_batch.js';
 import { afterMotion } from './motion.js';
+import { revealCaret } from './chat_input_sizing.js';
 import { readBand } from './project_read_state.js';
 import { bindExcerptAction, clearExcerptHighlight, excerptRange, highlightExcerpt } from './chat_reply_excerpt.js';
 import { createChatSearch } from './chat_search.js';
@@ -351,7 +352,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
             paint();
             remember();
         }
-        input.focus({ preventScroll: true });
+        giveFocus();
     }
 
     /** Drops the strip and keeps whatever the owner already typed. */
@@ -360,7 +361,16 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         staged = null;
         paint();
         remember();
+        giveFocus();
+    }
+
+    // The field takes the focus back; only a focus that comes back shows where typing goes on (WebKit's restored caret,
+    // never read at focusin). A field that kept it (Esc in the draft, a press that leaves the focus there) keeps the place
+    // its reader scrolled the draft to.
+    function giveFocus() {
+        const back = input.ownerDocument?.activeElement !== input;
         input.focus({ preventScroll: true });
+        if (back) revealCaret(input);
     }
 
     /** After a send: the next message answers nothing. */

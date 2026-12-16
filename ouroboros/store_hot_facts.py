@@ -442,11 +442,33 @@ def tree_requests(txn, tree: str, *also: str, refused: bool = False) -> list:
     return rows
 
 
+def tree_has_pending_request(txn, addresses) -> bool:
+    """A lock-bound existence check, using the same root-or-task projection as ``tree_requests``."""
+    keys = json.dumps(sorted(addresses))
+    current = int(txn.meta("schema_version") or VERSION) >= VERSION
+    if current and txn.conn.execute(
+            "SELECT 1 FROM obligations INDEXED BY custody_request_root "
+            "WHERE set_name IN ('custody_open','custody_refused') AND set_name='custody_open' "
+            "AND request_root_task_id IN (SELECT value FROM json_each(?)) LIMIT 1", (keys,)).fetchone():
+        return True
+    # Old writers leave the index key NULL. Project the two address fields in
+    # SQLite; never decode a request body just to check the last move gate.
+    source = (f"obligations INDEXED BY custody_request_underived WHERE {REQUEST_UNDERIVED} AND "
+              if current else "obligations WHERE ")
+    return txn.conn.execute(
+        f"SELECT 1 FROM {source}set_name='custody_open' AND "
+        "COALESCE(NULLIF(json_extract(facts, '$.request.root_task_id'), ''), "
+        "json_extract(facts, '$.request.task_id')) IN (SELECT value FROM json_each(?)) LIMIT 1", (keys,)
+    ).fetchone() is not None
+
+
 def _recovered_start_root(row) -> str:
     """The tree an underived row's body-kept fence addresses, or "" when the row holds none.
-    Mirrors the derived-column predicate: the fence must be closed and its active
-    delegated start must name this task as its own tree or as the saved successor
-    holding it (``holder_task_id``)."""
+    Mirrors the derived-column predicate: the fence must be closed and either its active
+    delegated start names this task as its own tree or as the saved successor holding it
+    (``holder_task_id``), or it is this answered root's own Pause."""
+    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES
+
     if not (row and row.get("control_valid") and str(row.get("owner_pause_state") or "")
             in ("requested", "paused")):
         return ""
@@ -455,13 +477,18 @@ def _recovered_start_root(row) -> str:
     except (KeyError, TypeError, ValueError):
         return ""  # the body was read; a fact row that does not parse names no root
     start = fence.get("active_delegated_start") if isinstance(fence, dict) else None
-    return row["task_id"] if isinstance(start, dict) and row["task_id"] in (
-        str(start.get("root_task_id") or ""), str(start.get("holder_task_id") or "")) else ""
+    if isinstance(start, dict) and row["task_id"] in (
+            str(start.get("root_task_id") or ""), str(start.get("holder_task_id") or "")):
+        return row["task_id"]
+    own = isinstance(fence, dict) and fence.get("root_task_id") == row["task_id"]
+    return row["task_id"] if own and row.get("status") in _TRULY_TERMINAL_STATUSES else ""
 
 
 def recovered_owner_pause_roots(root) -> list[str]:
-    """Boot's addresses for closed recovered-writer fences, from the existing active state index."""
+    """Boot's addresses for closed fences no queue row carries, from the existing active state index: a recovered
+    writer's, and an answered root's own Pause, whose latch a crash before any publication lost (#5136)."""
     from ouroboros import store
+    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES
 
     with store.open_store(root, write=False) as txn:
         if int(txn.meta("schema_version") or VERSION) < VERSION:
@@ -470,7 +497,10 @@ def recovered_owner_pause_roots(root) -> list[str]:
             "SELECT task_id FROM tasks INDEXED BY tasks_owner_pause WHERE owner_pause_state<>'' "
             "AND owner_pause_state IN ('requested','paused') AND CASE WHEN json_valid(owner_pause_facts) THEN "
             "task_id IN (json_extract(owner_pause_facts, '$.active_delegated_start.root_task_id'), "
-            "json_extract(owner_pause_facts, '$.active_delegated_start.holder_task_id')) ELSE 0 END")}
+            "json_extract(owner_pause_facts, '$.active_delegated_start.holder_task_id')) "
+            "OR (task_id = json_extract(owner_pause_facts, '$.root_task_id') "
+            "AND status IN (SELECT value FROM json_each(?))) ELSE 0 END",
+            (json.dumps(sorted(_TRULY_TERMINAL_STATUSES)),))}
         # A supported older writer keeps a closed fence in the task body while its derived columns stay
         # NULL: the indexed underived rows alone pay their body read (the cold_custody_rows pattern).
         underived = [row[0] for row in txn.conn.execute(
@@ -712,6 +742,19 @@ def pausing_envelopes(root):
             if isinstance(task, dict) and task.get("id") == task_id and task.get("_is_direct_chat"):
                 saved[task_id] = task
     return saved
+
+
+def stopped_warm_wait_candidates(root):
+    """The boot's result-only handover: read bodies only for scheduled warm waits, never history."""
+    from ouroboros import store
+
+    with store.open_store(root, write=False) as txn:
+        if int(txn.meta("schema_version") or VERSION) < VERSION:
+            return []
+        ids = txn.conn.execute("SELECT task_id FROM tasks WHERE status='scheduled' AND control_valid=1 "
+                               "AND owner_wait_reason IN ('sleep','owner_pause') "
+                               "AND owner_wait_state IN ('waiting','retained') ORDER BY task_id")
+        return [body for tid, in ids if (body := own_document(tid, txn.body_text(tid))[0])]
 
 
 def cold_custody_rows(root, task_ids) -> dict:

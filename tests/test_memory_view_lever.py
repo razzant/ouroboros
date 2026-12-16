@@ -349,6 +349,94 @@ def test_compact_range_form_keeps_an_authored_capsule_for_uncovered_owner_words(
     assert any(snap.room['lane1'][0]['line'] in text for text in texts)
 
 
+@pytest.mark.parametrize('failure', ['busy', 'validation', 'hard'])
+def test_owner_capsule_checkpoint_refusal_keeps_combined_view(tmp_path, monkeypatch, failure):
+    from copy import deepcopy
+
+    from ouroboros import store, task_source_store as tss
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.context import _task_authority_projection
+    from ouroboros.review_history_view import SELECTED_VIEW_FIELD, capture_review_history_messages
+    from ouroboros.task_results import load_task_result
+    from ouroboros.tools.compact_context import RECEIPT_ROW_PREFIX
+    from ouroboros.tools.registry import ToolContext
+    from tests import _legacy_plan_shared as legacy
+    from tests._context_view_fold import _turn
+
+    p, snap = plan()
+    owner = snap.room['lane1'][0]
+    p = floor.select_view(p, 'max', ['F7:' + owner['address']], owner_note=True)
+    task = 'view-task'
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id=task, active_context_mode='max')
+    ctx.context_fit_plan = p
+    wave = legacy.with_artifact(tmp_path, task, legacy.wave(
+        aggregate='GREEN', closed=True, paid=False, reviewer_outputs=[{'slot_id': 's1', 'text': 'Synthetic review body.'}]))
+    legacy.seed_plan_review_state(tmp_path, task, legacy.v2_state(wave))
+    _, tail = capture_review_history_messages(_task_authority_projection(ctx, {'id': task}),
+                                               task_id=task, drive_root=tmp_path)
+    schemas = [{'type': 'function', 'function': {'name': 'read_file'}}]
+
+    def selected():
+        return load_task_result(tmp_path, task, strict=True)[SELECTED_VIEW_FIELD]
+
+    def queue_fold(messages, note, address):
+        record_context_view(ctx, messages, schemas)
+        assert 'requested' in _compact_context(ctx, view_address=[address], working_note=note, keep_unit_ids=[])
+
+    messages = [*p.messages_for('max'), *tail]
+    queue_fold(messages, 'Earlier review and memory fold.', 'F5:page-000')
+    frame = _context(tmp_path, ctx, schemas, monkeypatch)
+    earlier = _run_round_compaction(messages, frame)
+    assert ctx._context_view_receipt['status'] == 'applied'
+    old_view, old_pointer, old_tools = ctx.context_fit_plan, selected(), deepcopy(schemas)
+    messages = [*earlier, *_turn('tides', 'read_file')]
+    queue_fold(messages, 'Refused commitment note.', 'F7a:1')
+    messages.append({'role': 'user', 'content': 'A new arrival while the fold was queued.'})
+    before = deepcopy(messages)
+
+    put = tss.put_source
+    hard = store.StoreBusy('synthetic unknown store refusal', reason='unknown')
+    errors = {'busy': tss.ContainerLockBusy('owner checkpoint lock held'),
+              'validation': ValueError('ordinary source validation failure'), 'hard': hard}
+
+    def refuse_owner(root, task_id, path, data, **kwargs):
+        if json.loads(data).get('messages') == [{'role': 'user', 'content': owner['line']}]:
+            raise errors[failure]
+        return put(root, task_id, path, data, **kwargs)
+
+    with monkeypatch.context() as held:
+        held.setattr(tss, 'put_source', refuse_owner)
+        if failure == 'hard':
+            with pytest.raises(store.StoreBusy) as caught:
+                _run_round_compaction(messages, frame)
+            assert caught.value is hard and selected() == old_pointer
+            return
+        refused = _run_round_compaction(messages, frame)
+    receipt = ctx._context_view_receipt
+    # Roster and mark updates may follow the new receipt at the round boundary.
+    assert refused[:len(before)] == before == messages
+    header, _, payload = refused[len(before)]['content'].partition('\n')
+    assert header == RECEIPT_ROW_PREFIX
+    notice = json.loads(payload)
+    assert receipt['status'] == notice['status'] == 'selection_failed'
+    assert ctx.context_fit_plan is ctx._authored_memory_plan is old_view
+    assert selected() == old_pointer and schemas == old_tools and ctx._pending_compaction is None
+    if failure == 'validation':
+        assert notice['reason'] == receipt['reason'] == 'The exact owner-word source could not be retained'
+        assert 'retry_later' not in receipt
+        return
+    assert receipt['retry_later'] and 'Inspect the current view' in notice['reason'] and 'no new review' in notice['reason']
+    assert receipt['checkpoint_ref'] in receipt['source_refs']
+    checkpoint = json.loads(read_actor_source_bytes(tmp_path, task, receipt['checkpoint_ref']))
+    assert 'result of tides-0' in json.dumps(checkpoint['messages'])
+
+    queue_fold(refused, 'Fresh commitment fold.', 'F7a:1')
+    after = _run_round_compaction(refused, frame)
+    assert ctx._context_view_receipt['status'] == 'applied' and selected() != old_pointer
+    assert dict(floor.kept_level(snap, ctx.context_fit_plan.max_projection.memory_facts).addressed)['F7a'] == ('1',)
+    assert 'Fresh commitment fold.' in json.dumps(after) and 'Refused commitment note.' not in json.dumps(after)
+
+
 def test_a_view_selection_keeps_its_mode_s_connections_form():
     p, _snap = plan()
     p = replace(p, core=replace(p.core, connections=("FULL MAP", "NAMES MAP")),

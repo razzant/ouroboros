@@ -24,6 +24,7 @@ from ouroboros.observability import emit_finalization_timing, timed_phase
 from ouroboros.store import acquisition_budget
 from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
 from ouroboros.owner_stop_receipt import EVENT_FIELD as RETAINED_WORK_FIELD
+from supervisor.event_observation import activity_room_available, carried_activity, withdraw_activity
 
 log = logging.getLogger(__name__)
 
@@ -37,7 +38,7 @@ log = logging.getLogger(__name__)
 # stamped last_progress_at, the next 0.5s tick read the task as resumed, and the
 # episode it had just opened was withdrawn before the worker could ever drain it.
 from supervisor.log_addressing import bound_project_chat_id as _bound_project_chat_id
-from supervisor.message_bus import notification_chat_route
+from supervisor.message_bus import direct_activity_follows_placement, notification_chat_route
 from ouroboros.subagent_messages import delegated_activity_meta, executor_observation_meta, show_requested_executor_route, subagent_message_meta
 
 
@@ -333,8 +334,10 @@ def _handle_send_message(evt: Dict[str, Any], ctx: Any) -> bool:
         if claimed:
             _ACTIVE_DELIVERIES.add(key)
     try:
+        carried = bool(not key[1] and carried_activity(evt))
+        room_available = not (evt.get("is_progress") and not key[1]) or activity_room_available(ctx, evt, carried=carried)
         with acquisition_budget(0 if evt.get("is_progress") and not key[1] else ACQUISITION_SLICE_SEC):
-            return _send_message(evt, ctx) is not False
+            return _send_message(evt, ctx, carried=carried, room_available=room_available) is not False
     finally:
         if claimed:
             with _DELIVERY_LOCK:
@@ -395,7 +398,8 @@ def bundled_rows(evt: Dict[str, Any]) -> tuple:
     return answer, rows
 
 
-def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
+def _send_message(evt: Dict[str, Any], ctx: Any, *, carried: bool = False, room_available: bool = True) -> Any:
+    sending = False  # past the send seam's door an activity frame's outcome is unknown: never sent again
     try:
         if evt.get("terminal_custody_notice") or evt.get(RETAINED_WORK_FIELD):
             from supervisor.terminal_delivery import register_pending_delivery
@@ -491,12 +495,9 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
         is_progress = bool(evt.get("is_progress"))
         raw_ts = evt.get("ts")
         task_id = str(evt.get("task_id") or "")
-        # Real-progress signal (activity model): a progress narration line is genuine work,
-        # so stamp the EMITTING task's last_progress_at. (A productively-waiting parent is
-        # kept alive separately by _subtree_progressing detecting fresh DESCENDANT progress,
-        # not by re-stamping its own last_progress_at from child narration.) HOST_NARRATION
-        # frames are addressed to the task's card but authored by the supervisor, so they
-        # are narration ABOUT the task, never work BY it.
+        # Real-progress signal: stamp the EMITTING task's last_progress_at; a waiting parent is never
+        # re-stamped from child narration (queue_timeouts._subtree_progressing owns its liveness on
+        # fresh DESCENDANT progress). HOST_NARRATION is narration ABOUT the task, never work BY it.
         progress_meta = evt.get("progress_meta") if isinstance(evt.get("progress_meta"), dict) else None
         if is_progress and evt.get("_is_direct_chat") is True:
             # Stamped by value on the turn's own queue (TurnEventQueue); the live
@@ -538,15 +539,14 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
                 except Exception:
                     log.debug("cancelable lineage resolution failed for %s", task_id, exc_info=True)
             if is_progress and not isinstance(_m, dict):
-                # The in-process direct-chat turn has no RUNNING row; it is a
-                # root by construction and owner-addressable through the same
-                # ownership seam the cancel ingress uses (workers.direct_chat_turn),
-                # so its live card carries the same host-attested marker.
+                # The in-process direct-chat turn has no RUNNING row; the cancel ingress owns its card's marker.
                 from supervisor import workers
 
                 if workers.direct_chat_turn(task_id) is not None:
                     progress_meta = dict(progress_meta or {})
                     progress_meta["cancelable"] = True
+        if not room_available:
+            return False  # No send; any span claim was withdrawn. The emitter's silence clock still advances.
         result = {}
         if task_id and not is_progress and not task_row and not subagent_message_meta(progress_meta, task_id=task_id):
             try:
@@ -594,7 +594,8 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
             progress_meta = dict(progress_meta)
             show_requested_executor_route(progress_meta)
         meta = progress_meta or {}
-        bound_chat = _bound_project_chat_id(
+        sender_routes = carried or direct_activity_follows_placement(evt.get("chat_id"), meta, is_progress)
+        bound_chat = 0 if sender_routes else _bound_project_chat_id(
             ctx, task_id,
             meta.get("parent_task_id") or evt.get("parent_task_id"),
             meta.get("root_task_id") or evt.get("root_task_id"),
@@ -605,11 +606,13 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
 
         # Project lifecycle rows and a root's Main notice pin Main; others keep lineage routing.
         chat_id = int(evt["chat_id"]) if system_type in ROOM_FIXED_ROW_TYPES else bound_chat or int(evt["chat_id"])
-        local_only = not is_progress and (evt.get("address") or pending.get("address")) == LOCAL_FINAL_ADDRESS
+        local_only = evt.get("local_only") is True or (
+            not is_progress and (evt.get("address") or pending.get("address")) == LOCAL_FINAL_ADDRESS)
         if delivery_id:
             progress_meta = dict(progress_meta or {})
             progress_meta["delivery_id"] = delivery_id
         with timed_phase("sender", timing=evt.get("_finalization_timing") or {}):
+            sending = True
             send_facts = ctx.send_with_budget(
                 chat_id,
                 str(evt.get("text") or ""),
@@ -630,6 +633,9 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
             )
             if send_facts is False:
                 return False  # replay was no longer owed/allowed; no send or receipt
+            if carried and isinstance(send_facts, dict) and send_facts.get("withheld") == "task_room_unreadable":
+                withdraw_activity(ctx, evt)  # before any effect: never another room
+                return False
         # Register only after send; a failed first copy must not suppress retry.
         if delivery_id:
             # The send seam owns the final room lookup. Retain its selection,
@@ -669,7 +675,9 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
         from supervisor.message_bus import MessageTransportError
 
         retried = int(evt.get("_room_retries") or 0)
-        if isinstance(e, StoreBusy) and not evt.get("delivery_id") and retried < 50:
+        if carried and room_available and not sending:  # the binding warm-up already withdrew on refusal
+            withdraw_activity(ctx, evt)
+        elif isinstance(e, StoreBusy) and not carried and not evt.get("delivery_id") and retried < 50:
             try:  # a busy room read: the bus takes the row back for a later pass, never a drop
                 from supervisor import workers
 

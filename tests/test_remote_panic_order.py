@@ -252,21 +252,48 @@ def test_panic_reports_only_completed_publication_cleanup(monkeypatch, tmp_path,
 
 @pytest.mark.parametrize("pending", [False, True], ids=["already-receipted", "unconsumed-panic"])
 def test_local_forward_recovery_belongs_only_to_scope_preparation(monkeypatch, tmp_path, pending):
-    from ouroboros import installation_stop, process_scope, server_boot
+    from ouroboros import delegate_recovery, installation_stop, process_scope, server_boot, server_entrypoint
     from supervisor import worker_chat_lane
 
     calls = []
     monkeypatch.setattr(process_scope, "initialize_installation_scope", lambda root: calls.append(("scope", root)))
     monkeypatch.setattr(installation_stop, "installation_panic", lambda _root, *, strict: pending)
     monkeypatch.setattr(remote_stops, "close_forwards", lambda root: calls.append(("forwards", root)) or {})
-    monkeypatch.setattr(remote_stops, "cancel_open_model_operations", lambda root: calls.append(("operations", root)))
-    server_boot.prepare_process_scope(tmp_path)
-    assert calls == [("scope", tmp_path)] + ([("forwards", tmp_path)] if pending else [])
+    monkeypatch.setattr(remote_stops, "cancel_open_model_operations",
+                        lambda root, **kw: calls.append(("operations", root, kw["panic_identity"])))
+
+    def unreadable(root):
+        calls.append(("receive", root))
+        raise PermissionError(13, "fixture: the receipt cannot be read", str(root / "active.json"))
+
+    monkeypatch.setattr(delegate_recovery, "receive_restart_return", unreadable)
+    with pytest.raises(server_entrypoint.ServerAdmissionRefused, match="requires this data root's admission"):
+        server_boot.prepare_process_scope(tmp_path)
+    assert calls == [], "an unadmitted boot neither cleans up nor takes a receipt"
+
+    monkeypatch.setattr(server_entrypoint, "pin_work_root_basis", lambda _root: None)
+    assert server_entrypoint.admit_data_root(tmp_path, wait_sec=0)
+    for _ in range(2):  # re-entry cannot retry the receipt or Panic's local duties in this process
+        with pytest.raises(server_entrypoint.ServerAdmissionRefused, match="Restart return.*active[.]json"):
+            server_boot.prepare_process_scope(tmp_path)
+    assert calls == [("scope", tmp_path)] + ([("forwards", tmp_path)] if pending else []) + [("receive", tmp_path)]
 
     calls.clear()
     monkeypatch.setattr(threading, "Thread", lambda *, target, name, daemon: SimpleNamespace(start=target))
-    worker_chat_lane._remote_after_panic(tmp_path)
-    assert calls == [("operations", tmp_path)]
+    worker_chat_lane._remote_after_panic(tmp_path, {"id": "panic"})
+    assert calls == [("operations", tmp_path, {"id": "panic"})]
+
+
+def test_held_queue_and_later_panic_receipt_share_one_model_cancel_attempt(tmp_path, monkeypatch):
+    panic, sent = {"id": "panic-positive"}, []
+    monkeypatch.setattr(remote_stops, "remote_configured", lambda root: True)
+    monkeypatch.setattr(remote_stops, "_BOOT_MODEL_CANCELS", set())
+    monkeypatch.setattr(remote_stops, "_open_remote_operations", lambda root: [("operation", "old", {"store": "known"})])
+    monkeypatch.setattr(remote_stops, "_best_effort_stop", lambda kind, ident, ref, **kw: sent.append(ident) or "refused")
+    assert not remote_stops.cancel_open_model_operations(tmp_path, panic_identity=panic, active=lambda: False)
+    assert remote_stops.cancel_open_model_operations(tmp_path, panic_identity=panic) == {"old": "refused"}
+    assert remote_stops.cancel_open_model_operations(tmp_path, panic_identity=panic) == {}
+    assert sent == ["old"], "a refusal neither settled the operation nor scheduled another attempt"
 
 
 def test_panic_asks_the_forwards_stop_beside_the_census_and_never_joins_its_remote_attempt():

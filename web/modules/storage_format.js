@@ -42,6 +42,49 @@ export function formatLimitUsd(value, limit, role = 'spent') {
 
 export const plural = (n, one, many) => (Number(n) === 1 ? fmt(one, { n }) : fmt(many, { n, count: number(n) }));
 
+const LISTING_STAGES = { work_folders: 'Checking work folders', copy_records: 'Reading worktree records',
+    working_copies: 'Checking worktrees', other_folders: 'Checking other temporary folders', names: 'Reading task names' };
+
+export const freeStopping = (free) => Boolean(free.operation && free.stop?.operation === free.operation && free.stop.state === 'requested');
+
+/** Shared Storage and screen-reader phase words. Only the visual progress line updates its figures. */
+export function freePhaseWords(free, figures = false) {
+    const { state, stage, done, total } = free;
+    if (freeStopping(free)) return fmt(state === 'measuring' ? 'Stopping the size count… Nothing is removed.'
+        : state === 'running' ? 'Stopping removal…' : 'Stopping the check… Nothing is removed.');
+    if (state === 'running') return fmt('Removing. You can leave this tab.');
+    const counting = state === 'measuring';
+    const listing = typeof LISTING_STAGES[stage] === 'string' ? LISTING_STAGES[stage] : 'Checking for files to remove';
+    const phase = counting ? 'Counting sizes' : listing;
+    return figures && total > 0 && (counting || stage === 'working_copies')
+        ? fmt('{phase} · {done} of {total}. Nothing is removed.', { phase: fmt(counting ? 'Counting sizes in every group' : phase), done: number(done), total: number(total) })
+        : fmt('{phase}. Nothing is removed.', { phase: fmt(phase) });
+}
+
+export function freeStopResult(free) {
+    if (free.operation || !free.stop || free.stop.phase === 'running') return '';
+    if (free.stop.state === 'exit_unconfirmed') return fmt(free.stop.phase === 'measuring'
+        ? 'The size count may still be running after Stop. Your choices are kept.'
+        : 'The check may still be running after Stop. Check again before removing anything.');
+    if (free.stop.state !== 'stopped') return '';
+    return fmt(free.stop.phase === 'measuring' ? 'Size count stopped. Your choices are kept.' : 'Check stopped. Nothing was removed.');
+}
+
+export const freeDeleting = (run) => (run?.deleting ? plural(run.deleting, '{n} is still being deleted.', '{count} are still being deleted.') : '');
+export const freeStuck = (run) => (run?.stuck ? plural(run.stuck, '{n} could not be deleted yet; the app retries at its next maintenance run.', '{count} could not be deleted yet; the app retries at its next maintenance run.') : '');
+export const freeFailed = (run) => (run?.failed ? plural(run.failed, '{n} could not be deleted.', '{count} could not be deleted.') : '');
+export const freeNotStarted = (run) => (run?.not_started ? plural(run.not_started, '{n} was not started and stays as it was.', '{count} were not started and stay as they were.') : '');
+
+/** The count names observed removals, not the outcome of an unconfirmed command. */
+export function freeRemovalWords(run, byHand, unconfirmed) {
+    if (unconfirmed && !run.removed) return fmt('No removals confirmed.');
+    const items = plural(run.removed || 0, '{n} item', '{count} items');
+    const normal = byHand ? 'Finished with {items}.' : 'Removed {items}.';
+    const stopped = byHand ? 'Finished with {items}, then stopped.' : 'Removed {items}, then stopped.';
+    const unresolved = byHand ? 'Finished with {items} before Stop.' : 'Removed {items} before Stop.';
+    return fmt(run.stopped ? (unconfirmed ? unresolved : stopped) : normal, { items });
+}
+
 // Work that runs now (a count, a listing, a cleanup): the shared moving mark in the line's ink, beside the
 // sentence that says what is working.
 export const DOTS = statusMarkHtml('', { shape: 'moving', hue: 'ink' });

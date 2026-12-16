@@ -97,6 +97,81 @@ def test_build_colab_settings_merges_existing_owner_choices():
     assert out["OPENROUTER_API_KEY"] == "k"
 
 
+def test_colab_rerun_keeps_launch_list_layers_and_authored_blanks(monkeypatch):
+    from ouroboros import config
+    from ouroboros.colab_bootstrap import build_colab_settings
+    from ouroboros.settings_defaults import EXPLICIT_BLANKS_KEY
+    from ouroboros.settings_launch_inputs import list_layer_key
+    from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV
+
+    api, mcp, objective = "OUROBOROS_CONNECTIONS", "MCP_SERVERS", "OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE"
+    remote = {"kind": "openrouter", "name": "remote", "api_key": "fixture-launch-key"}
+    local = {"kind": "openrouter", "name": "local", "api_key": "fixture-stored-key"}
+    monkeypatch.setenv(PROJECTED_SETTINGS_ENV, "{}")
+    monkeypatch.setenv(api, json.dumps([remote]))
+    monkeypatch.setenv(mcp, json.dumps([{"id": "hide", "url": "https://fixture.invalid/mcp", "enabled": True}]))
+    monkeypatch.setenv(objective, "operator-supplied objective")
+    existing = {api: [local], mcp: [], objective: "", EXPLICIT_BLANKS_KEY: [objective], "_private_fixture": True,
+                list_layer_key(mcp): {"choices": {"hide": None}},
+                list_layer_key(api): {"choices": {"openrouter@remote": {"label": "Chosen"}},
+                                      "order": ["openrouter@local", "openrouter@remote"]}}
+    built = build_colab_settings({}, existing=existing)
+    assert "_private_fixture" not in built and "fixture-launch-key" not in json.dumps(built)
+    for key in (api, mcp, list_layer_key(api), list_layer_key(mcp), EXPLICIT_BLANKS_KEY):
+        assert built[key] == existing[key]
+    effective = config.settings_of_document(built)
+    assert effective[api] == [local, dict(remote, label="Chosen")] and effective[mcp] == [] and effective[objective] == ""
+
+
+def test_colab_rerun_proposes_main_and_catalog_on_the_effective_connections(tmp_path, monkeypatch):
+    from ouroboros import config
+    from ouroboros.colab_bootstrap import build_colab_settings, write_colab_settings
+    from ouroboros.configured_subagents import SUBAGENTS_SETTING
+    from ouroboros.model_slots import (MODEL_CONTEXT_WINDOWS_KEY as windows, MODEL_PROCESSING_PREFERENCES_KEY as tiers,
+                                       PROCESSING_PREFERENCE_KEY as legacy, model_role_option)
+    from ouroboros.provider_models import CONNECTIONS_KEY as api
+    from ouroboros.settings_launch_inputs import list_layer_key, role_map_layer_key
+    from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV, PROJECTED_PROPOSALS_ENV
+
+    for key in config.SETTINGS_DEFAULTS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(PROJECTED_PROPOSALS_ENV, "{}")
+    monkeypatch.setenv(PROJECTED_SETTINGS_ENV, "{}")
+    launch = {"kind": "openai", "name": "work", "api_key": "fixture-launch-key"}
+    monkeypatch.setenv(api, json.dumps([launch]))
+    monkeypatch.setenv(windows, '{"main":32000}')
+    monkeypatch.setenv(tiers, '{"main":"standard"}')
+    existing = {api: [{"kind": "openai", "name": "default", "enabled": False}],
+                list_layer_key(api): {"choices": {"openai@work": {"label": "Chosen"}}},
+                windows: '{"vision":64000}', role_map_layer_key(windows): True,
+                tiers: '{"vision":""}', role_map_layer_key(tiers): True, legacy: "fast",
+                "OUROBOROS_MODEL_VISION": "openai@work::fixture-vision",
+                "OUROBOROS_MODEL_CONSCIOUSNESS": "openai@work::fixture-consciousness"}
+    disk = write_colab_settings(tmp_path, build_colab_settings({}, existing=existing)).read_text(encoding="utf-8")
+    saved = json.loads(disk)
+    assert "fixture-launch-key" not in disk
+    assert all(saved[key] == value for key, value in existing.items())
+    assert saved["OUROBOROS_MODEL"].startswith("openai@work::")
+    effective = config.settings_of_document(saved)
+    # With no saved order, the launch row need not occupy the last position.
+    assert len(effective[api]) == 2
+    assert {row["name"]: row for row in effective[api]} == {
+        "default": existing[api][0], "work": dict(launch, label="Chosen"),
+    }
+    assert json.loads(effective[windows]) == {"main": 32000, "vision": 64000}
+    roles = ("main", "consciousness", "vision")
+    assert [model_role_option(tiers, role, settings=effective) for role in roles] == ["standard", "fast", ""]
+    catalog = json.loads(saved[SUBAGENTS_SETTING])["items"]
+    assert any(row.get("review_eligible") and row["route"]["target_id"] == saved["OUROBOROS_MODEL"]
+               and row.get("processing_preference") == "standard" for row in catalog)
+
+    monkeypatch.setenv(windows, '{"main":96000,"vision":48000}')
+    monkeypatch.setenv(tiers, '{"main":"economy","vision":"fast"}')
+    next_launch = config.settings_of_document(saved)
+    assert json.loads(next_launch[windows]) == {"main": 96000, "vision": 64000}
+    assert [model_role_option(tiers, role, settings=next_launch) for role in roles] == ["economy", "fast", ""]
+
+
 @pytest.mark.parametrize("saved,expected", [(None, "standard"), ({}, ""), ({"main": "economy"}, "economy")],
                          ids=["unset", "saved-empty", "saved-override"])
 def test_colab_rerun_preserves_tier_map_authorship_and_mints_at_the_effective_tier(monkeypatch, saved, expected):

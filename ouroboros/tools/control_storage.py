@@ -1,16 +1,9 @@
 """The mind's hands on its own disk: Storage -> Free, asked from a task (owner Q3 = A, 05.11.2026).
 
 The Runtime section's ``storage`` fact gives the mind free space, what every retirer holds and why, and what
-the last passes released (``context_runtime_facts.storage_fact``); ``query_data(kind="storage")`` reads the
-count and the removers. This tool is the one way to ACT through the same proofs the owner's Dashboard ->
-Storage -> Free uses: the request goes to the server as a control event, the server's one Free owner
-(``storage_free.FreeSpace.request``) previews with the supervisor's liveness probe and interlock, runs the
-retirers with the retention wait at zero over exactly the previewed objects, respects the owner's Keep and
-every custody proof (what a retirer refuses stays, with its reason), records the receipt as the
-``storage_free`` job row and tells the owner in Main. The tool waits a bounded time for that receipt and
-returns it, its ``status`` and ``ok`` following the receipt (``done``; ``failed``, ``stopped`` or ``refused``
-are never ok), or says the request is still under way (``requested``, ``queued``: no receipt is written before
-its end). No threshold decides here: when and whether to free is the mind's judgment over the facts it already reads.
+the last passes released (``context_runtime_facts.storage_fact``). A control event asks the Dashboard's Free
+owner to apply the same liveness, custody and Keep checks at zero retention wait. The tool previews or runs
+the ordinary pool and observes that request's own receipt. Missing evidence grants no retry.
 
 ``propose_payload_release`` only PROPOSES: exact heavy files a finished task keeps, with their meaning and loss
 and the report, method and result that stay (``payload_release.propose``). The owner alone releases them, in
@@ -19,6 +12,7 @@ Storage -> Free's by-hand form; no tool of the mind confirms a loss.
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 import uuid
 
@@ -29,49 +23,103 @@ WAIT_SEC_MAX = 300  # the longest one tool call waits for the receipt; a longer 
 
 
 def _free_storage(ctx: ToolContext, dry_run: bool = False, wait_sec: int = 90) -> str:
-    from ouroboros import maintenance_jobs
-    from ouroboros.storage_free import REQUEST_JOB, RUN_EVIDENCE
+    from ouroboros import store
+    from ouroboros.presence_authority import presence_ceiling_allows_tool, presence_ceiling_from_context
+    from ouroboros.storage_free_receipts import read_receipt
     from ouroboros.tool_access_paths import canonical_data_root
+    from ouroboros.tool_access_roots import scoped_read_actor
     from ouroboros.tools.control_events import _emit_control_event
     from ouroboros.utils import utc_now_iso
 
-    request_id = uuid.uuid4().hex[:16]
-    task_id = str(getattr(ctx, "task_id", "") or "")
-    transport = _emit_control_event(ctx, {"type": "free_storage", "task_id": task_id, "request_id": request_id,
-                                          "dry_run": bool(dry_run), "ts": utc_now_iso()})
+    def refuse(reason):
+        return json.dumps({"ok": False, "status": "refused", "reason": reason})
+
+    if type(dry_run) is not bool:
+        return refuse("bad_dry_run")
+    if type(wait_sec) is not int:
+        return refuse("bad_wait")
+    actor = scoped_read_actor(ctx)
+    if actor == "unverified_place":
+        return refuse("access_blocked")
+    if actor == "place":
+        ceiling = presence_ceiling_from_context(ctx)
+        if ceiling is None or not presence_ceiling_allows_tool(ceiling, "free_storage"):
+            return refuse("access_blocked")
+    # The registry stays the admission owner for children. Scope here controls only receipt detail.
     root = canonical_data_root(ctx)
-    deadline = time.monotonic() + max(0, min(int(wait_sec or 0), WAIT_SEC_MAX))
-    receipt: dict = {}
+    request_id = uuid.uuid4().hex
+    transport = _emit_control_event(ctx, {"type": "free_storage", "dry_run": dry_run, "request_id": request_id,
+                                          "task_id": str(getattr(ctx, "task_id", "") or ""), "ts": utc_now_iso()})
+    allowance = max(0, min(wait_sec, WAIT_SEC_MAX))
+    deadline = time.monotonic() + (allowance if transport == "live" else 0)
     while True:
         try:
-            row = maintenance_jobs.job(root, REQUEST_JOB) or {}
-        except Exception:
-            row = {}
-        if row.get("request_id") == request_id:
-            receipt = row
-            if row.get("state") in ("done", "failed"):
-                break
-        if time.monotonic() >= deadline:
+            read_wait = max(0, min(RECEIPT_POLL_SEC, deadline - time.monotonic()))
+            receipt, unreadable = read_receipt(root, request_id, wait_sec=read_wait) or {}, False
+        except (OSError, ValueError, store.StoreError, sqlite3.Error):
+            receipt, unreadable = {}, True
+        if receipt or time.monotonic() >= deadline:
             break
-        time.sleep(RECEIPT_POLL_SEC)
+        time.sleep(min(RECEIPT_POLL_SEC, max(0, deadline - time.monotonic())))
+    return _free_answer(receipt, request_id, transport, unreadable=unreadable, named=actor == "root")
+
+
+def _aggregate_free_receipt(receipt: dict) -> dict:
+    """A scoped caller gets whole-pool totals without task or file details."""
+    totals = ("selected", "done", "removed", "deleting", "stuck", "failed", "free_after", "removed_bytes",
+              "bytes_complete", "stopped")
+    summary = {key: receipt[key] for key in ("state", "refusal", "requested_at", "finished_at", "request_id") if key in receipt}
+    if preview := receipt.get("preview"):
+        summary["preview"] = {"pool": {key: preview["pool"][key] for key in ("count", "bytes", "bytes_complete")
+                                      if key in preview["pool"]}, "names_withheld": True}
+    if outcome := receipt.get("outcome"):
+        summary["outcome"] = {key: outcome[key] for key in totals if key in outcome}
+    if stop := receipt.get("stop"):
+        summary["stop"] = {key: stop[key] for key in ("phase", "state") if key in stop}
+    return summary
+
+
+def _free_answer(receipt, request_id, transport, *, unreadable, named):
+    from ouroboros.storage_free_receipts import RECEIPT_UNREADABLE
+    from ouroboros.storage_free_view import RUN_EVIDENCE
+
     outcome = receipt.get("outcome") if isinstance(receipt.get("outcome"), dict) else {}
+    unseen = isinstance(receipt.get("stop"), dict) and receipt["stop"].get("state") == "exit_unconfirmed"
     if receipt.get("state") in ("done", "failed"):
-        status = ("refused" if receipt.get("refusal") else "failed" if receipt["state"] == "failed" or outcome.get("error")
+        status = ("exit_unconfirmed" if unseen else "refused" if receipt.get("refusal") else
+                  "failed" if receipt["state"] == "failed" or outcome.get("error")
                   else "stopped" if outcome.get("stopped") else "done")
+    elif transport == "serialization_failed":
+        status = "not_sent"
+    elif unreadable:
+        status = RECEIPT_UNREADABLE
     else:
-        status = "requested" if transport == "live" else "queued"
-    return json.dumps({
-        "ok": status in ("done", "requested", "queued"), "status": status, "request_id": request_id, "transport": transport,
-        "receipt": {key: value for key, value in receipt.items() if key not in ("updated_at",)},
-        "note": ("No final receipt yet. Check the storage_free job row before requesting anything again."
-                 if status in ("requested", "queued") else
-                 "Not run: Free was busy, stopping or could not start; only this refusal receipt was written, and Main was not told."
+        status = {"live": "requested", "deferred": "queued", "unconfirmed": "unconfirmed"}.get(transport, "not_sent")
+    answer = {
+        "ok": status in ("done", "requested", "queued"), "status": status,
+        "request_id": request_id, "transport": transport,
+        "receipt": ({key: value for key, value in receipt.items() if key != "updated_at"}
+                    if named else _aggregate_free_receipt(receipt)),
+        "note": (("No final receipt read. Check query_data(op=\"json\", kind=\"storage\") for this request_id; "
+                  "if it does not match, the outcome is still unknown. Do not repeat this Free action." if named else
+                  "No final receipt read. Ask in Main before requesting anything again.")
+                 if status in ("requested", "queued", "unconfirmed", RECEIPT_UNREADABLE) else
+                 "The request was not sent." if status == "not_sent" else
+                 "Not run: only this refusal receipt was written, and Main was not told."
                  if receipt.get("refusal") and "finished_at" not in receipt else  # refused at request time
-                 "The storage_free job row records this request. The server also tries to notify the owner in Main "
+                 ("This receipt is for the named request. " if named else "Folder details are withheld. ")
+                 + "The server also tries to notify the owner in Main "
                  + ("and log a storage_free event. This receipt confirms neither."
                     if any(outcome.get(key) for key in RUN_EVIDENCE) else
+                    "but delivery is unconfirmed. No recorded item outcomes." if unseen else
                     "but delivery is unconfirmed. No storage_free event: no item was removed, moved, kept or marked failed.")),
-    }, ensure_ascii=False, default=str)
+    }
+    if receipt.get("refusal") == RECEIPT_UNREADABLE:
+        answer["note"] = ("This delivery was not admitted: the server could not check for an earlier result. "
+                          "An earlier delivery with this request_id may have acted. Do not repeat the Free action.")
+    if unseen:
+        answer["note"] = "A cleanup command may still be running after Stop (receipt.stop). Do not repeat the request. " + answer["note"]
+    return json.dumps(answer, ensure_ascii=False, default=str)
 
 
 def _read_refusal(ctx: ToolContext, root, task_id: str) -> str:

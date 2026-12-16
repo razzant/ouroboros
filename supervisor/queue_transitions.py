@@ -1,11 +1,7 @@
 """Queue-owned lifecycle TRANSITIONS that are not cancellation custody.
 
-Extracted from ``supervisor/task_lifecycle.py`` for the module-size gate (the
-same boundary that produced ``terminal_delivery.py`` and
-``delegate_containment.py``): custody grew when the Poltergeist cancel redesign
-landed, and the clusters here never touch it. They share one property — each
-is a queue-owned transition or read-side view of a task's ADMISSION or
-QUIESCENCE state, driven entirely through the queue module:
+Each cluster here is a queue-owned transition or read-side view of a task's
+ADMISSION or QUIESCENCE state, driven entirely through the queue module:
 
 - the acceptance FENCE (open/inspect/seal a root so no new subtask is admitted
   while its acceptance review runs),
@@ -559,7 +555,7 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
     if expected_panic_hold_id and located_state is not None:
         panic_money = observe_panic_resume_money(q, located_state, result_root, task_id,
                                                   exact=exact, external=external)
-    with q._queue_lock, contextlib.ExitStack() as held:
+    with contextlib.ExitStack() as after_grant, q._queue_lock, contextlib.ExitStack() as held:
         task = next((item for item in q.PENDING if str(item.get("id") or "") == task_id), None)
         wake = bool((external or {}).get("wake_allowance"))
         refusal, locked_tree = held.enter_context(panic_selection_lock(q, task, expected_panic_hold_id, selected_by, wake=wake))
@@ -577,8 +573,8 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
             if task is not located or (task != located_state and not confirmed_during_resume_observation(
                     result_root, located_state, task, selected_by=selected_by)):
                 return {"ok": False, "error": "selection_authority_changed"}
-            return grant_exact_budget_resume(task, pause, selected_by=selected_by, external=external,
-                                             panic_only=bool(expected_panic_hold_id), panic_money=panic_money)
+            return grant_exact_budget_resume(task, pause, after_grant=after_grant, selected_by=selected_by,
+                                             external=external, panic_only=bool(expected_panic_hold_id), panic_money=panic_money)
         if expected_panic_hold_id and (refusal := panic_working_resume_refusal(q, task, result_root, task_id, panic_money)):
             return refusal
         if observation is not None:
@@ -952,51 +948,49 @@ def settled_status_of(row: Any) -> str:
 
 
 def task_subtree_is_live(task_id: str, *, ignore_intents: bool = False, count_runs: bool = True) -> bool:
-    """Cheap liveness check the HTTP Stop asks only for a settled or row-less cascade target.
+    """Cheap liveness check the HTTP Stop asks only for a settled or row-less cascade target."""
+    return bool(task_subtree_live_reason(task_id, ignore_intents=ignore_intents, count_runs=count_runs))
 
-    True when the task itself is queued/running, when it still has live
-    descendants in the queue, when THIS process still runs its paid post-task
-    synthesis (the direct-chat turn's in-flight key), when its live review
-    operation still owns paid work, when custody holds an open bound run of
-    this subtree (an unbound start is none), or when it
-    holds an ACTIVE durable cancel intent (or the legacy ``cancel_requested``
-    status latch of pre-redesign files) — the intent's settle still has honest
-    work to do. Everything else is inactive and must keep today's 404 contract.
 
-    ``ignore_intents=True`` is the PHYSICAL variant for the cascade
-    postcondition (GR2-1e): the root's own cascade intent now survives until
-    that postcondition passes, so the postcondition must judge queue/durable
-    liveness only — counting the coordination intent itself would make the
-    check circular and the cascade unable to ever report success.
+def task_subtree_live_reason(task_id: str, *, ignore_intents: bool = False, count_runs: bool = True,
+                             witnessed_carrier: Optional[Callable[[str, Any], str]] = None) -> str:
+    """First live part in queue, synthesis, review, bound-run, intent order; none keeps the 404 contract.
 
-    ``count_runs=False`` asks whether anything besides the tree's open delegated
-    runs is live: a cascade whose only remaining work is runs whose cancel is in
-    flight is pending, not a cascade that cancelled nothing.
+    Cascades omit their own intents from the physical check so they can settle. ``count_runs=False``
+    separates a run-only wait from other work. The optional diagnostic matches the pass's witnessed
+    carriers under Q: only when they account for all live queue blockers does it refine their label.
     """
     q = _queue_module()
     task_id = str(task_id or "").strip()
     if not task_id:
-        return False
+        return ""
     with q._queue_lock:
-        self_running = task_id in q.RUNNING
+        def witnessed(tid):
+            return witnessed_carrier(tid, q.RUNNING.get(tid)) if witnessed_carrier is not None else ""
+
         self_pending = any(
             isinstance(task, dict) and str(task.get("id") or "") == task_id
             for task in q.PENDING
         )
-        descendants = [
-            str(row.get("task_id") or "")
+        live = ([(task_id, "running", witnessed(task_id))] if task_id in q.RUNNING else []) + [
+            (row["task_id"], "descendant", witnessed(row["task_id"]) if row["status"] == "running" else "")
             for row in _live_descendants_locked(q, task_id, exclude_task_id=task_id)
         ]
     if self_pending:
-        return True
+        return "queued"
     # A row whose DURABLE result already settled is a worker winding down, not
     # live work: its own finalizer owns the removal, and counting it as live would
     # make a cascade fail its postcondition and answer 503 for the documented
     # natural-completion race. The durable reads happen OUTSIDE the queue lock.
-    if self_running and not _settled_status(q.DRIVE_ROOT, task_id):
-        return True
-    if any(tid and not _settled_status(q.DRIVE_ROOT, tid) for tid in descendants):
-        return True
+    queue_reason = cooperative_wait = ""
+    for tid, reason, witnessed_live in live:
+        if not _settled_status(q.DRIVE_ROOT, tid):
+            queue_reason = queue_reason or reason
+            if not witnessed_live:
+                return queue_reason
+            cooperative_wait = cooperative_wait or witnessed_live
+    if cooperative_wait:
+        return cooperative_wait
     # The direct-chat turn's paid post-task synthesis is PHYSICAL liveness with
     # no queue row at all (GR6-1): the row settled and the turn's loop returned
     # while the in-process thread still bills. Custody refuses it as "still
@@ -1004,29 +998,30 @@ def task_subtree_is_live(task_id: str, *, ignore_intents: bool = False, count_ru
     # that refusal against the stored ``completed`` alone, settles the root's
     # cascade intent and the per-stage gate loses the Stop it was waiting on.
     if post_task_synthesis_in_flight(q.DRIVE_ROOT, task_id):
-        return True
+        return "post_task_synthesis"
     from ouroboros.review_operation import task_has_live_review_operation
 
-    if task_has_live_review_operation(q.DRIVE_ROOT, task_id):
-        return True
+    unsure: list[str] = []
+    if task_has_live_review_operation(q.DRIVE_ROOT, task_id, unsure=unsure):
+        return "review_controller_unverified" if unsure else "review_operation"
     from ouroboros.delegate_custody_current import cascade_work_open
 
     # A run open in custody is physical work until custody records it settled, so an unconfirmed
     # cancel keeps the cascade's postcondition unmet; unreadable custody raises like the review read.
     if count_runs and cascade_work_open(q.DRIVE_ROOT, task_id):
-        return True
+        return "delegated_run"
     if ignore_intents:
-        return False
+        return ""
     try:
         from ouroboros.cancel_intents import has_active_intent
         from ouroboros.task_results import STATUS_CANCEL_REQUESTED, load_task_result
 
         if has_active_intent(q.DRIVE_ROOT, task_id):
-            return True
+            return "cancel_intent"
         existing = load_task_result(q.DRIVE_ROOT, task_id) or {}
-        return str(existing.get("status") or "") == STATUS_CANCEL_REQUESTED
+        return "cancel_requested" if str(existing.get("status") or "") == STATUS_CANCEL_REQUESTED else ""
     except Exception:
-        return False
+        return ""
 
 
 def _live_retry_target_locked(q: Any, task_id: str, *, results) -> Tuple[str, str]:
@@ -1278,12 +1273,12 @@ def _task_ownership_reason(task_id: str, *, ignore_review_operation: str = '', o
         ) else ""
 
 
-def task_settlement_liveness(task_id: str) -> Optional[bool]:
+def task_settlement_liveness(task_id: str, *, ownership=None) -> Optional[bool]:
     """The probe a destructive custody settlement asks (``task_custody.settle_child_drive``):
     True while ``task_has_live_ownership`` holds or the id waits in PENDING, None while a
     reap of this task (its slot or a queued/deferred reap job) makes absence inconclusive
     or the queue cannot be read, False only for proven absence. StoreBusy retains the
-    distinct busy cause. Callers without live maps cannot prove absence."""
+    distinct busy cause. Drive-family proofs can supply signed ownership reads, never a cached liveness verdict."""
     q = _queue_module()
     from supervisor import task_reaper, workers
 
@@ -1295,8 +1290,7 @@ def task_settlement_liveness(task_id: str) -> Optional[bool]:
         from ouroboros.store import StoreBusy
 
         locked = q._queue_lock._is_owned()
-        reads = settlement_reads(q.DRIVE_ROOT, task_id, locked=locked)
-        if reads is None:
+        if (reads := ownership or settlement_reads(q.DRIVE_ROOT, task_id, locked=locked)) is None:
             return None
         if not locked:
             _task_ownership_reason(task_id, ownership=reads)  # Prepare before the mutation lock.
@@ -1313,7 +1307,7 @@ def task_settlement_liveness(task_id: str) -> Optional[bool]:
             if any(worker.reaping and worker.busy_task_id == task_id for worker in workers.WORKERS.values()) \
                     or any(isinstance(job, dict) and str(job.get("task_id") or "") == task_id for job in jobs):
                 return None  # a reap of this task is queued or holds its slot: its process may live
-        if not locked:
+        if not locked and ownership is None:
             settlement_reads(q.DRIVE_ROOT, task_id, locked=False, prepared=reads)
         return False
     except StoreBusy:

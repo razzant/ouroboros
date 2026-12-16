@@ -810,6 +810,59 @@ UNREPAIRABLE_FIELD_CODES = frozenset({"unsupported_parameter", "unsupported_valu
 _STATUSLESS_FORMAT_CODE = "invalid_request_error"
 _OUTPUT_FIELDS = ("max_completion_tokens", "max_tokens", "max_output_tokens")
 
+_OUTPUT_FIELD = rf"(?P<field>{'|'.join(_OUTPUT_FIELDS)})"
+_OUTPUT_UPPER_FORMS = tuple(re.compile(form, re.I) for form in (
+    # 2026-12-15: synthetic controls in tests/test_context_budget_ssot.py cover all three forms (range,
+    # echoed request, explicit output maximum); its GMICloud fixture provides the second form's earlier wording.
+    # ctl-max-tokens-cap.body.json names a model in the third form; no free-text suffix is evidence.
+    rf"Invalid {_OUTPUT_FIELD} value, the valid range of (?P=field) is \[1,\s*(?P<upper>\d{{1,10}})\]\.?",
+    rf"{_OUTPUT_FIELD} is too large: (?P<sent>\d{{1,10}})\. This model supports at most (?P<upper>\d{{1,10}}) "
+    r"(?:completion|output) tokens, whereas you provided (?P=sent)\.?",
+    rf"{_OUTPUT_FIELD}: (?P<sent>\d{{1,10}}) > (?P<upper>\d{{1,10}}), "
+    r"which is the maximum allowed number of output tokens for (?:this model|[a-z0-9](?:[a-z0-9._:/@-]*[a-z0-9])?)\.?",
+))
+
+
+def stated_output_bound(text: str, field: str, sent: int) -> int:
+    """An exact positive output upper bound below the request, irrespective of the caller's reply reserve."""
+    for form in _OUTPUT_UPPER_FORMS:
+        match = form.fullmatch(" ".join(text.split()))
+        if match and match["field"].lower() == field:
+            asked, upper = match.groupdict().get("sent"), int(match["upper"])
+            return upper if (asked is None or int(asked) == sent) and 0 < upper < sent else 0
+    return 0
+
+
+def output_refusal_bound(error: BaseException, field: str, sent: int, status: int) -> int:
+    """The bound on the received rejection, direct or strictly forwarded; earlier attempts supply no repair."""
+    from ouroboros._usage_response import provider_answer, refusal_conflicts, refusal_failure_payload, typed_values
+    from ouroboros.context_budget import size_refusal
+
+    payload = refusal_failure_payload(error)
+    answer = provider_answer(payload)
+    kinds = {"invalid_request_error", "invalid_value", "invalid_parameter"}
+    if (not answer.walk_complete or size_refusal(answer, status, typed_values(error, answer))
+            or set(answer.own_codes()) - (kinds | {str(status), "error"})):
+        return 0
+    current_errors = [obj.value for i, obj in enumerate(answer.objects) if answer.direct_error(i)]
+    bound = 0
+
+    def validate_rejection(observed_status, native):
+        nonlocal bound
+        codes = {str(native.get(key) or "") for key in ("code", "type")}
+        text = native.get("message")
+        if (observed_status != status or native not in current_errors or not codes & kinds
+                or native.get("param") not in (None, "", field)
+                or not isinstance(text, str)):
+            return False
+        upper = stated_output_bound(text, field, sent)
+        if not upper or (bound and upper != bound):
+            return False
+        bound = upper
+        return True
+
+    return 0 if refusal_conflicts(error, retained_payload=payload, validate_rejection=validate_rejection) else bound
+
 
 def request_parameter_refusal(error: Any) -> tuple[str, str]:
     """Only typed evidence; absence of a named, comparable output field does not undo the rejection."""

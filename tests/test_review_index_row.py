@@ -1361,7 +1361,6 @@ def test_an_ordinary_turn_after_an_update_sends_only_what_changed_beside_the_old
     old = _old_row(history)
     changed = _with_changed_author_decision(history)
     monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, **k: deepcopy(changed))
-    monkeypatch.setattr(view, "_project_for_context", lambda c, h, o, s: view.project_review_history(h, operative_subject=o))
     call = {"role": "assistant", "content": "", "tool_calls": [
         {"type": "function", "id": "review", "function": {"name": "review_change", "arguments": "{}"}}]}
     messages = [{"role": "system", "content": "Core"}, {"role": "user", "content": "Assignment"}, old, call]
@@ -1413,7 +1412,6 @@ def test_an_ordinary_turn_whose_window_cannot_hold_the_old_row_beside_its_news_h
     history = commit_history()
     old, changed = _old_row(history), _with_changed_author_decision(history)
     monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, **k: deepcopy(changed))
-    monkeypatch.setattr(view, "_project_for_context", lambda c, h, o, s: view.project_review_history(h, operative_subject=o))
     call = {"role": "assistant", "content": "", "tool_calls": [
         {"type": "function", "id": "review", "function": {"name": "review_change", "arguments": "{}"}}]}
     head = [{"role": "system", "content": "Core"}, {"role": "user", "content": "Assignment"}]
@@ -1482,7 +1480,6 @@ def test_a_rewrite_that_admits_the_old_row_hands_it_over_to_its_parts_in_one_can
     changed = _with_changed_author_decision(history)
     state = {"history": changed}
     monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, **k: deepcopy(state["history"]))
-    monkeypatch.setattr(view, "_project_for_context", lambda c, h, o, s: view.project_review_history(h, operative_subject=o))
     ctx = SimpleNamespace(task_id=TASK, drive_root=tmp_path, _pending_review_context={})
     old = _old_row(history)
     rec3 = next(row for row in _parts(changed) if view._review_index_identity(row) == ("commit", "record:rec-3"))
@@ -1720,7 +1717,6 @@ def test_a_provable_checkout_hands_over_beside_one_that_must_stay(tmp_path, monk
         "decision_rows": [{k: v for k, v in r.items() if k != "decision_ref"} for r in [*a["decision_rows"], *b["decision_rows"]]],
         "record_heads": [*a["record_heads"], *b["record_heads"]]})
     monkeypatch.setattr(review_history, "review_dispute_history", lambda *a_, **k: deepcopy(task_wide))
-    monkeypatch.setattr(view, "_project_for_context", lambda c, h, o, s: view.project_review_history(h, operative_subject=o))
     ctx = SimpleNamespace(task_id=TASK, drive_root=tmp_path, _pending_review_context={})
     row_a = view._index_message(view.split_review_history(a)["mandatory"], "commit", "/a", task_id=TASK)
     opaque = view._index_message(view.split_review_history({**b, "producer_checks": {"checked": False}})["mandatory"],

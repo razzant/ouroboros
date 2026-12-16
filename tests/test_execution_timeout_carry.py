@@ -445,12 +445,13 @@ def test_snapshot_restart_preserves_request_only_pause(tmp_path, monkeypatch, ou
     from ouroboros import store
     from ouroboros import working_checkpoint as wc
     from ouroboros.cancel_intents import has_active_intent, request_cancel
+    from ouroboros.delegate_recovery import restart_queue_source
     from ouroboros.task_results import load_task_result
     from ouroboros.work_stop import continuation_refusal
     from supervisor import queue, state, workers
     from supervisor.events_budget import hold_restored_budget_pause
     from supervisor.queue_snapshot import archive_recovery_owed
-    from supervisor.restart_retention import fresh_return_transaction, publish_pending_parks, settling_pause
+    from supervisor.restart_retention import publish_pending_parks, settling_pause
     from tests.test_budget_pause_lineage_restore import _acknowledged_restart
 
     persist = queue.persist_queue_snapshot
@@ -463,7 +464,7 @@ def test_snapshot_restart_preserves_request_only_pause(tmp_path, monkeypatch, ou
         "task_attempt": 1, "source_ref": None,
     })
     _acknowledged_restart(queue, workers)
-    assert task_id in fresh_return_transaction(tmp_path)["return_ids"]
+    assert task_id in restart_queue_source(tmp_path)["return_ids"]
     assert queue.publish_queue_snapshot("planned_restart")
     assert [row["id"] for row in json.loads(queue.QUEUE_SNAPSHOT_PATH.read_bytes())["running"]] == [task_id]
     busy = outcome != "available"  # the index cannot answer now, for either reason
@@ -1142,6 +1143,7 @@ def test_a_second_planned_restart_names_a_successor_still_owed_its_digest(tmp_pa
     launches from those bytes."""
     from ouroboros import delegate_recovery
     from ouroboros import working_checkpoint as wc
+    from ouroboros.delegate_restart_records import active_path
     from supervisor import queue, state, workers
     from tests.test_budget_pause_lineage_restore import _acknowledged_restart
     from tests.test_restart_saved_work import _schedule_born
@@ -1170,7 +1172,7 @@ def test_a_second_planned_restart_names_a_successor_still_owed_its_digest(tmp_pa
         m.setattr(wc, "load_recovery", no_payload)
         m.setattr(wc, "prepare_recovery", no_payload)
         _acknowledged_restart(queue, workers)
-    active = json.loads(delegate_recovery._active_restart_transaction_path(tmp_path).read_text(encoding="utf-8"))
+    active = json.loads(active_path(tmp_path).read_text(encoding="utf-8"))
     named = delegate_recovery._read_restart_transaction(tmp_path, active["transaction_id"])
     assert task_id in named["queue_ids"] and task_id not in named["return_ids"]
     assert queue.publish_queue_snapshot("planned_restart")

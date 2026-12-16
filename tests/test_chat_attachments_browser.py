@@ -769,9 +769,15 @@ def test_editing_restored_selected_reply_reuses_files_or_reports_expiry(direct_s
             page.get_by_role('button', name='Cancel reply').click()
             (data / "uploads" / second["attachments"][1]["filename"]).unlink()
             send_btn.click()
-            expect(page.locator('#toast-stack')).to_contain_text('Saved attachment “expired.txt” is unavailable')
+            failure = page.locator('#chat-input-area #chat-send-failure[role=alert]')
+            expect(failure).to_be_visible()
+            expect(failure).to_have_text(
+                'Upload error: Saved attachment “expired.txt” is unavailable. Remove it or attach it again.')
+            assert 'chat-send-failure' in (words.get_attribute('aria-describedby') or '').split()
             assert sent == [first, second] and len(uploads) == 4
             page.get_by_role('button', name='Remove attachment expired.txt').click()
+            expect(failure).to_have_text('')
+            assert 'chat-send-failure' not in (words.get_attribute('aria-describedby') or '').split()
 
             page.reload()  # the edited draft's refs survive too, without reviving the old version
             page.wait_for_function(online)

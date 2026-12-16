@@ -189,16 +189,15 @@ def test_the_granted_resume_row_records_the_bound_expiry(tmp_path, monkeypatch):
 
 
 def test_cold_wait_requires_observed_restart_and_current_wait(tmp_path):
-    from ouroboros.utils import atomic_write_json
+    from ouroboros import delegate_restart_records
 
     ctx = context(tmp_path)
     block = checkpoint_owner_wait(ctx, [], {}, {}, 1, [], set())
     set_owner_wait(tmp_path, "root-1", {**block, "state": "waiting"})
     task = {"id": "root-1", "_owner_wait_resume": {**block, "restart_transaction_id": "tx"}}
     assert not restore_owner_wait_allowed(tmp_path, task)
-    path = tmp_path / "state/delegate_recovery_transactions/tx.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(path, {"status": "normal_exit_acknowledged", "task_ids": ["root-1"]})
+    delegate_restart_records.write(tmp_path, {
+        "transaction_id": "tx", "status": "normal_exit_acknowledged", "task_ids": ["root-1"]})
     assert restore_owner_wait_allowed(tmp_path, task)
     (tmp_path / "state/panic_stop.flag").write_text("panic")
     assert restore_owner_wait_allowed(tmp_path, task), "boot translates installation input; source proof does not"

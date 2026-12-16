@@ -764,28 +764,24 @@ def session_service_facts(service: ServiceDirectories, data_root: Any, *, remote
 
 def git_head_basis(root: pathlib.Path) -> Tuple[str, str]:
     """A readable commit, positively unborn branch, or unknown; a failed probe is never unborn."""
+    from ouroboros.git_observation import git_output_line, git_reflog_empty
+
     def probe(*args):  # a work repository's Git and files are the work domain's
-        return work_domain.run(["git", *args], cwd=str(root), capture_output=True,
-                               text=True, timeout=5, check=False)
+        return work_domain.run(["git", *args], cwd=str(root), capture_output=True, timeout=5)
 
     try:
         head = probe("rev-parse", "--verify", "HEAD^{commit}")
         if head.returncode == 0 and head.stdout.strip():
-            return head.stdout.strip(), "known"
+            return git_output_line(head.stdout).strip(), "known"
         branch = probe("symbolic-ref", "--quiet", "HEAD")
-        if branch.returncode or not branch.stdout.strip().startswith("refs/heads/"):
+        ref = git_output_line(branch.stdout)
+        if branch.returncode or not ref.startswith("refs/heads/"):
             return "", "unknown"
-        missing = probe("show-ref", "--verify", "--quiet", branch.stdout.strip())
-        history = probe("rev-parse", "--git-path", "logs/HEAD")
-        if missing.returncode == 1 and history.returncode == 0 and history.stdout.strip():
-            log_path = root / history.stdout.strip()
-            try:
-                size = (work_domain.lstat(log_path) if work_domain.is_work(log_path) else log_path.stat()).st_size
-            except FileNotFoundError:
-                size = 0
-            if size == 0:
+        if probe("show-ref", "--verify", "--quiet", ref).returncode == 1:
+            history = probe("rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD")
+            if history.returncode == 0 and git_reflog_empty(root, git_output_line(history.stdout)):
                 return "", "unborn"
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError):
         pass
     return "", "unknown"
 

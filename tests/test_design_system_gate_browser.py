@@ -135,6 +135,25 @@ def gate_ui(request, monkeypatch):
     return ui
 
 
+# Logs' recent history, its four reads (logs.js backfillRecentLogs): a task's event makes its Tasks card and a tool call
+# of no task stands alone under Tools (log_events.js isGroupedTaskEvent / categorizeLogEvent), so All counts two.
+LOGS_HISTORY = {'events': [{'ts': '2026-11-01T00:00:00Z', 'type': 'task_received', 'task_id': 'gate-task'}],
+                'tools': [{'ts': '2026-11-01T00:00:01Z', 'type': 'tool_call', 'tool': 'repo_read'}],
+                'progress': [], 'supervisor': []}
+# Logs once every history read has answered whole: no status line, and All says LOGS_HISTORY's count.
+LOGS_READ = """() => document.querySelector('.logs-history-status')?.hidden
+    && document.querySelector('#log-filters [data-log-kind=""] .filter-count')?.textContent === '2'"""
+
+
+def answer_logs_history(page):
+    """Logs' four history reads answered from LOGS_HISTORY. seed_page leaves them to the fixture, whose `{}` the page
+    takes for a failed read; a route a test adds later answers before these."""
+    def answer(rows):
+        return lambda route: route.fulfill(json={'entries': rows})
+    for name, rows in LOGS_HISTORY.items():
+        page.route(f'**/api/logs/{name}*', answer(rows))
+
+
 def seed_page(ui, width, height, telegram=False, touch=None):
     # A narrow page is a phone (touch); a wide one is a desk unless the test drives a finger itself.
     page = ui['new_page'](viewport={'width': width, 'height': height}, has_touch=width < 720 if touch is None else touch)
@@ -149,7 +168,7 @@ def seed_page(ui, width, height, telegram=False, touch=None):
         page.route(ui['url'] + '/', lambda r: r.fulfill(content_type='text/html', body=html))
     payloads = {
         '/api/projects': {'projects': PROJECTS},
-        '/api/state': {'supervisor_ready': True, 'active_chat_activities': [], 'projects': PROJECTS,
+        '/api/state': {'sha': '', 'supervisor_ready': True, 'active_chat_activities': [], 'projects': PROJECTS,
                        'project_chat_ids': [p['chat_id'] for p in PROJECTS]},
         '/api/files/list*': {'path': '.', 'parent_path': '.', 'entries': [
             {'name': 'project_notes_with_a_long_descriptive_name.md', 'path': 'notes.md', 'type': 'file', 'size': 50}]},
@@ -275,6 +294,7 @@ def save_evidence(tmp_path, name, facts):
 def test_every_page_and_settings_tab_meets_shell_contract(gate_ui, tmp_path, width, height, telegram):
     ui = gate_ui
     page = seed_page(ui, width, height, telegram)
+    answer_logs_history(page)
     facts, failures = {}, {}
     try:
         page.goto(ui['url'] + '/')
@@ -380,6 +400,10 @@ def test_every_page_and_settings_tab_meets_shell_contract(gate_ui, tmp_path, wid
                         rest(page)
                     tabs[index].click()
                     tab_name = tabs[index].get_attribute('data-dashboard-tab') if name == 'dashboard' else tabs[index].inner_text().strip()
+                if name == 'dashboard' and tab_name == 'logs':
+                    # Logs as it reads once its history answered (LOGS_HISTORY), every filter counting; its chips before
+                    # that read are test_logs_first_filters_are_in_reach_before_and_after_the_first_history_read's.
+                    page.wait_for_function(LOGS_READ)
                 rest(page)
                 key = f'{name}/{tab_name}'
                 facts[key] = page.evaluate(MEASURE, root)
@@ -402,6 +426,103 @@ def test_every_page_and_settings_tab_meets_shell_contract(gate_ui, tmp_path, wid
     summary = {key: {kind: len(rows) for kind, rows in value.items()}
                if isinstance(value, dict) and 'small' in value else value for key,value in failures.items()}
     assert not failures, f'{ui["engine"]} {width}x{height}, evidence {path}:\n{json.dumps(summary, indent=2)}'
+
+
+# Logs' first filters as a finger meets them where they stand (no scrolling): each chip's box, padding and count, and
+# for each of the gate's four reach points (centre ±21 px) whether it lands on the chip or,
+# if not, what it lands on; the strip's own box and gap beside them.
+LOGS_REACH = """(keys) => {
+    const strip = document.getElementById('log-filters'), sb = strip.getBoundingClientRect(), ss = getComputedStyle(strip);
+    const name = e => e && (e.tagName.toLowerCase() + (e.dataset.logKind === undefined ? '' : `[${e.dataset.logKind || 'all'}]`) +
+        [...e.classList].slice(0, 2).map(c => '.' + c).join(''));
+    const round = n => Math.round(n * 10) / 10;
+    return {strip: {left: round(sb.left), right: round(sb.right), gap: ss.columnGap, padding: [ss.paddingLeft, ss.paddingRight]},
+        chips: keys.map(key => {
+            const chip = strip.querySelector(`[data-log-kind="${key}"]`), r = chip.getBoundingClientRect();
+            const s = getComputedStyle(chip), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+            return {label: chip.querySelector('.filter-chip-label').textContent, count: chip.querySelector('.filter-count').textContent,
+                shown: !chip.hidden, box: [round(r.left), round(r.right), round(r.width), round(r.height)],
+                padding: [s.paddingLeft, s.paddingRight],
+                misses: [[cx - 21, cy], [cx + 21, cy], [cx, cy - 21], [cx, cy + 21]].map(([x, y]) => {
+                    const t = document.elementFromPoint(x, y);
+                    return t && (t === chip || chip.contains(t)) ? null : {at: [round(x), round(y)], on: name(t)};
+                }).filter(Boolean)};
+        })};
+}"""
+LOGS_REACH_VIEWPORTS = [(320, 640, False), (360, 844, False), (390, 780, True)]
+# A synthetic one-glyph label for All through the app's translation overlay.
+SHORT_ALL = 'I'
+
+
+@pytest.mark.parametrize('width,height,telegram', LOGS_REACH_VIEWPORTS,
+    ids=[f'{w}x{h}' + ('-telegram' if tg else '') for w, h, tg in LOGS_REACH_VIEWPORTS])
+def test_logs_first_filters_are_in_reach_before_and_after_the_first_history_read(gate_ui, tmp_path, width, height,
+                                                                                    telegram):
+    """#4599: a narrow filter's reach overhangs or is clipped before a count gives it width. Check both All and Tools
+    with a held read and again with real counts, in English and with a synthetic narrow translation of All."""
+    # Keep one browser per engine/viewport; give each language its own page and boot reads.
+    failures = dict(_measure_logs_reach(gate_ui, tmp_path, width, height, telegram, label)
+                    for label in ('All', SHORT_ALL))
+    assert not any(detail for detail in failures.values()), json.dumps({str(path): detail for path, detail in failures.items()})
+
+
+def _measure_logs_reach(gate_ui, tmp_path, width, height, telegram, label):
+    from playwright.sync_api import expect
+
+    page = seed_page(gate_ui, width, height, telegram)
+    answer_logs_history(page)
+    held, facts = [], {}
+    language = 'english' if label == 'All' else 'short-all'
+    name = f'logs-reach-{gate_ui["engine"]}-{width}x{height}-{telegram}-{language}'
+    if label == SHORT_ALL:
+        # Boot and each socket refresh must read the same memory. An English refresh must not race the overlay.
+        payload = {'language': 'x-short', 'chosen': True, 'english': False, 'revision': 1,
+                   'entries': {'All\x1f#log-filters': {'text': label}}}
+        page.route(lambda url: urlparse(url).path == '/api/ui/i18n',
+                   lambda route: route.fulfill(json=payload) if route.request.method == 'GET' else route.fallback())
+    page.route('**/api/logs/events*', lambda route: held.append(route))  # the first of Logs' four reads, held
+
+    def measure(state, all_count, tools_count):
+        # For the mounted (or repainted) row this is the overlay's output, not a fetch or a socket-open signal.
+        expect(page.locator('#log-filters [data-log-kind=""] .filter-chip-label')).to_have_text(label)
+        rest(page)
+        facts[state] = page.evaluate(LOGS_REACH, ['', 'tools'])
+        setup_browser.capture(page, f'{name}-{state}')
+        assert [(chip['label'], chip['count'], chip['shown']) for chip in facts[state]['chips']] == [
+            (label, all_count, True), ('Tools', tools_count, True)], facts[state]
+
+    try:
+        page.goto(gate_ui['url'] + '/')
+        page.wait_for_selector('#chat-input', state='attached')
+        assert page.evaluate("matchMedia('(pointer: coarse)').matches"), 'a touch page reports a coarse pointer'
+        if telegram:
+            assert page.locator('html').get_attribute('data-ouroboros-host') == 'telegram', 'the true Telegram host'
+            assert page.evaluate('innerWidth') == width, 'measured at the host width'
+        open_nav(page, 'dashboard')
+        tab = page.locator('#page-dashboard [data-dashboard-tab="logs"]')
+        if not tab.is_visible():  # a phone's Dashboard may open on its last page: its list first, as the gate does
+            page.evaluate("() => window.__ouroLayers.back('control')")
+            rest(page)
+        # A socket opening after Logs is shown would start the read again and drop the held one (logs.js ws 'open').
+        page.wait_for_function('() => window.__ouroWs.isConnected()')
+        with page.expect_request('**/api/logs/events*') as asked:
+            tab.click()
+        # The route handler runs inside a later call to the page (#4595): the shared bounded wait for that route.
+        history = setup_browser.held_route(page, lambda: held, asked.value, 'GET')
+        page.wait_for_function("() => document.querySelector('.logs-history-status')?.textContent.includes('Loading')")
+        measure('held', '', '')
+        assert held == [history], 'the first history read is out and held'
+        history.fulfill(json={'entries': LOGS_HISTORY['events']})
+        page.wait_for_function(LOGS_READ)
+        assert page.locator('.logs-history-status').text_content() == '', 'every history read answered whole'
+        measure('read', '2', '1')
+        assert held == [history], 'the same history read produced the counts'
+    finally:
+        path = save_evidence(tmp_path, name, facts)
+        page.close()
+    failures = {state: failed for state, fact in facts.items()
+                if (failed := [chip for chip in fact['chips'] if min(chip['box'][2:]) < 44 or chip['misses']])}
+    return path, failures
 
 
 def test_main_header_keeps_one_row_whatever_width_its_words_set(gate_ui, tmp_path):

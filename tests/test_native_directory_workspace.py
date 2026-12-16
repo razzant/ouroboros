@@ -118,7 +118,8 @@ def test_registered_output_after_drive_retirement(tmp_path, monkeypatch, held, c
              else drive / "task_drives" / drive_owner)
     child.mkdir(parents=True, exist_ok=True)
     if case == "retry":
-        write_task_result(drive, drive_owner, "failed", child_drive_root=str(child), retry_task_id="child")
+        write_task_result(drive, drive_owner, "failed", child_drive_root=str(child), retry_task_id="child",
+                          parent_task_id="parent", root_task_id="parent", delegation_role="subagent")
         task.update(original_task_id=drive_owner, timeout_retry_from=drive_owner)
     task.update(parent_task_id="parent", root_task_id="parent", delegation_role="subagent")
     ctx.drive_root = child
@@ -145,6 +146,7 @@ def test_registered_output_after_drive_retirement(tmp_path, monkeypatch, held, c
         # Older result fields can still describe the canonical projection, not the drive occupied by this retry.
         write_task_result(child, "child", "completed", child_drive_root=str(drive),
                           headless_child_drive_root=str(drive))
+    write_task_result(drive, "parent", "completed")
     retire_published_capture(drive, child, "child", drive_owner=drive_owner)
     store = task_artifacts_dir(drive, "child")
     assert (store / "workspace_patch.json").read_bytes() == original_manifest

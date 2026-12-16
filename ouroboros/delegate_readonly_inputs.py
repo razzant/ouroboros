@@ -27,16 +27,21 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import pathlib
 import sqlite3
 import stat
+import subprocess
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from typing import Any, Dict, List, NamedTuple, Optional
 
 from ouroboros.delegate_git_range import FIELDS, ROOTS, STAGED_INDEX, range_span, reader_root, validated_range
+from ouroboros.force_remove import force_rmtree
+
+log = logging.getLogger(__name__)
 
 CONTAINER = "delegated_readonly_inputs"
 SELECTED_DIR = "inputs/selected"
@@ -67,6 +72,14 @@ class InputUnavailable(OSError):
 
 
 _RELEASED = frozenset({"artifact_released"})  # the owner let these bytes go; a Free still pending may yet keep them
+_PREPARATION_ERRORS = (OSError, ValueError, subprocess.TimeoutExpired)
+_START_PREPARATION_ERRORS = (*_PREPARATION_ERRORS, RuntimeError)
+
+
+def _nothing_started(exc: BaseException) -> bool:
+    """Distinguish the executor's marked pre-spawn ``RuntimeError`` (``execution_domain._network_none``)
+    from other runtime failures. The marker describes the refused process, not previous preparation steps."""
+    return isinstance(exc, RuntimeError) and getattr(exc, "process_not_started", None) is True
 
 
 class ReadonlyInputs(NamedTuple):
@@ -496,20 +509,24 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
     A retained row is verified against its recorded identity; ``root=None`` verifies it in
     place (no second copy). An occupied address keeps its bytes only when they are these exact
     bytes; anything else refuses, never overwritten. A scheduled receiver must also admit the actual
-    address before it is published. Any failure refuses the whole selection."""
+    address before it is published. Any failure refuses the whole selection; a lack of room at ``root``
+    (``_input_space``) leads its refusal's detail."""
     from ouroboros import task_source_store as tss
-    from ouroboros.artifact_storage import temporary_sibling
+    from ouroboros import work_domain
+    from ouroboros.artifact_storage import CopySpaceError, sparse_file_sink, temporary_sibling, unlink_owned_temp
     from ouroboros.artifacts import ArtifactIdentityError, copy_artifact_file, stream_artifact_file
 
     def identity(row: Dict[str, Any]) -> Dict[str, Any]:
         """What a row selected: a range product's immutable range included, whether copied or not."""
         return {key: row[key] for key in ("root", "path", "source", "git_range", "read_as", "read_path") if key in row}
 
+    guard = None if root is None or not rows else _input_space(root)  # verification in place copies nothing
     receipt: List[Dict[str, Any]] = []
     for index, row in enumerate(rows):
         base = identity(row)
         name = row["path"] if "git_range" in row else pathlib.PurePath(row["source"]).name
-        staging = None
+        staging, owned = None, None
+        failed = False
         try:
             recorded = {"sha256": row["sha256"], "size": row["size"]} if row.get("local") else {}
             expected = _agreed_input_identity(row.get("_expected", {}), recorded,
@@ -519,30 +536,37 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
             else:
                 staging = temporary_sibling(root / SELECTED_DIR / name)
                 origin = row.get("local") or row.get("_origin") or row["source"]
-                from ouroboros import work_domain
-
-                if row.get("_contained"):  # a capture only its task's container holds: its verified rows, staged
-                    staging.parent.mkdir(parents=True, exist_ok=True)
-                    with staging.open("xb") as sink:
-                        for chunk in tss.iter_source_chunks(*row["_contained"][0]):
-                            sink.write(chunk)
-                    measured = stream_artifact_file(staging, expected=expected)
-                elif work_domain.is_work(origin):
-                    # a work file's bytes: the streamed confined intake, never a service open
-                    staging.parent.mkdir(parents=True, exist_ok=True)
-                    with staging.open("xb") as sink:
-                        measured = work_domain.measure(origin, sink)
-                    if any((expected or {}).get(key) not in (None, "") and expected[key] != measured[key]
-                           for key in ("sha256", "size")):
+                contained = row.get("_contained")
+                if contained or work_domain.is_work(origin):
+                    with guard.destination():
+                        staging.parent.mkdir(parents=True, exist_ok=True)
+                    guard.check()
+                    with guard.open_new(staging) as sink:
+                        owned = os.fstat(sink.fileno())
+                        with sparse_file_sink(sink, guard) as output:
+                            if contained:
+                                for chunk in tss.iter_source_chunks(*contained[0]):
+                                    output.write(chunk)
+                            else:
+                                # A work-domain read may fill a spool on this volume before the first data write.
+                                guard.remaining = 0
+                                measured = work_domain.measure(origin, output)
+                    if contained:
+                        measured = stream_artifact_file(staging, expected=expected)
+                    elif any((expected or {}).get(key) not in (None, "") and expected[key] != measured[key]
+                             for key in ("sha256", "size")):
                         raise ArtifactIdentityError(f"selected input changed: {origin}", source_path=None, source_stamp=())
                 else:
-                    measured = copy_artifact_file(origin, staging, expected=expected)
+                    # Keep the source's mode without copying flags that can block rename or cleanup.
+                    mode = stat.S_IMODE(pathlib.Path(origin).stat().st_mode)
+                    measured = copy_artifact_file(origin, staging, expected=expected, mode=mode, guard=guard)
+                    owned = staging.lstat()
                 local = root / SELECTED_DIR / measured["sha256"][:ADDRESS_HEX] / name  # hash-stable, never positional
                 if receiving is not None:
                     _admit_copy_address(receiving, local)
-                local.parent.mkdir(parents=True, exist_ok=True)
+                with guard.destination():
+                    local.parent.mkdir(parents=True, exist_ok=True)
                 if local.exists() or local.is_symlink():  # a repeated selection's same bytes stay; others refuse
-                    staging.unlink()
                     try:
                         if local.is_symlink():
                             raise OSError("a link")
@@ -550,19 +574,47 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
                     except OSError:
                         raise OSError(f"{local} already holds other bytes; nothing was overwritten") from None
                 else:
-                    staging.replace(local)
-        except (OSError, ValueError, sqlite3.Error) as exc:  # sqlite3.Error: a selected capture's container
-            if staging is not None:  # a failed copy leaves no staged bytes
-                staging.unlink(missing_ok=True)
+                    guard.check()
+                    with guard.destination():
+                        staging.replace(local)
+                    owned = None
+        except BaseException as exc:
+            failed = True
+            # A direct start reports the executor's non-start in start_inputs; a schedule needs a per-file refusal.
+            refused_copy = isinstance(exc, (*_PREPARATION_ERRORS, sqlite3.Error)) or (
+                receiving is not None and _nothing_started(exc))
+            if isinstance(exc, work_domain.WorkDomainUnsettled) or not refused_copy:
+                raise
             status = ("changed" if isinstance(exc, ArtifactIdentityError) else
                       "denied" if isinstance(exc, PermissionError) else "copy_failed")
+            earlier = [{**identity(prepared), "size": prepared["size"], "sha256": prepared["sha256"],
+                        "status": "not_delivered"} for prepared in receipt]
             raise InputSelectionError("input_files_unavailable", (
-                "A selected input could not be prepared unchanged, so nothing was started; earlier rows were copied "
-                "but are not delivered."), [*receipt, {**base, "status": status, "detail": str(exc)}, *(
+                f"Selected input staging stopped: {exc}. No selected input was delivered. "
+                "A fresh attempt copies the selection again." if isinstance(exc, CopySpaceError) else
+                "A selected input could not be prepared unchanged. No selected input was delivered."),
+                [*earlier, {**base, "status": status, "detail": str(exc)}, *(
                     {**identity(later), "status": "not_attempted"} for later in rows[index + 1:])]) from exc
+        finally:
+            if staging is not None:
+                unlink_owned_temp(staging, owned, failed=failed)
         receipt.append({**base, "status": "prepared", "local": str(local),
                         "retained": str(row.get("retained") or local), **measured})
     return receipt
+
+
+_LINEAGE_COPY_ADVICE = (". This start copies eligible lineage files; a nonempty input_files "
+                        "selection replaces that automatic copy with the files it names")
+
+
+def _input_space(root: pathlib.Path, advice: str = "") -> Any:
+    """The installation's free-space floor under this start's input copies into ``root``
+    (``runtime_limits.helper_input_reserve_bytes``); a refusal names its setting, then ``advice``."""
+    from ouroboros.artifact_storage import FreeSpaceFloor
+    from ouroboros.runtime_limits import HELPER_INPUT_RESERVE_KEY, helper_input_reserve_bytes
+
+    floor = helper_input_reserve_bytes()
+    return FreeSpaceFloor(root, floor, (f" ({HELPER_INPUT_RESERVE_KEY})" if floor else "") + advice)
 
 
 def _contained_capture(ctx: Any, binding: Any, target: Any) -> Optional[tuple]:
@@ -601,25 +653,41 @@ def _retain_selection(ctx, entries, folder, receiving=None):
                    if any("git_range" in entry for entry in entries) else None)
         rows = resolve_selection(ctx, entries, receiving, range_dir=staging)
         root = _retained_root(ctx, folder)
-        root.mkdir(parents=True, exist_ok=False)
-        receipt = copy_selection(rows, root, receiving=receiving)
-        _write_manifest(root, [], receipt)
-        return receipt
+        with _staging_root(root):
+            receipt = copy_selection(rows, root, receiving=receiving)
+            _write_manifest(root, [], receipt)
+            return receipt
+
+
+@contextmanager
+def _staging_root(root: pathlib.Path, *, working_folder: bool = False):
+    """An unfinished invocation owns only the folder it just created, never a prior selection."""
+    _folder_step(root.mkdir, parents=True, exist_ok=False, own=working_folder)
+    created = root.lstat()
+    try:
+        yield
+    except BaseException:
+        try:
+            if created.st_ino and os.path.samestat(created, root.lstat()):
+                force_rmtree(root)
+                if os.path.lexists(root):
+                    log.warning("Incomplete delegated input staging remains at %s", root)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            log.warning("Could not remove incomplete delegated input staging at %s", root, exc_info=True)
+        raise
 
 
 def start_inputs(ctx: Any, authority: Any, invocation_id: str, input_files: Any, prepared: Any,
                  thread_folder: Optional[str] = None, *, configured_order: bool = False, scope_paths: Any = None):
-    """``(inputs, refusal)`` for one new start: the explicit selection, else the default lineage staging.
-
-    Only a read-only run (readonly access or an evidence-only investigation) stages inputs; a
-    nonempty selection for a writable run refuses typed, while omission and [] never gate it.
-    ``thread_folder``: a plan-thread turn's, the folder its engine thread keeps (``prepare_readonly_inputs``).
-    An investigation whose ``scope_paths`` narrow its copy carries only an explicit selection there
-    (``delegate_directory.prepare_directory_execution``), so its instructions then promise no automatic copies.
-    Every refusal follows engine discovery and precedes the request row, and says whose it is: the folder its run
-    works in (``workspace_unprepared``, ``_folder_step``), else this start's inputs (``inputs_unprepared``)."""
+    """Validate scope and selection before staging and recording the request.
+    Omission/[] never gates a writer; plan turns keep ``thread_folder`` (``prepare_readonly_inputs``).
+    Failures distinguish folder (``_folder_step``) and input preparation."""
+    from ouroboros.delegate_directory import folderless_scope_refusal
     from ouroboros.delegate_evidence import record_start_blocked
     from ouroboros.delegate_shared import _fail
+    from ouroboros.work_domain import WorkDomainUnsettled
 
     def refuse(code: str, detail: str, **facts):
         record_start_blocked(ctx, str(getattr(ctx, "task_id", "") or ""), code)
@@ -634,24 +702,37 @@ def start_inputs(ctx: Any, authority: Any, invocation_id: str, input_files: Any,
                 return refuse("input_files_readonly_only", "input_files prepares inputs for a read-only run; "
                               "this start can write. Omit input_files, or start it read-only.")
             return NO_INPUTS._replace(selected=[] if asked else None), None
+        if authority.investigation and thread_folder is None and (blocked := folderless_scope_refusal(ctx, scope_paths)):
+            return NO_INPUTS, blocked
         inputs = prepare_readonly_inputs(ctx, invocation_id, entries, prepared, thread_folder=thread_folder)
         if authority.investigation and inputs.scope_root and not inputs.selected and _narrowed(scope_paths):
-            inputs = inputs._replace(instruction=SCOPED_OUT)  # the copy's scope leaves the automatic copies out
+            inputs = inputs._replace(instruction=SCOPED_OUT, selection_note=SCOPED_OUT)
         bootstrap = getattr(ctx, "_configured_actor_bootstrap", None) or {}
         if configured_order and entries is not None and bootstrap.get("prepared_input_files"):
             note = ("\nThis start's explicit input_files replaces the original schedule-time selection. "
                     + ("Use the selected copies above." if entries else "The effective explicit selection is empty ([])."))
             inputs = inputs._replace(instruction=inputs.instruction + note, selection_note=inputs.selection_note + note)
-    except InputSelectionError as exc:
-        return refuse(exc.code, exc.detail, input_files=exc.results)
-    except (OSError, ValueError) as exc:  # a working folder it could not make is named apart (``_folder_step``)
-        return refuse("readonly_inputs_unavailable", str(exc), **(
-            {"workspace_unprepared": True} if getattr(exc, "workspace_unprepared", False) is True else {}))
+    except _START_PREPARATION_ERRORS as exc:
+        not_started = _nothing_started(exc)
+        if isinstance(exc, RuntimeError) and not not_started:
+            raise
+        detail = str(exc)
+        if manifest := getattr(exc, "retained_inputs_manifest", None):
+            detail += f" Open the retained selection's map with read_file(path={json.dumps(str(manifest))})."
+        if isinstance(exc, InputSelectionError):
+            return refuse(exc.code, detail, input_files=exc.results)
+        facts = {"workspace_unprepared": True} if getattr(exc, "workspace_unprepared", False) else {}
+        # No model start was sent; this does not settle the process that was preparing its inputs.
+        if isinstance(exc, WorkDomainUnsettled):
+            facts["cause"] = "work_domain_unsettled"
+        elif not_started:
+            facts["cause"] = "work_domain_not_started"
+        return refuse("readonly_inputs_unavailable", detail, **facts)
     return inputs._replace(selected=inputs.selected if asked else None), None
 
 
-SCOPED_OUT = ("\nREADONLY INPUTS: this start's scope_paths leave out its automatic input copies and their manifest "
-              "(inputs.json), so none of them is in this run's folder.\n")
+SCOPED_OUT = ("\nREADONLY INPUTS: this scope may omit automatic lineage copies or inputs.json. "
+              "Check the run's working folder for what was carried.\n")
 
 
 def _narrowed(scope_paths: Any) -> bool:
@@ -707,27 +788,33 @@ def prepare_readonly_inputs(ctx: Any, invocation_id: str, entries: Optional[List
                          "turn's scope is unknown; nothing was retained, staged, registered or sent. Start a "
                          "fresh plan, or continue once the engine names the thread's folder.")
     rows = _retain_selection(ctx, entries, invocation_id) if entries else list(prepared or [])
-    if container is None or turn:  # the run keeps its folder and names the retained copies
-        scope = (thread_folder or "") if container is not None else ""
-        outside = [{**row, "carrier": "outside_scope_path"} for row in (rows if entries else copy_selection(rows, None))]
-        if not outside:
-            return ReadonlyInputs(scope, "\n" if container is None else "", [], "")
-        manifest = retained_input_map(outside[0])
-        beside = thread_folder or getattr(ctx, "workspace_root", "") or manifest.parent
-        if (delivered := _work_delivery(ctx, invocation_id, None, outside, beside)) is not None:
-            outside = [{**row, "local": str(delivered / _selected_rel(row))} for row in outside]  # what the work reads
-            manifest = delivered / "inputs.json"
-        named = tuple(dict.fromkeys([*(row["local"] for row in outside), str(manifest)]))
-        note = _selection_note(manifest, outside, inside_scope=False)
-        return ReadonlyInputs(scope, "\n" + note, outside, note, named)
-    root = container / invocation_id
-    _folder_step(root.mkdir, parents=True, exist_ok=False)
-    lineage = [] if rows else _lineage_copies(ctx, root)  # a nonempty selection is the whole set
-    receipt = [{**row, "carrier": "scope"} for row in copy_selection(rows, root)]
-    _write_manifest(root, lineage, receipt)
-    if (delivered := _work_delivery(ctx, invocation_id, root, receipt, root)) is not None:  # the scope the engine reads
-        receipt = [{**row, "local": str(delivered / pathlib.Path(row["local"]).relative_to(root))} for row in receipt]
-        root = delivered
+    try:
+        if container is None or turn:  # the run keeps its folder and names the retained copies
+            scope = (thread_folder or "") if container is not None else ""
+            outside = [{**row, "carrier": "outside_scope_path"} for row in (rows if entries else copy_selection(rows, None))]
+            if not outside:
+                return ReadonlyInputs(scope, "\n" if container is None else "", [], "")
+            manifest = retained_input_map(outside[0])
+            beside = thread_folder or getattr(ctx, "workspace_root", "") or manifest.parent
+            if (delivered := _work_delivery(ctx, invocation_id, None, outside, beside)) is not None:
+                outside = [{**row, "local": str(delivered / _selected_rel(row))} for row in outside]
+                manifest = delivered / "inputs.json"
+            named = tuple(dict.fromkeys([*(row["local"] for row in outside), str(manifest)]))
+            note = _selection_note(manifest, outside, inside_scope=False)
+            return ReadonlyInputs(scope, "\n" + note, outside, note, named)
+        root = container / invocation_id
+        with _staging_root(root, working_folder=True):
+            lineage = [] if rows else _lineage_copies(ctx, root)  # a nonempty selection is the whole set
+            receipt = [{**row, "carrier": "scope"} for row in copy_selection(rows, root)]
+            _write_manifest(root, lineage, receipt)
+            if (delivered := _work_delivery(ctx, invocation_id, root, receipt, root)) is not None:
+                receipt = [{**row, "local": str(delivered / pathlib.Path(row["local"]).relative_to(root))} for row in receipt]
+                root = delivered
+    except _START_PREPARATION_ERRORS as exc:
+        # This copy's failure never invalidates the earlier selection's address.
+        if rows and rows[0].get("retained") and (isinstance(exc, _PREPARATION_ERRORS) or _nothing_started(exc)):
+            exc.retained_inputs_manifest = retained_input_map(rows[0])
+        raise
     note = _selection_note(root / "inputs.json", receipt, inside_scope=True, scope=root) if receipt else ""
     return ReadonlyInputs(str(root), (
         "\nREADONLY INPUTS: This invocation has its own scratch scope, not a workspace grant. "
@@ -774,7 +861,7 @@ def _work_delivery(ctx: Any, invocation_id: str, root: Optional[pathlib.Path], r
     _note_open_scratch(canonical_data_root(ctx), task_id, key, owner)
     members = []
     if root is not None:
-        for folder, _dirs, files in os.walk(root, followlinks=False):
+        for folder, _dirs, files in os.walk(root, followlinks=False, onerror=_raise_walk_error):
             for name in sorted(files):
                 path = pathlib.Path(folder) / name
                 if not path.is_symlink():
@@ -874,8 +961,8 @@ def _folder_step(make: Any, *args: Any, own: bool = True, **kwargs: Any) -> Any:
     workspace), so the same step only stages its inputs and its failure stays theirs."""
     try:
         return make(*args, **kwargs)
-    except (OSError, ValueError) as exc:
-        if own:
+    except _START_PREPARATION_ERRORS as exc:
+        if own and (isinstance(exc, _PREPARATION_ERRORS) or _nothing_started(exc)):
             exc.workspace_unprepared = True
         raise
 
@@ -914,6 +1001,7 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
     manifest, data = [], canonical_data_root(ctx)
     preserve_compression = compression_supported()
     mode = stat.S_IMODE(root.stat().st_mode) & 0o666  # ROOT is this start's new folder: what a new file gets here
+    guard = None
     try:
         try:  # read once for this crawl (``lineage_read_roots`` asks it again): an unread receipt is no absent origin
             scheduled_origin(ctx, strict=True)
@@ -955,16 +1043,17 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
                         raise InputUnavailable(f"{binding.target_path} is not a regular file")
                     local = pathlib.Path("inputs") / label / str(index) / relative
                     clone = not preserve_compression or not in_scope(data, binding.target_path) or is_compressed(info)
-                    measured = copy_artifact_file(binding.target_path, root / local, mode=mode,
-                                                  clone=clone)  # fenced, verified
+                    if guard is None:
+                        guard = _input_space(root, _LINEAGE_COPY_ADVICE)
+                    measured = copy_artifact_file(binding.target_path, root / local, mode=mode, clone=clone,
+                                                  guard=guard)  # fenced, verified, kept above the floor
                     manifest.append({"root": label, "source": str(source), "local": local.as_posix(),
                                      "source_sha256": measured["sha256"], "source_size": measured["size"],
                                      "sha256": measured["sha256"], "size": measured["size"]})
                 if label == "artifact_store":
                     _moved_slots(reader, base, seen, skip_attachments=excluded)  # recheck Free after the crawl
     except InputUnavailable as exc:
-        raise InputUnavailable(f"{exc}. A nonempty input_files selection replaces the automatic copy "
-                               "of eligible lineage files with the files it names") from exc
+        raise InputUnavailable(f"{exc}{_LINEAGE_COPY_ADVICE}") from exc
     return manifest
 
 
@@ -998,10 +1087,12 @@ def _moved_slots(reader: Any, base: pathlib.Path, seen: Optional[set] = None, *,
         raise InputUnavailable(f"{path} is addressed by a Free not settled, and no entry the crawl met holds it")
 
 
+def _raise_walk_error(exc):
+    raise exc
+
+
 def _input_files(base, *, drive: Optional[bool] = None):
-    def failed(exc):
-        raise exc
-    for folder, dirs, files in os.walk(base, followlinks=False, onerror=failed):
+    for folder, dirs, files in os.walk(base, followlinks=False, onerror=_raise_walk_error):
         if drive is not None and "attachments" in dirs:
             relative = pathlib.Path(folder).relative_to(base).parts
             if (drive is False and not relative) or (

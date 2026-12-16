@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import pathlib
 
+import pytest
+
 from ouroboros import (
     config,
     model_slots,
@@ -51,6 +53,8 @@ _ADDED_OWNERS = {
     "_owner_rules": safety_config,
     # The Supervisor's model with its lane, one reader for a document and a live send.
     "safety_route": model_slots,
+    "MODEL_ROLE_OPTION_KEYS": model_slots,
+    "_whole_tier_map": model_slots,
     "WORKER_READY_CEILING_SEC": runtime_limits,
     # A spawned direct-Restart successor's bounded wait for its exiting parent's data-root admission.
     "SERVER_ADMISSION_WAIT_SEC": runtime_limits,
@@ -133,6 +137,11 @@ _ADDED_OWNERS = {
     # apart (config read and persist seams, the GitHub origin endpoint).
     "GITHUB_LOCAL_REVISION": settings_defaults,
     "legacy_github_blank": settings_defaults,
+    # A saved clear can override launch input unlike a legacy whole-form blank.
+    "EXPLICIT_BLANKS_KEY": settings_defaults,
+    "EXPLICIT_BLANK_KEYS": settings_defaults,
+    "explicit_blank_choices": settings_defaults,
+    "store_explicit_blanks": settings_defaults,
     "get_finalization_grace_sec": runtime_limits,
     "CHILD_RESUME_CONFIRM_WAIT_SEC": runtime_limits,
     "PROMOTE_CONFIRM_WAIT_SEC": runtime_limits,
@@ -225,6 +234,9 @@ _ADDED_OWNERS = {
     "get_consciousness_max_tasks": runtime_limits,
     "get_bg_wakeup_min_sec": runtime_limits,
     "get_bg_wakeup_max_sec": runtime_limits,
+    # The host-only free-space floor of a helper's local input copies, with its environment key.
+    "HELPER_INPUT_RESERVE_KEY": runtime_limits,
+    "helper_input_reserve_bytes": runtime_limits,
     # Governance tiers: the share of a reviewer's usable window tier-2 documents may take inline.
     "REVIEW_GOVERNANCE_INLINE_SHARE": runtime_limits,
     # The pooled worker's short acceptance-fence ack wait (one wait, one re-send, then a typed unknown).
@@ -493,3 +505,21 @@ def test_settings_extraction_owner_inventory_is_exact():
             seen[name] = module.__name__
             assert owners.get(name) is module, f"{module.__name__} owns an unmapped name: {name}"
     assert set(seen) == set(owners)
+
+
+@pytest.mark.parametrize("value", [None, "0", " 0 "])
+def test_the_helper_input_reserve_is_off_only_when_unset_or_zero(monkeypatch, value):
+    monkeypatch.delenv(runtime_limits.HELPER_INPUT_RESERVE_KEY, raising=False)
+    if value is not None:
+        monkeypatch.setenv(runtime_limits.HELPER_INPUT_RESERVE_KEY, value)
+    assert runtime_limits.helper_input_reserve_bytes() == 0
+
+
+@pytest.mark.parametrize("value", ["", " ", "\t\n ", "-1", "1MB", "1.5"])
+def test_a_blank_or_malformed_helper_input_reserve_is_refused_by_name_and_never_echoed(monkeypatch, value):
+    """A supplied blank would otherwise turn a chosen floor off without a word."""
+    monkeypatch.setenv(runtime_limits.HELPER_INPUT_RESERVE_KEY, value)
+    with pytest.raises(ValueError, match=runtime_limits.HELPER_INPUT_RESERVE_KEY) as caught:
+        runtime_limits.helper_input_reserve_bytes()
+    if value.strip():
+        assert value not in str(caught.value)

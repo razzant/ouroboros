@@ -372,10 +372,10 @@ def test_api_settings_post_clamps_unknown_runtime_mode(tmp_path, monkeypatch):
         )
         assert resp.status_code == 200, resp.text
         # /api/settings drops OUROBOROS_RUNTIME_MODE entirely — even invalid
-        # inputs do not reach the body merge. The persisted value equals the
-        # SETTINGS_DEFAULTS baseline ("advanced") via the belt-and-braces
-        # revert in api_settings_post.
-        assert saved["OUROBOROS_RUNTIME_MODE"] == "advanced"
+        # inputs do not reach the body merge, and a save writes only what it
+        # chose (#5044): the saved SETTINGS_DEFAULTS baseline ("advanced") stays.
+        assert "OUROBOROS_RUNTIME_MODE" not in saved
+        assert fake_load_settings()["OUROBOROS_RUNTIME_MODE"] == "advanced"
 
 
 def test_api_settings_post_silently_drops_runtime_mode_changes(monkeypatch):
@@ -421,7 +421,7 @@ def test_api_settings_post_silently_drops_runtime_mode_changes(monkeypatch):
             json={"OUROBOROS_RUNTIME_MODE": "pro", "OUROBOROS_SKILLS_REPO_PATH": "  /tmp/sk  "},
         )
         assert resp.status_code == 200, resp.text
-        assert saved["OUROBOROS_RUNTIME_MODE"] == "light"
+        assert "OUROBOROS_RUNTIME_MODE" not in saved and fake_load_settings()["OUROBOROS_RUNTIME_MODE"] == "light"
         assert saved["OUROBOROS_SKILLS_REPO_PATH"] == "/tmp/sk"
 
 

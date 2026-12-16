@@ -329,12 +329,12 @@ def test_windows_job_error_still_requests_the_captured_process(stopped_world, mo
     bg.panic_child = lambda: (proc, job)
     monkeypatch.setattr(platform_layer, "IS_WINDOWS", True)
     monkeypatch.setattr(platform_layer, "terminate_job",
-                        lambda handle: events.append(("job", handle)) or "fixture Job failure")
+                        lambda handle, code: events.append(("job", handle, code)) or "fixture Job failure")
     monkeypatch.setattr(sys.modules["_winapi"], "TerminateProcess",
                         lambda handle, code: events.append(("process", handle, code)))
     bg.request_panic()
     assert exited.wait(5)
-    assert events[:2] == [("job", job), ("process", proc._handle, 1)]
+    assert events[:2] == [("job", job, 1), ("process", proc._handle, 1)]
 
 
 def test_window_close_after_panic_keeps_the_local_owner_until_flag(settings, monkeypatch):

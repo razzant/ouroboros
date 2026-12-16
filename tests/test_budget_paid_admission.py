@@ -983,6 +983,7 @@ def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(da
         monkeypatch.setattr(pricing, name, {})
     monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *_a, **_k: {"openai/gpt-test": (1.0, 0.1, None, 4.0)})
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", data_root)
+    monkeypatch.setattr("supervisor.queue_snapshot.saved_queue_ready", lambda: True)  # isolate money admission
     (data_root / "logs").mkdir(exist_ok=True)
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
     monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: (_ for _ in ()).throw(Admitted()))
@@ -1111,6 +1112,7 @@ def test_the_update_door_keeps_unreadable_money_a_spent_budget_and_a_bad_roster_
         pass
 
     _at_the_update_door(data_root, monkeypatch)
+    monkeypatch.setattr("supervisor.queue_snapshot.saved_queue_ready", lambda: True)  # isolate money admission
     route = ({"kind": "agent_session", "target_id": "off", "credential_profile_id": "p"} if case == "roster" else
              {"kind": "api_model", "target_id": "vendor/paid-model" if case == "paid" else "vendor/free-model"})
     monkeypatch.setenv("OUROBOROS_SUBAGENTS", json.dumps({"enabled": True, "items": [
@@ -1330,3 +1332,60 @@ def test_the_second_look_keeps_the_media_gate(data_root, tariffs, nontext, admit
             ua.reserve_attempt(request)
         assert refused.value.limit_scope == "global"
     assert [read[0] for read in tariffs.reads] == ["vendor/free-vision"]  # the second look read it, once
+
+
+@pytest.mark.parametrize("case, asynchronous", [("funded", False), ("free", False), ("free", True), ("paid", True)])
+def test_ordinary_chat_second_look_reseals_one_unsent_attempt(data_root, monkeypatch, tariffs, case, asynchronous):
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.llm_attempt import recipient_scope
+    from ouroboros.pricing import PricingSchedule
+    from ouroboros.request_wire_contract import physical_candidate_sha256
+    from ouroboros.request_wire_recovery import current_wire_candidate
+    from ouroboros.response_limits import ResponseLimit
+    from ouroboros.utils import utc_now_iso
+    from tests._openrouter_wire import completion, run_driver
+
+    _reach_global_limit(data_root)
+    monkeypatch.setenv("TOTAL_BUDGET", "100" if case == "funded" else "1")
+    model, asked = "vendor/new-endpoint", 393_216
+    target = {"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1", "model": model,
+              "usage_model": model, "resolved_model": model, "supports_openrouter_extensions": True, "api_key": "fixture",
+              "_raised_openrouter_parameters": frozenset({"max_tokens", "reasoning"})}
+    scope, stamped = recipient_scope(target), utc_now_iso()
+    assert scope  # otherwise Main cannot take the raised path even when the first quote is unknown
+    window = WindowLimit(1_048_576, "total", "provider_metadata", stamped)
+    context = ua.PhysicalAttemptContext("owner_max", "max", "fresh_route_usage", scope, "exec:round:1", None,
+        window.tokens, False, False, measurement_density=1.0, window_observation_fp=scope,
+        window_record=WindowRecord(scope, total=window, reserve=65_536))
+    limit = ResponseLimit(asked, "asserted", "owner_ack", stamped)
+    monkeypatch.setattr("ouroboros.response_limits.response_limit_for_target", lambda _target: limit)
+    monkeypatch.setattr("ouroboros.request_wire_contract.canonical_wire_evidence_root", lambda: data_root)
+    tariffs.lists[model] = {"only-endpoint": PricingSchedule((0.0, None, None, float(case == "paid")), source={
+        "endpoint_tag": "only-endpoint", "processing": "standard", "service_tier": None,
+        "max_completion_tokens": 131_072, "context_length": 1_048_576})}
+    kwargs = {"model": model, "messages": [{"role": "user", "content": "describe"}], "max_tokens": asked,
+              "extra_body": {"reasoning": {"effort": "high"}}}
+    sent = []
+
+    def create(**payload):
+        sent.append((payload, current_wire_candidate().candidate_sha256))
+        return completion(model=model, usage={"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.0})
+
+    with ua.usage_scope(ua.UsageScope(drive_root=data_root)), ua.bind_physical_attempt_context(context), ua.physical_attempt_limit(1):
+        if case == "paid":
+            with pytest.raises(ua.BudgetExceeded) as refused:
+                run_driver(create, kwargs, target, asynchronous=asynchronous)
+            assert refused.value.limit_scope == "global"
+        else:
+            run_driver(create, kwargs, target, asynchronous=asynchronous)
+    assert [read[0] for read in tariffs.reads] == ([] if case == "funded" else [model])
+    attempts = [row for row in ledger_rows(data_root) if row["model"] == model]
+    if case == "paid":
+        assert not sent and not attempts
+    else:
+        (payload, signature), = sent
+        attempt, = attempts
+        assert payload["max_tokens"] == (asked if case == "funded" else 131_072)
+        assert "service_tier" not in payload and "service_tier" not in payload["extra_body"]
+        assert attempt["candidate_raw_sha256"] == physical_candidate_sha256(payload) == signature
+        assert attempt["reservation_upper_bound_usd"] == (None if case == "funded" else 0.0)

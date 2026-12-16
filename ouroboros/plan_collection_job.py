@@ -2,15 +2,16 @@
 
 Task writes and durable producer publications queue the candidate's own signature.
 Missed wakes coalesce per root/task in RAM until a dispatch check commits them, or
-process exit. Boot rechecks the plan index for that crash window. Only contention
-keeps an examination due; invalid sources await a task write, startup or repair.
+process exit. Boot rechecks the plan index for that crash window. Stop or contention
+keeps the pass due even if another read failed. That failure stays recorded until
+a successful pass; by itself it rests until boot or a new change. Neither a failed
+read nor an examined wake settles a plan seat.
 """
 import logging
 import pathlib
 import threading
 
 from ouroboros import maintenance_jobs, store
-from ouroboros.utils import machine_json
 
 JOB = "ended_plan_asks"
 SOURCE = "plan_collection_source"  # obsolete install-wide publication marker
@@ -67,9 +68,9 @@ def _flush(root):
 
 
 def recover_startup(txn):
-    """One indexed existence check covers death between a retained reply and its wake."""
-    if txn.conn.execute("SELECT 1 FROM tasks WHERE plan_collection_pending IS NULL "
-                        "OR plan_collection_pending=1 LIMIT 1").fetchone():
+    """One indexed existence check covers death between a retained reply and its wake; a failed discovery runs again."""
+    if (txn.meta(maintenance_jobs.PREFIX + JOB) or {}).get("state") == "failed" or txn.conn.execute(
+            "SELECT 1 FROM tasks WHERE plan_collection_pending IS NULL OR plan_collection_pending=1 LIMIT 1").fetchone():
         maintenance_jobs.record_in(txn, JOB, state="pending")
 
 
@@ -83,42 +84,49 @@ def due(root, row, facts, child):
 
 def run(root, should_stop):
     from ouroboros.late_review_marks import _collect_ended_plan_asks
+    from ouroboros.maintenance import _contention
     from ouroboros.task_store import plan_collection_candidates
 
     row = maintenance_jobs.job(root, JOB) or {}
-    complete = False
-    examined = set()
+    with store.open_store(root, write=False) as txn:
+        queued = txn.conn.execute("SELECT id, facts FROM obligations WHERE set_name=? ORDER BY id", (CHANGED,)).fetchall()
+    changes = dict(queued)  # opaque SQL values; a damaged wake still names a candidate
+    retry, error, acknowledged = False, "", []
+
+    def unavailable(exc):
+        nonlocal retry, error
+        if _contention(exc):
+            retry = True
+            return True
+        error = error or type(exc).__name__
+        return False
 
     def selected():
-        nonlocal complete
-        if row.get("state") == "pending" or not row.get("addressed"):
-            from itertools import chain
-            with store.open_store(root, write=False) as txn:
-                queued = [item[0] for item in txn.conn.execute(
-                    "SELECT id FROM obligations WHERE set_name=? ORDER BY id", (CHANGED,))]
-            identities = chain(plan_collection_candidates(root, stop=should_stop), queued)
-        else:
-            with store.open_store(root, write=False) as txn:
-                identities = [item[0] for item in txn.conn.execute(
-                    "SELECT id FROM obligations WHERE set_name=? ORDER BY id", (CHANGED,))]
-        seen = set()
-        for task_id in identities:
-            if task_id in seen:
-                continue
-            seen.add(task_id)
-            with store.open_store(root, write=False) as txn:
-                observed = txn.get_row(CHANGED, task_id)
-            yield task_id
-            if task_id in examined and observed is not None:
-                with store.open_store(root, write=True) as txn:
-                    txn.conn.execute("DELETE FROM obligations WHERE set_name=? AND id=? AND facts=?",
-                                     (CHANGED, task_id, machine_json(observed)))
-        complete = seen <= examined
+        if row.get("state") in ("pending", "failed") or not row.get("addressed"):
+            try:
+                yield from plan_collection_candidates(root, stop=should_stop, on_unavailable=unavailable)
+            except (store.StoreError, OSError, ValueError) as exc:
+                unavailable(exc)
+        yield from changes  # an interrupted index scan does not hide queued candidates
 
-    settled = _collect_ended_plan_asks(root, should_stop, candidates=selected(), on_examined=examined.add)
-    state = "done" if complete and not should_stop() else "pending"
+    def checked(task_id, failure, contention):
+        nonlocal retry
+        if failure is not None:
+            contention |= unavailable(failure)
+        if contention:
+            retry = True
+            return  # also retry a contended candidate that has no wake left
+        if task_id in changes:
+            acknowledged.append((CHANGED, task_id, changes[task_id]))
+
+    settled = _collect_ended_plan_asks(root, should_stop, candidates=selected(), on_check=checked)
+    state = "pending" if retry or should_stop() else "failed" if error else "done"
+    # Record failed examination and retire exactly the observed wake together. Queue I/O failures
+    # reach maintenance's own exception boundary; a replacement token survives the compare-and-delete.
     with store.open_store(root, write=True) as txn:
-        maintenance_jobs.forget_in(txn, JOB, "inputs")
-        maintenance_jobs.record_in(txn, JOB, state=state, addressed=True)
+        txn.conn.executemany("DELETE FROM obligations WHERE set_name=? AND id=? AND facts=?", acknowledged)
+        maintenance_jobs.forget_in(txn, JOB, "inputs", *(("error",) if state == "done" else ()))
+        maintenance_jobs.record_in(txn, JOB, state=state, addressed=True,
+                                   **({"error": error} if error else {}))
         txn.conn.execute("DELETE FROM meta WHERE key=?", (SOURCE,))
     return {"state": state, "items": settled}

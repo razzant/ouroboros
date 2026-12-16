@@ -852,7 +852,7 @@ def test_an_unsettled_first_start_import_wakes_the_child_whose_next_start_keeps_
 def test_a_busy_first_start_import_wakes_the_child_with_guidance_and_its_retry_mints_the_saved_intent(
         docs, monkeypatch):
     """Busy refuses before any custody read: nothing is minted, the child is woken and told the run is
-    absent, and its retry mints exactly the intent saved at schedule time."""
+    absent. An intervening independent run does not consume the work order's saved import intent."""
     from ouroboros import delegate_documents, delegate_supervision, subagent_bootstrap, subagent_runtime
 
     real_lock = delegate_documents._import_lock
@@ -870,12 +870,30 @@ def test_a_busy_first_start_import_wakes_the_child_with_guidance_and_its_retry_m
     subagent_bootstrap.append_startup_receipt(SimpleNamespace(), messages, wake)
     assert "no run of this work order exists" in messages[0]["content"]
     assert "Physical custody is unresolved" not in messages[0]["content"]
+    independent = _entry(docs, monkeypatch)
+    assert independent["status"] == "started" and "attachments" not in docs.engine.of("run")[0][2], independent
+    assert not docs.engine.of("import") and docs.ctx._configured_actor_bootstrap["physical_started"]
+    _settle(docs, independent["run_id"])
     custody._CUSTODY.clear()
     started = json.loads(subagent_runtime.delegate_start_entry(docs.ctx, "").text)
     assert started["status"] == "started", started
-    assert docs.engine.of("run")[0][2].get("attachments") == [{"resourceId": "res_1"}]
+    assert len(docs.engine.of("run")) == 2
+    assert docs.engine.of("run")[1][2].get("attachments") == [{"resourceId": "res_1"}]
     (minted,) = _chain(docs.root, DOCUMENT_IMPORT_REQUESTED)
     assert minted["intent"] == "intent-saved-at-schedule" and _record(docs)["state"] == "ready"
+
+
+def test_unreadable_initial_identity_does_not_drop_saved_documents(docs):
+    from ouroboros import delegate_bootstrap_identity, subagent_bootstrap, subagent_runtime
+
+    task = _first_start_task(docs, "new")
+    subagent_bootstrap._prepare_actor_first_bootstrap(docs.ctx, task, _HARNESS)
+    path = delegate_bootstrap_identity._path(docs.root, docs.ctx.task_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{damaged identity", encoding="utf-8")
+    receipt = json.loads(subagent_runtime.delegate_start_entry(docs.ctx, "Use the assignment").text)
+    assert receipt["reason"] == "initial_invocation_unknown" and not receipt.get("definitely_unrun"), receipt
+    assert not docs.engine.of("import") and not docs.engine.of("run")
 
 
 @pytest.mark.parametrize("own,attached", [(["attachments/brief.md"], True), ([], False)], ids=["reselected", "none"])

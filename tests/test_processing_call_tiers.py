@@ -167,7 +167,7 @@ def test_a_reservation_prices_the_routing_its_sealed_candidate_carries(monkeypat
                                                                        pinned):
     """The tier pool's routing fact is read off the exact candidate, so a connection whose routing changes before
     reserve, or a rung that adds its own provider selection, is priced as sent; the settings are not reread."""
-    from ouroboros import llm_routing
+    from ouroboros import llm_route_options, llm_routing
     from ouroboros import usage_accounting as ua
     from ouroboros.llm import LLMClient
     from ouroboros.llm_attempt import _attempt_request, apply_processing_preference
@@ -179,7 +179,8 @@ def test_a_reservation_prices_the_routing_its_sealed_candidate_carries(monkeypat
     apply_processing_preference(target, payload)
     request = _attempt_request(target, payload)
     assert request.submitted_processing_mode == native and request.provider_routing_pinned is pinned
-    monkeypatch.setattr(llm_routing, "_resolve_or_provider", lambda *_a: pytest.fail("settings reread at reserve"))
+    for module in (llm_route_options, llm_routing):
+        monkeypatch.setattr(module, "_resolve_or_provider", lambda *_a: pytest.fail("settings reread at reserve"))
     seen = []
     monkeypatch.setattr(ua, "estimate_cost_optional", lambda model, *a, **kw: seen.append(
         (kw["processing_mode"], kw["routing_pinned"])) or 1.0)
@@ -830,9 +831,8 @@ def _again(tmp_path, monkeypatch, original, name, metadata, settings) -> dict:
 def _session_request(actor) -> tuple[dict, dict]:
     from ouroboros.tools.delegate import _processing_start_request
 
-    gateway = SimpleNamespace(agent_capabilities=lambda: {"harnesses": [{"id": "codex", "processingPreferences": [
-        "standard", "fast", "economy", "ultrafast"]}]})
-    return _processing_start_request({}, actor, gateway, SimpleNamespace(route_id="codex"))
+    catalog = {"harnesses": [{"id": "codex", "processingPreferences": ["standard", "fast", "economy", "ultrafast"]}]}
+    return _processing_start_request({}, actor, catalog, SimpleNamespace(route_id="codex"))
 
 
 @pytest.mark.parametrize("captured,later", [
@@ -1115,9 +1115,8 @@ def test_a_continuation_keeps_the_tier_its_run_was_captured_with(tmp_path, monke
     # The run's captured tier, never the work's current one nor today's row or global one (Economy here): a run that
     # asked for no tier keeps asking for none.
     assert snapshot["work_processing"] == captured and _runs_on(snapshot) == captured
-    gateway = SimpleNamespace(agent_capabilities=lambda: {"harnesses": [{"id": "codex", "processingPreferences": [
-        "standard", "fast", "economy", "ultrafast"]}]})
-    request, receipt = _processing_start_request({}, {"processing_preference": _runs_on(snapshot)}, gateway,
+    catalog = {"harnesses": [{"id": "codex", "processingPreferences": ["standard", "fast", "economy", "ultrafast"]}]}
+    request, receipt = _processing_start_request({}, {"processing_preference": _runs_on(snapshot)}, catalog,
                                                  SimpleNamespace(route_id="codex"))
     assert request.get("processingPreference") == (captured or None)
     assert receipt["requested"] == captured

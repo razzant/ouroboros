@@ -52,10 +52,10 @@ from ouroboros.remote_fact_mirror import FactMirror, fact_mirror_root, time_left
 from ouroboros.remote_ssh import (bound_endpoint, control_argv, control_path, handshaken, logged, master_options,
                                   master_pid, observed_host_key, owned_files, principal, principal_refusal,
                                   rider_options, session_target, with_target)
+from ouroboros.settings_launch_inputs import ENGINE_CONNECTIONS_KEY
 
 log = logging.getLogger(__name__)
 
-ENGINE_CONNECTIONS_KEY = "OUROBOROS_ENGINE_CONNECTIONS"
 DEFAULT_ENGINE_HOME = "~/.claudexor/v3"
 DEFAULT_REMOTE_FOLDER = "ouroboros-runs"  # session copies in the SSH user's home when a row names no remote_root
 DESCRIPTOR_REL = "daemon/control-api.json"
@@ -319,6 +319,7 @@ def run_tracked(argv: List[str], *, timeout_sec: float, what: str, feed: Optiona
     (otherwise at most ``_OUTPUT_CAP`` bytes are kept, more is a typed overflow). A non-zero exit raises unless
     ``check`` is False."""
     from ouroboros.platform_layer import merge_hidden_kwargs, subprocess_new_group_kwargs
+    from ouroboros.process_containment import seconds_left
     from ouroboros.tools.shell_process import (CommandAdmissionClosed, _kill_process_group, contained_popen,
                                                retire_tracked, tracked_start)
 
@@ -366,20 +367,22 @@ def run_tracked(argv: List[str], *, timeout_sec: float, what: str, feed: Optiona
                for index, target in enumerate((drain_out, drain_err, *((write_in,) if feed else ())))]
     for thread in threads:
         thread.start()
+    stop_by = None
     try:
         code = proc.wait(timeout=timeout_sec)
     except subprocess.TimeoutExpired as exc:
-        _kill_process_group(proc)
+        stop_by = time.monotonic() + 5
+        _kill_process_group(proc, deadline=stop_by)
         try:
-            proc.wait(timeout=5)
+            proc.wait(timeout=seconds_left(stop_by))
         except Exception:
             pass
-        raise _unavailable("remote_ssh_timeout", f"{what}: no answer within {timeout_sec:.0f}s; the command was "
-                           "stopped on this computer, and its effect on the host is unknown.") from exc
+        raise _unavailable("remote_ssh_timeout", f"{what}: no answer within {timeout_sec:.0f}s; "
+                           "its effect on the host is unknown.") from exc
     finally:
-        retire_tracked(proc)
+        retire_tracked(proc, deadline=stop_by)
         for thread in threads:
-            thread.join(timeout=10)
+            thread.join(timeout=10 if stop_by is None else seconds_left(stop_by))
     result = SshResult(code, bytes(out), bytes(err))
     if check and code != 0:  # the host's own words first: a refused stream also breaks its pipe
         raise ssh_failure(code, result.stderr, what)
@@ -956,8 +959,9 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                               str(self.tunnel.get("principal") or ""), consent=getattr(self, "consent", ("", "")))
 
     def start_run(self, request: Dict[str, Any], *, idempotency_key: str = "",
-                  recovering: bool = False, before_post=None) -> Dict[str, Any]:
-        """Stage, then POST once. Retire this call's copy only on the same no-start proof callers consume."""
+                  recovering: bool = False, before_post=None, posting=None, prepared_transfer=None) -> Dict[str, Any]:
+        """Stage, then POST once. Retire this call's copy only on the same no-start proof callers consume.
+        A fresh result seat may supply its locally prepared transfer. ``posting`` measures the final wire body."""
         from ouroboros import remote_deadline
         from ouroboros.remote_workspace import remove_unstarted_folder
 
@@ -969,16 +973,21 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
             self.admit_new()
             remote_deadline.start_deadline(self, request, idempotency_key)
             self._record_phase(idempotency_key, "staging")
-            staged = self._prepare_start(request, idempotency_key)
+            staged = self._prepare_start(request, idempotency_key, prepared_transfer=prepared_transfer)
             if staged.get("access") == "full":
                 super().ensure_full_access(str((staged.get("scope") or {}).get("root") or ""))
             if before_post is not None:
                 before_post()  # staging can outlive the replay's first authority check
             self._record_phase(idempotency_key, "posting", **({"expected_phase": "staging"} if indexed else {}))
             staged["deadline"] = remote_deadline.note_posting(self, idempotency_key)
-            entering_post = True  # ``_``-prefixed facts belong to the host, never the engine
-            handle = super().start_run({key: value for key, value in staged.items() if not str(key).startswith("_")},
-                                       idempotency_key=idempotency_key)
+            body = {key: value for key, value in staged.items() if not str(key).startswith("_")}  # never the host's
+            if posting is not None:
+                try:
+                    posting(body)
+                except (TypeError, ValueError):
+                    log.warning("Remote start %s: its JSON body size was not measured", idempotency_key)
+            entering_post = True
+            handle = super().start_run(body, idempotency_key=idempotency_key)
         except ClaudexorUnavailable as exc:
             if entering_post:
                 remote_deadline.start_refusal(idempotency_key, exc, store=str(self._store_identity or ""),
@@ -1075,18 +1084,8 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                                "the work anew; a new start gets a new deadline. Nothing was sent.")
         return super().decide_run(run_id, request, idempotency_key=idempotency_key)
 
-    def _prepare_start(self, request: Dict[str, Any], idempotency_key: str) -> Dict[str, Any]:
-        """The request this engine can run (``remote_workspace.staged_request``; an evidence-only folder copy's,
-        ``remote_directory.directory_request``), with ``taskGroupId`` when the start is one-shot: the engine's
-        task-group launch metadata refuses a thread turn, a delegated run and a ``kind``ed start, so those never
-        carry one."""
-        from ouroboros.delegate_continuation import unreturned_predecessor
-        from ouroboros.remote_directory import directory_request
-        from ouroboros.remote_stops import TASK_GROUPS_ROUTE, task_group_id
-        from ouroboros.remote_workspace import staged_request
-
-        if request.get("_thread_id") or request.get("threadId"):
-            self.create_thread()  # refuses by name
+    def check_start_workspace(self, request: Dict[str, Any]) -> Tuple[str, bool]:
+        """Validate start geometry without I/O; return (declared workspace, evidence-only folder copy)."""
         execution = request.get("execution") if isinstance(request.get("execution"), dict) else {}
         workspace = str((self.engine_ref or {}).get("workspace") or "")
         folder = execution.get("workspaceKind") == "directory"
@@ -1100,6 +1099,21 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                                "engine from a copy. This folder run (not a Git project) would leave its work, "
                                "a writer's Apply included, in the copy on that host. Choose a Git project or, for a "
                                "writer, one of the engine's declared remote workspaces; nothing was sent.")
+        return workspace, evidence
+
+    def _prepare_start(self, request: Dict[str, Any], idempotency_key: str, *, prepared_transfer=None) -> Dict[str, Any]:
+        """The request this engine can run (``remote_workspace.staged_request``; an evidence-only folder copy's,
+        ``remote_directory.directory_request``), with ``taskGroupId`` when the start is one-shot: the engine's
+        task-group launch metadata refuses a thread turn, a delegated run and a ``kind``ed start, so those never
+        carry one."""
+        from ouroboros.delegate_continuation import unreturned_predecessor
+        from ouroboros.remote_directory import directory_request
+        from ouroboros.remote_stops import TASK_GROUPS_ROUTE, task_group_id
+        from ouroboros.remote_workspace import staged_request
+
+        if request.get("_thread_id") or request.get("threadId"):
+            self.create_thread()  # refuses by name
+        workspace, evidence = self.check_start_workspace(request)
         if unreturned := unreturned_predecessor(getattr(self, "custody_root", None), request):
             raise _unavailable("continuation_remote_result_unread", unreturned)
         one_shot = not any(key in request for key in ("threadId", "delegatedFromRunId", "kind", "_thread_id"))
@@ -1111,7 +1125,8 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                                 "looked for by") + ", so a run in a remote workspace could not be stopped by "
                                "Emergency Stop if its answer were lost; nothing was started.")
         stage = directory_request if evidence else staged_request  # a folder copy is staged as plain files
-        staged = stage(self, request, idempotency_key=str(idempotency_key or ""))
+        staged = (prepared_transfer() if prepared_transfer is not None else
+                  stage(self, request, idempotency_key=str(idempotency_key or "")))
         if grouped:  # saved before the POST: an answer lost to Emergency Stop is looked for on this store, never re-sent
             staged["taskGroupId"] = task_group_id(str(idempotency_key))
         return staged

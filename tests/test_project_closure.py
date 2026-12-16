@@ -200,7 +200,7 @@ def test_owner_and_mind_share_one_idempotent_closure_transition(room, monkeypatc
     app = Starlette(routes=collect_routes(data_dir=room))
     app.state.drive_root = room
     saves, save = [], registry._save
-    monkeypatch.setattr(registry, "_save", lambda *args: (saves.append(True), save(*args))[1])
+    monkeypatch.setattr(registry, "_save", lambda *args, **kwargs: (saves.append(True), save(*args, **kwargs))[1])
     with TestClient(app) as client:
         assert client.post("/api/projects/alpha/update", json={"closed": True}).json()["project"]["closed"] == original
         assert "already closed" in _close_project(ctx, "alpha", "A later reason.")

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import io
 import os
 import pathlib
 import subprocess
@@ -227,6 +228,175 @@ def test_a_work_root_swapped_for_a_link_reaches_nothing_of_the_service(env, monk
 
 
 @posix_host
+@pytest.mark.parametrize("redirect", [False, True], ids=["mapped-subfolder", "moved-subfolder"])
+def test_restore_binds_git_scope_and_writes_to_the_same_work_checkout(env, monkeypatch, redirect):
+    # The fake executor uses distinct folders for the two spellings of a bind.
+    backend = env.root / "backend"
+    mapping = {"host_path": str(env.work), "backend_path": str(backend)}
+    docker = _managed(env, monkeypatch, executor=section(env, path_mappings=[mapping])["executor"])
+    app, sub = "app\\name \n", "sub\\name \n"
+    files = {f"{sub}/edit.txt": "base\n", "neighbor.txt": "outside scope\n"}
+    host = _work_repo(env.work / app, files)
+    work = _work_repo(backend / app, files)
+    registry = _registry(env, host / sub)
+    (host / sub / "edit.txt").write_bytes(b"host bytes\n")
+    (work / sub / "edit.txt").write_bytes(b"work bytes\n")
+    (work / "neighbor.txt").write_bytes(b"neighbour's edit\n")
+    if redirect:
+        other = _work_repo(backend / "other", {"deep/edit.txt": "other base\n"})
+        (other / "deep/edit.txt").write_bytes(b"other bytes\n")
+        (work / sub).rename(work / "kept")
+        (work / sub).symlink_to(other / "deep", target_is_directory=True)
+
+    with service_effects_on(env.work, backend, allowed_opens=(str(env.work),)) as seen:
+        result = registry.execute("vcs_restore", {"paths": ["edit.txt"], "confirm": True})
+
+    assert seen == [], seen
+    assert (host / sub / "edit.txt").read_bytes() == b"host bytes\n"
+    assert (work / "neighbor.txt").read_bytes() == b"neighbour's edit\n"
+    if redirect:
+        assert "Git worktree and prefix do not match the bound folder" in result, result
+        assert not attached(docker, "checkout")
+        assert (work / "kept/edit.txt").read_bytes() == b"work bytes\n"
+        assert (other / "deep/edit.txt").read_bytes() == b"other bytes\n"
+    else:
+        assert "Restored 1 path(s)" in result and attached(docker, "checkout"), result
+        assert (work / sub / "edit.txt").read_bytes() == b"base\n"
+
+
+@posix_host
+@pytest.mark.parametrize("state", ["mapped-orphan", "unmapped-log", "missing-reader", "wrong-path", "unborn"])
+def test_restore_proves_unborn_head_in_the_domain_that_owns_git(env, monkeypatch, state):
+    backend = env.root.resolve() / "backend" if state in {"mapped-orphan", "unmapped-log"} else env.work
+    backend.mkdir(exist_ok=True)
+    checkout = "linked work"
+    host, work = env.work / checkout, backend / checkout
+    host.mkdir()
+    if state == "unborn":
+        _git(work, "init", "-q")
+    else:
+        admin_root = env.root.resolve() / "unmapped" if state == "unmapped-log" else backend
+        origin = _work_repo(admin_root / "origin ", {"base.txt": "base\n"})
+        _git(origin, "config", "core.logAllRefUpdates", "true")
+        _git(origin, "worktree", "add", "--detach", str(work), "HEAD")
+        _git(work, "switch", "--orphan", "empty-head")
+    history = pathlib.Path(_git(work, "rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD")
+                           .decode().removesuffix("\n"))
+    if state != "unborn":
+        assert history.stat().st_size > 0
+    if state == "unmapped-log":
+        history.unlink()  # this spelling is still outside the mappings, even when nothing is there
+    loose = work / "loose.txt"
+    loose.write_bytes(b"working bytes\n")
+    index = _git(work, "ls-files", "-s", "-z")
+    mapping = {"host_path": str(env.work), "backend_path": str(backend)}
+    docker = _managed(env, monkeypatch, executor=section(env, path_mappings=[mapping])["executor"])
+    registry = _registry(env, host)
+    host_stat = pathlib.Path.stat
+    run = work_domain.run_in_work
+    failed_reads = []
+
+    def no_host_history_stat(path, *args, **kwargs):
+        assert path != history, "a backend Git address must not be stat'ed by the service"
+        return host_stat(path, *args, **kwargs)
+
+    def fail_read(argv, **kwargs):
+        if argv[0] != "head":
+            return run(argv, **kwargs)
+        failed_reads.append(argv)
+        if state == "missing-reader":
+            code, stderr = 127, b"env: 'head': No such file or directory\n"
+        else:
+            other = os.fsencode(history.with_name("other"))
+            code, stderr = 1, b"head: " + other + b": No such file or directory\n"
+        outcome = subprocess.CompletedProcess(argv, code, stdout=b"", stderr=stderr)
+        outcome.backend_settled = True
+        return outcome
+
+    with monkeypatch.context() as guarded:
+        guarded.setattr(pathlib.Path, "stat", no_host_history_stat)
+        if state in {"missing-reader", "wrong-path"}:
+            guarded.setattr(work_domain, "run_in_work", fail_read)
+        result = registry.execute("vcs_restore", {"paths": [loose.name], "confirm": True})
+
+    if state == "unborn":
+        assert "Removed 1 untracked path(s)" in result and not loose.exists(), result
+    else:
+        assert "could not be read or verified as unborn" in result, result
+        assert loose.read_bytes() == b"working bytes\n" and not attached(docker, "clean -fx")
+        assert bool(attached(docker, "head -c 1 --")) is (state == "mapped-orphan")
+    if state in {"missing-reader", "wrong-path"}:
+        expected = ["head", "-c", "1", "--", str(history)]
+        assert failed_reads and all(argv == expected for argv in failed_reads)
+    assert _git(work, "ls-files", "-s", "-z") == index
+
+
+@posix_host
+def test_work_reflog_read_keeps_the_command_owner_and_checks_exit_before_missing(env, monkeypatch):
+    from ouroboros.git_observation import git_reflog_empty
+    from ouroboros.work_domain_commands import CommandOwner, own_commands
+
+    env.manage(section(env, path_mappings=[{"host_path": str(env.work), "backend_path": "/work"}]))
+    history = "/work/checkout/.git/logs/HEAD"
+    argv = ["head", "-c", "1", "--", history]
+    missing = b"head: cannot open '" + os.fsencode(history) + b"' for reading: No such file or directory\n"
+    result = subprocess.CompletedProcess(argv, 1, b"", missing)
+    result.backend_settled, result.cli_settled = True, False
+    calls = []
+
+    def owned(words, **options):
+        calls.append((words, options))
+        return result
+
+    def unowned(*_args, **_options):
+        pytest.fail("the reflog read bypassed its operation's command owner")
+
+    monkeypatch.setattr(work_domain, "run_in_work", unowned)
+    with own_commands(CommandOwner(lambda: None, lambda: False, unowned, owned)):
+        with pytest.raises(work_domain.WorkDomainUnsettled, match="local CLI tree") as caught:
+            git_reflog_empty(env.work / "checkout", history)
+        assert caught.value.result is result and result.stderr == missing
+        result.cli_settled = True
+        assert git_reflog_empty(env.work / "checkout", history) is True
+    assert calls == [(argv, {"env": {"LC_ALL": "C", "QUOTING_STYLE": "literal"}, "timeout_sec": 5})] * 2
+
+
+@posix_host
+@pytest.mark.parametrize(("backend", "cli", "unseen"), [
+    (False, True, "container process group"),
+    (True, False, "local CLI tree"),
+], ids=["backend-unconfirmed", "cli-unconfirmed"])
+def test_restore_stops_after_unsettled_rmdir_even_when_its_exit_is_zero(env, monkeypatch, backend, cli, unseen):
+    docker = _managed(env, monkeypatch)
+    repo = _work_repo(env.work / "app", {"tracked.txt": "base\n"})
+    _git(repo, "rm", "--", "tracked.txt")
+    parent = repo / "tracked.txt"
+    parent.mkdir()
+    loose = parent / "loose.txt"
+    loose.write_bytes(b"selected loose bytes\n")
+    run = work_domain.run_in_work
+    rmdirs = []
+
+    def unconfirmed(argv, **kwargs):
+        if argv[0] != "rmdir":
+            return run(argv, **kwargs)
+        rmdirs.append(argv)
+        result = subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+        result.backend_settled, result.cli_settled = backend, cli
+        return result
+
+    monkeypatch.setattr(work_domain, "run_in_work", unconfirmed)
+    registry = _registry(env, repo)
+    result = registry.execute("vcs_restore", {"paths": [parent.name], "confirm": True})
+
+    assert rmdirs == [["rmdir", "--", str(parent)]]
+    assert "RESTORE_PARTIAL" in result and f"exit of its {unseen} is unconfirmed" in result, result
+    assert "file cleanup: tracked.txt/loose.txt" in result and "Stopped at post-cleanup checks" in result, result
+    assert not loose.exists() and parent.is_dir() and not attached(docker, "checkout --no-overlay")
+    assert _git(repo, "diff", "--cached", "--name-status") == b"D\ttracked.txt\n"
+
+
+@posix_host
 def test_a_failing_work_domain_never_falls_back_to_the_service(env, monkeypatch):
     """When the container refuses or the service has no Docker CLI, writes, Git and reads fail typed; nothing is
     done on the service instead, and the work tree is unchanged."""
@@ -352,14 +522,15 @@ def test_free_sizes_mapped_pins_only_as_the_work_domain_and_never_falls_back_to_
     """A result's pins in a mapped repository are read only as the work domain, bounded at 120 s and polling Free's
     Stop: its refusal, an unconfirmed end, its timeout, Stop there, or a domain that cannot be read gives no size
     (unknown, never zero) and never a supervised Git read on the service; Stop before the read starts nothing."""
-    from ouroboros import process_custody, storage_free
+    from ouroboros import storage_free
+    from ouroboros.tools import shell_process
     from ouroboros.tools.shell_process import CommandStopped
 
     _managed(env, monkeypatch)
     repo = _work_repo(env.work / "app", {"a.txt": "a\n"})
     row = {"snapshot_id": "s", "baseline_ref": "refs/heads/master", "git_dir": str(repo / ".git")}
-    service, asked = [], []
-    monkeypatch.setattr(process_custody, "spawn_supervised", lambda *args, **kwargs: service.append(args))
+    asked = []
+    monkeypatch.setattr(shell_process, "contained_popen", lambda *_a, **_kw: pytest.fail("ran Git outside work domain"))
     owner = storage_free.FreeSpace(live=lambda _task: False)
 
     def refusing(error):
@@ -373,10 +544,10 @@ def test_free_sizes_mapped_pins_only_as_the_work_domain_and_never_falls_back_to_
 
     for error in (work_domain.WorkDomainRefused("refused"), work_domain.WorkDomainUnsettled("unconfirmed"),
                   subprocess.TimeoutExpired("git", 120)):
-        monkeypatch.setattr(work_domain, "run", refusing(error))
+        monkeypatch.setattr(work_domain, "run_in_work", refusing(error))
         assert owner._pins_size(env.root, row) is None
-    mapped = work_domain.work_spelling(row["git_dir"])
-    assert mapped and all(kwargs["timeout"] == 120 and kwargs["stop"] == owner._closed and kwargs["cwd"] == mapped for kwargs in asked)
+    assert all(kwargs["timeout_sec"] == 120 and kwargs["stop"] == owner._closed and kwargs["cwd"] == str(repo / ".git")
+               for kwargs in asked)
 
     def unreadable(_path):
         raise OSError("policy unreadable")
@@ -384,12 +555,32 @@ def test_free_sizes_mapped_pins_only_as_the_work_domain_and_never_falls_back_to_
     with monkeypatch.context() as patch:
         patch.setattr(work_domain, "work_spelling", unreadable)
         assert owner._pins_size(env.root, row) is None and len(asked) == 3, "an unknown domain runs Git nowhere"
-    monkeypatch.setattr(work_domain, "run", refusing(CommandStopped))
+    monkeypatch.setattr(work_domain, "run_in_work", refusing(CommandStopped))
     with pytest.raises(storage_free._Stopped):
         owner._pins_size(env.root, row)
     with pytest.raises(storage_free._Stopped):
         owner._pins_size(env.root, row)  # after Stop: nothing starts
-    assert service == [] and len(asked) == 4
+    assert len(asked) == 4
+
+
+@pytest.mark.parametrize("at_entry", [True, False], ids=["before-preparation", "after-adoption"])
+def test_a_mapped_command_stopped_before_popen_starts_neither_side(monkeypatch, at_entry):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from ouroboros import execution_domain, tool_custody
+    from ouroboros.tools import shell_process
+
+    facts = []
+    launch = SimpleNamespace(require_cli=lambda: facts.append("prepared"), adopt=lambda: facts.append("adopted"),
+                             abandon=lambda: facts.append("abandoned"))
+    monkeypatch.setattr(execution_domain, "attached_launch", lambda *_a: launch)
+    monkeypatch.setattr(tool_custody, "external_handoff", lambda _kind: lambda: facts.append("no-start"))
+    monkeypatch.setattr(shell_process, "tracked_start", nullcontext)
+    monkeypatch.setattr(shell_process, "contained_popen", lambda *_a, **_kw: pytest.fail("started after Stop"))
+    with pytest.raises(shell_process.CommandAdmissionClosed):
+        work_domain.run_in_work(["fixture-command"], stop=lambda: at_entry or "adopted" in facts)
+    assert facts == ([] if at_entry else ["prepared", "adopted", "no-start", "abandoned"])
 
 
 @posix_host
@@ -435,6 +626,29 @@ def test_work_outputs_return_as_checked_bytes_and_a_planted_link_returns_nothing
     assert attached(docker, "tar -c") and not docker.records()
 
 
+@posix_host
+def test_workspace_recovery_uses_literal_names_under_the_work_mapping(env, monkeypatch):
+    from hashlib import sha256
+
+    from ouroboros.workspace_file_outputs import retain_unapplied_file, verify_unapplied_file_artifacts
+
+    _managed(env, monkeypatch)
+    checkout = env.work / "copy"
+    (checkout / "a").mkdir(parents=True)
+    raw = b"literal\\name\x00bytes"
+    (checkout / r"a\b").write_bytes(raw)
+    (checkout / "a/b").write_bytes(b"different bytes at the portable name")
+    artifacts = env.root / "store"
+    artifacts.mkdir()
+    with service_effects_on(env.work, allowed_opens=(str(env.work),)) as effects:
+        row = retain_unapplied_file(checkout, r"a\b", artifacts, present=True)
+    assert not effects, effects
+    record = row["unapplied_postimage"]
+    assert row["path"] == r"a\b" and record["sha256"] == sha256(raw).hexdigest()
+    assert (artifacts / record["name"]).read_bytes() == raw
+    verify_unapplied_file_artifacts({"untracked_excluded": [row]}, artifacts)
+
+
 _PROBE = ("import sys\nfrom ouroboros import work_domain\ntry:\n    print(work_domain.managed())\n"
           "except Exception as exc:\n    print(type(exc).__name__)\n"
           "print('ouroboros.execution_domain' in sys.modules)\n")
@@ -473,3 +687,136 @@ def test_a_managed_lookup_still_returns_the_domain_object(env):
     env.manage(section(env, path_mappings=[{"host_path": str(env.work), "backend_path": "/work"}]))
     assert _lookup() == ["True", "True"]  # managed: the domain, through execution_domain.current()
     assert work_domain._domain() is execution_domain.current() is not None
+
+
+@pytest.mark.parametrize("backend,cli", [(True, True), (True, False), (False, True)])
+def test_work_timeout_only_proves_checkout_writer_gone_when_both_exits_are_measured(monkeypatch, backend, cli):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from ouroboros import execution_domain, work_domain
+    from ouroboros.tools import shell_process
+
+    child = SimpleNamespace(poll=lambda: 0 if cli else None)
+    launch = SimpleNamespace(argv=["fixture"], env={}, require_cli=lambda: None, adopt=lambda: None,
+                             settle=lambda: backend)
+    monkeypatch.setattr(execution_domain, "attached_launch", lambda *_a: launch)
+    monkeypatch.setattr(shell_process, "contained_popen", lambda *_a, **_k: child)
+    monkeypatch.setattr(shell_process, "tracked_start", lambda: nullcontext(lambda _proc: None))
+    error = subprocess.TimeoutExpired(["fixture"], 1, output=b"partial")
+
+    def wait(proc, _timeout, _stop, settle, *, tracked):
+        assert proc is child and tracked and settle() is backend
+        error.local_exit_observed = cli
+        raise error
+
+    monkeypatch.setattr(shell_process, "communicate_or_stop", wait)
+    with pytest.raises(subprocess.TimeoutExpired if backend and cli else work_domain.WorkDomainUnsettled) as caught:
+        work_domain.run_in_work(["fixture"], timeout_sec=1)
+    if backend and cli:
+        assert caught.value is error and caught.value.tree_ended
+    else:
+        assert not getattr(caught.value, "tree_ended", False)
+        assert (caught.value.result.backend_settled, caught.value.result.cli_settled) == (backend, cli)
+        assert caught.value.result.stdout == b"partial"
+
+
+def _work_read_spool(monkeypatch, cat, *, read_error=None, close_error=None):
+    @contextlib.contextmanager
+    def linked(spelling):
+        raise OSError(errno.ELOOP, "a link", spelling)
+        yield  # pragma: no cover
+
+    class Spool(io.BytesIO):
+        closes = 0
+
+        def read(self, size=-1):
+            if read_error is not None and self.tell():
+                raise read_error
+            return super().read(size)
+
+        def close(self):
+            self.closes += 1
+            super().close()
+            if close_error is not None:
+                raise close_error
+
+        def __exit__(self, *exc):
+            self.close()  # the old `with` must reproduce the close failure, not a missing protocol method
+
+    for name, value in (("work_spelling", str), ("container_path", str), ("_confined_parent", linked),
+                        ("run_in_work", cat)):
+        monkeypatch.setattr(work_domain, name, value)
+    spool = Spool()
+    monkeypatch.setattr(work_domain.tempfile, "TemporaryFile", lambda: spool)
+    return spool
+
+
+@pytest.mark.parametrize("ended", ["settled", "backend", "cli"])
+@pytest.mark.parametrize("stop", ["complete", "sink_full", "read_failed", "spool_read", "spool_close", "read_and_close"])
+def test_a_work_domain_read_names_its_unconfirmed_end_whatever_stopped_its_pour(monkeypatch, ended, stop):
+    """A settled end keeps the first error; an unconfirmed end keeps both the result and the first error."""
+    import hashlib
+
+    payload = b"x" * ((1 << 20) + 4)  # one MiB poured, then four bytes
+    result = subprocess.CompletedProcess(["cat", "--", "/work/x"], 1 if stop == "read_failed" else 0, None, b"")
+    result.backend_settled, result.cli_settled = ended != "backend", ended != "cli"
+    sink_error = OSError(errno.ENOSPC, "the copy has no room left") if stop == "sink_full" else None
+    read_error = OSError(errno.EIO, "the service spool cannot be read") if stop in ("spool_read", "read_and_close") else None
+    close_error = OSError(errno.ENOSPC, "service spool close failed") if stop in ("spool_close", "read_and_close") else None
+
+    def cat(argv, *, stdout, **_kwargs):
+        assert argv == result.args
+        stdout.write(payload)
+        return result
+
+    class Sink(io.BytesIO):
+        def write(self, chunk):
+            if sink_error is not None and self.tell():
+                raise sink_error
+            return super().write(chunk)
+
+    spool = _work_read_spool(monkeypatch, cat, read_error=read_error, close_error=close_error)
+    sink = Sink()
+    if stop == "complete" and ended == "settled":
+        assert work_domain.measure("/work/x", sink) == {"size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+    else:
+        with pytest.raises(OSError if ended == "settled" else work_domain.WorkDomainUnsettled) as caught:
+            work_domain.measure("/work/x", sink)
+        failure = caught.value
+        if ended != "settled":
+            assert failure.result is result
+            if stop != "complete":
+                stopped = failure.__context__
+                assert f"stopped by {type(stopped).__name__}: {stopped}" in str(failure)
+                failure = stopped
+        if stop == "read_failed":
+            assert type(failure) is OSError and failure.__cause__.errno == errno.ELOOP
+        elif stop != "complete":
+            assert failure is (sink_error or read_error or close_error)
+    expected = (b"" if stop == "read_failed" else payload[:1 << 20] if sink_error or read_error else payload)
+    assert sink.getvalue() == expected and spool.closed and spool.closes == 1
+
+
+@pytest.mark.parametrize("close_error", [False, True], ids=["clean-close", "failed-close"])
+@pytest.mark.parametrize("stopped", ["unsettled", "refused", "stop", "halt"])
+def test_a_work_domain_read_keeps_its_own_stop_when_its_spool_will_not_close(monkeypatch, stopped, close_error):
+    """If the runner never returned, its original exception reaches the caller even if closing also fails."""
+    from ouroboros.tools.shell_process import CommandStopped
+
+    raised = {
+        "unsettled": work_domain.WorkDomainUnsettled("unconfirmed start", subprocess.CompletedProcess([], None)),
+        "refused": work_domain.WorkDomainRefused("no managed execution domain"),
+        "stop": CommandStopped(["cat"], "", "", exit_observed=False),
+        "halt": KeyboardInterrupt("interrupted"),
+    }[stopped]
+
+    def cat(_argv, **_kwargs):
+        raise raised
+
+    spool = _work_read_spool(monkeypatch, cat, close_error=OSError(errno.EIO, "close failed") if close_error else None)
+    sink = io.BytesIO()
+    with pytest.raises(type(raised)) as caught:
+        work_domain.measure("/work/x", sink)
+    assert caught.value is raised and sink.getvalue() == b""
+    assert spool.closed and spool.closes == 1

@@ -30,8 +30,17 @@ from ouroboros.physical_attempt_context import attempt_fact
 NO_NEW_ANSWER = object()
 
 
+def short_error_text(value: Any, limit: int = 220) -> str:
+    """Redact and bound the public summary of a failed or empty Main call."""
+    text = " ".join(sanitize_tool_result_for_log(str(value or "")).split()).strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
+
+
 def emit_main_call_state(event_queue: Optional[queue.Queue], identity: Tuple[Any, ...],
                         phase: str, activity: Any = None, capture: Any = None, *,
+                        dispatch_evidence: Any = None,
                         processing_last: Any = NO_NEW_ANSWER) -> None:
     """Exact-call lifecycle and display observations; only terminal facts close the idle lease. Once this round's
     attempt is dispatched, its frames carry its context (``physical_attempt_context.attempt_fact`` of ``capture``),
@@ -51,6 +60,7 @@ def emit_main_call_state(event_queue: Optional[queue.Queue], identity: Tuple[Any
             "llm_call_id": str(llm_call_id or ""), "execution_id": str(execution_id or ""),
             "round_id": str(round_id or ""), "call_attempt": int(call_attempt), "phase": phase,
             **({"model_activity": activity} if phase == "observed" else {}),
+            **({"dispatch_evidence": dispatch_evidence} if phase == "observed" and dispatch_evidence else {}),
             **({"context_attempt": fact} if fact else {}),
             **({"processing_last": processing_last} if terminal and processing_last is not NO_NEW_ANSWER else {}),
         })

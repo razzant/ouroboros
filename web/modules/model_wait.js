@@ -4,12 +4,13 @@ import { APP_SETTINGS_ORIGIN, fetchJson, fetchTaskDetailStrict, jsonPost } from 
 import { claudexorStatus } from './claudexor_status_store.js';
 import { startLogin } from './harness_accounts.js';
 import { createModelRolesEditor, MODEL_ACCOUNTS_KEY, modelRolesHost, parseModelSource } from './model_roles.js';
-import { API_PROVIDER_CREDENTIAL_KEYS, apiProviderLabel, MODEL_PROCESSING_PREFERENCES_KEY } from './route_editor_primitives.js';
+import { API_PROVIDER_CREDENTIAL_KEYS, apiProviderLabel, MODEL_PROCESSING_PREFERENCES_KEY, routeModelFields } from './route_editor_primitives.js';
 import { adoptConnectionLabels, connectionLabel, routeConnectionId } from './connection_labels.js';
 import { desiredLiveCardPhase, setLiveCardPhase } from './task_phase_chip.js';
 import { taskDoneIsTerminal } from './log_events.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
 import { keyPath } from './settings_connections.js';
+import { enginePath } from './settings_engine_connections.js';
 import { KIMI_CODE } from './kimi_code_preset.js';
 import { tr } from './i18n.js';
 
@@ -177,6 +178,9 @@ export function sendDecision(body, { send = sendModelWaitDecision, confirm, reme
 
 const requestIdentity = () => globalThis.crypto?.randomUUID?.()
     || `model-wait-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+
+// A named engine's account belongs to that computer, even when the same name is saved here.
+const signInEngine = row => routeModelFields({ target_id: row.model }).engine;
 
 /** The wait card changes only the model. Moving Main's Ultrafast needs a confirmed destination. */
 export const MAIN_KEEPS_TIER = "Main keeps its tier. To move Ultrafast to another model or account, confirm it in Settings › Models. Uncheck this option to switch only this task.";
@@ -430,6 +434,7 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
         // the field keeps its original cause; an empty string promises no remedy. Automatic
         // continuation follows the wait the host polls, independent of confirmed access.
         const reason = row.access_reason ?? row.reason;
+        const remoteSignIn = reason === 'auth' && observesAccess && signInEngine(row);
         const mixed = reason === 'auth_quota';
         const pool = reason === 'unavailable';
         const keyOff = reason === 'connection_unavailable';
@@ -466,7 +471,8 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
             ? (managed ? 'Retry after access is restored, or stop.' : 'Check the key or billing in Accounts, then try again, change model, or stop.') : windowSpent
             ? `${known ? `The limit resets ${reset.toLocaleString()}.` : 'Reset time not reported; check it in Kimi Code Console.'} Try again after the reset, ${managed ? '' : 'choose another model, '}or stop.`
             : !observesAccess
-            ? `Automatic access checks are unavailable. Retry after access is restored, ${managed ? '' : 'choose another model, '}or stop.` : (mixed
+            ? `Automatic access checks are unavailable. Retry after access is restored, ${managed ? '' : 'choose another model, '}or stop.`
+            : remoteSignIn ? 'Sign in on the remote computer, then retry here.' : (mixed
             ? 'Some accounts need sign-in; others are waiting for quota. ' : '') + (pool
             ? `No account can serve this model now. ${known ? `The engine reported a reset at ${reset.toLocaleString()}; availability is unconfirmed.` : 'The reset time is not known.'}`
             : quotaClock ? (known ? `Quota resets ${reset.toLocaleString()}.` : 'Quota reset time is not known.') : ''))
@@ -484,6 +490,7 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
             ? requested.auto_continue : row.auto_continue !== false;
         const auth = node.querySelector('[data-wait-login]');
         auth.hidden = reason !== 'auth' || !observesAccess;
+        if (!auth.hidden) auth.textContent = remoteSignIn ? 'Remote sign-in' : 'Sign in again';
         node.querySelector('[data-wait-settings]').textContent = mixedWait || keyOff || apiRefusal ? 'Accounts' : 'Settings';
         paintDecisionNotice(taskId, view, decision);
         node.querySelector('[data-wait-repeat]').hidden = !decision.repeat;
@@ -767,15 +774,17 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
         node.querySelector('[data-wait-persist]').addEventListener('change', () => { onDomWrite(() => paint(taskId)); });
         node.querySelector('[data-wait-repeat]').addEventListener('click', () => { void submit(taskId, view, '', {}, true); });
         node.querySelector('[data-wait-settings]').addEventListener('click', () => {
-            void openSettings(connectionSettingsPath(view.row.connection) || 'accounts');
+            const current = view.row;
+            const engine = current.reason === 'auth_quota' && signInEngine(current);
+            void openSettings(connectionSettingsPath(current.connection) || (engine ? enginePath(engine) : 'accounts'));
         });
         node.querySelector('[data-wait-login]').addEventListener('click', async () => {
-            // The sign-in card lives on the provider's own page, so that page is the one opened.
-            const harness = view.row.credential_harness && view.row.credential_profile_id ? view.row.credential_harness : '';
-            if (await openSettings(harness ? `accounts/${encodeURIComponent(harness)}` : 'accounts') === false) return;
-            if (harness) {
-                await login(view.row.credential_harness, view.row.credential_profile_id);
-            }
+            // Keep the pressed account through navigation. The remote page shows that computer's accounts.
+            const engine = signInEngine(view.row);
+            if (engine) return openSettings(enginePath(engine));
+            const { credential_harness: harness, credential_profile_id: profile } = view.row;
+            if (!harness || !profile) return openSettings('accounts');
+            if (await openSettings(`accounts/${encodeURIComponent(harness)}`) !== false) await login(harness, profile);
         });
         node.querySelector('[data-wait-change]').addEventListener('click', () => { onDomWrite(() => {
             void openPicker(taskId, view); return true;

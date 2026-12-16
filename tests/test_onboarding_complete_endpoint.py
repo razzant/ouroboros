@@ -711,8 +711,8 @@ def test_a_read_failing_after_the_guard_never_shows_the_saved_reviewers_as_defau
     _install_apart(onboarding)
     good, real_tokens = onboarding.settings_path.read_bytes(), owner_settings.setting_tokens
 
-    def tokens_then_unreadable(document, keys, *, raw=None):
-        answer = real_tokens(document, keys, raw=raw)
+    def tokens_then_unreadable(document, keys, *, raw=None, effective=None):
+        answer = real_tokens(document, keys, raw=raw, effective=effective)
         onboarding.settings_path.write_bytes(good[:-1])
         return answer
 
@@ -922,7 +922,24 @@ def test_an_assignment_rotated_after_the_early_check_is_refused_only_by_the_late
         assert [row["subagent_id"] for row in json.loads(saved[SUBAGENTS_SETTING])["items"]] == ["kept", "home"]
 
 
-def test_fresh_install_applies_the_preset_in_one_write(onboarding):
+@pytest.mark.parametrize("launch_only", [False, True])
+def test_fresh_install_applies_the_preset_in_one_write(onboarding, monkeypatch, launch_only):
+    from ouroboros import config
+    from ouroboros.gateway import owner_settings
+
+    launch_key = "OUROBOROS_MODEL_MAX_CONCURRENCY"
+    monkeypatch.delenv(launch_key, raising=False)
+    if launch_only:
+        monkeypatch.setenv(launch_key, "7")
+    documents = []
+    atomic_write = owner_settings.write_text_atomic
+
+    def observe_write(path, text):
+        atomic_write(path, text)
+        if Path(path) == onboarding.settings_path:
+            documents.append(json.loads(text))
+
+    monkeypatch.setattr(owner_settings, "write_text_atomic", observe_write)
     response = onboarding.client.post(
         "/api/onboarding/complete",
         json={**WIZARD_PAYLOAD, "subscriptionsConnected": True},
@@ -937,8 +954,14 @@ def test_fresh_install_applies_the_preset_in_one_write(onboarding):
     assert onboarding.calls["snapshot"] == 1  # exactly ONE daemon read
 
     saved = onboarding.saved()
+    assert documents == [saved]
     assert saved[PRESET_MARKER_KEY] == "4"
-    assert saved["OUROBOROS_SUBAGENT_HARNESS"] == ""
+    assert "OUROBOROS_SUBAGENT_HARNESS" not in saved
+    effective = config.load_settings()
+    assert effective["OUROBOROS_SUBAGENT_HARNESS"] == ""
+    assert launch_key not in saved
+    if launch_only:
+        assert str(effective[launch_key]) == "7"
     available = json.loads(saved[SUBAGENTS_SETTING])
     # One list: the actors are Auto rows (the owner's effort range decides), the connected
     # OpenRouter's helpers among them, so the review seats keep their pinned levels on minted
@@ -959,8 +982,9 @@ def test_fresh_install_applies_the_preset_in_one_write(onboarding):
     assert saved["OUROBOROS_RUNTIME_MODE"] == "advanced"
     assert saved["OPENROUTER_API_KEY"] == WIZARD_PAYLOAD["OPENROUTER_API_KEY"]
     assert saved["OUROBOROS_SAFETY_MODE"] == "light"  # fresh-install default
-    # D-2: the API model slots are untouched by the preset.
+    # D-2: the preset leaves the API Main and the wizard's blank Light alone.
     assert saved["OUROBOROS_MODEL"] == "openai/gpt-5.6-luna"
+    assert saved["OUROBOROS_MODEL_LIGHT"] == effective["OUROBOROS_MODEL_LIGHT"] == ""
     assert onboarding.calls["supervisor"] == 1
 
 
@@ -2416,9 +2440,12 @@ def test_an_environment_only_key_previews_and_completes_as_the_runtime_reads_it(
     where the runtime does, so the reviewers the preview shows are the ones the install then runs."""
     import ouroboros.config as config
     from ouroboros.llm_routing import resolve_target
+    from ouroboros.secret_masking import CONFIGURED_SECRET_PLACEHOLDER
 
     draft = _bootstrap_draft(onboarding, monkeypatch, **environ)
     assert draft["OUROBOROS_MODEL"].startswith(f"{key}::")
+    if key == "openai":
+        assert draft["OPENAI_API_KEY"] == CONFIGURED_SECRET_PLACEHOLDER
     preview = onboarding.client.post("/api/onboarding/subagents/preview", json=draft)
     assert preview.status_code == 200, preview.text
     reviewers = [row["route"]["target_id"] for row in preview.json()["available_subagents"]["items"]
@@ -2433,6 +2460,102 @@ def test_an_environment_only_key_previews_and_completes_as_the_runtime_reads_it(
     marked = [row["route"]["target_id"] for row in json.loads(loaded[SUBAGENTS_SETTING])["items"]
               if row.get("review_eligible")]
     assert marked == reviewers and all(resolve_target(target, loaded).get("api_key") for target in marked)
+    if key == "openai":
+        # Start saves the resolved flat credential, not its placeholder. A masked named launch row above does not pin its key.
+        assert onboarding.saved()["OPENAI_API_KEY"] == environ["OPENAI_API_KEY"]
+        monkeypatch.setenv("OPENAI_API_KEY", "env-built-in-key-0002")
+        assert config.load_settings()["OPENAI_API_KEY"] == environ["OPENAI_API_KEY"]
+    else:
+        assert not onboarding.saved().get("OUROBOROS_CONNECTIONS")
+        rotated = {**_WORK_ROW, "api_key": "row-work-key-0002"}
+        monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps([rotated]))
+        assert config.load_settings()["OUROBOROS_CONNECTIONS"] == [rotated]
+
+
+@pytest.mark.parametrize("choice", ["omit", "echo", "add_and_label"])
+def test_start_stores_its_form_but_not_operator_rows_and_unshown_values(onboarding, monkeypatch, choice):
+    from ouroboros import config
+    from ouroboros.gateway.onboarding import _setup_read
+    from ouroboros.gateway.secret_rows import mask_connections
+    from ouroboros.settings_defaults import EXPLICIT_BLANKS_KEY
+    from ouroboros.settings_launch_inputs import list_layer_key
+
+    api, mcp = "OUROBOROS_CONNECTIONS", "MCP_SERVERS"
+    launch_api = {"kind": "openai-compatible", "name": "launch", "base_url": "https://launch.example.invalid/v1",
+                  "api_key": "fixture-launch-api-A"}
+    launch_mcp = {"id": "launch", "url": "https://launch.example.invalid/mcp", "auth_token": "fixture-launch-mcp-A"}
+    local_mcp = {"id": "local", "url": "https://local.example.invalid/mcp", "enabled": True}
+    local_api = {"kind": "openai-compatible", "name": "local", "base_url": "https://local.example.invalid/v1",
+                 "api_key": "fixture-local-api"}
+    layer = {"choices": {"removed": None}, "order": ["local", "launch"]}
+    objective, daily = "OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE", "OUROBOROS_CONSCIOUSNESS_DAILY_USD"
+    onboarding.settings_path.write_text(json.dumps({mcp: [local_mcp], list_layer_key(mcp): layer,
+                                                     objective: "", EXPLICIT_BLANKS_KEY: [objective]}), encoding="utf-8")
+    monkeypatch.setenv(api, json.dumps([launch_api]))
+    monkeypatch.setenv(mcp, json.dumps([launch_mcp]))
+    monkeypatch.setenv(daily, "19")
+    monkeypatch.setenv(objective, "fixture launch objective")
+    body = {**WIZARD_PAYLOAD, "skipSubscriptionPresets": True, "OUROBOROS_MODEL_LIGHT": ""}
+    if choice != "omit":
+        body[api] = mask_connections(_setup_read()[0][api])
+    if choice == "add_and_label":
+        body[api][0]["label"] = "Owner's label"
+        body[api].insert(0, local_api)  # preserve the chosen order as well as who owns each credential
+    response = onboarding.client.post("/api/onboarding/complete", json=body)
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    assert saved["OPENROUTER_API_KEY"] == body["OPENROUTER_API_KEY"] and saved["TOTAL_BUDGET"] == body["TOTAL_BUDGET"]
+    assert saved["OUROBOROS_MODEL_LIGHT"] == "" and daily not in saved
+    assert saved[mcp] == [local_mcp] and saved[list_layer_key(mcp)] == layer
+    assert saved.get(api, []) == ([local_api] if choice == "add_and_label" else [])
+    # Start also writes its own empty local chat format and skills path. Keep the unrelated saved blank.
+    blanks = sorted([objective, "LOCAL_MODEL_CHAT_FORMAT", "OUROBOROS_SKILLS_REPO_PATH"])
+    assert saved[EXPLICIT_BLANKS_KEY] == blanks
+    assert all(saved[key] == "" for key in blanks) and config.load_settings()[objective] == ""
+    projected = onboarding.calls["env"][-1]
+    assert projected[api] == _setup_read()[0][api] and projected[mcp] == [local_mcp, launch_mcp]
+    monkeypatch.setenv(daily, "31")
+    rotated_api, rotated_mcp = ({**launch_api, "api_key": "fixture-launch-api-B"},
+                               {**launch_mcp, "auth_token": "fixture-launch-mcp-B"})
+    monkeypatch.setenv(api, json.dumps([rotated_api]))
+    monkeypatch.setenv(mcp, json.dumps([rotated_mcp, {**launch_mcp, "id": "removed"}]))
+    loaded = config.load_settings()
+    assert loaded[daily] == 31 and loaded[mcp] == [local_mcp, rotated_mcp]
+    assert loaded[api] == ([local_api, {**rotated_api, "label": "Owner's label"}]
+                           if choice == "add_and_label" else [rotated_api])
+
+
+@pytest.mark.parametrize("race", ["moved_endpoint", "changed_after_validation"])
+def test_start_refuses_a_stale_launch_row_and_runs_no_post_save_effects(onboarding, monkeypatch, race):
+    from ouroboros import config
+    from ouroboros.gateway import onboarding as gateway
+    from ouroboros.gateway.secret_rows import mask_connections
+
+    key = "OUROBOROS_CONNECTIONS"
+    row = {"kind": "openai-compatible", "name": "launch", "base_url": "https://first.example.invalid/v1",
+           "api_key": "fixture-first-credential"}
+    monkeypatch.setenv(key, json.dumps([row]))
+    onboarding.settings_path.write_text(json.dumps({"TOTAL_BUDGET": 30}), encoding="utf-8")
+    config.load_settings(migrate=True)
+    before = onboarding.settings_path.read_bytes()
+    body = {**WIZARD_PAYLOAD, key: mask_connections([row]), "skipSubscriptionPresets": True}
+    if race == "moved_endpoint":
+        monkeypatch.setenv(key, json.dumps([{**row, "base_url": "https://next.example.invalid/v1"}]))
+        expected = "launch_rows_changed"
+    else:
+        prepared = gateway._prepared_settings
+
+        def rotate_after_deciding(*args):
+            result = prepared(*args)
+            monkeypatch.setenv(key, json.dumps([{**row, "api_key": "fixture-next-credential"}]))
+            return result
+
+        monkeypatch.setattr(gateway, "_prepared_settings", rotate_after_deciding)
+        expected = "onboarding_state_changed"
+    response = onboarding.client.post("/api/onboarding/complete", json=body)
+    assert response.status_code == 409 and response.json()["code"] == expected and not response.json()["saved"]
+    assert onboarding.settings_path.read_bytes() == before
+    assert not onboarding.calls["env"] and not onboarding.calls["supervisor"] and not onboarding.calls["side_effects"]
 
 
 @pytest.mark.parametrize("case", ["disabled-row", "masked-row-of-another-key", "placeholder-without-a-key"])

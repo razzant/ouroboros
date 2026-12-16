@@ -34,7 +34,7 @@ DEFAULT_OFFICIAL_REPO_URL = "https://github.com/razzant/ouroboros.git"
 # server (no such name) connects or creates one from the token alone.
 CODE_COPY_WAITS_FOR_CHOICE = True
 
-_SECRET_KEYS = ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "MINIMAX_API_KEY", "DEEPSEEK_API_KEY", "ZAI_API_KEY", "CLOUDRU_FOUNDATION_MODELS_API_KEY", "GITHUB_TOKEN", "TELEGRAM_BOT_TOKEN")
+_SECRET_KEYS = ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "MINIMAX_API_KEY", "DEEPSEEK_API_KEY", "ZAI_API_KEY", "AIMLAPI_API_KEY", "CLOUDRU_FOUNDATION_MODELS_API_KEY", "GITHUB_TOKEN", "TELEGRAM_BOT_TOKEN")
 
 
 def _run_colab_git_network(args: list[str], *, cwd: pathlib.Path | None = None) -> str:
@@ -96,7 +96,7 @@ def collect_colab_secrets() -> Dict[str, str]:
     """
     # Providers the one-click Colab launch can auto-route models for via
     # apply_runtime_provider_defaults (OpenRouter is the default aggregator;
-    # OpenAI/Anthropic/MiniMax/DeepSeek/Z.ai/Cloud.ru have direct model defaults). OpenAI-compatible
+    # OpenAI/Anthropic/MiniMax/DeepSeek/Z.ai/AI/ML API/Cloud.ru have direct model defaults). OpenAI-compatible
     # endpoints have no universal model default and need explicit OUROBOROS_MODEL_*
     # config, so they are an advanced manual path, not part of the quick launch.
     provider_keys = (
@@ -106,6 +106,7 @@ def collect_colab_secrets() -> Dict[str, str]:
         "MINIMAX_API_KEY",
         "DEEPSEEK_API_KEY",
         "ZAI_API_KEY",
+        "AIMLAPI_API_KEY",
         "CLOUDRU_FOUNDATION_MODELS_API_KEY",
     )
     out: Dict[str, str] = {}
@@ -169,6 +170,8 @@ def build_colab_settings(
     (``config.prepare_settings_for_persist``), which another root and a rerun do not take; a saved one is merged back.
     """
     from ouroboros.deployment_policy import choice_refusal
+    from ouroboros.settings_defaults import EXPLICIT_BLANKS_KEY
+    from ouroboros.settings_launch_inputs import LAUNCH_LIST_KEYS, list_layer_key
 
     present = bool(existing) if drive_document_present is None else bool(drive_document_present)
     settings = defaults_for_settings_document(present)
@@ -190,12 +193,16 @@ def build_colab_settings(
     # review-cycle seed, retired purge, slot rename, secret repair, the historical
     # review-lane migration) runs BEFORE the defaults are merged — after the merge the
     # renamed key is already present as its default and the customization under the
-    # former key is lost, then written back to Drive as the owner's choice. Private
-    # sentinel keys stay out of the document; its format markers and local-only Fallback stay in.
+    # former key is lost, then written back to Drive as the owner's choice. Keep
+    # known choice and compatibility markers, never arbitrary private keys.
+    from ouroboros.model_slots import MODEL_ROLE_OPTION_KEYS
+    from ouroboros.settings_launch_inputs import has_role_map_layer, role_map_layer_key
+
+    markers = {GITHUB_LOCAL_REVISION, EFFORT_FORMAT_KEY, OWNER_CAP_FORMAT_KEY, MODEL_CAP_FORMAT_KEY,
+               SUBAGENT_CAP_FORMAT_KEY, LOCAL_GPU_FORMAT_KEY, LOCAL_FALLBACK_ONLY_KEY, EXPLICIT_BLANKS_KEY,
+               *(list_layer_key(key) for key in LAUNCH_LIST_KEYS), *(role_map_layer_key(key) for key in MODEL_ROLE_OPTION_KEYS)}
     loaded = {k: v for k, v in normalize_settings_raw(document).items()
-              if not str(k).startswith("_") or k in (GITHUB_LOCAL_REVISION, EFFORT_FORMAT_KEY, OWNER_CAP_FORMAT_KEY,
-                                                      MODEL_CAP_FORMAT_KEY, SUBAGENT_CAP_FORMAT_KEY,
-                                                      LOCAL_GPU_FORMAT_KEY, LOCAL_FALLBACK_ONLY_KEY)} if document else {}
+              if not str(k).startswith("_") or k in markers} if document else {}
     if OWNER_CAP_FORMAT_KEY not in document and optional_bound_value(OWNER_CAP_KEY, document.get(OWNER_CAP_KEY)) == 1:
         loaded[OWNER_CAP_KEY] = ""  # Colab's own first-launch 1, read once as blank (migration A)
     settings.update(normalize_effort_document(loaded))
@@ -232,6 +239,7 @@ def build_colab_settings(
     # launch's factory catalog (never-configured cell) is minted from the provider it holds credentials for and
     # pinned on Drive by this very write.
     from ouroboros.config import settings_of_document
+    from ouroboros.provider_models import CONNECTIONS_KEY
     from ouroboros.review_pool_migration import apply_at_read_seam
     from ouroboros.server_runtime import (
         MODEL_SLOT_KEYS, SAVED_MODEL_ROLE_KEYS, apply_runtime_provider_defaults, propose_unauthored_model_slots,
@@ -244,7 +252,12 @@ def build_colab_settings(
     with settings_read_environ(skill_environ()):
         read = settings_of_document(document, present=present, sources_out=stood_in)
     settings.update({key: value for key, value in stood_in.items() if key in routes})
+    layered_options = {key: loaded[key] for key in MODEL_ROLE_OPTION_KEYS if has_role_map_layer(loaded, key)}
+    settings.update({key: read[key] for key in layered_options})
     following = set(MODEL_SLOT_KEYS) - loaded.keys() - stood_in.keys()
+    # Propose slots and mint the catalog on the connections that can actually serve them. Only the stored
+    # rows and their layer belong to Drive; the effective list can contain launch credentials.
+    saved_rows, settings[CONNECTIONS_KEY] = settings[CONNECTIONS_KEY], read[CONNECTIONS_KEY]
     propose_unauthored_model_slots(settings, set(MODEL_SLOT_KEYS) - following)
     settings, _changed, _changed_keys = apply_runtime_provider_defaults(settings)
     # The catalog takes the tiers in force; rerunning the notebook does not choose a tier map.
@@ -252,6 +265,7 @@ def build_colab_settings(
     kept = settings.pop(PROCESSING_PREFERENCE_KEY, None)  # the catalog reads the effective map, not the retired key
     settings[tier_key] = read[tier_key]
     apply_at_read_seam(settings, merged=True)
+    settings[CONNECTIONS_KEY] = saved_rows
     if kept is not None:
         settings[PROCESSING_PREFERENCE_KEY] = kept
     if tier_key in loaded:
@@ -260,6 +274,7 @@ def build_colab_settings(
         settings.pop(tier_key)
     for key in following & {"OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS"}:
         settings.pop(key, None)
+    settings.update(layered_options)
     return settings
 
 

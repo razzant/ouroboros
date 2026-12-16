@@ -543,15 +543,9 @@ def _read_result(path: pathlib.Path) -> Optional[bytes]:
         raise _unreadable(exc, path) from exc
 
 
-def _stat_result(path: pathlib.Path) -> Optional[Tuple[int, int]]:
-    """``(size, mtime_ns)``, ``None`` when the file is gone; other errors typed as for a read."""
-    try:
-        info = path.stat()
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise _unreadable(exc, path) from exc
-    return info.st_size, info.st_mtime_ns
+def legacy_result_lstat(root: pathlib.Path, task_id: str) -> os.stat_result:
+    """Recheck a single input of a still-empty drive without creating the directory or following a link."""
+    return task_result_path(root, task_id, create=False).lstat()
 
 
 def _unreadable(exc: OSError, path: pathlib.Path, what: str = "task result") -> store.StoreError:
@@ -704,9 +698,13 @@ def _reconcile(root: pathlib.Path, txn: Txn) -> Tuple[Dict[str, Any], list]:
     changed: List[str] = []
     for path in sorted(task_results_dir(root, create=False).glob("*.json")):
         entry = baseline.get(path.stem)
-        stat = _stat_result(path)
-        if stat is None:
+        try:
+            info = path.stat()
+        except FileNotFoundError:
             continue
+        except OSError as exc:
+            raise _unreadable(exc, path) from exc
+        stat = info.st_size, info.st_mtime_ns
         if entry is not None and stat == (entry["size"], entry["mtime_ns"]):
             present[path.stem] = (path, None)  # untouched: not read
             continue

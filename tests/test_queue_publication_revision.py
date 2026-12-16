@@ -736,3 +736,50 @@ def test_embedded_and_shared_rows_restore_alike(tmp_path, monkeypatch):
         assert restored["metadata"]["owner_corpus"] == OWNER_TEXT
         assert restored["_budget_pause"]["checkpoint"] == task["_budget_pause"]["checkpoint"]
         assert json.loads(path.read_text())[FORMAT_KEY] == FORMAT_VERSION
+
+
+@pytest.mark.parametrize("matching_digest", [False, True])
+def test_normal_publication_preserves_a_literal_reference_beside_a_resumable_pause(tmp_path, monkeypatch, matching_digest):
+    import hashlib
+
+    from ouroboros.budget_pause import budget_pause_row
+    from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
+    from tests._budget_pause_exact_helpers import _install_queue, _parked
+
+    q, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_kw: 5.0)
+    monkeypatch.setattr(queue_snapshot, "_RESTORED", set())
+    monkeypatch.setattr(queue_snapshot, "_RESTORING", {})
+    monkeypatch.setattr(queue_snapshot, "_RESTORE_FAILED", {})
+    parked, _ = _parked(tmp_path, monkeypatch, task_id="saved-root",
+                        extra={"origin_message_text": OWNER_TEXT, "metadata": {"owner_corpus": OWNER_TEXT}})
+    original_pause = budget_pause_row(tmp_path, "saved-root")
+    assert original_pause["state"] == "paused" and parked["_budget_pause"]["exact_continuation"]
+    digest = hashlib.sha256(queue_publication.machine_json(OWNER_TEXT).encode()).hexdigest() if matching_digest else "0" * 64
+    literal = {"$shared": digest}
+    admitted = q.enqueue_task(_task("literal", root_task_id="literal", metadata={"value": literal}))
+    assert "_admission_blocked" not in admitted and admitted["admitted_dispatch"] == "none", admitted
+    write_task_result(tmp_path, "literal", STATUS_SCHEDULED)
+    assert q.persist_queue_snapshot(reason="normal") is True
+    written = _read(tmp_path, "queue_snapshot.json")
+    view = queue_observation.load_queue_document(tmp_path, fresh=True)
+    decoded = {row["id"]: row["task"] for row in view.get("pending", [])}
+    workers.PENDING.clear()
+    queue_snapshot._RESTORED.clear()
+    q.init(tmp_path)
+    restored = q.restore_pending_from_snapshot()
+    by_id = {task["id"]: task for task in workers.PENDING}
+    checkpoint = (by_id.get("saved-root", {}).get("_budget_pause") or {}).get("checkpoint")
+    restored_pause = budget_pause_row(tmp_path, "saved-root")
+    resumed = q.resume_budget_paused_task("saved-root")
+
+    assert set(decoded) == {"saved-root", "literal"}, (set(decoded), restored, resumed)
+    assert decoded["literal"]["metadata"]["value"] == literal, "the reader changed the literal metadata"
+    assert restored == 2 and set(by_id) == set(decoded), (restored, set(by_id), resumed)
+    assert by_id["literal"]["metadata"]["value"] == literal, "restore changed the literal metadata"
+    assert checkpoint == parked["_budget_pause"]["checkpoint"]
+    assert (restored_pause["state"], restored_pause["pause_id"]) == ("paused", original_pause["pause_id"])
+    assert resumed.get("ok") is True, resumed
+    granted = budget_pause_row(tmp_path, "saved-root")
+    assert granted["state"] == "resume_granted" and granted["grant"]["grant_id"], granted
+    assert written[FORMAT_KEY] == 1 and queue_observation.SHARED_KEY not in written

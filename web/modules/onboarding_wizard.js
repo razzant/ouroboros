@@ -120,7 +120,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     state.tierChoices = [];
     if (state.retainedTier) state.modelProcessingPreferences = modelRoleMap(state.retainedTier.launch);
     const tierBase = tierMapKey(state.modelProcessingPreferences);
-    const keptTier = () => state.retainedTier && { tier: state.retainedTier.tier, chosen: state.tierChoices };
+    const keptTier = () => state.retainedTier && { ...state.retainedTier,
+        chosen: [...(state.retainedTier.chosen || []), ...state.tierChoices] };
     const sentTiers = (draft) => setupTiers(draft, MODEL_SLOTS, localSlot, { token: state.role_tiers_if_unchanged,
         base: tierBase, retained: state.retainedTier, chosen: state.tierChoices });
     let localStatusPollStarted = false;
@@ -316,11 +317,11 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         if (modelCatalog.read_state) agentsStep?.adoptCatalog(modelCatalog);
     }
 
-    // A role's own read that answered stays when the draft's list comes back (only what it backs, and what came short, is
-    // read again); accounts that changed are read anew.
-    function refreshShownCatalogs(options = {}) {
-        agentsStep?.refreshCatalogs(options);
-        return modelRoles.refreshCatalogs({ descriptors: false, subscriptionsOnly: Boolean(options.accounts), force: options.accounts ? true : 'unanswered' });
+    // A role's or an agent row's own read that answered stays when the draft's list comes back (only what it backs, and what
+    // came short, is read again); accounts that changed are read anew. One policy for both editors (#4594).
+    function refreshShownCatalogs(options = {}, force = options.accounts ? true : 'unanswered') {
+        agentsStep?.refreshCatalogs({ ...options, force });
+        return modelRoles.refreshCatalogs({ descriptors: false, subscriptionsOnly: Boolean(options.accounts), force });
     }
 
     function trim(value) {
@@ -331,15 +332,18 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         return trim(state.localSource).length > 0;
     }
 
-    // "group" comes from the shared setup contract: "more" fields live inside
-    // the collapsed "More options" disclosure; everything else stays in the
-    // always-visible access grid. Inputs are mounted in the DOM either way.
-    function primaryProviderFields() {
-        return PROVIDER_FIELDS.filter((field) => field.group !== 'more' && !keyChoices.owns(field));
+    // "group" comes from the shared setup contract: "more" fields live in the collapsed "More options" disclosure,
+    // the rest in the always-visible access grid, the compatible servers' fields in their own card; all stay mounted.
+    function providerFields(more) {
+        return PROVIDER_FIELDS.filter((field) => (field.group === 'more') === more && !field.settingKey.startsWith('OPENAI_COMPATIBLE_') && !keyChoices.owns(field));
     }
 
-    function moreProviderFields() {
-        return PROVIDER_FIELDS.filter((field) => field.group === 'more' && !field.settingKey.startsWith('OPENAI_COMPATIBLE_') && !keyChoices.owns(field));
+    // Any typed value holds the section open; "Configured" needs a credential that makes an enabled connection ready,
+    // which a region or plan next to no key does not.
+    function moreProvidersConfigured() {
+        const draft = draftSettings();
+        const ready = (settings) => configuredApiProviders(settings, PROVIDER_PROFILES).map(({ id }) => id).join();
+        return ready(draft) !== ready({ ...draft, ...Object.fromEntries(providerFields(true).map((field) => [field.settingKey, ''])) });
     }
 
     function activeProviderProfile() {
@@ -387,6 +391,9 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         if (retry) Object.assign(retry, { hidden: access.retryHidden, disabled: false });
         const optional = root.querySelector('[data-collapse="api-access"] > summary .selection-badge');
         if (optional) Object.assign(optional, { textContent: access.badge, hidden: !access.badge });
+        for (const [id, set] of [['wizard-more-providers-badge', moreProvidersConfigured()], ['wizard-local-model-badge', hasLocalModel()]]) {
+            Object.assign(document.getElementById(id) || {}, { textContent: set ? 'Configured' : 'Optional' });
+        }
         const accessRow = document.getElementById('onboarding-access-row');
         if (accessRow) accessRow.hidden = Boolean(note?.hidden && retry?.hidden);
         const recover = document.getElementById('skip-presets-btn');
@@ -756,20 +763,20 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         function renderProvidersStep() {
         const localPreset = trim(state.localPreset);
         const localSourceOpen = state.localSourceOpen || hasLocalModel();
-        const moreFields = moreProviderFields();
-        const moreConfigured = moreFields.some((field) => trim(state[field.stateKey]));
+        const moreFields = providerFields(true);
+        const moreProvidersOpen = state.moreProvidersOpen || moreFields.some((field) => trim(state[field.stateKey]));
         return `
                 <div class="field-grid">
-                    ${primaryProviderFields().map(providerKeyField).join('')}
+                    ${providerFields(false).map(providerKeyField).join('')}
                 </div>
             <div data-settings-panel="providers">
                 ${providerSettingsCard({ ...compatibleCard, title: 'Custom OpenAI-compatible servers', presets: [KIMI_CODE],
                     open: Boolean(state.compatibleBaseUrl || state.legacyCompatibleBaseUrl || state.connections?.length) })}
             </div>
-            <details class="wizard-collapse" data-collapse="more-providers" ${state.moreProvidersOpen || moreConfigured ? 'open' : ''}>
+            <details class="wizard-collapse" data-collapse="more-providers" ${moreProvidersOpen ? 'open' : ''}>
                 <summary>
                     <span>More options</span>
-                    <span class="selection-badge">${moreConfigured ? 'Configured' : 'Optional'}</span>
+                    <span id="wizard-more-providers-badge" class="selection-badge">${moreProvidersConfigured() ? 'Configured' : 'Optional'}</span>
                 </summary>
                 <div class="wizard-collapse-body">
                     <div class="field-grid">
@@ -780,7 +787,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             <details class="wizard-collapse" data-collapse="local-model" ${localSourceOpen ? 'open' : ''}>
                 <summary>
                     <span>Local model settings</span>
-                    <span class="selection-badge">${hasLocalModel() ? 'Configured' : 'Optional'}</span>
+                    <span id="wizard-local-model-badge" class="selection-badge">${hasLocalModel() ? 'Configured' : 'Optional'}</span>
                 </summary>
                 <div class="wizard-collapse-body">
                     <div class="field-grid">
@@ -887,7 +894,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const lines = accountRows(snapshot).filter((row) => row.enabled !== false).map((row) => {
             const facts = accountRowFacts(row, snapshot, { accountsRead: accountRead, quotaRead });
             return `<div class="subscription-quota-row"><strong>${escapeHtml(facts.name)}</strong>
-                <span>${escapeHtml(facts.quota.label)}</span></div>`;
+                <span>${escapeHtml([row.location_refusal ? facts.badge.label : '', facts.quota.label].filter(Boolean).join(' · '))}</span></div>`;
         }).join('');
         return `<div class="panel-card"><h3>Subscription quota</h3>${lines}
             <p class="field-note">Compatible accounts rotate automatically. If the pool is exhausted, ${trim(state.fallbackModel) ? 'the Fallback models go first, then ' : ''}Ouroboros waits for the reset.</p>

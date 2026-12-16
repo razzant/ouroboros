@@ -458,11 +458,12 @@ def start_agent(port: int = AGENT_SERVER_PORT) -> Optional[subprocess.Popen]:
     global _agent_proc, _agent_job, _agent_start, _start_output
     # Stdlib-only; import before spawning so broken server imports cannot leave its pipe undrained.
     from ouroboros.process_logging import copy_capped_output
-    from ouroboros.settings_integrity import skill_settings
+    from ouroboros.settings_integrity import skill_settings, successor_settings_environ
 
     settings, protection = launch_settings(DATA_DIR, SETTINGS_PATH, lambda: skill_settings(_load_settings),
                                            _apply_settings_to_env, attest_password=not _reset_legacy_input)
-    env = embedded_python_env(DATA_DIR, host_environment() if IS_LINUX else os.environ.copy())
+    inherited = successor_settings_environ()
+    env = embedded_python_env(DATA_DIR, host_environment(inherited) if IS_LINUX else inherited)
     env["PYTHONPATH"] = str(REPO_DIR)
     host_source = apply_launcher_bind(env, settings, protection)
     env["OUROBOROS_SERVER_PORT"] = str(port)
@@ -501,6 +502,8 @@ def start_agent(port: int = AGENT_SERVER_PORT) -> Optional[subprocess.Popen]:
     with _agent_lock:  # begin; a stop that finds this start inside Popen waits for it within its own grace
         if _shutdown_event.is_set():
             return None
+        # Consume at this spawn, even on failure. This shell may outlive a checkout with no receipt module.
+        os.environ.pop("OUROBOROS_PLANNED_RESTART_TRANSACTION_ID", None)
         _agent_start, proc = _SPAWNING, None
     try:  # hidden-window flags: the server starts without a console window (CREATE_NO_WINDOW on Windows)
         proc = _hidden_popen([EMBEDDED_PYTHON, str(server_py)], **popen_kwargs)
@@ -647,8 +650,7 @@ def _read_port_file(default: Optional[int] = AGENT_SERVER_PORT) -> Optional[int]
 
 def _requested_server_port() -> int:
     """``OUROBOROS_SERVER_PORT`` as requested, else the historical default; the server keeps its fallback."""
-    raw = str(os.environ.get("OUROBOROS_SERVER_PORT") or "").strip()
-    return int(raw) if raw else AGENT_SERVER_PORT
+    return int(os.environ.get("OUROBOROS_SERVER_PORT", "").strip() or AGENT_SERVER_PORT)
 
 
 def _reap_same_install_strays(reason: str) -> list[int]:
@@ -806,11 +808,13 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
             renderer.endpoint_changed()
         if not proved and exit_code not in (RESTART_EXIT_CODE, PANIC_EXIT_CODE) and not _agent_restart_requested.is_set():
             _agent_exit_before_ready.set()  # a child that died before serving: the UI wait fails now, not at a deadline
-        if exit_code == RESTART_EXIT_CODE:
+        if exit_code == RESTART_EXIT_CODE and not stopping():
             try:
-                from ouroboros.delegate_recovery import acknowledge_observed_restart_exit
+                from ouroboros.delegate_recovery import acknowledge_observed_restart_exit as acknowledge
 
-                if not acknowledge_observed_restart_exit(DATA_DIR, supervisor_pid=proc.pid, exit_code=exit_code):
+                if choose_ack := getattr(sys.modules["ouroboros.delegate_recovery"], "launcher_acknowledger", None):
+                    acknowledge = choose_ack(REPO_DIR)
+                if not acknowledge(DATA_DIR, supervisor_pid=proc.pid, exit_code=exit_code):
                     log.info("No prepared delegated-restart transaction required acknowledgement.")
             except Exception:
                 log.warning("Could not acknowledge delegated restart transaction", exc_info=True)

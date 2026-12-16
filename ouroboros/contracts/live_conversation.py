@@ -274,6 +274,16 @@ class LiveHost(Protocol):
         so the feature continues fresh.
         """
 
+    def opening_attempt(self) -> Callable[..., Awaitable[Any]] | None:
+        """Return an optional wrapper: ``await attempt(open_, *args)``.
+
+        Use one for the same opening across ``prepare_session`` and ``session``,
+        including a native resume or refit. The host clears its accounting window
+        at transport handoff. Discard it on adoption or settling back to the
+        serving connection. Older hosts need no wrapper.
+        """
+        return None
+
     async def mailbox(self) -> list[dict]:
         """Rows that reached this room since the last read, already in history."""
 

@@ -46,12 +46,16 @@ class _InlineThread:
 
 def _system(tmp_path, monkeypatch):
     from ouroboros.gateway import control
-    from supervisor import git_ops, worker_pool_lifecycle, worker_process
+    from supervisor import git_ops, queue_publication, queue_snapshot, worker_pool_lifecycle, worker_process
     from ouroboros.utils import append_jsonl
     from tests._workspace_git import git_repository
 
     admission = worker_pool_lifecycle.admissible_starts  # this system grows its project slot on demand
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    # These aborts run on a serving supervisor (the fixture drives its ticks).
+    monkeypatch.setattr(queue_snapshot, "_RESTORED", {str(queue.QUEUE_SNAPSHOT_PATH.absolute())})
+    monkeypatch.setattr(queue_publication, "tick_publisher_alive", lambda: True)
+    monkeypatch.setattr(workers, "BOOT_POOL_STARTED", True)  # its boot spawned the pool an aborted update stops (#5136)
     monkeypatch.setattr(worker_pool_lifecycle, "admissible_starts", admission)
     _pool_events(workers, monkeypatch)
     repo = git_repository(tmp_path / "repo")
@@ -379,13 +383,13 @@ def test_active_assisted_transaction_refuses_gateway_abort_recovery(tmp_path, mo
 
 
 def test_the_same_update_can_still_return_saved_work_on_real_restart_restore(tmp_path, monkeypatch):
-    from ouroboros import delegate_recovery
+    from ouroboros.delegate_restart_records import active_path
     from tests.test_restart_saved_work import _ack
 
     system = _system(tmp_path, monkeypatch)
     system.saved()
     assert system.control._quiesce_repo_writers("auto_merge") == []
-    active = json.loads(delegate_recovery._active_restart_transaction_path(tmp_path).read_text())
+    active = json.loads(active_path(tmp_path).read_text())
     _ack(tmp_path, active["transaction_id"])
     system.workers.RUNNING.clear()
     assert system.queue.restore_pending_from_snapshot() == 1

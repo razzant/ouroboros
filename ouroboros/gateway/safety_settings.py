@@ -12,7 +12,7 @@ from ouroboros.gateway.owner_settings import (
     settings_document_mutation, unsaved_error, BindingRefused, CommitBoundary, settings_receipt, post_commit_failure_response, settings_roster_error,
 )
 
-from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY
+from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ROLE_SETTINGS
 from ouroboros.remote_placement import COMPUTERS_KEY, normalize_subagent_computers
 
 # Models inherits Light then Main. The same owner transaction can edit that
@@ -23,6 +23,8 @@ SAFETY_MODEL_KEYS = frozenset({
     "OUROBOROS_MODEL_CONTEXT_WINDOWS", "OUROBOROS_MODEL_PROCESSING_PREFERENCES",
     "OUROBOROS_SUBAGENTS",
 })
+_ROLE_MAPS = {MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY}
+_ROLE_COMPANIONS = ({MODEL_ROLE_SETTINGS["vision"]}, {MODEL_ROLE_SETTINGS["consciousness"], "USE_LOCAL_CONSCIOUSNESS"})
 
 
 def audit_safety_change(request: Request, before: dict, after: dict) -> None:
@@ -86,12 +88,33 @@ async def api_owner_safety_model(request: Request) -> JSONResponse:
 
 def _api_owner_safety_model_sync(request: Request, body: Any) -> JSONResponse:
     settings = body.get("settings") if isinstance(body, dict) else None
-    if not isinstance(settings, dict) or not settings or set(settings) - (SAFETY_MODEL_KEYS | {COMPUTERS_KEY}):
+    if not isinstance(settings, dict) or not settings:
         return unsaved_error("'settings' must contain Safety Supervisor model or catalog settings only", 400)
+    keys = settings.keys()
+    role = ""
+    if "role_options" in body:
+        from ouroboros.gateway.owner_authorship import role_map_request
+
+        try:
+            role = role_map_request(body["role_options"], settings, body.get("if_unchanged"), fallback=False)
+        except ValueError as exc:
+            if isinstance(exc, BindingRefused):
+                raise
+            return unsaved_error(str(exc), 400)
+    if keys - (SAFETY_MODEL_KEYS | {COMPUTERS_KEY}):
+        # Vision and Consciousness keep the normal Settings door for their route alone. A route and its maps
+        # cannot be written separately: admit just this editor's fields to the existing owner transaction.
+        if not keys & _ROLE_MAPS or not any(keys <= route | _ROLE_MAPS for route in _ROLE_COMPANIONS):
+            return unsaved_error("'settings' must contain Safety Supervisor model or catalog settings only", 400)
+        conditions = body.get("if_unchanged")
+        if not isinstance(conditions, dict) or any(not conditions.get(key) for key in keys):
+            return unsaved_error("Reload Settings before saving the role and its options.", 409, code="settings_changed_elsewhere")
     project_tier = body.get("project_retained_main_tier", False)
     if type(project_tier) is not bool:
         return unsaved_error("'project_retained_main_tier' must be a boolean", 400)
     if project_tier:
+        if role:
+            return unsaved_error("Choose either scoped role options or a retained Main tier projection.", 400)
         from ouroboros.gateway.owner_effort import MAIN_BINDING_KEYS
 
         tier = settings.get(MODEL_PROCESSING_PREFERENCES_KEY)
@@ -118,20 +141,21 @@ def _api_owner_safety_model_sync(request: Request, body: Any) -> JSONResponse:
     settings = dict(settings)
     try:
         for key, value in settings.items():
-            if key in {"OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_SAFETY"} and not isinstance(value, str):
+            if key in MODEL_ROLE_SETTINGS.values() and not isinstance(value, str):
                 raise ValueError(f"{key} must be a model string")
             if key.startswith("USE_LOCAL_") and not isinstance(value, bool):
                 raise ValueError(f"{key} must be a boolean")
         if "OUROBOROS_SUBAGENTS" in settings:
             canonical = normalize_configured_subagents(settings["OUROBOROS_SUBAGENTS"])[1]
             settings["OUROBOROS_SUBAGENTS"] = canonical
-        safety_configuration(settings)
+        if not role:
+            safety_configuration(settings)
         # What Main or a role that follows it would newly send to a server engine: judged under the write with the
         # owner's ``recipient_confirmation`` beside ``settings`` (gateway.settings._run_settings_writer); this door may
         # move the checker, so its answer may send Safety's checks there (remote_recipients).
         return _persist(request, settings, "safety_model", {"changed_settings": sorted(settings)},
                         if_unchanged=body.get("if_unchanged"), allow_empty=body.get(ALLOW_EMPTY_REVIEW_POOL) is True,
-                        project_retained_main_tier=project_tier)
+                        project_retained_main_tier=project_tier, role_options=role)
     except BindingRefused:
         raise  # The shared owner guard preserves the Main binding's typed refusal.
     except (TypeError, ValueError) as exc:
@@ -140,13 +164,17 @@ def _api_owner_safety_model_sync(request: Request, body: Any) -> JSONResponse:
 
 def _persist(request: Request, changes: dict, action: str, audit: dict, *, response: dict | None = None,
              if_unchanged: dict | None = None, allow_empty: bool = False,
-             project_retained_main_tier: bool = False) -> JSONResponse:
+             project_retained_main_tier: bool = False, role_options: str = "") -> JSONResponse:
     """One Safety owner write; its committed old → new is the shared settings record, and the
     endpoint's own action keeps only what was asked."""
     from ouroboros.config import apply_settings_to_env
+    from ouroboros.gateway.owner_authorship import check_role_map_sources, role_maps_in_force
 
     def merge(current):
-        proposed = {**current, **changes}
+        fields = role_maps_in_force(current, changes, role_options) if role_options else changes
+        proposed = {**current, **fields}
+        if role_options:
+            check_role_map_sources(role_options, current, proposed, if_unchanged or {})
         if action == "safety_model":
             from ouroboros.config import load_settings_lock_held
             from ouroboros.gateway.settings import REVIEW_LANES_KEY, review_pool_save_judgement
@@ -155,9 +183,9 @@ def _persist(request: Request, changes: dict, action: str, audit: dict, *, respo
 
             # Include operator-provided access, but leave compatibility writes to the admitted write's prologue.
             stored = load_settings_lock_held(persist_upgrades=False)
-            if error := save_route_error(changes, stored):
+            if error := save_route_error(fields, stored):
                 raise _RemoteRouteInvalid(error)
-            effective = {**stored, **changes}
+            effective = {**stored, **fields}
             if str(effective.get("LOCAL_MODEL_SOURCE", "") or "").strip() and not has_startup_ready_provider(effective):
                 raise ValueError("Local-only setups must route at least one model to the local runtime.")
             if changes.get("OUROBOROS_SUBAGENTS") not in (None, ""):
@@ -176,7 +204,7 @@ def _persist(request: Request, changes: dict, action: str, audit: dict, *, respo
         with settings_document_mutation():
             receipt = _owner_update_settings(merge, authored_keys=tuple(changes), allow_safety_lowering=True,
                                              if_unchanged=if_unchanged, boundary=boundary,
-                                             project_retained_main_tier=project_retained_main_tier)
+                                             project_retained_main_tier=project_retained_main_tier, role_options=role_options)
             record_settings_change(request, receipt)
             boundary.at("environment projection")
             from ouroboros.config import load_settings

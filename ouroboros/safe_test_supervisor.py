@@ -18,7 +18,8 @@ import time
 
 from ouroboros.process_containment import ProcessContainer
 from ouroboros.test_environment import (
-    _linked, isolated_environment, kept_facts, release_except_retained, retain_tree, retained_folders,
+    TestDiskSpaceError, _linked, isolated_environment, kept_facts, release_except_retained, require_test_disk_space,
+    retain_tree, retained_folders,
 )
 from ouroboros.test_evidence import (
     EVIDENCE_DEFAULT_ENV, EVIDENCE_ENV, EVIDENCE_POINTER, FileOutput, describe_gaps, evidence_directory,
@@ -151,7 +152,8 @@ def _record_source(repo: Path, destination: Path) -> str:
     return gap
 
 
-def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, owner_data_root=None) -> int:
+def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, owner_data_root=None,
+         minimum_free_bytes=0) -> int:
     root, repo = Path(root), Path(repo)
     evidence = None
     proc = None
@@ -160,6 +162,7 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
     stopped = launch_error = escalation = ""
     reaped = False
     execution = "not_run"
+    disk_refused = False  # no pointer was written, no source captured, no command launched
     requested: list[int] = []
     previous = {}
     began = time.monotonic()
@@ -177,6 +180,11 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
         evidence, fallback = _evidence_directory(repo, root, evidence_parent, owner_data_root)
         if fallback:
             report_diagnostic(f"SAFE_TEST_EVIDENCE_FALLBACK {fallback}: {evidence}")
+        try:
+            require_test_disk_space("evidence", evidence, minimum_free_bytes)
+        except TestDiskSpaceError:
+            disk_refused = True
+            raise
         (root / EVIDENCE_POINTER).write_text(str(evidence), encoding="utf-8")
         # The command's own runs record inside this run: an explicit parent, never a host default.
         env = {**{key: value for key, value in os.environ.items() if key != EVIDENCE_DEFAULT_ENV},
@@ -272,14 +280,17 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
                  "interrupt_escalation": escalation, "evidence_fallback": fallback,
                  "elapsed_seconds": round(time.monotonic() - began, 1)}
         rooted = _unlinked_within(root, root)  # no pointer, release or marker through a linked or unreadable root
-        if evidence is not None and not why and rooted:
+        # A disk-floor refusal left only the launcher's empty scratch behind: it goes like a
+        # green run's, while a debug hold or evidence selected inside the scratch keeps its folder.
+        if evidence is not None and rooted and (not why or (disk_refused and not keep)):
             # Commit the result before deleting anything it describes. A failed
             # evidence write is itself a reason to keep the source tree.
             try:
                 write_record(evidence / "result.json", {**facts, "evidence_error": evidence_error, "cleanup": "pending"})
-                (root / EVIDENCE_POINTER).unlink()
+                if not disk_refused:
+                    (root / EVIDENCE_POINTER).unlink()
                 cleanup = release_scratch(root)
-                why = cleanup.get("reason", "")
+                why = "" if disk_refused else cleanup.get("reason", "")
             except OSError as exc:
                 why = evidence_error = f"evidence/cleanup incomplete: {exc}"
         if not rooted:

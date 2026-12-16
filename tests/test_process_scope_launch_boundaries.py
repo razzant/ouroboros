@@ -162,6 +162,8 @@ def test_the_foreground_receipt_follows_the_invocation_not_the_task_scope(tmp_pa
 
 @pytest.mark.parametrize("kind", ["shell", "executor", "skill"])
 def test_an_error_after_popen_is_not_relabelled_as_no_process(tmp_path, monkeypatch, kind):
+    from ouroboros import platform_layer
+
     error = OSError("failure after child creation")
 
     def fail(*args, **kwargs):
@@ -176,14 +178,17 @@ def test_an_error_after_popen_is_not_relabelled_as_no_process(tmp_path, monkeypa
     child.__dict__.update(proc.__dict__)
     from tests.test_tracked_tree_containment import fake_tree_read
     fake_tree_read(monkeypatch, child, remains=False)
+    shell_kills = []
+    monkeypatch.setattr(platform_layer, "kill_process_tree", shell_kills.append)
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: child)
     monkeypatch.setattr(skill_exec, "Popen", lambda *args, **kwargs: child)
-    monkeypatch.setattr(skill_exec, "_kill_process_group", lambda proc: None)
+    monkeypatch.setattr(skill_exec, "_kill_process_group", lambda proc, **_kw: None)
     monkeypatch.setattr(we, "_register_process", lambda *args, **kwargs: None)
     with _bound(tmp_path, "after-spawn"), pytest.raises(OSError) as caught:
         _launch(kind, tmp_path, on_spawn=fail)
     assert caught.value is error
     assert not getattr(error, "process_not_started", False)
+    assert shell_kills == ([child] if kind == "shell" else [])
 
 
 @pytest.mark.skipif(os.name == "nt", reason="scope marker discovery is POSIX-only; Windows retains its existing tree controls")
@@ -557,7 +562,12 @@ def test_the_ungated_fallback_carries_the_absolute_deadline(tmp_path, monkeypatc
     monkeypatch.setattr(command_memory, "begin", lambda *_: time.sleep(0.4))  # returns None: the old path
     waited = []
     real = shell_process.communicate_or_stop
-    monkeypatch.setattr(shell_process, "communicate_or_stop", lambda proc, timeout, *a: waited.append(timeout) or real(proc, timeout, *a))
+
+    def observe(proc, timeout, *args, **kwargs):
+        waited.append(timeout)
+        return real(proc, timeout, *args, **kwargs)
+
+    monkeypatch.setattr(shell_process, "communicate_or_stop", observe)
     ref = we.ExecutorRef(kind="local", executor_id="local", network="host", mappings=())
 
     def run(timeout):

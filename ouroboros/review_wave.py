@@ -179,28 +179,56 @@ class ReviewWave:
 
 
     @staticmethod
-    def release_roster(request, slots, slot_entries, returned_ids, slot_deadlines, clock):
+    def release_roster(request, slots, slot_entries, returned, slot_deadlines, clock):
         """Register the WHOLE released roster under ONE lock hold before any released row is
         minted: a slot settling at once then finds the complete roster and cannot split the
         wave into two frames. A settled slot or one past its own window is not released."""
-        from ouroboros.review_custody import _ACTIVE_LOCK, _RELEASED_WAVES, _wave_key
+        from ouroboros.review_custody import RELEASED_UNRESOLVED, _ACTIVE_LOCK, _RELEASED_WAVES, _wave_key, released_slot_unresolved
 
         released_ids = set()
         with _ACTIVE_LOCK:
             for slot in slots:
                 slot_id = str(getattr(slot, "slot_id", "") or "")
                 entry = slot_entries.get(slot_id)
-                if (slot_id in returned_ids or entry is None or entry.event.is_set()
+                if (slot_id in returned or entry is None or entry.event.is_set()
                         or slot_deadlines.get(slot_id, 0.0) <= clock(slot_id)):
                     continue
                 entry.released_early = True
                 released_ids.add(slot_id)
-            if released_ids:
-                # A collection re-releases the wave: merging keeps the recorded outcomes.
-                roster = _RELEASED_WAVES.setdefault(_wave_key(request), {"slots": {}, "total": len(slots)})
-                for slot_id in released_ids:
-                    roster["slots"].setdefault(slot_id, "")
+            key, plan = _wave_key(request), getattr(request, "surface", "") == "plan_review"
+            roster = _RELEASED_WAVES.get(key)
+            if released_ids and roster is None:
+                roster = _RELEASED_WAVES[key] = {"slots": {}, "total": len(slots)}
+            if roster is None:
+                return released_ids
+            for sid in released_ids:
+                roster["slots"].setdefault(sid, "")
+                if plan:
+                    _bind_released_plan_slot(roster, sid, slot_entries[sid].operation_id)
+            if plan:
+                # A fast answer has no released callback; carry its evidence in the same wave, even when
+                # every seat in this continuation's own subset already returned.
+                for slot in slots:
+                    sid = slot.slot_id
+                    entry = slot_entries.get(sid)
+                    actor = returned.get(sid) or (entry.actor if entry is not None and entry.event.is_set() else None)
+                    if actor is not None and actor.operation_state not in {"pending_dispatch", "in_flight"}:
+                        if sid in released_ids:  # the registered worker, not the barrier, will publish this seat
+                            continue
+                        _bind_released_plan_slot(roster, sid, actor.operation_id)
+                        roster["slots"][sid] = RELEASED_UNRESOLVED if released_slot_unresolved(actor) else str(actor.status or "settled")
+                        roster.setdefault("actors", {})[sid] = {"actor": copy.deepcopy(actor), "slot": slot}
         return released_ids
+
+
+def _bind_released_plan_slot(roster, seat_id, operation_id):
+    """Under the release lock, a successor replaces the old operation; same-operation joins keep its outcome."""
+    operations = roster.setdefault("operations", {})
+    if operations.get(seat_id) != operation_id:
+        operations[seat_id] = operation_id
+        roster["slots"][seat_id] = ""
+        (roster.get("actors") or {}).pop(seat_id, None)
+
 
 @contextmanager
 def review_wave_scope(capacity=None):

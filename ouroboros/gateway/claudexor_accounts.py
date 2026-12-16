@@ -23,7 +23,9 @@ poll/cancel/reconcile; typed 409 passes through only for input and reconcile,
 with stable ``code`` plus ``required_actions`` when the engine names the
 continuation. A create-time daemon 400/409 — or the frozen retryable 503
 terminal-transport probe verdict — passes through with its status, code,
-actions and the engine's own sentence. Connect maintenance problems also keep
+actions and the engine's own sentence; an untyped create 409 adds
+``context.active_login`` when the same daemon reads back exactly one current
+login job of that harness (#5499). Connect maintenance problems also keep
 the engine's status, context and retryability. Outside that maintenance branch,
 transport/discovery failures, other daemon 5xx and untyped poll/cancel conflicts
 collapse to this proxy's honest 503.
@@ -51,6 +53,7 @@ import asyncio
 import copy
 import datetime
 import logging
+import re
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
@@ -103,11 +106,11 @@ _SETUP_LOGIN_TRANSPORTS = {
     "external_terminal": "client_pty",
 }
 
-# Claudexor 3.6.0 assigned the generic ``internal_error`` code to a duplicate
-# profile's HTTP 409. Neither spelling is sufficient on its own: only the
-# canonical exact-row read below can turn one of these legacy conflicts into
-# an idempotent retry.
-_LEGACY_PROFILE_CONFLICT_CODES = {"http_409", "internal_error"}
+# An HTTP 409 the engine did not type: Claudexor 3.6.0's duplicate profile,
+# and setup-create's refusal beside another active login job of the harness.
+# Neither spelling says which; only an exact read from the same daemon explains
+# one (the profile row below, ``_active_login`` for setup-create), never prose.
+_UNTYPED_CONFLICT_CODES = {"http_409", "internal_error"}
 
 
 def _harness_setup_login(capabilities: Dict[str, Any], harness: str) -> Tuple[str, str]:
@@ -292,7 +295,7 @@ def _account_profile_visible(wrapper: Any, capable) -> bool:
 _STATUS_LOCK = threading.Lock()
 _ACCOUNT_WRITE_LOCK = threading.Lock()  # RPC + confirmation order, never held by a reader
 _STATUS_IN_FLIGHT: Dict[tuple, Future] = {}
-_ACCOUNTS_REVISION = 0  # raised only by _account_changed, under _STATUS_LOCK; the fence reads it lock-free
+_ACCOUNTS_REVISION = 0  # raised under _STATUS_LOCK by an account change or a sign-in seen settled; read lock-free
 _STATUS_READ_SEQUENCE = 0
 _FACET_MEMORY: Dict[Tuple[str, str, bool], Dict[str, Any]] = {}
 _FACET_FIELDS = {"catalog": ("harnesses",), "accounts": ("profiles",),
@@ -300,8 +303,8 @@ _FACET_FIELDS = {"catalog": ("harnesses",), "accounts": ("profiles",),
 
 
 def _status_payload(include_models: bool, *, join: bool = True) -> Dict[str, Any]:
-    """The status answer: joins a read of the same variant already in flight (an owner
-    wake passes ``join=False`` and reads anew); every caller gets its own copy."""
+    """Join the same variant in flight unless the caller needs a post-event read.
+    Every caller gets its own copy."""
     from ouroboros.claudexor_daemon import owned_config_dir
 
     global _STATUS_READ_SEQUENCE
@@ -387,6 +390,26 @@ def _account_changed(harness: str, profile_id: str, enabled=None, *, home: str |
     from ouroboros.subscription_census import account_changed
 
     account_changed(enabled)  # a removal or disable marks the census pending; every change asks for a read
+
+
+_LOGIN_SETTLED = frozenset({"succeeded", "failed", "cancelled", "timed_out", "interrupted_unknown", "not_supported"})
+
+
+def _advance_accounts_revision() -> None:
+    global _ACCOUNTS_REVISION
+    with _STATUS_LOCK:
+        _ACCOUNTS_REVISION += 1
+
+
+def _login_seen(envelope: Dict[str, Any]) -> Dict[str, Any]:
+    """A sign-in job seen settled may have changed what the engine says of its account (Claudexor #793: Google can
+    refuse a signed-in account where it runs). Reads begun before this answer cannot speak for that roster: the
+    revision moves, so a full or passive read asked after it, from any window, never joins an older one, and one that
+    crosses it is discarded (``coherent_accounts``). The held roster is not edited: no account was written."""
+    job = envelope.get("job") if isinstance(envelope, dict) else None
+    if isinstance(job, dict) and job.get("state") in _LOGIN_SETTLED:
+        _advance_accounts_revision()
+    return envelope
 
 
 def _with_facet_memory(payload: Dict[str, Any], include_models: bool = False,
@@ -1018,6 +1041,35 @@ def _is_immediate_missing_cli_job(job: Dict[str, Any], harness: str) -> bool:
             and job.get("authorization") is None and job.get("nativeCommand") is None)
 
 
+_SETUP_JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+_ACTIVE_SETUP_STATES = ("queued", "running", "waiting_for_input")
+
+
+def _active_login(gateway: Any, harness: str) -> Optional[Dict[str, Any]]:
+    """What an untyped setup-create 409 may stand beside (#5499): the ONE current
+    login job of this harness, read once from the same daemon. Two jobs, an
+    unanswered read or any field outside the wire contract answer None, and the
+    refusal stays exactly as received. A fact beside the refusal, not its proven
+    cause; the engine's sentence is never parsed. A bound profile is the
+    registry's own id (any nonempty one, hand-written rows included), kept
+    verbatim to be shown escaped; only the job id ever reaches a path."""
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    try:
+        jobs = gateway.active_login_jobs(harness, limit=2).get("jobs")
+    except ClaudexorUnavailable:
+        return None
+    job = jobs[0] if isinstance(jobs, list) and len(jobs) == 1 and isinstance(jobs[0], dict) else {}
+    job_id, profile, transport = job.get("jobId"), job.get("profileId"), job.get("transport", "daemon")
+    if not (job.get("harness") == harness and job.get("action") == "login"
+            and job.get("state") in _ACTIVE_SETUP_STATES and transport in ("daemon", "client_pty")
+            and isinstance(job_id, str) and _SETUP_JOB_ID.fullmatch(job_id)
+            and (profile is None or (isinstance(profile, str) and 0 < len(profile) <= 256
+                                     and profile.isprintable()))):
+        return None
+    return {"job_id": job_id, "profile_id": profile, "transport": transport, "state": job["state"]}
+
+
 def _login_create(body: Dict[str, Any]) -> Dict[str, Any]:
     from ouroboros.claudexor_daemon import (
         attach_login_command,
@@ -1107,7 +1159,7 @@ def _login_create(body: Dict[str, Any]) -> Dict[str, Any]:
                 if exc.code == "credential_profile_exists":
                     pass
                 elif (int(getattr(exc, "status_code", 0) or 0) == 409
-                      and exc.code in _LEGACY_PROFILE_CONFLICT_CODES):
+                      and exc.code in _UNTYPED_CONFLICT_CODES):
                     # Claudexor 3.6.0 did not have the typed duplicate code.
                     # Its generic conflict is idempotent only after the daemon's
                     # exact read proves this same harness/profile row exists.
@@ -1137,6 +1189,9 @@ def _login_create(body: Dict[str, Any]) -> Dict[str, Any]:
                 # the endpoint forwards). A handshake or discovery 400 earlier in
                 # this block is engine/protocol trouble and stays the honest 503.
                 exc.login_create_verdict = True
+                if (int(getattr(exc, "status_code", 0) or 0) == 409
+                        and exc.code in _UNTYPED_CONFLICT_CODES):
+                    exc.login_active = _active_login(gateway, harness)
                 raise
 
         job = _create()
@@ -1163,7 +1218,7 @@ def _login_create(body: Dict[str, Any]) -> Dict[str, Any]:
         # inside the builder, not in the caller's local variable).
         metadata["attach_command"] = attach_login_command(job_id, argv=attach_argv)
         metadata["attach_shell"] = attach_login_shell()
-    return _login_job_response(job, **metadata)
+    return _login_seen(_login_job_response(job, **metadata))
 
 
 async def api_claudexor_login(request: Request) -> JSONResponse:
@@ -1206,6 +1261,10 @@ async def api_claudexor_login(request: Request) -> JSONResponse:
             actions = tuple(getattr(exc, "required_actions", ()) or ())
             if actions:
                 extra["required_actions"] = list(actions)
+            if getattr(exc, "login_active", None):
+                # The one current login of the harness beside an untyped create
+                # 409, so the card can show and offer to finish or cancel it.
+                extra["context"] = {"active_login": exc.login_active}
             browser_status = status if 400 <= status < 500 else 503
             return json_error(str(exc), browser_status, **extra)
         return json_error(f"{exc.code}: {exc}", 503)
@@ -1223,17 +1282,23 @@ def _login_job_call(job_id: str, op: str, value: str = "") -> Dict[str, Any]:
     only from create); every bare-job answer is wrapped exactly once by
     ``_login_job_response``."""
     from ouroboros.claudexor_daemon import owned_config_dir
-    from ouroboros.gateways.claudexor import ClaudexorGateway, discover_daemon_at
+    from ouroboros.gateways.claudexor import ClaudexorGateway, ClaudexorUnavailable, discover_daemon_at
 
     endpoint = discover_daemon_at(owned_config_dir())
     with ClaudexorGateway(endpoint) as gateway:
         gateway.handshake()
-        answer = gateway.setup_job_call(job_id, op, value=value)
+        try:
+            answer = gateway.setup_job_call(job_id, op, value=value)
+        except ClaudexorUnavailable as exc:
+            if op != "input" and exc.status_code in (404, 410):
+                # Missing record, not proof of sign-in or process exit. Fence the next account check anyway.
+                _advance_accounts_revision()
+            raise
     if op == "snapshot":
-        return answer
+        return _login_seen(answer)
     if op == "input":
-        return _login_job_response(answer, ok=True)
-    return _login_job_response(answer)
+        return _login_seen(_login_job_response(answer, ok=True))
+    return _login_seen(_login_job_response(answer))
 
 
 def _login_job_problem(exc: Any, op: str) -> JSONResponse:
