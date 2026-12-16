@@ -1241,14 +1241,19 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         )
         return body if isinstance(body, dict) else {}
 
+    def active_login_jobs(self, harness: str, *, limit: int = 2) -> Dict[str, Any]:
+        """GET /v2/setup/jobs — at most ``limit`` of the harness's active login jobs, as ``{"jobs": [...]}``."""
+        query = urlencode({"harness": harness, "action": "login", "active": "true", "limit": limit})
+        body = self._request("GET", f"/v2/setup/jobs?{query}")
+        return body if isinstance(body, dict) else {}
+
     def setup_job_call(self, job_id: str, op: str, *, value: str = "") -> Dict[str, Any]:
-        """One job-scoped setup call: ``snapshot`` (GET; the transient
-        device-code/oauth_url disclosure rides it and is never journaled),
-        ``cancel`` (POST), ``input`` (POST /v2/setup/jobs/{id}/input —
-        deliver ONE line of user input, the claude OAuth paste-code, to a
-        login job that awaits it; engine 3.3.7+), or ``reconcile``
-        (POST /v2/setup/jobs/{id}/reconcile — ask the daemon to prove an
-        unconfirmed termination's process group empty; supported floor 3.2.0).
+        """One job-scoped call, ``/v2/setup/jobs/{id}/{op}``: ``snapshot`` (GET;
+        the transient device-code/oauth_url disclosure rides it and is never
+        journaled), ``cancel`` (POST), ``input`` (POST — deliver ONE line of
+        user input, the claude OAuth paste-code, to a login job that awaits
+        it; engine 3.3.7+), or ``reconcile`` (POST — ask the daemon to prove
+        an unconfirmed termination's process group empty; supported floor 3.2.0).
 
         The input value is live login material, the same custody rule as the
         device code: it rides this loopback request once and is never logged,
@@ -1256,17 +1261,12 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         route answers 404, which the caller must treat as a typed capability
         gap, not a bug.
         """
-        base = f"/v2/setup/jobs/{quote(str(job_id), safe='')}"
-        if op == "snapshot":
-            body = self._request("GET", f"{base}/snapshot")
-        elif op == "cancel":
-            body = self._request("POST", f"{base}/cancel")
-        elif op == "input":
-            body = self._request("POST", f"{base}/input", json_body={"value": str(value)})
-        elif op == "reconcile":
-            body = self._request("POST", f"{base}/reconcile")
-        else:
+        calls = {"snapshot": ("GET", None), "cancel": ("POST", None),
+                 "input": ("POST", {"value": str(value)}), "reconcile": ("POST", None)}
+        if op not in calls:
             raise ValueError(f"unknown setup job op: {op!r}")
+        method, payload = calls[op]
+        body = self._request(method, f"/v2/setup/jobs/{quote(str(job_id), safe='')}/{op}", json_body=payload)
         return body if isinstance(body, dict) else {}
 
     def operations(self, *, timeout_sec: Optional[float] = None) -> List[Dict[str, Any]]:

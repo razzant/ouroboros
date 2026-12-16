@@ -42,12 +42,18 @@ def presend_wait_generation() -> int:
         return _PRESEND_WAIT_GENERATION
 
 
+def direct_accounting_wait_bound(owner):
+    """A running direct turn's local accounting allowance, not a lifetime for its transport."""
+    from ouroboros.config import get_task_idle_timeout_sec
+
+    return float(get_task_idle_timeout_sec()) if owner is not None and owner.task.get("_is_direct_chat") else None
+
+
 class _PresendWait:
     """One caller's local admission episode. Nothing here repeats a provider or tool body."""
 
     def __init__(self, check=True, *, before_task_start=False, controls=None, model_submission=False):
         from ouroboros.model_wait import current_model_wait, dispatch_deadline_remaining_sec
-        from ouroboros.config import get_task_idle_timeout_sec
 
         self.check = check
         self.before_task_start = before_task_start
@@ -55,8 +61,7 @@ class _PresendWait:
         self.model_submission = model_submission
         self.owner = current_model_wait()
         self.owned = self.owner is not None or dispatch_deadline_remaining_sec() is not None
-        self.interactive_bound = (float(get_task_idle_timeout_sec()) if self.owner is not None
-                                  and self.owner.task.get("_is_direct_chat") and not before_task_start else None)
+        self.interactive_bound = None if before_task_start else direct_accounting_wait_bound(self.owner)
         self.started = time.monotonic()
         self.episode_id = uuid.uuid4().hex
         self.entered = False

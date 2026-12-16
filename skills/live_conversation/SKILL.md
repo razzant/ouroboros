@@ -1,7 +1,7 @@
 ---
 name: live_conversation
 description: Talk with Ouroboros using this room's ordinary memory, tools and controls.
-version: 0.1.59
+version: 0.1.60
 type: extension
 runtime: python3
 entry: plugin.py
@@ -38,7 +38,9 @@ Talk occupies Send while the composer is empty. Text or a file restores Send;
 empty Enter never starts a call. Dictation is hidden during the call. Keyboard
 returns to the same draft. Hidden rooms and documents keep the call where the
 platform allows. End, ordinary Stop, Panic, feature/provider unload, pagehide,
-device loss and confirmed Calls-off end it. Failed config reads keep it.
+device loss and confirmed Calls-off end it. End also withdraws a replacement
+that has not started serving; accounting can finish after its socket closes.
+Failed config reads keep the call.
 
 The model reasons over the ordinary selected context and calls ordinary tools.
 The host owns memory, canonical roles and history, authority, money and device
@@ -74,12 +76,14 @@ At a quiet moment the call switches with new canonical facts intact and no secon
 greeting. A transport loss without a native handle continues from a fresh fit;
 provider refusals still end typed, and repeated unanswered drops remain bounded.
 
-The waiting successor keeps reading and metering into the shared limit; its events
-wait for adoption. Overlap has no separate time bound and adds connected seconds
-at the captured route tariff. Current options and account scope are checked at
-the switch. A stale or failed candidate is settled; only the serving one's loss
-forces a switch. Committed room mail keeps its answer opportunity across
-a handoff, and an interrupted answer proves the connection just as a completed one does.
+An unopened replacement uses one ordinary direct-turn wait for proven spending
+contention, even across refits. Expiry admits no open and keeps only a freshly
+checked serving line. A promised tool catalog or language list can try again
+after the next answer. An opened successor buffers events and meters time at its
+captured tariff into the shared limit without a new time bound. The switch checks
+current options and account scope. A failed candidate does not force a switch;
+room mail keeps its answer opportunity, and an interrupted or completed answer
+proves the connection.
 
 Fresh candidates use the shared transcript remedies before the final physical window cut: oldest whole rows of any kind move to exact checkpoint addresses; core, assignment, notes, newest owner turn and current tail stay. A failed speculative fit keeps the serving connection, which then takes what is owed: a result too large for its room as its saved range view, else whole; an earlier connection's batch as one host fact. The host's estimate never ends a call; the engine's refusal of a write does. Another fit is asked after that release, only when a successor could be smaller (an authored view, a newly cuttable exchange, fewer declarations, a larger window). In the fresh call projection, owner Nano batches more than four images to two; Max/Low keep the ten-to-five batch. Canonical call images stay intact during preparation; adoption and call end apply the same floor only to images with exact saved paths. Pixels already in the fitted prefix are not sent twice. Earlier same-source frames are captioned by the fresh engine projection; canonical originals remain readable.
 

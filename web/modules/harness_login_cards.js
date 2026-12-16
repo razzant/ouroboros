@@ -22,6 +22,7 @@
 import { restoreFocusWithoutReveal } from './scroll_fade.js';
 import { apiFetch } from './api_client.js';
 import { harnessAccountIdentityMarkup } from './harness_presentation.js';
+import { fmt } from './i18n.js';
 import {
     accountLoginOutcome,
     accountRows,
@@ -41,7 +42,8 @@ import {
     jobDetail,
     jobStateSummary,
     loginCardFace,
-    loginInputSupport,
+    loginCodeAvailable,
+    loginPollContactLost,
     loginRetryAvailable,
     loginStatusLine,
 } from './harness_login_facts.js';
@@ -49,6 +51,10 @@ import { copyTextWithToast, openExternalViaHostBridge } from './ui_helpers.js';
 import { showToast } from './toast.js';
 import { escapeHtmlAttr as escapeHtml, safeExternalHrefAttr } from './utils.js';
 import { normalizeProfileName, profileNameSubmission } from './harness_profile_names.js';
+import { attachFallbackHtml, codeEntryHtml, externalCommandHtml, loginEngineDetails, profileNameEntryHtml, signInLinkHtml } from './harness_login_steps.js';
+import { observedAccount, observedActionsHtml, observedActiveState, observedAnswer, observedEnded,
+    observedFits, observedHeadHtml, observedHeld, observedLeftOpen, observedLogin, observedPending, observedRequest,
+    observedStart, observedUncertain } from './harness_login_observed.js';
 
 const JOB_POLL_MS = 3000;
 export const JOB_POLL_MAX_DELAY_MS = 30000;
@@ -59,6 +65,7 @@ export const LOGIN_CARD_COMPACT = 'compact';
 export const SIGN_IN_SCOPE_NOTE = 'Sign-in does not verify main-chat support or agent execution.';
 // Volatile-word masks of a standing card (paintCard): control characters, spelled as escapes (see begin()'s note).
 const SLOT_MASKS = { deviceCode: '\u0001device-code\u0002', state: '\u0001state-line\u0002' };
+const DISCLOSURES = ['data-login-advanced', 'data-login-engine-said'];
 
 // ---------------------------------------------------------------------------
 // Pure helpers.
@@ -170,6 +177,11 @@ export async function submitLoginInput(jobId, value, { fetchImpl = apiFetch } = 
 export const CONFIRM_POLL_MS = 2500;
 export const CONFIRM_ATTEMPTS = 4;
 
+// The host fences pre-settlement reads. The client must also have accepted an answered roster begun
+// after its own ticket; the ordinary refresh can return a held snapshot even on transport success.
+const accountsSince = (store, since) => store?.accountsKnown && store.newer?.('accounts', since)
+    && store.snapshot?.facets?.accounts?.stale !== true ? store.snapshot : null;
+
 export async function confirmLoginLive(harness, profileId, {
     store = claudexorStatus, attempts = CONFIRM_ATTEMPTS, delayMs = CONFIRM_POLL_MS,
     sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -190,7 +202,7 @@ export async function confirmLoginLive(harness, profileId, {
         ? readStatus
         : async () => {
             await store.refresh({ afterCurrent: true });
-            return store.newer?.('accounts', since) ? store.snapshot : null;
+            return accountsSince(store, since);
         };
     let payload = null;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -198,9 +210,10 @@ export async function confirmLoginLive(harness, profileId, {
         if (isStale()) return { confirmed: false, stale: true, payload };
         try {
             const data = await read();
+            if (isStale()) return { confirmed: false, stale: true, payload };
             if (data) {
                 payload = data;
-                const outcome = accountLoginOutcome(data, harness, profileId);
+                const outcome = accountLoginOutcome(data, harness, profileId, { requireCurrent: true });
                 if (outcome) return { confirmed: outcome === 'passed', outcome, stale: false, payload };
             }
         } catch (err) { /* transient; the next attempt retries */ }
@@ -220,16 +233,16 @@ export function resolvedJobProfileId(envelope) {
     return typeof raw === 'string' ? raw : '';
 }
 
-export function pollResponseApplies(captured, current) {
+export function pollResponseApplies(captured, current, resumedVerdict = null) {
     // Whether a poll answer may still be written onto the card. It belongs to
     // the job it was captured for (`captured === current`: the card may have
     // been closed, or reopened for another account, while the request was in
     // flight) and only while that job is UNSETTLED — a verdict, or the live
-    // re-check that decides one, has already taken the card, and a snapshot
-    // captured before the job settled would put a pending state back under it.
+    // re-check that decides one, has already taken the card. The only verdict an
+    // explicitly restarted passive read can replace is its own lost-contact verdict.
     // Pure so the ordering rule is asserted without a DOM or a timer.
     return Boolean(captured) && captured === current
-        && !captured.verdict && !captured.confirming;
+        && (!captured.verdict || captured.verdict === resumedVerdict) && !captured.confirming;
 }
 
 export const LOGIN_CUSTODY_RELEASED = 'released';
@@ -321,17 +334,14 @@ export async function reconcileLoginJob(jobId, fetchImpl = apiFetch) {
 }
 
 export function loginCardHtml(active, nowMs = Date.now(), {
-    mode = LOGIN_CARD_FULL, statusPayload = null, slotMask = false, refused = false,
+    mode = LOGIN_CARD_FULL, statusPayload = null, slotMask = false, refused = false, requestedRefusal = null,
 } = {}) {
     // The card's whole body as a STRING — pure, so every face is asserted in
     // node without a DOM: the unsafe-URL refusal, the unconfirmed re-check,
     // and the rule that a verdict silences the live status line.
     //
-    // `refused`: a roster read begun after the verdict was first shown types
-    // Google refusing this account where it runs (#793). No sign-in changes
-    // that, so the card offers none (Try again, Connect again, the external
-    // terminal) and drops its Refresh advice, saying why where it withheld an
-    // offer; the verdict keeps its own words and gains no claim.
+    // `refused` alters earlier steps and advice only from a roster read begun after the verdict (#793).
+    // `requestedRefusal` applies only to a new connect, never to the followed job's own steps.
     if (!active) return '';
     const compact = mode === LOGIN_CARD_COMPACT;
     const summary = jobStateSummary(active.envelope || {});
@@ -340,6 +350,7 @@ export function loginCardHtml(active, nowMs = Date.now(), {
     // A settled verdict that proved no sign-in: the job failed, or its re-check ran out.
     const unproven = active.verdict?.kind === 'failure' || active.verdict?.kind === 'unconfirmed';
     const retry = !refused && loginRetryAvailable(active);
+    const retryRefused = refused || Boolean(requestedRefusal);
     // Beside a verdict the card no longer follows its job (it settled, polling lost contact or stopped, or the job is
     // gone): the job's sign-in instructions are its last snapshot's, and with that refusal no next step: no link or
     // code, no code to paste, no terminal command. The card's own refused verdict says so before any later read can.
@@ -348,11 +359,12 @@ export function loginCardHtml(active, nowMs = Date.now(), {
     // NOT .panel-card: that class lives in onboarding.css, which the settings
     // pages never load — the card rendered with no frame at all (finding #4).
     const bits = [`<div class="harness-login-card" data-login-card data-login-mode="${escapeHtml(compact ? LOGIN_CARD_COMPACT : LOGIN_CARD_FULL)}">`,
-        `<h4>Connect ${harnessAccountIdentityMarkup(active.harness, { label: active.familyLabel, profile: active.profile })}</h4>`];
+        `<h4>Connect <span data-i18n-skip>${harnessAccountIdentityMarkup(active.harness, { label: active.familyLabel, profile: observedAccount(active) })}</span></h4>`];
+    bits.push(observedHeadHtml(active, face === 'device' && Boolean(safeExternalHrefAttr(disclosure.url)), requestedRefusal));
     if (face === 'error') {
-        bits.push(`<div class="settings-inline-note" data-tone="error">${escapeHtml(active.error)}</div>`);
+        bits.push(`<div class="settings-inline-note" data-tone="error" data-i18n-skip>${escapeHtml(active.error)}</div>`);
         for (const action of active.maintenanceProblem ? active.requiredActions || [] : []) {
-            bits.push(`<div class="settings-inline-note" data-login-required-action>${escapeHtml(action)}</div>`);
+            bits.push(`<div class="settings-inline-note" data-login-required-action data-i18n-skip>${escapeHtml(action)}</div>`);
         }
         if (retry) {
             bits.push('<button type="button" class="btn btn-primary" data-login-retry>Try again</button>');
@@ -361,46 +373,13 @@ export function loginCardHtml(active, nowMs = Date.now(), {
         // The engine's typed refusal of the default login is this family's ordinary first step, not
         // an error: name an account (the Add-account dialog's validation) and start the NAMED login
         // through the same standard flow. The engine's own sentence stays verbatim under Details.
-        bits.push(`<div class="settings-inline-note" data-login-name-lead>${escapeHtml(active.needsProfile.familyLabel || active.harness)} keeps each account under its own name.</div>`);
-        bits.push(`
-            <div class="harness-code-entry" data-profile-name-entry>
-                <label for="harness-profile-name-input">Account name</label>
-                <div class="harness-code-entry-row">
-                    <input class="ui-control" type="text" id="harness-profile-name-input" data-profile-name-input autocomplete="off" spellcheck="false"
-                        placeholder="e.g. work">
-                    <button type="button" class="btn btn-primary" data-profile-name-submit>Add account &amp; connect</button>
-                </div>
-                ${active.profileNameNote ? `<div class="settings-inline-status" data-tone="muted" data-profile-name-note>${escapeHtml(active.profileNameNote)}</div>` : ''}
-            </div>
-            <details class="harness-advanced" data-login-engine-said><summary>Details</summary><p>${escapeHtml(active.needsProfile.message)}</p></details>
-        `);
+        const lead = fmt('{family} keeps each account under its own name.', { family: active.needsProfile.familyLabel || active.harness });
+        bits.push(`<div class="settings-inline-note" data-login-name-lead data-i18n-fmt>${escapeHtml(lead)}</div>`,
+            profileNameEntryHtml(active.profileNameNote), loginEngineDetails(active.needsProfile.message));
     } else if (face === 'device' && !lapsed) {
         // LINK-FIRST: the prominent action is opening the disclosed sign-in URL, with an explicit copy
-        // affordance. That link is a PRIMARY click target built from engine-supplied text, so it goes
-        // through the house helper: http/https only, escaped by the helper itself. Anything else —
-        // javascript:, data:, a malformed string — yields '' and renders NO clickable link at all.
-        const href = safeExternalHrefAttr(disclosure.url);
-        bits.push(href ? `
-            <div class="harness-signin-actions">
-                <a class="btn btn-primary" data-open-signin href="${href}" target="_blank" rel="noopener">Open sign-in link</a>
-                <button type="button" class="btn btn-default" data-copy-signin-link>Copy link</button>
-            </div>
-        ` : `
-            <div class="settings-inline-note" data-tone="error" data-unsafe-signin-link>
-                The engine disclosed a sign-in link this app will not open (only http and https links are opened).
-            </div>
-        `);
-        if (disclosure.code) {
-            // The codex device flow: big selectable one-time code, explicit
-            // Copy (never auto-copied).
-            bits.push(`
-                <div class="harness-device-code">
-                    <p>Enter this one-time code on that page:</p>
-                    <div class="harness-code" data-device-code>${slotMask ? SLOT_MASKS.deviceCode : escapeHtml(disclosure.code)}</div>
-                    <button type="button" class="btn btn-default" data-copy-device-code>Copy code</button>
-                </div>
-            `);
-        }
+        // affordance; signInLinkHtml renders no link at all for anything but http/https.
+        bits.push(signInLinkHtml(disclosure.url, disclosure.code && (slotMask ? SLOT_MASKS.deviceCode : escapeHtml(disclosure.code))));
     }
     // The live state line and the verdict are mutually exclusive by
     // construction (loginStatusLine answers '' on a terminal job), so the
@@ -409,11 +388,12 @@ export function loginCardHtml(active, nowMs = Date.now(), {
     // card, a snapshot that still reads pending — a poll response captured
     // before the job settled — must not print "Waiting for the sign-in link…"
     // underneath "Signed in.".
-    if (face !== 'error' && face !== 'name' && !active.verdict && !active.confirming) {
+    if (face !== 'error' && face !== 'name' && !active.verdict && !active.confirming
+        && !(active.observed && active.custodyStatus === LOGIN_CUSTODY_UNKNOWN)) {
         const line = active.preparingRuntime
-            ? claudexorPreparationLine(statusPayload, active)
+            ? claudexorPreparationLine(statusPayload, active, fmt)
             : loginStatusLine(active.envelope || {});
-        if (line) bits.push(`<div class="settings-inline-status" data-tone="muted" data-login-state>${slotMask ? SLOT_MASKS.state : escapeHtml(line)}</div>`);
+        if (line) bits.push(`<div class="settings-inline-status" data-tone="muted" data-login-state${active.preparingRuntime ? ' data-i18n-fmt' : ''}>${slotMask ? SLOT_MASKS.state : escapeHtml(line)}</div>`);
     }
     // Shape 2: the ALWAYS-VISIBLE paste-code entry for a job whose disclosure
     // flow is `oauth_url_input`. Claude's CLI prompts for the code only when
@@ -422,20 +402,9 @@ export function loginCardHtml(active, nowMs = Date.now(), {
     // is unconditional while the job awaits the user, with the hint carrying
     // both the "if" and the optionality (no code is needed when the callback
     // completes on its own).
-    if (!compact && face === 'device' && !lapsed && loginInputSupport(active.envelope || {}) && !summary.terminal) {
+    if (!compact && loginCodeAvailable(active, refused)) {
         const busy = active.inputBusy || active.inputSent;
-        bits.push(`
-            <div class="harness-code-entry" data-code-entry>
-                <label for="harness-code-input">If the browser shows a code instead of finishing, paste it here (otherwise the sign-in completes on its own):</label>
-                <div class="harness-code-entry-row">
-                    <input class="ui-control ui-control-code" type="text" id="harness-code-input" data-login-code-input autocomplete="off" spellcheck="false"
-                        placeholder="sign-in code"${active.inputSent ? ' disabled' : ''}>
-                    <button type="button" class="btn btn-default" data-login-code-submit${busy ? ' disabled' : ''}>${active.inputBusy ? 'Sending…' : (active.inputSent ? 'Code sent' : 'Submit code')}</button>
-                </div>
-                ${active.inputError ? `<div class="settings-inline-note" data-tone="error">${escapeHtml(active.inputError)}</div>` : ''}
-                ${active.inputSent ? `<div class="settings-inline-status" data-tone="muted">${escapeHtml(active.inputNote || 'Code sent — finishing the sign-in…')}</div>` : ''}
-            </div>
-        `);
+        bits.push(codeEntryHtml(active, busy));
     }
     // The verdict: success, a REAL failure with its typed reason, or the
     // in-between "confirming" state while live account status is re-checked.
@@ -448,17 +417,19 @@ export function loginCardHtml(active, nowMs = Date.now(), {
         bits.push(`<div class="settings-inline-status" data-tone="warn" data-login-verdict>
             Claudexor could not prove the previous sign-in process stopped, so it will not start another one yet.
         </div>`);
-        const detail = String(active.verdict?.detail || '').trim();
-        if (detail) bits.push(`<div class="settings-inline-note" data-login-detail>${escapeHtml(detail)}</div>`);
+        const local = active.verdict?.localDetail;
+        const detail = local ? fmt(local) : active.verdict?.detail;
+        if (detail) bits.push(`<div class="settings-inline-note" data-login-detail ${local ? 'data-i18n-fmt' : 'data-i18n-skip'}>${escapeHtml(detail)}</div>`);
         if (!compact) {
             bits.push('<button type="button" class="btn btn-primary" data-login-reconcile>Check again</button>');
         }
     } else if (face === 'reconciled') {
         // Beside Google's refusal no new sign-in is offered, so nothing is said to be unblocked (#793).
-        const words = refused ? 'The previous sign-in process has stopped.'
-            : 'The previous sign-in process is no longer blocking a new sign-in.';
-        bits.push(`<div class="settings-inline-status" data-tone="ok" data-login-verdict>${words}</div>`);
-        if (!compact && !refused) {
+        const words = active.observed && active.absent ? 'This sign-in job is no longer available.'
+            : retryRefused ? 'The previous sign-in process has stopped.'
+                : 'The previous sign-in process is no longer blocking a new sign-in.';
+        bits.push(`<div class="settings-inline-status" data-tone="${active.observed && active.absent ? 'muted' : 'ok'}" data-login-verdict>${words}</div>`);
+        if (!compact && !retryRefused) {
             bits.push('<button type="button" class="btn btn-primary" data-login-retry>Connect again</button>');
         }
     } else if (face === 'unavailable') {
@@ -468,7 +439,7 @@ export function loginCardHtml(active, nowMs = Date.now(), {
         bits.push(`<div class="settings-inline-status" data-tone="ok" data-login-verdict>Signed in.</div>
             <div class="settings-inline-note" data-login-scope>${SIGN_IN_SCOPE_NOTE}</div>`);
     } else if (active.verdict?.kind === 'failure') {
-        bits.push(`<div class="settings-inline-status" data-tone="error" data-login-verdict>${escapeHtml(failureText(active.verdict.reason))}</div>`);
+        bits.push(`<div class="settings-inline-status" data-tone="error" data-login-verdict data-i18n-fmt>${escapeHtml(failureText(active.verdict.reason))}</div>`);
     } else if (active.verdict?.kind === 'unconfirmed') {
         // The re-check window closed without the row appearing. Unknown, not
         // failed — worded so the owner looks where the answer actually lands.
@@ -493,17 +464,17 @@ export function loginCardHtml(active, nowMs = Date.now(), {
     // Google's refusal the account row already says its words (#793), and
     // while the job is pending the live status line already owns the card.
     if (!compact && unproven) {
-        // #125: a verdict minted client-side (the poll give-up) carries its own
-        // sentence; a daemon-settled verdict keeps the engine's own message.
-        const own = String(active.verdict?.detail || '').trim();
-        const detail = own || jobDetail(active.envelope || {});
+        // The client describes a lost read; the daemon's own words stay untranslated.
+        const detail = jobDetail(active.envelope || {});
         // A later read typing that refusal (#793) leaves the engine's sentence whole as the job's record, collapsed under
         // a past-tense summary: it may still advise a recheck or another sign-in, which no longer helps, and it is never
         // parsed for that.
-        if (detail && refused && !own) {
-            bits.push(`<details class="harness-advanced" data-login-engine-said><summary>Earlier sign-in details</summary><p>${escapeHtml(detail)}</p></details>`);
+        if (loginPollContactLost(active)) {
+            bits.push(`<div class="settings-inline-note" data-login-detail data-i18n-fmt>${escapeHtml(fmt('Lost contact with the sign-in job — the sign-in may still have completed.'))}</div>`);
+        } else if (detail && refused) {
+            bits.push(`<details class="harness-advanced" data-login-engine-said><summary>Earlier sign-in details</summary><p data-i18n-skip>${escapeHtml(detail)}</p></details>`);
         } else if (detail) {
-            bits.push(`<div class="settings-inline-note" data-login-detail>${escapeHtml(detail)}</div>`);
+            bits.push(`<div class="settings-inline-note" data-login-detail data-i18n-skip>${escapeHtml(detail)}</div>`);
         }
     }
     // An explicit external-terminal continuation exposes its usable command
@@ -524,38 +495,20 @@ export function loginCardHtml(active, nowMs = Date.now(), {
             </div>
             <button type="button" class="btn btn-primary" data-login-external-terminal>Continue in external terminal</button>
         `);
-    } else if (refused && active.verdict?.kind !== 'refused' && (face === 'error' || face === 'reconciled' || external
-        || (compact && unproven) || (lapsed && (face === 'device' || directExternal || advanced)))) {
-        // Where a later read withheld an offer the card says why; the refused verdict says it itself.
-        bits.push(`<div class="settings-inline-note" data-tone="warn" data-login-refusal-reason>${LOCATION_UNAVAILABLE_SIGNIN_NOTE}</div>`);
+    } else if ((retryRefused && face === 'reconciled') || (refused && active.verdict?.kind !== 'refused'
+        && (face === 'error' || external || (compact && unproven) || (lapsed && (face === 'device' || directExternal || advanced))))) {
+        // Explain the withheld offer; the refused verdict says it itself.
+        bits.push(`<div class="settings-inline-note" data-tone="warn" data-login-refusal-reason data-i18n-fmt>${escapeHtml(requestedRefusal?.text || fmt(LOCATION_UNAVAILABLE_SIGNIN_NOTE))}</div>`);
     }
     if (directExternal && !lapsed) {
         const commandLabel = attachShellLabel(active.attachShell);
-        bits.push(`
-            <div class="harness-external-terminal" data-login-external-command>
-                <p>Continue this sign-in in your own terminal (outside Ouroboros).</p>
-                <p><strong>Command for ${escapeHtml(commandLabel)}:</strong></p>
-                <pre class="harness-attach-command" data-attach-command>${escapeHtml(active.attachCommand)}</pre>
-                <button type="button" class="btn btn-default" data-copy-attach>Copy command</button>
-            </div>
-        `);
+        bits.push(externalCommandHtml(active.attachCommand, commandLabel));
     }
     if (advanced && !lapsed) {
         const commandLabel = attachShellLabel(active.attachShell);
-        bits.push(`
-            <details class="harness-advanced" data-login-advanced>
-                <summary data-login-advanced-toggle>Advanced: sign in from your own terminal</summary>
-                <p>${active.engineDegraded
-        ? (active.setupLoginSource === 'legacy_global_operation'
-            ? 'This older agent service exposes only a global sign-in capability, not a per-agent host guarantee. Run this in your own terminal (outside Ouroboros); the card follows the progress automatically:'
-            : 'This agent uses an external terminal for sign-in on this host. Run this outside Ouroboros; the card follows the progress automatically:')
-        : 'No sign-in link arrived yet. You can run this in your own terminal (outside Ouroboros) instead; the card follows the progress automatically:'}</p>
-                <p><strong>Command for ${escapeHtml(commandLabel)}:</strong></p>
-                <pre class="harness-attach-command" data-attach-command>${escapeHtml(active.attachCommand)}</pre>
-                <button type="button" class="btn btn-default" data-copy-attach>Copy command</button>
-            </details>
-        `);
+        bits.push(attachFallbackHtml(active, commandLabel));
     }
+    bits.push(observedActionsHtml(active));
     if (!compact) {
         // A pressed Close queues behind the in-flight start transition (C7) —
         // possibly for a whole runtime install. The press must ANSWER at once,
@@ -600,23 +553,23 @@ export function preserveCardFocus(host, swap, doc = typeof document === 'undefin
  *   here (a program a current read finds absent and cannot install), or '': asked before every create, below.
  * @param {Function} [options.notify]      (sentence) a refusal said beside a sign-in that keeps running (a toast)
  * @param {Function} [options.onAnswer]    (harness) after each create answered (it may have installed the program)
+ * @param {Function} [options.reveal]      () → a one-shot show(node) for an answer that arrives later, or null
  * @returns {object} controller with start/addAccount/close/render/dispose/detach
  *
  * LIFECYCLE CONTRACT (public — two sibling branches mount this):
  *   * `close()` and `dispose()` resolve to a typed custody result:
  *     `released`, valid still-held `retained`, or evidence-poor `unknown`.
  *     A 2xx status alone is never release proof.
- *   * Neither is ever DROPPED. Transitions queue and run in order, so a close
- *     that arrives during the create POST is applied to the job that POST
- *     installs — it used to be answered `false` and forgotten, leaving a live
- *     server-side job nobody ever cancelled.
+ *   * Neither is ever DROPPED. Transitions queue and run in order, so a close that arrives during the create
+ *     POST applies to the job that POST installs, never leaving a live job nobody cancels.
  *   * `detach()` is the narrow synchronous local exit: it starts no lifecycle
  *     request, clears timers/holds/host/active state, and permanently fences
  *     this controller. It does not turn retained/unknown custody into proof.
- *   * `start(harness, profileId)` signs in a saved account the press chose ('' = the family's default sign-in),
- *     `addAccount(harness, name)` the account the owner has just named. Both COALESCE duplicate starts for the
- *     same account onto one promise (a double-click cannot create-then-cancel-then-create) and refuse a withheld
- *     program or a saved account proven removed before any request and again before the create: no create, no DELETE.
+ *   * `start(harness, profileId)` signs in a saved account ('' = default), `addAccount(harness, name)` a new one.
+ *     Both coalesce duplicate presses and recheck eligibility before cancel and create. Settings passes a one-shot
+ *     `show(node)` as argument four: the same press may show the opening card or the first snapshot of a conflict.
+ *   * A sign-in the card only follows (another of the agent's, found running by a refused create, #5499) ends only by
+ *     its own Cancel sign-in: Close, dispose, detach and every start leave it alone. The same family waits for release.
  */
 export function createLoginCardController({
     host,
@@ -628,8 +581,8 @@ export function createLoginCardController({
     preservePlace = paint => paint(),
     onSettled = () => {},
     installing = () => '', onAnswer = () => {},
-    signInWithheld = () => '', notify = (sentence) => showToast(sentence, 'warn'),
-    refuseDisabled = false,
+    signInWithheld = () => '', notify = (sentence) => showToast(sentence, 'warn', { translate: false }),
+    refuseDisabled = false, reveal = () => null,
 } = {}) {
     const getHost = typeof host === 'function' ? host : () => host;
     const getDoc = typeof doc === 'function' ? doc : () => doc;
@@ -645,12 +598,10 @@ export function createLoginCardController({
     };
     let painted = {};   // the card node, job and markup of the last paint
 
-    // The roster the owner was LAST TOLD, kept while the card lives (the failed-read seam): one
-    // snapshot of the last ANSWERED accounts read, so a later failed read cannot make a removed
-    // or switched-off account look present again. `null` = unknown, an empty map = proven empty.
-    // A named add never consults it — `start(existing)` vs `add(new)` is the split below.
+    // The last answered roster plus confirmed edits to its rows, even during a read gap.
+    // Null is unknown; an empty map is proved empty. This is not fresh authentication evidence.
     function captureRoster() {
-        if (!store?.accountsKnown) return;
+        if (!(store?.accountsKnown || store?.hasAccountRoster)) return;
         ctl.roster = new Map(accountRows(store.snapshot || null).filter((row) => row.profile_id)
             .map((row) => [`${row.harness}\u0000${row.profile_id}`, row.enabled === false]));
     }
@@ -686,24 +637,37 @@ export function createLoginCardController({
     }
     const clearHost = () => preservePlace(() => emptyHost());
 
-    // While the create POST holds the transition (runtime ensure included),
-    // no job polling exists yet, so nothing re-rendered the card as the
-    // runtime moved through installing -> starting -> serving; the phase line
-    // froze on its first words. A BARE subscription (no visibility predicate)
-    // cannot by itself make the store poll — it rides whatever reads the
-    // visible surfaces and the login hold cause. A settled verdict or a
-    // cancel-failure note follows the rows too: a roster read typing Google's
-    // refusal of the account (#793) changes what the card may offer.
+    // A bare subscription starts no reads. Runtime preparation and verdicts follow the rows; while following a
+    // sign-in, a changed fact for the requested row affects only advice about starting another sign-in (#793).
     const releasePhaseFollow = store?.subscribe
         ? store.subscribe(() => {
             captureRoster();
-            if (ctl.active?.preparingRuntime || ctl.active?.verdict || ctl.active?.error) render();
+            const active = ctl.active;
+            if (active?.preparingRuntime || active?.verdict || active?.error
+                || (observedPending(active) && refusalToStart(active.harness, active.observed.requested)?.text !== painted.requestedRefusal)) render();
         })
         : () => {};
 
     function render() {
         preservePlace(paintCard);
     }
+
+    const locationRefused = (harness, profile) => Boolean(profile)
+        && accountLoginOutcome(store?.snapshot, harness, profile) === 'refused';
+    function refusalToStart(harness, { profile, named }) {
+        if (locationRefused(harness, profile)) return { location: true, text: fmt(LOCATION_UNAVAILABLE_SIGNIN_NOTE) };
+        const key = `${harness}\u0000${profile}`;
+        const edit = store?.accountRosterEdit?.(harness, profile);
+        const gone = !named && Boolean(profile) && (edit === 'removed' || (ctl.roster !== null && !ctl.roster.has(key)));
+        const text = String(signInWithheld(harness, profile) || '')
+            || (gone ? fmt('"{profile}" is no longer saved here. Add it again as a new account to sign it in.', { profile }) : '')
+            || (refuseDisabled && (edit === 'disabled' || ctl.roster?.get(key) === true)
+                ? fmt('"{profile}" is switched off here. Switch the account on before signing it in.', { profile }) : '');
+        return text ? { text } : null;
+    }
+    const refusedAfterVerdict = (active) => Boolean((active.verdict || active.error)
+        && store?.newer?.('accounts', active.verdictTicket) && locationRefused(active.harness,
+            active.profile || (!active.observed && resolvedJobProfileId(active.envelope))));
 
     function paintCard() {
         const active = ctl.active;
@@ -726,30 +690,37 @@ export function createLoginCardController({
         // positive "Installing…" claim alive off a dead read.
         const nowMs = now();
         const statusPayload = store?.error ? null : (store?.snapshot || null);
-        // The card's own row, as the same predicate the re-check uses reads it (#793).
-        const refused = Boolean(active.verdict || active.error)
-            && Boolean(store?.newer?.('accounts', active.verdictTicket))
-            && accountLoginOutcome(store.snapshot, active.harness,
-                active.profile || resolvedJobProfileId(active.envelope || {})) === 'refused';
-        const markup = loginCardHtml(active, nowMs, { mode, statusPayload, refused });
+        const refused = refusedAfterVerdict(active);
+        // Answer for the exact requested account (including unnamed starts), not the followed job's profile.
+        const requestedRefusal = active.observed && (observedPending(active) || active.verdict?.kind === 'reconciled')
+            ? refusalToStart(active.harness, active.observed.requested) : null;
+        const options = { mode, statusPayload, refused, requestedRefusal };
+        const refusalText = requestedRefusal?.text;
+        const markup = loginCardHtml(active, nowMs, options);
         // An answer that changes nothing leaves the DOM alone; one re-wording only this job's volatile slots
         // (SLOT_MASKS) leaves every control node alone too, so a held press survives the poll and its release
         // is one real click. Anything structural — another job, face or verdict — repaints the card instead.
-        const same = painted.card && painted.card === hostEl.firstElementChild && painted.active === active;
+        const sameJob = painted.active === active;
+        const same = sameJob && painted.card && painted.card === hostEl.firstElementChild;
+        painted.requestedRefusal = refusalText;
         if (same && painted.markup === markup) { writeInPlace(hostEl, active, statusPayload); return; }
-        const masked = loginCardHtml(active, nowMs, { mode, statusPayload, refused, slotMask: true });
+        const masked = loginCardHtml(active, nowMs, { ...options, slotMask: true });
         if (same && painted.masked === masked) { painted.markup = markup; writeInPlace(hostEl, active, statusPayload); return; }
-        // The swap wires the card too: an Advanced this job's owner opened is open again before focus returns into it.
+        // Read the previous job's actual disclosure state even if Setup replaced its host or toggle has not fired.
+        if (sameJob) for (const marker of DISCLOSURES) {
+            const old = (same ? hostEl : painted.card)?.querySelector?.(`[${marker}]`);
+            if (old) (active.disclosures ||= {})[marker] = old.open;
+        }
         const swap = () => { hostEl.innerHTML = markup; writeInPlace(hostEl, active, statusPayload); wireLoginCard(hostEl, active); };
         preserveCardFocus(hostEl, swap, same ? getDoc() : null);
-        painted = { card: hostEl.firstElementChild, active, markup, masked };
+        painted = { card: hostEl.firstElementChild, active, markup, masked, requestedRefusal: refusalText };
     }
 
     // In-place writes into a standing card, never re-mounting a control: drafts into their live fields (only
     // where they differ, so a caret never moves), the job's volatile words — one-time code, state line — into
     // the leaves the last full paint mounted, so a poll landing inside a press detaches nothing.
     function writeInPlace(hostEl, active, statusPayload) {
-        const line = active.preparingRuntime ? claudexorPreparationLine(statusPayload, active)
+        const line = active.preparingRuntime ? claudexorPreparationLine(statusPayload, active, fmt)
             : loginStatusLine(active.envelope || {});
         for (const [selector, prop, text] of [['[data-login-code-input]', 'value', active.inputValue],
             ['[data-profile-name-input]', 'value', active.profileNameValue],
@@ -761,10 +732,9 @@ export function createLoginCardController({
     }
 
     // A settled card repaints, asks the shared store for the rows it changed, and tells its host.
-    // The roster it asks for begins after any read already in flight, which may predate the sign-in (#793).
-    function announceSettled() {
+    function announceSettled(refresh = true) {
         render();
-        store?.refresh?.({ afterCurrent: true });
+        if (refresh) store?.refresh?.({ afterCurrent: true });
         onSettled();
     }
 
@@ -773,81 +743,65 @@ export function createLoginCardController({
         // shutdown. Each transition is an async section that reads and replaces
         // ctl.active across awaits (create POST while jobId is still '';
         // cancel DELETE while a start could run), so they must not interleave.
-        //
-        // It used to be a try-LOCK that DROPPED whatever arrived while another
-        // transition ran, and dropping a close is not a small loss: a Close
-        // pressed during the create POST answered "false" and vanished, the
-        // POST then installed a live job, and no DELETE was ever issued — the
-        // daemon kept running a sign-in for a card the owner had dismissed.
-        // Queued instead, every transition runs in order and observes the world
-        // the previous one left, so the close applies to the job it created.
+        // Queued, never dropped (the LIFECYCLE CONTRACT): each one observes the
+        // world the previous left, so a close applies to the job a create installed.
         const run = ctl.transitionChain.then(() => fn(), () => fn());
         ctl.transitionChain = run.then(() => {}, () => {});
         return run;
     }
 
     function wireLoginCard(hostEl, active) {
-        hostEl.querySelector('[data-open-signin]')?.addEventListener('click', (event) => {
-            // Keep modifier clicks native; handle Enter/touch before shell interception.
+        // Changed controls need a fresh gesture; a volatile in-place paint keeps the same card and its controls.
+        const card = hostEl.firstElementChild;
+        const current = () => ctl.active === active && !ctl.disposed && !active.closing
+            && getHost() === hostEl && hostEl.firstElementChild === card;
+        const link = hostEl.querySelector('[data-open-signin]');
+        link?.addEventListener('auxclick', event => { if (!current()) event.preventDefault(); });
+        link?.addEventListener('click', (event) => {
+            if (!current()) { event.preventDefault(); return; }
             if (event.defaultPrevented || (event.button != null && event.button !== 0)
                 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
             event.preventDefault();
-            const disclosure = deviceCodeDisclosure(active.envelope || {});
+            const disclosure = deviceCodeDisclosure(active.envelope);
+            if (!disclosure?.url) return;
             const doc = getDoc();
-            void openExternalViaHostBridge(disclosure?.url || '', {
+            void openExternalViaHostBridge(disclosure.url, {
                 win: doc?.defaultView || window, doc,
-            }).catch((error) => showToast(`Could not open sign-in link: ${error?.message || error}`, 'error'));
+            }).catch(error => showToast(fmt('Could not open sign-in link: {reason}', { reason: error?.message || error }),
+                'error', { translate: false }));
         });
-        hostEl.querySelector('[data-login-retry]')?.addEventListener('click', () => {
-            // NO preemptive stopJobPolling() here: if _startLocked refuses (the
-            // C7 cancel unproven, or a refusal: the job still live), the old poll
-            // must stay armed — it is the recovery path that clears the
-            // transient note and settles the real verdict. _startLocked stops
-            // polling itself once the previous job is terminal or provably
-            // cancelled.
-            begin(active.harness, active.profile, active.transport, undefined, active.named);
+        // Both presses request a new job through C7; neither stops the old poll before release is proved.
+        const restart = (selector, transport) => hostEl.querySelector(selector)?.addEventListener('click', () => {
+            if (current()) return begin(active.harness, active.profile, transport, undefined, active.named, current);
         });
-        hostEl.querySelector('[data-login-external-terminal]')?.addEventListener('click', () => {
-            // This is a NEW job through the same serialized release/custody
-            // guard as every other start. Never mutate the active job into a
-            // different transport and never auto-fallback.
-            begin(active.harness, active.profile, 'client_pty', undefined, active.named);
-        });
-        // Copy is a STEP of signing in here, so a non-secure origin or a
-        // desktop shell without the async clipboard must not leave a dead
-        // button: the shared helper falls back and always reports; each fact
-        // is read at click time — a poll's replaced envelope is the one copied.
+        restart('[data-login-retry]', active.transport);
+        restart('[data-login-external-terminal]', 'client_pty');
+        // Copy reads the latest in-place fact from the card on screen; the shared helper owns the fallback.
         const copyFact = (selector, text, okMessage) => hostEl.querySelector(selector)
-            ?.addEventListener('click', () => void copyTextWithToast(text(), { okMessage }));
+            ?.addEventListener('click', () => current() && void copyTextWithToast(text(), { okMessage }));
         copyFact('[data-copy-signin-link]', () => deviceCodeDisclosure(active.envelope || {})?.url || '', 'Sign-in link copied.');
         copyFact('[data-copy-device-code]', () => deviceCodeDisclosure(active.envelope || {})?.code || '', 'Code copied.');
         copyFact('[data-copy-attach]', () => active.attachCommand || '', 'Command copied.');
-        const advanced = hostEl.querySelector('[data-login-advanced]');
-        // The browser owns the disclosure, as it owns a draft: its state rides the job, never the markup
-        // (toggling it is no structural change), and a rebuilt card gets it back here.
-        if (advanced && active.advancedOpen) advanced.open = true;
-        advanced?.addEventListener('toggle', () => { active.advancedOpen = advanced.open; });
+        for (const marker of DISCLOSURES) {
+            const disclosure = hostEl.querySelector(`[${marker}]`);
+            if (disclosure && active.disclosures?.[marker]) disclosure.open = true;
+        }
         const draftField = (selector, key, submit) => {
             const field = hostEl.querySelector(selector);
-            field?.addEventListener('input', () => { active[key] = field.value; });
+            field?.addEventListener('input', () => { if (current()) active[key] = field.value; });
             field?.addEventListener('keydown', (event) => {
-                if (event.key === 'Enter') { event.preventDefault(); submit(active); }
+                if (event.key === 'Enter') { event.preventDefault(); if (current()) submit(active); }
             });
         };
         draftField('[data-login-code-input]', 'inputValue', submitCodeFromCard);
         draftField('[data-profile-name-input]', 'profileNameValue', submitProfileNameFromCard);
-        hostEl.querySelector('[data-profile-name-submit]')?.addEventListener('click', () => submitProfileNameFromCard(active));
-        hostEl.querySelector('[data-login-code-submit]')?.addEventListener('click', () => submitCodeFromCard(active));
-        hostEl.querySelector('[data-login-reconcile]')?.addEventListener('click', () => reconcile(active));
+        for (const [action, perform] of [['profile-name-submit', submitProfileNameFromCard], ['login-code-submit', submitCodeFromCard],
+            ['login-reconcile', reconcile], ['login-cancel', cancelObserved], ['login-follow', followObserved]]) {
+            hostEl.querySelector(`[data-${action}]`)?.addEventListener('click', () => current() && perform(active));
+        }
         hostEl.querySelector('[data-login-dismiss]')?.addEventListener('click', () => {
-            // Instant local acknowledgement: the close itself queues behind
-            // whatever transition is in flight (C7), and during a runtime
-            // install that wait is minutes — a silent queued click reads as a
-            // broken button. The close promise is RETURNED for harnesses that
-            // invoke the handler directly (the DOM discards listener returns),
-            // and the flag resets on settle only when this card is still the
-            // active one (a settled close usually cleared it).
-            if (active.closing) return undefined;
+            // A Close queued behind a runtime install still acknowledges the press immediately.
+            if (!current()) return undefined;
             active.closing = true;
             render();
             return close(active).finally(() => {
@@ -867,7 +821,7 @@ export function createLoginCardController({
         active.error = '';
     }
 
-    function showRecovery(active, result, fallbackDetail = '') {
+    function showRecovery(active, result, localDetail = '') {
         if (result.envelope) active.envelope = result.envelope;
         active.absent = false;
         active.custodyStatus = result.status;
@@ -876,7 +830,8 @@ export function createLoginCardController({
         active.verdict = {
             kind: 'recovery',
             reason: terminationReason(active.envelope) || 'custody_retained',
-            detail: String(result.error || fallbackDetail || '').trim(),
+            detail: String(result.error || '').trim(),
+            localDetail: result.error ? '' : localDetail,
         };
         stopAllPolling();
     }
@@ -891,8 +846,8 @@ export function createLoginCardController({
     // that landed while the DELETE was in flight is judged by the same release predicate and outranks an
     // unconfirmed cancel (`raced`); no "settled means gone" shortcut. Null when the card moved on meanwhile.
     async function cancelUnreleased(active, { shuttingDown = false } = {}) {
-        const result = await cancelLoginJob(active.jobId, fetchImpl);
-        if (ctl.active !== active || (ctl.disposed && !shuttingDown)) return null;
+        const result = observedAnswer(active, await cancelLoginJob(active.jobId, fetchImpl));
+        if (ctl.active !== active || (ctl.disposed && !shuttingDown) || (active.observed && !observedPending(active))) return null;
         const current = custodyResult(active.envelope, { absent: Boolean(active.absent) });
         const raced = result.status === LOGIN_CUSTODY_UNKNOWN && (current.status === LOGIN_CUSTODY_RELEASED
             || (active.verdict?.kind === 'recovery' && active.custodyStatus !== LOGIN_CUSTODY_UNKNOWN));
@@ -908,19 +863,8 @@ export function createLoginCardController({
         // are non-awaitable and must make every continuation inert NOW. The
         // monotone disposed flag plus active identity checks are the fence; a
         // second generation counter would duplicate that authority.
-        if (!ctl.active && ctl.detachedStatus) {
-            // Disposed or not: an empty slot with a remembered verdict answers
-            // that verdict — the same invariant _closeLocked and dispose hold.
-            // The per-card no-job close leaves {disposed:false, active:null,
-            // detachedStatus}, and fabricating absent/released here would be
-            // exactly the empty-slot release proof this seam forbids.
-            ctl.disposed = true;
-            stopAllPolling();
-            clearHost();
-            return ctl.detachedStatus;
-        }
-        const active = ctl.active;
-        const result = active ? cardCustody(active) : custodyResult(null, { absent: true });
+        // An empty slot may follow a Close that left a job open. Preserve that answer on this permanent exit.
+        const status = ctl.active ? cardCustody(ctl.active).status : ctl.detachedStatus || LOGIN_CUSTODY_RELEASED;
         ctl.disposed = true;
         ctl.pendingStart = null;
         stopAllPolling();
@@ -929,9 +873,9 @@ export function createLoginCardController({
         // idempotent, so a later dispose() releasing again is a no-op).
         try { releasePhaseFollow(); } catch (err) { /* detach must not throw */ }
         ctl.active = null;
-        ctl.detachedStatus = result.status;
+        ctl.detachedStatus = status;
         clearHost();
-        return result.status;
+        return status;
     }
 
     async function _closeLocked(expected, { shuttingDown = false } = {}) {
@@ -946,7 +890,7 @@ export function createLoginCardController({
             return custodyResult(null, { absent: true });
         }
         if (expected !== undefined && active !== expected) return custodyResult(null);
-        if ((active.error || active.needsProfile) && !active.jobId && !shuttingDown) {
+        if (active.observed || ((active.error || active.needsProfile) && !active.jobId && !shuttingDown)) {
             // Re-proved at EXECUTION time, not at click time: a close queued
             // during an in-flight create observes the world that create left.
             // When it failed without a job id there is nothing a DELETE can
@@ -961,7 +905,9 @@ export function createLoginCardController({
             ctl.active = null;
             ctl.detachedStatus = result.status;
             clearHost();
-            onSettled();
+            // A sign-in the card only followed (#5499) leaves the same way, shutdown included: no DELETE, told open.
+            if (active.observed && !shuttingDown && result.status !== LOGIN_CUSTODY_RELEASED) notify(observedLeftOpen(active));
+            if (!shuttingDown) onSettled();
             return result;
         }
 
@@ -998,8 +944,7 @@ export function createLoginCardController({
         }
         if (result.status === LOGIN_CUSTODY_UNKNOWN) {
             active.custodyStatus = LOGIN_CUSTODY_UNKNOWN;
-            active.error = 'Could not cancel this sign-in — it may still be running. '
-                + 'Try dismissing again once the daemon is reachable.';
+            active.error = fmt('Could not cancel this sign-in — it may still be running. Try dismissing again once the daemon is reachable.');
             if (shuttingDown) {
                 stopAllPolling();
                 clearHost();
@@ -1051,6 +996,7 @@ export function createLoginCardController({
         // Close already attempted cancellation and exposed recovery; the SECOND visible Close detaches.
         if (mine && (((active.error || active.needsProfile) && !active.jobId) || active.verdict?.kind === 'recovery')) {
             const result = detach();
+            if (active.observed && result !== LOGIN_CUSTODY_RELEASED) notify(observedLeftOpen(active));
             onSettled();
             return Promise.resolve(result);
         }
@@ -1065,11 +1011,15 @@ export function createLoginCardController({
             stopJobPolling();
             active.confirming = true;
             render();
-            const result = await reconcileLoginJob(active.jobId, fetchImpl);
+            const result = observedAnswer(active, await reconcileLoginJob(active.jobId, fetchImpl));
             if (ctl.active !== active || ctl.disposed) return custodyResult(null);
             active.confirming = false;
             if (result.envelope) active.envelope = result.envelope;
             if (result.absent) active.absent = true;
+            if (active.observed && result.status === LOGIN_CUSTODY_RELEASED) {
+                await settleObserved(active, loginVerdict(active.envelope));
+                return result;
+            }
             if (result.status === LOGIN_CUSTODY_RELEASED) {
                 dropError(active);
                 active.custodyStatus = LOGIN_CUSTODY_RELEASED;
@@ -1080,13 +1030,74 @@ export function createLoginCardController({
                 announceSettled();
                 return result;
             }
-            const detail = result.error || (result.status === LOGIN_CUSTODY_RETAINED
+            const detail = result.status === LOGIN_CUSTODY_RETAINED
                 ? 'Claudexor still cannot prove the previous sign-in process stopped. Check again later.'
-                : 'Could not check the previous sign-in process. Check again when the daemon is reachable.');
+                : 'Could not check the previous sign-in process. Check again when the daemon is reachable.';
             showRecovery(active, result, detail);
             render();
             return result;
         });
+    }
+
+    // A followed sign-in (#5499) that ended answers for the account asked for: Signed in only by a fresh roster read.
+    async function settleObserved(active, verdict) {
+        stopAllPolling();
+        dropError(active);
+        // A refusal can describe this sign-in only if the followed job actually names the requested account.
+        // Another account's outcome stays in its own roster row. An unnamed job cannot attest a refusal for it.
+        const bound = active.observed.job.profileId;
+        const confirms = observedEnded(active, verdict);
+        const checkRefusal = Boolean(bound && bound === active.profile && !active.absent
+            && ['succeeded', 'failed'].includes(active.envelope?.job?.state));
+        active.confirming = confirms || checkRefusal;
+        const current = () => ctl.active === active && !ctl.disposed;
+        const since = store?.ticket?.() ?? 0;
+        const readAccount = active.confirming;
+        if (readAccount) { render(); revealOnce(active); }
+        const check = readAccount && await confirmLoginLive(active.harness, active.profile,
+            { store, since, attempts: 1, isStale: () => !current() });
+        if (!current()) return;
+        const outcome = check?.outcome;
+        active.confirming = false;
+        active.verdict = { kind: checkRefusal && outcome === 'refused' ? 'refused'
+            : confirms && outcome === 'passed' ? 'success' : 'reconciled', reason: '' };
+        // The same read may inform retry availability without making a claim about the ended job.
+        active.verdictTicket = since;
+        announceSettled(!readAccount);
+        revealOnce(active);
+    }
+
+    // Its own Cancel, the one request that may end it, judged like any cancel; a poll that settled it meanwhile answered.
+    function cancelObserved(active) {
+        if (ctl.active !== active || !observedPending(active) || active.observed.cancelling) return Promise.resolve();
+        const show = reveal();
+        active.observed.cancelling = true;
+        observedUncertain(active);
+        render();
+        return withLoginTransition(async () => {
+            const judged = ctl.active === active && !ctl.disposed && observedPending(active) && (await cancelUnreleased(active))?.result;
+            if (ctl.active !== active || ctl.disposed) return;
+            active.observed.cancelling = false;
+            if (judged?.status === LOGIN_CUSTODY_RELEASED) await settleObserved(active, loginVerdict(active.envelope || {}));
+            else if (judged?.status === LOGIN_CUSTODY_RETAINED) showRecovery(active, judged);
+            else if (judged) observedUncertain(active);
+            if (judged && ctl.active === active && !ctl.disposed) { render(); show?.(getHost()); }
+        });
+    }
+
+    // The answer a followed sign-in's owner waits for is revealed once (the host's reveal); later answers only repaint.
+    function revealOnce(active) {
+        const show = ctl.active === active && active.observed?.show;
+        if (show) { active.observed.show = null; show(getHost()); }
+    }
+
+    // Lost contact is no end of it: Check again, or the agent's next start, follows the same sign-in anew.
+    function followObserved(active) {
+        if (ctl.active !== active || ctl.disposed || !observedPending(active) || !active.observed.lost) return;
+        active.observed.lost = false;
+        holdStatusPolling();
+        startJobPolling(true);
+        render();
     }
 
     function submitProfileNameFromCard(active) {
@@ -1106,7 +1117,7 @@ export function createLoginCardController({
         // A NAMED create is refused against the captured roster's switched-off account: the engine signs a disabled idempotently (credential_profile_exists) — "Signed in", Continue locked.
         const off = ctl.roster?.get(`${active.harness}\u0000${answer.profile}`) === true;
         if (off) {
-            active.profileNameNote = `"${answer.profile}" is switched off here. Switch the account on before signing it in.`;
+            active.profileNameNote = fmt('"{profile}" is switched off here. Switch the account on before signing it in.', { profile: answer.profile });
             render();
             return;
         }
@@ -1114,20 +1125,17 @@ export function createLoginCardController({
     }
 
     async function submitCodeFromCard(active) {
-        // Double-submit guard: one POST in flight at a time, and an accepted
-        // code is final — the button stays disabled after success.
-        if (!active || active.inputBusy || active.inputSent) return;
+        if (ctl.disposed || ctl.active !== active || active.closing || active.inputBusy || active.inputSent
+            || !loginCodeAvailable(active, refusedAfterVerdict(active))) return;
         const value = String(active.inputValue || '').trim();
         if (!value) return;
-        // The job may have finished while the user typed: render the verdict
-        // instead of posting into a dead job.
-        if (jobStateSummary(active.envelope || {}).terminal) { render(); return; }
         active.inputBusy = true;
         active.inputError = '';
         render();
         const result = await submitLoginInput(active.jobId, value, { fetchImpl });
-        if (ctl.active !== active) return;   // card closed while in flight
+        if (ctl.disposed || ctl.active !== active) return;
         active.inputBusy = false;
+        if (active.absent || active.confirming || (active.verdict && !loginPollContactLost(active))) return;
         if (result.ok) {
             active.inputSent = true;
         } else if (result.conflict === 'setup_input_not_applicable') {
@@ -1146,43 +1154,43 @@ export function createLoginCardController({
             // the Advanced fallback when one exists; otherwise say what is known.
             if (!jobStateSummary(active.envelope || {}).terminal && active.attachCommand) {
                 active.engineDegraded = true;
-                active.inputError = 'This engine cannot accept the code here — see Advanced below.';
+                active.inputError = fmt('This engine cannot accept the code here — see Advanced below.');
             } else {
-                active.inputError = 'The engine did not accept the code (the sign-in may have already finished).';
+                active.inputError = fmt('The engine did not accept the code (the sign-in may have already finished).');
             }
         } else {
-            active.inputError = result.error || 'Code submission failed; try again.';
+            active.inputError = result.error || fmt('Code submission failed; try again.');
+        }
+        // An accepted or no-longer-needed code can rearm only the same, still-offered job's passive poll.
+        if (active.inputSent && !active.closing && loginPollContactLost(active)
+            && loginCodeAvailable(active, refusedAfterVerdict(active))) {
+            holdStatusPolling();
+            startJobPolling(true, active.verdict);
         }
         render();
     }
 
     // The public pair (LIFECYCLE CONTRACT above); a card's own Retry and external terminal repeat its intent (`named`).
-    const start = (harness, profile, transport, answer) => begin(harness, profile, transport, answer, false);
-    const addAccount = (harness, name, transport, answer) => begin(harness, name, transport, answer, true);
+    const start = (harness, profile, transport, opening) => begin(harness, profile, transport, opening, false);
+    const addAccount = (harness, name, transport, opening) => begin(harness, name, transport, opening, true);
 
-    function begin(harness, profile, transport = '', answer = paint => paint(), named = false) {
+    function begin(harness, profile, transport = '', opening, named = false, stillOffered = () => true) {
         if (!harness || ctl.disposed) return Promise.resolve();
-        // Duplicate starts are COALESCED, not merely serialized: the queue guaranteed order, and order
-        // made an ordinary double-click into create → cancel → create — the second start ran the C7
-        // guard against the job the first one had just installed, DELETEd it, and created another,
-        // invalidating the device link the owner was reading. While a start for the same account is
-        // still settling, every caller shares its promise. The separator is spelled as a source escape
-        // rather than a literal NUL byte: one raw NUL makes ordinary search tools classify this module
-        // as binary and answer with SILENCE instead of "no match". Same key, same collisions.
+        const followAtPress = ctl.active?.harness === harness && observedHeld(ctl.active) ? ctl.active : null;
+        // Coalesce duplicate starts so a double-click cannot create → cancel → create. A press beside a held
+        // follow is eligible only for that follow; it must neither start a job nor absorb a new press after release.
         const key = `${harness}\u0000${profile || ''}\u0000${transport || ''}\u0000${named ? 'named' : ''}`;
-        // A repeated command shares the one operation but is still a command: the latest caller's
-        // view answers it, at once if the opening card already stands.
         const shared = ctl.pendingStart;
-        if (shared && shared.key === key) {
-            if (shared.answered) answer(render);
-            else shared.answer = answer;
+        if (shared?.key === key && shared.eligible()) {
+            // Setup's press has only a scroll token. Renew it even after the opening paint; an explicit token
+            // supplied by Settings remains its own unless a newer explicit press replaces it.
+            if (opening || !shared.opening) Object.assign(shared, { opening, show: opening || reveal() });
+            if (shared.answered) { render(); opening?.(getHost()); }
             return shared.promise;
         }
-        const pending = { key, answer, answered: false };
-        pending.promise = withLoginTransition(() => _startLocked(harness, profile, transport, named, (paint) => {
-            pending.answered = true;
-            pending.answer(paint);
-        }));
+        const pending = { key, opening, show: opening || reveal(), answered: false, eligible: () => (pending.answered || stillOffered())
+            && (!followAtPress || (ctl.active === followAtPress && observedHeld(followAtPress))) };
+        pending.promise = withLoginTransition(() => pending.eligible() && _startLocked(harness, profile, transport, named, pending));
         const clear = () => {
             if (ctl.pendingStart === pending) ctl.pendingStart = null;
         };
@@ -1199,34 +1207,33 @@ export function createLoginCardController({
         attachCommand: '', attachShell: '', setupLoginSource: '', error: '', problemCode: '', requiredActions: [],
         startedAtMs: now(), engineDegraded: false, inputValue: '', inputBusy: false, inputSent: false,
         inputError: '', inputNote: '', needsProfile: null, profileNameValue: '', profileNameNote: '',
-        verdict: null, confirming: false, advancedOpen: false, preparingRuntime: false, closing: false,
+        verdict: null, confirming: false, preparingRuntime: false, closing: false,
         installing: String(installing(harness) || ''), ...fields,
     });
 
     // `answer` wraps the one paint that answers this command: the opening card, or the open
     // sign-in that could not be released. Every later paint is an ordinary repaint.
-    async function _startLocked(harness, profile, transport, named, answer) {
+    async function _startLocked(harness, profile, transport, named, pending) {
         // Re-read after the queue wait: a shutdown may have been queued ahead of this start, and a
         // disposed controller must not create a job nobody will ever poll or cancel.
         if (ctl.disposed) return;
-        // A new card is a new custody story: the remembered verdict belonged to the card the
-        // queued close detached, not to this one.
-        ctl.detachedStatus = null;
+        const answer = (show = pending.opening) => {
+            pending.answered = true;
+            render();
+            show?.(getHost());
+        };
         captureRoster();
         const prev = ctl.active;
         let held = Boolean(prev?.jobId) && !loginReleaseProven(prev.envelope, { absent: Boolean(prev.absent) });
-        // The LIFECYCLE CONTRACT's refusals: one local decision before any cancel and on the create's threshold (a
-        // DELETE sent stands as answered); a running sign-in keeps its card. Both membership and the switched-off
-        // flag read the ONE captured roster above, so a later failed read keeps the proof it already answered.
-        const rosterKey = `${harness}\u0000${profile}`;
-        const listed = () => ctl.roster === null || ctl.roster.has(rosterKey);
-        const disabled = () => ctl.roster?.get(rosterKey) === true;
-        const gone = () => !named && Boolean(profile) && !listed();
-        const refusal = () => String(signInWithheld(harness, profile) || '')
-            || (gone() ? 'This account is no longer saved here. Add it again as a new account to sign it in.' : '')
-            || (refuseDisabled && disabled()
-                ? `"${profile}" is switched off here. Switch the account on before signing it in.` : '');
-        let sentence = refusal();
+        // The decision that paints the offer also guards the press. Recheck after DELETE: a row edit may land meanwhile.
+        let block = refusalToStart(harness, { profile, named });
+        if (block?.location) { notify(block.text); return; }
+        const prior = observedHeld(prev) && prev.harness === harness ? prev.observed.requested : null;
+        const requested = observedRequest(store, harness, { profile, transport, named }, prior);
+        if (observedStart(prev, harness, requested, block?.text, notify)) {
+            if (!block) { followObserved(prev); answer(pending.show); }
+            return;
+        }
         // C7 (plan roast, accepted): a NEW login may start only once release of the previous job is
         // PROVEN (loginReleaseProven): a terminal snapshot whose reason is not termination_unconfirmed,
         // a reconciliation that found the setup empty, or a job proven absent. A terminal
@@ -1234,23 +1241,32 @@ export function createLoginCardController({
         // NOT proof of release — a second job beside a possibly-live one races the daemon and orphans
         // the old job server-side. Centralized HERE so every entry point (Connect, Add account, Retry)
         // inherits the guard.
-        if (held && !sentence) {
+        if (held && !prev.observed && !block) {
             const result = (await cancelUnreleased(prev))?.result;
             if (!result) return;
             if (result.status !== LOGIN_CUSTODY_RELEASED) {
                 if (result.status === LOGIN_CUSTODY_RETAINED) showRecovery(prev, result);
                 if (result.status === LOGIN_CUSTODY_UNKNOWN) {
                     prev.custodyStatus = LOGIN_CUSTODY_UNKNOWN;
-                    prev.error = 'Could not cancel the active sign-in — it may still be running. '
-                        + 'Wait for it to finish, or dismiss it once the daemon is reachable.';
+                    prev.error = fmt('Could not cancel the active sign-in — it may still be running. Wait for it to finish, or dismiss it once the daemon is reachable.');
                 }
-                answer(render);
+                answer();
                 return;
             }
             held = false;
-            sentence = refusal();
+            block = refusalToStart(harness, { profile, named });
+            if (block?.location) {
+                // The cancel proved release. Retire its controls; the local refusal needs no new card or read.
+                stopAllPolling();
+                ctl.active = null;
+                ctl.detachedStatus = LOGIN_CUSTODY_RELEASED;
+                render();
+                notify(block.text);
+                return;
+            }
         }
-        if (sentence) {
+        if (block) {
+            const { text: sentence } = block;
             if (held) notify(sentence);
             else if (prev && cardCustody(prev).status === LOGIN_CUSTODY_UNKNOWN) {
                 // A lost create POST keeps custody unknown: the refusal must not fabricate release.
@@ -1259,10 +1275,11 @@ export function createLoginCardController({
             }
             else {
                 stopAllPolling();
+                ctl.detachedStatus = null;
                 ctl.active = freshCard(harness, profile, transport, named,
-                    { absent: true, custodyStatus: LOGIN_CUSTODY_RELEASED, error: sentence, gone: gone() });
+                    { absent: true, custodyStatus: LOGIN_CUSTODY_RELEASED, error: sentence });
             }
-            answer(render);
+            answer();
             return;
         }
         stopJobPolling();
@@ -1271,9 +1288,10 @@ export function createLoginCardController({
         const body = { harness, login_flow: 'device_auth' };
         if (profile) body.profile_id = profile;
         if (transport === 'client_pty') body.transport = transport;
+        ctl.detachedStatus = null;
         ctl.active = freshCard(harness, profile, transport, named, { preparingRuntime: true });
         const active = ctl.active;
-        answer(render);
+        answer();
         try {
             const resp = await fetchImpl('/api/claudexor/login', {
                 method: 'POST',
@@ -1283,6 +1301,16 @@ export function createLoginCardController({
             const data = await resp.json().catch(() => null);
             if (ctl.active !== active) return;
             if (!resp.ok) {
+                // Another running sign-in of the agent, named beside an untyped refusal (#5499): followed, or left to a queued Close.
+                const seen = resp.status === 409 && observedLogin(data, harness, requested);
+                if (seen && (active.closing || ctl.disposed)) { Object.assign(active, seen, { preparingRuntime: false }); return; }
+                if (seen) {
+                    ctl.active = freshCard(harness, '', '', false, seen);
+                    ctl.active.observed.show = pending.show;
+                    startJobPolling(true);
+                    render();
+                    return;
+                }
                 const actions = Array.isArray(data?.required_actions)
                     ? data.required_actions.map(String) : [];
                 const problemCode = typeof data?.code === 'string' ? data.code : '';
@@ -1321,12 +1349,12 @@ export function createLoginCardController({
             // forever, with no error and no way out. Fail here instead, where the error face and
             // its Try again already exist.
             const jobId = String(data?.job_id || '');
-            if (!jobId) throw new Error('the sign-in service returned no job id');
+            if (!jobId) throw new Error(fmt('the sign-in service returned no job id'));
             // Adopted BEFORE the body validation: a nonempty id names a job the daemon may be running
             // regardless of how malformed the rest of the answer is, and a queued close must be able to
             // DELETE it — the no-job detach is only for creates that produced no id.
             active.jobId = jobId;
-            if (!hasJobState(data)) throw new Error('the sign-in service returned no job');
+            if (!hasJobState(data)) throw new Error(fmt('the sign-in service returned no job'));
             active.preparingRuntime = false;
             active.envelope = data;
             active.attachCommand = String(data.attach_command || '');
@@ -1357,7 +1385,7 @@ export function createLoginCardController({
         render();
     }
 
-    function startJobPolling() {
+    function startJobPolling(immediate = false, resumedVerdict = null) {
         stopJobPolling();
         // #125: a setTimeout CHAIN, not an interval — the next tick is armed only after the previous
         // round-trip settled, so overlapping polls (and the out-of-order snapshot that overwrote a
@@ -1370,39 +1398,27 @@ export function createLoginCardController({
             ctl.jobTimer = 0;
             const active = ctl.active;
             if (!active?.jobId) return;
+            const previous = active.envelope;
             let envelope = null;
             let absent = false;
-            let readOk = false;
             try {
                 const resp = await fetchImpl(`/api/claudexor/login/${encodeURIComponent(active.jobId)}`, { cache: 'no-store' });
                 const data = await resp.json().catch(() => null);
-                // The CREATE answer is the only authority on whether this job has a
-                // copy-paste command: it issues one exactly for a client_pty job,
-                // while the poll route hands one back for every job including the
-                // daemon-transport codex device flow, which must never show it.
-                //
-                // A poll answer without a `job` object is a PROTOCOL failure, not
-                // a healthy read: the route answers {job, attach_command} on every
-                // success, so a 2xx carrying no job tells us nothing about the
-                // login. Counting it as a success reset the failure streak, and a
-                // stream of such answers polled forever — the documented ten-failure
-                // give-up was unreachable, and the card stayed pending for good.
-                const job = isJobEnvelope(data) ? data.job : null;
-                // …and an EMPTY job object is no more an answer than a missing
-                // one. The gateway normalizes a non-object engine reply to `{}`
-                // (`gateways/claudexor.py::setup_job_call`), so `{job:{}}` is
-                // reachable on the real wire, not hypothetical: twelve such
-                // polls left the verdict null and armed another timer, because
-                // each one reset the failure streak. A snapshot with no state
-                // says nothing about this login, so it counts as a failure.
+                // Only create can give this card an attach command. Missing/empty jobs count as failed reads
+                // (the gateway can project {}); a followed job must also match its identity and a known state.
                 if (resp.status === 404 || resp.status === 410) {
                     absent = true;
-                } else if (resp.ok && job && jobStateSummary(data).state) {
-                    envelope = data;
-                    readOk = true;
+                } else if (resp.ok && hasJobState(data) && observedFits(active, data)) {
+                    const { state, terminal } = jobStateSummary(data);
+                    if (!active.observed || (state === data.job.state && (terminal || observedActiveState(state)))) envelope = data;
                 }
             } catch (err) { /* transient poll failure; the chain retries with backoff */ }
-            if (ctl.disposed || !pollResponseApplies(active, ctl.active)) return;
+            if (ctl.disposed || !pollResponseApplies(active, ctl.active, resumedVerdict)) return;
+            if (resumedVerdict && (absent || envelope)) {
+                active.verdict = resumedVerdict = null;
+                delete active.verdictTicket;
+            }
+            if (absent && active.observed) { active.absent = true; void settleObserved(active, {}); return; }
             if (absent) {
                 active.absent = true;
                 active.custodyStatus = LOGIN_CUSTODY_RELEASED;
@@ -1412,52 +1428,46 @@ export function createLoginCardController({
                 announceSettled();
                 return;
             }
-            // ANY answer that CARRIED A JOB (a pending snapshot included) resets the
-            // failure streak — a legitimate multi-minute sign-in must never trip
-            // give-up — and everything else counts toward the same bounded give-up.
-            consecutiveFailures = readOk ? 0 : consecutiveFailures + 1;
-            if (envelope) active.envelope = envelope;
-            if (readOk && active.error) {
-                // A successful job read re-establishes the true state: the cancel-failure note (a Dismiss
-                // whose DELETE the daemon never confirmed) is TRANSIENT and must not mask a live/terminal
-                // face forever — a recovered daemon + succeeded login used to leave the card stuck on the
-                // cancel-error face while the account row said connected. Fatal START errors never
-                // reach this line: a job that failed to create has no jobId and is never polled.
-                dropError(active);
-                active.custodyStatus = '';
-            }
+            // Terminal evidence can win a cancel race. A pending snapshot cannot restore steps if the
+            // cancel is in flight or its answer retired the snapshot this GET started from.
+            if (active.observed && (previous !== active.envelope || (active.observed.cancelling && envelope))
+                && !jobStateSummary(envelope).terminal) { schedule(JOB_POLL_MS); return; }
+            consecutiveFailures = envelope ? 0 : consecutiveFailures + 1;
+            if (envelope) {
+                active.envelope = envelope;
+                // A successful read lifts a transient cancel-error face; a refused create has no job to poll.
+                if (active.error || active.observed) { dropError(active); active.custodyStatus = ''; }
+            } else if (active.observed) observedUncertain(active);
             const verdict = loginVerdict(active.envelope || {});
             if (verdict.kind !== 'pending') {
-                settleVerdict(active, verdict);
+                if (active.observed && verdict.kind !== 'recovery') void settleObserved(active, verdict); else settleVerdict(active, verdict);
                 return;
             }
             const next = nextJobPollDelay(consecutiveFailures);
-            if (next.giveUp) {
+            const lost = next.giveUp && Boolean(active.observed);
+            if (lost) active.observed.lost = true;
+            if (next.giveUp && !lost) {
                 // Contact with the job is lost, NOT the login: the sign-in may
                 // well have completed. The EXISTING typed unconfirmed verdict path
                 // owns this face. Deliberately NOT active.error — its Try-again
                 // would start a SECOND login while the old jobId may still be
                 // live; a fresh attempt goes through Close (which DELETEs a
                 // non-terminal job) or the account row once the daemon answers.
-                active.verdict = {
-                    kind: 'unconfirmed',
-                    reason: 'job_poll_lost_contact',
-                    // Its verdict line already advises Refresh, unless Google's
-                    // refusal of the account makes that moot (#793).
-                    detail: 'Lost contact with the sign-in job — the sign-in may still have completed.',
-                };
+                releaseStatusPolling();
+                if (resumedVerdict) return; // The accepted code was sent; another unanswered read proves nothing new.
+                active.verdict = { kind: 'unconfirmed', reason: 'job_poll_lost_contact' };
                 // …nor may a cancel-failure note mask this verdict with its own
                 // Try again. The custody that note proved unknown stays, so a
                 // later Close repeats the DELETE.
                 dropError(active);
-                releaseStatusPolling();
                 announceSettled();
                 return;
             }
             render();
-            schedule(next.delayMs);
+            revealOnce(active);
+            if (lost) releaseStatusPolling(); else schedule(next.delayMs);
         };
-        schedule(nextJobPollDelay(0).delayMs);
+        schedule(immediate ? 0 : nextJobPollDelay(0).delayMs);
     }
 
     async function settleVerdict(active, verdict) {
@@ -1469,6 +1479,7 @@ export function createLoginCardController({
                 releaseStatusPolling();
             }
             announceSettled();
+            revealOnce(active);
             return;
         }
         // The verify-race: never declare failure off one stale verification read
@@ -1483,11 +1494,10 @@ export function createLoginCardController({
         // job's OWN resolved profile when the engine names one — the engine
         // resolves an empty family's login onto its bootstrap registry row, and
         // only that row can confirm it (resolvedJobProfileId).
-        const rowAddress = active.profile
-            || resolvedJobProfileId(active.envelope || {}) || '';
+        const rowAddress = active.profile || resolvedJobProfileId(active.envelope || {}) || '';
         const check = await confirmLoginLive(active.harness, rowAddress, {
             store, since,
-            isStale: () => ctl.active !== active,
+            isStale: () => ctl.disposed || ctl.active !== active,
         });
         if (ctl.active !== active || ctl.disposed) return;
         active.confirming = false;
@@ -1498,8 +1508,8 @@ export function createLoginCardController({
         // the newest committed snapshot is judged with the same predicate
         // before "unconfirmed" may be said, when a roster read begun after
         // `since` produced it (#793).
-        const outcome = check.outcome || accountLoginOutcome(store?.newer?.('accounts', since) ? store.snapshot : null,
-            active.harness, rowAddress);
+        const outcome = check.outcome || accountLoginOutcome(accountsSince(store, since),
+            active.harness, rowAddress, { requireCurrent: true });
         // An exhausted window is not a failure verdict: the job's own read was
         // already judged unproven, and the account row often appears a tick after
         // the bounded re-poll gives up. Say that, and say where to look. Google's
@@ -1514,14 +1524,10 @@ export function createLoginCardController({
     }
 
     /**
-     * Shut the controller down: wait for an in-flight transition (a create POST
-     * owns the queue while its job id is still unknown), then run the SAME
-     * proven-cancel path Close uses, and clear the host either way.
-     *
-     * It used to be synchronous and blind: it cleared `ctl.active`, released
-     * the hold and returned — with no DELETE for a live job and the rendered
-     * card still on screen. Both matter beyond Settings, because the onboarding
-     * wizard mounts this controller on a step the owner can cancel mid-login.
+     * Shut the controller down: wait for an in-flight transition (a create POST owns the queue while its job id is
+     * still unknown), then run the SAME proven-cancel path Close uses (a sign-in it only followed stays running,
+     * #5499), and clear the host either way: the onboarding wizard mounts this controller on a step the owner can
+     * cancel mid-login, so neither a live job nor its card may outlive it.
      *
      * @returns {Promise<string>} typed custody status. The host chooses when to
      *        call synchronous `detach()` after consuming retained/unknown.

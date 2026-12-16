@@ -327,11 +327,11 @@ Caller-owned raw connections must also close before rename on every platform.
 At normal interpreter exit the pool closes before Python clears the inode registry
 and its locks; thread exit closes that thread's connections earlier.
 
-- `enforced`: SQLite's own file locks. Pre-send reservation and the local
-  dispatch claim probe `usage_store.hold` without waiting; `_usage_wait.retry_presend`
-  paces proven contention after rollback and release. A direct turn rechecks its bound after sleep;
-  expiry in the final local submission wait proves no handoff and permits release of the claim.
-  Maintenance keeps its own wait and ordinary COMMIT can drain readers; the claim commits without waiting.
+- `enforced`: SQLite locks. Reservations and local claims probe `hold` immediately;
+  `_usage_wait.retry_presend` paces rolled-back contention off locks. Direct turns recheck their bound.
+  Final submission expiry proves no handoff and permits release. Unsent Live replacements (§13) read
+  published money under that same bound; open sockets do not. Delivery claims commit without waiting;
+  ordinary COMMIT can drain readers and maintenance retains its own wait.
 - `name` (the probe's name tier: Drive, FUSE, NFS without kernel locks):
   SQLite opens with `unix-none`/`win32-none` (no locking of its own) and EVERY
   access, reads included, runs inside the existing name-protocol money lock
