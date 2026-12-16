@@ -1,7 +1,7 @@
 /** Web UI orchestrator: shared state, navigation, page init, WS startup. */
 
 import { createWS } from './modules/ws.js';
-import { apiClient, apiFetch, fetchJson } from './modules/api_client.js';
+import { apiClient, fetchJson } from './modules/api_client.js';
 import { documentScope, forgetProjectPreviews, forgetUnlistedProjectPreviews, previewsRefused, provenScope } from './modules/chat_preview.js';
 import { loadVersion } from './modules/utils.js';
 import { bindScrollFade, replaceScrollFade } from './modules/scroll_fade.js';
@@ -24,7 +24,7 @@ import { startVoice } from './modules/voice_controls.js';
 import { projectRoomOptions, startConversations } from './modules/conversation_controls.js';
 import { createNotificationActivation, getNotifier } from './modules/notifications.js';
 import { showToast } from './modules/toast.js';
-import { captureObserverMode, noteReadAhead, onReadAheadChange, ownerReads, readAheadFor, unreadCount } from './modules/read_ahead.js';
+import { captureObserverMode, createSharedSeenReader, noteReadAhead, onReadAheadChange, ownerReads, readAheadFor, readInitialPreferences, unreadCount } from './modules/read_ahead.js';
 import { openNewProjectDialog, openProjectRowMenu, repositionProjectRowMenu } from './modules/project_create.js';
 
 import { initLogs } from './modules/logs.js';
@@ -295,16 +295,19 @@ function updateUnreadBadge() {
 // Main's first known snapshot seeds a never-set cursor; arrivals after it still need a covering paint.
 let mainBaselineRevision = null, mainSeedWrite = null;
 let mainOpening = true;  // the app's start opens Main once, unless the reader moved it first (DESIGN "Unread")
-function observeMainRevision(revision) {
+function observeMainRevision(revision, reconcile = true) {
     if (Number.isSafeInteger(revision)) state.mainVisibleRevision = revision;
     if (!Number.isSafeInteger(state.mainVisibleRevision)) return;
     mainBaselineRevision ??= state.mainVisibleRevision;
-    if (document.hidden || document.hasFocus?.() === false) return void updateUnreadBadge();
-    // A cursor no read has answered yet is unknown, not unset: read it again, set nothing.
-    if (!state.mainSeenLoaded) { refreshSharedProjectSeen(); return; }
-    if (state.mainSeenRevision === null) void seedMainCursor();
-    else if (mainUnreadCount() > 0) {
+    if (document.hidden) return void updateUnreadBadge();
+    const focused = document.hasFocus?.() !== false, unread = mainUnreadCount() > 0;
+    // A visible window can observe another client's reads without offering an ACK of its own.
+    if (reconcile && (!state.mainSeenLoaded || unread || (state.mainSeenRevision === null && (!focused || !ownerReads())))) {
         refreshSharedProjectSeen();
+    }
+    if (!focused || !state.mainSeenLoaded) return void updateUnreadBadge();
+    if (state.mainSeenRevision === null) void seedMainCursor();
+    else if (unread) {
         if (mainOpening) enterMain('land'); else void acknowledgeMainAfterPaint();
     }
     mainOpening = false;
@@ -330,10 +333,10 @@ function enterMain(how = 'return', offerRead = true) {
 // The shared cursor only moves forward here (a stale answer never revives a read number). Only an answer that
 // carries the key knows it: a failed read leaves it unknown, and an unknown cursor is never initialized.
 function mergeMainSeenRevision(prefs) {
-    if (!prefs || typeof prefs !== 'object' || !('main_seen_revision' in prefs)) return false;
+    const value = prefs?.main_seen_revision;
+    if (prefs?.unreadable === true || (value !== null && !Number.isSafeInteger(value))) return false;
     noteReadAhead(prefs);  // what the owner read in full in another room (read_ahead.js)
     state.mainSeenLoaded = true;
-    const value = prefs.main_seen_revision;
     const advanced = Number.isSafeInteger(value) && value > (state.mainSeenRevision ?? -1);
     if (advanced) state.mainSeenRevision = value;
     updateUnreadBadge();
@@ -1294,15 +1297,16 @@ function mergeProjectSeenRevisions(cursors) {
     return advanced;
 }
 
-// Another client may already have read what this one still shows unread. Each state snapshot
-// or complete list that shows unread, in any row the list counts, re-reads the shared cursors, one read at a time.
-let sharedSeenRead = null;
-function refreshSharedProjectSeen() {
-    sharedSeenRead ||= fetchJson('/api/ui/preferences', { cache: 'no-store' })
-        .then((prefs) => { mergeMainSeenRevision(prefs); return mergeProjectSeenRevisions(prefs?.project_seen_revision); },
-            () => false)
-        .finally(() => { sharedSeenRead = null; });
+function applySharedSeen(prefs) {
+    const firstMainRead = !state.mainSeenLoaded;
+    mergeMainSeenRevision(prefs);
+    mergeProjectSeenRevisions(prefs.project_seen_revision);
+    // Whichever GET first supplies the cursor can finish the opening, but does not demand another GET.
+    if (firstMainRead && state.mainSeenLoaded) observeMainRevision(null, false);
 }
+
+// Reconcile against other clients on the existing state/list cadence, one read at a time.
+const refreshSharedProjectSeen = createSharedSeenReader(applySharedSeen, () => !document.hidden);
 
 // The feed changed: the list repaints its keyed rows (projects_nav.js), so focus and menu anchors survive a reorder.
 function paintProjectsNav() {
@@ -1462,17 +1466,12 @@ window.addEventListener('ouro:open-widgets', async (event) => {
 });
 
 onReadAheadChange(() => { updateUnreadBadge(); mergeProjectSeenRevisions(); });  // a message read in full elsewhere
-apiFetch('/api/ui/preferences', { cache: 'no-store' })
-    .then((r) => (r.ok ? r.json() : null))
+readInitialPreferences()
     .then((prefs) => {
-        mergeProjectSeenRevisions(prefs?.project_seen_revision);
-        mergeMainSeenRevision(prefs);
-        observeMainRevision(null);
         setupResizablePanels(prefs || {});
-        // Re-evaluate unread now that revision cursors are known.
-        if (Array.isArray(lastProjectRows)) { knownProjectsJson = null; renderProjectsNav(lastProjectRows, Array.from(state.projectChatIds || [])); }
+        if (prefs) applySharedSeen(prefs);
     })
-    .catch(() => setupResizablePanels({}));
+    .catch((error) => console.error('UI preferences setup failed:', error));
 
 // The interface language is an install-wide setting, not a UI preference: the gateway
 // answers the chosen tag and the memory the overlay paints from at /api/ui/i18n. Other
@@ -1492,14 +1491,14 @@ window.addEventListener('ouro:language-changed', () => {
     patchProjectActivityMarkers(projectActivityIndex);
 });
 
-ws.on('open', () => {
+ws.on('open', ({ offerStateRead } = {}) => {
     activitySocketDisconnected = false;
     stateSnapshots.retire();
     markProjectActivityUnknown();
-    refreshProjectsNav(true); // the in-flight read predates the socket: one coalesced post-open read
-    projectsNav.refresh();    // a find or browse in progress may have missed a change while the socket was down
-    pendingBootRead().then(refreshDictionary); // every open, the first too: a frame sent before this subscription was missed (behind the boot read, whose older answer must not land last)
-    loadVersion(); // a page the reload decision keeps may now face a core of another version
+    if (offerStateRead) offerStateRead(stateSnapshots.readForOpen, stateSnapshots.readForRecovery); else refreshProjectsNav();
+    projectsNav.refresh();    // recover missed registry changes while searching or browsing
+    pendingBootRead().then(refreshDictionary); // every open, behind the boot dictionary read
+    loadVersion();
 });
 ws.on('close', () => {
     activitySocketDisconnected = true;

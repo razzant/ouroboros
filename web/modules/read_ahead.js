@@ -8,7 +8,58 @@
 // taller than its box) shows only its viewport of it: all of its content must have been in view, by
 // parts while it scrolls too. Rows an overlay lies over are not in view (`visibleRows`).
 
-import { fetchJson } from './api_client.js';
+import { apiFetch, fetchJson, withinRequestLifetime } from './api_client.js';
+
+const record = (value) => Boolean(value && typeof value === 'object' && !Array.isArray(value));
+const readablePreferences = (prefs) => record(prefs) && prefs.unreadable !== true;
+const completeSeenSnapshot = (prefs) => (prefs.main_seen_revision === null || Number.isSafeInteger(prefs.main_seen_revision))
+    && record(prefs.project_seen_revision) && record(prefs.read_ahead_revisions);
+
+function readPreferences(etag = '') {
+    return withinRequestLifetime(async (signal) => {
+        const response = await apiFetch('/api/ui/preferences', { cache: 'no-store', signal,
+            headers: etag ? { 'If-None-Match': etag } : undefined });
+        return { response, prefs: response.ok ? await response.json() : null };
+    });
+}
+
+/** Boot restores widths once; its older response can contribute cursor facts, but never the poll validator. */
+export function readInitialPreferences() {
+    return readPreferences().then(({ prefs }) => readablePreferences(prefs) ? prefs : null, () => null);
+}
+
+/** Shared cursor polling is independent of boot; only a complete, applied poll can supply its validator. */
+export function createSharedSeenReader(apply, canPoll) {
+    let etag = '', pending = null, dispatched = false, trailing = false;
+    function refresh() {
+        if (pending) {
+            trailing ||= dispatched && canPoll();
+            return pending;
+        }
+        // Main and Projects can ask in the same snapshot's application. Let both join before dispatch.
+        pending = Promise.resolve().then(async () => {
+            if (!canPoll()) return null;
+            dispatched = true;
+            const sentTag = etag;
+            const { response, prefs } = await readPreferences(sentTag);
+            dispatched = false;
+            const tag = response.headers.get('ETag');
+            if (response.status === 304 && sentTag && tag === sentTag) return null;
+            etag = '';
+            if (!readablePreferences(prefs)) return null;
+            apply(prefs);
+            if (response.status === 200 && completeSeenSnapshot(prefs) && /^(W\/)?"[!#-~\x80-\xff]*"$/.test(tag || '')) etag = tag;
+            return prefs;
+        }).catch(() => { etag = ''; return null; }).finally(() => {
+            const again = trailing;
+            pending = null;
+            dispatched = trailing = false;
+            if (again && canPoll()) void refresh();
+        });
+        return pending;
+    }
+    return refresh;
+}
 
 let spans = {};  // {chat_id: [[from, to], ...]}: the host's answers, joined (a later answer may arrive first)
 const listeners = new Set();

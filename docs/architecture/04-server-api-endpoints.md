@@ -148,7 +148,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | DELETE | `/api/circles/{circle_id}` | |
 | POST | `/api/owner/capability-ack` | |
 | GET | `/api/ui/contributions` | live controls, speech providers, offers |
-| GET | `/api/ui/preferences` | |
+| GET | `/api/ui/preferences` | conditional 304; matching saved bytes skip parsing (CLIENT_CONTRACT §9); one warning traceback per unreadable episode, every GET still reads |
 | POST | `/api/ui/preferences` | |
 | POST | `/api/ui/holds` | |
 | GET | `/api/ui/i18n` | language, translation memory; never generates |

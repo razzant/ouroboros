@@ -10,6 +10,7 @@ import { STATE_READ_LIFETIME_MS as LIFETIME, readState } from '../modules/api_cl
 import { createStateSnapshotSequencer, readStateSnapshot } from '../modules/state_snapshots.js';
 import { createChatInstance } from '../modules/chat.js';
 import { initEvolution } from '../modules/evolution.js';
+import { roomSocket } from '../modules/room_retire.js';
 import { WS } from '../modules/ws.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
 import { installDomDouble } from './dom_double.js';
@@ -172,31 +173,62 @@ test('a read whose body never arrives fails once at its lifetime, releasing its 
     assert.deepEqual([p.unavailable.length, tr.calls.length], [1, 2], 'no timer of a settled read fires later');
 });
 
-test('a reconnect burst admits one new read per logical request, never one for the retired read', async (t) => {
-    const tr = transport([{ hang: 'fetch' }]);  // every read waits for the test
+for (const moved of [false, true]) {
+    test(`a promoted follow-up ${moved ? 'cannot cover' : 'covers'} a forced reader ${moved ? 'across a newer order' : 'before dispatch'}`, async (t) => {
+        const tr = transport([{ hang: 'fetch' }, { body: FIRST }, { body: FRESH }]);
+        withFetch(t, tr.fetch);
+        const p = page();
+        const offline = p.read();
+        await flush();
+        const queued = p.read(true);
+        p.snapshots.retire();  // promotes queued synchronously, before its transport starts
+        if (moved) p.snapshots.begin();  // projectsNav.noteChange takes a newer order after a confirmed pin
+        await Promise.all([offline, queued, p.read(true), p.read()]);
+        assert.equal(tr.calls[0].signal.aborted, true);
+        assert.equal(tr.calls.length, moved ? 3 : 2);
+        assert.deepEqual(p.applied, moved ? ['first', 'fresh'] : ['first']);
+        assert.deepEqual(p.unavailable, []);
+    });
+}
+
+for (const queued of [false, true]) {
+    test(`extra open waiters share the ${queued ? 'queued' : 'same-turn'} read's wire outcome`, async (t) => {
+        const tr = transport([{ hang: 'fetch' }]);
+        withFetch(t, tr.fetch);
+        const p = page();
+        if (queued) {
+            void p.read();
+            await flush();
+        }
+        const waiters = [observe(p.snapshots.readForOpen()), observe(p.snapshots.readForOpen())];
+        await flush();
+        assert.equal(tr.calls.length, 1);
+        assert.ok(waiters.every(({ settled }) => !settled));
+        if (queued) {
+            tr.calls[0].release(FIRST);
+            await flush();
+            assert.equal(tr.calls.length, 2);
+            assert.ok(waiters.every(({ settled }) => !settled), 'both wait for the follow-up, not the old answer');
+        }
+        tr.calls.at(-1).release({ ...FRESH, sha: 'wire' });
+        await flush();
+        assert.deepEqual(waiters.map(({ value }) => value?.state?.sha), ['wire', 'wire']);
+        assert.deepEqual(p.applied, queued ? ['first', 'fresh'] : ['fresh']);
+    });
+}
+
+test('all joined open waiters settle without wire facts when the read is retired', async (t) => {
+    const tr = transport([{ hang: 'fetch' }]);
     withFetch(t, tr.fetch);
     const p = page();
-    observe(p.read(false));  // the periodic read in flight when the socket reopens; it never answers
+    const waiters = [observe(p.snapshots.readForOpen()), observe(p.snapshots.readForOpen())];
     await flush();
-    // ws 'open' in app.js listener order: Main's forced read (initChat), app.js's retire() and forced read,
-    // then Evolution's forced read; a poll tick lands in the same turn.
-    const main = observe(p.read(true));
     p.snapshots.retire();
-    const app = observe(p.read(true));
-    const evolution = observe(p.read(true));
-    const tick = observe(p.read(false));
     await flush();
+    assert.deepEqual(waiters.map(({ value }) => value), [null, null]);
+    assert.equal(tr.calls.length, 1);
     assert.equal(tr.calls[0].signal.aborted, true);
-    assert.equal(tr.calls.length, 2, 'Main\'s forced read, queued behind the retired one, starts at once');
-    tr.calls[1].release(FIRST);
-    await flush();
-    assert.equal(main.settled && tick.settled, true);
-    assert.equal(tr.calls.length, 3, 'the two forced callers after the retirement share one successor');
-    tr.calls[2].release(FRESH);
-    await flush();
-    assert.equal(app.settled && evolution.settled, true);
-    assert.deepEqual(p.applied, ['first', 'fresh']);
-    assert.equal(tr.calls.length, 3, 'no further read is owed');
+    assert.deepEqual(p.unavailable, []);
 });
 
 // ---------------------------------------------------------------- the page's real readers
@@ -214,10 +246,10 @@ function appRefreshProjectsNav(stateSnapshots) {
     return new Function('stateSnapshots', 'readStateSnapshot', `${text}\nreturn refreshProjectsNav;`)(stateSnapshots, readStateSnapshot);
 }
 
-function mountRoom(t, tr, chatId = 1) {
+function mountRoom(t, tr, chatId = 1, roomView = null) {
     const env = installDom(tr.fetch);
     const handlers = new Map();
-    const socket = {
+    const socket = roomView || {
         connects: 0,
         connect() { this.connects += 1; },
         on(type, fn) { (handlers.get(type) || handlers.set(type, new Set()).get(type)).add(fn); return () => handlers.get(type)?.delete(fn); },
@@ -233,13 +265,276 @@ function mountRoom(t, tr, chatId = 1) {
     chat = createChatInstance({ ws: socket, state, updateUnreadBadge() {}, stateSnapshots, chatId, idPrefix: 'chat',
         mountEl: env.mount, asPanel: chatId !== 1, projectId: chatId === 1 ? '' : `project-${chatId}` });
     t.after(() => { chat.destroy(); restoreDom(env.prior); });  // hooks run in order: the instance first
-    return { socket, stateSnapshots, state, unavailable };
+    return { socket, stateSnapshots, state, unavailable, chat };
 }
 
 const chatHistory = (url) => (url.startsWith('/api/chat/history') ? { messages: [], window: { complete: true } } : { active_direct_turns: [] });
 const assistantText = () => (globalThis.document.byId.get('chat-messages')?.children || [])
     .filter((node) => node.classList?.contains('chat-bubble') && node.classList.contains('assistant'))
     .map((node) => node.innerHTML).join('\n');
+
+/** Test the actual registration in app.js alongside chat.js and ws.js. Other shell hooks are irrelevant to census. */
+function attachAppState(t, ws, stateSnapshots) {
+    const source = APP_SOURCE.match(/^ws\.on\('open',[^]*?(?=^ws\.on\('close')/m)?.[0];
+    assert.ok(source, 'the page registers its open listener');
+    new Function('ws', 'stateSnapshots', 'refreshProjectsNav', 'markProjectActivityUnknown', 'projectsNav',
+        'pendingBootRead', 'refreshDictionary', 'loadVersion', `let activitySocketDisconnected; ${source}`)(
+        ws, stateSnapshots, appRefreshProjectsNav(stateSnapshots), () => {}, { refresh() {} },
+        () => Promise.resolve(), () => {}, () => {});
+    const end = ws.on('close', () => stateSnapshots.retire());
+    t.after(end);
+}
+
+function socketFixture(t) {
+    const advance = clock(t);
+    const prior = globalThis.WebSocket;
+    class Wire {
+        static CONNECTING = 0;
+        static OPEN = 1;
+        readyState = 0;
+        sent = [];
+        send(frame) { this.sent.push(JSON.parse(frame)); }
+        close() { this.readyState = 3; this.onclose(); }
+    }
+    globalThis.WebSocket = Wire;
+    const ws = new WS('ws://fixture');
+    const open = () => { ws.connect(); ws.ws.readyState = Wire.OPEN; ws.ws.onopen(); };
+    t.after(() => { t.mock.timers.reset(); globalThis.WebSocket = prior; });
+    return { ws, open, advance };
+}
+
+test('the real room header, app open listener and WS share one post-retire wire read in both orders', async (t) => {
+    const { ws, open } = socketFixture(t);
+    const tr = transport([
+        { body: { ...FIRST, task_bindings_revision: 'boot+map', task_bindings: { t1: { project_id: 'alpha' } } } },
+        { body: { ...FRESH, sha: 'current', task_bindings_revision: 'boot+map', task_bindings_unchanged: true } },
+        { hang: 'fetch' },  // an offline poll in flight when the socket returns
+        { hang: 'fetch' },  // census the reopened socket owns
+    ], chatHistory);
+    const view = roomSocket(ws);
+    const main = mountRoom(t, tr, 1, view);
+    const header = t.mock.method(main.chat, 'hydrateStateSnapshot');
+    const gate = t.mock.method(main.stateSnapshots, 'gate');
+    await flush();
+    attachAppState(t, ws, main.stateSnapshots);  // before it is reattached, the room receives 'open' first
+    open();
+    await flush();
+    assert.deepEqual(tr.calls.map((call) => call.url), ['/api/state', '/api/state?bindings_since=boot%2Bmap']);
+    assert.equal(ws._lastSha, 'current');
+    assert.equal(header.mock.calls.at(-1).arguments[0].spent_usd, 1.25);
+    assert.deepEqual(main.stateSnapshots.latest().task_bindings, { t1: { project_id: 'alpha' } });
+
+    ws.ws.close();
+    view.pause(); view.resume();  // disconnected: only reattach, no synthetic open or history reset
+    const offline = observe(appRefreshProjectsNav(main.stateSnapshots)(false));
+    await flush();
+    open();  // now app's retire/offer runs before the room listener
+    await flush();
+    assert.equal(tr.calls.length, 4, 'only one post-open read after the hung offline poll');
+    assert.equal(offline.settled && tr.calls[2].signal.aborted, true);
+    assert.equal(tr.calls[3].url, '/api/state?bindings_since=boot%2Bmap');
+    tr.calls[3].release({ ...FIRST, sha: 'current' });
+    await flush();
+    assert.equal(main.stateSnapshots.latest()?.marker, 'first');
+    assert.equal(header.mock.calls.at(-1).arguments[0].spent_usd, 0.5);
+    assert.equal(gate.mock.calls.filter((call) => call.arguments[0] === true).length, 2, 'the mounted room forced a read on both opens');
+    assert.equal(tr.calls.length, 4);
+});
+
+test('the shared version read retries a 503 while the page is hidden and then publishes the recovered census', async (t) => {
+    const { ws, open, advance } = socketFixture(t);
+    const tr = transport([{ status: 503 }, { body: { ...FRESH, sha: 'current' } }]);
+    withFetch(t, tr.fetch);
+    const env = installDomDouble(); t.after(env.restore);
+    env.doc.hidden = true;
+    const p = page();
+    attachAppState(t, ws, p.snapshots);
+    open();
+    await flush();
+    assert.equal(tr.calls.length, 1);
+    assert.equal(p.unavailable.length, 1);
+    assert.equal(ws._lastSha, null);
+    await advance(2000);
+    assert.equal(tr.calls.length, 2);
+    assert.deepEqual(p.applied, ['fresh']);
+    assert.equal(ws._lastSha, 'current');
+    assert.equal(ws._postOpenRetryTimer, null);
+});
+
+test('a hung page poll cannot delay the socket retry; its late body cannot replace the recovered census', async (t) => {
+    const { ws, open, advance } = socketFixture(t);
+    const tr = transport([{ status: 503 }, { hang: 'fetch' },
+        { body: { ...FRESH, sha: 'current', task_bindings_revision: 'kept', task_bindings_unchanged: true } }]);
+    withFetch(t, tr.fetch);
+    const env = installDomDouble(); t.after(env.restore);
+    const p = page();
+    const bindings = { t1: { project_id: 'alpha' } };
+    p.snapshots.apply(p.snapshots.begin(), { marker: 'before-open', task_bindings_revision: 'kept', task_bindings: bindings });
+    attachAppState(t, ws, p.snapshots);
+    open();
+    await advance(1000);
+    const poll = observe(appRefreshProjectsNav(p.snapshots)(false));
+    await advance(1000);
+    assert.equal(tr.calls.length, 3, 'the version retry starts on its own clock');
+    assert.equal(poll.settled, false);
+    assert.equal(ws._lastSha, 'current');
+    assert.deepEqual(p.applied, ['before-open', 'fresh']);
+    assert.equal(tr.calls[2].url, '/api/state?bindings_since=kept');
+    assert.deepEqual(p.snapshots.latest().task_bindings, bindings);
+    tr.calls[1].release(FIRST);
+    await flush();
+    assert.equal(poll.settled, true);
+    assert.deepEqual(p.applied, ['before-open', 'fresh'], 'the poll still settled but lost the census order');
+});
+
+for (const retrySucceeds of [true, false]) {
+    test(`page and forced reads do not wait for a slow ${retrySucceeds ? 'successful' : 'unavailable'} retry`, async (t) => {
+        const { ws, open, advance } = socketFixture(t);
+        const tr = transport([{ status: 503 }, { hang: retrySucceeds ? 'body' : 'fetch' },
+            { body: FIRST }, { body: FRESH }]);
+        withFetch(t, tr.fetch);
+        const env = installDomDouble(); t.after(env.restore);
+        const p = page();
+        attachAppState(t, ws, p.snapshots);
+        open();
+        await advance(2000);
+        assert.equal(tr.calls.length, 2);
+        const poll = observe(appRefreshProjectsNav(p.snapshots)(false));
+        await flush();
+        const forced = observe(appRefreshProjectsNav(p.snapshots)(true));
+        await flush();
+        assert.equal(tr.calls.length, 4, 'the periodic poll and a forced page read both ran with the WS retry hanging');
+        assert.ok(poll.settled && forced.settled);
+        assert.deepEqual(p.applied, ['first', 'fresh']);
+        if (retrySucceeds) {
+            tr.calls[1].release({ marker: 'outdated', sha: 'current' });
+            await flush();
+            assert.equal(ws._lastSha, 'current', 'version still has an answer for this socket');
+        } else {
+            await advance(LIFETIME / 2);
+            ws.ws.onmessage({ data: '{"type":"heartbeat"}' });  // the version read hung, the socket did not
+            await advance(LIFETIME / 2);
+            assert.equal(tr.calls[1].signal.aborted, true);
+            assert.equal(ws._lastSha, null, 'the failed retry did not decide version');
+        }
+        assert.equal(p.snapshots.latest()?.marker, 'fresh');
+        assert.equal(p.unavailable.length, 1, 'only the initial 503 was published as unavailability');
+    });
+}
+
+test('a failed socket retry does not retire the still-pending older page poll', async (t) => {
+    const { ws, open, advance } = socketFixture(t);
+    const tr = transport([{ status: 503 }, { hang: 'fetch' }, { status: 503 }]);
+    withFetch(t, tr.fetch);
+    const env = installDomDouble(); t.after(env.restore);
+    const p = page();
+    attachAppState(t, ws, p.snapshots);
+    open();
+    await advance(1000);
+    const poll = observe(appRefreshProjectsNav(p.snapshots)(false));
+    await advance(1000);
+    assert.equal(tr.calls.length, 3, 'the timed retry reached the transport and got its own 503');
+    assert.equal(p.unavailable.length, 1, 'the newer 503 neither paints nor consumes a publication order');
+    tr.calls[1].release(FRESH);
+    await flush();
+    assert.equal(poll.settled, true);
+    assert.deepEqual(p.applied, ['fresh']);
+    assert.equal(ws._lastSha, null);
+});
+
+for (const inFlight of [false, true]) {
+    test(`close ${inFlight ? 'cancels the independent retry' : 'clears the armed retry timer'} without starting a new read`, async (t) => {
+        const { ws, open, advance } = socketFixture(t);
+        const tr = transport([{ status: 503 }, { hang: 'fetch' }]);
+        withFetch(t, tr.fetch);
+        const env = installDomDouble(); t.after(env.restore);
+        const p = page();
+        attachAppState(t, ws, p.snapshots);
+        open();
+        await advance(1000);
+        void appRefreshProjectsNav(p.snapshots)(false);
+        if (inFlight) await advance(1000);
+        else await flush();
+        const readsBeforeClose = tr.calls.length;
+        ws.ws.close();
+        await advance(2000);
+        assert.equal(tr.calls.length, readsBeforeClose, 'retire cannot promote any version retry after close');
+        assert.equal(readsBeforeClose, inFlight ? 3 : 2);
+        assert.ok(tr.calls.slice(1).every(({ signal }) => signal.aborted));
+        tr.calls.slice(1).forEach((call) => call.release({ ...FRESH, sha: 'ended-socket' }));
+        await flush();
+        assert.deepEqual(p.applied, []);
+        assert.equal(ws._lastSha, null);
+    });
+}
+
+test('opening flushes pending messages and Panic takes its own door while the shared state read hangs', async (t) => {
+    const { ws, open } = socketFixture(t);
+    const tr = transport([{ hang: 'fetch' }]);
+    withFetch(t, tr.fetch);
+    const env = installDomDouble(); t.after(env.restore);
+    const previous = globalThis.pywebview;
+    t.after(() => { globalThis.pywebview = previous; });
+    let stops = 0;
+    globalThis.pywebview = { api: { panic_stop: async () => { stops += 1; return { status: 'stopping', persisted: true }; } } };
+    const p = page();
+    attachAppState(t, ws, p.snapshots);
+    assert.equal(ws.send({ type: 'chat', content: 'queued before open' }).status, 'queued');
+    open();
+    assert.deepEqual(ws.ws.sent.map(({ content }) => content), ['queued before open']);
+    assert.equal(ws.send({ type: 'command', cmd: '/panic' }).status, 'intercepted');
+    await flush();
+    assert.deepEqual([stops, tr.calls.length, ws.ws.sent.length, ws._pendingMessages.length], [1, 1, 1, 0]);
+    assert.deepEqual(p.applied, [], 'the state read still has no answer');
+});
+
+test('WS decides from the raw shared answer even if applying it throws; malformed 200 is still an answer', async (t) => {
+    const { ws, open } = socketFixture(t);
+    const tr = transport([{ body: { sha: 'X' } }, { body: { sha: 'Y' } }, { malformed: true }]);
+    withFetch(t, tr.fetch);
+    const env = installDomDouble(); t.after(env.restore);
+    const reload = t.mock.method(ws, '_refreshWindow', () => {});
+    let failedPaint = 0;
+    const snapshots = createStateSnapshotSequencer((data) => {
+        data.sha = 'paint-only'; failedPaint += 1;
+        throw new Error('paint failed');
+    }, undefined, () => { throw new Error('unavailable paint failed'); });
+    attachAppState(t, ws, snapshots);
+    open();
+    await flush();
+    assert.equal(ws._lastSha, 'X');
+    assert.equal(failedPaint, 1);
+    ws.ws.close(); open();
+    await flush();
+    ws.ws.close(); open();
+    await flush();
+    assert.deepEqual(reload.mock.calls.map((call) => call.arguments[0]), ['sha-change', 'sha-unknown']);
+    assert.equal(failedPaint, 2);
+    assert.equal(tr.calls.length, 3);
+    assert.equal(ws._postOpenRetryTimer, null);
+});
+
+test('retiring the offered read on the same socket leaves WS a bounded fallback, not a hung offer', async (t) => {
+    const { ws, open } = socketFixture(t);
+    const tr = transport([{ hang: 'fetch' }, { body: { sha: 'fallback' } }]);
+    withFetch(t, tr.fetch);
+    const env = installDomDouble(); t.after(env.restore);
+    const p = page();
+    attachAppState(t, ws, p.snapshots);
+    let remembered;
+    ws.on('open', (event) => { remembered = event; });
+    open();
+    await flush();
+    assert.equal(tr.calls.length, 1);
+    assert.deepEqual(remembered, { previouslyConnected: false }, 'replaying an open cannot re-offer its reader');
+    p.snapshots.retire();
+    await flush();
+    assert.equal(tr.calls[0].signal.aborted, true);
+    assert.equal(tr.calls.length, 2);
+    assert.equal(ws._lastSha, 'fallback');
+    assert.deepEqual(p.applied, [], 'independent version fallback does not apply a page census');
+    assert.deepEqual(p.unavailable, []);
+});
 
 for (const [name, chatId, expected] of [
     ['Main', 1, ['legacy', 'telegram']], ['primary Project', 7, ['project', 'legacy']],

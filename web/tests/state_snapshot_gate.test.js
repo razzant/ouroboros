@@ -2,14 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createStateSnapshotSequencer } from '../modules/chat_activity.js';
-import { heldProjectChatIds } from '../modules/state_snapshots.js';
+import { heldProjectChatIds, readStateSnapshot } from '../modules/state_snapshots.js';
 
-// The reader below keeps the page readers' shape (chat.js::refreshHeaderControlState,
-// app.js::refreshProjectsNav): admission through gate(force), then one read,
-// then apply on success or fail on any error. The fake fetch is settled by the
-// test so overlap is deterministic; state_read_recovery.test.js runs the real
-// shared reader with its lifetime.
-function harness() {
+// Drive the real reader as chat.js and app.js do; the test controls when transport settles.
+function harness(t) {
     const applied = [];
     const events = [];
     const requests = [];
@@ -17,20 +13,15 @@ function harness() {
         (data, requestedAt, generation) => applied.push({ data, requestedAt, generation }),
         () => 1000 + events.length, () => events.push('unavailable'));
     const fetches = [];
-    const fetchState = () => new Promise((resolve, reject) => { fetches.push({ resolve, reject }); });
+    t.mock.method(globalThis, 'fetch', () => new Promise((done, reject) => {
+        fetches.push({ resolve: (response) => done({ ...response, json: async () => response.data }), reject });
+    }));
     async function refresh(force = false) {
         const request = await sequencer.gate(force);
         if (!request) return 'skipped';
         requests.push(request);
-        try {
-            const resp = await fetchState();
-            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-            sequencer.apply(request, resp.data);
-            return 'applied';
-        } catch {
-            sequencer.fail(request);
-            return 'failed';
-        }
+        await readStateSnapshot(sequencer, request);
+        return 'read';
     }
     return { sequencer, applied, events, fetches, requests, refresh };
 }
@@ -54,8 +45,8 @@ test('unavailable fan-out carries request time and cannot supersede a newer appl
     assert.equal(sequencer.latest(), null);
 });
 
-test('periodic ticks while a read is in flight are skipped, not queued', async () => {
-    const h = harness();
+test('periodic ticks while a read is in flight are skipped, not queued', async (t) => {
+    const h = harness(t);
     const first = h.refresh(false);
     await tick();
     assert.equal(h.fetches.length, 1);
@@ -67,18 +58,18 @@ test('periodic ticks while a read is in flight are skipped, not queued', async (
     assert.equal(h.fetches.length, 1, 'ticks during a read start no fetch');
     assert.equal(secondSettled, false, 'a tick joins the in-flight read instead of resolving early');
     for (const f of h.fetches) f.resolve({ ok: true, data: 'one' });
-    assert.deepEqual(await Promise.all([first, second, third]), ['applied', 'skipped', 'skipped']);
+    assert.deepEqual(await Promise.all([first, second, third]), ['read', 'skipped', 'skipped']);
     assert.deepEqual(h.applied.map((a) => a.data), ['one']);
     // The gate is free again: the next tick reads.
     const next = h.refresh(false);
     await tick();
     assert.equal(h.fetches.length, 2);
     h.fetches[1].resolve({ ok: true, data: 'two' });
-    assert.equal(await next, 'applied');
+    assert.equal(await next, 'read');
 });
 
-test('forced refreshes during a read coalesce into one follow-up that resolves after it applies', async () => {
-    const h = harness();
+test('forced refreshes during a read coalesce into one follow-up that resolves after it applies', async (t) => {
+    const h = harness(t);
     const periodic = h.refresh(false);
     await tick();
     const forcedA = h.refresh(true);
@@ -87,7 +78,7 @@ test('forced refreshes during a read coalesce into one follow-up that resolves a
     await tick();
     assert.equal(h.fetches.length, 1, 'forced callers wait for the in-flight read');
     h.fetches[0].resolve({ ok: true, data: 'stale-ish' });
-    assert.equal(await periodic, 'applied');
+    assert.equal(await periodic, 'read');
     assert.equal(await laterTick, 'skipped');
     await tick();
     assert.equal(h.fetches.length, 2, 'exactly one follow-up read starts after settle');
@@ -100,50 +91,51 @@ test('forced refreshes during a read coalesce into one follow-up that resolves a
     assert.equal(settledB, false);
     h.fetches[1].resolve({ ok: true, data: 'fresh' });
     const outcomes = await Promise.all([forcedA, forcedB]);
-    assert.deepEqual(outcomes.sort(), ['applied', 'skipped']);
+    assert.deepEqual(outcomes.sort(), ['read', 'skipped']);
     assert.deepEqual(h.applied.map((a) => a.data), ['stale-ish', 'fresh']);
     assert.equal(settledA && settledB, true, 'both forced callers observe the completed follow-up');
     await tick();
     assert.equal(h.fetches.length, 2, 'no third read was queued');
 });
 
-test('an HTTP error and a thrown fetch both release the gate', async () => {
-    const h = harness();
+test('an HTTP error and a thrown fetch both release the gate', async (t) => {
+    const h = harness(t);
     const first = h.refresh(false);
     await tick();
     h.fetches[0].resolve({ ok: false, status: 503 });
-    assert.equal(await first, 'failed');
+    assert.equal(await first, 'read');
     assert.deepEqual(h.events, ['unavailable']);
     const second = h.refresh(false);
     await tick();
     assert.equal(h.fetches.length, 2, 'HTTP error released the gate');
     h.fetches[1].reject(new Error('network down'));
-    assert.equal(await second, 'failed');
+    assert.equal(await second, 'read');
+    assert.deepEqual(h.events, ['unavailable', 'unavailable']);
     const third = h.refresh(false);
     await tick();
     assert.equal(h.fetches.length, 3, 'thrown fetch released the gate');
     h.fetches[2].resolve({ ok: true, data: 'back' });
-    assert.equal(await third, 'applied');
+    assert.equal(await third, 'read');
     assert.deepEqual(h.applied.map((a) => a.data), ['back']);
 });
 
-test('a forced caller coalesced behind a failing read still gets its follow-up', async () => {
-    const h = harness();
+test('a forced caller coalesced behind a failing read still gets its follow-up', async (t) => {
+    const h = harness(t);
     const first = h.refresh(false);
     await tick();
     const forced = h.refresh(true);
     await tick();
     h.fetches[0].reject(new Error('abort'));
-    assert.equal(await first, 'failed');
+    assert.equal(await first, 'read');
     await tick();
     assert.equal(h.fetches.length, 2);
     h.fetches[1].resolve({ ok: true, data: 'after-failure' });
-    assert.equal(await forced, 'applied');
+    assert.equal(await forced, 'read');
     assert.deepEqual(h.applied.map((a) => a.data), ['after-failure']);
 });
 
-test('generation ordering is unchanged: a synthetic bump makes the in-flight read stale and detaches it', async () => {
-    const h = harness();
+test('generation ordering is unchanged: a synthetic bump makes the in-flight read stale and detaches it', async (t) => {
+    const h = harness(t);
     const inflight = h.refresh(false);
     await tick();
     // app.js does this on socket open/close: an ungated generation bump, not a failed read.
@@ -155,7 +147,7 @@ test('generation ordering is unchanged: a synthetic bump makes the in-flight rea
     await tick();
     assert.equal(h.fetches.length, 2, 'the retired read no longer holds the gate');
     h.fetches[0].resolve({ ok: true, data: 'older' });
-    assert.equal(await inflight, 'applied');
+    assert.equal(await inflight, 'read');
     assert.deepEqual(h.applied, [], 'the older response cannot apply after a newer generation');
     const pending = await Promise.race([next.then(() => 'settled'), tick().then(() => 'pending')]);
     assert.equal(pending, 'pending', 'nor can it settle the newer read');
@@ -164,8 +156,8 @@ test('generation ordering is unchanged: a synthetic bump makes the in-flight rea
     assert.deepEqual(h.applied.map((a) => a.data), ['newer']);
 });
 
-test('gate requests carry the same clock as begin() and settle through apply of the same object only', async () => {
-    const h = harness();
+test('gate requests carry the same clock as begin() and settle through apply of the same object only', async (t) => {
+    const h = harness(t);
     const a = await h.sequencer.gate(true);
     const { signal, ...fields } = a;
     assert.deepEqual(fields, { generation: 1, requestedAt: 1000, path: '/api/state' });

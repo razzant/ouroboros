@@ -81,7 +81,7 @@ test('an observer view writes no Main cursor, not even a first one; the revision
     const first = harness({ revision: 161, seen: null, view, answer: (body) => ({ main_seen_revision: body.main_seen_revision }) });
     first.api.observeMainRevision(161);
     await flush();
-    assert.deepEqual(first.posts, []);
+    assert.deepEqual(first.posts, [['shared']], 'an observer can still discover a cursor another client set');
     assert.equal(first.context.state.mainSeenRevision, null);
     const held = harness({ revision: 5, seen: 2, view, answer: (body) => ({ main_seen_revision: body.main_seen_revision }) });
     assert.equal(await held.api.markMainViewed(5), false);  // "still unread here", as a failed write answers
@@ -126,19 +126,20 @@ test('a first Main cursor seeds the first snapshot, never an arrival seen by a l
     h.context.document.hidden = false;
     h.context.document.hasFocus = () => false;
     h.api.observeMainRevision(163);
-    assert.deepEqual(h.posts, [['shared']], 'not even a bootstrap write while hidden or unfocused');
+    assert.deepEqual(h.posts, [['shared'], ['shared']], 'only passive reads, no bootstrap write while hidden or unfocused');
     h.context.document.hasFocus = () => true;
     h.api.observeMainRevision(163);
     h.api.observeMainRevision(163);
     await flush();
-    assert.deepEqual(h.posts.slice(1), [['/api/ui/preferences', 'POST', { main_seen_revision: 161 }]]);
+    assert.deepEqual(h.posts.slice(2), [['/api/ui/preferences', 'POST', { main_seen_revision: 161 }]]);
     assert.deepEqual(h.acks, [163], 'the newer revision gets a separate paint decision');
     assert.equal(h.api.mainUnreadCount(), 2, 'the two new messages were not counted as bootstrap history');
 });
 
 test('a failed cursor read initializes nothing and is read again; an answer with the key then counts', () => {
     const h = harness({ seen: null, loaded: false });
-    for (const failed of [null, undefined, {}, { error: 'busy' }]) {
+    for (const failed of [null, undefined, {}, { error: 'busy' }, { main_seen_revision: 'invalid' },
+        { main_seen_revision: null, unreadable: true }]) {
         assert.equal(h.api.mergeMainSeenRevision(failed), false);
         assert.equal(h.context.state.mainSeenLoaded, false, 'an answer without the key proves nothing');
     }
@@ -327,16 +328,15 @@ function listHarness({ host = {}, beyond = [], seen = {}, main = [90, 90], updat
             documentElement: { dataset: { updateMark: update } } },  // update_status.js's word for the ☰
         closeProjectPanel() {}, syncNavigationState() {}, acknowledgeProjectAfterPaint() {}, acknowledgeMainAfterPaint() {},
         updateUnreadBadge() {}, rooms: { forget() {} },  // every read names the projects going away (room_retire.js)
-        fetchJson: (url, init = {}) => new Promise((resolve) => {
-            assert.equal(url, '/api/ui/preferences');
-            assert.equal(init.method || 'GET', 'GET');
-            answers.push(resolve);
-        }),
+        // This fixture observes which app events demand reconciliation and its applied effects;
+        // project_history_ack.test.js also exercises the real reader's transport and timing.
+        createSharedSeenReader: (apply) => () => { answers.push(apply); },
     });
     vm.runInContext(liftLine('let mainBaselineRevision') + liftLine('let mainOpening') + ['mainOnScreen', 'mainUnreadCount', 'observeMainRevision', 'enterMain',
-        'renderProjectsNav', 'mergeMainSeenRevision', 'mergeProjectSeenRevisions', 'refreshSharedProjectSeen',
-        'paintProjectsNav', 'paintNavToggles'].map(lift).join('\n') + `
-let sharedSeenRead = null, knownProjectsJson = null, lastProjectRows = [];
+        'renderProjectsNav', 'mergeMainSeenRevision', 'mergeProjectSeenRevisions',
+        'paintProjectsNav', 'paintNavToggles', 'applySharedSeen'].map(lift).join('\n') + '\n'
+        + liftLine('const refreshSharedProjectSeen = ') + `
+let knownProjectsJson = null, lastProjectRows = [];
 const projectRooms = new Map(), projectActivityIndex = { aggregate: { owner: false } }, navToggleNames = new WeakMap();
 const projectUnread = ${IS_UNREAD};
 const projectsNav = { paint: () => paints.push('list'),
@@ -355,6 +355,25 @@ globalThis.api = { renderProjectsNav, observeMainRevision, mainUnreadCount, rows
         reply: (prefs = host) => answers.shift()(JSON.parse(JSON.stringify(prefs))),
     };
 }
+
+test('the Main-only unread count reconciles on every visible Project snapshot even without focus', () => {
+    const h = listHarness({ main: [3, 2] });
+    h.context.state.activePage = 'chat';
+    h.context.navState.activeProjectId = 'p1';
+    h.context.document.hasFocus = () => false;
+    h.api.observeMainRevision(4);
+    assert.deepEqual(h.flags(), {}, 'no Project unread row can trigger a second read');
+    assert.equal(h.api.mainUnreadCount(), 2);
+    assert.equal(h.answers.length, 1);
+    h.reply({ main_seen_revision: 3 });
+    assert.equal(h.api.mainUnreadCount(), 1);
+    h.api.observeMainRevision(4);  // another device can read the same revision without a new arrival in Main
+    assert.equal(h.answers.length, 1);
+    h.reply({ main_seen_revision: 4 });
+    assert.equal(h.api.mainUnreadCount(), 0);
+    h.api.observeMainRevision(4);
+    assert.equal(h.answers.length, 0, 'visible snapshots with neither missing nor unread cursors do not poll');
+});
 
 test("a Project row is unread by the same count as Main's number: its revision, its cursor, what was read ahead", () => {
     assert.ok(source.includes(`\nconst projectUnread = ${IS_UNREAD};\n`) && source.includes('isUnread: projectUnread,'));

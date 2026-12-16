@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import * as readAhead from '../modules/read_ahead.js';
+import { STATE_READ_LIFETIME_MS } from '../modules/api_client.js';
 import { createRoomRetirement } from '../modules/room_retire.js';
 import { forgetProjectPreviews, forgetUnlistedProjectPreviews, previewEntryKey, provenScope, PREVIEW_KEY, PREVIEW_RECORD }
     from '../modules/chat_preview.js';
@@ -129,21 +130,46 @@ const unreadRule = (() => {
     return source.slice(from, source.indexOf('\n', from) + 1);
 })();
 
+const sharedReader = source.match(/^const refreshSharedProjectSeen = createSharedSeenReader\([^\n]+\);$/m)?.[0];
+const bootRead = source.match(/^readInitialPreferences\(\)[\s\S]+?^    \.catch\([^\n]+\);$/m)?.[0];
+assert.ok(sharedReader && bootRead, 'app.js wires the shared reader and the initial preferences read');
+
 function cursorHarness({ seen = {}, rows = [], answer = () => ({}), view = readAhead } = {}) {
-    const posts = [], paints = [];
+    const posts = [], paints = [], merges = [], layout = [], readOffers = [];
     const context = vm.createContext({
-        ...view,  // app.js imports these (DESIGN "Unread": a message read in another room, the observer mode)
-        state: { projectSeenRevision: { ...seen } },
-        lastProjectRows: rows,
+        ...view,
+        state: { projectSeenRevision: { ...seen }, mainSeenLoaded: false, mainSeenRevision: null, mainVisibleRevision: null },
+        lastProjectRows: rows, document: { hidden: false }, console,
+        seedMainCursor: () => readOffers.push('seed'), enterMain: () => readOffers.push('open'),
+        acknowledgeMainAfterPaint: () => readOffers.push('paint'),
+        setupResizablePanels: prefs => layout.push(prefs.sidebar_width ?? 0),
         paintProjectsNav: () => paints.push(rows.map((row) => [row.id, row._unread])),
-        patchProjectActivityMarkers: () => {}, mergeMainSeenRevision: () => false,
+        patchProjectActivityMarkers: () => merges.push('projects'), updateUnreadBadge: () => merges.push('main'),
         fetchJson: async (url, init = {}) => { posts.push([url, init.method || 'GET', init.body || '']); return answer(init); },
     });
-    vm.runInContext(`${unreadRule}${lift('markProjectViewed')}\n${lift('mergeProjectSeenRevisions')}
-        let sharedSeenRead = null;\n${lift('refreshSharedProjectSeen')}
+    vm.runInContext(`${unreadRule}let mainBaselineRevision = null, mainOpening = true;
+        ${['markProjectViewed', 'mergeProjectSeenRevisions', 'mergeMainSeenRevision', 'applySharedSeen',
+            'observeMainRevision', 'mainUnreadCount'].map(lift).join('\n')}
+        ${sharedReader}
         globalThis.api = { markProjectViewed, mergeProjectSeenRevisions, refreshSharedProjectSeen,
-            pending: () => sharedSeenRead };`, context);
-    return { context, posts, paints, api: context.api };
+            observeMainRevision, mainUnreadCount };`, context);
+    return { context, posts, paints, merges, layout, readOffers, api: context.api, boot: () => vm.runInContext(bootRead, context) };
+}
+
+const prefsResponse = (status, prefs, etag) => new Response(prefs === null ? null : JSON.stringify(prefs), {
+    status, headers: etag ? { ETag: etag } : {},
+});
+
+function prefsWire(t, reply) {
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async (path, init) => {
+        assert.equal(path, '/api/ui/preferences');
+        assert.equal(init.method ?? 'GET', 'GET');
+        assert.equal(init.cache, 'no-store');
+        calls.push(init);
+        return reply(calls.length - 1);
+    });
+    return calls;
 }
 
 test('an ACK keeps the server-confirmed cursor, not the requested revision', async () => {
@@ -169,30 +195,178 @@ test('an observer view acknowledges no Project; its room stays unread', async (t
     assert.deepEqual([h.context.state.projectSeenRevision, rows[0]._unread], [{ p1: 1 }, true]);
 });
 
-test('shared cursors from another client clear a stale dot and never revive a read one', async () => {
+test('shared cursors from another client clear a stale dot and never revive a read one', async (t) => {
     const rows = [{ id: 'p1', visible_revision: 4, _unread: true }, { id: 'p2', visible_revision: 2, _unread: false }];
-    const h = cursorHarness({ seen: { p2: 2 }, rows,
-        answer: () => ({ project_seen_revision: { p1: 4, p2: 1 } }) });
-    h.api.refreshSharedProjectSeen();
-    h.api.refreshSharedProjectSeen();
-    assert.equal(h.posts.length, 1, 'one shared-cursor read at a time');
-    await h.api.pending();
+    const h = cursorHarness({ seen: { p2: 2 }, rows });
+    const reads = prefsWire(t, () => prefsResponse(200, { project_seen_revision: { p1: 4, p2: 1 } }));
+    const first = h.api.refreshSharedProjectSeen();
+    assert.equal(h.api.refreshSharedProjectSeen(), first);
+    await first;
+    assert.equal(reads.length, 1, 'Main and Projects asking in the same turn make one GET');
     assert.deepEqual(rows.map((row) => row._unread), [false, false]);
     assert.equal(h.context.state.projectSeenRevision.p2, 2, 'an older cursor never moves this one back');
     assert.deepEqual(h.paints, [[['p1', false], ['p2', false]]]);
-    assert.equal(h.api.pending(), null, 'the next snapshot may read again');
     h.api.mergeProjectSeenRevisions({ p1: 3 });
     assert.equal(rows[0]._unread, false, 'a stale answer cannot revive the dot');
+    await h.api.refreshSharedProjectSeen();
+    assert.equal(reads.length, 2, 'the next snapshot may read again');
 });
 
-test('a failed ACK or cursor read changes nothing', async () => {
+test('a failed ACK or cursor read changes nothing', async (t) => {
     const rows = [{ id: 'p1', visible_revision: 4, _unread: true }];
     const h = cursorHarness({ rows, answer: () => { throw new Error('offline'); } });
+    prefsWire(t, () => { throw new Error('offline'); });
     assert.equal(await h.api.markProjectViewed('p1', 4), false);
-    h.api.refreshSharedProjectSeen();
-    await h.api.pending();
+    await h.api.refreshSharedProjectSeen();
     assert.equal(rows[0]._unread, true);
     assert.deepEqual(h.context.state.projectSeenRevision, {});
+});
+
+const fullPrefs = { main_seen_revision: 1, project_seen_revision: { p1: 2 }, read_ahead_revisions: {}, sidebar_width: 310 };
+const savedTag = 'W/"saved"';
+const conditional = reads => reads.map(call => call.headers?.['If-None-Match']);
+
+test('an applied preferences GET validates the next poll, with no body read or cursor repaint on 304', async (t) => {
+    const view = await import('../modules/read_ahead.js?shared-seen-test');
+    const rows = [{ id: 'p1', chat_id: 99, visible_revision: 3, _unread: true }];
+    const h = cursorHarness({ rows, view });
+    const unchanged = prefsResponse(304, null, savedTag);
+    const json = t.mock.method(unchanged, 'json');
+    const saved = { ...fullPrefs, read_ahead_revisions: { 99: [[3, 3]] } };
+    const reads = prefsWire(t, i => [prefsResponse(200, saved, savedTag), prefsResponse(200, saved, savedTag),
+        unchanged, prefsResponse(200, { ...fullPrefs, main_seen_revision: 4, project_seen_revision: { p1: 5 } }, 'W/"new"')][i]);
+    await h.boot();
+    assert.deepEqual(h.layout, [310]);
+    assert.equal(h.context.state.mainSeenRevision, 1);
+    assert.deepEqual(view.readAheadFor(99), [[3, 3]]);
+    assert.equal(rows[0]._unread, false, 'the real Project merge sees read-ahead from the same GET');
+    await h.api.refreshSharedProjectSeen();  // boot merged cursors but named no validator for this read
+    const priorPaint = [h.merges.length, h.paints.length];
+    await h.api.refreshSharedProjectSeen();
+    assert.deepEqual([h.merges.length, h.paints.length], priorPaint);
+    assert.equal(json.mock.callCount(), 0);
+    await h.api.refreshSharedProjectSeen();
+    assert.deepEqual(conditional(reads), [undefined, undefined, savedTag, savedTag]);
+    assert.equal(h.context.state.mainSeenRevision, 4);
+    assert.equal(h.context.state.projectSeenRevision.p1, 5);
+    assert.deepEqual(h.layout, [310], 'only boot wires the resize handlers');
+});
+
+test('a visible snapshot reconciles after boot dispatch but before its stalled body, then keeps the newer poll tag', async (t) => {
+    const view = await import('../modules/read_ahead.js?shared-seen-stalled-boot');
+    const h = cursorHarness({ view, rows: [{ id: 'p1', visible_revision: 5, _unread: true }] });
+    let finishBoot, enteredBoot;
+    const entered = new Promise(resolve => { enteredBoot = resolve; });
+    const body = new Promise(resolve => { finishBoot = resolve; });
+    const newTag = 'W/"new"';
+    const bootResponse = { ok: true, status: 200, headers: new Headers({ ETag: savedTag }),
+        json: () => { enteredBoot(); return body; } };
+    const fresh = { ...fullPrefs, main_seen_revision: 4, project_seen_revision: { p1: 5 }, sidebar_width: 470,
+        read_ahead_revisions: { 1: [[6, 6]] } };
+    const reads = prefsWire(t, i => [bootResponse, prefsResponse(200, fresh, newTag), prefsResponse(304, null, newTag)][i]);
+    const boot = h.boot();
+    await entered;
+    try {
+        h.api.observeMainRevision(6);  // neither a Projects unread trigger nor an explicit refresh helps this signal
+        await flush();
+        assert.deepEqual(conditional(reads), [undefined, undefined], 'the state-triggered GET did not join the pending layout GET');
+        assert.deepEqual(h.layout, [], 'only the boot GET supplies panel widths');
+        assert.deepEqual(h.readOffers, ['open'], 'the first cursor reply can finish the opening without waiting for panel widths');
+        assert.deepEqual([h.context.state.mainSeenRevision, h.api.mainUnreadCount(), h.context.state.projectSeenRevision.p1],
+            [4, 1, 5], 'the newer cursors and read-ahead have already applied');
+    } finally {
+        h.context.document.hasFocus = () => false;
+        finishBoot({ ...fullPrefs, read_ahead_revisions: { 1: [[5, 5]] } });
+        await boot;
+    }
+    assert.deepEqual(h.layout, [310]);
+    assert.deepEqual(h.readOffers, ['open'], 'late boot in an unfocused window offers no additional read credit');
+    assert.deepEqual([h.context.state.mainSeenRevision, h.api.mainUnreadCount(), h.context.state.projectSeenRevision.p1],
+        [4, 0, 5], 'a late boot may fill an older read-ahead fact but cannot roll back a cursor');
+    assert.deepEqual(view.readAheadFor(1), [[5, 6]]);
+    await h.api.refreshSharedProjectSeen();
+    assert.deepEqual(conditional(reads), [undefined, undefined, newTag], 'the late boot tag never replaces the poll tag');
+});
+
+for (const [label, first] of [
+    ['a 503', () => prefsResponse(503, null, savedTag)],
+    ['tagged unreadable defaults', () => prefsResponse(200, { ...fullPrefs, main_seen_revision: null, unreadable: true }, savedTag)],
+]) test(`boot after ${label} keeps Main unknown and configures the panels once`, async (t) => {
+    const h = cursorHarness();
+    const reads = prefsWire(t, i => i ? prefsResponse(200, { main_seen_revision: 8 }) : first());
+    await h.boot();
+    assert.deepEqual(h.layout, [0]);
+    assert.deepEqual(h.merges, []);
+    assert.equal(h.context.state.mainSeenLoaded, false);
+    assert.deepEqual(h.context.state.projectSeenRevision, {});
+    await h.api.refreshSharedProjectSeen();
+    assert.deepEqual(conditional(reads), [undefined, undefined]);
+    assert.equal(h.context.state.mainSeenRevision, 8, 'legacy partial body takes effect on the next trigger');
+    assert.deepEqual(h.layout, [0]);
+});
+
+test('a POST, a partial body, or an incompletely applied GET cannot seed a validator', async (t) => {
+    const h = cursorHarness({ answer: () => ({ project_seen_revision: { p1: 6 }, etag: savedTag }) });
+    const partial = { main_seen_revision: 3, project_seen_revision: { p1: 2 } };
+    const replies = [prefsResponse(200, partial, savedTag), prefsResponse(200, fullPrefs, savedTag),
+        prefsResponse(200, fullPrefs, savedTag), prefsResponse(304, null, 'W/"other"'), prefsResponse(200, fullPrefs)];
+    const reads = prefsWire(t, i => replies[i]);
+    assert.equal(await h.api.markProjectViewed('p1', 6), true);
+    await h.api.refreshSharedProjectSeen();
+    assert.equal(h.context.state.mainSeenRevision, 3, 'partial response still merges available cursors');
+    const patch = h.context.patchProjectActivityMarkers;
+    h.context.patchProjectActivityMarkers = () => { throw new Error('unapplied Project merge'); };
+    await h.api.refreshSharedProjectSeen();
+    h.context.patchProjectActivityMarkers = patch;
+    await h.api.refreshSharedProjectSeen();
+    const priorPaint = h.merges.length;
+    await h.api.refreshSharedProjectSeen();
+    assert.equal(h.merges.length, priorPaint, 'a mismatched 304 applies nothing');
+    await h.api.refreshSharedProjectSeen();
+    assert.deepEqual(conditional(reads), [undefined, undefined, undefined, savedTag, undefined]);
+    assert.equal(h.context.state.mainSeenRevision, 3, 'stale Main answer never moves its cursor back');
+    assert.equal(h.context.state.projectSeenRevision.p1, 6, 'late GET cannot undo an independent POST ACK');
+});
+
+test('a newer reconciliation trigger during a hung body survives timeout, with no late merge', async (t) => {
+    const h = cursorHarness();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let finishBody, readBody;
+    const entered = new Promise(resolve => { readBody = resolve; });
+    const body = new Promise(resolve => { finishBody = resolve; });
+    const reads = prefsWire(t, i => i ? prefsResponse(200, fullPrefs, savedTag) : {
+        ok: true, status: 200, headers: new Headers({ ETag: 'W/"late"' }),
+        json: () => { readBody(); return body; },
+    });
+    const first = h.api.refreshSharedProjectSeen();
+    await entered;
+    h.api.refreshSharedProjectSeen();
+    h.api.refreshSharedProjectSeen();
+    assert.equal(reads.length, 1, 'still one request through the body read');
+    t.mock.timers.tick(STATE_READ_LIFETIME_MS);
+    await first;
+    await flush();
+    assert.equal(reads[0].signal.aborted, true);
+    assert.deepEqual(conditional(reads), [undefined, undefined], 'only one trailing read follows expiry');
+    assert.equal(h.context.state.mainSeenRevision, 1);
+    finishBody({ ...fullPrefs, main_seen_revision: 99 });
+    await flush();
+    assert.equal(h.context.state.mainSeenRevision, 1, 'an abort-ignoring transport cannot apply its late body');
+    assert.equal(reads.length, 2, 'the trailing read does not schedule itself');
+});
+
+test('a queued reconciliation cannot start behind a hidden tab', async (t) => {
+    const h = cursorHarness();
+    let release;
+    const reads = prefsWire(t, () => new Promise(resolve => { release = resolve; }));
+    const first = h.api.refreshSharedProjectSeen();
+    await Promise.resolve();
+    h.api.refreshSharedProjectSeen();
+    h.context.document.hidden = true;
+    release(prefsResponse(200, fullPrefs));
+    await first;
+    await h.api.refreshSharedProjectSeen();
+    assert.equal(reads.length, 1);
 });
 
 test('only the Project room paint path posts a read cursor', () => {
