@@ -24,7 +24,10 @@ from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from ouroboros.git_observation import local_git_objects
 from supervisor import git_ops as _g
-from supervisor.update_recovery import carrier_projection_inventory
+from supervisor.update_recovery import (
+    carrier_projection_inventory, inert_boot_stash, stash_recovery_note,
+    stash_recovery_command as stash_recovery_command,
+)
 
 _MERGE_NEUTRAL_FLAGS = ("-c", "rerere.enabled=false")
 """Every mechanical merge in the update flow disables rerere explicitly: the live
@@ -573,17 +576,6 @@ class StashRestoreResult:
         return self.status != "incomplete"
 
 
-def stash_recovery_command(stash_sha: str) -> str:
-    """The exact command that puts a kept update stash back (Q1=C): the one line the owner's notice instructs."""
-    return f"git stash apply {stash_sha}"
-
-
-def _stash_recovery_note(stash_sha: str) -> str:
-    return (f"the original local changes remain in stash {stash_sha[:12]} "
-            "and current files should be inspected before "
-            f"recovering with `{stash_recovery_command(stash_sha)}`")
-
-
 def restore_update_stash(
     stash_sha: str, context: str = "", *, before_cleanup=None,
 ) -> StashRestoreResult:
@@ -598,7 +590,7 @@ def restore_update_stash(
         return StashRestoreResult("not_needed")
     if _rev_parse(stash_sha) != stash_sha:
         return StashRestoreResult("incomplete", f"could not verify update stash {stash_sha}")
-    recovery = _stash_recovery_note(stash_sha)
+    recovery = stash_recovery_note(stash_sha)
     rc_s, dirty, status_error = _g.git_capture(["git", "status", "--porcelain"])
     if rc_s != 0:
         return StashRestoreResult("incomplete", f"could not inspect current files: {status_error}; {recovery}")
@@ -671,7 +663,7 @@ def restore_stash_with_marker(tx: Dict[str, Any], context: str) -> StashRestoreR
                 return StashRestoreResult("incomplete", f"interrupted restore: could not verify stash {stash_sha}")
             result = StashRestoreResult(
                 "preserved", "the automatic restore was interrupted; its result is unconfirmed and current files were left unchanged; "
-                + _stash_recovery_note(stash_sha)
+                + stash_recovery_note(stash_sha)
                 + ("\n" + record["note"] if record.get("note") else ""),
                 {"interrupted": record},
             )
@@ -688,16 +680,25 @@ def restore_stash_with_marker(tx: Dict[str, Any], context: str) -> StashRestoreR
         else:
             from ouroboros.gateway.history_reader import reader
 
-            if blocked := reader.retire_for_checkout(_g.current_drive_root()):
+            retire = partial(reader.retire_for_checkout, _g.current_drive_root())
+            keep_reader = (context == "boot_finalize" and tx.get("phase") == "pending_boot_smoke"
+                           and inert_boot_stash(_git_run, _g.current_repo_dir(), stash_sha, tx.get("merge_commit")))
+            if not keep_reader and (blocked := retire()):
                 return StashRestoreResult("incomplete", blocked)
+
+            def before_cleanup(value: Dict[str, Any]) -> None:
+                persist(value)  # From this point a later boot preserves; it never retries the cleanup.
+                if keep_reader and (blocked := retire()):
+                    raise RuntimeError(f"Partial-apply cleanup was not started: {blocked}")
+
             persist({"status": "applying"})
-            result = restore_update_stash(stash_sha, context, before_cleanup=persist)
+            result = restore_update_stash(stash_sha, context, before_cleanup=before_cleanup)
             persist({"status": result.status, "note": result.note, "evidence": result.evidence})
     except Exception as exc:
-        _g.log.warning("update stash recovery could not be recorded", exc_info=True)
+        _g.log.warning("update stash recovery did not complete", exc_info=True)
         return StashRestoreResult(
             "incomplete", f"automatic stash recovery remains unconfirmed ({type(exc).__name__}: {exc}); "
-            "current files must not be reset or re-applied; " + _stash_recovery_note(stash_sha),
+            "current files must not be reset or re-applied; " + stash_recovery_note(stash_sha),
         )
     if not result.complete:
         return result
