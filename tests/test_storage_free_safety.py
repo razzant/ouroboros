@@ -740,23 +740,22 @@ def test_a_whole_copy_saved_but_never_marked_is_saved_afresh_and_goes(copies, mo
     assert ("late.tmp" in _released_ignored(copies)) is (meanwhile == "ignored_file")
 
 
-def test_a_copy_whose_identity_could_not_be_measured_is_neither_marked_nor_touched_until_it_can(copies, monkeypatch):
-    """A mark without the checkout's identity could never be retried: the pass names the hold and the next one measures."""
+@pytest.mark.parametrize("moved", [False, True], ids=["unreadable", "project_moved_and_repaired"])
+def test_a_copy_whose_identity_cannot_be_measured_still_goes_with_its_save(copies, monkeypatch, moved):
+    """The identity serves only a retry. Without it (a busy machine, a project moved and linked again with Git's own
+    repair) the whole copy is saved and goes as before: no fault of the reader keeps it for good."""
     from ouroboros import worktree_removal
 
     path = _working_copy(copies)
-
-    def unmeasured(*_args, **_kwargs):
-        raise OSError(errno.EMFILE, "too many open files")
-
-    with monkeypatch.context() as busy:
-        busy.setattr(worktree_removal, "candidate_subject", unmeasured)
-        reasons: dict = {}
-        report = sw.prune_orphans(data_dir=copies[0], worktree_root=copies[2], retention_days=0, live=lambda _task: False,
-                                  reasons=reasons)
-        assert (report["removed"], reasons) == (0, {str(path): "capture_unproven"})
-    assert "retiring" not in sw._record_at(path, copies[0]) and (path / "new.txt").is_file()
-    assert _sweep(copies) == [1, {}] and not path.exists()
+    if moved:
+        _git(copies[1].rename(copies[1].with_name("moved")), "worktree", "repair", str(path))
+    else:
+        monkeypatch.setattr(worktree_removal, "candidate_subject", lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            OSError(errno.EMFILE, "too many open files")))
+    reasons: dict = {}
+    assert sw.prune_orphans(data_dir=copies[0], worktree_root=copies[2], retention_days=0, live=lambda _task: False,
+                            reasons=reasons)["removed"] == 1 and reasons == {}
+    assert not path.exists() and {b"the helper's edit\n", b"the helper's file\n"} <= set(_saved(copies).values())
 
 
 def test_the_copy_of_a_project_opened_under_another_letter_case_is_measured_too(copies):
