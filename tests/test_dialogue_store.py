@@ -537,7 +537,7 @@ def test_legacy_gen_line_addresses_resolve_to_the_row_the_chain_reader_returned(
                 continue
             found, resolution = chat_chain.resolve_row(tmp_path, chat_chain.row_address(row, gen=gen, line=line_number))
             assert resolution["status"] == "ok" and (resolution["gen"], resolution["line"]) == (gen, line_number)
-            stored = ds.resolve_legacy(tmp_path, gen, line_number)
+            stored = ds.legacy_candidates(tmp_path, gen, line_number)[0]
             assert stored.row == found == row
             assert ds.legacy_address(tmp_path, stored.seq) == (gen, line_number)
             assert row in [entry.row for entry in ds.rows_by_identity(tmp_path, row["chat_id"], row["ts"])]
@@ -545,7 +545,7 @@ def test_legacy_gen_line_addresses_resolve_to_the_row_the_chain_reader_returned(
         assert (generation["name"], generation["size"]) == (path.name, path.stat().st_size)
         offset = len(path.read_text(encoding="utf-8").splitlines(keepends=True)[0].encode("utf-8"))
         assert ds.row_at(tmp_path, "chat", generation["base"] + offset).row == json.loads(path.read_text(encoding="utf-8").splitlines()[1]), "a legacy (gen, byte offset) cursor is base + offset"
-    assert ds.resolve_legacy(tmp_path, "nope", 1) is None and ds.resolve_legacy(tmp_path, gen, 0) is None
+    assert ds.legacy_candidates(tmp_path, "nope", 1) == ds.legacy_candidates(tmp_path, gen, 0) == []
     assert ds.legacy_generation(tmp_path, "nope") is None and ds.legacy_generation(tmp_path, "") is None
 
 
