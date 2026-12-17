@@ -927,6 +927,66 @@ def test_deleting_a_row_never_takes_back_an_accepted_occurrence(q, monkeypatch):
     assert _rows(q)["s3"]["delete_requested_at"]
 
 
+@pytest.mark.parametrize("frozen_capture", [False, True])
+def test_republished_occurrence_uses_only_its_own_place_capture_proof(q, frozen_capture):
+    from ouroboros import places
+    from ouroboros.dialogue_provenance import presence_metadata_binding
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_words import PLACE_CONFIRMED, cited_owner_basis, safety_sources
+    from ouroboros.safety_evidence import call_sources
+    from ouroboros.schedule_contract import PLACE_CAPTURE_SHA, place_capture_sha
+    from supervisor import schedule_occurrence as occurrences
+
+    _row(q, intent={"kind": "system_repo"})
+    row = _rows(q)["s1"]
+    due = row["trigger"]["run_at"]
+    claim = occurrences.claim(row, due)["occurrence"]
+    token, task_id = claim["token"], claim["task_id"]
+    place = places.connect_place(q.root, connector="bridge", provider="telegram", account_id="account",
+                                conversation_id="chat")
+    places.edit_place(q.root, place.place_id, "confirm_owner_account", author="owner",
+                      platform_actor_id="author", account_id="account")
+    carrier = {"binding_id": "b" * 32, "observed_text": "Frozen event", "place_id": place.place_id,
+               "event": {"source_event_id": "fixed", "conversation_key": "telegram:account:chat:0",
+                         "provider": "telegram", "account_id": "account", "conversation_id": "chat",
+                         "actor": {"platform_actor_id": "author"}, "message": {"message_id": "9"}},
+               "place": {"notes": [{"text": "Frozen notes", "author": "owner"}]}}
+    assert places.owner_event_now(q.root, place.place_id, carrier["event"])
+    digest = place_capture_sha(carrier)
+    timing = {"schedule_id": "s1", "token": token, **({PLACE_CAPTURE_SHA: digest} if frozen_capture else {})}
+    task = {"id": task_id, "chat_id": 42, "metadata": {"presence": carrier, "schedule_occurrence": timing,
+            "schedule_id": "s1", PLACE_CAPTURE_SHA: digest}}  # an arbitrary legacy metadata key proves nothing
+    write_task_result(q.root, task_id, "scheduled", schedule_admission={"schedule_id": "s1", "token": token,
+                      "due_at": due, "dispatch": "none", "status": "accepted", "task": task})
+    # The current definition would attest those very bytes, but the already accepted occurrence must stand alone.
+    row[PLACE_CAPTURE_SHA] = digest
+    row["followup_origin"] = {"task_id": "origin", "root_task_id": "origin"}
+    row["task"]["metadata"]["presence"] = carrier
+    verdict, frozen = occurrences.reconcile(row)
+    assert verdict == "republish"
+    prepared = occurrences.prepare(occurrences.view(row, frozen))
+    metadata = prepared["task"]["metadata"]
+    assert prepared["task"]["id"] == task_id and metadata["presence"] == carrier
+    assert presence_metadata_binding(metadata) == carrier["binding_id"]
+    def read_opening(meta):
+        turn = SimpleNamespace(task_id=task_id, drive_root=q.root, task_metadata=meta)
+        _initialize_owner_directives(turn, [{"role": "user", "content": "The scheduled work"}])
+        rows = safety_sources(turn)
+        assert not any(r["source"] == PLACE_CONFIRMED for r in rows)
+        assert cited_owner_basis(turn, carrier["observed_text"])[0] is None
+        [source] = [r for r in call_sources(rows, meta, []) if "event" in r or r["source"] == "schedule_place_gap"]
+        return source
+
+    if frozen_capture:
+        [source] = call_sources([], metadata, [])
+        assert source["event"]["source_event_id"] == "fixed" and source["notes_at_event"] == carrier["place"]["notes"]
+        # A different copy with the same event id is still unproved; the digest also binds notes, sender and text.
+        amended = {**carrier, "place": {"notes": [{"text": "Changed notes", "author": "owner"}]}}
+        metadata = {**metadata, "presence": amended}
+    source = read_opening(metadata)
+    assert source["source"] == "schedule_place_gap" and "event" not in source and "notes_at_event" not in source
+
+
 def test_a_folderless_direct_parent_dispatches_a_readonly_child_with_its_own_scratch(tmp_path, monkeypatch):
     """The ACTUAL dispatch shape: the real tool emits the event, the supervisor's own
     admission builds the task, and the child's context resolves from that task."""

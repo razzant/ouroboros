@@ -622,6 +622,14 @@ def bounded_workspace_preflight(workspace_root: Any, *, timeout_sec: float = 8.0
     return dict(result["summary"])
 
 
+def _workspace_insertion(description: str) -> tuple[str, str] | None:
+    """Where an existing workspace frame takes its additional lines, including any caller text after it."""
+    end = description.rfind("[END_HEADLESS_WORKSPACE]")
+    if end >= 0 and "[HEADLESS_WORKSPACE]" in description:
+        return description[:end].rstrip(), description[end:]
+    return None
+
+
 def compose_task_text(
     description: str,
     *,
@@ -647,10 +655,8 @@ def compose_task_text(
             memory_mode=memory_mode,
             workspace_preflight=workspace_preflight,
         )
-        if "[HEADLESS_WORKSPACE]" in description and "[END_HEADLESS_WORKSPACE]" in description:
-            marker = "[END_HEADLESS_WORKSPACE]"
-            idx = description.rfind(marker)
-            parts = [description[:idx].rstrip(), "\n", workspace_lines, description[idx:]]
+        if split := _workspace_insertion(description):
+            parts = [split[0], "\n", workspace_lines, split[1]]
         else:
             parts.append(f"\n\n[HEADLESS_WORKSPACE]\n{workspace_lines}[END_HEADLESS_WORKSPACE]")
     rendered = render_attachment_lines(attachments)
@@ -670,3 +676,19 @@ def description_then_host_blocks(description: str, text: str) -> bool:
         return False
     return re.fullmatch(r"(\n\n\[HEADLESS_WORKSPACE\]\n.*?\[END_HEADLESS_WORKSPACE\])?"
                         r"(\n\n\[ATTACHMENTS\]\n.*\n\[END_ATTACHMENTS\])?", text[len(description):], re.S) is not None
+
+
+def opening_additions(description: str, text: str) -> tuple[str, dict] | None:
+    """The rest of the delivered opening, referring only to exact spans in the displayed API request.
+    A reference records equal text, not a claim that caller-supplied markers attest an author."""
+    source = "occasion.sources[0].description"
+    if text == description or description_then_host_blocks(description, text):
+        return text[len(description):], {"follows": source}
+    if split := _workspace_insertion(description):
+        before, after = split
+        if text.startswith(description):  # the caller already included a frame and only files were appended
+            return text[len(description):], {"follows": source}
+        if text.startswith(before + "\n") and (end := text.find(after, len(before) + 1)) >= 0:
+            return text[len(before):end], {"insert_into": source, "replace_chars": [len(before), len(description) - len(after)],
+                                          "appended": text[end + len(after):]}
+    return None

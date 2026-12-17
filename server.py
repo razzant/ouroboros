@@ -318,7 +318,8 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
             # Some owner transports have no client-generated id.  Give the
             # canonical row a deterministic host id before logging/routing so a
             # typed non-bubble acknowledgement cannot be silently dropped and a
-            # replay of the same inbound update remains idempotent.
+            # replay of the same inbound update remains idempotent. The
+            # bridge's counter starts over in a new generation.
             identity = json.dumps(
                 {
                     "source": source,
@@ -326,6 +327,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                     "chat_id": chat_id,
                     "user_id": user_id,
                     "update_id": int(upd.get("update_id") or 0),
+                    "bridge_generation": upd.get("bridge_generation", ""),
                     "text": text,
                     "caption": image_caption,
                     "transport": transport,
@@ -1024,7 +1026,7 @@ def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user
         state.init(DATA_DIR)
         branch_dev, branch_stable = _runtime_branch_defaults()
         git_ops.init(REPO_DIR, DATA_DIR, "", branch_dev, branch_stable)
-        context = SimpleNamespace(safe_restart=git_ops.safe_restart, PENDING=workers.PENDING,
+        context = SimpleNamespace(REPO_DIR=REPO_DIR, safe_restart=git_ops.safe_restart, PENDING=workers.PENDING,
                                   RUNNING=workers.RUNNING, kill_workers=workers.kill_workers)
         if reply is not None:
             reply("♻️ Restarting." + restart_gate_line(REPO_DIR, DATA_DIR), "")

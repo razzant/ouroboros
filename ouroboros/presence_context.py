@@ -814,15 +814,29 @@ def focus_metadata(admission: Any, event: Any, task_id: str, chat_id: int, drive
     return metadata
 
 
+def focus_occasion(ctx: Any, sender: str) -> str:
+    """A promoted task inherits focus facts, not another current message from the recorded sender."""
+    from ouroboros.schedule_contract import carried_live_capture
+
+    if carried_live_capture(getattr(ctx, "task_metadata", None) or {}):
+        return "work started from a place"
+    return "confirmed owner account" if focus_owner_now(ctx) else (sender or "person in a place")
+
+
 def focus_owner_now(ctx: Any) -> bool:
     """Whether a place focus's own waking message is my human's words now: its recorded event read against the places
     as they stand (``places.owner_event_now``, canonical data root), so a confirmation made after the admission counts
     for the turn's later reads (its opening row, a Safety check). A record without its event's author, or a context
-    naming no data root, keeps the admission's snapshot (``focus.actor.owner_confirmed``): it cannot be read again."""
+    naming no data root, keeps the admission's snapshot (``focus.actor.owner_confirmed``): it cannot be read again.
+    Scheduled and promoted events are history even with proof. Only the admitted corpus carries their orders."""
     from ouroboros.places import owner_event_now
+    from ouroboros.presence_message_facts import unverified_place_capture
+    from ouroboros.schedule_contract import retained_place_capture_source
     from ouroboros.tool_access import canonical_data_root
 
     metadata = getattr(ctx, "task_metadata", None) or {}
+    if retained_place_capture_source(metadata) or unverified_place_capture(metadata):
+        return False
     focus = metadata.get("focus") if isinstance(metadata.get("focus"), Mapping) else {}
     presence = metadata.get("presence") if isinstance(metadata.get("presence"), Mapping) else {}
     event = presence.get("event") if isinstance(presence.get("event"), Mapping) else {}

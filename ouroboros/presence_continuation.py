@@ -176,18 +176,15 @@ def note_place_delivery(ctx: Any, entry: Mapping[str, Any], controls: dict) -> N
     reaction reaches the model as context and is never covered, so it never becomes the reply anchor.
     Entries written before the ``wake`` fact existed keep their earlier reopening.
     """
-    from ouroboros.dialogue_provenance import reaction_fact
+    from ouroboros.presence_message_facts import delivered_mail_event
 
     arrival = entry.get("place_arrival") if isinstance(entry.get("place_arrival"), Mapping) else {}
     if arrival.get("wake") is not False:
         controls["place_event"] = True  # accepted context; my human's own words ride the drain's own row
-    message = arrival.get("message") if isinstance(arrival.get("message"), Mapping) else {}
-    if ctx is not None and arrival.get("source_event_id") and not reaction_fact(message):
+    if ctx is not None and arrival.get("source_event_id") and (row := delivered_mail_event(entry, arrival)):
         if not isinstance(getattr(ctx, "_presence_delivered", None), list):
             ctx._presence_delivered = []
-        ctx._presence_delivered.append({  # written only on the author's loop thread: drains and reentry
-            "source_event_id": str(arrival["source_event_id"]), "message": dict(message),
-            "wake": arrival.get("wake") is not False})
+        ctx._presence_delivered.append(row)  # only the author's loop thread records delivery
 
 
 def covered_send(ctx: Any, send: Callable[[], tuple]) -> tuple:
@@ -211,7 +208,13 @@ def uncovered_wake(ctx: Any) -> bool:
 
 
 def reply_anchor(ctx: Any, metadata: Any) -> dict:
-    """``{source_event_id, message}`` of a version-2 turn's output's last covered input, else ``{}``.
+    """The output wire's anchor, without the delivered sender, words or any additional context."""
+    row = covered_reply_event(ctx, metadata)
+    return {"source_event_id": str(row["source_event_id"]), "message": dict(row.get("message") or {})} if row else {}
+
+
+def covered_reply_event(ctx: Any, metadata: Any) -> Mapping[str, Any]:
+    """The version-2 reply anchor as retained, for the output and for the check on that reply.
 
     Covered: the author's own event and the arrivals delivered before its latest answered model
     send (``covered_send``; arrivals drained after it, as at the final closure, are not). Last: the
@@ -224,11 +227,10 @@ def reply_anchor(ctx: Any, metadata: Any) -> dict:
     if metadata.get("presence_continuation_version") != EARLY_CONTINUATION_VERSION or not event.get("source_event_id"):
         return {}
     delivered = getattr(ctx, "_presence_delivered", None) or []
-    covered = [{"source_event_id": str(event["source_event_id"]), "message": dict(event.get("message") or {})},
-               *({"source_event_id": row["source_event_id"], "message": row["message"]}
-                 for row in delivered[:int(getattr(ctx, "_presence_covered", 0) or 0)])]
-    if all(type(row["message"].get("source_order")) is int for row in covered):
-        return max(enumerate(covered), key=lambda item: (item[1]["message"]["source_order"], item[0]))[1]
+    covered = [event, *delivered[:int(getattr(ctx, "_presence_covered", 0) or 0)]]
+    orders = [(row.get("message") or {}).get("source_order") for row in covered]
+    if all(type(order) is int for order in orders):
+        return covered[max(range(len(covered)), key=lambda i: (orders[i], i))]
     return covered[-1]
 
 
@@ -594,18 +596,6 @@ def _history_reader(ctx: Any, event: Any, since: str, *, retained_source: bool =
     return f"chat_history({json.dumps(arguments, ensure_ascii=False)}) reads them."
 
 
-def _carried_arrivals(ctx: Any, rows: list) -> None:
-    """The incoming messages a reentry note carries whole reach the model as drained arrivals do: each joins
-    coverage (``covered_send``) with its exact captured message, as context and never a wake. Rows named
-    only by address, imported earlier history, replies, delivery facts and reactions move nothing."""
-    for row in rows:
-        transport = row.get("transport") if isinstance(row.get("transport"), Mapping) else {}
-        if (row.get("direction") == "in" and row.get("type") != "presence_delivery" and row.get("client_message_id")
-                and not isinstance(row.get("historical_import"), dict)):
-            note_place_delivery(ctx, {"place_arrival": {"source_event_id": row["client_message_id"],
-                                                        "message": transport.get("message"), "wake": False}}, {})
-
-
 def _arrivals_in_mail(binding: ReviewWaitBinding, ctx: Any) -> set | None:
     """The place arrivals this author's next drain delivers, by exact message id: a private read that acknowledges
     nothing. None: an unreadable or incomplete mailbox proves nothing, so the note keeps every row and says so."""
@@ -634,6 +624,7 @@ def reentry_note(binding: ReviewWaitBinding, ctx: Any, *, parked_by: str = "revi
     """Host-authored facts since this author yielded: observations, never owner directives. ``parked_by`` names
     what actually parked it: a left review, the owner's Pause or a restart's return (``presence_carrier``)."""
     from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.presence_message_facts import delivered_reentry_events
     from ouroboros.presence_observations import transport_queue_observation
     from ouroboros.task_results import load_task_result
 
@@ -673,7 +664,11 @@ def reentry_note(binding: ReviewWaitBinding, ctx: Any, *, parked_by: str = "revi
     if observation is not None:
         observation.update(listed=len(kept), omitted=len(omitted), deferred_to_mail=deferred,
                            history_gaps=len(gaps), mailbox_read=mailed is not None)
-    _carried_arrivals(ctx, rows[len(omitted):])
+    carried = list(delivered_reentry_events(rows[len(omitted):]))  # only whole incoming rows join coverage
+    if carried and ctx is not None:
+        if not isinstance(getattr(ctx, "_presence_delivered", None), list):
+            ctx._presence_delivered = []
+        ctx._presence_delivered.extend(carried)
     lines = list(kept)
     if deferred:
         lines.append(f"- {deferred} message(s) of this conversation are not repeated here: they follow as place events")

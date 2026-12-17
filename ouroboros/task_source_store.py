@@ -890,18 +890,26 @@ def iter_source_chunks(
             yield from snap[2]
 
 
+def _verified_loose(
+    drive_root: Any, task_id: str, rel_path: Any, expected_sha: str, expected_size: int, container_path: Any,
+) -> Optional[pathlib.Path]:
+    """For a drive's public container, the regular loose file at that logical address holding exactly those bytes
+    (where a write lands when the container is damaged, ``_write_loose``)."""
+    if container_path is not None:
+        return None
+    task_dir = container_path_for_task(drive_root, task_id).parent.parent
+    loose = task_dir.joinpath(*_normalize_rel_path(rel_path).split("/"))
+    expected = (str(expected_sha), int(expected_size))
+    return loose if loose.is_file() and not loose.is_symlink() and _file_digest(loose) == expected else None
+
+
 def verify_source_sha256(
     drive_root: Any, task_id: str, rel_path: Any, expected_sha: str, expected_size: int, *, container_path: Any = None,
 ) -> bool:
-    """Streamingly verify ``rel_path`` chunks against ``expected_sha`` and ``expected_size``. For a drive's public
-    container, a regular loose file at that logical address holding exactly those bytes (where a write lands when the
-    container is damaged, ``_write_loose``) verifies too."""
-    if container_path is None:
-        task_dir = container_path_for_task(drive_root, task_id).parent.parent
-        loose = task_dir.joinpath(*_normalize_rel_path(rel_path).split("/"))
-        expected = (str(expected_sha), int(expected_size))
-        if loose.is_file() and not loose.is_symlink() and _file_digest(loose) == expected:
-            return True
+    """Streamingly verify ``rel_path`` chunks against ``expected_sha`` and ``expected_size``; its loose file
+    (``_verified_loose``) verifies too."""
+    if _verified_loose(drive_root, task_id, rel_path, expected_sha, expected_size, container_path) is not None:
+        return True
     with _ro_conn(drive_root, task_id, container_path, rel_path, txn=True) as (conn, _db, norm_rel):
         if conn is None or (snap := _read_snapshot_chunks(conn, norm_rel, include_retired=False)) is None:
             return False
@@ -910,6 +918,17 @@ def verify_source_sha256(
         for _ in snap[2]:
             pass
         return True
+
+
+def get_verified_bytes(
+    drive_root: Any, task_id: str, rel_path: Any, expected_sha: str, expected_size: int, *, container_path: Any = None,
+) -> bytes:
+    """A small document's bytes from the place ``verify_source_sha256`` accepts them in; ``ValueError`` for any other."""
+    loose = _verified_loose(drive_root, task_id, rel_path, expected_sha, expected_size, container_path)
+    raw = loose.read_bytes() if loose else get_source_bytes(drive_root, task_id, rel_path, container_path=container_path)
+    if raw is None or (hashlib.sha256(raw).hexdigest(), len(raw)) != (str(expected_sha), int(expected_size)):
+        raise ValueError(f"source {rel_path} does not hold its expected bytes")
+    return raw
 
 
 def get_source_bytes(

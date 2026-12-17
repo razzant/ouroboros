@@ -267,7 +267,7 @@ class SettingsReceipt(TypedDict, total=False):
 
 
 class SettingsTiming(TypedDict):
-    effects: Dict[str, Literal["now", "next_call", "next_wake", "next_task", "restart", "local_model"]]
+    effects: Dict[str, Literal["now", "next_call", "next_wake", "next_task", "next_task_engine", "restart", "local_model"]]
     tokens: Dict[str, str]
 
 

@@ -48,6 +48,10 @@ def reply_target_home(target: Mapping[str, Any]) -> str:
     Presence contact is its work's speech: a Reply to it follows that work, one hop."""
     from ouroboros.project_dialogue import MAIN_PINNED_ROW_TYPES, ORIGIN_ADDRESSED_NOTICE_TYPES
 
+    if (target.get("type") == "restart_notice" and target.get("direction") == "system"
+            and target.get("about_work_task_id")):
+        # Its task is still queued and may have no Project lineage row. The notice's own published room is proven.
+        return TARGET_ROOM
     if target.get("type") in (MAIN_PINNED_ROW_TYPES | ORIGIN_ADDRESSED_NOTICE_TYPES) - {
             "project_completion_summary", "relay_reply"}:
         return TARGET_NONE

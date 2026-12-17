@@ -8,6 +8,7 @@ applied at read. Each test holds the stored answer equal to the rows read live.
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import os
@@ -211,6 +212,53 @@ def test_a_stored_prefix_whose_last_row_no_longer_answers_is_read_live(tmp_path,
     assert mi.rows_after_frontier(tmp_path) == _live(tmp_path) and len(projected) == 10 and mi.tail_owed(tmp_path)
 
 
+def test_a_stored_prefix_whose_last_row_is_gone_is_read_live(tmp_path, monkeypatch):
+    shared.world(tmp_path)
+    _fill(tmp_path)
+    store = ChronicleStore(tmp_path)
+    state = store.tail_state()
+    assert store.extend_tail(state, [], {**state, "anchor": [state["upper"] + 5, "f" * 64]})  # no row is there
+    projected = _projected(monkeypatch)
+    assert mi.rows_after_frontier(tmp_path) == _live(tmp_path) and len(projected) == 10
+
+
+def test_the_rows_after_a_stored_prefix_are_projected_as_they_are_read(tmp_path, monkeypatch):
+    """A reader holds no list of the rows it reads live: after the stored prefix's last row read again and the stored
+    facts, each is read, projected and entered before the next is read. Reading them all first held every row's whole
+    body at once. A passive capture that finds rows past a complete prefix reads them the same way, whether it keeps
+    every row or the terminal ones alone, and never tries to store them."""
+    from ouroboros.chronicle_store import capture
+
+    shared.world(tmp_path)
+    monkeypatch.setattr(mi, "_FILL_ROWS", 4)
+    assert mi.fill_tail(tmp_path, lambda: True) == {"state": "pending", "items": 4}
+    steps, stream, entry = [], cc.iter_stream, mi._entry
+
+    def reading(*args, **kwargs):
+        for read in stream(*args, **kwargs):
+            steps.append("read")
+            yield read
+
+    monkeypatch.setattr(cc, "iter_stream", reading)
+    monkeypatch.setattr(mi, "row_meta", lambda row: steps.append("projected") or ROW_META(row))
+    monkeypatch.setattr(mi, "_entry", lambda fact: steps.append(fact[0]) or entry(fact))
+    assert mi.rows_after_frontier(tmp_path) == _live(tmp_path)
+    assert steps == ["read", *range(10, 14), *(step for pos in range(14, 20) for step in ("read", "projected", pos))]
+    assert _fill(tmp_path) == {"state": "done", "items": 6}
+    finish = {"direction": "system", "type": "task_summary", "task_id": "t9", "status": "completed"}
+    for n, extra in enumerate(({}, finish, {})):  # positions 20, 21 (terminal) and 22, past the complete prefix
+        ds.append(tmp_path, "chat", shared.msg(f"2026-09-04T00:0{n}:00+00:00", f"late {n}", **extra))
+    monkeypatch.setattr(ChronicleStore, "extend_tail", lambda *_args, **_kwargs: steps.append("stored"))
+    steps.clear()
+    with capture(tmp_path, read_only=True):
+        assert mi.rows_after_frontier(tmp_path) == _live(tmp_path)
+    assert steps == ["read", *range(10, 20), *(step for pos in (20, 21, 22) for step in ("read", "projected", pos))]
+    steps.clear()
+    with capture(tmp_path, tail="terminal", read_only=True):
+        assert [pos for _address, _meta, pos, _status in mi.terminal_rows(tmp_path)] == [16, 21]
+    assert steps == ["read", 16, "read", "projected", "read", "projected", 21, "read", "projected"]
+
+
 def test_after_the_index_is_lost_a_view_reads_live_until_the_job_refills_it(tmp_path, monkeypatch):
     from ouroboros import memory_view as mv
 
@@ -275,6 +323,28 @@ def test_a_place_arrival_whose_source_pointer_lands_after_it_was_stored_reads_as
                    (json.dumps({"place_context_source_ref": {"kind": "place_context", "id": "c1"}}), arrival.seq))
     assert isinstance(ds.row_at(tmp_path, "chat", arrival.seq).row, SourceProjection)
     assert mi.rows_after_frontier(tmp_path) == _live(tmp_path)
+
+
+def test_a_view_captured_inside_a_capture_of_the_whole_tail_leaves_the_tail_it_read_through_an_append(tmp_path,
+                                                                                                     monkeypatch):
+    """A capture holding every stored tail fact (``tail="all"``) stays one state for its readers when a view is
+    captured inside it and a row is appended after: the tail is read once, for the capture and the view inside it, and
+    its reader reading again gets the stored facts, the rows and the terminal rows it read before, neither narrowed nor
+    changed by the view (the readers of a capture share the facts it holds); the next capture reads the appended row."""
+    from ouroboros import chronicle_store, memory_view as mv
+
+    shared.world(tmp_path)
+    assert _fill(tmp_path)["state"] == "done"
+    chronicle, task = ChronicleStore(tmp_path), {"id": "turn0001", "chat_id": 1}
+    source, reads, read = chronicle.tail_state()["source"], [], mi._read_tail
+    monkeypatch.setattr(mi, "_read_tail", lambda *args, **kwargs: reads.append(kwargs) or read(*args, **kwargs))
+    with chronicle_store.capture(tmp_path, tail="all"):
+        held = copy.deepcopy((chronicle.tail_facts(source), mi.rows_after_frontier(tmp_path), mi.terminal_rows(tmp_path)))
+        view = mv.capture_memory_view(tmp_path, task, mv.view_spec_for_task(task, tmp_path))
+        ds.append(tmp_path, "chat", shared.msg("2026-09-10T00:00:00+00:00", "after the view", chat_id=1))
+        assert (chronicle.tail_facts(source), mi.rows_after_frontier(tmp_path), mi.terminal_rows(tmp_path)) == held
+    assert view.active and reads == [{}] and all(held)  # one read of the tail, for the capture and its view
+    assert len(mi.rows_after_frontier(tmp_path)) == len(held[1]) + 1
 
 
 def test_an_unreadable_tail_fact_never_holds_back_the_other_maintenance_jobs(tmp_path, monkeypatch):

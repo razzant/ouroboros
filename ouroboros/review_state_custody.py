@@ -745,12 +745,16 @@ def _matched_attempt(state: Any, attempt: Any) -> Any:
     return cur
 
 
-def _handoff_unsent_invocation(inv: "Dict[str, Any] | None", task_id: str, sid: str, op_id: str) -> bool:
-    from ouroboros.delegate_invocation import HANDOFF_UNSENT
+def _allows_unsent_close(inv: "Dict[str, Any] | None", task_id: str, sid: str, op_id: str, *,
+                         allow_no_handoff: bool = False) -> bool:
+    from ouroboros.delegate_invocation import HANDOFF_UNSENT, RECEIPT
 
-    return bool(inv and inv.get("state") == "pending" and inv.get("handoff") == HANDOFF_UNSENT
-                and str(inv.get("operation_id") or "") == op_id and str(inv.get("slot_id") or "") == sid
-                and str(inv.get("task_id") or "") == task_id)
+    if inv is None:
+        return allow_no_handoff
+    return RECEIPT not in inv and (
+        (allow_no_handoff and inv.get("state") == "failed_definite")
+        or (inv.get("state") == "pending" and inv.get("handoff") == HANDOFF_UNSENT
+            and inv.get("task_id") == task_id and inv.get("slot_id") == sid and inv.get("operation_id") == op_id))
 
 
 def plan_unsent_continuation_rows(
@@ -794,13 +798,11 @@ def plan_unsent_continuation_rows(
             ctrl = (cur.get("usage") or {}).get("review_controller")
             if isinstance(ctrl, dict) and ctrl and ro.controller_state(ctrl) in {"alive", "unknown"}:
                 live_ops.add(op_id)
-            elif _handoff_unsent_invocation(inv, str(attempt.task_id), sid, op_id):
+            elif _allows_unsent_close(inv, str(attempt.task_id), sid, op_id):
                 planned[(sid, op_id)] = unsent_row(cur, dec, cur.get("recovery_binding") or {}, START_UNSENT)
-        elif cur_op == op_id and cur_state == "not_dispatched":
-            planned[(sid, op_id)] = dict(cur)
-        elif cur_op == sup and (sid, op_id) not in carried:
-            if inv is None or inv.get("state") == "failed_definite" or _handoff_unsent_invocation(inv, str(attempt.task_id), sid, op_id):
-                planned[(sid, op_id)] = unsent_row(cur, dec, {}, START_UNSENT)
+        elif (cur_op == op_id and cur_state == "not_dispatched") or (cur_op == sup and (sid, op_id) not in carried):
+            if _allows_unsent_close(inv, str(attempt.task_id), sid, op_id, allow_no_handoff=True):
+                planned[(sid, op_id)] = dict(cur) if cur_op == op_id else unsent_row(cur, dec, {}, START_UNSENT)
     return planned
 
 
@@ -820,7 +822,8 @@ def confirm_unsent_continuation_row(
         inv = delegate_invocation.invocation_record(drive, tok) if tok else None
     except Exception:
         return None
-    if inv is not None and inv.get("state") != "failed_definite" and not _handoff_unsent_invocation(inv, str(attempt.task_id), sid, op_id):
+    # No-handoff proof can finish an uncarried or already-stamped row; the mutation below still requires exact handoff.
+    if not _allows_unsent_close(inv, str(attempt.task_id), sid, op_id, allow_no_handoff=True):
         return None
     try:
         roster = attempt_roster(attempt_root, attempt)
@@ -853,7 +856,7 @@ def confirm_unsent_continuation_row(
                     r_state == "custody_lost" and (row.get("usage") or {}).get("custody_state") == ro.START_UNBOUND)
                 if (r_op != op_id or not unbound
                         or (isinstance(ctrl, dict) and ctrl and ro.controller_state(ctrl) in {"alive", "unknown"})
-                        or not _handoff_unsent_invocation(inv, str(attempt.task_id), sid, op_id)):
+                        or not _allows_unsent_close(inv, str(attempt.task_id), sid, op_id)):
                     return rs.ReviewStateMutation(None, changed=False)
                 built = {**unsent_row(row, dec, row.get("recovery_binding") or {}, START_UNSENT),
                          "superseded_operation_ids": list(row.get("superseded_operation_ids") or [])}

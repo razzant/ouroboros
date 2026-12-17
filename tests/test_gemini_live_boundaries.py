@@ -159,7 +159,7 @@ def test_final_input_caption_uses_the_reported_recording_end(gemini, ending):
             assert events.index(final) < [e.kind for e in events].index("input_done")
         await call.caption(final.data)
         assert call.rows.get_nowait() == dict(speaker="owner", item_id=part.data["item_id"], heard=True,
-            speaker_label="Mira", text="[Partial transcript] Blue." if ending is None else "Blue.")
+            speaker_label="Mira", text="[Partial transcript] Blue." if ending is None else "Blue.", _speech_index=1)
 
     asyncio.run(run())
 

@@ -287,9 +287,12 @@ _HELPER_TELLINGS = ("SELECT json_group_array(json_array(sequence,room,id,json_ex
 _TAIL_INSERT = ("INSERT OR IGNORE INTO tail_rows SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]'), "
                 "json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'), "
                 "json_extract(value,'$[5]') FROM json_each(?)")
-# One state of the index: each table in ONE statement, one ``sqlite3_step`` (one GIL release) per table, not per row.
-_SNAPSHOT_SQL = ("SELECT json_group_array(json_array(sequence,id,kind,room,target,body)) FROM records",
-                 "SELECT json_group_array(json_array(member_id,part_id)) FROM folded",
+# One state of the index: the records a page (an I/O size, not a bound) at a time by sequence, as bytes (a text is
+# as wide as its widest character), every other table in ONE statement: one ``sqlite3_step`` a page or table, not a row.
+_RECORD_PAGE_SQL = ("SELECT CAST(json_group_array(json_array(sequence,id,kind,room,target,body)) AS BLOB), "
+                    "max(sequence), count(*) FROM (SELECT * FROM records WHERE sequence>? ORDER BY sequence LIMIT ?)")
+_RECORD_PAGE = 2_000
+_SNAPSHOT_SQL = ("SELECT json_group_array(json_array(member_id,part_id)) FROM folded",
                  "SELECT json_group_array(json_array(room,row_ref)) FROM page_rows",
                  "SELECT json_group_array(json_array(sequence,room,scope,body)) FROM active_marks",
                  "SELECT json_group_array(json_array(key,value)) FROM state", _ACTING_PAGES, _ACTING_PARTS,
@@ -340,11 +343,11 @@ def _body(stored: Any) -> Dict[str, Any]:
 
 
 class _Snapshot:
-    """``_IndexLookups`` answered from one state of the index (``_SNAPSHOT_SQL``, parsed after its read
+    """``_IndexLookups`` answered from one state of the index (``_read_snapshot``, parsed after its read
     transaction closed, and the stored tail facts its view reads, ``_tail_rows``): the same filters and order
-    and no statement. A record's stored text is parsed once for this snapshot (``body``), every reader of it takes
-    a copy of its top level, and none of them changes what is nested inside (tests/test_chronicle_read_path.py);
-    ``memo`` holds facts one capture derives once."""
+    and no statement. A record's stored text is parsed once for this snapshot and the record takes its place in the
+    row (``body``), every reader of it takes a copy of its top level, and none of them changes what is nested inside
+    (tests/test_chronicle_read_path.py); ``memo`` holds facts one capture derives once."""
 
     def __init__(self, tables, tail_scope, memo=()):
         records, folded, sealed, marks, state, acting, self.parts, held, drafted, *tail = tables
@@ -367,15 +370,13 @@ class _Snapshot:
         self.values = dict(state)
         self.tail_rows = sorted(tail[0]) if tail else []  # [pos, seq, row_sha256, legacy, meta, terminal] by position
         self.memo: Dict[str, Any] = {"tail_scope": tail_scope, **dict(memo)}
-        self.bodies: Dict[int, Dict[str, Any]] = {}  # each record's stored text, parsed once (``body``)
 
     def body(self, row):
-        """The record of this index row, parsed once for this snapshot."""
-        parsed = self.bodies.get(row[0])
-        if parsed is None:
+        """The record of this index row, parsed once for this snapshot: it replaces the row's stored text."""
+        if isinstance(row[5], str):
             counted("records_parsed", key=row[0])
-            parsed = self.bodies[row[0]] = json.loads(row[5])
-        return parsed
+            row[5] = json.loads(row[5])
+        return row[5]
 
     def get(self, record_id):
         row = self.by_id.get(str(record_id))
@@ -453,8 +454,8 @@ _CAPTURE: ContextVar[Optional[Tuple[str, _Snapshot, bool]]] = ContextVar("chroni
 def capture(data_root: Any, *, tail: str = "all", read_only: bool = False):
     """One state of this installation's chronicle for every reader inside the block (one capture).
 
-    The index is read once (``_SNAPSHOT_SQL`` and, page by page, the stored tail facts its view reads, in one
-    read transaction closed before any reader runs, so a publisher never waits on a capture's readers) and
+    The index is read once (``_read_snapshot``: page by page its records and the stored tail facts its view
+    reads, in one read transaction closed before any reader runs, so a publisher never waits on a capture's readers) and
     pinned for the block; inside a capture of the same chronicle this is that capture. Of the stored tail
     facts it reads what its view reads (``tail``: every row, ``"terminal"`` rows or ``"none"``); a reader
     asking for more reads the index. It yields the facts its readers derive once (``capture_memo``);
@@ -478,12 +479,19 @@ def capture(data_root: Any, *, tail: str = "all", read_only: bool = False):
 
 
 def _read_snapshot(store: "ChronicleStore", tail: str, *, read_only: bool = False) -> _Snapshot:
-    """One state of the index in one read transaction, then parsed outside it (``capture``)."""
+    """One state of the index in one read transaction (``capture``). Its records and other tables are parsed after it,
+    a page or table at a time, each let go once parsed, so no capture holds the index as text beside its parse (a view
+    job's peak prices its start: ARCHITECTURE §5); the stored tail facts its view reads parse in it (``_tail_rows``)."""
     terminal_only = _TAIL_SCOPES[tail]
     with (store._index(read_only=True) if read_only else store._index()) as db:
+        pages = [db.execute(_RECORD_PAGE_SQL, (-(1 << 63), _RECORD_PAGE)).fetchone()]  # (bytes, last sequence, size)
+        while pages[-1][2] == _RECORD_PAGE:  # a short page is the last
+            pages.append(db.execute(_RECORD_PAGE_SQL, (pages[-1][1], _RECORD_PAGE)).fetchone())
         texts = [db.execute(sql).fetchone()[0] for sql in _SNAPSHOT_SQL]
         held = () if terminal_only is None else (_tail_rows(db, terminal_only),)
-    return _Snapshot([*(json.loads(text or "[]") for text in texts), *held], tail)
+    pages.reverse()  # parsed in reading order from the end: linear in the pages
+    records = [row for _held in range(len(pages)) for row in json.loads(pages.pop()[0] or b"[]")]
+    return _Snapshot([records, *(json.loads(texts.pop(0) or "[]") for _held in range(len(texts))), *held], tail)
 
 
 def capture_memo(data_root: Any, key: str, compute: Callable[[], Any]) -> Any:
@@ -920,7 +928,7 @@ class ChronicleStore(RecordRules):
         record = {"kind": "mark", "room_id": str(room_id), "target_ref": target_ref, "text": text,
                   "author": author, "scope": scope, "quote": quote, "visibility": "full"}
         if anchor is not None:
-            record["anchor"] = anchor  # the action whose first result in a task carries the mark's words (``mark_anchors.anchored_note``)
+            record["anchor"] = anchor  # the action the mark's words meet once per task (``mark_anchors.anchored_note``)
         if record_id:
             record["id"] = str(record_id)
         return self.publish([record])

@@ -35,6 +35,7 @@ from tests.test_model_wait import live_wait as wait_fixture
 from tests.test_model_wait_controls import _loop_tools
 from tests.test_subscription_main_wait import linked_rows, main_call as main_call_fixture
 from tests._usage_store_testing import dispatched_attempts
+from tests._native_model_testing import _pool_quota
 
 setup = gateway_fixture
 live_wait = wait_fixture
@@ -51,14 +52,6 @@ def _vendor_quota(route=ROUTE, *, reset=True, http=True):
     return result(outcome="failed", route=route, problem={
         "code": "subscription_window_exhausted", "message": "Codex model request was refused (HTTP 429).",
         "retryable": True, "context": context})
-
-
-def _pool_quota():
-    """The engine's own verdict before dispatch: every compatible account is quota-blocked."""
-    return result(outcome="failed", route={}, problem={
-        "code": "subscription_window_exhausted", "retryable": False,
-        "message": "Every available model account is blocked by subscription quota",
-        "context": {"source": "codex", "poolCause": "quota", "resetsAt": RESET}})
 
 
 def _final(text):

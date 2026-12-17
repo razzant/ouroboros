@@ -715,7 +715,7 @@ def _planned_restart_door(tmp_path, monkeypatch, *, checkout=(True, "fixture che
                         lambda *_a, **_k: steps.append(("delegate_handoffs",)) or set())
     monkeypatch.setattr(workers, "direct_chat_turns", lambda: [])
     monkeypatch.setattr(queue, "name_queue_returns",
-                        lambda pending, door: steps.append(("read_queue", door)) or pending)
+                        lambda pending, door, *, update_return_id: steps.append(("read_queue", door)) or pending)
     monkeypatch.setattr(restart_retention, "prepare_restart_returns",
                         lambda *_a, transaction_id, **_k: steps.append(("name_returns", transaction_id)))
     monkeypatch.setattr(restart_retention, "name_late_returns",

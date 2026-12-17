@@ -580,6 +580,13 @@ def route_binding(model: str, use_local: bool, role: str, *,
     return model, use_local, str(account or "").strip()
 
 
+def kept_route_binding(model: str, use_local: bool, role: str, *, overrides: dict | None = None) -> tuple:
+    """``route_binding`` of a refusal kept by value; ``()`` once Settings pinned the role's model on another engine."""
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    try: return route_binding(model, use_local, role, overrides=overrides)
+    except ConnectionUnavailable: return ()
+
+
 def task_processing_preference(task: dict, *, model_role: str = "", override: str | None = None,
                               route: object = None, primary_role: str = "") -> str:
     """Capture the actor's intent; an unconfigured fallback keeps it (a lead uses the default, never Main's).

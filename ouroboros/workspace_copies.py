@@ -228,6 +228,14 @@ def copy_source_hold(data_dir: Any, drive: Any, *, fresh: bool = True) -> str:
     return "copy_source_in_use" if key and key in layouts else ""
 
 
+def removal_began(copy: Any, data_dir: Any = None) -> str:
+    """Why a copy is no longer whole, or "": its record carries the mark a removal writes before its first unlink, under
+    the task custody a late writer holds as well."""
+    from ouroboros.private_copy_read import record_at
+
+    return "the removal of this copy has begun" if (record_at(copy, data_dir) or {}).get("retiring") else ""
+
+
 def copy_apply_refusal(ctx: Any, target: Path, touched: list[str]) -> str:
     """Recheck the parent's existing write rights; selecting a copy grants none.
 
@@ -235,6 +243,7 @@ def copy_apply_refusal(ctx: Any, target: Path, touched: list[str]) -> str:
     without rebinding the task's workspace. Presence remains an intersection.
     """
     from ouroboros.tool_access import build_resolved_resource_binding
+    from ouroboros.tool_access_paths import optional_canonical_data_root
     from ouroboros.presence_authority import presence_ceiling_from_context, presence_ceiling_allows_binding
     from ouroboros.tools.tool_resolution import system_repo_dir_for
     from ouroboros.tools.subagent_integration import _integration_runtime_mode, _capped_self_repo_refusal
@@ -242,6 +251,8 @@ def copy_apply_refusal(ctx: Any, target: Path, touched: list[str]) -> str:
     from ouroboros.contracts.task_constraint import normalize_task_constraint
 
     try:
+        if why := removal_began(target, optional_canonical_data_root(ctx)):
+            return f"COPY_RETIRING: {why}, so nothing can be applied to it."
         selected = build_resolved_resource_binding(ctx, operation="write", process_cwd=str(target))
         ceiling = presence_ceiling_from_context(ctx)
         for relative in touched:

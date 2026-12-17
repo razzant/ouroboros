@@ -13,6 +13,7 @@ import copy
 from typing import Any, Mapping
 
 from ouroboros import route_choice
+from ouroboros.utils import utc_now_iso
 from ouroboros.model_slots import local_lane_label
 
 
@@ -259,6 +260,7 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
             if not projected:
                 projected = project_lead(task={"metadata": metadata}, queued=True)
             receipt = {"ok": True, "task_id": task_id, "applied": "next_step" if running else "at_start",
+                       "decided_at": utc_now_iso(),  # the decision's own time: a later handover is dated by it
                        "lead": projected}
             return {**row, "metadata": metadata, "owner_model": {
                 "request_id": request_id, "action": action, "recent_recorded": action not in {"set", "keep"},
@@ -468,6 +470,7 @@ def apply_current(ctx: Any) -> bool:
         cited_switch = action == "set" and carrier and carrier["source"] in route_choice.CITED_LEAD_SOURCES
         ctx._pending_handover_reason = "mind_switch" if cited_switch else "owner_model"
     ctx._owner_model_primary_changed = changed_primary
+    ctx._owner_model_decided_at = (control.get("receipts") or {}).get(request_id, {}).get("decided_at")
     ctx._owner_model_request_id = request_id
     words = {"follow": "set this work to follow Main", "return": "requested a return to this work's primary",
              "wait": "requested waiting for this work's primary"}.get(action, "set this work's primary")

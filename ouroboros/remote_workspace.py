@@ -89,7 +89,7 @@ import tarfile
 import tempfile
 from contextlib import ExitStack, contextmanager
 from functools import lru_cache
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import remote_collector as collector
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
@@ -945,7 +945,7 @@ def prepare_staged_copy(gateway, request, idempotency_key, *, fit=None):
                     raise _changed(name, folder)
             return {**staged, "_staged_folder": {"folder": folder, "created": created, "baseline": baseline, "identity": identity},
                     "_sent": {"files": len(files), "bytes": _bytes_of(copy_root, files), "inputs": len(entries),
-                              "instructions_bytes": len(staged["instructions"].encode("utf-8"))}}
+                              "instructions_bytes": len(str(staged.get("instructions") or "").encode("utf-8"))}}
 
         yield transfer
 
@@ -1036,14 +1036,14 @@ def _start_folder_names(host: Mapping[str, Any], way: Any, baseline: str, held: 
                              if path not in found and not returns._under(name, held))}
 
 
-def _bound_host(ref: Mapping[str, Any], *, engine_user: bool = True) -> Dict[str, Any]:
+def _bound_host(ref: Mapping[str, Any], *, engine_user: bool = True, attach: bool | Callable[[], bool] = True) -> Dict[str, Any]:
     """The recorded binding re-proven through its own tunnel (same connection, address, home, store and principal),
     with SSH as the engine's own user as its staging required (``engine_user``), as ``{connection, ssh_host,
     control_path, remote_root}``: the session that proof rode and the root the record keeps, so an SSH step never
     follows a re-pointed row, another computer or user, a later session or a root chosen since."""
     from ouroboros.remote_engines import bound_gateway
 
-    client = bound_gateway(ref)
+    client = bound_gateway(ref) if attach is True else bound_gateway(ref, attach=attach)
     try:
         if engine_user and (refusal := _user_refusal(client.tunnel, str(client.tunnel["connection"]))):
             raise refusal

@@ -265,14 +265,14 @@ def test_the_roster_says_the_carried_start_on_the_waiting_continue_never_on_its_
     assert "other_live_work" not in roster, roster
 
 
-def _snapshot_without_pred(root, monkeypatch):
+def _snapshot_without_pred(root, monkeypatch, bindings=None):
     """The works projection of one pass on which the first episode's own record cannot be read (a busy store)."""
     from ouroboros import task_results
     from ouroboros.gateway import work_projection
     from ouroboros.gateway.state import _chat_activities_snapshot_safe
 
     raw, owners = {}, []
-    _chat_activities_snapshot_safe(root, work_facts=raw, decision_owners=owners)
+    _chat_activities_snapshot_safe(root, bindings, work_facts=raw, decision_owners=owners)
     work_projection._RESULTS.clear()
     real = task_results.load_task_result
 
@@ -282,14 +282,20 @@ def _snapshot_without_pred(root, monkeypatch):
         return real(drive, task_id, *args, **kwargs)
 
     monkeypatch.setattr("ouroboros.task_results.load_task_result", refused)
-    return work_projection.works_snapshot(root, owners, raw)
+    return work_projection.works_snapshot(root, owners, raw, bindings=bindings)
 
 
-@pytest.mark.parametrize("ended", [False, True], ids=["live_continue", "ended_continue_with_its_own_run"])
-def test_the_start_tree_that_is_the_works_own_id_attaches_without_reading_it(tmp_path, monkeypatch, ended):
+@pytest.mark.parametrize("ended,in_project", [
+    pytest.param(False, False, id="live_continue"), pytest.param(True, False, id="ended_continue_with_its_own_run"),
+    pytest.param(False, True, id="live_continue_in_a_project"),
+    pytest.param(True, True, id="ended_continue_with_its_own_run_in_a_project")])
+def test_the_start_tree_that_is_the_works_own_id_attaches_without_reading_it(
+        tmp_path, monkeypatch, ended, in_project):
     """The work of a released Continue is keyed by its first episode, the start's tree: that tree is the work, so an
     unreadable record of it neither defers the work nor leaves an unnamed incompleteness. Ended, the Continue's own
-    open run still lists the work under the first episode's id, with the Stop on the Continue's tree."""
+    open run still lists the work under the first episode's id, with the Stop on the Continue's tree.
+
+    Only in Main is the record needed to prove conversion. A Project needs no such proof."""
     from ouroboros.task_results import STATUS_FAILED, write_task_result
 
     _queue, workers, successor = _held_continue(tmp_path, monkeypatch)
@@ -300,14 +306,27 @@ def test_the_start_tree_that_is_the_works_own_id_attaches_without_reading_it(tmp
                                                          route_id="codex", model="m", ledger_root=str(tmp_path)))
         workers.PENDING[:] = [row for row in workers.PENDING if row["id"] != successor]
         write_task_result(tmp_path, successor, STATUS_FAILED, result="provider failure")
-    snapshot = _snapshot_without_pred(tmp_path, monkeypatch)
+    bindings = None
+    if in_project:  # the census's task-to-Project map, as the real binding of this Continue writes it
+        from ouroboros import projects_registry
+
+        project = projects_registry.create_project(tmp_path, "held-continue", name="Held Continue", origin="owner_ui")
+        projects_registry.bind_task_to_project(tmp_path, successor, project["id"], origin={"absent": "system"})
+        bindings = projects_registry.all_task_project_bindings(tmp_path)
+        assert (bindings.get(successor) or {}).get("project_id") == project["id"]
+    snapshot = _snapshot_without_pred(tmp_path, monkeypatch, bindings)
     [work] = snapshot["works"]
     assert (work["work_id"], work.get("unbound_start"), work["confirmed"]) == (PRED, True, True), work
     assert LOST in _unconfirmed(work["tails"]), work["tails"]
     assert {control["target"] for control in work["controls"] if control["action"] in {"stop", "stop_earlier"}} == {
         successor}, work["controls"]
-    if not ended:
+    assert work["convertible_to_project"] is False and not work.get("gaps"), work
+    if in_project:
+        assert work["project_id"] == project["id"]
         assert (snapshot["works_complete"], snapshot["works_gaps"]) == (True, []), snapshot["works_gaps"]
+    else:
+        assert (snapshot["works_complete"], snapshot["works_gaps"]) == (
+            False, [{"reason": "conversion_rooms_unavailable", "task_id": successor}]), snapshot["works_gaps"]
 
 
 @pytest.mark.parametrize("case", [

@@ -76,6 +76,8 @@ from ouroboros.config import (
     CLAUDEXOR_STARTUP_POLL_SEC as _SPAWN_POLL_SEC,
     CLAUDEXOR_ADMISSION_WAIT_SEC as _ADMISSION_WAIT_SEC,
     CLAUDEXOR_ADMISSION_POLL_SEC as _ADMISSION_POLL_SEC,
+    CLAUDEXOR_OPERATOR_STOP_TIMEOUT_SEC as _OPERATOR_STOP_TIMEOUT_SEC,
+    CLAUDEXOR_STOP_EXIT_WAIT_SEC as _STOP_EXIT_WAIT_SEC,
 )
 
 log = logging.getLogger(__name__)
@@ -101,10 +103,6 @@ _TRANSPORT_UNREACHABLE = "transport_unreachable"
 # The typed answer of ``OwnedClaudexorDaemon.stop_outcome``: an unconfirmed stop
 # is already disclosed (critical log + supervisor row) with custody retained.
 DaemonStopOutcome = Literal["stopped", "nothing_to_stop", "unconfirmed"]
-from ouroboros.config import (
-    CLAUDEXOR_OPERATOR_STOP_TIMEOUT_SEC as _OPERATOR_STOP_TIMEOUT_SEC,
-    CLAUDEXOR_STOP_EXIT_WAIT_SEC as _STOP_EXIT_WAIT_SEC,
-)
 
 
 def _release(gateway: Any) -> None:
@@ -199,8 +197,6 @@ def ownership_marker_path() -> pathlib.Path:
 
 def read_ownership_marker(*, strict: bool = False) -> Dict[str, Any]:
     """The durable claim that THIS data plane provisioned the home ({} = none)."""
-    import json
-
     path = ownership_marker_path()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -570,7 +566,7 @@ class OwnedClaudexorDaemon:
         return endpoint
 
     def status_dict(self) -> Dict[str, Any]:
-        """UI status projection; observes capacity without starting the daemon."""
+        """UI status; observe capacity passively and poll this manager's child once without the start lock."""
         from ouroboros.claudexor_exit_facts import engine_status_facts
         endpoint, state, detail = self._classify_liveness()
         if detail:
@@ -584,12 +580,14 @@ class OwnedClaudexorDaemon:
             engine_version=self._engine_version,
             engine_build_sha=self._engine_build_sha,
         ), running=state == "running")
+        self_started = (proc := self._proc) is not None and proc.poll() is None
         return {
             "state": "stale" if state == _TRANSPORT_UNREACHABLE else state,
             "config_dir": str(owned_config_dir()),
             "engine_version": self._engine_version,
             "engine_build_sha": self._engine_build_sha,
-            "self_started": bool(self._proc is not None and self._proc.poll() is None),
+            "self_started": self_started,
+            "extra_ca": getattr(proc, "_ouroboros_extra_ca", None) if self_started else None,
             "runtime": runtime,
             "last_error": self._last_error or None,
             # Typed foreign-home disclosure ('' = ours): a marker naming another
@@ -792,11 +790,13 @@ class OwnedClaudexorDaemon:
         # worker's task/run markers, and strip serving OUROBOROS_* roots/authority from the engine.
         env = _daemon_env(config_dir, command=selected.command, shed_run_scopes=True)
         log_path = config_dir / "daemon.log"
+        from ouroboros.claudexor_ca import engine_trust
         from ouroboros.config import DATA_DIR
         from ouroboros.process_custody import spawn_supervised
         from ouroboros.platform_layer import subprocess_new_group_kwargs
 
         log.info("Spawning owned claudexord under %s from %s on %s", config_dir, selected.source, selected.command[0])
+        extra_ca = engine_trust(env)  # the owner's certificates as Settings reads now, for this start only
         _write_ownership_marker()
         with self._lock:
             self._check_start_generation(generation)
@@ -817,7 +817,7 @@ class OwnedClaudexorDaemon:
                     drive_root=pathlib.Path(DATA_DIR),
                     purpose=CUSTODY_PURPOSE,
                     scope="daemon",
-                    on_spawn=self._publish_child,
+                    on_spawn=lambda child: self._publish_child(child, extra_ca),
                     env=env,
                     stdin=subprocess.DEVNULL,
                     stdout=sink,
@@ -828,8 +828,9 @@ class OwnedClaudexorDaemon:
         if selected.source == "preserved":  # a child was spawned (a join returned above): said once, rowed once
             self._supervisor_row(served_runtime.fallback_start_row(selected))
 
-    def _publish_child(self, proc) -> None:
-        """Expose the owned handle before custody I/O; retire a raced Panic spawn."""
+    def _publish_child(self, proc, extra_ca: Optional[Dict[str, Any]]) -> None:
+        """Expose the owned handle and its CA facts before custody I/O; retire a raced Panic spawn."""
+        proc._ouroboros_extra_ca = extra_ca
         self._proc = proc
         if self._panic_requested:
             self.panic_stop(request_only=True)
@@ -1038,8 +1039,6 @@ class OwnedClaudexorDaemon:
         patched harnesses and the moment — not just a log line: a typed JSON
         receipt written atomically under ``state/`` beside the policy it
         describes, so an audit reads the fact instead of grepping logs."""
-        import json
-
         from ouroboros.config import DATA_DIR
         from ouroboros.utils import utc_now_iso, write_text_atomic
 

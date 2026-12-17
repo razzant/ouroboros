@@ -101,6 +101,82 @@ def test_an_owner_wake_and_another_variant_read_anew(monkeypatch):
     assert sorted(reads) == [False, False, True]
 
 
+@pytest.mark.parametrize("include_models", [False, True], ids=["plain", "models"])
+@pytest.mark.parametrize("readback_fails", [False, True], ids=["status-ok", "status-error"])
+def test_a_get_after_restart_does_not_join_old_daemon_status(monkeypatch, tmp_path, include_models, readback_fails):
+    from starlette.requests import Request
+
+    from ouroboros import claudexor_daemon, claudexor_restart
+
+    entered, release = threading.Event(), threading.Event()
+    reads, tokens = [], []
+    receipt = {"stop": "stopped", "serving": True, "error": None,
+               "runs": {"status": "known", "total": 0, "ouroboros": 0, "other": 0}}
+    old_ca = {"given": ["NODE_EXTRA_CA_CERTS"], "kept": []}
+    new_ca = {"given": [], "kept": []}
+
+    class ReleaseOnJoin(Future):
+        def result(self, timeout=None):
+            # On the broken implementation, let the accidental join deliver
+            # the old value so the wire assertion fails without a timer.
+            if not self.done():
+                release.set()
+            return super().result(timeout)
+
+    def reader(models):
+        reads.append(models)
+        result = _payload(home=str(tmp_path))
+        if len(reads) == 1:
+            result["daemon"]["extra_ca"] = old_ca
+            entered.set()
+            assert release.wait(10)
+        elif len(reads) == 2 and readback_fails:
+            raise RuntimeError("replacement status unavailable")
+        else:
+            result["daemon"]["extra_ca"] = new_ca
+        return result
+
+    def restart(token):
+        tokens.append(token)
+        return receipt
+
+    async def receive():
+        return {"type": "http.request", "body": b'{"token":"test-preview"}', "more_body": False}
+
+    def get():
+        return accounts.api_claudexor_status(Request({"type": "http", "method": "GET",
+            "path": "/api/claudexor/status", "headers": [],
+            "query_string": b"include=models" if include_models else b""}))
+
+    monkeypatch.setattr(claudexor_daemon, "owned_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(claudexor_restart, "restart_engine", restart)
+    monkeypatch.setattr(accounts, "_read_status_payload", reader)
+    monkeypatch.setattr(accounts, "Future", ReleaseOnJoin)
+
+    async def exercise():
+        old = asyncio.create_task(get())
+        try:
+            assert await asyncio.to_thread(entered.wait, 10)
+            response = await accounts.api_claudexor_restart(Request({"type": "http", "method": "POST",
+                "path": "/api/claudexor/restart", "headers": []}, receive))
+            body = json.loads(response.body)
+            assert response.status_code == 200 and body["restart"] == receipt
+            if readback_fails:
+                assert body["status"] == {"error": "RuntimeError: Claudexor status failed"}
+            else:
+                assert body["status"]["daemon"]["extra_ca"] == new_ca
+            fresh = await get()
+            assert fresh.status_code == 200 and json.loads(fresh.body)["daemon"]["extra_ca"] == new_ca
+            assert not release.is_set(), "a post-restart GET finished without releasing the old read"
+        finally:
+            release.set()
+            previous = await old
+        assert previous.status_code == 200 and json.loads(previous.body)["daemon"]["extra_ca"] == old_ca
+        assert reads == [include_models, False, include_models] and tokens == ["test-preview"]
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("verb,op,status", [
     ("GET", "snapshot", 404), ("DELETE", "cancel", 410), ("POST", "reconcile", 404),
 ])

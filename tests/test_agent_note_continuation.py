@@ -76,6 +76,17 @@ def test_continue_admits_a_root_a_note_opened_and_keeps_the_machine_words_apart(
     assert "Program message received." not in pending["text"], "the neutral fallback never stands for the words"
     corpus = [(r["source"], r["content"]) for r in metadata.get("owner_corpus") or []]
     assert corpus == [], "a machine note seeds no owner corpus row"
+    from types import SimpleNamespace
+
+    from ouroboros import safety
+
+    evidence = {}
+    ctx = SimpleNamespace(task_metadata=metadata, task_id=successor, drive_root=tmp_path, _owner_directives=[])
+    safety._build_check_prompt("run_command", {"cmd": ["echo", "demo"]}, ctx=ctx, evidence=evidence)
+    [source] = evidence["capture"][1]["occasion"]["sources"]
+    assert source["source"] == "program_opening" and source["msg_id"] == note["row_address"]
+    assert source["author"] == 'agent "Build agent" (declared, not verified)'
+    assert source.get("content") == (None if late else words), "a restricted late report remains a locator"
     claim = load_task_result(tmp_path, "pred-1")["continued_by"]
     assert claim["successor_task_id"] == successor and claim["state"] == "admitted"
 

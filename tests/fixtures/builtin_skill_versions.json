@@ -12,8 +12,8 @@
   "version": "1.0.0"
  },
  "desktop_agents": {
-  "content_hash": "a38007b82dfed3bc6aa7cf98690e7bf7487d13317504ae45268d2950ec16ae6b",
-  "version": "1.0.4"
+  "content_hash": "ce6d4ca11399db30bea13bcd5bd48562827b32c47507843a677792ca05c837c7",
+  "version": "1.0.5"
  },
  "device_voice": {
   "content_hash": "23820cbd92b42f0e1b8f67d5a3f645c140b9f0e19ab58447b5037363618b788c",
@@ -28,8 +28,8 @@
   "version": "0.1.25"
  },
  "live_conversation": {
-  "content_hash": "4e925c6d71dc7f47586b558b74f0e20911e808c900e9c9eedec7889349622e32",
-  "version": "0.1.60"
+  "content_hash": "a59660ce73dacf5e4042a6bc12f2b14b5cef3763fd448f59546fb73d13967c1d",
+  "version": "0.1.61"
  },
  "openai_realtime": {
   "content_hash": "89fb740bdb88cf45ec190adf781594e19e6b80f0073a1b3fa5752b7a9b13a680",

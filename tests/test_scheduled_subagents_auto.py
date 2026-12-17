@@ -413,18 +413,22 @@ def test_negative_control_a_wake_and_what_it_starts_off_the_clock_keep_conscious
 
 @pytest.mark.parametrize("main,project_mode,seen", [("off", None, "off"), ("swarm", "off", "off"), ("off", "swarm", "auto")])
 def test_presence_scheduled_work_uses_its_bound_room_or_main_and_keeps_off(q, monkeypatch, main, project_mode, seen):
-    """A real due Presence promise obeys its room, regardless of the schedule author's autonomy."""
-    from ouroboros.dialogue_provenance import PRESENCE_BINDING_AUTHORITY_KEY
+    """A due host Place follow-up obeys its recorded room, regardless of the schedule author's autonomy."""
+    from ouroboros import places
+    from ouroboros.dialogue_provenance import presence_binding_authority_metadata, presence_metadata_binding
 
     values = _catalog_settings(monkeypatch, main)
     project_id = _project(q)["id"] if project_mode is not None else ""
     if project_id:
         update_project_cognition(q.root, project_id, subagents_mode=project_mode)
-    task = _fire_conscious(q, door="writer", project_id=project_id,
-                          **{PRESENCE_BINDING_AUTHORITY_KEY: "place-binding"})
+    place = places.connect_place(q.root, connector="bridge", provider="telegram", account_id="acct", conversation_id="chat")
+    authority = presence_binding_authority_metadata({"presence": {"binding_id": place.place_id}})
+    # The host writer owns the origin; the captured carrier here holds binding authority without a speaker route.
+    task = _fire_conscious(q, door="writer", project_id=project_id, origin_task_id="wake-1", **authority)
     assert task["metadata"]["subagents_mode"] == seen
     assert task["metadata"]["schedule_writer_kind"] == "consciousness"
-    assert task["metadata"][PRESENCE_BINDING_AUTHORITY_KEY] == "place-binding"
+    assert task["metadata"]["followup_origin"]["task_id"] == "wake-1"
+    assert presence_metadata_binding(task["metadata"]) == place.place_id
     with task_settings_scope(_actor(task, q.root, values)):
         assert effective_subagents_mode() == live_subagents_mode() == seen
         assert subagents_fact_line() == (FACT_OFF if seen == "off" else FACT_AUTO)

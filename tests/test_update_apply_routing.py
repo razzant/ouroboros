@@ -39,6 +39,30 @@ def _reset_writer_admission(monkeypatch):
     workers.open_repo_writer_admission()
 
 
+@pytest.mark.parametrize("door, strategy, expected", [
+    ("smart", "", "apply-1"), ("replace_recovery", "replace", "apply-1"),
+    ("manual_rollback", "", ""), ("replace_recovery", "", ""),
+])
+def test_rollback_preserves_only_the_matching_apply_return_during_marker_cleanup(monkeypatch, door, strategy, expected):
+    from supervisor import git_ops_reset, update_merge, workers
+
+    workers.close_repo_writer_admission("managed_update:" + door, "" if door == "manual_rollback" else "apply-1")
+    monkeypatch.setattr(git_ops_reset, "_record_checkout_facts", lambda facts: None)
+    monkeypatch.setattr(update_merge, "_log_supervisor", lambda event: True)
+    seen = []
+
+    def clear():
+        seen.append((workers.repo_writer_admission_closed(), workers._repo_writer_return_id))
+        return True
+
+    monkeypatch.setattr(update_merge, "clear_update_tx", clear)
+    monkeypatch.setattr(workers, "open_repo_writer_admission_after_update_abort", workers.open_repo_writer_admission)
+    ok, _ = update_merge._finish_rollback({"strategy": strategy}, BASE, "ouroboros", "smoke",
+                                          update_merge.StashRestoreResult("restored"), True)
+    assert ok and seen == [("managed_update:rollback", expected)]
+    assert not workers.repo_writer_admission_closed() and not workers._repo_writer_return_id
+
+
 def _plan(**over):
     plan = {
         "available": True,
@@ -1022,7 +1046,7 @@ def test_writer_fence_order(monkeypatch, service, blocked):
     import supervisor.workers as workers
 
     calls = []
-    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason: calls.append("close"))
+    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason, return_id: calls.append("close"))
     monkeypatch.setattr(workers, "drain_repo_writers", lambda: calls.append("drain") or [])
     monkeypatch.setattr(
         workers,
@@ -1054,7 +1078,7 @@ def test_failed_direct_turn_drain_does_not_kill_pool(monkeypatch):
     import supervisor.workers as workers
 
     calls = []
-    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason: calls.append("close"))
+    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason, return_id: calls.append("close"))
     monkeypatch.setattr(workers, "drain_repo_writers", lambda: calls.append("drain") or ["direct_chat"])
     monkeypatch.setattr(workers, "open_repo_writer_admission", lambda: calls.append("open"))
     monkeypatch.setattr(

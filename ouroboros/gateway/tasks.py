@@ -23,6 +23,7 @@ from ouroboros.gateway.completion_gist import short_gist
 from ouroboros.gateway.schema import validate_ingress
 from ouroboros.depth_evidence import parse_task_depth
 from ouroboros.project_naming import admission_names
+from ouroboros.schedule_contract import CARRIED_PLACE_CAPTURE_SHA
 from ouroboros.settings_scales import requested_effort
 from supervisor.log_addressing import ProjectThreadConflict, ingress_chat_id
 # Re-exported SSE surface (split out by the 1600-line module gate): route
@@ -116,13 +117,16 @@ _RESERVED_METADATA_KEYS = frozenset({
     "workspace_executor",
     "project_id",
     # Owner provenance (its recorded absence, a late answer's place relation) belongs to the host, never a caller.
-    "origin_message_ref", "origin_message_snapshot", "reply_reference",
-    "origin_suppressed", "origin_message_absent", "presence_binding_relation",
+    "origin_message_ref", "origin_message_text", "origin_message_snapshot", "reply_reference", "late_answer", "_update_quiz_opening_seq", "_update_quiz_mirrors",
+    "origin_suppressed", "origin_message_absent", "presence_binding_relation", "presence", "presence_event_identity", CARRIED_PLACE_CAPTURE_SHA,
     # Who wrote the text, the words a tree carries and a control press: host attestations, never a caller's.
     "objective_author", "context_author", "owner_corpus", "ui_control", "declared_author", "admission_author",
     "governing_owner_words", "governing_owner_words_absent", "governing_schedule_text",
     # A linked Ouroboros's letter and its agent author: stamped by the letter door alone (gateway/peer_letters_api).
     "peer_letter", "letter_author",
+    # A Continue's chain, held owner rows, billing group and API receipt are the host's records of a work; a request
+    # body carries none (the door writes its own receipt top-level, the queue its own billing group).
+    "continuation", "held_owner_messages", "billing_group", "api_admission",
 })
 
 
@@ -672,6 +676,7 @@ def _create_task_from_body(request: Request, body: Any, *, host_facts: Optional[
     # smuggle past the closed-key web normalizer (a fake received_at would
     # impersonate a host stamp) — the caller-declared channel IS the fact.
     metadata["client_surface"] = {"channel": str(metadata.get("source") or "api_task")}
+    metadata["objective_author"] = {"kind": "task_api"}  # this door attests the request, never the caller's identity
     metadata.setdefault("delegation_role", "root")
     metadata.setdefault("task_id", task_id)
     metadata.setdefault("parent_task_id", "")

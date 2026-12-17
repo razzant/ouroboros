@@ -107,7 +107,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/engine-connections/{name}/check` | |
 | POST | `/api/engine-connections/{name}/disconnect` | |
 | GET | `/api/engine-connections/{name}/catalog` | |
-| POST | `/api/engine-connections/{name}/test-session` | |
+| POST | `/api/engine-connections/{name}/test-session` | One explicit subscription probe with the ordinary start-claim guard on compatible engines (§6.3) |
 | POST | `/api/engine-connections/{name}/preflight` | Reads destination, user, signed build; no install |
 | POST | `/api/engine-connections/{name}/install` | Owner presses for shown digest; Claudexor installs without sudo or start |
 | POST | `/api/remote-sessions/{invocation}/permission` | |
@@ -197,7 +197,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/tasks/{task_id}/continue` | (§6) |
 | POST | `/api/tasks/{task_id}/resume` | (CLIENT_CONTRACT §8) |
 | POST | `/api/call/open` | live call as room turn when Calls (beta) is on (§13) |
-| POST | `/api/decisions` | Card presses distinguish choice, values and independently entered text; receipt recovery never records a new press ([CLIENT_CONTRACT](../CLIENT_CONTRACT.md), §7). |
+| POST | `/api/decisions` | Decisions retain their input separately from execution (§5); card presses distinguish choices, values and newly entered text ([CLIENT_CONTRACT](../CLIENT_CONTRACT.md), §7). |
 | POST | `/api/decisions/secret` | |
 | GET | `/api/cards/{card_id}` | living card body/presses |
 | GET | `/api/cards/{card_id}/app` | app HTML as `text/plain`, `nosniff`, `no-store` |

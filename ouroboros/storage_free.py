@@ -60,7 +60,7 @@ GROUPS = (GROUP_WORK_FOLDERS, GROUP_WORKING_COPIES, GROUP_REVIEW_EVIDENCE, GROUP
 _KEPT_REASONS = {
     "results_pending": ("child_result_unadopted", "child_refs_pending", "call_inventory_pending", "call_inventory_changed",
                         "inputs_uncustodied", "unread_mailbox_uncustodied", "verification_receipts_uncustodied",
-                        "raw_evidence_uncustodied", "service_logs_uncustodied", "artifact_source_missing",
+                        "raw_evidence_uncustodied", "service_logs_uncustodied", "kept_service_capture_owed", "artifact_source_missing",
                         "canonical_changed", "drive_occupant_changed", "canonical_not_settled", "post_work_open",
                         "artifacts_not_terminal", "child_drive_mismatch", "adoption_deferred", "child_container_changed",
                         "owner_receipt_owed"),
@@ -817,7 +817,7 @@ class FreeSpace:
                                   task=task_id, row=row)
                 item.eligible_after = _eligible_after(max(float(row.get("created_at") or 0), float(row.get("used_at") or 0)), days)
                 over = body_candidate._recorded_terminal(task_id, root) and not body_candidate.live_lineage_processes(
-                    root, task_id) and not body_candidate._capture_owed(row, root, owed)
+                    root, task_id) and not (kind == "body_candidate" and body_candidate._capture_owed(row, root, owed))
                 reason, verdict = "", {}
                 if over and kind == "body_candidate":
                     if body_candidate._retained_scratch(row, classify=True, record_witness=False):
@@ -835,17 +835,17 @@ class FreeSpace:
                             reason = "unproven_excluded_inputs"
                 elif over:
                     over = live(task_id) is False
-                    verdict = plain_copy_verdict(row, root, **inventory) if over else {}
-                    reason = "capture_unproven" if verdict.get("reason") == "capture_unproven" else ""
+                    verdict = plain_copy_verdict(row, root, owed=owed, **inventory) if over else {}
+                    reason = "" if verdict.get("remove", True) else verdict["reason"]
                     item.cause_path = verdict.get("unlistable_directory")
                 reason = "owner_keep" if reason and owner_keep.is_kept(root, task_id) else reason  # the keep is what holds it now
                 if reason == "owner_keep":
                     item.cause_path = None
                 _sorted_into(root, group, "in_use" if not over or reason else "offer", item, reason)
-                if reason == "capture_unproven" and item.cause_path:  # the folder Git could not list is what holds it
-                    item.cause = "unlistable_directory"
-                if reason == "capture_unproven":  # the verdict's Git read, no second listing or size walk (the marker check still walks)
-                    offer = discard_offer(row, root, live, _resolve_root(), work=verdict.get("work"), walk=False, **inventory)
+                if reason == "capture_unproven":
+                    item.cause = verdict.get("cause") or item.cause  # e.g. the folder Git could not list
+                    # The verdict's Git read, no second listing or size walk (the marker check still walks)
+                    offer = discard_offer(row, root, live, _resolve_root(None, path), work=verdict.get("work"), walk=False, **inventory)
                     item.manual = None if offer["refusal"] else held_offer(offer)  # for the plan's life: the largest paths only
             groups.append(group)
         self._phase("other_folders")
@@ -905,12 +905,14 @@ class FreeSpace:
                     declared = str((scratch_owner(entry) or {}).get("task_id") or "")
                     owner = declared or _copy_owner(entry.name[:-len(".env")])
                     item = _Candidate(GROUP_SERVICE_FOLDERS, f"env:{_record_name(entry)}", entry, "env", owner=owner, task=declared)
-                    why = environment_verdict(entry, root, live)
+                    owes = owed_output_hold(root, entry, owed=owed)
+                    why = owes or environment_verdict(entry, root, live)
                     item.ordinary = not why
                     if not why:
                         item.kind = "environment"
                         item.eligible_after = _eligible_after((entry / SCRATCH_MARKER).stat().st_mtime, days)
-                    _sorted_into(root, group, "in_use" if live(owner) is not False else "offer", item, why if why == "in_use" else "")
+                    _sorted_into(root, group, "in_use" if owes or live(owner) is not False else "offer", item,
+                                 why if owes or why == "in_use" else "")
             for runs in (folder / ".test-evidence" for folder in folders):  # runs inside copies without a task drive
                 for run in self._checked(sorted(runs.iterdir()) if runs.is_dir() and not runs.is_symlink() else ()):
                     if run.is_dir() and not run.is_symlink():
@@ -1454,10 +1456,9 @@ class FreeSpace:
     @staticmethod
     def _copy_stays(root: pathlib.Path, item: _Candidate, task_id: str, live: Callable[[str], Optional[bool]], named: str = "") -> str:
         """Why a copy the retirer left stays: the owner kept it, its record changed beyond the retirer's own
-        stamps, the retirer named a reason (``named``), else its proof read fresh: in use, its work unproven.
-        ``other``, a failed removal, only when every proof still holds."""
+        stamps, the retirer named a reason (``named``, as it does for every refusal of a plain copy), else in use.
+        ``other``: a removal that failed."""
         from ouroboros import delegate_custody
-        from ouroboros.workspace_residual import CAPTURE_UNPROVEN, plain_copy_verdict
         from ouroboros.owner_keep import OWNER_KEEP, is_kept
         from ouroboros.private_copy_read import record_at
         from ouroboros.subagent_worktrees import _task_proven_over, snapshot_released
@@ -1483,8 +1484,6 @@ class FreeSpace:
                 return "unreadable_record"
         if not _task_proven_over(task_id, root, live):
             return "in_use"
-        if item.layout != "body_candidate" and plain_copy_verdict(item.row, root)["reason"] == CAPTURE_UNPROVEN:
-            return CAPTURE_UNPROVEN
         return "other"
 
     def _settle(self, run: Dict[str, Any], item: _Candidate, reason: str, *, moved: bool = False, trash: Optional[Dict[str, str]] = None) -> None:
@@ -1536,6 +1535,7 @@ class FreeSpace:
         from ouroboros.private_copy_read import checkout_registration
         from ouroboros.review_checking import CheckingAreaUnavailable, _remove_checking_area
         from ouroboros.subagent_worktrees import _deletable, _resolve_root
+        from ouroboros.tools.kept_service_outputs import owed_output_hold
 
         live, copies = self._probe(), _resolve_root()
         for item in candidates:
@@ -1561,7 +1561,7 @@ class FreeSpace:
                         with gate(root, item.owner, timeout_sec=0) as why:
                             if not why and not _deletable(path, copies):
                                 raise CheckingAreaUnavailable(f"{path} is not inside the copies' root")
-                            outcomes[str(path)] = why
+                            outcomes[str(path)] = why = why or (owed_output_hold(root, path) if item.layout == "env" else "")
                             if not why:
                                 _remove_checking_area(path)
                     except (CheckingAreaUnavailable, OSError):

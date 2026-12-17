@@ -424,9 +424,12 @@ def test_state_publication_refreshes_the_local_stop_without_a_saved_write(tmp_pa
     held = False
     monkeypatch.setattr(panic_choice, "bound_clock", lambda: SimpleNamespace(stopped_here=lambda _root: held))
     # Isolate source observations: the only varying input is the bound clock, not the disk or a queue.
-    for name in ("_queue_revision", "_store_revision", "_usage_revision", "_dialogue_revision",
-                 "_bindings_revision", "_file_stamps", "_post_task_owners", "_presence_authors"):
+    for name in ("_queue_revision", "_dialogue_revision", "_bindings_revision",
+                 "_file_stamps", "_post_task_owners", "_presence_authors"):
         monkeypatch.setattr(P, name, lambda *_args: None)
+    # None for either ledger means a failed probe, not an unchanged revision.
+    monkeypatch.setattr(P, "_store_revision", lambda *_args: 0)
+    monkeypatch.setattr(P, "_usage_revision", lambda *_args: (0, 0))
     monkeypatch.setattr(P, "_direct_turns_source", lambda: ([], True))
     monkeypatch.setattr(P, "checkout_identities", lambda _directory: ((), None))
     monkeypatch.setattr(P, "_service_files", lambda: [])

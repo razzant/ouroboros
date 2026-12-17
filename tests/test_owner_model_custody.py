@@ -51,7 +51,9 @@ def test_queued_set_persists_the_primary_and_exact_retry_receipt(host):
     response = act(host, model=B, use_local=True)
     assert response.status_code == 200, response.text
     expected = {"model": B, "use_local": True, "basis": "owner"}
-    assert response.json() == {"ok": True, "task_id": "work", "applied": "at_start", "lead": expected}
+    assert response.json() == {"ok": True, "task_id": "work", "applied": "at_start", "lead": expected}  # the declared fields only
+    saved_receipt = load_task_result(host[0], "work")["owner_model"]["receipts"]["press"]  # the decision's own time stays in the record
+    assert isinstance(saved_receipt["decided_at"], str) and saved_receipt["decided_at"]
     assert task["metadata"]["lead"] == load_task_result(host[0], "work")["metadata"]["lead"] == {
         "source": "owner", "model": B, "use_local": True}
     saved = copy.deepcopy(task)
@@ -169,7 +171,8 @@ def drain_and_apply(host, tools, ctx, seen=None):
                                             set() if seen is None else seen, owner_ctx=ctx)
     from ouroboros.loop_routes import after_mail
     limit = SimpleNamespace(tools=tools, messages=messages, active_model=ctx.active_model,
-        active_use_local=ctx.active_use_local, active_effort=ctx.active_effort, tool_schemas=[], llm=None)
+        active_use_local=ctx.active_use_local, active_effort=ctx.active_effort, tool_schemas=[], llm=None,
+        accumulated_usage={})
     after_mail(limit, None, "max", "max", controls)
     assert not messages  # typed control never enters the owner's words or a dialogue row
     return controls

@@ -607,6 +607,10 @@ def bound_candidate_file(data_dir: Any, rel_path: str) -> Optional[bytes]:
         return None
     if not any(row.get("path") == rel_path for row in handoff.get("switch") or []):
         return None
+    return _candidate_bytes(handoff, rel_path)
+
+
+def _candidate_bytes(handoff: Dict[str, Any], rel_path: str) -> Optional[bytes]:
     from supervisor.git_ops import _run_git_process_bounded, host_git_env
     from ouroboros.update_channels import get_rescue_git_timeout_sec
 
@@ -623,12 +627,34 @@ def candidate_file_state(data_dir: Any, rel_path: str) -> Tuple[str, Optional[by
     without a bound adoption, ``("untouched", None)`` when the candidate does not change it (the candidate derives
     from HEAD, so HEAD's file is the answer), ``("changed", bytes)``, and ``("unknown", None)`` when the candidate
     removed it or reading it failed (a Git timeout included): no answer may be assumed then."""
-    handoff = read(data_dir)
+    from ouroboros.git_observation import local_git_objects
+    from ouroboros.installation_stop import confirm_absent
+
+    directory = helper_dir(data_dir)
+    try:
+        handoff = body_switch.read_handoff(str(directory))
+    except FileNotFoundError:
+        try:
+            confirm_absent(directory / body_switch.HANDOFF_NAME)
+        except OSError:
+            return "unknown", None
+        return "none", None
+    except (OSError, ValueError):
+        return "unknown", None
+    if not isinstance(handoff, dict) or not isinstance(handoff.get("phase"), str):
+        return "unknown", None
     if handoff.get("phase") != "authorized" or not handoff.get("restart_bound"):
         return "none", None
-    if not any(row.get("path") == rel_path for row in handoff.get("switch") or []):
+    switch = handoff.get("switch")
+    if not isinstance(switch, list) or not all(isinstance(row, dict) and isinstance(row.get("path"), str) for row in switch):
+        return "unknown", None
+    if not any(row["path"] == rel_path for row in switch):
         return "untouched", None
-    raw = bound_candidate_file(data_dir, rel_path)
+    try:
+        with local_git_objects():
+            raw = _candidate_bytes(handoff, rel_path)
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError):
+        return "unknown", None
     return ("changed", raw) if raw is not None else ("unknown", None)
 
 

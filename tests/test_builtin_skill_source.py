@@ -483,6 +483,7 @@ def test_reseed_from_a_real_previous_seed(tmp_path, monkeypatch, name, source, o
      # The development payload preceding the responding-offer seam must reseed too.
      ('live_conversation', '08c9f3877c0e0869fbd073a90a741d0ae91f9cc1', '0.1.53'),
      ('live_conversation', '25c82581e1891e8c6c202094567d7d7a715eb301', '0.1.59'),  # installed before End withdrew in-flight replacements
+     ('live_conversation', 'dc1fc663feb1651e27c55f05bbab13a04e1e8694', '0.1.60'),  # before the Safety exchange changed
      ('unix_computer_use', 'e471e380e6de1e7f728e0fffbb4457667422ebf4', '0.6.0'),
      # v7.13.1 shipped the exact 0.9.2 payload, including the named Command helper.
      ('unix_computer_use', 'fc53674d3ba5564afe5eb4effd308151bebe0b5c', '0.9.2'),
@@ -513,8 +514,8 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
         (state / 'grants.json').write_bytes(retained['grants.json'])
     previous_record = read_install_record(drive, name)
     # The preceding development payload changed only the driver here; older ones differ in UI files too.
-    stale = {"0.1.59": ("driver.py",), "0.1.53": ("driver.py",), "0.1.50": ("ui/call.js",)}.get(previous_version,
-                                                                       ("ui/call.css", "ui/call_mark.js"))
+    stale = {"0.1.60": ("driver.py",), "0.1.59": ("driver.py",), "0.1.53": ("driver.py",),
+             "0.1.50": ("ui/call.js",)}.get(previous_version, ("ui/call.css", "ui/call_mark.js"))
     previous_files = {
         path: (installed / path).read_bytes() if (installed / path).exists() else None
         for path in (stale if name == "live_conversation" else ())
@@ -535,8 +536,8 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
             if previous_version != '0.1.38' or path == 'ui/call.css':
                 assert payload != (repo / "skills" / name / path).read_bytes()
     else:
-        version = {'live_conversation': '0.1.60', 'grok_realtime': '0.1.25', 'gemini_live': '0.1.29', 'openai_realtime': '0.1.21',
-                   'unix_computer_use': '0.9.5'}.get(name, '0.1.1')
+        version = _recorded_release_pairs()[name]["version"]
+        assert version != previous_version
         assert f"version: {version}\n" in (installed / "SKILL.md").read_text(encoding="utf-8")
         assert compute_content_hash(installed) == compute_content_hash(repo / "skills" / name)
         assert compute_content_hash(installed) != previous_hash
@@ -657,6 +658,10 @@ def bundled_release_pairs(seed_root=None):
             for name in _bundled_names(root) or ()}
 
 
+def _recorded_release_pairs():
+    return json.loads((pathlib.Path(__file__).parent / "fixtures" / "builtin_skill_versions.json").read_text(encoding="utf-8"))
+
+
 def test_a_bundled_skill_payload_changes_only_with_its_version():
     """An install reseeds a bundled skill only when its manifest version moves, so changed files under the same
     version never reach installed copies. Every bundled skill is pinned to its recorded (version, digest) pair.
@@ -666,7 +671,7 @@ def test_a_bundled_skill_payload_changes_only_with_its_version():
     python -c "import json, pathlib; from tests.test_builtin_skill_source import bundled_release_pairs as p; pathlib.Path('tests/fixtures/builtin_skill_versions.json').write_text(json.dumps(p(pathlib.Path('skills')), indent=1, sort_keys=True) + '\\n', encoding='utf-8')"
     """
     repo = pathlib.Path(__file__).resolve().parents[1]
-    recorded = json.loads((repo / "tests" / "fixtures" / "builtin_skill_versions.json").read_text(encoding="utf-8"))
+    recorded = _recorded_release_pairs()
     current = bundled_release_pairs(repo / "skills")
     problems = []
     for name in sorted(current.keys() | recorded.keys()):

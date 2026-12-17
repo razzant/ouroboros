@@ -212,3 +212,27 @@ def test_a_finished_runs_receipt_names_words_whose_source_never_followed(monkeyp
     assert helper_receipt.run_result_line(SimpleNamespace(), entry, {"effective": "readonly"}) == (
         "my human's later words: 1 accepted (taken by the engine, not read), "
         "1 delivered without the message it replies to [observed]")
+
+
+def test_a_carried_answers_withdrawal_rides_in_the_shared_quote_and_the_session_frame(tmp_path):
+    """The restriction on an answer is rendered by the one internal quote every catch-up path uses (``_quote_body``
+    for a carried helper frame, ``placement_text`` for a running session), once; a row without one gains no marker.
+    The visible relay envelope is built from the quotes' source/text, never from this body, so it stays off the card."""
+    from ouroboros.answer_facts import AFTER_ANSWER
+
+    block = _block(comment="", answered_index=0)
+    reply = {"address": "quiz q7 of task asker", "author": "Ouroboros, task asker", "text": "Which chart?"}
+    restriction = {"source": AFTER_ANSWER, "content": "Don't send the draft.", "ts": "2026-10-04T07:05:00+00:00",
+                   "msg_id": "row:1@2026-10-04T07:05:00+00:00#abcdefabcdef", "after_quiz": "q7",
+                   "source_task_id": "asker", "row_sha256": "b" * 64}
+    row = {"direction": "system", "source": "owner_quiz_answer", "chat_id": 1, "type": "quiz_answer", "quiz": block,
+           "task_id": "asker", "client_message_id": "quiz_answer:asker:q7", "ts": block["answered_at"],
+           "reply_to": dict(reply), "_owner_source_root": str(tmp_path), AFTER_ANSWER: [restriction]}
+    line = "[Owner words quoted verbatim; handle row:1@x]"
+    body = _quote_body(dict(row), line, root=tmp_path)
+    assert body.count("Don't send the draft.") == 1 and "not a new permission" in body
+    quote = {"attachments": [], "source": {"chat_id": 1, "ts": block["answered_at"]}, "owner_row": dict(row)}
+    text, _marker = placement_text(quote, "row:1@later", "", root=tmp_path)
+    assert text.count("Don't send the draft.") == 1
+    plain = {key: value for key, value in row.items() if key != AFTER_ANSWER}
+    assert "not a new permission" not in _quote_body(dict(plain), line, root=tmp_path)
