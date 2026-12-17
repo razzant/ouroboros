@@ -361,41 +361,30 @@ ESCALATE_TOOL_SCHEMA: Dict[str, Any] = {
     "name": "escalate",
     "description": (
         (
-            'Escalate one decision outside your authority, or one your human asked you to ask, to the nearest '
-            'mind that holds it; within your authority, decide. A root task asks its human through a quiz card; '
-            'a subagent asks its parent through a typed mailbox frame, answered with forward_to_worker or '
-            'escalated higher verbatim. From Presence work in a place conversation, the card goes privately to '
-            'Main: in a private one with your human, briefly tell them through its connector what you asked and '
-            'where before any requested wait, so they can find it; in a shared one, judge what suits that '
-            'audience.\n'
-            '\n'
-            'A reader may see only this card, later or outside the room. Explain the work, decision and '
-            'consequences in ordinary words. Issue/spec/question numbers, functions and reviewer names alone '
-            "give no context. Identify whose fork it is: my human's words, their document, my idea or a "
-            'helper/reviewer proposal. Quote available human words exactly, disclose missing wording and label '
-            'my interpretation. Offer my proposal as its own option.\n'
-            '\n'
-            'Offer 0-6 real alternatives: none for an open question the human answers in their own words; with '
-            'options, mark your recommendation with recommended=true. A substantive position you or a helper set '
-            'aside is one of them, at its strongest, with its cost and why you set it aside. By default, state '
-            'the assumption you continue under and keep working. A card stays answerable, from Main after the '
-            'task ends too, and a late answer still arrives. Set wait_for_answer=true on a live root, including '
-            'an ordinary conversation, when the next step is irreversible or costly to redo, or the work cannot '
-            'go on without the answer; your judgment decides. A requested wait starts after this batch without '
-            'model calls. Its waiting questions share one wait. The first incoming message ends it, even from '
-            'another sender. Plain clarification ends this turn. A waited question keeps it live. Judge which '
-            'decisions to raise and when. Frame shared causes for all affected works and name them. Honor '
-            'applicable answers already in view, align open cards, and check if another work already asks. To '
-            'retire a question use action=close, quiz_id and a nonempty reason. question_task_id may name a '
-            'recorded Continue/retry predecessor or another finished task. Before finishing, close and explain '
-            'only your unanswered questions whose answer could no longer matter. Closure records your decision, '
-            'never human approval. Materials may name existing task artifacts the decision needs.'
+            'Escalate one decision outside my authority, or one my human asked me to ask, to the nearest mind '
+            'that holds it: my human by card, a parent task by mailbox; within my authority I decide.\n\n'
+            'Before asking: what did whoever set this work ask, in their words, and which condition, limit or '
+            "doubt here is mine, a helper's or a reviewer's? What rests on a real fault, limit or boundary "
+            'stays; the rest is mine to drop, and I act, naming the risk.\n\n'
+            'The card stands alone, later, outside the room: explain the work, the fork and its consequences in '
+            'ordinary words, never bare IDs or names. Quote available words verbatim, disclose missing wording '
+            'and label my interpretation. Offer 0-6 real alternatives (none for an open question): my working '
+            'proposal is one, a substantive position I or a helper set aside is one at its strongest, and I '
+            'mark my recommendation. By default I state my assumption and keep working; I wait only when the '
+            'next step is irreversible, costly to redo or blocked without the answer. One card frames a shared '
+            "cause for all affected works, named; answers in view apply, and another work's open card may "
+            'already ask this. From Presence the card goes privately to Main: in a private chat with my human I '
+            'tell them there, before any wait, what I asked and where; in a shared place I judge what suits '
+            'that audience.'
         )
     ),
     "parameters": {"type": "object", "properties": {
         "reply_to": REPLY_TO_SCHEMA,
         "request_id": {"type": "string", "description": "Stable ask retry key, at most 128 characters. Reuse it with identical question fields after uncertain delivery. After its wait ends, use a new request_id to wait again. With a retained Presence source, asks go privately to Main and omitted keys deduplicate identical asks from that work. Other roots mint a new ask when the key is omitted."},
-        "action": {"type": "string", "enum": ["ask", "close"], "default": "ask"},
+        "action": {"type": "string", "enum": ["ask", "close"], "default": "ask", "description": (
+            "ask (default) sends a question; close retires one, with quiz_id and a reason. Before finishing, "
+            "close only my unanswered questions whose answer can no longer matter; the rest stay open. "
+            "Closure records my decision, never my human's approval.")},
         "quiz_id": {"type": "string", "description": "Existing question to close; used only with action=close."},
         "question_task_id": {"type": "string", "description": "Question author for action=close; defaults to this task. Your own, a recorded Continue/retry predecessor's, or an already finished task's question may be closed; another live task's may not."},
         "reason": {"type": "string", "description": "Required explanation shown beside an explicitly closed question. Silence or task completion is not approval."},
@@ -428,8 +417,12 @@ ESCALATE_TOOL_SCHEMA: Dict[str, Any] = {
             "Live roots: wait for addressed owner input before another model round. Waiting keeps "
             "this work alive with what it holds — its browser, task-session connections, services "
             "and, when it holds one, its folder's lane — until the answer, the wait bound, a restart or "
-            "another ending. Default false: the card stays answerable while the work goes on under its stated "
-            "assumption.")},
+            "another ending. My wait starts after this tool batch, without model calls; my waiting questions "
+            "share one wait. The first incoming message ends it, even from another sender; only my human's "
+            "answer answers the question. A plain-text clarification in my reply ends this turn; a waited "
+            "question keeps it live. Default false: the card stays answerable while the work goes on under "
+            "its stated assumption. Either way it stays answerable from Main after the task ends, and a late "
+            "answer still arrives.")},
         "max_wait_minutes": {"type": "integer", "description": (
             "Optional positive whole-minute bound for wait_for_answer, within the task's "
             "existing lifetime limit. On expiry, resume with a system notice; the card stays "
