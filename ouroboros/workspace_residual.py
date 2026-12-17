@@ -659,10 +659,12 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
         if not prepare:
             return {"remove": True, "keep_branch": kb, "reason": "auto_capture_ready", "residual_ignored": ignored}
         c_base = "__root__" if (has_commits and not base) else (base if has_commits else "")
+        # The branch goes: Git may collect the copy's own base, and its source's HEAD where that was another helper's copy.
+        floor = None if kb else _git(path, "merge-base", "HEAD", "main-worktree/HEAD", env=_capture_env(path),
+                                     check=False).stdout.decode("ascii", "replace").strip()
         capture = capture_workspace_to_container(
             resolved_data, str(row.get("task_id") or ""), path, work, ignored, source_tag=tag, commit_base=c_base,
-            bundle_base=None if kb else row.get("target_head"),  # the branch goes: Git may collect the copy's own base
-            saved=retirement["saved"])
+            bundle_base=floor, saved=retirement["saved"])
         return {"remove": True, "keep_branch": kb, "reason": "auto_captured_residual", "capture": capture, "retirement": retirement}
     except Exception as exc:
         log.debug("Work of copy %s could not be auto-captured or verified", path, exc_info=True)

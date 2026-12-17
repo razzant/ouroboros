@@ -216,11 +216,19 @@ def test_a_commit_the_task_made_keeps_its_copy_and_branch_though_the_capture_saw
     assert _git(copies[1], "rev-parse", "--verify", f"refs/heads/{handle.branch}").strip()
 
 
-def test_a_commit_no_branch_holds_returns_from_the_saved_bundle_after_git_collected_the_dirty_base(copies):
-    """The copy of a dirty source starts from a commit only its branch holds, and that branch goes with the copy: the
-    bundle of a detached commit needs the source's real HEAD alone."""
+@pytest.mark.parametrize("nested", [False, True], ids=["of_the_project", "of_another_copy"])
+def test_a_commit_no_branch_holds_returns_from_the_saved_bundle_after_git_collected_the_dirty_base(copies, nested):
+    """The copy of a dirty source starts from a commit only its branch holds, and that branch goes with the copy; so
+    does the HEAD of a source that is itself a helper's copy. The bundle of a detached commit needs the project's own
+    HEAD alone."""
     (copies[1] / "a.txt").write_bytes(b"the source's own edit\n")
-    handle = _copy(copies)
+    project = _git(copies[1], "rev-parse", "HEAD").strip()
+    handle = _copy(copies, "parent" if nested else "finished")
+    if nested:
+        (Path(handle.path) / "a.txt").write_bytes(b"the parent copy's edit\n")
+        handle = sw.provision_worktree(repo_dir=handle.path, task_id="finished", worktree_root=copies[2], data_dir=copies[0])
+        seed_result(copies[0], "finished", document("finished", "completed"))
+        assert handle.target_head != project
     path = Path(handle.path)
     assert handle.base_sha != handle.target_head
     _git(path, "checkout", "-q", "--detach")
@@ -228,12 +236,14 @@ def test_a_commit_no_branch_holds_returns_from_the_saved_bundle_after_git_collec
     _git(path, "add", "work.txt")
     _git(path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "work", "--no-verify")
     tip = _git(path, "rev-parse", "HEAD").strip()
-    assert _prune(copies)["removed"] == 1 and not _git(copies[1], "branch", "--list", handle.branch)
+    assert _prune(copies)["removed"] == 1 + nested and not _git(copies[1], "branch", "--list", "subagent/*")
     _git(copies[1], "reflog", "expire", "--expire=now", "--all")
     _git(copies[1], "gc", "-q", "--prune=now")
     assert subprocess.run(["git", "cat-file", "-e", handle.base_sha], cwd=copies[1], capture_output=True).returncode != 0
     bundle = copies[0].parent / "saved.bundle"
     bundle.write_bytes(next(raw for name, raw in _saved(copies).items() if name.endswith("/commits.bundle")))
+    header = bundle.read_bytes().split(b"\n\n", 1)[0].decode().splitlines()
+    assert [line[1:41] for line in header if line.startswith("-")] == [project], "the project's history is not repeated"
     _git(copies[1], "fetch", "-q", str(bundle), "HEAD")
     assert _git(copies[1], "show", f"{tip}:work.txt") == "committed\n"
 
