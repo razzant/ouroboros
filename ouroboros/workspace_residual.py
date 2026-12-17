@@ -571,7 +571,7 @@ def saved_capture(data_root: pathlib.Path, row: Dict[str, Any], retirement: Dict
 
     def document(name: str) -> Dict[str, Any]:
         rel = f"{RESIDUAL_CATEGORY}/{tag}/{name}"
-        return json.loads(tss.get_source_bytes(data_root, tid, rel, container_path=c_path) or b"") if rel in rows else {}
+        return json.loads(tss.get_verified_bytes(data_root, tid, rel, *rows[rel], container_path=c_path)) if rel in rows else {}
 
     for rel, (digest, size) in rows.items():
         verified(rel, digest, size)

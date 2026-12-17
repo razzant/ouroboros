@@ -778,6 +778,29 @@ def test_the_copy_of_a_project_opened_under_another_letter_case_is_measured_too(
     assert _sweep(copies) == [1, {}] and not path.exists() and _saved(copies) == first
 
 
+@pytest.mark.parametrize("damage", ["none", "row_changed"])
+def test_a_save_that_landed_loose_beside_a_damaged_container_finishes_the_removal_too(copies, damage):
+    """The store writes loose files where its container is damaged and verifies them there: the retry reads the manifest
+    and the receipt from the same place. Other bytes there still hold the copy."""
+    from ouroboros import task_source_store as tss
+
+    path = _working_copy(copies)
+    container = tss.container_path_for_task(copies[0], "finished")
+    container.parent.mkdir(parents=True, exist_ok=True)
+    container.write_bytes(b"not a database " * 512)
+    _sweep(copies, ("a.txt",), dies=True)
+    loose = container.parent.parent / "workspace_residual"
+    [manifest] = loose.glob("*/manifest.json")
+    first = {file: file.read_bytes() for file in loose.rglob("*") if file.is_file()}
+    assert sw._record_at(path, copies[0])["retiring"] and b"the helper's edit\n" in first.values()
+    if damage == "row_changed":
+        manifest.write_bytes(first[manifest].replace(b"new.txt", b"old.txt"))
+        assert _sweep(copies) == [0, {str(path): "capture_incomplete"}] and (path / "new.txt").is_file()
+        manifest.write_bytes(first[manifest])
+    assert _sweep(copies) == [1, {}] and not path.exists()
+    assert {file: file.read_bytes() for file in loose.rglob("*") if file.is_file()} == first
+
+
 @pytest.mark.parametrize("cause", ["record_busy", "record_unreadable"])
 def test_a_record_taken_between_the_check_and_the_removal_holds_that_copy_alone(copies, monkeypatch, cause):
     """The removal takes the record lock again after the queue probe: busy or unreadable by then, the copy is held by
