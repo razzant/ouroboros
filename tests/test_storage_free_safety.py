@@ -833,6 +833,28 @@ def test_the_mark_is_on_disk_by_name_before_the_first_file_goes(copies, monkeypa
     assert steps[:2] == [(record.parent, True), "removal"]
 
 
+@pytest.mark.parametrize("windows", [True, False])
+def test_a_survivors_mode_decides_only_where_the_system_holds_one(tmp_path, monkeypatch, windows):
+    """The removal clears a file's read-only flag before it unlinks it. Windows shows that as 0444 turned 0666, so a
+    mode says nothing there; elsewhere only the owner's own read and write bits may have been added. Other bytes are a
+    change everywhere."""
+    from ouroboros import platform_layer, worktree_removal, workspace_file_outputs
+
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", windows)
+    file = tmp_path / "kept.txt"
+    file.write_bytes(b"kept")
+    side = workspace_file_outputs._side(file)
+    saved = {"type": "file", "sha256": side["sha256"], "size": side["size"], "mode": 0o444}
+
+    def survives(mode, **seen):
+        monkeypatch.setattr(workspace_file_outputs, "_side", lambda _path: {**side, "mode": mode, **seen})
+        return worktree_removal._saved_survivor(file, saved)
+
+    assert survives(0o444) and survives(0o644)
+    assert survives(0o666) is survives(0o755) is windows
+    assert not survives(0o444, sha256="0" * 64)
+
+
 @pytest.mark.parametrize("cause", ["record_busy", "record_unreadable"])
 def test_a_record_taken_between_the_check_and_the_removal_holds_that_copy_alone(copies, monkeypatch, cause):
     """The removal takes the record lock again after the queue probe: busy or unreadable by then, the copy is held by

@@ -440,14 +440,16 @@ def plain_retry_refusal(row: Dict[str, Any], path: Path, data_root: Path, *, run
 
 
 def _saved_survivor(path: Path, saved: Dict[str, Any]) -> bool:
-    """One survivor beside its row of the saved manifest. The removal itself may add owner read and write bits."""
+    """One survivor beside its row of the saved manifest. The removal itself may add owner read and write bits, which
+    Windows shows for group and others too: a mode decides nothing there."""
+    from ouroboros.platform_layer import IS_WINDOWS
     from ouroboros.workspace_file_outputs import _side
 
     side = _side(path)
     if side["kind"] == "symlink":
         return saved == {"type": "symlink", "target": side["link_target"]}
-    return saved["type"] == "file" and (side["sha256"], side["size"]) == (saved["sha256"], saved["size"]) and not (
-        (side["mode"] ^ saved["mode"]) & ~(stat.S_IRUSR | stat.S_IWUSR))
+    return saved["type"] == "file" and (side["sha256"], side["size"]) == (saved["sha256"], saved["size"]) and (
+        IS_WINDOWS or not (side["mode"] ^ saved["mode"]) & ~(stat.S_IRUSR | stat.S_IWUSR))
 
 
 def custody_hold(row: Dict[str, Any], data_root: Path, result: Dict[str, Any], runs, owed=None) -> str:
