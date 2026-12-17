@@ -1,0 +1,845 @@
+# Temporary QA only. Do not merge this workflow.
+name: Delegated start · focused Ubuntu follow-up
+'on':
+  push:
+    branches: ['qa/claimed-start-90b8b658-4']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: claimed-start-verification
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 105
+    defaults:
+      run:
+        shell: bash
+    env:
+      QA_BRANCH: 'qa/claimed-start-90b8b658-4'
+      BASE: '2a378c3146583a2fc06ec40b2bb7cb9d94219c66'
+      TIP: 'd27ffa1a835fe5ad2d880bc2b32f5ba7c0d8fa6e'
+      TIP_TREE: '90b8b658714989d414246e2e1b4050d806451900'
+      MERGE_TREE: '90b8b658714989d414246e2e1b4050d806451900'
+      WORKFLOW: .github/workflows/qa-claimed-start.yml
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the wrapper and materialize only the product tree
+        id: compose
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = "refs/heads/$QA_BRANCH"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$TIP"
+          test "$(git diff --no-renames --name-status "$TIP" HEAD --)" = "$(printf 'A\t%s' "$WORKFLOW")"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test "$(git rev-parse --verify "$BASE^{commit}")" = "$BASE"
+          test "$(git rev-parse --verify "$TIP^{commit}")" = "$TIP"
+          test "$(git rev-parse "$TIP^{tree}")" = "$TIP_TREE"
+
+          computed="$(git merge-tree --write-tree "$BASE" "$TIP")"
+          test "$computed" = "$MERGE_TREE"
+          test -z "$(git ls-tree "$MERGE_TREE" -- "$WORKFLOW")"
+          git diff --check "$BASE" "$MERGE_TREE"
+          integration="$(printf '%s\n' 'Temporary local QA composition' |
+            git -c user.name=Verification -c user.email=verification@example.invalid \
+                -c commit.gpgsign=false commit-tree "$MERGE_TREE" -p "$BASE" -p "$TIP")"
+          git switch --detach "$integration"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$MERGE_TREE"
+          test "$(git write-tree)" = "$MERGE_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+
+          mkdir -p "$RUNNER_TEMP/checks"
+          {
+            printf 'event=%s\nref=%s\nwrapper=%s\nrun=%s\nattempt=%s\n' \
+              "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            git show -s --format='%H %P %T' "$BASE" "$TIP" "$integration"
+            git diff --binary --full-index --no-renames "$BASE" "$MERGE_TREE" | sha256sum
+          } | tee "$RUNNER_TEMP/checks/identity.txt"
+
+      - uses: ./.github/actions/setup-python-env
+        id: python
+        with:
+          interpreter: shipped
+          install-project: 'false'
+
+      - name: Size ratchet and books against the explicit base
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 'HEAD^{tree}')" = "$MERGE_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          # A push to the QA ref would skip the pairwise book checks. Run this
+          # one pytest process as an explicit-base check without an event override.
+          python -I -S scripts/safe_test.py --timeout 420 --evidence-dir "$RUNNER_TEMP/qa-raw/size" -- \
+            env -u GITHUB_EVENT_NAME OURO_SIZE_RATCHET_BASE_REF="$BASE" OURO_BOOK_GROWTH_MODE=block \
+            python -m pytest -c pyproject.toml -o addopts='' -p no:cacheprovider -m size_ratchet \
+              --timeout=180 --tb=short --ci-evidence-dir "$RUNNER_TEMP/checks/size" \
+              tests/test_smoke.py tests/test_repo_health_smoke.py tests/test_reference_book_budgets.py
+
+      - name: Changed Python tests and adjacent consumers, maps and contracts
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 'HEAD^{tree}')" = "$MERGE_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          if ! command -v rg >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/qa-rg"
+            (cd "$RUNNER_TEMP/qa-rg"; apt-get download ripgrep; dpkg-deb -x ripgrep_*.deb .)
+            export PATH="$RUNNER_TEMP/qa-rg/usr/bin:$PATH"
+          fi
+          rg --version
+
+          mkdir -p "$RUNNER_TEMP/qa-input"
+          git diff --no-renames --name-only --diff-filter=ACMRT -z "$BASE" "$MERGE_TREE" -- tests/ \
+            > "$RUNNER_TEMP/qa-input/changed.z"
+          changed=()
+          while IFS= read -r -d '' path; do
+            if [[ "$path" =~ ^tests/test_[^/]+\.py$ ]]; then
+              changed+=("$path")
+            fi
+          done < "$RUNNER_TEMP/qa-input/changed.z"
+          test "${#changed[@]}" -eq 30
+          printf '%s\n' "${changed[@]}" > "$RUNNER_TEMP/qa-input/changed-tests.txt"
+
+          python -m ruff check --select F $(git diff --name-only "$BASE" "$MERGE_TREE" -- '*.py')
+          # Keep pyproject.toml's default marker exclusions; no xdist or auto-retry.
+          python -I -S scripts/safe_test.py --timeout 3000 --evidence-dir "$RUNNER_TEMP/qa-raw/core" -- \
+            env -u OUROBOROS_E2E_DEEP -u OUROBOROS_RUN_UI_SMOKE -u OUROBOROS_REQUIRE_REAL_SSHD \
+            python -m pytest -c pyproject.toml -p no:cacheprovider \
+              --timeout=180 --ci-evidence-dir "$RUNNER_TEMP/checks/core" \
+              "${changed[@]}" \
+              tests/test_receptive_commit_review.py \
+              tests/test_start_refusal_fate.py \
+              tests/test_architecture_facts.py \
+              tests/test_code_shape_facts.py \
+              tests/test_commit_historical_collection.py \
+              tests/test_configured_session_prestart.py \
+              tests/test_delegate_plural.py \
+              tests/test_work_order_source_coverage.py \
+              tests/test_persistence_lifetimes.py \
+              tests/test_delegate_plan.py \
+              tests/test_tool_description_schemas.py \
+              tests/test_custody_keyed_readers.py \
+              tests/test_delegate_input_files.py \
+              tests/test_delegate_input_files_admission.py \
+              tests/test_delegate_prestart_cleanup.py \
+              tests/test_delegate_registration_sweep.py \
+              tests/test_delegate_state_sweep.py \
+              tests/test_delegated_start_contention.py \
+              tests/test_docs_sync.py \
+              tests/test_domain_manifest.py \
+              tests/test_domain_report.py \
+              tests/test_generated_inventories.py \
+              tests/test_git_review_preflight_gate.py \
+              tests/test_module_handle_extraction.py \
+              tests/test_owner_pause_ended_members.py \
+              tests/test_persistence_inventory.py \
+              tests/test_plan_collection_index.py \
+              tests/test_plan_organ_03_port.py \
+              tests/test_plan_task_tool.py \
+              tests/test_queue_lock_io_inventory.py \
+              tests/test_remote_deadline.py \
+              tests/test_remote_permission_boundaries.py \
+              tests/test_remote_engines.py \
+              tests/test_remote_panic_gate.py \
+              tests/test_review_custody_replay_policy.py \
+              tests/test_review_explicit_continuation.py \
+              tests/test_review_state_persistence.py \
+              tests/test_remote_stop_snapshot.py \
+              tests/test_drive_release_proof.py \
+              tests/test_review_checkout_retirement.py \
+              tests/test_session_usage_recovery.py \
+              tests/test_aimlapi_provider.py \
+              tests/test_continue_converted_room.py \
+              tests/test_one_work_placement.py \
+              tests/test_owner_resume_publication_windows.py \
+              tests/test_remote_review_seats.py \
+              tests/test_preflight_receipts.py \
+              tests/test_preflight_receipts_consumers.py \
+              tests/test_task_ownership_reads.py \
+              tests/test_boot_readiness.py::test_held_boot_sends_only_owed_remote_stops_and_never_treats_a_group_as_complete \
+              tests/test_delegated_reconciliation.py::test_the_periodic_sweep_shares_one_receipt_look_and_does_not_replay_returned_waits
+
+      - name: Verify each claimed recovery from a clean Python process
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 'HEAD^{tree}')" = "$MERGE_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          run_one() {
+            local lane="$1" name="$2"
+            python -I -S scripts/safe_test.py --timeout 220 --evidence-dir "$RUNNER_TEMP/qa-raw/$lane" -- \
+              python -m pytest -c pyproject.toml -p no:cacheprovider --tb=short \
+                --timeout=180 --ci-evidence-dir "$RUNNER_TEMP/checks/$lane" "$name"
+          }
+          rc=0
+          run_one solo-price tests/test_review_continuation_unsent.py::test_claimed_review_continuation_prices_only_this_calls_create || rc=$?
+          run_one solo-plan tests/test_plan_explicit_continuation.py::test_an_addressed_plan_read_can_resolve_its_returned_original_start || rc=$?
+          exit "$rc"
+
+      - name: Compare the affected review scenarios on the exact original base
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 'HEAD^{tree}')" = "$MERGE_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          product="$(git rev-parse HEAD)"
+          git switch --detach "$BASE"
+          test "$(git rev-parse HEAD)" = "$BASE"
+          printf 'comparison-base=%s\n' "$(git rev-parse HEAD)" >> "$RUNNER_TEMP/checks/identity.txt"
+          rc=0
+          python -I -S scripts/safe_test.py --timeout 400 --evidence-dir "$RUNNER_TEMP/qa-raw/peer-base" -- \
+            python -m pytest -c pyproject.toml -p no:cacheprovider --tb=short \
+              --timeout=180 --ci-evidence-dir "$RUNNER_TEMP/checks/peer-base" \
+              tests/test_delegate_accepted_lookup.py tests/test_review_continuation_unsent.py \
+              tests/test_review_state_persistence.py -k 'an_accepted_continuation_is_collected_after_its_window_closed or a_rejoin_with_an_unwritable_record_keeps_its_prior_purchase or compact_encoding_preserves_full_legacy_payload_and_nested_evidence or false_changed_fact_still_persists_load_and_preparation_changes' || rc=$?
+          test -z "$(git status --porcelain --untracked-files=all)"
+          git switch --detach "$product"
+          exit "$rc"
+
+      - name: Check that fourteen new cases distinguish the previous assignment logic
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 'HEAD^{tree}')" = "$MERGE_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          # Only the six first-start implementations change, not their tests or the base.
+          git apply --unidiff-zero --whitespace=error --index - <<'PREVIOUS_LOGIC'
+          diff --git a/ouroboros/delegate_bootstrap_identity.py b/ouroboros/delegate_bootstrap_identity.py
+          index 140a4d3ef5ddac324bd3791f675fd3515229e61f..7b1e43f3a525d5213be6a2dfa16dd301b6166172 100644
+          --- a/ouroboros/delegate_bootstrap_identity.py
+          +++ b/ouroboros/delegate_bootstrap_identity.py
+          @@ -5 +4,0 @@ import json
+          -from contextlib import contextmanager
+          @@ -55,22 +54 @@ def _assignment_refusal(task_id: str, identity: dict, fate: dict, runs: dict) ->
+          -def _assignment_invocation(drive: Any, task_id: str, assignment: dict, *, exclude: str = "",
+          -                           recorded_fingerprint: str = "") -> dict:
+          -    """Find an accepted or pending start of this assignment, not another job with the same text."""
+          -    from ouroboros.delegate_custody_current import task_snapshot
+          -
+          -    fingerprints = {value for value in (recorded_fingerprint, assignment.get("work_order_fingerprint"),
+          -                                       assignment.get("legacy_work_order_fingerprint")) if value}
+          -    if not fingerprints:
+          -        return {}
+          -    view = task_snapshot(drive, task_id)
+          -    candidates = [vars(run) for run in view["runs"].values()
+          -                  if not run.review_owned and run.request_event.get("independent_start") is not True]
+          -    candidates += [item for item in view["pending"] if item.get("independent_start") is not True
+          -                   and not custody.review_owned_source(item.get("source"))]
+          -    return next((item for item in candidates if item.get("invocation_id") and item["invocation_id"] != exclude
+          -                 and not item.get("continuation_of") and item.get("work_order_fingerprint") in fingerprints
+          -                 and all(str(item.get(key) or "") == str(assignment.get(key) or "")
+          -                         for key in ("selected_subagent_id", "config_fingerprint"))), {})
+          -
+          -
+          -def claim_initial_invocation(drive: Any, task_id: str, request: dict, *, after_refusal: str = "",
+          -                             assignment: dict | None = None) -> dict:
+          +def claim_initial_invocation(drive: Any, task_id: str, request: dict, *, after_refusal: str = "") -> dict:
+          @@ -92,4 +69,0 @@ def claim_initial_invocation(drive: Any, task_id: str, request: dict, *, after_r
+          -        if other := _assignment_invocation(drive, task_id, assignment or request, exclude=current,
+          -                                           recorded_fingerprint=prior.get("work_order_fingerprint", "")):
+          -            return {"reason": "initial_start_already_claimed", "invocation_id": other["invocation_id"],
+          -                    "detail": "Another start of this assignment already has custody; reconcile it or start without the saved defaults."}
+          @@ -103,30 +76,0 @@ def claim_initial_invocation(drive: Any, task_id: str, request: dict, *, after_r
+          -def record_initial_start(drive: Any, task_id: str, request: dict, *, after_refusal: str,
+          -                         assignment: dict | None) -> tuple[bool, dict]:
+          -    """Fence both writes with the caller's actor lock; undo a replacement only on proven nonpublication."""
+          -    prior = read_identity(drive, task_id) if after_refusal else {}
+          -    if refusal := claim_initial_invocation(drive, task_id, request, after_refusal=after_refusal, assignment=assignment):
+          -        return False, refusal
+          -    if not prior:
+          -        return custody.record_start_requested(drive, **request), {}
+          -
+          -    may_have_written = False
+          -
+          -    @contextmanager
+          -    def request_write_scope():
+          -        nonlocal may_have_written
+          -        earlier = may_have_written
+          -        may_have_written = True  # A false return or lost acknowledgment can follow a commit.
+          -
+          -        def unwritten():
+          -            nonlocal may_have_written
+          -            may_have_written = earlier
+          -
+          -        yield unwritten
+          -
+          -    try:
+          -        return custody.record_start_requested(drive, request_write_scope=request_write_scope, **request), {}
+          -    finally:
+          -        if not may_have_written:
+          -            atomic_write_json(_path(drive, task_id), prior)
+          -
+          -
+          @@ -148 +92,14 @@ def initial_receipt(ctx: Any, bootstrap: dict) -> dict:
+          -            row = _assignment_invocation(drive, task_id, bootstrap)
+          +            # Independent starts and continuations can have the same fingerprint.
+          +            from ouroboros.delegate_custody_current import task_snapshot
+          +
+          +            view = task_snapshot(drive, task_id)
+          +            candidates = [vars(run) for run in view["runs"].values()
+          +                          if not run.review_owned and run.request_event.get("independent_start") is not True]
+          +            candidates += [item for item in view["pending"] if item.get("independent_start") is not True
+          +                           and not custody.review_owned_source(item.get("source"))]
+          +            fingerprints = {str(value) for key in ("work_order_fingerprint", "legacy_work_order_fingerprint")
+          +                            if (value := bootstrap.get(key))}
+          +            row = next((item for item in candidates if item.get("invocation_id") and not item.get("continuation_of")
+          +                        and str(item.get("work_order_fingerprint") or "") in fingerprints and all(
+          +                            str(item.get(key) or "") == str(bootstrap.get(key) or "")
+          +                            for key in ("selected_subagent_id", "config_fingerprint"))), {})
+          @@ -159,4 +115,0 @@ def initial_receipt(ctx: Any, bootstrap: dict) -> dict:
+          -        # Keep the addressed refusal as evidence, separate from eligibility to reuse the assignment inputs.
+          -        other = _assignment_invocation(drive, task_id, bootstrap, exclude=identity,
+          -                                       recorded_fingerprint=row.get("work_order_fingerprint", "")) if refusal else {}
+          -        bootstrap["assignment_inputs_held_by"] = other.get("invocation_id", "")
+          diff --git a/ouroboros/delegate_custody.py b/ouroboros/delegate_custody.py
+          index 7f2f00ab442e3e7aeddcc0a60298760a1c6b210c..a82ccaa96249e1bb402b578541394cc521763d68 100644
+          --- a/ouroboros/delegate_custody.py
+          +++ b/ouroboros/delegate_custody.py
+          @@ -20 +20 @@ from dataclasses import dataclass, field
+          -from typing import Any, Callable, ContextManager, Dict, Iterator, List, Optional, Tuple  # noqa: F401
+          +from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple  # noqa: F401
+          @@ -321 +321,5 @@ def custody_root(ctx: Any) -> pathlib.Path:
+          -    """Custody belongs to the canonical budget drive: the child's isolated drive can be pruned."""
+          +    """The drive whose event log is the custody authority for this context.
+          +
+          +    A live subagent's isolated child drive is pruned, so a custody row written
+          +    there cannot outlive the run; the canonical (budget) root is the durable SSOT.
+          +    """
+          @@ -329,7 +333,11 @@ def _event_row(kind: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+          -def emit(drive_root: Any, kind: str, payload: Dict[str, Any], *, propagate_contention: bool = False,
+          -         on_unwritten: Callable[[], None] | None = None) -> bool:
+          -    """Report whether custody and its outbox entry committed together. A run needs durable custody.
+          -
+          -    The outbox survives until append is confirmed. Boot or the next write can flush it after a crash;
+          -    the chain deduplicates by ``event_id``. ``on_unwritten`` reports proven nonpublication only.
+          -    Propagating pre-COMMIT contention for retry is a separate opt-in.
+          +def emit(drive_root: Any, kind: str, payload: Dict[str, Any], *, propagate_contention: bool = False) -> bool:
+          +    """Record one custody event and REPORT whether it landed; normally never raises.
+          +
+          +    The store is the authority: the event is reduced onto the run's row and parked in
+          +    the custody outbox in ONE transaction (``delegate_custody_current.publish``), then
+          +    appended to the event chain — the forensic record — and the outbox row is deleted
+          +    only after that append confirmed. A death between the COMMIT and the append leaves
+          +    the outbox row, which the next publication (or the boot door) appends; the chain
+          +    fold dedups by ``event_id``. Discarding the fate is how a run could be reported as
+          +    started, waited on and settled while the rows that ARE its custody never landed.
+          +    Start admission and recovery may opt into proven pre-COMMIT contention, never flush replay.
+          @@ -337 +344,0 @@ def emit(drive_root: Any, kind: str, payload: Dict[str, Any], *, propagate_conte
+          -    entered_publish = False
+          @@ -342,9 +349,4 @@ def emit(drive_root: Any, kind: str, payload: Dict[str, Any], *, propagate_conte
+          -        options: dict[str, Any] = {"propagate_contention": True} if propagate_contention else {}
+          -        if on_unwritten is not None:
+          -            options["on_unwritten"] = on_unwritten
+          -        entered_publish = True
+          -        written = publish(drive_root, event, **options)
+          -    except BaseException as exc:
+          -        if not entered_publish and on_unwritten is not None:
+          -            on_unwritten()  # The event producer failed before handing anything to the writer.
+          -        if not isinstance(exc, Exception) or (propagate_contention and getattr(exc, "custody_not_committed", False)):
+          +        written = (publish(drive_root, event, propagate_contention=True) if propagate_contention
+          +                   else publish(drive_root, event))
+          +    except Exception as exc:
+          +        if propagate_contention and getattr(exc, "custody_not_committed", False):
+          @@ -1024,3 +1026 @@ from ouroboros.delegate_accepted import bind_started  # noqa: E402, F401 -- ever
+          -def record_start_requested(drive_root: Any, *, gateway: Any = None, registration_resolution=None,
+          -                           request_write_scope: Callable[[], ContextManager[Callable[[], None]]] | None = None,
+          -                           **payload: Any) -> bool:
+          +def record_start_requested(drive_root: Any, *, gateway: Any = None, registration_resolution=None, **payload: Any) -> bool:
+          @@ -1059 +1059 @@ def record_start_requested(drive_root: Any, *, gateway: Any = None, registration
+          -        return admit_delegated_start(drive_root, payload, request_write_scope=request_write_scope)
+          +        return admit_delegated_start(drive_root, payload)
+          diff --git a/ouroboros/delegate_custody_current.py b/ouroboros/delegate_custody_current.py
+          index 327f78ea2b0975faaee9475c11f7609b064db5be..2da688a77a37f9b79c3db079e27c0683bf5a5f49 100644
+          --- a/ouroboros/delegate_custody_current.py
+          +++ b/ouroboros/delegate_custody_current.py
+          @@ -1059,2 +1059 @@ def defer_outbox():
+          -def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False,
+          -            on_unwritten: Callable[[], None] | None = None) -> bool:
+          +def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False) -> bool:
+          @@ -1064 +1063,13 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False,
+          -    phase = "preparing"
+          +    from ouroboros import delegate_invocation as inv
+          +    from ouroboros.delegate_resume import (ACTIVE, can_reserve_cancel, hold_active_start, owe_risk_notice, publication_lock,
+          +                                           settled_holders, still_pending)
+          +
+          +    owed, changed = "", []
+          +    from ouroboros.delegate_custody import (CANCEL_HANDOFF, CLOSED_ABSENT, OUTPUT_SPILLED, PROJECT_RETIRED, SETTLED, STARTED,
+          +                                            START_FAILED, START_REQUESTED, START_RISK_ACCEPTED, START_STATE_OBSERVED,
+          +                                            TERMINAL_STATES)
+          +    from ouroboros.delegate_engine_claims import admits as claim_admits
+          +    from ouroboros.delegate_pending import pending_invocations, remote_phase_admits
+          +    from ouroboros.execution_domain import registration_engine
+          +    # Keep the canonical reference, never a replay-authorizing copy of its body.
+          +    pending = pending_invocations(root, [event], materialize=False) if event.get("type") == START_REQUESTED else None
+          @@ -1066,14 +1076,0 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False,
+          -        from ouroboros import delegate_invocation as inv
+          -        from ouroboros.delegate_resume import (ACTIVE, can_reserve_cancel, hold_active_start, owe_risk_notice, publication_lock,
+          -                                               settled_holders, still_pending)
+          -        from ouroboros.delegate_custody import (CANCEL_HANDOFF, CLOSED_ABSENT, OUTPUT_SPILLED, PROJECT_RETIRED, SETTLED, STARTED,
+          -                                                START_FAILED, START_REQUESTED, START_RISK_ACCEPTED, START_STATE_OBSERVED,
+          -                                                TERMINAL_STATES)
+          -        from ouroboros.delegate_engine_claims import admits as claim_admits
+          -        from ouroboros.delegate_pending import pending_invocations, remote_phase_admits
+          -        from ouroboros.execution_domain import registration_engine
+          -
+          -        owed, changed = "", []
+          -        # Keep the canonical reference, never a replay-authorizing copy of its body.
+          -        pending = pending_invocations(root, [event], materialize=False) if event.get("type") == START_REQUESTED else None
+          -        phase = "opening"  # Only store errors from here on have the existing refusal/retry treatment.
+          @@ -1088 +1084,0 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False,
+          -                    phase = "publishing"  # Opening an older schema does not publish this event.
+          @@ -1140,12 +1136,4 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False,
+          -    except BaseException as exc:
+          -        busy = isinstance(exc, store.StoreBusy)
+          -        rollback = getattr(exc, "rollback_confirmed", None) if busy else None
+          -        # Only a rollback of the publication transaction itself counts after entry;
+          -        # a different lock can refuse even after this event was committed.
+          -        if on_unwritten is not None and (phase != "publishing" or (
+          -                busy and rollback is True and exc.reason == "contention" and exc.lock_name is None)):
+          -            on_unwritten()
+          -        if phase == "preparing" or not isinstance(exc, store.StoreError):
+          -            raise  # Observation must not convert a preparation or untyped failure into a store refusal.
+          -        if busy and propagate_contention and exc.reason == "contention" and rollback is not False:
+          -            exc.custody_not_committed = True
+          +    except store.StoreError as exc:
+          +        if (propagate_contention and isinstance(exc, store.StoreBusy) and exc.reason == "contention"
+          +                and getattr(exc, "rollback_confirmed", None) is not False):
+          +            exc.custody_not_committed = True  # Only this pre-COMMIT boundary grants retry.
+          diff --git a/ouroboros/delegate_start_claims.py b/ouroboros/delegate_start_claims.py
+          index aedc80c91c055ac04e232ed7646ff859b847dd03..fec2400ede450076277200ab65db76bacc4708ab 100644
+          --- a/ouroboros/delegate_start_claims.py
+          +++ b/ouroboros/delegate_start_claims.py
+          @@ -152 +152 @@ def _claimed(drive: pathlib.Path, actor_ctx: Any, initial_bootstrap: bool,
+          -                from ouroboros.delegate_bootstrap_identity import record_initial_start
+          +                from ouroboros.delegate_bootstrap_identity import claim_initial_invocation
+          @@ -154,2 +154,3 @@ def _claimed(drive: pathlib.Path, actor_ctx: Any, initial_bootstrap: bool,
+          -                return record_initial_start(drive, task_id, request_row, after_refusal=after_initial_refusal,
+          -                                            assignment=bootstrap if isinstance(bootstrap, dict) else None)
+          +                refusal = claim_initial_invocation(drive, task_id, request_row, after_refusal=after_initial_refusal)
+          +                if refusal:
+          +                    return False, refusal
+          diff --git a/ouroboros/owner_pause.py b/ouroboros/owner_pause.py
+          index fa0f77ffbed51fda7002e488a8d2ae027ac6bd8e..296ab1333f2c6ab9fe9d9019da94387385382e12 100644
+          --- a/ouroboros/owner_pause.py
+          +++ b/ouroboros/owner_pause.py
+          @@ -48 +48 @@ import uuid
+          -from typing import Any, Callable, ContextManager, Dict, Iterable, Optional, Tuple
+          +from typing import Any, Dict, Iterable, Optional, Tuple
+          @@ -663,2 +663 @@ def complete_consumed_member_resume(root_drive: Any, root_task_id: str, task_id:
+          -def admit_delegated_start(drive_root: Any, payload: Dict[str, Any], *,
+          -                          request_write_scope: Callable[[], ContextManager[Callable[[], None]]] | None = None) -> bool:
+          +def admit_delegated_start(drive_root: Any, payload: Dict[str, Any]) -> bool:
+          @@ -668,2 +667 @@ def admit_delegated_start(drive_root: Any, payload: Dict[str, Any], *,
+          -    claim must be reconciled using its existing idempotency key. The assignment's write
+          -    scope yields a callback for proof about publication, not preparation or admission.
+          +    claim must be reconciled using its existing idempotency key.
+          @@ -707,5 +705 @@ def admit_delegated_start(drive_root: Any, payload: Dict[str, Any], *,
+          -        with start_fence(drive_root, payload), launch_admission(source, wait=False), (
+          -            request_write_scope() if request_write_scope is not None else nullcontext()
+          -        ) as unwritten:  # links and claim: one fence
+          -            if unwritten is not None:
+          -                return emit(drive_root, START_REQUESTED, payload, propagate_contention=True, on_unwritten=unwritten)
+          +        with start_fence(drive_root, payload), launch_admission(source, wait=False):  # links and claim: one fence
+          diff --git a/ouroboros/subagent_runtime.py b/ouroboros/subagent_runtime.py
+          index 97f2cc881084807482267f1bfa955e28e7677c50..eec75494c774a458a4d35eb99854adf257decd7e 100644
+          --- a/ouroboros/subagent_runtime.py
+          +++ b/ouroboros/subagent_runtime.py
+          @@ -1484,3 +1484,2 @@ def _before_first_work_order_start(ctx: Any, bootstrap: dict) -> tuple[bool | No
+          -        observed = dict(bootstrap)
+          -        prior = initial_receipt(ctx, observed)
+          -        if prior.get("claim_resolution") and not observed.get("assignment_inputs_held_by"):
+          +        prior = initial_receipt(ctx, dict(bootstrap))
+          +        if prior.get("claim_resolution"):
+          PREVIOUS_LOGIC
+          test "$(git write-tree)" = "b64b5bd9897bccdca1f8ca309699296d0f54ab5b"
+          printf 'before-assignment-tree=%s\n' "$(git write-tree)" >> "$RUNNER_TEMP/checks/identity.txt"
+          rc=0
+          python -I -S scripts/safe_test.py --timeout 300 --evidence-dir "$RUNNER_TEMP/qa-raw/before" -- \
+            python -m pytest -c pyproject.toml -o addopts='' -p no:cacheprovider --tb=short \
+              --timeout=60 --ci-evidence-dir "$RUNNER_TEMP/checks/before" \
+              'tests/test_delegate_engine_claims.py::test_restore_does_not_reopen_first_inputs_over_another_assignment_start[accepted]' \
+              'tests/test_delegate_engine_claims.py::test_restore_does_not_reopen_first_inputs_over_another_assignment_start[pending]' \
+              'tests/test_delegate_engine_claims.py::test_restore_does_not_reopen_first_inputs_over_another_assignment_start[independent]' \
+              'tests/test_delegate_engine_claims.py::test_reopening_first_inputs_rechecks_new_assignment_custody_at_claim' \
+              'tests/test_delegate_engine_claims.py::test_only_pre_row_billing_refusal_preserves_the_previous_assignment_pointer[billing]' \
+              'tests/test_delegate_engine_claims.py::test_only_pre_row_billing_refusal_preserves_the_previous_assignment_pointer[ambiguous-write]' \
+              'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[body-storage]' \
+              'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[pause-before-row]' \
+              'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[false-after-row]' \
+              'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[permission-before-row]' \
+              'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[permission-after-commit]' \
+              'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[probe-before-row]' \
+              'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[mkdir-before-row]' \
+              'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[mkdir-after-commit]' || rc=$?
+          git restore --source=HEAD --staged --worktree -- ouroboros/delegate_bootstrap_identity.py ouroboros/delegate_start_claims.py ouroboros/subagent_runtime.py ouroboros/delegate_custody.py ouroboros/owner_pause.py ouroboros/delegate_custody_current.py
+          test "$(git write-tree)" = "$MERGE_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test "$rc" = 1
+
+      - name: Require the machine outcomes for the inspected changes
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 'HEAD^{tree}')" = "$MERGE_TREE"
+          test "$(git write-tree)" = "$MERGE_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          python -I -S - "$RUNNER_TEMP" <<'PY'
+          from collections import Counter
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import sys
+
+          temp = Path(sys.argv[1])
+          checks = temp / "checks"
+          identity = {k: os.environ[f"GITHUB_{k.upper()}"] for k in ("sha", "run_id", "run_attempt")}
+
+          def result(lane):
+              data = json.loads((checks / lane / "results.json").read_text(encoding="utf-8"))
+              assert data["github"] == identity, (lane, data["github"])
+              assert not data["collection_failures"], lane
+              assert not data["collection_skips"], lane
+              selected = data["selected_nodeids"]
+              assert 0 < data["tests_collected"] == len(selected) == len(set(selected)), lane
+              return data
+
+          def require_passes(data, nodes):
+              for node in sorted(nodes):
+                  rows = [r for r in data["reports"] if r["nodeid"] == node and not r["is_subtest"]]
+                  assert Counter(r["phase"] for r in rows) == {"setup": 1, "call": 1, "teardown": 1}, (node, rows)
+                  assert all(r["outcome"] == "passed" and "wasxfail" not in r for r in rows), (node, rows)
+
+          size = result("size")
+          book = "tests/test_reference_book_budgets.py::"
+          required_size = {
+              "tests/test_smoke.py::test_size_ratchet_transition_against_explicit_base",
+              book + "test_a_change_does_not_grow_the_body_map",
+              book + "test_a_change_does_not_grow_bible_or_the_prompts",
+              book + "test_a_change_does_not_grow_first_request_low_max",
+              book + "test_a_change_does_not_grow_first_request_nano",
+          }
+          assert len(size["selected_nodeids"]) == 11 and required_size <= set(size["selected_nodeids"])
+          require_passes(size, size["selected_nodeids"])
+
+          assert size["session_exit_code"] == 0
+          core = result("core")
+          changed = set((temp / "qa-input/changed-tests.txt").read_text(encoding="utf-8").splitlines())
+          covered = {row["nodeid"].split("::", 1)[0] for row in core["reports"]
+                     if row["phase"] == "call" and row["outcome"] == "passed" and "wasxfail" not in row}
+          assert changed <= covered, sorted(changed - covered)
+          new_required = {
+              'tests/test_delegate_engine_claims.py::test_restore_does_not_reopen_first_inputs_over_another_assignment_start[accepted]',
+              'tests/test_delegate_engine_claims.py::test_restore_does_not_reopen_first_inputs_over_another_assignment_start[pending]',
+              'tests/test_delegate_engine_claims.py::test_restore_does_not_reopen_first_inputs_over_another_assignment_start[independent]',
+              'tests/test_delegate_engine_claims.py::test_reopening_first_inputs_rechecks_new_assignment_custody_at_claim',
+              'tests/test_delegate_engine_claims.py::test_only_pre_row_billing_refusal_preserves_the_previous_assignment_pointer[billing]',
+              'tests/test_delegate_engine_claims.py::test_only_pre_row_billing_refusal_preserves_the_previous_assignment_pointer[ambiguous-write]',
+              'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[body-storage]',
+              'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[pause-before-row]',
+              'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[false-after-row]',
+              'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[permission-before-row]',
+              'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[permission-after-commit]',
+              'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[probe-before-row]',
+              'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[mkdir-before-row]',
+              'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[mkdir-after-commit]',
+              'tests/test_external_work_order_owner_words.py::test_only_a_start_that_depends_on_saved_notes_needs_readable_initial_custody[initial-selection-unknown]',
+              'tests/test_external_work_order_owner_words.py::test_only_a_start_that_depends_on_saved_notes_needs_readable_initial_custody[ordinary-start-no-selection]',
+              'tests/test_external_work_order_owner_words.py::test_only_a_start_that_depends_on_saved_notes_needs_readable_initial_custody[empty-saved-selection]',
+              'tests/test_external_work_order_owner_words.py::test_only_a_start_that_depends_on_saved_notes_needs_readable_initial_custody[explicit-empty]',
+              'tests/test_external_work_order_owner_words.py::test_only_a_start_that_depends_on_saved_notes_needs_readable_initial_custody[fresh-selection]',
+              'tests/test_delegate_documents.py::test_a_restored_episode_that_started_nothing_still_carries_the_saved_documents[changed]',
+              'tests/test_delegate_documents.py::test_a_restored_episode_that_started_nothing_still_carries_the_saved_documents[lost-start]',
+              'tests/test_delegate_documents.py::test_a_restored_episode_that_started_nothing_still_carries_the_saved_documents[missing]',
+              'tests/test_delegate_documents.py::test_a_restored_episode_that_started_nothing_still_carries_the_saved_documents[verified]',
+              'tests/test_delegate_documents.py::test_empty_inherited_attachment_selection_applies_to_first_assignment_not_first_run[readable-identity]',
+              'tests/test_delegate_documents.py::test_empty_inherited_attachment_selection_applies_to_first_assignment_not_first_run[unreadable-identity]',
+              'tests/test_delegate_engine_claims.py::test_assignment_claim_pending_or_accepted_cannot_reopen_first_start[pending]',
+              'tests/test_delegate_engine_claims.py::test_assignment_claim_pending_or_accepted_cannot_reopen_first_start[started]',
+              'tests/test_delegate_engine_claims.py::test_empty_opening_selection_keeps_addressed_files_on_first_start_after_claim_refusal',
+              'tests/test_delegate_engine_claims.py::test_explicit_assignment_start_after_engine_claim_refusal_preserves_first_inputs[False-True-False]',
+              'tests/test_delegate_engine_claims.py::test_explicit_assignment_start_after_engine_claim_refusal_preserves_first_inputs[True-False-False]',
+              'tests/test_delegate_engine_claims.py::test_explicit_assignment_start_after_engine_claim_refusal_preserves_first_inputs[True-False-True]',
+              'tests/test_delegate_engine_claims.py::test_explicit_assignment_start_after_engine_claim_refusal_preserves_first_inputs[True-True-False]',
+              'tests/test_delegate_engine_claims.py::test_overlapping_explicit_assignment_starts_replace_the_same_refusal_once',
+              'tests/test_delegate_engine_claims.py::test_periodic_claim_recovery_keeps_the_original_persistent_receipt',
+          }
+          start_followup = {n for n in new_required if n.startswith('tests/test_delegate_engine_claims.py::')}
+          assert len(start_followup) == 23 and len(new_required) == 34
+          assert new_required <= set(core['selected_nodeids']), sorted(new_required - set(core['selected_nodeids']))
+          require_passes(core, new_required)
+          previous = result('before')
+          controls_before = {
+              'tests/test_delegate_engine_claims.py::test_restore_does_not_reopen_first_inputs_over_another_assignment_start[independent]',
+              'tests/test_delegate_engine_claims.py::test_only_pre_row_billing_refusal_preserves_the_previous_assignment_pointer[ambiguous-write]',
+              'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[false-after-row]',
+              'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[permission-after-commit]',
+              'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[mkdir-after-commit]',
+          }
+          matched = set(previous['selected_nodeids'])
+          assert matched == set(['tests/test_delegate_engine_claims.py::test_restore_does_not_reopen_first_inputs_over_another_assignment_start[accepted]', 'tests/test_delegate_engine_claims.py::test_restore_does_not_reopen_first_inputs_over_another_assignment_start[pending]', 'tests/test_delegate_engine_claims.py::test_restore_does_not_reopen_first_inputs_over_another_assignment_start[independent]', 'tests/test_delegate_engine_claims.py::test_reopening_first_inputs_rechecks_new_assignment_custody_at_claim', 'tests/test_delegate_engine_claims.py::test_only_pre_row_billing_refusal_preserves_the_previous_assignment_pointer[billing]', 'tests/test_delegate_engine_claims.py::test_only_pre_row_billing_refusal_preserves_the_previous_assignment_pointer[ambiguous-write]', 'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[body-storage]', 'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[pause-before-row]', 'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[false-after-row]', 'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[permission-before-row]', 'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[permission-after-commit]', 'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[probe-before-row]', 'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[mkdir-before-row]', 'tests/test_delegate_engine_claims.py::test_assignment_pointer_uses_start_request_write_boundary[mkdir-after-commit]']) and matched <= start_followup and controls_before <= matched
+          assert previous['session_exit_code'] == 1
+          require_passes(previous, controls_before)
+          for case in matched - controls_before:
+              rows = [r for r in previous['reports'] if r['nodeid'] == case]
+              assert Counter((r['phase'], r['outcome']) for r in rows) == {
+                  ('setup', 'passed'): 1, ('call', 'failed'): 1, ('teardown', 'passed'): 1}, (case, rows)
+              print('Old assignment behavior caught:', case, next(r['error_type'] for r in rows if r['phase']=='call'))
+          controls = ('test_actual_review_continuations_emit_each_run_once','test_claimed_review_continuation_prices_only_this_calls_create','test_cold_review_collection_retains_the_original_claim_quota_reset','test_commit_pending_start_replays_original_token_request_and_rights','test_current_controls_end_the_unsent_wait_without_post','test_a_review_start_the_reset_read_bound_gets_the_normal_owner_stop','test_a_change_purchase_sends_its_own_reservation_where_another_purchase_settled_the_seat','test_a_claimed_probe_is_only_observed_until_its_exact_sender_returns','test_runless_claim_retirement_survives_keep_permission_and_ssh_failures','test_claimed_input_withdrawal_closes_only_proven_staging','test_claimed_panic_staging_can_close_offline_but_cannot_create_or_clean_now','test_recorded_review_collection_resolves_only_the_admitted_exact_claim','test_claim_cost_indexes_cover_existing_rows_and_seek_from_cost_readers','test_read_only_lookup_and_admitted_claim_settlement_are_different_steps')
+          controls += ('test_a_transient_custody_failure_leaves_the_return_available_to_recovery', 'test_a_verified_remote_stop_keeps_its_job_until_started_and_bills_the_binding_once', 'test_an_addressed_plan_read_can_resolve_its_returned_original_start', 'test_posting_stop_closes_only_an_empty_exact_slot_after_the_checked_sender_is_over', 'test_addressed_resume_of_a_queued_retry_resolves_the_logical_roots_original_claim', 'test_retry_keeps_its_recorded_claim_acceptance_when_later_proof_is_unavailable', 'test_wave_price_keeps_closed_diagnostic_gap_beside_priced_evidence')
+          controls += ('test_periodic_pause_settles_the_returned_claim_without_resuming_any_member', 'test_periodic_pause_observes_without_deciding_when_handoff_proof_changes', 'test_periodic_pause_keeps_the_exact_reply_after_the_handoff_even_if_pause_releases')
+          wanted = [node for node in core['selected_nodeids'] if node not in start_followup and (node.startswith(('tests/test_delegate_engine_claims.py::','tests/test_review_claim_cost_projection.py::')) or any(key in node for key in controls))]
+          assert sum(n.startswith('tests/test_delegate_engine_claims.py::') for n in wanted) >= 37, wanted
+          for key, count in (('test_periodic_pause_settles_the_returned_claim_without_resuming_any_member', 2),
+                             ('test_periodic_pause_observes_without_deciding_when_handoff_proof_changes', 12),
+                             ('test_periodic_pause_keeps_the_exact_reply_after_the_handoff_even_if_pause_releases', 2),
+                             ("test_actual_review_continuations_emit_each_run_once", 5),
+                             ("test_claimed_review_continuation_prices_only_this_calls_create", 4),
+                             ("test_cold_review_collection_retains_the_original_claim_quota_reset", 3),
+                             ("test_an_addressed_plan_read_can_resolve_its_returned_original_start", 12),
+                             ("test_posting_stop_closes_only_an_empty_exact_slot_after_the_checked_sender_is_over", 5)):
+              assert sum(key in n for n in wanted) == count, (key, wanted)
+          for name in controls:
+              assert any(name in n for n in wanted), name
+          required = {
+              'plan_explicit_continuation': {'reply_write_contention_at_the_dispatch_return_keeps_the_original_operation': 6},
+              'plan_collection_index': {'plan_collection_only_skips_last_execution_in_an_unattended_pass': 2},
+              'plan_task_tool': {'plan_recovers_the_same_window_refusal_without_holding_its_answered_peer': 4},
+              'delegate_engine_claims': {
+                  'review_reconciliation_and_stop_do_not_touch_a_foreign_store_with_the_same_run_id': 2,
+                  'review_claim_immediate_acceptance_requires_local_binding': 2,
+                  'review_claim_rejoins_with_its_measured_remote_body': 1,
+                  'accepted_review_recovery_preserves_a_locally_bound_run_from_another_store': 2,
+                  'fresh_review_sender_returns_its_exact_start_even_before_claim_entry': 4,
+                  'first_tool_sender_returns_even_if_its_handoff_is_refused': 3,
+                  'ordinary_sender_lease_and_request_identity': 3,
+                  'a_repeated_store_busy_owes_only_the_original_sender_return': 2,
+                  'periodic_pause_resolves_a_completed_roots_real_delegate_start': 1,
+                  'a_verified_remote_stop_keeps_its_job_until_started_and_bills_the_binding_once': 3,
+                  'periodic_pause_claim_reads_durable_authority_off_the_queue_lock': 1,
+                  'periodic_pause_claim_rechecks_authority_at_the_handoff': 4,
+                  'continued_claim_issue_does_not_launch_and_create_checks_again': 3,
+                  'paused_expired_continuation_joins_original_receipt_without_reader_or_send': 2,
+                  'claim_refusal_releases_one_registration_and_its_two_uses_only_when_idle': 1,
+                  'live_foreign_process_hands_back_only_its_finished_send': 1},
+              'review_explicit_continuation': {'two_selected_seats_share_one_restored_checkout': 4},
+              'delegate_prestart_cleanup': {'a_handoff_mark_that_did_not_land_sends_nothing_and_claims_nothing': 1,
+                                            'checked_handoff_notes_the_sending_call_first_or_repost': 2},
+              'delegate_accepted_lookup': {
+                  'an_accepted_retry_names_its_recorded_selection_and_lineage_only_where_copies_could_be': 3,
+                  'an_accepted_retry_returns_the_staged_range_it_actually_sent': 2},
+              'delegate_input_files': {'retry_of_a_range_reuses_the_frozen_bytes_and_request': 2},
+              'remote_ssh': {'sweep_forward_renewal_rechecks_admission_after_the_attach_lock': 1},
+              'remote_start_outcome': {
+                  'runless_retirement_rechecks_stop_before_each_new_effect': 10,
+                  'panic_owed_remote_start_before_staging_closes_without_asking_engine': 13,
+                  'post_stop_reset_releases_only_the_dead_controllers_remote_unsent_reservation': 1},
+              'review_record_reads': {'review_read_previews_a_verified_late_adviser_when_ledger_write_fails': 8},
+              'review_reference_collection': {'pending_additional_adviser_stays_live_for_readonly_collection_without_dispatch': 6},
+              'review_unbound_start_rejoin': {
+                  'addressed_adviser_returns_its_answer_even_when_the_settled_ledger_cannot_save': 4,
+                  'settled_change_only_its_addressed_author_can_resolve_the_original_adviser': 8,
+                  'addressed_adviser_recollects_a_closed_empty_claim_after_a_panel_save_gap': 1,
+                  'addressed_change_only_observes_a_claim_whose_original_checkout_is_damaged': 2,
+                  'a_damaged_checkout_only_looks_up_the_original_start_even_after_a_miss': 2,
+                  'a_settled_change_recovers_an_advisers_lost_ack_without_reposting': 1,
+                  'recorded_review_collection_resolves_only_the_admitted_exact_claim': 13}}
+          for module, cases in required.items():
+              for case, count in cases.items():
+                  stem = f'tests/test_{module}.py::test_{case}'
+                  actual = {n for n in core['selected_nodeids'] if n.partition('[')[0] == stem}
+                  assert len(actual) == count, (stem, actual)
+                  wanted.extend(actual)
+          ownership = [n for n in core['selected_nodeids'] if n.startswith('tests/test_task_ownership_reads.py::')]
+          assert len(ownership) == 11, ownership
+          wanted = set(wanted).union(ownership)
+          retests = ('test_a_stop_arriving_mid_pass_admits_no_new_lookup',
+                     'test_a_creating_replay_rechecks_stop_after_lookup',
+                     'test_a_tool_less_packet_delivers_at_least_its_measured_delivery',
+                     'test_resident_docs_residue_only_shrinks')
+          for n in core['selected_nodeids']:
+              if n.partition('[')[0].split('::')[-1] in retests or (
+                      'test_a_tool_less_reviewer_without_the_snapshot_gets_the_target_row_of_the_touched_file' in n
+                      and '[ouroboros/delegate_start_claims.py-' in n):
+                  wanted.add(n)
+          plan_case = (
+              "tests/test_plan_explicit_continuation.py::"
+              "test_reply_write_contention_at_the_dispatch_return_keeps_the_original_operation"
+          )
+          variants = ("plan-write", "replaced-ask", "same-ask")
+          expanded = {f"{plan_case}[{v}-{door}]" for v in variants for door in ("ask", "continue")}
+          assert {n for n in wanted if n.partition("[")[0] == plan_case} == expanded
+          z_added = {
+              'tests/test_delegate_store_identity.py::test_bound_body_observation_reopens_a_stale_descriptor[work]',
+              'tests/test_delegate_store_identity.py::test_bound_body_observation_reopens_a_stale_descriptor[remote]',
+              'tests/test_investigation_custody.py::test_directory_investigation_explicit_wait_retries_discard_in_same_generation[wait]',
+              'tests/test_investigation_custody.py::test_directory_investigation_explicit_wait_retries_discard_in_same_generation[run_wait]',
+              'tests/test_delegate_collection_attention.py::test_compact_watch_omits_a_foreign_recovered_run_without_skipping_its_neighbor[False]',
+              'tests/test_delegate_collection_attention.py::test_compact_watch_omits_a_foreign_recovered_run_without_skipping_its_neighbor[True]',
+              'tests/test_delegate_collection_attention.py::test_the_compact_summary_of_another_store_never_consumes_the_recovered_start_state',
+              'tests/test_delegate_engine_claims.py::test_claimed_adoption_observation_and_wait_read_only_its_store[deep_self_review]',
+              'tests/test_delegate_engine_claims.py::test_claimed_adoption_observation_and_wait_read_only_its_store[delegate]',
+              'tests/test_delegated_start_resume.py::test_the_addressed_read_keeps_unknown_until_the_answer_proves_its_run_and_store',
+          }
+          capture = 'tests/test_delegate_capture_retry.py::test_recovered_directory_first_capture_retries_on_bound_store_return'
+          paths = ('owned-foreign', 'owned-unidentified', 'work-foreign', 'work-unidentified',
+                   'work-policy', 'remote-reattached', 'remote-rotated', 'remote-unidentified',
+                   'remote-address', 'remote-home', 'remote-principal', 'remote-rotated-principal',
+                   'remote-http410', 'remote-http413')
+          z_added.update(f'{capture}[{case}]' for case in paths)
+          z_added.update({
+              'tests/test_delegate_plan_edges.py::test_ordinary_plan_without_transport_keeps_questions_without_answer_address',
+              'tests/test_delegate_plan_edges.py::test_observed_recovered_plan_keeps_answer_address_when_store_changes_before_collection',
+              'tests/test_delegate_plan_edges.py::test_recovered_plan_answer_refuses_foreign_store_before_any_thread_request',
+              'tests/test_delegate_plan_edges.py::test_no_transport_does_not_address_invalid_or_withheld_plan_projection[duplicates]',
+              'tests/test_delegate_plan_edges.py::test_no_transport_does_not_address_invalid_or_withheld_plan_projection[withheld]',
+          })
+          assert len(z_added) == 29
+          z_added.update('tests/test_delegate_engine_claims.py::test_public_claim_retry_recovers_the_original_reasoning_receipt[' + case + ']' for case in ('native','missing','ordinary'))
+          z_added.add('tests/test_delegate_engine_claims.py::test_persistent_claim_rechecks_source_after_issue_before_create')
+          assert len(z_added) == 33
+          assert z_added <= set(core['selected_nodeids'])
+          require_passes(core, z_added)
+          print('Store observations:', len(z_added))
+          wanted.difference_update(z_added)
+          assert len(wanted) == 273
+          require_passes(core, wanted)
+
+          # Only the verified 3×2 expansion may differ from the v24 identity.
+          original = (wanted - expanded) | {f"{plan_case}[{v}]" for v in variants}
+          assert len(original) == 270
+          cases_digest = hashlib.sha256(("\n".join(sorted(original)) + "\n").encode()).hexdigest()
+          assert cases_digest == "092e5f4224755fd329774744cee29d9cb145d9fc486003907b2aac55a98e2651"
+          print("Required cases:", len(wanted), "v24 identity:", cases_digest)
+          on_join = {
+              'tests/test_boot_readiness.py::test_held_boot_sends_only_owed_remote_stops_and_never_treats_a_group_as_complete',
+              'tests/test_claudexor_admission_wait.py::test_supervisor_sweep_wiring_passes_a_zero_wait_factory',
+              'tests/test_delegate_sweep_refresh.py::test_a_periodic_pass_settlement_is_cleared_in_that_same_pass_and_only_once',
+              'tests/test_delegate_sweep_refresh.py::test_detached_wait_sweep_observes_a_recovered_binding_only_on_its_store[admitting]',
+              'tests/test_delegate_sweep_refresh.py::test_detached_wait_sweep_observes_a_recovered_binding_only_on_its_store[foreign]',
+              'tests/test_delegated_reconciliation.py::test_the_periodic_sweep_shares_one_receipt_look_and_does_not_replay_returned_waits[planned]',
+              'tests/test_delegated_reconciliation.py::test_the_periodic_sweep_shares_one_receipt_look_and_does_not_replay_returned_waits[without-delegates]',
+              'tests/test_remote_review_seats.py::test_result_wave_opens_paged_inputs_at_the_posted_paths_and_rejoins',
+          }
+          assert on_join <= set(core["selected_nodeids"]), sorted(on_join - set(core["selected_nodeids"]))
+          require_passes(core, on_join)
+          assert len(wanted | on_join) == 281
+          assert hashlib.sha256(("\n".join(sorted(wanted | on_join)) + "\n").encode()).hexdigest() == "99006768b1e77c44bfb17c8babb372458646c2ec0c4cfed3b7b489cfe8122682"
+          def node(module, case):
+              return f"tests/test_{module}.py::test_{case}"
+
+          packet = node("two_part_brief", "a_tool_less_packet_delivers_at_least_its_measured_delivery")
+          target_row = {
+              n for n in wanted
+              if n.startswith(node("two_part_brief",
+                  "a_tool_less_reviewer_without_the_snapshot_gets_the_target_row_of_the_touched_file")
+                  + "[ouroboros/delegate_start_claims.py-")
+          }
+          assert len(target_row) == 1  # exact parameter already bound by the v24 digest
+          closed = "an_accepted_continuation_is_collected_after_its_window_closed_and_its_checkout_went"
+          seat = "a_review_seat_rejoins_its_accepted_start_with_no_second_post"
+
+          first_red = {
+              node("delegate_accepted_lookup", "a_stop_arriving_mid_pass_admits_no_new_lookup"),
+              node("delegate_accepted_lookup", closed + "[False]"),
+              node("docs_sync", "resident_docs_residue_only_shrinks"),
+              node("review_state_persistence", "compact_encoding_preserves_full_legacy_payload_and_nested_evidence"),
+              node("review_state_persistence", "false_changed_fact_still_persists_load_and_preparation_changes[missing_field]"),
+              packet,
+          } | target_row | {
+              node("review_continuation_unsent", f"a_rejoin_with_an_unwritable_record_keeps_its_prior_purchase[{base}-{fault}]")
+              for base in ("gate-index", "explicit-base")
+              for fault in ("write-after-merge", "read-without-stat", "persistent-read")
+          }
+          second_red = {
+              node("architecture_facts", "persistence_parser_reaches_every_table_row"),
+              node("code_shape_facts", "every_leaf_the_extraction_table_pins_reads_as_its_handle_and_its_declared_calls"),
+              node("delegate_accepted_lookup", seat + "[store-a]"),
+              node("delegate_accepted_lookup", seat + "[store-b]"),
+              node("delegate_accepted_lookup", closed + "[True]"),
+              "tests/test_gateway_abi3_removals.py::TestAliasProducerFanOutSweep::test_every_alias_key_emission_is_an_allowlisted_internal_plane",
+              node("module_handle_extraction", "the_declared_set_is_exactly_what_the_leaf_reads_through_the_handle[supervisor/queue_snapshot.py]"),
+              node("persistence_inventory", "actor_source_kinds_have_their_own_retention_row_or_known_debt"),
+              node("remote_engines", "a_baseline_that_does_not_list_exactly_the_manifest_sent_commits_nothing_and_starts_nothing"),
+              node("review_continuation_unsent", "claimed_review_continuation_prices_only_this_calls_create[already_consumed]"),
+              packet,
+          }
+          y_added = {
+              node("review_continuation_unsent", "remote_review_does_not_attribute_a_prepared_body_to_an_already_consumed_start"),
+          }
+          selected = set(core["selected_nodeids"])
+          for label, cases, count in (
+              ("first-red", first_red, 13), ("second-red", second_red, 11), ("Y-added", y_added, 1),
+          ):
+              assert len(cases) == count and cases <= selected, (label, cases - selected)
+              require_passes(core, cases)
+              print(label, "passed:", len(cases))
+          for lane, name in [('solo-price','test_claimed_review_continuation_prices_only_this_calls_create'),
+                             ('solo-plan','test_an_addressed_plan_read_can_resolve_its_returned_original_start')]:
+              solo = result(lane)
+              expect = {n for n in wanted if '::' + name + '[' in n}
+              assert len(expect) == (12 if lane == "solo-plan" else 4) and set(solo['selected_nodeids']) == expect, lane
+              require_passes(solo, expect)
+              assert solo['session_exit_code'] == 0
+          peer = result('peer-base')
+          peers = set(peer['selected_nodeids'])
+          assert peers <= set(core['selected_nodeids'])
+          for name, allowed in [('an_accepted_continuation_is_collected_after_its_window_closed', {2}),
+                                ('a_rejoin_with_an_unwritable_record_keeps_its_prior_purchase', {3, 6}),
+                                ('compact_encoding_preserves_full_legacy_payload_and_nested_evidence', {1}),
+                                ('false_changed_fact_still_persists_load_and_preparation_changes', {1, 2})]:
+              assert sum(name in n for n in peers) in allowed, (name, peers)
+          for lane in [peer, core]:
+              print('Session status', lane['session_exit_code'], len(lane['selected_nodeids']))
+              for r in lane['reports']:
+                  if not r['is_subtest'] and r['outcome'] != 'passed':
+                      print(r['nodeid'], r['phase'], r['outcome'], r['error_type'])
+          require_passes(peer, peers)
+          expected_skips = {
+              node("delegate_input_files", "windows_refuses_a_range_holding_a_posix_name_with_a_trailing_space_and_keeps_ordinary_ones"),
+              node("preflight_receipts", "each_bound_input_misses_while_launch_descriptors_and_containment_do_not[temp_only]"),
+          }
+          assert expected_skips <= selected
+          assert expected_skips.isdisjoint(wanted | on_join | first_red | second_red | y_added | z_added | new_required)
+          skipped = [r for r in core["reports"] if r["outcome"] == "skipped"]
+          assert Counter(r["nodeid"] for r in skipped) == Counter(expected_skips), skipped
+          for n in sorted(expected_skips):
+              rows = [r for r in core["reports"] if r["nodeid"] == n]
+              assert Counter((r["phase"], r["outcome"]) for r in rows) == {
+                  ("setup", "skipped"): 1, ("teardown", "passed"): 1,
+              }, (n, rows)
+              assert all(not r["is_subtest"] for r in rows), (n, rows)
+              assert all(r["wasxfail"] is None if r["phase"] == "setup" else "wasxfail" not in r
+                         for r in rows), (n, rows)
+              print("Known Linux setup skip (not a pass):", n)
+
+          require_passes(core, selected - expected_skips)
+          assert all((r["outcome"] == "passed" and "wasxfail" not in r) or r in skipped
+                     for r in core["reports"])
+          assert all(r["outcome"] == "passed" and "wasxfail" not in r
+                     for lane in (peer, size) for r in lane["reports"])
+          assert peer['session_exit_code'] == core['session_exit_code'] == 0
+          print('Explicit-base checks and required control paths passed', len(wanted | on_join | first_red | second_red | y_added | z_added | new_required))
+          PY
+
+      - name: Retain the identity and redacted test outcomes
+        if: ${{ !cancelled() && steps.compose.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: claimed-start-verification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/checks/identity.txt
+            ${{ runner.temp }}/checks/*/results.json
+          if-no-files-found: error
+          retention-days: 7
