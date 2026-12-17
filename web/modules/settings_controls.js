@@ -263,9 +263,10 @@ function sameValue(a, b) {
 
 // When a change applies is the server's fact (`_meta.effects`); the client keeps no table of keys. A key the map does
 // not name (an older server) applies to new tasks, the server's own default; several keys take the latest of them.
-const EFFECT_ORDER = ['now', 'next_call', 'next_wake', 'next_task', 'local_model', 'restart'];
+const EFFECT_ORDER = ['now', 'next_call', 'next_wake', 'next_task', 'next_task_engine', 'local_model', 'restart'];
 const EFFECT_WORDS = {
     next_call: 'applies from the next model call', next_wake: 'applies from the next wake', next_task: 'applies to new tasks',
+    next_task_engine: 'applies to new tasks and when Ouroboros next starts Claudexor (Restart Claudexor or quit and reopen)',
     restart: 'applies after restart', local_model: 'applies when the local model is restarted',
 };
 function effectOf(row) {
@@ -751,8 +752,8 @@ export function outcomeLine(row, outcome) {
     if (!isTyped(row) && outcome.effect === 'now' && !outcome.message) return null;
     const known = outcome.old !== undefined;
     const parts = ['Saved'];
-    // A restart is why the line takes the warning's ink: it says so even without a receipt.
-    if ((known || outcome.withheld || outcome.effect === 'restart') && EFFECT_WORDS[outcome.effect]) parts.push(EFFECT_WORDS[outcome.effect]);
+    // A confirmed save can still owe an engine start even when no former value or Undo is available.
+    if ((known || outcome.withheld || ['next_task_engine', 'restart'].includes(outcome.effect)) && EFFECT_WORDS[outcome.effect]) parts.push(EFFECT_WORDS[outcome.effect]);
     const undo = known && !outcome.withheld && Boolean(outcome.token) && GUARDED_WRITERS.has(row.writer || 'generic');
     const tone = outcome.message || outcome.effect === 'restart' ? 'warn' : 'ok';
     // A switch has one other value and a restart row says both values in its meta: neither repeats it here. Never spell a secret.

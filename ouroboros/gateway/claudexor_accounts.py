@@ -944,12 +944,20 @@ async def api_claudexor_restart(request: Request) -> JSONResponse:
     not an error that hides the stop). A preview that no longer holds is 409
     ``restart_preview_stale`` with the fresh ``preview``; nothing was stopped.
     """
+    from ouroboros.claudexor_daemon import owned_config_dir
     from ouroboros.claudexor_restart import RestartRefused, restart_engine, restart_preview
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     def _restart(token: str) -> Dict[str, Any]:
         receipt = restart_engine(token)
         try:
+            if receipt.get("stop") in ("stopped", "nothing_to_stop"):
+                # Existing callers keep their Future; later GETs must not join it,
+                # even when the restart's own status read fails.
+                home = str(owned_config_dir())
+                with _STATUS_LOCK:
+                    for key in [key for key in _STATUS_IN_FLIGHT if key[0] == home]:
+                        del _STATUS_IN_FLIGHT[key]
             status = _status_payload(include_models=False, join=False)
         except Exception as exc:  # the restart happened: its receipt is never answered as a refusal
             log.exception("api_claudexor_restart: the status read after the restart failed")

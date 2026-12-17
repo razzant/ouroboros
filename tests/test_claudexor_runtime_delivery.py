@@ -221,6 +221,23 @@ def test_fetch_existing_valid_archive_wins_without_network(tmp_path, monkeypatch
     assert runtime.fetch_runtime_archive(pin, archive) == archive
 
 
+def test_only_the_apps_own_misses_add_the_owners_extra_certificates(tmp_path, monkeypatch):
+    """The app's Claudexor and Node downloads take the owner's file on a miss; a build's fetch keeps httpx's own trust."""
+    import ouroboros.platform_layer as platform
+
+    archive = _archive(tmp_path / "runtime.tar.gz")
+    pin, trusts, misses = _pin(archive), [], []
+    monkeypatch.setattr(runtime, "_fetch_exact_file", lambda **kw: trusts.append(kw["trust"]) or kw["destination"])
+    runtime.fetch_runtime_archive(pin, tmp_path / "build.tar.gz")  # scripts/fetch_claudexor_runtime.py
+    runtime.fetch_node_archive(next(iter(pin.node_artifacts.values())), tmp_path / "node.tar.gz")
+    assert trusts == [None, runtime.downloads_trust]
+    monkeypatch.setattr(platform, "bundled_resource_bases", lambda: [])
+    monkeypatch.setattr(runtime, "fetch_runtime_archive", lambda _pin, cache, **kw: misses.append(kw) or cache)
+    manager = runtime.ClaudexorRuntimeManager(pin)
+    assert manager._obtain_archive(pin, archive) == (archive, "cache") and misses == []  # a cached archive: no fetch
+    assert manager._obtain_archive(pin, tmp_path / "missing.tar.gz")[1] == "download" and misses == [{"extra_ca": True}]
+
+
 @pytest.mark.parametrize("kind", ["traversal", "symlink", "device"])
 def test_extraction_rejects_escape_links_and_special_files(tmp_path, kind):
     archive = tmp_path / f"{kind}.tar.gz"

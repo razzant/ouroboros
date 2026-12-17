@@ -268,6 +268,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/claudexor_credit_dispatch.py" = "D07"
 "ouroboros/claudexor_credits.py" = "D07"
 "ouroboros/claudexor_daemon.py" = "D07"
+"ouroboros/claudexor_ca.py" = "D07"  # the owner's extra CA file a new engine gets at our own start
 "ouroboros/remote_engines.py" = "D07"  # named remote Claudexor engines: attach-only SSH tunnel, gateway, binding
 "ouroboros/remote_fact_mirror.py" = "D07"  # a remote run's fact files: one return allowance per read, snapshots the run readers open
 "ouroboros/remote_stops.py" = "D07"  # Emergency Stop's owed remote stops, unknown starts and the re-adoption gate

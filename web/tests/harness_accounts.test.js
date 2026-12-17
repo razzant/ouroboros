@@ -1535,6 +1535,29 @@ test('the ONE banner names the SECOND gap, instead of dropping it silently', asy
     assert.doesNotMatch(accountsLine.text, /not running/);
     accountsDied.dispose();
 
+    // On the first status answer, a startup CA refusal is not a verdict on the accounts read.
+    const daemon = { state: 'running', extra_ca: { refused: 'file_unreadable' } };
+    for (const [accounts, expected] of [
+        ['not_read', /agent accounts were not read for this view/],
+        ['failed', /agent accounts could not be read \(account probe failed\)/],
+    ]) {
+        const store = storeWithReads({ catalog: 'ok', accounts, quota: 'ok' }, {
+            daemon,
+            ...(accounts === 'failed' ? { facets: { accounts: { error: 'account probe failed' } } } : {}),
+        });
+        try {
+            await store.refresh();
+            assert.equal(store.reads.accounts, accounts);
+            const banner = serviceBannerLine(store);
+            assert.match(banner.text, expected);
+            assert.doesNotMatch(banner.text, /was not asked|never checked/, 'not_read can also be a superseded answer');
+            assert.match(banner.text, /Your agents and subscription limits were read normally/);
+            assert.equal(banner.text.match(/Extra certificate bundle not used at startup/g)?.length, 1);
+            assert.match(Object.fromEntries(banner.facts)['Extra certificates'], /readable|permissions?/i);
+            assert.equal(banner.tone, 'warn');
+        } finally { store.dispose(); }
+    }
+
     // All three read: the ordinary lifecycle sentence, nothing appended.
     const healthy = storeWithReads({ catalog: 'ok', accounts: 'ok', quota: 'ok' });
     await healthy.refresh();
@@ -2856,4 +2879,66 @@ test('Settings Connect again follows the local install request before its POST a
     assert.deepEqual(calls.slice(before), expected);
     assert.equal(control('data-login-refusal-reason'), null);
     assert.equal(control('data-login-retry')?.textContent, 'Connect again', 'a definite refusal releases the local request');
+});
+
+test('Accounts puts the certificate refusal and kept environment names together in Diagnostics, without paths or values', () => {
+    const status = (extra_ca, other = {}) => daemonStatusLine({ daemon: { state: 'running', engine_version: '3.22.1', extra_ca, ...other } });
+    const detailOf = (line) => Object.fromEntries(line.facts)['Extra certificates'];
+    const noObservation = status(null);
+    assert.equal(detailOf(noObservation), undefined, 'no claim at an attach, after a stop or without a setting');
+    const envNames = ['NODE_EXTRA_CA_CERTS', 'CODEX_CA_CERTIFICATE'];
+    const given = status({ given: envNames });
+    const keptOnly = status({ kept: envNames });
+    const givenAndKept = status({ given: [envNames[1]], kept: [envNames[0]] });
+    assert.equal(given.tone, 'ok');
+    assert.equal(given.text, noObservation.text, 'a successful startup detail stays off the banner');
+    for (const line of [given, keptOnly, givenAndKept]) {
+        for (const name of envNames) assert.ok(detailOf(line).includes(name), name);
+    }
+    assert.equal(new Set([given, keptOnly, givenAndKept].map(detailOf)).size, 3, 'pass-through and inherited variables are distinct');
+
+    const raw = '/tmp/synthetic-ca.pem: arbitrary error';
+    const unknown = detailOf(status({ refused: raw, given: {}, kept: raw }));
+    assert.ok(unknown);
+    assert.ok(!unknown.includes(raw));
+    assert.equal(detailOf(status({ refused: 'toString' })), unknown, 'unknown codes always get the same fixed fallback');
+    const reasons = new Set();
+    for (const [code, clue] of [
+        ['not_a_full_path', /\b(relative|absolute)\b/i], ['file_unreadable', /\b(readable|permissions?)\b/i],
+        ['not_a_certificate_file', /\bPEM\b/], ['unsupported_block', /\bCERTIFICATE\b/], ['byte_order_mark', /\bBOM\b/],
+        ['not_plain_certificate', /\b(missing|malformed)\b/i], ['check_unavailable', /\b(check|verify)\b/i],
+    ]) {
+        const refused = status({ refused: code });
+        const detail = detailOf(refused);
+        assert.equal(refused.tone, 'warn', code);
+        assert.notEqual(refused.text, noObservation.text);
+        for (const label of ['Extra certificate bundle', 'Subscriptions', 'Diagnostics', 'Restart Claudexor']) {
+            assert.ok(refused.text.includes(label), label);
+        }
+        assert.match(detail, clue, code);
+        assert.notEqual(detail, unknown, code);
+        assert.ok(!refused.text.includes(detail) && !detail.includes(code) && !refused.text.includes(code), code);
+        reasons.add(detail);
+    }
+    assert.equal(reasons.size, 7, 'each supported refusal gives its own explanation');
+
+    const refused = 'file_unreadable';
+    const path = '/tmp/kept-private-ca.pem';
+    const mixed = status({ refused, kept: ['SSL_CERT_FILE', `SSL_CERT_FILE=${path}`], given: [] });
+    const mixedDetail = detailOf(mixed);
+    assert.ok(mixedDetail.includes(detailOf(status({ refused }))), 'keeping an override cannot hide the refusal');
+    assert.match(mixedDetail, /\bSSL_CERT_FILE\b/);
+    const untrusted = status({ refused: raw, kept: ['NODE_EXTRA_CA_CERTS', path] });
+    assert.ok(detailOf(untrusted).includes(unknown));
+    assert.match(detailOf(untrusted), /\bNODE_EXTRA_CA_CERTS\b/);
+    for (const line of [mixed, untrusted]) {
+        assert.equal(line.tone, 'warn');
+        assert.doesNotMatch(line.text, /SSL_CERT_FILE|NODE_EXTRA_CA_CERTS/);
+        assert.ok(!detailOf(line).includes(path) && !line.text.includes(path) && !line.text.includes(raw));
+    }
+    const repair = status({ refused }, { runtime: { state: 'error', last_error: 'engine installation failed' } });
+    assert.equal(repair.tone, 'error');
+    assert.ok(repair.text.includes('engine installation failed'));
+    assert.ok(repair.text.includes('Extra certificate bundle'));
+    assert.equal(detailOf(repair), detailOf(status({ refused })));
 });

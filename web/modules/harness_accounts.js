@@ -34,6 +34,7 @@ import {
     claudexorPreparationLine,
     claudexorStatus,
     datedQuotaBlock,
+    extraCertificateDiagnostic,
     facetReadState,
     familyLabel,
     INCLUDED_USAGE_DENIED, quotaWindowCoversText, quotaWindowIsGeneral, undatedTextQuotaBlock,
@@ -350,15 +351,18 @@ export function daemonStatusLine(payload, { checking = false, reads = null } = {
 // owner can do stays on the line (recovery admits no product work, its import
 // progress, explicit store failures, a stop while not serving); measurements (home, heap,
 // loop, store, jobs, caps) are the banner's Diagnostics, opened on demand.
-function withEngineFacts(line, payload) {
+function withEngineFacts(line, payload, note) {
     if (!line) return line;
-    const { visible, diagnostics, healthWarning } = engineFacts(payload);
-    const shown = visible.filter((fact) => !line.text.includes(fact));
-    const known = new Set((line.facts || []).map(([label]) => label));
-    const text = healthWarning && line.text === 'Claudexor ready' ? 'Claudexor running' : line.text;
-    return { ...line, tone: healthWarning && TONE_RANK[line.tone] < TONE_RANK.warn ? 'warn' : line.tone,
+    const { visible, diagnostics, storeWarning, caRefused } = engineFacts(payload);
+    // A startup CA warning supplements the chosen status; it does not decide which read to report.
+    const chosen = note ? faultOutranksReassurance(line, note) : line;
+    const healthWarning = storeWarning || caRefused;
+    const shown = visible.filter((fact) => !chosen.text.includes(fact));
+    const known = new Set((chosen.facts || []).map(([label]) => label));
+    const text = healthWarning && chosen.text === 'Claudexor ready' ? 'Claudexor running' : chosen.text;
+    return { ...chosen, tone: healthWarning && TONE_RANK[chosen.tone] < TONE_RANK.warn ? 'warn' : chosen.tone,
         text: [text, ...shown].join(' · '),
-        facts: [...(line.facts || []), ...diagnostics.filter(([label]) => !known.has(label))] };
+        facts: [...(chosen.facts || []), ...diagnostics.filter(([label]) => !known.has(label))] };
 }
 
 function engineFacts(payload) {
@@ -369,6 +373,11 @@ function engineFacts(payload) {
     const diagnostics = [];
     if (daemon.ownership_problem) return { visible, diagnostics };
     if (payload?.config_dir) diagnostics.push(['Home', String(payload.config_dir)]);
+    // The same line serves the Accounts list, which has neither Diagnostics nor the Restart button: it names where both are.
+    const caRefused = Boolean(daemon.extra_ca?.refused);
+    if (caRefused) visible.push('Extra certificate bundle not used at startup. Diagnostics and Restart Claudexor are on provider pages under Subscriptions.');
+    const certificates = extraCertificateDiagnostic(daemon.extra_ca);
+    if (certificates) diagnostics.push(['Extra certificates', certificates]);
     const exit = daemon.last_exit;
     if (exit) {
         const cause = String(exit.classification || 'unclassified').replaceAll('_', ' ');
@@ -400,7 +409,7 @@ function engineFacts(payload) {
         diagnostics.push(['Loop', `p99 ${value(loop.delay?.p99Ms, ' ms')}, max ${value(loop.delay?.maxMs, ' ms')}, busy ${busy} (${value(loop.windowMs, ' ms')} window)`]);
     }
     const store = daemon.store;
-    const healthWarning = store?.integrity === 'failed' || store?.flusher?.state === 'down';
+    const storeWarning = store?.integrity === 'failed' || store?.flusher?.state === 'down';
     if (store) {
         // Only explicit engine verdicts, not thresholds or absent measurements, are exceptions to folding.
         if (store.integrity === 'failed') visible.push('Store integrity failed');
@@ -426,7 +435,7 @@ function engineFacts(payload) {
         };
         diagnostics.push(['Effective caps', `total ${cap('maxConcurrent', 'max_concurrent')}, model ${cap('maxConcurrentModelOperations', 'max_concurrent_model_operations')}, other ${cap('maxConcurrentNonModelJobs', 'max_concurrent_non_model_jobs')}`]);
     }
-    return { visible, diagnostics, healthWarning };
+    return { visible, diagnostics, storeWarning, caRefused };
 }
 
 function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) {
@@ -444,14 +453,10 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
     if (daemon.ownership_problem) {
         return { tone: 'error', text: `This daemon home is not managed from here: ${daemon.ownership_problem}` };
     }
-    // A facet can fail WITHOUT the aggregate hearing about it: an envelope that
-    // arrived in the wrong shape is a failed read, not an exception, so the
-    // daemon still reports `running`. The panel then said "Claudexor ready" in
-    // green while the row underneath said the accounts were not checked — one
-    // screen, two contradictory claims, the reassuring one on top. The status
-    // line asks the FACETS, not the aggregate, and it does so BEFORE the
-    // runtime branches, which used to return above the facet logic and hide the
-    // gaps entirely.
+    // Check the facets before any runtime branch can return and hide a gap.
+    // A malformed envelope fails one read without throwing, so the daemon can
+    // still report `running`. Trusting that aggregate put "Claudexor ready"
+    // in green above a row saying the accounts had not been checked.
     const facetReads = reads || readsFor(payload);
     const unread = STATUS_FACETS.filter((facet) => facetReads[facet] !== READ_OK);
     const gapNames = facetGapNames(facetReads);
@@ -774,8 +779,8 @@ function joinSubjects(names) {
 const TONE_RANK = { ok: 0, muted: 0, warn: 1, error: 2 };
 
 function faultOutranksReassurance(service, note) {
-    // A MUTED note is a reassurance: "nothing below is missing or wrong". It
-    // may not be the last word while the service line has a FAULT to report.
+    // A muted gap does not replace a specific lifecycle fault. Store and CA
+    // warnings are independent facts already appended by withEngineFacts.
     // Every settled non-running state — runtime `error`, `foreign_daemon`, an
     // ownership problem, a recorded daemon `last_error` — leaves all three
     // facets unread, so the benign note used to be the ONLY sentence the owner
@@ -790,8 +795,7 @@ function faultOutranksReassurance(service, note) {
     // leaves all three facets unread, so the generic note always spoke instead.
     // The generic note explains nothing the service line does not; it is the
     // FALLBACK for when the service line has nothing concrete to say.
-    if (!note) return service;
-    if (note.tone === 'muted' && (service?.tone === 'error' || service?.tone === 'warn' || service?.explainsUnread === true)) {
+    if (note.tone === 'muted' && (service.tone === 'error' || service.tone === 'warn' || service.explainsUnread)) {
         return { tone: service.tone, text: service.text, ...(service.version ? { version: service.version } : {}) };
     }
     // A failed facet owns its diagnosis, not the separate lower-pin warning.
@@ -880,7 +884,8 @@ function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
     // aggregate and the runtime branches), so when it wins below it already
     // names the unread facets and gates its own positive claims ("keeps
     // running", "ready") on a reading that actually saw them.
-    const service = daemonStatusLine(store.snapshot || {}, { reads });
+    const payload = store.snapshot || {};
+    const service = daemonBaseStatusLine(payload, { reads });
     // All three unread in the same way: ONE sentence about the service, from
     // the shared vocabulary, with the subject widened to the whole tab —
     // naming just the accounts would under-report a gap that also swallowed
@@ -894,8 +899,8 @@ function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
     // directly printed "could not be read" and dropped it.
     const states = new Set(bad.map((facet) => reads[facet]));
     if (bad.length === 3 && states.size === 1) {
-        return withEngineFacts(faultOutranksReassurance(service,
-            store.unavailableNote(bad[0], { subject: 'agents, accounts and limits' })), store.snapshot);
+        return withEngineFacts(service, payload,
+            store.unavailableNote(bad[0], { subject: 'agents, accounts and limits' }));
     }
     const unsupportedNote = unsupported ? store.unavailableNote(FACET_ACCOUNTS) : null;
     // A PARTIAL gap: name EVERY facet that could not be read — one sentence per
@@ -916,7 +921,7 @@ function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
         sentences.push(note.text);
         if (TONE_RANK[note.tone] > TONE_RANK[tone]) tone = note.tone;
     }
-    if (!sentences.length) return service;
+    if (!sentences.length) return withEngineFacts(service, payload);
     const readOk = facets
         .filter((facet) => reads[facet] === READ_OK)
         .map((facet) => FACET_SUBJECT[facet] || facet);
@@ -926,8 +931,7 @@ function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
     // backend stamps `reads` per facet on every answer, so a mixed verdict is
     // an ordinary state — and a muted "some facets were never asked · the rest
     // read normally" must not swallow a runtime that needs repair.
-    return withEngineFacts(faultOutranksReassurance(service,
-        { tone, text: `${sentences.join(' ')}${tail}` }), store.snapshot);
+    return withEngineFacts(service, payload, { tone, text: `${sentences.join(' ')}${tail}` });
 }
 
 export function removeAccountConfirmBody(name, family) {
