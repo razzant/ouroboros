@@ -1447,13 +1447,13 @@ def get_tools() -> List[ToolEntry]:
     from ouroboros.review_doctrine import AUTHOR_DISPOSITION_SCHEMA
     from ouroboros.review_waiting import wake_on_schema
     reviewed_commit_contract = (  # one contract, two leads: the older name keeps it whole for callers that see only that name
-        "free deterministic checks, the tests preflight, then the review panel (both questions). Every outcome, PASS and "
-        "pending included, returns before commit/tag/push and the commit is your explicit "
-        "continuation (review_reference + author_disposition). preflight_reviewer optionally buys ONE named row's early look at the worktree first (review_change surface=preflight): it informs, never "
-        "gates, and its record never answers the panel; it spends the same paid allowance as the panel, so a new look is not bought when only the new panel's wave is left (recorded not_performed with its reason). Without it the commit records preflight not_performed, "
-        "a fact rather than a bypass. Omitted reviewers mean the whole pool; outside Cyber Pro name at least one ticked reviewer "
-        "and give a reason when you name fewer than all; Cyber Pro composes freely. Unticked advisers never count. "
-        "Its review outcomes and read-only readbacks carry code_review_allowance: the work's one paid code-review count."
+        "free deterministic checks, tests preflight, then both panel questions. Every outcome, including PASS or pending, "
+        "returns before commit/tag/push. Commit with review_reference + author_disposition. Test options apply per call. "
+        "Optional preflight_reviewer buys one named worktree look first (review_change surface=preflight). It informs, "
+        "never gates or answers the panel. Omitting it records not_performed, no bypass. Only the panel wave left: no "
+        "new look (reason recorded). Both share code_review_allowance, this work's paid count on outcomes and readbacks. "
+        "Omit reviewers for the whole pool. Outside Cyber Pro include a ticked reviewer and justify any narrowing. "
+        "Cyber Pro chooses freely. Unticked advisers never count."
     )
     reviewed_commit_description = "Commit already-changed files of Ouroboros's own body (system_repo) through the unified reviewed commit workflow: " + reviewed_commit_contract
     legacy_commit_description = "Older name of commit_reviewed: commit changes to Ouroboros's own body through the same reviewed workflow. It runs " + reviewed_commit_contract
@@ -1462,7 +1462,7 @@ def get_tools() -> List[ToolEntry]:
         **widening_properties(),
         "root": {"type": "string", "enum": ["system_repo"], "default": "system_repo", "description": "The reviewed commit lands in Ouroboros's own body only; review any other root with review_change and commit it with ordinary git."},
         "commit_message": {"type": "string"},
-        "paths": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of task-attributed paths. Omitted computes candidates (with author_disposition: the reviewed paths); empty never stages the whole tree. An entry the index already stages keeps its staged bytes, except a selected staged deletion recreated on disk, a release carrier the VERSION sync rewrites, a managed update's whole tree and this task's own unforced staging from its still-open review; when Git shows a kept entry's working file differs (beyond that sync's version projection), a new review stops at $0 with GIT_UNSTAGED_WORKTREE_EDITS_BLOCKED naming it and the selection's other unstaged paths (an already paid wave is only collected). A skip-worktree or assume-unchanged entry is no drift; it stays as the index holds it."},
+        "paths": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of task-attributed paths. Omit for candidates (with author_disposition: reviewed paths plus subject.returned_staging, where the wave overrode staged entries, minus paths now clean against HEAD). Empty never stages all. An entry the index already stages keeps its staged bytes, except a selected staged deletion recreated on disk, a release carrier the VERSION sync rewrites, a managed update's whole tree and this task's own unforced staging from its still-open review; when Git shows a kept entry's working file differs (beyond that sync's version projection), a new review stops at $0 with GIT_UNSTAGED_WORKTREE_EDITS_BLOCKED naming it and the selection's other unstaged paths (an already paid wave is only collected). A skip-worktree or assume-unchanged entry is no drift; it stays as the index holds it."},
         "stage_working_files": {"type": "boolean", "default": False, "description": "For this call, stage the working versions named by GIT_UNSTAGED_WORKTREE_EDITS_BLOCKED, including deletions. A pending review keeps its staging for collection; a successful commit keeps the committed versions. A terminal handback without a commit restores prior entries only where safe. The working files remain. Repeat the flag with review_reference and author_disposition to stage today's files; later edits are not covered by the earlier review."},
         "skip_tests": {"type": "boolean", "default": False, "description": "Do not start the gate's own tests for this call, pre-commit or post-commit (a managed resolution and evolution still run theirs). Reviewers are told the gate did not run them and are shown your test_reason and the scripts/safe_test.py runs recorded in this task's or its copy owner's test evidence, unless a passing run of this process already covers the candidate: then they are told PASSED and shown no recorded run."},
         "review_rebuttal": {"type": "string", "default": "", "description": "A NEW content-hashed counter-argument buys one paid re-review within capacity; every later code review of this task reads it, whichever copy or checkout it reviews."},

@@ -742,6 +742,10 @@ def test_a_collection_that_runs_the_tests_records_them(author, monkeypatch):
     assert tests == {"policy": "run", "result": "passed", "proof": "candidate_bound", "tested": {
         **a.ctx._preflight_test_proof.tested_checkout, "worktree_vs_subject": "same_git_inputs"}}
     assert record["preflight_execution"]["status"] == "not_run"  # the original seat still saw the skip
+    for reply in (outcome, collected):
+        lead, data = reply["result"].split("\n", 1)
+        assert "skip_tests" in lead
+        assert json.loads(data)["tests_exhibit"]["author_request"]["skip_tests"] is True
     assert sorted(a.reviewer.rounds) == ["m1", "m2"]
 
 

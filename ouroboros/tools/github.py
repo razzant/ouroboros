@@ -878,11 +878,11 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("pr_merge", {
             "name": "pr_merge",
             "description": (
-                "Merge a GitHub pull request so a receipt exists: one synchronous merge request for the exact head you "
-                "expect and the method (never auto-merge, a merge queue or admin; nothing is sent while GitHub shows "
-                "auto-merge or the PR blocked, behind or conflicting), records the host review record you name or the "
-                "review you declare beside what the host observes, reads GitHub back, and writes the receipt to this "
-                "task's record, its card and the PR body. A missing review is recorded loudly, never a lock. Call it "
+                "Merge a GitHub PR at the expected head by your method with declared checks including cost_contract "
+                "(work as unrelated history grows). One synchronous request, no auto-merge, queue or admin. No send "
+                "on auto-merge, blocked, behind or conflicting PRs. Records the named host review or your declaration "
+                "beside host observations, reads GitHub back and puts the receipt in this task's record, card and PR "
+                "body. Missing review is disclosed, never a lock. Call it "
                 "only to merge, never to check status: github_read(method='get', kind='pr', target=NUMBER, "
                 "repo='[HOST/]OWNER/REPO') reads a PR without merging. A plain repeat reads an earlier unknown or "
                 "queued request's receipt back and publishes it only if that receipt is still observed when the call "
@@ -894,7 +894,7 @@ def get_tools() -> List[ToolEntry]:
                 "number": {"type": "integer", "description": "PR number"},
                 "expected_head_sha": {"type": "string", "description": "The PR head you intend to merge; GitHub refuses if it moved"},
                 "method": {"type": "string", "enum": ["merge", "squash", "rebase"]},
-                "checks": {"type": "array", "description": "Execution declarations retained in the merge commit. Name full_battery and cost_contract explicitly; omissions stay unknown. Describe accepted FAILs and checks not run.",
+                "checks": {"type": "array", "description": "Declare full_battery and its cost_contract (tests/test_cost_contract.py, scale and not integration). List partial runs apart. Explain skips and accepted FAILs. Missing = unknown. Merge/squash commits keep details.",
                            "items": {"type": "object", "properties": {
                                "name": {"type": "string"},
                                "status": {"type": "string", "enum": ["passed", "failed", "not_run", "unknown"]},
