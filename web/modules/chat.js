@@ -568,7 +568,7 @@ export function createChatInstance({
         finally { childHoldRead = false; }
     }
 
-    function hydrateStateSnapshot(data, snapshotRequestedAt = Infinity) {
+    function hydrateStateSnapshot(data, snapshotRequestedAt = Infinity, dispatchOrder) {
         if (destroyed || leaving) return;
         if (document.hidden) return void held.owe();  // read again on its return
         if (data) void refreshChildProjectHolds();
@@ -594,7 +594,7 @@ export function createChatInstance({
                 noteHandoverAttempt(liveCardRecords.get(activity.activity_id), activity, withStableViewport);
             }
         }
-        mainWaiting?.snapshot(data, snapshotRequestedAt);
+        mainWaiting?.snapshot(data, snapshotRequestedAt, dispatchOrder);
         syncChatStatus();
     }
 

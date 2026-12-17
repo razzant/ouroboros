@@ -20,6 +20,7 @@ import { afterMotion } from './motion.js';
 import { isRoutingAck, routingAckBubble } from './chat_history_replay.js';
 import { reconcilePortalNotes } from './work_portal.js';
 import { apiClient } from './api_client.js';
+import { nextRevisionOrder } from './chat_timeline_order.js';
 
 // A question head's mark: its lifecycle's dot (question_presentation.questionMark), neutral while an answer is in
 // flight (Sending…, checking it, Not confirmed: the owner has moved). The one painter of it, whoever changed the card.
@@ -125,6 +126,7 @@ export function createChatDecision({
     let recipientState = () => ({ paused: false, expired: false });  // the instance's works (syncWorks): per-member pause/expiry
     let questionNavigation = 0;
     let connected = true, epoch = 0, lookAt = -Infinity, breaks = 0;  // the socket's state and how many closes voided reads (revalidateMirror)
+    let lookOrder = 0;
     // The memory is bounded: the question touched least recently goes first. Once one has gone,
     // a question absent from it is no longer proven new to this tab (buildQuestionPointer).
     let forgotten = false;
@@ -516,17 +518,20 @@ export function createChatDecision({
         else if (keyboard) focusAfterRemoval?.();
     }
 
-    function buildQuestionPointer(msg, canonical = false, stale = false, requestedAt = undefined, partial = canonical) {
+    function buildQuestionPointer(msg, canonical = false, stale = false, requestedAt = undefined, partial = canonical, dispatchOrder) {
         if (disposed || !msg.task_id || !msg.quiz_id || !msg.project_id || !msg.project_chat_id) return null;
         const key = questionKey(msg.task_id, msg.quiz_id);
         const prior = mirrors.get(key);
         const fullReadAt = partial ? undefined : requestedAt;
         const seenAt = Number.isFinite(requestedAt) ? requestedAt
             : requestedAt === undefined && !canonical && !stale && !partial ? Date.now() : -Infinity;
-        const readAt = ANSWERABLE_QUIZ_STATES.includes(msg.state || msg.quiz_state) ? seenAt : -Infinity;
+        const answerable = ANSWERABLE_QUIZ_STATES.includes(msg.state || msg.quiz_state);
+        const readAt = dispatchOrder === undefined && answerable ? seenAt : -Infinity;
         if (prior) {
-            if (canonical && seenAt > lookAt && connected) {
+            // A named census vouches only in the look that preceded its dispatch. It does not lend a wall-clock trust stamp.
+            if (canonical && connected && (dispatchOrder === undefined ? seenAt > lookAt : dispatchOrder > lookOrder)) {
                 prior.needsValidation = false; prior.offered = true; delete prior.card.dataset.authorityStale;
+                if (dispatchOrder !== undefined && answerable) prior.censusLook = lookOrder;
             }
             prior.readAt = Math.max(prior.readAt, readAt);
             updateMirror(prior, msg, false, fullReadAt);
@@ -642,7 +647,7 @@ export function createChatDecision({
     // mounted, and reconfirms cards a socket close made stale. `complete` is a boolean or the
     // read's `(taskId, quizId) => vouched` predicate: an unnamed copy it vouches for is no longer
     // current, which says nothing of its outcome, so it waits for its own read (revalidateMirror).
-    function syncCurrentQuestions(rows, complete = false, requestedAt = Infinity) {
+    function syncCurrentQuestions(rows, complete = false, requestedAt = Infinity, dispatchOrder) {
         if (!isMain || !Array.isArray(rows)) return;
         const vouched = typeof complete === 'function' ? complete : () => complete === true;
         onDomWrite(() => {
@@ -662,7 +667,7 @@ export function createChatDecision({
             for (const row of rows) {
                 const key = questionKey(row.task_id, row.quiz_id);
                 named.add(key);
-                if (mirrors.has(key)) buildQuestionPointer(row, true, false, requestedAt);
+                if (mirrors.has(key)) buildQuestionPointer(row, true, false, requestedAt, true, dispatchOrder);
             }
             for (const view of [...mirrors.values()]) {
                 if (named.has(view.key) || view.observedAt > requestedAt || view.settling) continue;
@@ -739,10 +744,11 @@ export function createChatDecision({
         return waitForCheck(read.result);
     }
     function confirmLook(card) {
-        if (trustedAt.get(card) > lookAt) return null;
         const { taskId, quizId } = card.dataset, key = questionKey(taskId, quizId);
+        const view = mirrors.get(key);
+        if (trustedAt.get(card) > lookAt || (view?.card === card && view.censusLook === lookOrder)) return null;
         return checkForPress(card, key, pressOwner(card, () => quizViews.get(key) === card),
-            () => readQuestion(taskId, quizId, mirrors.get(key)?.row.project_id || projectId, { fresh: true }),
+            () => readQuestion(taskId, quizId, view?.row.project_id || projectId, { fresh: true }),
             question => ANSWERABLE_QUIZ_STATES.includes(question.state) || (acceptReceipt(card, question), false));
     }
     function acceptReceipt(card, body) {
@@ -1522,7 +1528,7 @@ export function createChatDecision({
         // The owner looked away or back (chat.js: a hide, show, blur, focus; `broken`: the room left, its socket closed or
         // opened): each question's next press reads it first (`confirmLook`); nothing is read before, and forms, words and
         // focus stay as they are.
-        look(broken = false) { lookAt = Math.max(Date.now(), lookAt + 1); if (broken) breaks += 1; },
+        look(broken = false) { lookOrder = nextRevisionOrder(); lookAt = Math.max(Date.now(), lookAt + 1); if (broken) breaks += 1; },
         applyRoutingAck, releaseViews,
         // The instance's reconciled work state (work_status.reconcileWorkState): a question whose task is paused, or
         // resumed, says so at once; an answer still in flight keeps its own words until it settles.

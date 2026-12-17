@@ -634,7 +634,7 @@ if (navDrawerClose) {
 let projectPanelOpeningSince = 0;
 let mainChat;
 let evolution = null;  // Dashboard → Evolution, which takes every sequenced snapshot too (its campaign controls)
-const stateSnapshots = createStateSnapshotSequencer((data, requestedAt, generation, carried) => {
+const stateSnapshots = createStateSnapshotSequencer((data, requestedAt, generation, carried, dispatchOrder) => {
     data = data && typeof data === 'object' ? data : {};
     // A complete REST body cannot prove absence while the socket is in a
     // disconnect episode. Keep the previous rooms and render them unknown until
@@ -653,7 +653,7 @@ const stateSnapshots = createStateSnapshotSequencer((data, requestedAt, generati
     renderProjectsNav(data.projects || lastProjectRows, chatIds, projectActivityIndex,
         Array.isArray(data.projects) ? generation : 0);
     if (data.task_bindings) applyTaskBindings(data.task_bindings);  // null: unchanged, never filled here
-    hydrateOpenChatsFromState(data, requestedAt, generation);
+    hydrateOpenChatsFromState(data, requestedAt, dispatchOrder);
     evolution?.hydrateStateSnapshot(data);
     projectHeader?.update(data);
     settingsControls?.stateApplied(data);
@@ -747,8 +747,8 @@ startConversations({ hosts: startHostModules(), openSettings, roomOptions: proje
 reportFoundHolds(getHolds(), (payload) => apiClient.reportUiHolds(payload));
 
 // Every room is offered the snapshot; a room away takes none and reads the state again on its return (chat.js).
-function hydrateOpenChatsFromState(data, snapshotRequestedAt) {
-    for (const room of [mainChat, ...projectInstances.values()]) room?.hydrateStateSnapshot?.(data, snapshotRequestedAt);
+function hydrateOpenChatsFromState(data, snapshotRequestedAt, dispatchOrder) {
+    for (const room of [mainChat, ...projectInstances.values()]) room?.hydrateStateSnapshot?.(data, snapshotRequestedAt, dispatchOrder);
 }
 
 // Project panels use registered chat_ids from /api/state. One navigation state owns page,
@@ -1496,7 +1496,7 @@ ws.on('open', ({ offerStateRead } = {}) => {
     stateSnapshots.retire();
     markProjectActivityUnknown();
     if (offerStateRead) offerStateRead(stateSnapshots.readForOpen, stateSnapshots.readForRecovery); else refreshProjectsNav();
-    projectsNav.refresh();    // recover missed registry changes while searching or browsing
+    queueMicrotask(projectsNav.refresh);  // let all open listeners join before Find/Show more numbers its list read
     pendingBootRead().then(refreshDictionary); // every open, behind the boot dictionary read
     loadVersion();
 });

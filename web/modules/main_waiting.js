@@ -668,7 +668,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         },
         // One state snapshot feeds both halves: the decision owner's canonical questions first, then
         // task controls. `null` is a failed read: nothing current is known, so both become incomplete.
-        snapshot(data, requestedAt = Infinity) {
+        snapshot(data, requestedAt = Infinity, dispatchOrder) {
             // HTTP can answer while the socket is down, but frames sent after that body are lost until
             // the reopen, so it restores nothing: only a census the reopen sequences (app.js retires
             // reads begun before it) brings back questions and controls; the disconnect kept the rest.
@@ -678,7 +678,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
             // An install can carry gaps for good (an old question whose room no import proved), so
             // incompleteness counts only for what the gaps name, never the whole list.
             const vouched = vouchedBy(data);
-            owner().syncCurrentQuestions?.(data ? data.current_questions : [], vouched, requestedAt);
+            owner().syncCurrentQuestions?.(data ? data.current_questions : [], vouched, requestedAt, dispatchOrder);
             const rows = (Array.isArray(data?.current_questions) ? data.current_questions : []).filter(waitsOwner);
             // A partial read keeps what it cannot see: never a count that silently drops to zero.
             censusAt = requestedAt;

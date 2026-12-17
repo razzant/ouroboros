@@ -12,7 +12,7 @@ import { createChatInstance } from '../modules/chat.js';
 import { initEvolution } from '../modules/evolution.js';
 import { roomSocket } from '../modules/room_retire.js';
 import { WS } from '../modules/ws.js';
-import { installDom, restoreDom } from './chat_dom_fixture.js';
+import { installDom, PREVIEW_SCOPE, restoreDom } from './chat_dom_fixture.js';
 import { installDomDouble } from './dom_double.js';
 import { clock, flush, observe } from './state_read_fixture.js';
 
@@ -247,7 +247,7 @@ function appRefreshProjectsNav(stateSnapshots) {
 }
 
 function mountRoom(t, tr, chatId = 1, roomView = null) {
-    const env = installDom(tr.fetch);
+    const env = installDom(tr.fetch, { windowEvents: true });
     const handlers = new Map();
     const socket = roomView || {
         connects: 0,
@@ -259,7 +259,8 @@ function mountRoom(t, tr, chatId = 1, roomView = null) {
     };
     const unavailable = [];
     let chat = null;
-    const stateSnapshots = createStateSnapshotSequencer((data, at) => chat?.hydrateStateSnapshot(data, at), undefined,
+    const stateSnapshots = createStateSnapshotSequencer((data, at, _generation, _carried, dispatchOrder) =>
+        chat?.hydrateStateSnapshot(data, at, dispatchOrder), undefined,
         (at) => { unavailable.push(at); chat?.hydrateStateSnapshot(null, at); });
     const state = { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 };
     chat = createChatInstance({ ws: socket, state, updateUnreadBadge() {}, stateSnapshots, chatId, idPrefix: 'chat',
@@ -291,10 +292,15 @@ function socketFixture(t) {
     class Wire {
         static CONNECTING = 0;
         static OPEN = 1;
+        static CLOSING = 2;
         readyState = 0;
         sent = [];
         send(frame) { this.sent.push(JSON.parse(frame)); }
-        close() { this.readyState = 3; this.onclose(); }
+        close() {
+            if (this.delayClose) { this.readyState = Wire.CLOSING; return; }
+            this.readyState = 3;
+            this.onclose();
+        }
     }
     globalThis.WebSocket = Wire;
     const ws = new WS('ws://fixture');
@@ -340,6 +346,65 @@ test('the real room header, app open listener and WS share one post-retire wire 
     assert.equal(gate.mock.calls.filter((call) => call.arguments[0] === true).length, 2, 'the mounted room forced a read on both opens');
     assert.equal(tr.calls.length, 4);
 });
+
+for (const [name, reattach, between] of [
+    ['room first', false, 'none'], ['app first', true, 'none'],
+    ['an intervening look', true, 'look'], ['a look after recovery', true, 'later-look'],
+    ['a newer live answer', true, 'answer'],
+]) {
+    test(`a named mounted question and the first reconnect census at one millisecond: ${name}`, async (t) => {
+        const { ws, open } = socketFixture(t);
+        const pointer = { type: 'chat', role: 'assistant', system_type: 'project_question_pointer', chat_id: 1,
+            task_id: 'project-task', quiz_id: 'q1', project_id: 'alpha', project_chat_id: 7,
+            project_name: 'Alpha', question: 'Take it?', options: ['Yes', 'No'], quiz_state: 'open' };
+        let detailReads = 0, submits = 0;
+        const tr = transport([{ body: FIRST }, { body: { sha: 'same' } }, { hang: 'fetch' }], (url) => {
+            if (url.startsWith('/api/tasks/project-task')) { detailReads += 1; return new Promise(() => {}); }
+            if (url === '/api/decisions') { submits += 1; return { ok: true, state: 'answered', answered_index: 0 }; }
+            return { ...chatHistory(url), profile_scope: PREVIEW_SCOPE };
+        });
+        const view = roomSocket(ws);
+        const main = mountRoom(t, tr, 1, view);
+        await flush();
+        attachAppState(t, ws, main.stateSnapshots);
+        const frame = (body) => ws.ws.onmessage({ data: JSON.stringify(body) });
+        const connected = () => { open(); frame({ type: 'connection_profile', profile_scope: PREVIEW_SCOPE }); };
+        connected();
+        await flush();
+        const at = Date.now();
+        frame(pointer);
+        const root = document.getElementById('chat-messages');
+        const card = root.querySelector('.project-question-card');
+        const option = () => card.querySelector('.chat-quiz-option');
+        assert.ok(card && option() && !option().disabled, 'the connected copy is already mounted');
+        ws.ws.close();
+        assert.equal(card.dataset.authorityStale, '1');
+        if (reattach) { view.hold(); view.release(); }  // hiding and showing re-registers the room after app.js
+        connected();
+        await flush();
+        assert.equal(tr.calls.length, 3, 'one shared GET on this reopen');
+        frame(pointer);  // a repeated pointer starts the exact detail read but cannot restore the form on its own
+        await flush();
+        assert.equal(detailReads, 1, 'the detail read is in flight');
+        assert.equal(card.dataset.state, 'unknown');
+        if (between === 'look') window.dispatchEvent(new Event('focus'));
+        if (between === 'answer') frame({ type: 'quiz_state', task_id: pointer.task_id, quiz_id: pointer.quiz_id,
+            chat_id: 1, state: 'answered', answered_index: 1 });
+        tr.calls[2].release({ sha: 'same', current_questions: [pointer], current_questions_complete: true });
+        await flush();
+        assert.equal(Date.now(), at, 'arrival and look ordering is not a wall-clock tick');
+        assert.equal(root.querySelector('.project-question-card'), card);
+        const recovered = between === 'none' || between === 'later-look';
+        assert.equal(card.dataset.state, recovered ? 'open' : between === 'look' ? 'unknown' : 'answered');
+        if (recovered) assert.notEqual(card.dataset.authorityStale, '1');
+        if (between === 'answer') assert.ok(card.querySelectorAll('.chat-quiz-option')[1].classList.contains('chosen'));
+        if (between === 'later-look') window.dispatchEvent(new Event('focus'));
+        option().listeners.get('click')?.[0]?.({ preventDefault() {}, stopPropagation() {} });
+        await flush();
+        assert.equal(submits, between === 'none' ? 1 : 0, 'only proof in the current look can submit without a detail that answers');
+        if (between !== 'answer') assert.equal(tr.calls.length, 3, 'no extra state poll was required');
+    });
+}
 
 test('the shared version read retries a 503 while the page is hidden and then publishes the recovered census', async (t) => {
     const { ws, open, advance } = socketFixture(t);
@@ -441,6 +506,36 @@ test('a failed socket retry does not retire the still-pending older page poll', 
     assert.deepEqual(p.applied, ['fresh']);
     assert.equal(ws._lastSha, null);
 });
+
+for (const retry of [false, true]) {
+    test(`watchdog closing before onclose discards the ${retry ? 'timed retry' : 'shared initial read'} census`, async (t) => {
+        const { ws, open, advance } = socketFixture(t);
+        const tr = transport([...(retry ? [{ status: 503 }] : []), { hang: 'fetch' }, { body: FRESH }]);
+        withFetch(t, tr.fetch);
+        const env = installDomDouble(); t.after(env.restore);
+        const p = page();
+        attachAppState(t, ws, p.snapshots);
+        open();
+        const socket = ws.ws;
+        socket.delayClose = true;
+        await advance(50_000);
+        const call = tr.calls.at(-1);
+        assert.equal(tr.calls.length, retry ? 2 : 1);
+        assert.equal(socket.readyState, WebSocket.CLOSING);
+        assert.equal(ws.ws, socket, 'the watchdog closed it but onclose has not run');
+        assert.equal(call.signal.aborted, false);
+        call.release({ sha: 'ended-socket', marker: 'ended' });
+        await flush();
+        assert.deepEqual(p.applied, [], 'no consumer saw that socket’s late body');
+        assert.equal(ws._lastSha, null, 'version never adopted that socket’s answer');
+        const poll = observe(p.read(false));
+        await flush();
+        assert.ok(poll.settled && !poll.error, 'the shared gate was released without a close event');
+        assert.deepEqual(p.applied, ['fresh'], 'an ordinary poll still reads');
+        assert.equal(p.unavailable.length, retry ? 1 : 0, 'discard is not unavailability');
+        socket.onclose();
+    });
+}
 
 for (const inFlight of [false, true]) {
     test(`close ${inFlight ? 'cancels the independent retry' : 'clears the armed retry timer'} without starting a new read`, async (t) => {

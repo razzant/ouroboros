@@ -1,15 +1,16 @@
 import { readState } from './api_client.js';
 import { carryOpenQuestions } from './question_presentation.js';
+import { nextRevisionOrder } from './chat_timeline_order.js';
 
 /**
  * The page's state reads: one request/apply clock for every /api/state consumer
  * (app.js navigation, each chat's header, Evolution) and the reader they share.
  *
  * Responses may finish in either order; once generation N applies, an older
- * generation can no longer mutate any projection. requestedAt stays tied to
- * request start and is the barrier for the CARD scan (`lastLiveObservedAt`)
- * only — activity hydration is a plain projection of the census and has no
- * barrier.
+ * generation can no longer mutate any projection. requestedAt stays the
+ * wall-clock stamp of admission for existing live-observation barriers. A
+ * mounted Main question compares its current look to actual dispatch order,
+ * so listeners sharing an open can run in either order within one millisecond.
  *
  * `gate(force)` is the page-wide single-flight admission for the readers: it
  * resolves to a request when the caller may read now. A periodic tick that
@@ -21,8 +22,8 @@ import { carryOpenQuestions } from './question_presentation.js';
  * first forced caller receives that request, the others resolve to null once
  * the follow-up has applied or failed. `readForOpen()` observes that same flight's wire outcome;
  * its waiters (including joiners) all receive the outcome, or null if the flight is retired.
- * `readForRecovery(signal)` takes a new order on the same clock, but neither joins nor holds
- * the gate: only its successful body can publish, while the socket owns its version decision.
+ * `readForRecovery(signal, socketOpen)` neither joins nor holds the gate; only its successful
+ * body can publish. The offered read and its retries publish only while their socket is still open.
  * Only `fail` fans out `onUnavailable`; socket changes and confirmed mutations `retire()` older bodies.
  * A reader outside the apply callback that follows `latest()` (Settings' card) `watch`es it: it is told after every
  * change, an applied body, a failed read or a retire, each watcher on its own.
@@ -87,7 +88,7 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
     const open = () => {
         const controller = new AbortController();
         const request = { ...begin(), signal: controller.signal };
-        inflight = { request, controller, done: deferred(), dispatched: false };
+        inflight = { request, controller, done: deferred(), dispatched: false, discard: () => settle(request) };
         reads.set(request, inflight);
         return inflight;
     };
@@ -123,16 +124,18 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
             if (owns && flight.request) return Promise.resolve(flight.request);
             return Promise.resolve(flight).then(({ request, done }) => owns ? request : done.promise.then(() => null));
         },
-        async readForOpen() {
+        async readForOpen(socketOpen) {
             const { flight, owns } = admit(true);
-            const { request, done } = await flight;
+            const reading = await flight;
+            if (socketOpen) reading.socketOpen = socketOpen;
+            const { request, done } = reading;
             if (owns) void readStateSnapshot(snapshots, request);
             return done.promise;
         },
-        readForRecovery(signal) {
-            return readStateSnapshot(snapshots, { ...begin(), signal }, { publishFailure: false });
+        readForRecovery(signal, socketOpen) {
+            return readStateSnapshot(snapshots, { ...begin(), signal }, { publishFailure: false, socketOpen });
         },
-        apply(request, data, wire) {
+        apply(request, data, wire, dispatchOrder) {
             let changed = false;
             try {
                 const generation = Number(request?.generation) || 0;
@@ -146,7 +149,7 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
                     asked = { rooms: data.rooms, projects: fed ? data.projects : asked?.projects,
                         project_messages_revision: fed ? data.project_messages_revision : asked?.project_messages_revision };
                 }
-                onApply(data, request.requestedAt, generation, Array.isArray(own?.projects) ? own.projects : []);
+                onApply(data, request.requestedAt, generation, Array.isArray(own?.projects) ? own.projects : [], dispatchOrder);
                 return true;
             } finally {
                 settle(request, wire);
@@ -201,19 +204,25 @@ export function heldProjectChatIds(data, page) {
  * Keep the wire facts before any projection, even when its consumer throws;
  * `publishFailure: false` lets socket recovery offer only a successful census.
  */
-export async function readStateSnapshot(snapshots, request, { publishFailure = true } = {}) {
+export async function readStateSnapshot(snapshots, request, { publishFailure = true, socketOpen } = {}) {
     const reading = reads.get(request);
     if (reading) reading.dispatched = true;
+    const dispatchOrder = nextRevisionOrder();
     let result;
     try {
         result = await readState(request.path || '/api/state', { signal: request.signal });
     } catch { result = { response: null }; }
-    if (request.signal?.aborted) return null;
+    // CLOSING can precede onclose and its abort. Check at publication and let the page's waiters go
+    // even if the socket has not emitted an end yet. An ordinary page read has no socket predicate.
+    if (request.signal?.aborted || (reading?.socketOpen ?? socketOpen)?.() === false) {
+        reading?.discard();
+        return null;
+    }
     const { response, state } = result;
     const wire = { response, state: state && { sha: state.sha,
         served_ui: state.served_ui && { ...state.served_ui } } };
     try {
-        if (response?.ok && state !== undefined) snapshots.apply(request, state, wire);
+        if (response?.ok && state !== undefined) snapshots.apply(request, state, wire, dispatchOrder);
         else if (publishFailure) snapshots.fail?.(request, wire);
     } catch { /* a painter's exception is not a second transport outcome */ }
     return wire;

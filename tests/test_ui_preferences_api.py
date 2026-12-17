@@ -3,6 +3,7 @@ from tests._dialogue import advance_room_revision
 
 import asyncio
 import json
+import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -555,7 +556,10 @@ def test_unreadable_preferences_get_logs_one_warning_until_a_read_recovers(tmp_p
             assert response.status_code == 200 and response.json()["unreadable"] is True
             assert "etag" not in response.headers
         assert path.read_bytes() == broken
-        warnings = [row for row in caplog.records if row.msg == "Could not load UI preferences %s"]
+        warnings = [
+            row for row in caplog.records
+            if row.name == "ouroboros.gateway.ui_preferences" and row.levelno == logging.WARNING
+        ]
         assert len(warnings) == expected_warnings
         assert all(row.exc_info for row in warnings)
 
