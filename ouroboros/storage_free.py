@@ -836,14 +836,14 @@ class FreeSpace:
                 elif over:
                     over = live(task_id) is False
                     verdict = plain_copy_verdict(row, root, **inventory) if over else {}
-                    reason = "capture_unproven" if verdict.get("reason") == "capture_unproven" else ""
+                    reason = "" if verdict.get("remove", True) else verdict["reason"]
                     item.cause_path = verdict.get("unlistable_directory")
                 reason = "owner_keep" if reason and owner_keep.is_kept(root, task_id) else reason  # the keep is what holds it now
                 if reason == "owner_keep":
                     item.cause_path = None
                 _sorted_into(root, group, "in_use" if not over or reason else "offer", item, reason)
-                if reason == "capture_unproven" and item.cause_path:  # the folder Git could not list is what holds it
-                    item.cause = "unlistable_directory"
+                if reason == "capture_unproven" and verdict.get("cause"):  # e.g. the folder Git could not list
+                    item.cause = verdict["cause"]
                 if reason == "capture_unproven":  # the verdict's Git read, no second listing or size walk (the marker check still walks)
                     offer = discard_offer(row, root, live, _resolve_root(), work=verdict.get("work"), walk=False, **inventory)
                     item.manual = None if offer["refusal"] else held_offer(offer)  # for the plan's life: the largest paths only

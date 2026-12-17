@@ -1,4 +1,5 @@
-"""Exact Git worktree and pin removal; checkout failure evidence with retries on a changed root or process.
+"""Exact Git worktree and pin removal; the proofs a retirement and its retry answer to; checkout failure evidence
+with retries on a changed root or process.
 
 The registry keeps the first failure stamp and root identity. Only this process's
 observed failures suppress another attempt: a deep lock release need not change
@@ -12,6 +13,7 @@ import hashlib
 import os
 import posixpath
 import re
+import sqlite3
 import stat
 import subprocess
 from pathlib import Path
@@ -297,11 +299,16 @@ def worktree_registration_identity(common: Path, worktree: Path, *, linked_only:
     return directory_identity(admin)
 
 
-def checkout_identity(path: Path, common: Path) -> list:
-    """Match a linked checkout in both directions; deletion may change the root's directory times."""
+def checkout_identity(path: Path, common: Path, admin: str = "") -> list:
+    """Match a linked checkout in both directions; deletion may change the root's directory times. ``admin``: the
+    entry recorded for a checkout whose own link an interrupted removal already deleted; its backlink answers."""
     root = path.lstat()
     if not stat.S_ISDIR(root.st_mode) or not root.st_ino or _junction(root):
         raise ValueError("not a measurable checkout directory")
+    if admin:
+        if not worktree_registration_identity(common, path, recorded_admin=Path(admin)):
+            raise ValueError("checkout registration does not match")
+        return [root.st_dev, root.st_ino, 0, 0, admin]
     admin = worktree_gitdir(path).resolve(strict=True)
     if admin.parent != common.resolve(strict=True) / "worktrees" or not (
             admin / _worktree_field(admin / "gitdir")).samefile(path / ".git"):
@@ -316,16 +323,16 @@ def _junction(info: os.stat_result) -> bool:
     return not stat.S_ISLNK(info.st_mode) and bool(getattr(info, "st_file_attributes", 0) & 0x400)
 
 
-def index_entries(path: Path) -> bytes:
+def index_entries(path: Path, *, env: Optional[Dict[str, str]] = None, run=None) -> bytes:
     from ouroboros.subagent_worktrees import _git_env, _host_env
 
-    return _git_env(path, "ls-files", "-s", "-z", env=_host_env(GIT_OPTIONAL_LOCKS="0")).stdout
+    return _git_env(path, "ls-files", "-s", "-z", env={**(env or _host_env()), "GIT_OPTIONAL_LOCKS": "0"}, run=run).stdout
 
 
-def direct_ref_target(repo: Path, ref: str) -> str:
+def direct_ref_target(repo: Path, ref: str, **options) -> str:
     from ouroboros.subagent_worktrees import _git
 
-    found = _git(repo, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(symref)", ref)
+    found = _git(repo, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(symref)", ref, **options)
     if found.stderr:
         raise ValueError("Git could not read the retirement ref")
     for line in found.stdout.splitlines():
@@ -337,19 +344,21 @@ def direct_ref_target(repo: Path, ref: str) -> str:
     return ""
 
 
-def candidate_subject(row: Dict[str, Any], path: Path) -> Dict[str, Any]:
-    """The checkout and Git state that must survive a removal retry, apart from deleted files."""
-    from ouroboros.subagent_worktrees import _git
+def candidate_subject(row: Dict[str, Any], path: Path, *, admin: str = "", run=None) -> Dict[str, Any]:
+    """The checkout and Git state that must survive a removal retry, apart from deleted files. ``admin``: as in
+    ``checkout_identity``; Git is then told that directory, never left to discover an enclosing repository."""
+    from ouroboros.subagent_worktrees import _git, _host_env
 
-    common = row.get("git_dir") or path / _git(path, "rev-parse", "--git-common-dir").stdout.strip()
-    checkout = checkout_identity(path, Path(common))
-    head = _git(path, "symbolic-ref", "-q", "HEAD", check=False)
+    options = {"env": _host_env(**({"GIT_DIR": admin, "GIT_WORK_TREE": str(path)} if admin else {})), "run": run}
+    common = row.get("git_dir") or path / _git(path, "rev-parse", "--git-common-dir", **options).stdout.strip()
+    checkout = checkout_identity(path, Path(common), admin)
+    head = _git(path, "symbolic-ref", "-q", "HEAD", check=False, **options)
     if head.returncode not in (0, 1):
         raise ValueError("Git HEAD identity is unreadable")
     return {"checkout": checkout, "head_ref": head.stdout.strip(),
-            "tip": _git(path, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip(),
-            "branch": direct_ref_target(path, f"refs/heads/{row['branch']}") if row.get("branch") else "",
-            "index_sha256": hashlib.sha256(index_entries(path)).hexdigest()}
+            "tip": _git(path, "rev-parse", "--verify", "HEAD^{commit}", **options).stdout.strip(),
+            "branch": direct_ref_target(path, f"refs/heads/{row['branch']}", **options) if row.get("branch") else "",
+            "index_sha256": hashlib.sha256(index_entries(path, **options)).hexdigest()}
 
 
 def candidate_retry_holds(row: Dict[str, Any], path: Path, expected_pin: str) -> bool:
@@ -385,6 +394,55 @@ def candidate_retry_refusal(row: Dict[str, Any], path: Path, pin_prefix: str) ->
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         checkpoint()
         return "capture_incomplete"
+
+
+def plain_retry_refusal(row: Dict[str, Any], path: Path, data_root: Path, *, run=None, index_control=None) -> str:
+    """Why an interrupted removal of a plain copy may not go on, or ``""``; read-only, never a recapture.
+
+    The first save must read back whole, and each survivor must be what that save or the copy's own commit holds, by
+    the inventory that made the save. What the removal already took is expected, the copy's Git link included: the
+    admin entry the record names then answers for it. Deleting ``.gitignore`` turns released entries into untracked
+    ones, so a path is judged by what the save says of it, never by the list it now stands in.
+    """
+    from ouroboros import workspace_residual as residual
+    from ouroboros.work_domain_commands import checkpoint
+
+    checkpoint = index_control.checkpoint if index_control else checkpoint
+    proof = row.get("retirement")
+    if not isinstance(proof, dict) or not proof.get("subject"):
+        return "capture_incomplete"
+    try:
+        files, released = residual.saved_capture(data_root, row, proof)
+        admin = "" if os.path.lexists(path / ".git") else proof["subject"]["checkout"][4]
+
+        def lasting(subject):  # a restart may renumber devices; a link the removal took has no inode left
+            _, root, _, link, registered = subject["checkout"]
+            return {**subject, "checkout": [root, link if not admin else 0, registered]}
+
+        if lasting(candidate_subject(row, path, admin=admin, run=run)) != lasting(proof["subject"]):
+            return "changed"
+        work = residual.safe_checkout_work(path, {"git_dir": admin} if admin else None, run=run, index_control=index_control)
+        for rel in sorted({*work["tracked"], *work["untracked"], *work["ignored"]}):
+            checkpoint()
+            if os.path.lexists(path / rel) and not (
+                    _saved_survivor(path / rel, files[rel]) if rel in files else
+                    rel in released and residual._ignored_size(path / rel) == released[rel]):
+                return "changed"
+        return ""
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError):
+        checkpoint()
+        return "capture_incomplete"
+
+
+def _saved_survivor(path: Path, saved: Dict[str, Any]) -> bool:
+    """One survivor beside its row of the saved manifest. The removal itself may add owner read and write bits."""
+    from ouroboros.workspace_file_outputs import _side
+
+    side = _side(path)
+    if side["kind"] == "symlink":
+        return saved == {"type": "symlink", "target": side["link_target"]}
+    return saved["type"] == "file" and (side["sha256"], side["size"]) == (saved["sha256"], saved["size"]) and not (
+        (side["mode"] ^ saved["mode"]) & ~(stat.S_IRUSR | stat.S_IWUSR))
 
 
 def _saved_blob(entry: os.DirEntry, info: os.stat_result, mode: bytes, oid: bytes) -> bool:

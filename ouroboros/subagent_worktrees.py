@@ -1258,8 +1258,6 @@ def provision_payload_snapshot(
         baseline_sha = _git(wt_path, "rev-parse", "HEAD", env=env).stdout.strip()
         baseline_tree = _git(wt_path, "rev-parse", "HEAD^{tree}", env=env).stdout.strip()
         manifest_raw = _git(wt_path, "ls-tree", "-r", "-z", baseline_tree, env=env).stdout
-        import hashlib
-
         manifest_digest = hashlib.sha256(
             manifest_raw.encode("utf-8", errors="surrogateescape")).hexdigest()
         if payload_content_hash(target) != source_hash:
@@ -1442,7 +1440,7 @@ def remove_worktree(
 def _retire_worktree(match: Dict[str, Any], root: Path, data_dir: Any, branch: str,
                      lock_wait_sec: Optional[float] = None, holds: Optional[Callable[[Dict[str, Any], str], Optional[str]]] = None,
                      reasons: Optional[Dict[str, str]] = None, verdict: Optional[Dict[str, Any]] = None) -> bool:
-    """Recheck the row and branch under the record and Keep gates."""
+    """Recheck the row and branch under the record and Keep gates; record the verdict's ``retirement`` before any unlink."""
     from ouroboros.work_domain_commands import checkpoint
     if worktree_removal.unchanged(match):
         return False
@@ -1464,17 +1462,18 @@ def _retire_worktree(match: Dict[str, Any], root: Path, data_dir: Any, branch: s
                 return False
             remove = _deletable(wt_path, root) and work_domain.exists(wt_path)
             checkpoint()  # holds and the path proof may finish after Stop
-            marking = remove and match.get("kind") == _KIND_BODY_CANDIDATE and not match.get("retiring")
+            proof = (verdict or {}).get("retirement")  # none: an explicit teardown or discard, which saved nothing
+            marking = remove and not match.get("retiring") and (proof or match.get("kind") == _KIND_BODY_CANDIDATE)
             if marking:
-                _put_record({**match, "retiring": True, "retirement": (verdict or {}).get("retirement")}, data_dir, fsync=True)
+                _put_record({**match, "retiring": True, "retirement": proof}, data_dir, fsync=True)
             try:
                 checkpoint()
             except BaseException:
                 if marking:  # only this checkpoint precedes all deletion; a partial tree is not resumable
                     _put_record(match, data_dir, fsync=True)
                 raise
+            reasons[str(wt_path)] = "other"
             if remove:
-                reasons[str(wt_path)] = "other"
                 work_domain.remove_tree(wt_path, local=_force_rmtree)
                 checkpoint()  # Stop inside the attempt, before touching the sibling or returning a refusal.
             from ouroboros import body_candidate
@@ -1515,13 +1514,14 @@ def prune_orphans(
     root = _resolve_root(worktree_root)
     chosen = None if only is None else {str(task_id) for task_id in only}
     entries = _records(data_dir, op="prune_orphans")
-    selected = [entry for entry in entries if entry.get("kind") != _KIND_DELEGATED_EXEC
-                and (chosen is None or str(entry.get("task_id") or "") in chosen)
-                and (only_rows is None or only_rows.get(str(entry.get("path") or "")) == entry)
-                and not worktree_removal.unchanged(entry)]
+    scope = [entry for entry in entries if entry.get("kind") != _KIND_DELEGATED_EXEC
+             and (chosen is None or str(entry.get("task_id") or "") in chosen)
+             and (only_rows is None or only_rows.get(str(entry.get("path") or "")) == entry)]
+    selected = [entry for entry in scope if not worktree_removal.unchanged(entry)]
+    reasons.update((str(entry["path"]), "other") for entry in scope  # a failed removal not tried again here is still held
+                   if only_rows is None and worktree_removal.unchanged(entry))
     for entry in entries:
-        previewed = (only_rows or {}).get(str(entry.get("path") or ""))
-        if previewed is not None and previewed != entry:
+        if (only_rows or {}).get(str(entry.get("path") or ""), entry) != entry:  # previewed, and another record now
             reasons[str(entry["path"])] = "changed"
     if not selected:
         return {"removed": 0, "kept": len(entries)}
@@ -1546,10 +1546,10 @@ def prune_orphans(
         reasons[str(match.get("path") or "")] = verdict.get("refusal", "changed")
         return None
 
+    plain_branch = partial(plain_copy_branch, root=root, data_dir=data_dir, live=lambda _: False, reasons=reasons)
     removed = 0
     for preview in selected:
         path = str(preview.get("path") or "")
-        branch = str(preview.get("branch") or "")
         try:
             with _record_lock(path, data_dir, op="prune", task_id=str(preview.get("task_id") or "")):
                 entry = _record_at(path, data_dir, op="prune_orphans")
@@ -1578,9 +1578,9 @@ def prune_orphans(
             if answer is not False:
                 reasons[path] = "liveness_unknown" if answer is None else str(getattr(answer, "cause", "task_live"))
                 continue
-        removed += bool(_retire_worktree(entry, root, data_dir, branch, reasons=reasons, verdict=verdicts.get(path),
-                                       holds=partial(body_branch, verdicts[path]) if path in verdicts else partial(
-                                           plain_copy_branch, root=root, data_dir=data_dir, live=lambda _: False)))
+        holds = partial(body_branch if path in verdicts else plain_branch, verdicts.setdefault(path, {}))
+        removed += bool(_retire_worktree(entry, root, data_dir, str(entry.get("branch") or ""), holds=holds,
+                                         reasons=reasons, verdict=verdicts[path]))
     return {"removed": removed, "kept": len(_records(data_dir, op="prune_orphans"))}
 
 

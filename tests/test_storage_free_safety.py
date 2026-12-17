@@ -3,10 +3,12 @@ record cannot be read, and any byte during a preview."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -17,7 +19,7 @@ from ouroboros.workspace_patch_capture import write_workspace_patch_artifacts
 from tests._store_journal_shared import tree_state
 from tests._store_shared import seed_result
 from tests.test_body_candidate_retention import candidate  # noqa: F401 -- the body fixture
-from tests.test_storage_free import _fake_sizer, _group, _init_repo, _owner, _preview, _run
+from tests.test_storage_free import _fake_sizer, _group, _init_repo, _join, _owner, _preview, _run
 from tests.test_store import document
 
 
@@ -560,6 +562,187 @@ def test_the_preview_keeps_a_copy_holding_a_nested_repository_out_of_the_free_gr
     assert [item["name"] for item in group["items"]] != [] and group["count"] == 1 and group["in_use"] == 1
     assert _run(owner, copies[0], copies[0].parent, groups=("working_copies",))["run"]["removed"] == 1
     assert Path(handle.path).is_dir() and not Path(clean.path).exists()
+
+
+# ---- an interrupted removal never saves the remnant over the first save ----------------------
+
+_SWEEP = """
+import json, os, pathlib, sys
+from ouroboros import subagent_worktrees as sw
+data, root, gone = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), json.loads(sys.argv[3])
+remove = sw._force_rmtree
+def dies(path):  # the process ends inside the removal: after these names, or after the whole tree
+    for name in gone or ():
+        (path / name).unlink()
+    if gone is None:
+        remove(path)
+    os._exit(9)
+if len(sys.argv) > 4:
+    sw._force_rmtree = dies
+reasons = {}
+report = sw.prune_orphans(worktree_root=root, data_dir=data, retention_days=0, live=lambda _: False, reasons=reasons)
+print(json.dumps([report["removed"], reasons]))
+"""
+
+
+def _sweep(env, gone=(), *, dies=False):
+    """One custody pass in its own process; ``dies`` ends it inside the removal once ``gone`` (None: everything) went."""
+    child = subprocess.run([sys.executable, "-c", _SWEEP, str(env[0]), str(env[2]), json.dumps(gone), *(["dies"] if dies else [])],
+                           capture_output=True, text=True, timeout=120)
+    assert child.returncode == (9 if dies else 0), child.stderr
+    return None if dies else json.loads(child.stdout)
+
+
+def _saved(env, task_id="finished"):
+    from ouroboros import task_source_store as tss
+
+    return {row["path"]: tss.get_source_bytes(env[0], task_id, row["path"])
+            for row in tss.list_sources(env[0], task_id, category="workspace_residual")}
+
+
+def _working_copy(env):
+    """A finished copy with a tracked edit, an untracked file, a link, an ignored file and an untouched tracked file."""
+    (env[1] / "still.txt").write_bytes(b"untouched\n")
+    _git(env[1], "add", "still.txt")
+    _git(env[1], "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "second file")
+    path = Path(_copy(env).path)
+    (path / ".gitignore").write_bytes(b"*.tmp\n")
+    (path / "a.txt").write_bytes(b"the helper's edit\n")
+    (path / "new.txt").write_bytes(b"the helper's file\n")
+    (path / "cache.tmp").write_bytes(b"ignored")
+    (path / "link").symlink_to("elsewhere")
+    return path
+
+
+@pytest.mark.parametrize("gone", [(), ("a.txt", "new.txt", "link"), ("a.txt", ".gitignore", ".git"), None],
+                         ids=["marked", "work_unlinked", "git_link_unlinked", "all_unlinked"])
+def test_a_removal_cut_off_by_a_process_end_finishes_later_with_the_first_save_byte_identical(copies, gone):
+    path = _working_copy(copies)
+    _sweep(copies, gone, dies=True)
+    first, row = _saved(copies), sw._record_at(path, copies[0])
+    assert row["retiring"] and set(row["retirement"]["saved"]) == {name for name in first if "/blobs/" not in name}
+    unmarked = hashlib.sha256(f"{path}:{row['branch']}".encode()).hexdigest()[:12]
+    assert not any(unmarked in name for name in first), "a body that ignores the mark saves a remnant elsewhere"
+    assert {b"the helper's edit\n", b"the helper's file\n"} <= set(first.values()) and path.exists() is (gone is not None)
+    manifest = next(json.loads(raw) for name, raw in first.items() if name.endswith("/manifest.json"))
+    assert manifest["files"]["link"] == {"type": "symlink", "target": "elsewhere"}
+    for device in (0, 2):  # the machine restarted meanwhile and numbers its volumes anew
+        row["retirement"]["subject"]["checkout"][device] += 1
+    sw._put_record(row, copies[0])
+    assert _sweep(copies) == [1, {}]
+    assert _saved(copies) == first, "the retry saved nothing over the first save"
+    assert not path.exists() and sw._record_at(path, copies[0]) is None
+
+
+@pytest.mark.parametrize("change", ["tracked_edit", "saved_file_edit", "new_file", "new_ignored_file", "mode", "staged", "save_lost"])
+def test_an_interrupted_removal_holds_by_name_what_its_first_save_does_not_cover(copies, change):
+    """Each way a remnant can differ from the first save: the retry names the hold, deletes nothing and saves nothing;
+    Storage shows the same cause and offers the owner's own discard."""
+    from ouroboros import task_source_store as tss
+
+    if change == "mode" and os.name == "nt":
+        pytest.skip("Win32 holds no execute bit")
+    path = _working_copy(copies)
+    _sweep(copies, ("a.txt",), dies=True)
+    first = _saved(copies)
+    if change == "tracked_edit":
+        (path / "still.txt").write_bytes(b"written after the save\n")
+    elif change == "saved_file_edit":
+        (path / "new.txt").write_bytes(b"the helper's FILE\n")
+    elif change in ("new_file", "new_ignored_file"):
+        (path / ("late.txt" if change == "new_file" else "late.tmp")).write_bytes(b"late")
+    elif change == "mode":
+        (path / "new.txt").chmod(0o755)
+    elif change == "staged":
+        _git(path, "add", "new.txt")
+    else:
+        lost = next(name for name, raw in first.items() if raw == b"the helper's edit\n")
+        assert tss.retire_source(copies[0], "finished", lost, reason="test")
+        del first[lost]
+    cause = "capture_incomplete" if change == "save_lost" else "changed"
+    before = {entry.name: entry.lstat().st_mtime_ns for entry in path.iterdir()}
+    assert _sweep(copies) == [0, {str(path): cause}]
+    assert _saved(copies) == first and {entry.name: entry.lstat().st_mtime_ns for entry in path.iterdir()} == before
+    owner = _owner({"finished": False})
+    view = _preview(owner, copies[0], copies[0].parent)
+    [row] = owner.items(copies[0], view["plan"], "excluded", 0, 10, None)["items"]
+    assert (row["reason"], row["cause"], row["availability"]) == ("capture_unproven", cause, "manual_discard")
+    assert owner.start(copies[0], copies[1], view["plan"], None, None, manual=[row["id"]], accept_loss=True,
+                       version=view["version"])["started"]
+    _join(owner)
+    assert not path.exists() and _saved(copies) == first
+
+
+def test_a_save_never_replaces_a_different_one_and_the_same_one_is_met_again(copies):
+    """A pass that saved but did not get to mark the copy leaves its save: the same tree meets it, another is refused."""
+    from ouroboros import workspace_residual as proof
+
+    path = _working_copy(copies)
+    row = sw._record_at(path, copies[0])
+    assert proof.plain_copy_verdict(row, copies[0], prepare=True)["remove"] is True
+    first = _saved(copies)
+    (path / "a.txt").write_bytes(b"another edit\n")
+    reasons: dict = {}
+    assert sw.prune_orphans(data_dir=copies[0], worktree_root=copies[2], retention_days=0, live=lambda _task: False,
+                            reasons=reasons)["removed"] == 0
+    assert reasons == {str(path): "capture_unproven"} and _saved(copies) == first
+    (path / "a.txt").write_bytes(b"the helper's edit\n")
+    assert _prune(copies)["removed"] == 1 and _saved(copies) == first
+
+
+def test_the_owners_free_and_the_background_pass_meet_on_one_copy(copies, monkeypatch):
+    """Free takes the copy while the pass waits for its record: one removal, one save. A Free stopped midway leaves a
+    remnant its own next preview offers and the pass of another process finishes, from the first save."""
+    import threading
+    from ouroboros.storage_free import _Stopped
+
+    path, remove, passed = _working_copy(copies), sw._force_rmtree, []
+    waiting = threading.Event()
+    real_lock = sw._record_lock
+
+    def lock(*args, **kwargs):
+        if threading.current_thread().name == "background":
+            waiting.set()
+        return real_lock(*args, **kwargs)
+
+    def background():
+        reasons: dict = {}
+        passed.append((sw.prune_orphans(data_dir=copies[0], worktree_root=copies[2], retention_days=0,
+                                        live=lambda _task: False, reasons=reasons)["removed"], reasons))
+
+    thread = threading.Thread(target=background, name="background")
+
+    def removal(target):
+        thread.start()
+        assert waiting.wait(30)
+        remove(target)
+
+    with monkeypatch.context() as racing:
+        racing.setattr(sw, "_record_lock", lock)
+        racing.setattr(sw, "_force_rmtree", removal)
+        owner = _owner({"finished": False})
+        _preview(owner, copies[0], copies[0].parent)
+        assert _run(owner, copies[0], copies[0].parent, groups=("working_copies",))["run"]["removed"] == 1
+        thread.join(60)
+    assert passed == [(0, {str(path): "changed"})] and not path.exists()
+    assert b"the helper's edit\n" in _saved(copies).values()
+
+    second = Path(_copy(copies, "stopped").path)
+    (second / "a.txt").write_bytes(b"its edit\n")
+
+    def stopped(target):
+        (target / "a.txt").unlink()
+        raise _Stopped()
+
+    with monkeypatch.context() as stopping:
+        stopping.setattr(sw, "_force_rmtree", stopped)
+        owner = _owner({"stopped": False})
+        _preview(owner, copies[0], copies[0].parent)
+        _run(owner, copies[0], copies[0].parent, groups=("working_copies",))
+    first = _saved(copies, "stopped")
+    assert sw._record_at(second, copies[0])["retiring"] and b"its edit\n" in first.values()
+    assert _group(_preview(_owner({"stopped": False}), copies[0], copies[0].parent), "working_copies")["count"] == 1
+    assert _sweep(copies) == [1, {}] and _saved(copies, "stopped") == first and not second.exists()
 
 
 # ---- unreadable records and a pure preview ---------------------------------------------------
