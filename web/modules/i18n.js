@@ -79,7 +79,7 @@ export const USER_CONTENT = [
 const state = {
     language: '', english: true, revision: 0, entries: Object.create(null), scopes: [],
     plural: null, pluralMap: null, profile: null, stats: null, languages: [], payload: null,
-    values: new Set(),
+    values: new Set(), scopedSources: new Set(),
 };
 // The SPA's boot read of the memory, so a control that mounts before it answers waits for it
 // instead of reading the gateway a second time.
@@ -256,20 +256,21 @@ function textForKeys(current, earlier, n) {
 
 // An earlier rendering of the same chrome competes within each scope, never across
 // scopes. Within that pair, provenance wins; equal sources keep the current key.
-function lookupRenderedString(text, element, entries = state.entries, earlier = '') {
+function lookupRenderedString(text, element, entries = state.entries, earlier = '', catalog = null) {
     if (typeof text !== 'string') return { text, found: false };
     const parts = /^(\s*)([\s\S]*?)(\s*)$/.exec(text);
     const core = keyText(parts[2]);
     if (!core) return { text, found: false };
-    if (element && state.scopes.length) {
+    if (element && (entries !== state.entries || state.scopedSources.has(core) || state.scopedSources.has(earlier))) {
         for (const scope of state.scopes) {
-            if (!matchesScope(element, scope)) continue;
             const suffix = SCOPE_SEPARATOR + scope;
             const scoped = textForKeys(entries[core + suffix], earlier && entries[earlier + suffix]);
-            if (typeof scoped === 'string') return { text: parts[1] + unsigned(scoped, core) + parts[3], found: true };
+            if (typeof scoped === 'string' && matchesScope(element, scope)) {
+                return { text: parts[1] + unsigned(scoped, core) + parts[3], found: true };
+            }
         }
     }
-    const exact = textForKeys(entries[core], earlier && entries[earlier]);
+    const exact = catalog ? textForKeys(catalog, entries[core]) : textForKeys(entries[core], earlier && entries[earlier]);
     if (typeof exact === 'string') return { text: parts[1] + unsigned(exact, core) + parts[3], found: true };
     const numbered = NUMBER_RE.exec(core);
     if (numbered && !/\d/.test(numbered[1] + numbered[3])) {
@@ -339,6 +340,9 @@ export function pendingMisses() { return Array.from(misses.keys()); }
 // tr / fmt — the seams host sentences and composed strings use
 // ---------------------------------------------------------------------------
 
+const staleCatalog = (entry, english) => entry?.provenance === 'generated' && typeof entry.source === 'string'
+    && keyText(entry.source) !== keyText(english);
+
 /** A catalog sentence by stable code. `missing` may distinguish a miss from a pin equal to `english`. */
 export function tr(code, english = '', missing = english) {
     if (state.english) return english;
@@ -348,7 +352,7 @@ export function tr(code, english = '', missing = english) {
         // A generated entry remembers the English it translated; a reworded source is a stale
         // miss and the English shows until the generator catches up. An owner's or an import's
         // pin keeps rendering whatever the English says: a pin survives an upstream reword.
-        if (entry.provenance === 'generated' && typeof entry.source === 'string' && keyText(entry.source) !== keyText(english)) {
+        if (staleCatalog(entry, english)) {
             noteMiss(CODE_PREFIX + code, { source: english, stale: true });
             return missing;
         }
@@ -356,6 +360,18 @@ export function tr(code, english = '', missing = english) {
     }
     noteMiss(CODE_PREFIX + code, { source: english });
     return missing;
+}
+
+/** Keep a chrome producer's English and the catalog code that supplied its word (even an identity pin). */
+export function catalogChrome(render) {
+    let source, catalog;
+    const text = render((code, english) => {
+        source = english;
+        const value = tr(code, english, null);
+        if (!state.english && value !== null) catalog = code;
+        return value ?? english;
+    });
+    return { source, text, catalog };
 }
 
 /**
@@ -506,6 +522,73 @@ function rebuildInline(element, translated, slots, doc) {
     element.replaceChildren(...nodes);
 }
 
+function textSource(node) {
+    return node.__ouroOut !== undefined && node.nodeValue === node.__ouroOut ? node.__ouroSrc : node.nodeValue;
+}
+
+/** Original chrome attribute when its overlay translation is still in place. */
+export function chromeAttributeSource(el, attr, current = attr === 'title' ? el.title : el.getAttribute(attr)) {
+    const stash = el.__ouroAttrs?.[attr];
+    return stash && current === stash.out ? stash.src ?? stash.fallback : current;
+}
+
+/** The source of a plain-text chrome label, not the overlay's rendered words. */
+export function chromeTextSource(el) {
+    if (el.__ouroCodeText) return el.__ouroCodeText.english;
+    const node = el.firstChild;
+    return node?.nodeType === TEXT_NODE && node === el.lastChild ? textSource(node) : el.textContent;
+}
+
+function chromeOverride(source, el, code) {
+    if (state.english || !source) return undefined;
+    const entry = code && state.entries[CODE_PREFIX + code];
+    const result = lookupRenderedString(source, el, state.entries, '', staleCatalog(entry, source) ? null : entry);
+    return result.found ? result.text : undefined;
+}
+
+/** Patch a plain label in place; a catalog-backed label resolves its own scope without overlaying translated text. */
+export function patchChromeText(el, source, code, english = source) {
+    const coded = Boolean(code);
+    const wasCoded = el.hasAttribute('data-i18n-skip');
+    if (wasCoded !== coded) el.toggleAttribute('data-i18n-skip', coded);
+    if (coded) {
+        const prior = el.__ouroCodeText;
+        if (prior?.english !== english || prior?.code !== code) el.__ouroCodeText = { english, code };
+        if (el.firstChild?.__ouroSrc !== undefined) {
+            delete el.firstChild.__ouroSrc;
+            delete el.firstChild.__ouroOut;
+        }
+        const out = chromeOverride(english, el, code) ?? english;
+        if (el.textContent !== out) el.textContent = out;
+        return;
+    }
+    if (wasCoded) delete el.__ouroCodeText;
+    if (chromeTextSource(el) !== source) el.textContent = source;
+    if (wasCoded) translateNow(el);
+}
+
+/** Patch chrome at its English source. A supplied fallback has already been rendered by its producer:
+ * a whole literal may override a composition; a single catalog word wins on equal provenance and loses
+ * to a matching scope or stronger literal. A null source is opaque, never reported as a miss. */
+export function patchChromeAttribute(el, attr, source, fallback, code) {
+    const current = attr === 'title' ? el.title : el.getAttribute(attr);
+    const prior = el.__ouroAttrs?.[attr];
+    let out = source;
+    if (fallback !== undefined) {
+        out = chromeOverride(source, el, code) ?? (code ? source : fallback);
+        if (!prior || prior.src !== source || prior.out !== out || prior.fallback !== fallback || prior.code !== code) {
+            (el.__ouroAttrs ||= {})[attr] = { src: source, out, fallback, code };
+        }
+        if (current === out) return;
+    } else {
+        if (prior?.fallback === undefined && chromeAttributeSource(el, attr, current) === source) return;
+        // A new source can spell the old translation; it still needs an overlay pass.
+        if (prior) delete el.__ouroAttrs[attr];
+    }
+    if (attr === 'title') el.title = out;
+    else el.setAttribute(attr, out);
+}
+
 /**
  * DOM side of the overlay. `applyTo` is idempotent: the English original is stashed on each
  * rewritten node/attribute/composite, so a second pass (a dictionary update, a switch back)
@@ -526,7 +609,7 @@ export function createTranslator({
         const current = node.nodeValue;
         // Our own last output still in place → retranslate from the stored English;
         // anything else means the app rewrote the node, so that value is the source.
-        const source = node.__ouroOut !== undefined && current === node.__ouroOut ? node.__ouroSrc : current;
+        const source = textSource(node);
         const external = externalLinkLabel(node.parentElement) === node;
         const key = external ? keyText(externalLinkKey(source)) : source;
         const { text: translated, found } = external
@@ -555,8 +638,12 @@ export function createTranslator({
     function applyAttr(el, attr) {
         const current = el.getAttribute(attr);
         if (current === null) return;
-        const stash = el.__ouroAttrs?.[attr];
-        const source = stash && current === stash.out ? stash.src : current;
+        const prior = el.__ouroAttrs?.[attr];
+        if (prior?.fallback !== undefined && current === prior.out) {
+            patchChromeAttribute(el, attr, prior.src, prior.fallback, prior.code);
+            return;
+        }
+        const source = chromeAttributeSource(el, attr, current);
         const { text: out, found } = lookupString(source, el);
         if (out === source) {
             if (el.__ouroAttrs) delete el.__ouroAttrs[attr];
@@ -672,11 +759,14 @@ export function createTranslator({
             }
             if (el.__ouroAttrs) {
                 for (const [attr, stash] of Object.entries(el.__ouroAttrs)) {
+                    // The language-change event asks the producer for a new fallback. Do not restore over it.
+                    if (stash.fallback !== undefined && el.getAttribute(attr) === stash.out) continue;
                     // Only take back an attribute that still holds OUR translation, never one
                     // the app rewrote since.
                     if (el.getAttribute(attr) === stash.out) el.setAttribute(attr, stash.src);
+                    delete el.__ouroAttrs[attr];
                 }
-                delete el.__ouroAttrs;
+                if (!Object.keys(el.__ouroAttrs).length) delete el.__ouroAttrs;
             }
         }
     }
@@ -717,7 +807,9 @@ export function createTranslator({
         pending = null;
     }
 
-    return { applyTo, observe, disconnect, restore };
+    return { applyTo, observe, disconnect, restore, applyAttribute(el, attr) {
+        if (!blocked(el)) applyAttr(el, attr);
+    } };
 }
 
 // ---------------------------------------------------------------------------
@@ -725,12 +817,26 @@ export function createTranslator({
 // ---------------------------------------------------------------------------
 
 function collectScopes(entries) {
-    const scopes = new Set();
+    const scopes = new Map();
+    const scopedSources = new Set();
+    const parser = typeof document === 'undefined' ? null : document.documentElement;
     for (const key of Object.keys(entries)) {
         const at = key.indexOf(SCOPE_SEPARATOR);
-        if (at >= 0) scopes.add(key.slice(at + 1));
+        if (at < 0) continue;
+        const scope = key.slice(at + 1);
+        if (!scopes.has(scope)) {
+            // Reuse the browser's selector parser without searching the document. A match is not required.
+            try {
+                parser?.matches?.(scope);
+                scopes.set(scope, Boolean(scope));
+            } catch (error) {
+                if (error.name !== 'SyntaxError') throw error;
+                scopes.set(scope, false);
+            }
+        }
+        if (scopes.get(scope)) scopedSources.add(key.slice(0, at));
     }
-    return Array.from(scopes);
+    return { scopes: [...scopes.keys()].filter(scope => scopes.get(scope)), scopedSources };
 }
 
 /**
@@ -743,7 +849,7 @@ export function applyPayload(payload) {
     state.english = typeof data.english === 'boolean' ? data.english : englishTag(state.language);
     state.revision = Number(data.revision) || 0;
     state.entries = withEarlierDoorLabels(Object.assign(Object.create(null), data.entries && typeof data.entries === 'object' ? data.entries : {}));
-    state.scopes = collectScopes(state.entries);
+    Object.assign(state, collectScopes(state.entries));
     // Every translated text the memory holds: a producer that already read its label through
     // `tr` may sit where the overlay walks, and what it wrote is a translation, not a new key.
     // A door's words saved with a typed sign are shown without it (`unsigned`): that form is a translation too.
@@ -798,6 +904,17 @@ export function applyPayload(payload) {
  *  instead of at its next frame, and keeps it as its own, so another language or dictionary rewrites it in place. */
 export function translateNow(root) {
     if (!state.english && translator && root) translator.applyTo(root);
+}
+
+/** Recheck a small mounted control whose scope can change without a mutation the overlay observes. */
+export function refreshScopedChrome(root, attr) {
+    if (!state.scopedSources.size || state.english || !translator || !root) return;
+    const catalog = attr ? null : root.__ouroCodeText;
+    const source = attr ? chromeAttributeSource(root, attr) : catalog?.english ?? chromeTextSource(root);
+    if (!state.scopedSources.has(keyText(source))) return;
+    if (attr) translator.applyAttribute(root, attr);
+    else if (catalog) patchChromeText(root, catalog.english, catalog.code);
+    else if (root.firstChild?.nodeType === TEXT_NODE) translator.applyTo(root.firstChild);
 }
 
 /** Last tag this browser painted; the gateway is the SSOT when it answers. */
