@@ -72,7 +72,11 @@ const ROUTING_STATUS_TEXT = {
 const ROUTING_MARK_HUES = { open: 'owner', answered: 'ok', superseded: 'ink' };
 const ROUTING_TOP_OPTIONS = 8;
 const CONFIRM_MS = 15000;  // bound the press, not its read
-const READ_AT = Symbol('question read start');  // local provenance, including when an addressed read mounts a card
+const QUESTION_READ = Symbol('question read source');  // local provenance, including when an addressed read mounts a card
+const nowSource = () => ({ at: Date.now(), order: nextRevisionOrder() });
+const readSource = (at, order) => at === Infinity && order === undefined ? nowSource() : { at: at ?? -Infinity, order };
+// HTTP dispatch and live receipt share one page clock. Only callers without an order compare wall time.
+const beforeSource = (a, b) => a.order !== undefined && b.order !== undefined ? a.order < b.order : a.at < b.at;
 
 function waitForCheck(read) {
     let timer;
@@ -115,18 +119,16 @@ export function createChatDecision({
     // A form whose state no current read answers for takes no new answer: Main's while its socket is down, or a card its
     // close marked stale, until its owner's record does.
     const held = card => foreignProfile() || isMain && !connected || card.dataset.authorityStale === '1';
-    // A look is the owner's unbroken view of this room: its window shown and focused, its socket open (`look`; `lookAt` is
-    // when the current one began). A card is trusted while what showed it open was asked for within the current look (a
-    // history read with a verified state by its start, a live frame by its arrival, a press's own read): `trustedAt`. A break (the room left,
-    // its socket closed or opened) also voids a press's read still out (`breaks`); a hide or blur meanwhile does not.
+    // Native cards keep their look time; mirrors use source order for both grants and withdrawals. A room/socket
+    // break also voids a press's read in flight; a hide or blur meanwhile does not.
     const trustedAt = new WeakMap();
     const checking = new WeakMap();
     const trust = (card, at) => { if (card && Number.isFinite(at) && !(trustedAt.get(card) >= at)) trustedAt.set(card, at); };
     let disposed = false;
     let recipientState = () => ({ paused: false, expired: false });  // the instance's works (syncWorks): per-member pause/expiry
     let questionNavigation = 0;
-    let connected = true, epoch = 0, lookAt = -Infinity, breaks = 0;  // the socket's state and how many closes voided reads (revalidateMirror)
-    let lookOrder = 0;
+    let connected = true, epoch = 0, breaks = 0;  // the socket's state and how many closes voided reads (revalidateMirror)
+    let lookSource = { at: -Infinity, order: 0 }, questionIndex;
     // The memory is bounded: the question touched least recently goes first. Once one has gone,
     // a question absent from it is no longer proven new to this tab (buildQuestionPointer).
     let forgotten = false;
@@ -250,17 +252,22 @@ export function createChatDecision({
     // validates mounted: it never joins a navigation read or a sibling copy's earlier validation,
     // either of which may predate an answer this tab missed. The copy's pending flag shares it
     // among repeated deliveries (buildQuestionPointer).
-    async function readQuestion(taskId, quizId, projectId, { fresh = false } = {}) {
+    async function readQuestion(taskId, quizId, projectId, { fresh = false, onDispatch } = {}) {
         if (!fetchDetail || disposed || foreignProfile() || (isMain && !connected)) return null;
         const begun = breaks, onSocket = epoch;
-        // Each read keeps when it was asked for (observe's requestedAt); one a navigation joins lends it that moment.
-        const read = () => { const requestedAt = Date.now();
-            return Promise.resolve().then(() => disposed ? null : fetchDetail(taskId)).then((detail) => ({ detail, requestedAt })); };
+        // Keep the read's original wall time for delivery; mirror authority follows dispatch.
+        const read = () => {
+            const at = Date.now();
+            return Promise.resolve().then(async () => {
+                const stamp = { at, order: nextRevisionOrder() }; onDispatch?.(stamp);
+                return { stamp, detail: disposed ? null : await fetchDetail(taskId) };
+            });
+        };
         if (!fresh && !detailReads.has(taskId)) {
             const promise = read().finally(() => { if (detailReads.get(taskId) === promise) detailReads.delete(taskId); });
             detailReads.set(taskId, promise);
         }
-        const { detail, requestedAt } = await (fresh ? read() : detailReads.get(taskId));
+        const { detail, stamp } = await (fresh ? read() : detailReads.get(taskId));
         const block = detail?.owner_quiz?.[quizId];
         const room = detail?.question_rooms?.[quizId];
         if (disposed || foreignProfile() || begun !== breaks || (isMain && (!connected || onSocket !== epoch))
@@ -276,12 +283,15 @@ export function createChatDecision({
             ...(room.row_address ? { row_address: String(room.row_address) } : {}),
             ...(wait ? { owner_wait_state: wait.state || '', owner_wait_resume_reason: wait.resume_reason || '' } : {}) };
         // It hands on the observed delivery alone, never its own one a newer live fact outranked (observe).
-        const observed = observe(source, false, requestedAt);
-        const question = { ...source, ...observed, [READ_AT]: requestedAt };
+        const observed = observe(source, false, stamp.at);
+        const question = { ...source, ...observed, [QUESTION_READ]: stamp };
         if (!Object.hasOwn(observed, 'question_delivery')) delete question.question_delivery;
-        const card = quizViews.get(questionKey(taskId, quizId));
+        const key = questionKey(taskId, quizId), card = quizViews.get(key), mirror = mirrors.get(key);
         stampQuestionRow(card, question);  // a copy mounted without its row takes the one the detail names
-        if (isMain && card && !mirrors.has(questionKey(taskId, quizId))) {
+        if (mirror && ANSWERABLE_QUIZ_STATES.includes(question.state)) {
+            if (beforeSource(stamp, mirror.source)) return null;
+            if (!mirror.needsValidation && !held(mirror.card)) mirror.source = mirror.proof = stamp;
+        } else if (isMain && card && !mirror) {
             delete card.dataset.authorityStale;
             buildQuizCard(question);
         }
@@ -411,7 +421,6 @@ export function createChatDecision({
     }
 
     function updateMirror(view, frame, live = false, requestedAt = undefined) {
-        if (live) view.observedAt = Date.now();
         mirrorRow(view, frame, live, requestedAt);
         stampQuestionRow(view.card, view.row);  // a later source naming the question's row: the form stays as it is
         const signature = mirrorSignature(view.row);
@@ -522,26 +531,21 @@ export function createChatDecision({
         if (disposed || !msg.task_id || !msg.quiz_id || !msg.project_id || !msg.project_chat_id) return null;
         const key = questionKey(msg.task_id, msg.quiz_id);
         const prior = mirrors.get(key);
-        const fullReadAt = partial ? undefined : requestedAt;
-        const seenAt = Number.isFinite(requestedAt) ? requestedAt
-            : requestedAt === undefined && !canonical && !stale && !partial ? Date.now() : -Infinity;
-        const answerable = ANSWERABLE_QUIZ_STATES.includes(msg.state || msg.quiz_state);
-        const readAt = dispatchOrder === undefined && answerable ? seenAt : -Infinity;
-        // A named census can restore a withheld copy. A full history reply can date a usable form, but never restore one.
+        const fullReadAt = !partial && Number.isFinite(requestedAt) ? requestedAt : undefined;
+        const live = requestedAt === undefined && !canonical && !stale && !partial && dispatchOrder === undefined;
+        const source = live ? nowSource() : readSource(requestedAt, dispatchOrder);
         const sameRoom = !prior || (prior.row.project_id === msg.project_id && prior.row.project_chat_id === msg.project_chat_id);
-        const current = !stale && connected && !foreignProfile() && sameRoom && msg.source_status !== 'unavailable';
-        const afterLook = dispatchOrder === undefined ? seenAt > lookAt : dispatchOrder > lookOrder;
-        const restores = canonical && current && afterLook;
-        const readOrder = current && afterLook && answerable && (canonical
-            || (!partial && Number.isFinite(requestedAt) && msg.question && normalizeQuiz(msg).optionsKnown)) ? dispatchOrder : undefined;
+        const current = !stale && connected && !foreignProfile() && sameRoom && msg.source_status !== 'unavailable'
+            && (!prior || !beforeSource(source, prior.source));
+        // Only a named census or the exact detail restores a withheld copy. History can date a usable form.
+        const provesOpen = current && ANSWERABLE_QUIZ_STATES.includes(msg.state || msg.quiz_state)
+            && (canonical || live || (!partial && msg.question && normalizeQuiz(msg).optionsKnown));
         if (prior) {
-            if (restores) {
+            if (canonical && current && beforeSource(lookSource, source)) {
                 prior.needsValidation = false; prior.offered = true; delete prior.card.dataset.authorityStale;
             }
-            if (readOrder !== undefined && !prior.needsValidation && !held(prior.card)) prior.readOrder = readOrder;
-            prior.readAt = Math.max(prior.readAt, readAt);
+            if (provesOpen && !prior.needsValidation && !held(prior.card)) prior.source = prior.proof = source;
             updateMirror(prior, msg, false, fullReadAt);
-            if (ANSWERABLE_QUIZ_STATES.includes(prior.row.quiz_state)) trust(prior.card, prior.readAt);
             if (prior.needsValidation && prior.revalidationFailed && !prior.revalidationPending)
                 revalidateMirror(prior);
             return null;
@@ -559,9 +563,12 @@ export function createChatDecision({
         }
         // A pointer read during a socket break (an HTTP read can answer then) mounts withheld like every copy the break
         // left: the reopen's census or the copy's own read decides it (setConnected).
-        const needsValidation = stale || !connected || (!canonical && forgotten);
+        // Keep only the latest census decision for an older pointer that was still off screen when it arrived.
+        const omittedSince = questionIndex && !questionIndex.named.has(key)
+            && !beforeSource(questionIndex.source, source);
+        const needsValidation = stale || !connected || (!canonical && forgotten) || Boolean(omittedSince);
         // `offered`: the owner has had this copy's live form. One mounted withheld has not, until proven.
-        const view = { key, row: {}, observedAt: Date.now(), readAt, readOrder: needsValidation ? undefined : readOrder, timer: null,
+        const view = { key, row: {}, source: omittedSince ? questionIndex.source : source, proof: !needsValidation && provesOpen ? source : null, timer: null,
             needsValidation, offered: !needsValidation,
             revalidationPending: false, revalidationFailed: false };
         mirrorRow(view, msg, false, fullReadAt);
@@ -589,20 +596,18 @@ export function createChatDecision({
         const answeredBeforeRead = view.row.quiz_state === 'answered'
             || observations.get(view.key)?.state === 'answered';
         const begun = epoch;
+        let source;
         view.revalidationPending = true;
         view.revalidationFailed = false;
         function apply(question) {
             if (disposed || mirrors.get(view.key) !== view || begun !== epoch) return;
             view.revalidationPending = false;
+            if (source && beforeSource(source, view.source) && (!question || ANSWERABLE_QUIZ_STATES.includes(question.state))) return;
             if (!question) {
                 view.revalidationFailed = view.shown = true;  // it stands as `Status unavailable` until a read settles it
                 // A live open copy left unproven keeps its words, not its controls (DESIGN: Status unavailable).
                 // An answer or closure confirmed meanwhile, or still owed, keeps its record and interval.
-                if (!view.needsValidation && !view.settling && ANSWERABLE_QUIZ_STATES.includes(view.row.quiz_state)) {
-                    view.needsValidation = true;
-                    view.readOrder = undefined;
-                    updateMirror(view, { task_id: view.row.task_id, quiz_id: view.row.quiz_id, state: 'unknown' });
-                }
+                withholdMirror(view, source || view.source);
                 return;
             }
             // A copy never offered (a replay mounted withheld, a pointer of a socket break), its read already settled, was
@@ -627,11 +632,18 @@ export function createChatDecision({
             view.offered = true;
             delete view.card.dataset.authorityStale;
             view.revalidationFailed = false;
-            if (ANSWERABLE_QUIZ_STATES.includes(question.state)) view.readAt = Math.max(view.readAt, question[READ_AT]);
+            if (ANSWERABLE_QUIZ_STATES.includes(question.state)) view.source = view.proof = source;
             updateMirror(view, question);
-            if (ANSWERABLE_QUIZ_STATES.includes(view.row.quiz_state)) trust(view.card, view.readAt);
         }
-        readQuestion(taskId, quizId, projectId, { fresh: true }).catch(() => null).then(apply);
+        readQuestion(taskId, quizId, projectId, { fresh: true, onDispatch: stamp => { source = stamp; } }).catch(() => null).then(apply);
+    }
+
+    function withholdMirror(view, source) {
+        if (view.settling || ['answered', 'closed', 'superseded'].includes(view.row.quiz_state)) return;
+        Object.assign(view, { source, proof: null, needsValidation: true, revalidationFailed: true });
+        checking.delete(view.card);
+        view.card.dataset.authorityStale = '1';
+        updateMirror(view, { task_id: view.row.task_id, quiz_id: view.row.quiz_id, state: 'unknown' });
     }
 
     // A Project question's Main copy takes its own place in the feed, at the time it was asked.
@@ -670,34 +682,35 @@ export function createChatDecision({
                         if (card.dataset.validationPending === begun) delete card.dataset.validationPending;
                     });
             }
+            const source = readSource(requestedAt, dispatchOrder);
             const named = new Set();
+            questionIndex = { source, named };
             for (const row of rows) {
                 const key = questionKey(row.task_id, row.quiz_id);
                 named.add(key);
                 if (mirrors.has(key)) buildQuestionPointer(row, true, false, requestedAt, true, dispatchOrder);
             }
             for (const view of [...mirrors.values()]) {
-                if (named.has(view.key) || view.observedAt > requestedAt || view.settling) continue;
+                if (named.has(view.key) || beforeSource(source, view.source) || view.settling) continue;
                 if (vouched(view.row.task_id, view.row.quiz_id)) {
                     // One exact read at a time (void across a socket close) paints what became of the
                     // copy through the settle interval; a missing, failed, foreign or owed read keeps it,
                     // and the next such census reads again: a copy no read can prove costs one read per
                     // census while it stays shown. Only a replaced record leaves with absence.
                     if (view.row.quiz_state === 'superseded') retire(view);
-                    else if (!view.revalidationPending) revalidateMirror(view);
-                } else {
-                    view.needsValidation = true;
-                    view.revalidationFailed = true;
-                    view.readOrder = undefined;
-                    updateMirror(view, { task_id: view.row.task_id, quiz_id: view.row.quiz_id, state: 'unknown' });
-                }
+                    else if (view.proof || !view.revalidationPending) {
+                        // A repeated omission cannot outrun the exact read already checking it.
+                        view.source = source; view.proof = null; checking.delete(view.card);
+                        if (!view.revalidationPending) revalidateMirror(view);
+                    }
+                } else withholdMirror(view, source);
             }
             onQuestionsChanged();
             return true;
         });
     }
 
-    function appendActivityQuestion(msg, requestedAt = Infinity) {
+    function appendActivityQuestion(msg, requestedAt = Infinity, dispatchOrder) {
         // The census positively names the task's single wait. Mere absence proves
         // nothing. A read begun before a card arrived cannot end that newer wait.
         if (!isMain || !msg?.task_id || !msg.quiz_id
@@ -706,18 +719,19 @@ export function createChatDecision({
         // proves an older wait; equal/missing stamps (including millisecond truncation)
         // cannot close a newer card. Request time alone proves no question ordering.
         const namedAt = Date.parse(msg.ts ?? '');
+        const source = readSource(requestedAt, dispatchOrder);
         return onDomWrite(() => {
             let changed = false;
             for (const view of [...mirrors.values()]) {
                 const viewAt = Date.parse(view.row.ts ?? '');
                 if (view.row.task_id !== msg.task_id || view.row.quiz_id === msg.quiz_id
-                    || view.row.project_id !== msg.project_id || view.observedAt > requestedAt
+                    || view.row.project_id !== msg.project_id || beforeSource(source, view.source)
                     || !Number.isFinite(namedAt) || !Number.isFinite(viewAt) || viewAt >= namedAt
                     || view.row.quiz_state !== 'open' || !waitFacts(view.row).waiting) continue;
                 changed = updateMirror(view, { task_id: msg.task_id, quiz_id: view.row.quiz_id,
                     state: 'open', owner_wait_state: 'resumed' }, true) || changed;
             }
-            return appendQuestionPointer(msg, { requestedAt, partial: true }) || changed;
+            return appendQuestionPointer(msg, { requestedAt, partial: true, dispatchOrder }) || changed;
         });
     }
 
@@ -734,7 +748,7 @@ export function createChatDecision({
     // A late read only confirms a new press on the same subject in the same look. A failed or hung read can be replaced;
     // a socket/room break voids it outright. An in-flight press may finish through a glance away, unlike its proof.
     function checkForPress(card, subject, current, fetchState, acceptState) {
-        const look = lookAt;
+        const look = lookSource;
         let read = checking.get(card);
         if (!current()) return Promise.resolve(null);
         if (read?.look === look && read.subject === subject && read.confirmed) return null;
@@ -743,7 +757,7 @@ export function createChatDecision({
             checking.set(card, read);
             read.result = Promise.resolve().then(fetchState).then(state => {
                 if (!state || !current() || checking.get(card) !== read) return null;
-                read.confirmed = acceptState(state) && look === lookAt;
+                read.confirmed = acceptState(state) && look === lookSource;
                 return state;
             }).catch(() => null).finally(() => {
                 if (!read.confirmed && checking.get(card) === read) checking.delete(card);
@@ -754,7 +768,7 @@ export function createChatDecision({
     function confirmLook(card) {
         const { taskId, quizId } = card.dataset, key = questionKey(taskId, quizId);
         const view = mirrors.get(key);
-        if (trustedAt.get(card) > lookAt || (view?.card === card && view.readOrder > lookOrder)) return null;
+        if (view?.card === card ? view.proof && beforeSource(lookSource, view.proof) : trustedAt.get(card) > lookSource.at) return null;
         return checkForPress(card, key, pressOwner(card, () => quizViews.get(key) === card),
             () => readQuestion(taskId, quizId, view?.row.project_id || projectId, { fresh: true }),
             question => ANSWERABLE_QUIZ_STATES.includes(question.state) || (acceptReceipt(card, question), false));
@@ -1088,7 +1102,7 @@ export function createChatDecision({
     // `requestedAt`: when history asked. Its row can carry the saved ask even when the current state was not read.
     // A live frame, a copy's repaint or an already observed detail result names none.
     function buildQuizCard(msg, mirror = null, requestedAt = undefined, replacing = null) {
-        const freshAt = requestedAt === undefined ? msg[READ_AT] ?? Date.now()
+        const freshAt = requestedAt === undefined ? msg[QUESTION_READ]?.at ?? Date.now()
             : msg.quiz?.state_verified === true ? requestedAt : undefined;
         const quiz = normalizeQuiz(msg);
         quiz.projectId = String(msg.project_id || mirror?.row.project_id || projectId || '');
@@ -1152,7 +1166,7 @@ export function createChatDecision({
         if (quiz.assumption) card.dataset.assumption = quiz.assumption;
         if (quiz.closedReason) card.dataset.closedReason = quiz.closedReason;
         quizViews.set(key, card);
-        if (ANSWERABLE_QUIZ_STATES.includes(quiz.state)) trust(card, mirror?.readAt ?? freshAt);
+        if (!mirror && ANSWERABLE_QUIZ_STATES.includes(quiz.state)) trust(card, freshAt);
         // The copy owns its card before the card's first settlement below: a form that arrives
         // already answered still starts the copy's countdown (setCardState -> settleMirror).
         if (mirror) mirror.card = card;
@@ -1294,7 +1308,7 @@ export function createChatDecision({
     }
 
     function confirmRouting(bubble, card, address, cmid, token, current) {
-        if (lookAt === -Infinity) return null;
+        if (lookSource.at === -Infinity) return null;
         if (!address) return Promise.resolve(null);
         return checkForPress(card, JSON.stringify([address, cmid, token]), current, async () => {
             const page = await apiClient.chatHistory({ chatId, around: address, limit: 1 });
@@ -1489,11 +1503,9 @@ export function createChatDecision({
         const mirror = mirrors.get(key);
         if (mirror) rememberMirror(mirror);
         frame = observe(frame, live, history?.requestedAt);
-        // Observed once above; a Main mirror repaints from the merged observation, which states no new live fact: only
-        // the copy's live observation time (the census's barrier) is this frame's. Only
-        // the lifecycle rides along: the frame's own send time is not when the question was asked.
+        // Only the frame's receipt orders authority; the merged lifecycle is not another live observation.
         if (mirror) {
-            if (live) mirror.observedAt = Date.now();
+            if (live) mirror.source = nowSource();
             return updateMirror(mirror, Object.fromEntries(LIFECYCLE_FIELDS
                 .filter((field) => Object.hasOwn(frame, field)).map((field) => [field, frame[field]])));
         }
@@ -1536,7 +1548,10 @@ export function createChatDecision({
         // The owner looked away or back (chat.js: a hide, show, blur, focus; `broken`: the room left, its socket closed or
         // opened): each question's next press reads it first (`confirmLook`); nothing is read before, and forms, words and
         // focus stay as they are.
-        look(broken = false) { lookOrder = nextRevisionOrder(); lookAt = Math.max(Date.now(), lookAt + 1); if (broken) breaks += 1; },
+        look(broken = false) {
+            const source = nowSource(); source.at = Math.max(source.at, lookSource.at + 1); lookSource = source;
+            if (broken) breaks += 1;
+        },
         applyRoutingAck, releaseViews,
         // The instance's reconciled work state (work_status.reconcileWorkState): a question whose task is paused, or
         // resumed, says so at once; an answer still in flight keeps its own words until it settles.
@@ -1553,6 +1568,7 @@ export function createChatDecision({
             connected = value;
             if (value || !isMain) return;  // reconnection alone is no census
             epoch += 1;
+            questionIndex = undefined;
             detailReads.clear();
             for (const card of quizViews.values()) {
                 card.dataset.authorityStale = '1';
@@ -1560,15 +1576,15 @@ export function createChatDecision({
             }
             // every read in flight is void; its copy may read anew after the reopen
             for (const view of mirrors.values()) {
-                view.readOrder = undefined;
+                Object.assign(view, { proof: null, needsValidation: true, revalidationFailed: true });
                 view.revalidationPending = false;
                 view.validationAtRest?.();
                 view.validationAtRest = null;
             }
-            syncCurrentQuestions([], false);
         },
         destroy() {
             disposed = true;
+            questionIndex = undefined;
             submissions.destroy();
             secretForms.dispose();
             for (const view of [...mirrors.values()]) releaseMirror(view);

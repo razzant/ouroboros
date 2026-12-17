@@ -658,9 +658,9 @@ const stateSnapshots = createStateSnapshotSequencer((data, requestedAt, generati
     projectHeader?.update(data);
     settingsControls?.stateApplied(data);
     observeMainRevision(data.main_visible_revision);
-}, undefined, (requestedAt) => {
+}, undefined, (requestedAt, _generation, dispatchOrder) => {
     markProjectActivityUnknown();
-    hydrateOpenChatsFromState(null, requestedAt);
+    hydrateOpenChatsFromState(null, requestedAt, dispatchOrder);
     evolution?.hydrateStateSnapshot(null);
 });
 projectHeader?.followState(stateSnapshots);  // its failed reads and retired bodies, beside the bodies applied above

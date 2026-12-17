@@ -28,7 +28,7 @@ function transport(script, other = () => ({})) {
         const entry = queue.length > 1 ? queue.shift() : queue[0];
         const call = { url, signal: init.signal, bodyReads: 0, release: () => {} };
         calls.push(call);
-        if (entry.hang === 'fetch') return new Promise((resolve) => { call.release = (body) => resolve(answer(200, body)); });
+        if (entry.hang === 'fetch') return new Promise((resolve) => { call.release = (body, status = 200) => resolve(answer(status, body)); });
         if (entry.hang === 'body') {
             const body = new Promise((resolve) => { call.release = resolve; });
             return { ok: true, status: 200, json: () => body };
@@ -276,7 +276,7 @@ function mountRoom(t, tr, chatId = 1, roomView = null) {
     let chat = null;
     const stateSnapshots = createStateSnapshotSequencer((data, at, _generation, _carried, dispatchOrder) =>
         chat?.hydrateStateSnapshot(data, at, dispatchOrder), undefined,
-        (at) => { unavailable.push(at); chat?.hydrateStateSnapshot(null, at); });
+        (at, _generation, order) => { unavailable.push(at); chat?.hydrateStateSnapshot(null, at, order); });
     const state = { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 };
     chat = createChatInstance({ ws: socket, state, updateUnreadBadge() {}, stateSnapshots, chatId, idPrefix: 'chat',
         mountEl: env.mount, asPanel: chatId !== 1, projectId: chatId === 1 ? '' : `project-${chatId}` });
@@ -369,18 +369,34 @@ for (const [name, reattach, between] of [
     ['room first', false, 'none'], ['app first', true, 'none'],
     ['an intervening look', true, 'look'], ['a look after recovery', true, 'later-look'],
     ['a newer live answer', true, 'answer'],
+    ['a detail refused after the recovery GET', true, 'failed-detail'],
+    ['a newer omission followed by a refused detail, despite a repeated omission', true, 'newer-failure'],
+    ['an older open detail after a newer gap', true, 'older-positive'],
+    ['a recorded detail answer after newer open evidence', true, 'older-answer'],
 ]) {
     test(`a named mounted question and the first reconnect census at one millisecond: ${name}`, async (t) => {
-        const { ws, open } = socketFixture(t);
+        const { ws, open, advance } = socketFixture(t);
         const pointer = { type: 'chat', role: 'assistant', system_type: 'project_question_pointer', chat_id: 1,
             task_id: 'project-task', quiz_id: 'q1', project_id: 'alpha', project_chat_id: 7,
             project_name: 'Alpha', question: 'Take it?', options: ['Yes', 'No'], quiz_state: 'open' };
-        let detailReads = 0, submits = 0;
-        const tr = transport([{ body: FIRST }, { body: { sha: 'same' } }, { hang: 'fetch' }], (url) => {
-            if (url.startsWith('/api/tasks/project-task')) { detailReads += 1; return new Promise(() => {}); }
-            if (url === '/api/decisions') { submits += 1; return { ok: true, state: 'answered', answered_index: 0 }; }
-            return { ...chatHistory(url), profile_scope: PREVIEW_SCOPE };
-        });
+        const recovering = ['failed-detail', 'newer-failure', 'older-positive', 'older-answer'].includes(between);
+        const tr = transport([{ body: FIRST }, { body: { sha: 'same' } },
+            ...(recovering ? [{ status: 503 }] : []), { hang: 'fetch' }],
+        url => ({ ...chatHistory(url), profile_scope: PREVIEW_SCOPE }));
+        const wire = tr.fetch, answers = [];
+        let detailReads = 0, completeDetail;
+        tr.fetch = (url, init) => {
+            if (String(url).startsWith('/api/tasks/project-task')) {
+                detailReads += 1;
+                return new Promise(resolve => { completeDetail = data => resolve(data ? { ok: true, json: async () => data }
+                    : { ok: false, status: 503 }); });
+            }
+            if (url === '/api/decisions' && init?.method === 'POST') {
+                answers.push(JSON.parse(init.body));
+                return Promise.resolve({ ok: true, json: async () => ({ ok: true, state: 'answered', answered_index: 0 }) });
+            }
+            return wire(url, init);
+        };
         const view = roomSocket(ws);
         const main = mountRoom(t, tr, 1, view);
         await flush();
@@ -408,19 +424,57 @@ for (const [name, reattach, between] of [
         if (between === 'look') window.dispatchEvent(new Event('focus'));
         if (between === 'answer') frame({ type: 'quiz_state', task_id: pointer.task_id, quiz_id: pointer.quiz_id,
             chat_id: 1, state: 'answered', answered_index: 1 });
-        tr.calls[2].release({ sha: 'same', current_questions: [pointer], current_questions_complete: true });
+        if (recovering) {
+            await advance(2000);
+            assert.equal(tr.calls.length, 4, 'the independent recovery GET started after the exact read');
+        }
+        tr.calls.at(-1).release({ sha: 'same', current_questions: [pointer], current_questions_complete: true });
         await flush();
-        assert.equal(Date.now(), at, 'arrival and look ordering is not a wall-clock tick');
+        assert.equal(Date.now(), at + (recovering ? 2000 : 0));
         assert.equal(root.querySelector('.project-question-card'), card);
-        const recovered = between === 'none' || between === 'later-look';
+        const recovered = recovering || between === 'none' || between === 'later-look';
         assert.equal(card.dataset.state, recovered ? 'open' : between === 'look' ? 'unknown' : 'answered');
         if (recovered) assert.notEqual(card.dataset.authorityStale, '1');
         if (between === 'answer') assert.ok(card.querySelectorAll('.chat-quiz-option')[1].classList.contains('chosen'));
         if (between === 'later-look') window.dispatchEvent(new Event('focus'));
-        option().listeners.get('click')?.[0]?.({ preventDefault() {}, stopPropagation() {} });
+        if (['newer-failure', 'older-positive'].includes(between)) {
+            if (between === 'newer-failure') { completeDetail(); await flush(); }
+            await advance(10, 10);
+            const later = appRefreshProjectsNav(main.stateSnapshots)(true);
+            await advance(10, 10);
+            tr.calls.at(-1).release({ current_questions: [], current_questions_complete: between === 'newer-failure',
+                ...(between === 'older-positive' && { current_questions_gaps: [{ reason: 'question_index_unavailable' }] }) });
+            await later;
+            await flush();
+            if (between === 'newer-failure') {
+                const repeat = appRefreshProjectsNav(main.stateSnapshots)(true);
+                await advance(10, 10);
+                tr.calls.at(-1).release({ current_questions: [], current_questions_complete: true });
+                await repeat;
+            }
+        }
+        if (recovering) {
+            const block = (state) => ({ task_id: pointer.task_id, owner_quiz: { q1: { ...pointer, state,
+                ...(state === 'answered' && { answered_index: 1 }) } },
+            question_rooms: { q1: { state: 'known', chat_id: pointer.project_chat_id, project_id: pointer.project_id } } });
+            completeDetail(between === 'older-positive' ? block('open') : between === 'older-answer' ? block('answered') : undefined);
+            await flush();
+        }
+        const beforePress = [card.dataset.state, option().disabled];
+        option().click();
         await flush();
-        assert.equal(submits, between === 'none' ? 1 : 0, 'only proof in the current look can submit without a detail that answers');
-        if (between !== 'answer') assert.equal(tr.calls.length, 3, 'no extra state poll was required');
+        const sent = ['none', 'failed-detail'].includes(between);
+        assert.deepEqual(answers.map(({ decision_id, option_index }) => [decision_id, option_index]),
+            sent ? [['quiz:project-task:q1', 0]] : [], 'only proof in the current look can submit without a detail that answers');
+        if (between === 'failed-detail') assert.deepEqual([beforePress, detailReads], [['open', false], 1], 'the stale refusal withdrew neither controls nor proof');
+        if (between === 'newer-failure') assert.deepEqual([beforePress, detailReads], [['unknown', true], 2]);
+        if (between === 'older-positive') assert.deepEqual([beforePress, detailReads], [['unknown', true], 1]);
+        if (between === 'older-answer') {
+            assert.deepEqual(beforePress, ['answered', true]);
+            assert.ok(card.querySelectorAll('.chat-quiz-option')[1].classList.contains('chosen'));
+        }
+        if (between !== 'answer') assert.equal(tr.calls.length, between === 'newer-failure' ? 6 : between === 'older-positive' ? 5
+            : recovering ? 4 : 3, 'no extra state poll was required');
     });
 }
 
@@ -586,6 +640,88 @@ for (const scenario of ['fresh history', 'look during history', 'look after hist
             sent ? [['quiz:project-task:q1', 0]] : [], 'only a current, usable form can dispatch one POST');
         if (sent) assert.equal(unavailableDetails, 0, 'the exact-question endpoint is down; no extra GET gates this press');
         if (scenario.startsWith('look ')) assert.equal(unavailableDetails, 1, 'the press required its own read, which got a 503');
+    });
+}
+
+for (const scenario of ['history arrives first', 'gap arrives first', 'newer live pointer', 'activity from recovery', 'state read refused']) {
+    test(`a later question-index gap observes source order: ${scenario}`, async (t) => {
+        const { ws, open, advance } = socketFixture(t);
+        const css = globalThis.CSS;
+        globalThis.CSS = { escape: String };
+        t.after(() => { globalThis.CSS = css; });
+        const activity = scenario === 'activity from recovery';
+        const live = scenario === 'newer live pointer';
+        const pointer = { type: 'chat', role: 'system', system_type: 'project_question_pointer', chat_id: 1,
+            task_id: 'project-task', quiz_id: 'q1', project_id: 'alpha', project_chat_id: 7, project_name: 'Alpha',
+            ts: '2023-11-13T00:00:00Z', row_address: 'row:7@2023-11-13T00:00:00Z#111111111111',
+            question: 'Take it?', options: ['Yes', 'No'], quiz_state: 'open', owner_wait_state: 'waiting' };
+        const tr = transport([{ body: FIRST }, { body: { sha: 'same' } },
+            ...(activity ? [{ status: 503 }] : []), { hang: 'fetch' }], chatHistory);
+        const wire = tr.fetch, answers = [];
+        const history = (messages = []) => ({ ok: true, json: async () => ({
+            ...chatHistory('/api/chat/history'), profile_scope: PREVIEW_SCOPE, messages,
+        }) });
+        let reconnect = false, releaseHistory, historyAt, details = 0;
+        tr.fetch = (url, init) => {
+            if (String(url).startsWith('/api/chat/history')) {
+                if (!reconnect || activity) return Promise.resolve(history());
+                historyAt = Date.now();
+                return new Promise(resolve => { releaseHistory = () => resolve(history([pointer])); });
+            }
+            if (String(url).startsWith('/api/tasks/project-task')) {
+                details += 1;
+                return Promise.resolve({ ok: false, status: 503 });
+            }
+            if (url === '/api/decisions' && init?.method === 'POST') {
+                answers.push(JSON.parse(init.body));
+                return Promise.resolve({ ok: true, json: async () => ({ ok: true, state: 'answered', answered_index: 0 }) });
+            }
+            return wire(url, init);
+        };
+        const main = mountRoom(t, tr, 1, roomSocket(ws));
+        attachAppState(t, ws, main.stateSnapshots);
+        await flush();
+        // The subscription's state read is the real page reader, with project navigation inactive in this fixture.
+        const listener = APP_SOURCE.match(/^ws\.on\('projects_changed',[^]*?^\}\);/m)?.[0];
+        assert.ok(listener);
+        new Function('ws', 'state', 'navState', 'projectNavigationGeneration', 'refreshProjectsNav', 'projectsNav', listener)(
+            ws, main.state, {}, 0, appRefreshProjectsNav(main.stateSnapshots), { refresh() {} });
+        const frame = body => ws.ws.onmessage({ data: JSON.stringify(body) });
+        const connect = () => { open(); frame({ type: 'connection_profile', profile_scope: PREVIEW_SCOPE }); };
+        connect(); await flush();
+        ws.ws.close();
+        reconnect = true;
+        const at = Date.now();
+        connect(); await flush();
+        assert.equal(tr.calls.length, 3, 'one shared GET on the reopen');
+        if (activity) await advance(2000);
+        else {
+            assert.equal(historyAt, at, 'history started in the reconnect look’s millisecond');
+            tr.calls[2].release({ sha: 'same', current_questions: [pointer], current_questions_complete: true });
+            await advance(10, 10);
+            frame({ type: 'projects_changed', chat_id: pointer.project_chat_id });
+            await advance(10, 10);
+            if (['history arrives first', 'state read refused'].includes(scenario)) releaseHistory();
+            if (live) frame(pointer);
+        }
+        await advance(10, 10);
+        assert.equal(tr.calls.length, 4, 'one later source read');
+        tr.calls[3].release({ sha: 'same', current_questions: [], current_questions_complete: false,
+            current_questions_gaps: [{ reason: 'question_index_unavailable' }], ...(activity && {
+                active_chat_activities: [{ activity_id: pointer.task_id, chat_id: 1, required_question: pointer }],
+            }) }, scenario === 'state read refused' ? 503 : 200);
+        await flush();
+        if (scenario === 'gap arrives first' || live) { await advance(10, 10); releaseHistory(); await flush(); }
+        const card = main.chat.page.querySelector('.project-question-card');
+        const button = card?.querySelector('.chat-quiz-option');
+        assert.ok(button, 'Main keeps the displayed question');
+        const beforePress = [card.dataset.state, button.disabled];
+        button.click(); button.click();
+        await flush();
+        assert.deepEqual(answers.map(({ decision_id, option_index }) => [decision_id, option_index]),
+            live ? [['quiz:project-task:q1', 0]] : [], 'a known gap withholds an older form or its own activity, not a newer live ask');
+        assert.deepEqual(beforePress, live ? ['open', false] : ['unknown', true]);
+        if (live) assert.equal(details, 0, 'the genuine current WS ask needs no detail');
     });
 }
 

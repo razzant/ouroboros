@@ -8,9 +8,9 @@ import { nextRevisionOrder } from './chat_timeline_order.js';
  *
  * Responses may finish in either order; once generation N applies, an older
  * generation can no longer mutate any projection. requestedAt stays the
- * wall-clock stamp of admission for existing live-observation barriers. A
- * Main question named by a census compares its look to actual dispatch order,
- * whether already mounted or opened from the waiting pill.
+ * wall-clock stamp of admission for existing live-observation barriers.
+ * Main orders question evidence, including unavailable reads, by actual dispatch
+ * against its look and other question sources, not by admission or arrival time.
  *
  * `gate(force, openEvent)` is the page-wide single-flight admission for readers: it
  * resolves to a request when the caller may read now. A periodic tick that
@@ -160,7 +160,7 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
         isCurrent(request) {
             return (Number(request?.generation) || 0) > appliedGeneration;
         },
-        fail(request, wire) {
+        fail(request, wire, dispatchOrder) {
             let changed = false;
             try {
                 const generation = Number(request?.generation) || 0;
@@ -168,7 +168,7 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
                 appliedGeneration = generation;
                 latest = null;
                 changed = true;
-                onUnavailable(request.requestedAt, generation);
+                onUnavailable(request.requestedAt, generation, dispatchOrder);
                 return true;
             } finally {
                 settle(request, wire);
@@ -224,7 +224,7 @@ export async function readStateSnapshot(snapshots, request, { publishFailure = t
         served_ui: state.served_ui && { ...state.served_ui } } };
     try {
         if (response?.ok && state !== undefined) snapshots.apply(request, state, wire, dispatchOrder);
-        else if (publishFailure) snapshots.fail?.(request, wire);
+        else if (publishFailure) snapshots.fail?.(request, wire, dispatchOrder);
     } catch { /* a painter's exception is not a second transport outcome */ }
     return wire;
 }

@@ -589,7 +589,7 @@ export function createChatInstance({
                 return true;
             });
             for (const activity of activities) {
-                if (activity.required_question) chatDecision.appendActivityQuestion(activity.required_question, snapshotRequestedAt);
+                if (activity.required_question) chatDecision.appendActivityQuestion(activity.required_question, snapshotRequestedAt, dispatchOrder);
                 modelWaits.observeActivity(activity);
                 noteHandoverAttempt(liveCardRecords.get(activity.activity_id), activity, withStableViewport);
             }
@@ -2195,7 +2195,7 @@ export function createChatInstance({
                 for (const msg of messages) {
                     _historyRow = msg;
                     const taskId = msg.task_id || '';
-                    if (msg.system_type === 'project_question_pointer') { chatDecision.appendQuestionPointer(msg, { requestedAt, dispatchOrder: readOrder }); continue; }
+                    if (msg.system_type === 'project_question_pointer') { chatDecision.appendQuestionPointer(msg, { requestedAt: requestedAt ?? -Infinity, dispatchOrder: readOrder }); continue; }
                     if (isReplayEvidenceRow(msg)) continue;
                     // Owner-bound reviews attached in pass 1 are not terminal bubbles.
                     if (

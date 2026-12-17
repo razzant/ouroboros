@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import { createStateSnapshotSequencer } from '../modules/chat_activity.js';
 import { heldProjectChatIds, readStateSnapshot } from '../modules/state_snapshots.js';
+import { nextRevisionOrder } from '../modules/chat_timeline_order.js';
 
 // Drive the real reader as chat.js and app.js do; the test controls when transport settles.
 function harness(t) {
@@ -28,7 +29,7 @@ function harness(t) {
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-test('unavailable fan-out carries request time and cannot supersede a newer applied census', () => {
+test('unavailable fan-out carries time and dispatch order and cannot supersede a newer census', () => {
     const unavailable = [];
     let now = 100;
     const sequencer = createStateSnapshotSequencer(() => {}, () => now++,
@@ -39,8 +40,9 @@ test('unavailable fan-out carries request time and cannot supersede a newer appl
     assert.deepEqual(unavailable, []);
     assert.deepEqual(sequencer.latest(), { current_questions: ['fresh'] });
     const failed = sequencer.begin();
-    assert.equal(sequencer.fail(failed), true);
-    assert.deepEqual(unavailable, [[failed.requestedAt, failed.generation]]);
+    const order = nextRevisionOrder();
+    assert.equal(sequencer.fail(failed, undefined, order), true);
+    assert.deepEqual(unavailable, [[failed.requestedAt, failed.generation, order]]);
     assert.equal(sequencer.apply(older, { current_questions: [] }), false);
     assert.equal(sequencer.latest(), null);
 });
@@ -187,7 +189,7 @@ test('only an actual failed read fans out, and a throwing fan-out still releases
     assert.deepEqual(unavailable, []);
     const failed = await sequencer.gate(false);
     assert.throws(() => sequencer.fail(failed), /failed to paint/);
-    assert.deepEqual(unavailable, [[7, failed.generation]]);
+    assert.deepEqual(unavailable, [[7, failed.generation, undefined]], 'a synthetic failure has no dispatch order');
     throwing = false;
     const next = await Promise.race([sequencer.gate(false), tick().then(() => 'stuck')]);
     assert.notEqual(next, 'stuck', 'the failed request settled despite the throwing fan-out');
