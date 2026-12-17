@@ -1563,23 +1563,22 @@ def prune_orphans(
                     if not _task_proven_over(str(entry.get("task_id") or ""), data_dir, live):
                         reasons[path] = "not_proven_over"
                         continue
-        except (WorktreeOpsLockBusy, SubagentWorktreeRegistryCorrupt) as exc:
+            # Refresh the queue probe before custody; recorded terminal/process and capture facts are rechecked inside.
+            if entry.get("kind") != _KIND_BODY_CANDIDATE:
+                try:
+                    answer = live(str(entry.get("task_id") or ""))
+                except Exception:
+                    answer = None  # unknown queue ownership still retains the copy
+                if answer is not False:
+                    reasons[path] = "liveness_unknown" if answer is None else str(getattr(answer, "cause", "task_live"))
+                    continue
+            root, verdict = _resolve_root(worktree_root, path), verdicts.get(path, {})  # a plain copy's is filled by its check
+            holds = partial(body_branch, verdict) if path in verdicts else partial(
+                plain_copy_branch, verdict, root=root, data_dir=data_dir, live=lambda _: False, reasons=reasons)
+            removed += bool(_retire_worktree(entry, root, data_dir, str(entry.get("branch") or ""), holds=holds,
+                                             reasons=reasons, verdict=verdict))
+        except (WorktreeOpsLockBusy, SubagentWorktreeRegistryCorrupt) as exc:  # at either look; the next pass decides
             reasons[path] = "record_busy" if isinstance(exc, WorktreeOpsLockBusy) else "record_unreadable"
-            continue  # busy or unreadable: the next pass decides
-        # Refresh the queue probe before custody; recorded terminal/process and capture facts are rechecked inside.
-        if entry.get("kind") != _KIND_BODY_CANDIDATE:
-            try:
-                answer = live(str(entry.get("task_id") or ""))
-            except Exception:
-                answer = None  # unknown queue ownership still retains the copy
-            if answer is not False:
-                reasons[path] = "liveness_unknown" if answer is None else str(getattr(answer, "cause", "task_live"))
-                continue
-        root, verdict = _resolve_root(worktree_root, path), verdicts.get(path, {})  # a plain copy's is filled by its check
-        holds = partial(body_branch, verdict) if path in verdicts else partial(
-            plain_copy_branch, verdict, root=root, data_dir=data_dir, live=lambda _: False, reasons=reasons)
-        removed += bool(_retire_worktree(entry, root, data_dir, str(entry.get("branch") or ""), holds=holds,
-                                         reasons=reasons, verdict=verdict))
     return {"removed": removed, "kept": len(_records(data_dir, op="prune_orphans"))}
 
 

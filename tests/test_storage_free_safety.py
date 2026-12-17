@@ -755,6 +755,34 @@ def test_a_copy_whose_identity_could_not_be_measured_is_neither_marked_nor_touch
     assert _sweep(copies) == [1, {}] and not path.exists()
 
 
+@pytest.mark.parametrize("cause", ["record_busy", "record_unreadable"])
+def test_a_record_taken_between_the_check_and_the_removal_holds_that_copy_alone(copies, monkeypatch, cause):
+    """The removal takes the record lock again after the queue probe: busy or unreadable by then, the copy is held by
+    name, as at the first look, and the pass goes on to the next one."""
+    import contextlib
+
+    first, second = Path(_copy(copies, "first").path), Path(_copy(copies, "second").path)
+    record = sw._record_file(first, copies[0])
+    whole, asked = record.read_bytes(), []
+    monkeypatch.setattr(sw, "_LOCK_TIMEOUT_SEC", 0.05)
+
+    with contextlib.ExitStack() as meanwhile:
+        def live(task):
+            asked.append(task)
+            if asked.count("first") == 2 and task == "first":  # the probe between the two locks
+                if cause == "record_busy":
+                    meanwhile.enter_context(sw._record_lock(first, copies[0], op="free"))
+                else:
+                    record.write_bytes(b"{")
+            return False
+
+        reasons: dict = {}
+        report = sw.prune_orphans(data_dir=copies[0], worktree_root=copies[2], retention_days=0, live=live, reasons=reasons)
+        assert (report["removed"], reasons) == (1, {str(first): cause}) and first.is_dir() and not second.exists()
+    record.write_bytes(whole)
+    assert _prune(copies)["removed"] == 1 and not first.exists()
+
+
 def test_the_owners_free_and_the_background_pass_meet_on_one_copy(copies, monkeypatch):
     """Free takes the copy while the pass waits for its record: one removal, one save. A Free stopped midway leaves a
     remnant its own next preview offers and the pass of another process finishes, from the first save."""
