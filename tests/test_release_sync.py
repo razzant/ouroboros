@@ -985,7 +985,13 @@ def _seeded_real_repo(
     ):
         dest = tmp_path / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text((root / rel).read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+        text = (root / rel).read_text(encoding="utf-8")
+        if rel == "README.md":
+            # The fixture's published release can age out of the checkout's rolling history.
+            history = next(span for span in carrier_spans_for(rel) if span.carrier_id == "readme_history")
+            text, reason = substitute_carrier_spans(text, (history,), _build_readme_history(published_version))
+            assert text is not None, reason
+        dest.write_text(text, encoding="utf-8", newline="\n")
     (tmp_path / "VERSION").write_text(f"{version}\n", encoding="utf-8", newline="\n")
     sync_release_metadata(str(tmp_path), published_version=published_version, windows_installer=windows_installer)
     return tmp_path
