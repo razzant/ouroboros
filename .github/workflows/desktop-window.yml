@@ -1,130 +1,187 @@
-# The desktop window on a real Windows desktop.
-#
-# WHAT A GREEN CHECK HERE SAYS. On a hosted Windows runner, at the display size this
-# job sets and 100 % scale, a real pywebview window asked for more than its screen
-# shows opens outside the screen's working area without the launcher's fit and inside
-# it with the fit (ouroboros/launcher_window_chrome.py `fit_to_work_area`). The job
-# summary prints both measurements. It does NOT say anything about another display
-# scale (a hosted runner cannot change its DPI, so 125 % and 150 % stay unmeasured),
-# and it runs only the fit's resize: a minimum larger than the screen (WinForms
-# itself limits it on a one-screen runner), the move of a form that hangs over an
-# edge and a form Windows opened maximized are covered by the stand-in test alone.
-# A separate job shows the shipped page in a real EdgeChromium window, served by a
-# fixture server with no optional skill installed, and presses Dashboard > Logs
-# "Open recent requests" beside the populated rail and Clear, measuring the band
-# before and after. In the separate Beautiful Context window over an invented
-# local archive it checks the selected project's requests, comparison,
-# token receipt wording and clearing of the comparison on a room switch. Its
-# screenshots and JUnit describe that run, not the installed app or a live provider.
-#
-# WHY ITS OWN WORKFLOW. The test lanes of ci.yml install no desktop packages (the
-# `test` profile of .github/actions/setup-python-env has no `desktop` extra), so the
-# home test's native case skips there on every OS. Installing pywebview into every
-# test job would change what all of them import. Each job here installs the
-# `build` profile, which carries the `desktop` extra, and runs one named case;
-# a skip is a failure here, since a skipped case proves nothing.
-#
-# WHEN. On request and on every `v*` release tag, as the owner chose for cloud tests
-# (2026-10-16, the header of ci.yml): never on a branch push or a pull request. A tag
-# is where a changed pywebview or pythonnet pin is measured again; whoever changes
-# them between tags runs this by hand (`gh workflow run desktop-window.yml --ref
-# <branch>` once the default branch carries the file). Only synthetic local data
-# and test evidence are written, on the runner.
-name: Desktop window (Windows)
-
+# Dispatch only. Never merge. The two jobs that did not reach collection on run 49922750789.
+name: Collect the missing macOS and UI results for v7.14.2
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
-
 permissions:
   contents: read
-
-concurrency:
-  group: desktop-window-${{ github.sha }}
-  cancel-in-progress: true
-
+  actions: read
+  issues: read
 jobs:
-  native-window:
-    name: native window fits its screen (Windows, 100 %)
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: ./.github/actions/setup-python-env
-        with:
-          profile: build
-          interpreter: shipped  # the Python the packaged launcher and its window run on
-      # The laptop of razzant/ouroboros#3204. A runner that refuses the size keeps its
-      # own: the case below measures whatever screen it gets and prints it.
-      - name: Set the display to 1366x768
-        shell: pwsh
-        run: |
-          try { Set-DisplayResolution -Width 1366 -Height 768 -Force } catch { Write-Host "display size kept: $_" }
-          Add-Type -AssemblyName System.Windows.Forms
-          $screen = [System.Windows.Forms.Screen]::PrimaryScreen
-          Write-Host "screen $($screen.Bounds.Width)x$($screen.Bounds.Height), working area $($screen.WorkingArea.Width)x$($screen.WorkingArea.Height)"
-      - name: Open a real oversized window without and with the fit
-        shell: pwsh
-        env:
-          PYTHONUTF8: '1'
-          OUROBOROS_WINDOWS_DESKTOP_QA: '1'  # the case opens real windows: opt-in everywhere else
-        run: |
-          python -m pytest -o addopts="" -o junit_family=xunit1 -q -rs -s -p no:randomly --junitxml=native-window.xml `
-            "tests/test_launcher_window_chrome.py::test_on_windows_a_real_oversized_window_opens_inside_its_screen_only_with_the_fit"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          [xml]$report = Get-Content native-window.xml
-          $suite = $report.SelectSingleNode('//testsuite')
-          $measured = $report.SelectSingleNode('//property[@name="form_and_working_area_ltrb"]')
-          if ([int]$suite.tests -ne 1 -or [int]$suite.skipped -ne 0 -or -not $measured) {
-            Write-Host "::error::the native case did not run: tests=$($suite.tests) skipped=$($suite.skipped)"
-            exit 1
-          }
-          "### A real window on Windows, left/top/right/bottom`n`n``````json`n$($measured.value)`n``````" >> $env:GITHUB_STEP_SUMMARY
-
-  native-context-report:
-    name: Beautiful Context offline window (Windows WebView2)
-    runs-on: windows-latest
-    timeout-minutes: 15
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 204
+    env:
+      OUROBOROS_PREFLIGHT_REQUIRE_PLUGINS: "1"
+      OUROBOROS_PREFLIGHT_REQUIRE_NODE: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
+          ref: dc1fc663feb1651e27c55f05bbab13a04e1e8694
+      - name: Require the tagged commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = dc1fc663feb1651e27c55f05bbab13a04e1e8694
+      - uses: ./.github/actions/setup-python-env
+        id: setup_python
+        with:
+          interpreter: shipped  # the SQLite and journal mode fresh installs run
+      - name: The stores run WAL here
+        shell: bash
+        run: python -c "import pathlib, sys, tempfile; from ouroboros import store; probe = pathlib.Path(tempfile.mkdtemp()) / 'probe.sqlite'; probe.touch(); mode = store._journal_mode(probe, store.TIER_ENFORCED); print('stores run', mode); sys.exit(mode != sys.argv[1])" WAL
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: ${{ !cancelled() }}
+        id: setup_node
+        with:
+          node-version: '22'
+      - name: Fetch the release run's shard plan
+        id: fetch_plan
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        timeout-minutes: 3
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 -I -S scripts/ci_shard_plan.py --fetch --out "$RUNNER_TEMP/shard-plan"
+          --repo "$GITHUB_REPOSITORY" --run-id "49922750789" --run-attempt "1" --sha "dc1fc663feb1651e27c55f05bbab13a04e1e8694"
+      - name: Run tests (parallel — one xdist pass with resource groups; everything but serial("exclusive"))
+        id: tests_parallel
+        timeout-minutes: 90
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && steps.fetch_plan.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/ci_retry.py --evidence-dir "${{ runner.temp }}/ci-evidence/parallel" --accepted tests/accepted_failures.json -- python scripts/run_tests.py --lane-pass parallel tests/ -q --tb=short --ci-evidence-dir="${{ runner.temp }}/ci-evidence/parallel" --default-suite-shard=4/4
+      - name: Run tests (serial — the serial("exclusive") tests alone, one process)
+        id: tests_serial
+        timeout-minutes: 90
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && steps.fetch_plan.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/ci_retry.py --evidence-dir "${{ runner.temp }}/ci-evidence/serial" --accepted tests/accepted_failures.json -- python scripts/run_tests.py --lane-pass exclusive tests/ -q --tb=short --ci-evidence-dir="${{ runner.temp }}/ci-evidence/serial" --default-suite-shard=4/4
+      - name: Save macOS evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: macos-four
+          path: ${{ runner.temp }}/ci-evidence/
+          retention-days: 7
+          if-no-files-found: error
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 195
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: dc1fc663feb1651e27c55f05bbab13a04e1e8694
+      - name: Require the tagged commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = dc1fc663feb1651e27c55f05bbab13a04e1e8694
       - uses: ./.github/actions/setup-python-env
         with:
-          profile: build
-          interpreter: shipped
-      - name: Compare two requests and switch rooms in the native viewer
-        shell: pwsh
+          interpreter: shipped  # the SQLite and journal mode fresh installs run
+          install-project: 'false'
+        id: setup_python
+      # tests/test_separate_ui_browser.py runs the interface behind a real Caddy. The official
+      # release asset is pinned by the SHA-256 GitHub publishes for it (its SHA-512 is the line in
+      # the release's signed caddy_<version>_checksums.txt). A missing Caddy is no tolerated skip:
+      # this step fails, and the host UI test shards do not start.
+      - name: Install digest-pinned Caddy
+        id: install_caddy
+        timeout-minutes: 5
+        shell: bash
         env:
-          PYTHONUTF8: '1'
-          OUROBOROS_WINDOWS_DESKTOP_QA: '1'
-          OUROBOROS_CONTEXT_REPORT_QA_ARTIFACT_DIR: ${{ runner.temp }}/native-context-report
+          CADDY_VERSION: 2.11.7
+          CADDY_SHA256: 727b91701a392de6ebc5027509f548bf39979e5216340d0faed8fa5e69c84f8b
         run: |
-          $evidence = $env:OUROBOROS_CONTEXT_REPORT_QA_ARTIFACT_DIR
-          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
-          $xml = Join-Path $evidence 'native-context-report.xml'
-          python -m pytest -o addopts="" -o junit_family=xunit1 -q -rs -s -p no:randomly "--junitxml=$xml" `
-            'tests/test_context_report_native_window.py::test_native_beautiful_context_switches_to_single_request_project'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          [xml]$report = Get-Content -Raw -Encoding UTF8 $xml
-          $suite = $report.SelectSingleNode('//testsuite')
-          $measured = $report.SelectSingleNode('//testcase/properties/property[@name="native_context_report"]')
-          if ([int]$suite.tests -ne 1 -or [int]$suite.skipped -ne 0 -or -not $measured) {
-            Write-Host "::error::the native viewer case did not run: tests=$($suite.tests) skipped=$($suite.skipped)"
-            exit 1
-          }
-          foreach ($name in @('logs-entry.png', 'logs-entry-answered.png', 'a-compared.png', 'b-after-switch.png')) {
-            if (-not (Test-Path -LiteralPath (Join-Path $evidence $name) -PathType Leaf)) {
-              Write-Host "::error::missing native screenshot: $name"
-              exit 1
-            }
-          }
-          "### Beautiful Context on Windows WebView2`n`n``````json`n$($measured.value)`n``````" >> $env:GITHUB_STEP_SUMMARY
-      - name: Keep native screenshots and JUnit
+          set -euo pipefail
+          ARCHIVE="$RUNNER_TEMP/caddy_${CADDY_VERSION}_linux_amd64.tar.gz"
+          TOOL_DIR="$RUNNER_TEMP/caddy-$CADDY_VERSION"
+          curl --fail --location --silent --show-error \
+            "https://github.com/caddyserver/caddy/releases/download/v$CADDY_VERSION/caddy_${CADDY_VERSION}_linux_amd64.tar.gz" \
+            --output "$ARCHIVE"
+          python -c 'import hashlib,sys; p,e=sys.argv[1:]; a=hashlib.sha256(open(p,"rb").read()).hexdigest(); raise SystemExit(0 if a == e else f"Caddy digest mismatch: {a} != {e}")' \
+            "$ARCHIVE" "$CADDY_SHA256"
+          mkdir -p "$TOOL_DIR"
+          tar -xzf "$ARCHIVE" -C "$TOOL_DIR" caddy
+          "$TOOL_DIR/caddy" version | grep -F "v$CADDY_VERSION "
+          echo "path=$TOOL_DIR/caddy" >> "$GITHUB_OUTPUT"
+      - name: Fetch the release run's shard plan
+        id: fetch_plan
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        timeout-minutes: 3
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 -I -S scripts/ci_shard_plan.py --fetch --out "$RUNNER_TEMP/shard-plan"
+          --repo "$GITHUB_REPOSITORY" --run-id "49922750789" --run-attempt "1" --sha "dc1fc663feb1651e27c55f05bbab13a04e1e8694"
+      # The reviewed Node, Playwright's packages, browsers and the browser tools' pinned Chromium. Every
+      # download has a ten-minute attempt and one retry; dpkg installs once from the fetched archives and is
+      # never stopped there (#2895). The three download stages take at most 62 minutes of this step's ceiling.
+      - name: Install UI smoke Chromium and WebKit
+        id: install_browsers
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        timeout-minutes: 70
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node --pinned-chromium chromium webkit
+      # Ubuntu 23.10+ runners restrict unprivileged user namespaces through AppArmor, so the pinned
+      # Chrome for Testing shell cannot start its sandbox there ("No usable sandbox!"). Allow them for
+      # this host before the lane, whose observer views drive the built-in browser in Chromium
+      # (tests/test_observer_view_browser.py), so the lane and the tools smoke after it prove Chromium
+      # with its sandbox on (#2735); a host that keeps the restriction gets the typed refusal the
+      # product discloses, as the Docker lane checks.
+      - name: Let Chromium's sandbox start on this runner
+        id: chromium_sandbox
+        if: ${{ !cancelled() && steps.install_browsers.outcome == 'success' }}
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      # `--session-timeout` stops the session BETWEEN tests, so a slow shard still
+      # ends through its session finish: the guard names the nodes it did not run
+      # and the evidence is exported. The per-test timeout (SIGALRM on this Linux
+      # runner) fails only a test that hangs. scripts/ci_retry.py retries each failed
+      # test once outside the lane guard and records FLAKY tests in verdict.json; the
+      # `ui-smoke` reconciliation reads that verdict, never a hidden red.
+      # Native tab-visibility cases need a display even though most tests are headless.
+      # The packages installed above include Playwright's Xvfb; keep it around both retry rounds.
+      # Each safe_test invocation keeps its own run directory (custom frames, startup logs) under
+      # ci-raw, outside the proof; a retry round's go beneath its retry-<k> (scripts/ci_retry.py).
+      - name: Run complete host UI lane with collection and availability guards
+        id: ui_tests
+        if: >-
+          ${{ !cancelled() && steps.fetch_plan.outcome == 'success' &&
+          steps.install_caddy.outcome == 'success' && steps.chromium_sandbox.outcome == 'success' }}
+        timeout-minutes: 90
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUROBOROS_RUN_UI_SMOKE: "1"
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          # The reviewed Node the install step staged (scripts/ci_browser_install.py --pinned-node).
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+          SEPARATE_UI_CADDY: ${{ steps.install_caddy.outputs.path }}
+        run: >-
+          xvfb-run -a python -I -S scripts/ci_retry.py --evidence-dir "${{ runner.temp }}/ci-evidence/ui/host" --accepted tests/accepted_failures.json --
+          python -I -S scripts/safe_test.py --evidence-dir "${{ runner.temp }}/ci-raw/ui/host"
+          -- python -m pytest tests/ -m ui_browser --require-ui-browser -vv --tb=short --timeout=900
+          --ui-browser-shard=11/20 --session-timeout=4500
+          --junitxml="${{ runner.temp }}/ci-private/ui/host.xml"
+          --ci-evidence-dir="${{ runner.temp }}/ci-evidence/ui/host"
+      - name: Require this shard's lane proof
+        id: ui_proof
+        if: ${{ !cancelled() && steps.ui_tests.outcome != 'skipped' }}
+        shell: bash
+        run: test -s "${{ runner.temp }}/ci-evidence/ui/host/results.json"
+      - name: Upload UI test evidence
+        id: ui_evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: native-context-report-windows
-          path: ${{ runner.temp }}/native-context-report/
+          name: ui-eleven
+          path: ${{ runner.temp }}/ci-evidence/ui/
+          retention-days: 7
           if-no-files-found: error
