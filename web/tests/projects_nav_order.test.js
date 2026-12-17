@@ -241,13 +241,19 @@ for (const mode of ['Find', 'Show more']) {
         let pageOpen;
         const context = vm.createContext({ ws: { on(_event, fn) { pageOpen = fn; } }, stateSnapshots, projectsNav: nav,
             readStateSnapshot, markProjectActivityUnknown() {}, queueMicrotask,
-            pendingBootRead: () => Promise.resolve(), refreshDictionary() {}, loadVersion() {} });
+            pendingBootRead: () => Promise.resolve(), refreshDictionary() {}, loadVersion() {},
+            destroyed: false, leaving: false, document: { hidden: false } });
         const listener = appSource.match(/^ws\.on\('open',[\s\S]*?(?=^ws\.on\('close')/m);
         assert.ok(listener);
-        vm.runInContext(`let activitySocketDisconnected; ${liftApp('refreshProjectsNav')}\n${listener[0]}`, context);
+        const reader = readFileSync(new URL('../modules/chat.js', import.meta.url), 'utf8')
+            .match(/async function refreshHeaderControlState\([^]*?\n    \}/);
+        assert.ok(reader, 'the room header reader in chat.js');
+        vm.runInContext(`let activitySocketDisconnected; ${liftApp('refreshProjectsNav')}\n${listener[0]}\n${reader[0]}`, context);
         let wire;
-        pageOpen({ offerStateRead(initial) { wire = initial(() => true); } });
-        const room = context.refreshProjectsNav();  // a room registered after app.js asks for its own forced read
+        const openEvent = { offerStateRead(initial) { wire = initial(() => true); } };
+        pageOpen(openEvent);
+        const room = context.refreshHeaderControlState(openEvent);  // the room registered after app.js
+        delete openEvent.offerStateRead;  // like WS, end the offer before any deferred work
         const [answer] = await Promise.all([wire, room]);
         await turn();
         assert.equal(answer.state.sha, 'on-open');

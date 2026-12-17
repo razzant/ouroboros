@@ -600,10 +600,10 @@ export function createChatInstance({
 
     // A page-wide state read taken after this room's own change, coalesced behind one in flight (app.js polls). Hidden, it
     // waits to be shown (`handleVisibility`).
-    async function refreshHeaderControlState() {
+    async function refreshHeaderControlState(openEvent) {
         if (destroyed || leaving) return;
         if (document.hidden) { await (shownAgain ||= new Promise(resolve => { showAgain = resolve; })); if (destroyed || leaving) return; }
-        const request = await stateSnapshots.gate(true);
+        const request = await stateSnapshots.gate(true, openEvent);
         if (request) await readStateSnapshot(stateSnapshots, request);
     }
 
@@ -3212,7 +3212,7 @@ export function createChatInstance({
         // A body polled during a real outage may predate the restart.
         if (isReconnect && reason === 'reconnect') hostStart.forget();
         mainWaiting?.setConnected(true);
-        refreshHeaderControlState(); chatDecision.look(true);
+        refreshHeaderControlState(msg); chatDecision.look(true);
         syncChatStatus();
         // Main owes a changed-code notice even if away at first open; a Project mounted later owes none.
         if (isReconnect && !wsHasConnectedOnce && !isMain) pendingRestartNotice = '';

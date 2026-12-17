@@ -527,11 +527,13 @@ export function createChatDecision({
             : requestedAt === undefined && !canonical && !stale && !partial ? Date.now() : -Infinity;
         const answerable = ANSWERABLE_QUIZ_STATES.includes(msg.state || msg.quiz_state);
         const readAt = dispatchOrder === undefined && answerable ? seenAt : -Infinity;
+        // A named census vouches only in the look that preceded its dispatch, even for a copy mounted later by the pill.
+        const confirmsLook = canonical && connected && (dispatchOrder === undefined ? seenAt > lookAt : dispatchOrder > lookOrder);
+        const censusLook = confirmsLook && answerable && dispatchOrder !== undefined ? lookOrder : undefined;
         if (prior) {
-            // A named census vouches only in the look that preceded its dispatch. It does not lend a wall-clock trust stamp.
-            if (canonical && connected && (dispatchOrder === undefined ? seenAt > lookAt : dispatchOrder > lookOrder)) {
+            if (confirmsLook) {
                 prior.needsValidation = false; prior.offered = true; delete prior.card.dataset.authorityStale;
-                if (dispatchOrder !== undefined && answerable) prior.censusLook = lookOrder;
+                if (censusLook !== undefined) prior.censusLook = censusLook;
             }
             prior.readAt = Math.max(prior.readAt, readAt);
             updateMirror(prior, msg, false, fullReadAt);
@@ -555,7 +557,7 @@ export function createChatDecision({
         // left: the reopen's census or the copy's own read decides it (setConnected).
         const needsValidation = stale || !connected || (!canonical && forgotten);
         // `offered`: the owner has had this copy's live form. One mounted withheld has not, until proven.
-        const view = { key, row: {}, observedAt: Date.now(), readAt, timer: null,
+        const view = { key, row: {}, observedAt: Date.now(), readAt, censusLook, timer: null,
             needsValidation, offered: !needsValidation,
             revalidationPending: false, revalidationFailed: false };
         mirrorRow(view, msg, false, fullReadAt);
@@ -631,10 +633,10 @@ export function createChatDecision({
     // `canonical`: the row is the current census's; `stale`: an older read's, so the copy mounts
     // withheld and takes its form only from its own canonical read. `requestedAt`: Main's history read that carried it
     // or census request that carried it. Only a full read dates the absence of delivery facts; only live uses arrival time.
-    function appendQuestionPointer(msg, { canonical = false, stale = false, requestedAt, partial = canonical } = {}) {
+    function appendQuestionPointer(msg, { canonical = false, stale = false, requestedAt, partial = canonical, dispatchOrder } = {}) {
         if (!isMain || !insertMessageNode) return false;
         return onDomWrite(() => {
-            const bubble = buildQuestionPointer(msg, canonical, stale, requestedAt, partial);
+            const bubble = buildQuestionPointer(msg, canonical, stale, requestedAt, partial, dispatchOrder);
             if (!bubble) return false;
             const inserted = insertMessageNode(bubble) !== false;
             onQuestionsChanged();

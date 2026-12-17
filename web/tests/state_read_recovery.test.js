@@ -173,8 +173,22 @@ test('a read whose body never arrives fails once at its lifetime, releasing its 
     assert.deepEqual([p.unavailable.length, tr.calls.length], [1, 2], 'no timer of a settled read fires later');
 });
 
+test('an ordinary forced read queues a follow-up even before the current transport starts', async (t) => {
+    const tr = transport([{ hang: 'fetch' }, { body: FRESH }]);
+    withFetch(t, tr.fetch);
+    const p = page();
+    const first = p.read();
+    const later = p.read(true);  // e.g. a child frame after admission, before its transport starts
+    await flush();
+    assert.equal(tr.calls.length, 1);
+    tr.calls[0].release(FIRST);
+    await Promise.all([first, later]);
+    assert.deepEqual(p.applied, ['first', 'fresh'], 'a normal force cannot take the earlier request’s observation stamp');
+    assert.equal(tr.calls.length, 2);
+});
+
 for (const moved of [false, true]) {
-    test(`a promoted follow-up ${moved ? 'cannot cover' : 'covers'} a forced reader ${moved ? 'across a newer order' : 'before dispatch'}`, async (t) => {
+    test(`a promoted follow-up ${moved ? 'cannot cover' : 'covers'} a socket-open read ${moved ? 'across a newer order' : 'before dispatch'}`, async (t) => {
         const tr = transport([{ hang: 'fetch' }, { body: FIRST }, { body: FRESH }]);
         withFetch(t, tr.fetch);
         const p = page();
@@ -183,7 +197,8 @@ for (const moved of [false, true]) {
         const queued = p.read(true);
         p.snapshots.retire();  // promotes queued synchronously, before its transport starts
         if (moved) p.snapshots.begin();  // projectsNav.noteChange takes a newer order after a confirmed pin
-        await Promise.all([offline, queued, p.read(true), p.read()]);
+        const [, , wire] = await Promise.all([offline, queued, p.snapshots.readForOpen(() => true), p.read()]);
+        assert.equal(wire.response.ok, true, 'version got the same current response');
         assert.equal(tr.calls[0].signal.aborted, true);
         assert.equal(tr.calls.length, moved ? 3 : 2);
         assert.deepEqual(p.applied, moved ? ['first', 'fresh'] : ['first']);
@@ -334,6 +349,7 @@ test('the real room header, app open listener and WS share one post-retire wire 
     view.pause(); view.resume();  // disconnected: only reattach, no synthetic open or history reset
     const offline = observe(appRefreshProjectsNav(main.stateSnapshots)(false));
     await flush();
+    const promoted = observe(appRefreshProjectsNav(main.stateSnapshots)(true));
     open();  // now app's retire/offer runs before the room listener
     await flush();
     assert.equal(tr.calls.length, 4, 'only one post-open read after the hung offline poll');
@@ -341,9 +357,11 @@ test('the real room header, app open listener and WS share one post-retire wire 
     assert.equal(tr.calls[3].url, '/api/state?bindings_since=boot%2Bmap');
     tr.calls[3].release({ ...FIRST, sha: 'current' });
     await flush();
+    assert.equal(promoted.settled, true, 'version and reattached room joined the promoted owner, not a second read');
     assert.equal(main.stateSnapshots.latest()?.marker, 'first');
     assert.equal(header.mock.calls.at(-1).arguments[0].spent_usd, 0.5);
-    assert.equal(gate.mock.calls.filter((call) => call.arguments[0] === true).length, 2, 'the mounted room forced a read on both opens');
+    assert.equal(gate.mock.calls.filter((call) => call.arguments[0] === true).length, 3,
+        'the mounted room asked on both opens, besides the ordinary force that was promoted');
     assert.equal(tr.calls.length, 4);
 });
 
@@ -403,6 +421,76 @@ for (const [name, reattach, between] of [
         await flush();
         assert.equal(submits, between === 'none' ? 1 : 0, 'only proof in the current look can submit without a detail that answers');
         if (between !== 'answer') assert.equal(tr.calls.length, 3, 'no extra state poll was required');
+    });
+}
+
+for (const changedLook of ['none', 'during-read', 'after-mount', 'reconnect']) {
+    test(`the waiting pill opens a terminal Project question and checks actual answer dispatch: ${changedLook}`, async (t) => {
+        const { ws, open } = socketFixture(t);
+        const css = globalThis.CSS;
+        globalThis.CSS = { escape: String };  // all fixture ids consist of selector-safe characters
+        t.after(() => { globalThis.CSS = css; });
+        const question = { task_id: 'project-task', quiz_id: 'q1', project_id: 'alpha', project_chat_id: 7,
+            project_name: 'Alpha', ts: '2023-11-13T00:00:00Z', question: 'Take it?', options: ['Yes', 'No'],
+            quiz_state: 'expired_terminal' };
+        const tr = transport([{ body: FIRST }, { body: { sha: 'same' } }, { hang: 'fetch' }],
+            (url) => ({ ...chatHistory(url), profile_scope: PREVIEW_SCOPE }));
+        const wire = tr.fetch, answers = [];
+        let unavailableDetails = 0;
+        tr.fetch = (url, init) => {
+            if (String(url).startsWith('/api/tasks/project-task')) {
+                unavailableDetails += 1;
+                return Promise.resolve({ ok: false, status: 503 });
+            }
+            if (url === '/api/decisions' && init?.method === 'POST') {
+                answers.push(JSON.parse(init.body));
+                return Promise.resolve({ ok: true, json: async () => ({ ok: true, state: 'answered', answered_index: 0 }) });
+            }
+            return wire(url, init);
+        };
+        const view = roomSocket(ws);
+        const main = mountRoom(t, tr, 1, view);
+        await flush();
+        attachAppState(t, ws, main.stateSnapshots);
+        const connect = () => {
+            open();
+            ws.ws.onmessage({ data: JSON.stringify({ type: 'connection_profile', profile_scope: PREVIEW_SCOPE }) });
+        };
+        connect();
+        await flush();
+        const at = Date.now();
+        ws.ws.close();
+        view.pause(); view.resume();  // app admits the shared read before Main's reopening look
+        connect();
+        await flush();
+        assert.equal(tr.calls.length, 3, 'one GET for this socket open');
+        if (changedLook === 'during-read') window.dispatchEvent(new Event('focus'));
+        tr.calls[2].release({ sha: 'same', current_questions: [question], current_questions_complete: true });
+        await flush();
+        const card = () => main.chat.page.querySelector('.project-question-card');
+        assert.equal(card(), null, 'the saved history never mounted this question');
+        if (changedLook === 'reconnect') {
+            ws.ws.close();
+            connect();  // no answer from this socket's census yet
+            await flush();
+            assert.equal(tr.calls.length, 4);
+        }
+        const pill = main.chat.page.querySelector('.chat-question-nav');
+        assert.equal(pill.hidden, false);
+        pill.click();  // actual navigator, not a call to buildQuestionPointer or syncCurrentQuestions
+        await flush();
+        const option = card()?.querySelector('.chat-quiz-option');
+        assert.ok(option, 'the pill mounted the complete form');
+        assert.equal(answers.length, 0, 'landing was not an answer');
+        if (changedLook === 'after-mount') window.dispatchEvent(new Event('focus'));
+        if (changedLook !== 'reconnect') assert.equal(option.disabled, false);
+        option.click(); option.click();
+        await flush();
+        assert.equal(Date.now(), at, 'look and transport ordering are tested within one wall-clock millisecond');
+        assert.ok(unavailableDetails > 0, 'the exact question detail was unavailable');
+        assert.deepEqual(answers.map(({ decision_id, option_index }) => [decision_id, option_index]),
+            changedLook === 'none' ? [['quiz:project-task:q1', 0]] : [], 'only the current look’s census can replace the detail check');
+        if (changedLook === 'none') assert.equal(unavailableDetails, 1, 'landing looked for a row address; answering did not recheck');
     });
 }
 
@@ -693,6 +781,41 @@ test('Main\'s socket-open read, queued behind a hung read, runs at once when app
     assert.equal(tr.calls.length, 2);
     assert.equal(main.stateSnapshots.latest()?.marker, 'fresh');
     assert.deepEqual(main.unavailable, [], 'retirement painted nothing unavailable');
+});
+
+test('visible Evolution joins a real socket open but its normal return still queues a fresh read', async (t) => {
+    const { ws, open } = socketFixture(t);
+    const tr = transport([{ hang: 'fetch' }, { hang: 'fetch' }, { body: FRESH }]);
+    withFetch(t, tr.fetch);
+    const env = installDomDouble();
+    const docEvents = new EventTarget();
+    env.doc.addEventListener = docEvents.addEventListener.bind(docEvents);
+    env.doc.removeEventListener = docEvents.removeEventListener.bind(docEvents);
+    const mount = env.doc.createElement('div');
+    env.doc.body.append(mount);
+    let evolution;
+    const snapshots = createStateSnapshotSequencer((body) => evolution.hydrateStateSnapshot(body));
+    attachAppState(t, ws, snapshots);
+    evolution = initEvolution({ ws, mount, state: { activePage: 'dashboard', dashboardActiveSubtab: 'evolution' }, stateSnapshots: snapshots });
+    t.after(() => { evolution.dispose(); env.restore(); });
+
+    open();  // the real app listener registers before Evolution, whose read must join it
+    await flush();
+    assert.equal(tr.calls.length, 1);
+    tr.calls[0].release({ sha: 'shared' });
+    await flush();
+    assert.equal(ws._lastSha, 'shared');
+    assert.equal(tr.calls.length, 1, 'Evolution did not queue a second read on open');
+
+    const read = appRefreshProjectsNav(snapshots)(false);
+    docEvents.dispatchEvent(new Event('visibilitychange'));  // normal return after admission but before transport
+    await flush();
+    assert.equal(tr.calls.length, 2);
+    tr.calls[1].release(FIRST);
+    await read;
+    await flush();
+    assert.equal(tr.calls.length, 3, 'return without socket proof queues the ordinary follow-up');
+    assert.equal(snapshots.latest()?.marker, 'fresh');
 });
 
 test('Evolution reads the request the sequencer names and recovers after a read whose body never arrives', async (t) => {

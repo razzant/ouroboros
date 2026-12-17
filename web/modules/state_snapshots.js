@@ -9,18 +9,18 @@ import { nextRevisionOrder } from './chat_timeline_order.js';
  * Responses may finish in either order; once generation N applies, an older
  * generation can no longer mutate any projection. requestedAt stays the
  * wall-clock stamp of admission for existing live-observation barriers. A
- * mounted Main question compares its current look to actual dispatch order,
- * so listeners sharing an open can run in either order within one millisecond.
+ * Main question named by a census compares its look to actual dispatch order,
+ * whether already mounted or opened from the waiting pill.
  *
- * `gate(force)` is the page-wide single-flight admission for the readers: it
+ * `gate(force, openEvent)` is the page-wide single-flight admission for readers: it
  * resolves to a request when the caller may read now. A periodic tick that
  * lands while a read is in flight is never queued: it resolves to null once
  * that read settles, so a caller that only needs some fresh read to have
  * landed (the boot prefetch before the socket opens) may await it. A forced
- * caller can join an undispatched read only before a newer order was requested.
- * Otherwise it shares ONE follow-up starting when the in-flight read settles — the
+ * caller shares ONE follow-up starting when the in-flight read settles — the
  * first forced caller receives that request, the others resolve to null once
- * the follow-up has applied or failed. `readForOpen()` observes that same flight's wire outcome;
+ * the follow-up has applied or failed. Only listeners of the actual socket open can also join
+ * an undispatched read of the current generation. `readForOpen()` observes that flight's wire outcome;
  * its waiters (including joiners) all receive the outcome, or null if the flight is retired.
  * `readForRecovery(signal, socketOpen)` neither joins nor holds the gate; only its successful
  * body can publish. The offered read and its retries publish only while their socket is still open.
@@ -101,9 +101,9 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
         if (next) next.resolve(open());
         done.resolve(wire);
     };
-    const admit = (force) => {
+    const admit = (force, opening) => {
         if (!inflight) return { flight: open(), owns: true };
-        if (!force || (!inflight.dispatched && inflight.request.generation === requestedGeneration)) {
+        if (!force || (opening && !inflight.dispatched && inflight.request.generation === requestedGeneration)) {
             return { flight: inflight, owns: false };
         }
         const owns = !followUp;
@@ -119,13 +119,14 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
             previous?.controller.abort();
             tell();
         },
-        gate(force = false) {
-            const { flight, owns } = admit(force);
+        gate(force = false, openEvent) {
+            // WS removes its offer before a held or resumed room can replay the open.
+            const { flight, owns } = admit(force, typeof openEvent?.offerStateRead === 'function');
             if (owns && flight.request) return Promise.resolve(flight.request);
             return Promise.resolve(flight).then(({ request, done }) => owns ? request : done.promise.then(() => null));
         },
         async readForOpen(socketOpen) {
-            const { flight, owns } = admit(true);
+            const { flight, owns } = admit(true, true);
             const reading = await flight;
             if (socketOpen) reading.socketOpen = socketOpen;
             const { request, done } = reading;
