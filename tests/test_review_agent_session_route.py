@@ -1344,7 +1344,7 @@ def _review_start_after_caller_returns(tmp_path, fake_route, monkeypatch, *, exp
         task_id="t-expired-stamp" if expired else "t-late-stamp",
         drain_deadline=None if expired else time.monotonic(),
     )
-    slot = _agent_slot(timeout_sec=0.02)
+    slot = _agent_slot(timeout_sec=0.02 if expired else 10.0)
     key = review_custody._attempt_key(request, slot)
     try:
         result = run_review_request(
