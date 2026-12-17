@@ -116,6 +116,9 @@ def test_a_button_reaches_the_council_as_its_card_showed_it(harness):
     assert (f"[answer q1] chose (1) Ship — {shown} (the choice is my human's; the option's words are the asking task's) "
             '— "After the tests."') in view
     assert _quiz_text({"type": "quiz_answer", "quiz": answer}) == '[answer q1] chose (1) Ship — "After the tests."'
+    computer = {**answer, "options": ["Run once"], "option_details": ["On this computer"], "computer_offer": True}
+    shown = _quiz_text({"type": "quiz_answer", "quiz": computer}, provenance=True)
+    assert "Run once — On this computer" in shown and "the option's words are the host's" in shown
 
 
 @pytest.mark.parametrize("native_hint", [100_000, 1_000])

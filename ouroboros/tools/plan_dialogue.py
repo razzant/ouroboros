@@ -227,10 +227,12 @@ def _quiz_text(row: dict, *, provenance: bool = False) -> str:
         return f"[secret request {qid}] {secret_outcome_summary(quiz)}"  # host metadata: plugin and field ids, never a value
     if row.get("type") == "quiz_answer":
         index = quiz.get("answered_index")
-        # The choice is my human's; an offered option's words, its detail included, are the asking task's,
-        # never theirs. Only the council's snapshot says so and shows the detail: room views keep their bytes
-        # (and their cached prefix).
-        label = " (the choice is my human's; the option's words are the asking task's)" if provenance else ""
+        # A press chooses another author's words. Only the council's snapshot spells this out
+        # and shows the detail: ordinary room views keep their bytes and their cached prefix.
+        from ouroboros.answer_facts import host_written_card
+
+        author = "the host's" if host_written_card(quiz) else "the asking task's"
+        label = f" (the choice is my human's; the option's words are {author})" if provenance else ""
         options = [button["label"] for button in _offered(quiz)] if provenance else options
         chosen = (f"chose ({index + 1}) {options[index]}{label}"
                   if isinstance(index, int) and 0 <= index < len(options)

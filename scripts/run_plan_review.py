@@ -135,7 +135,7 @@ def _run(args: argparse.Namespace) -> str:
         sent = ("\n\n".join(extract_plain_text_from_content(message["content"]) for message in packet) if packet
                 else prepared.delivery["slot_session_tasks"][first])
         return "\n".join([
-            sep, "PLAN ASK DRY RUN (deliveries assembled; NOTHING dispatched, nothing written)", sep,
+            sep, "PLAN ASK DRY RUN (deliveries assembled; NOTHING dispatched)", sep,
             json.dumps({
                 **config, "body": body, "body_note": body_note,
                 "participants": [{"seat_id": p.seat_id, "model": str(p.slot.model), "owner_marked": p.owner_marked,
