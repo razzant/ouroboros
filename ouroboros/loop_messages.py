@@ -597,16 +597,18 @@ def owner_authority_kinds(entries: List[Dict[str, Any]]) -> List[str]:
     """Typed kinds of drained mailbox entries that carry owner authority.
 
     Context-only task mail (a host system frame, a descendant's escalation, an
-    independent task) wakes the mind but is not the owner's input — the same
-    provenance boundary the ordinary drain uses for the owner corpus. Passive
-    carriage (``owner_mailbox.passive_mail``: a row another work answers) neither
-    wakes nor enters the corpus, so it never holds acceptance or the seal open.
+    independent task) and note-only ``tell_task`` relays wake the mind but are
+    not the owner's input — the same provenance boundary the ordinary drain uses
+    for the owner corpus. Passive carriage (``owner_mailbox.passive_mail``: a row
+    another work answers) neither wakes nor enters the corpus, so it never holds
+    acceptance or the seal open.
     """
     from ouroboros.owner_mailbox import CONTEXT_ONLY_TASK_PROVENANCES, KIND_OWNER_TEXT, KIND_TASK_MESSAGE, passive_mail
+    from ouroboros.owner_relay import is_plain_relay_note
 
     kinds: List[str] = []
     for entry in entries:
-        if passive_mail(entry):
+        if passive_mail(entry) or is_plain_relay_note(entry):
             continue
         kind, provenance = str(entry.get("kind") or KIND_OWNER_TEXT), str(entry.get("provenance") or "ancestor_task")
         if kind != KIND_TASK_MESSAGE or provenance not in CONTEXT_ONLY_TASK_PROVENANCES:
