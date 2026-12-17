@@ -514,10 +514,10 @@ def enable_tools(
         return _publish_tool_result(ctx, ToolResult(
             status="blocked" if hidden else "error",
             code="ACCESS_BLOCKED" if hidden else "UNKNOWN_TOOL", text=text))
+    _note_opened(ctx, [*shown, *loaded])  # a schema printed beside a load that did not fit was still opened
     if unfit:
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="TOOL_SCHEMA_LIMIT",
                                                     text="⚠️ TOOL_SCHEMA_LIMIT: nothing new fits this request.\n" + text))
-    _note_opened(ctx, [*shown, *loaded])
     return _with_lead_fact(ctx, [schema["function"] for schema in shown.values()], text)
 
 
