@@ -78,6 +78,38 @@ def test_a_result_still_returns_after_its_copy_went_and_git_collected_the_dirty_
     assert (source / "new.bin").exists() is not drift and (drift or (source / "new.bin").read_bytes() == b"child\x00image")
 
 
+def test_the_recorded_base_of_a_file_result_answers_only_once_git_cannot(case, monkeypatch):
+    """While Git can read the base commit, its own answer checks the recorded side; a base it collected is answered by
+    the capture's record, which must name the path as the result does."""
+    from ouroboros.workspace_file_outputs import file_output_changes, prepare_file_outputs
+
+    _, source, data, _ = case
+    monkeypatch.setattr("ouroboros.workspace_patch_capture._PATCH_FILE_REFERENCE_BYTES", 64)
+    (source / "data.bin").write_bytes(b"other\x00" * 64)
+    git(source, "add", "data.bin")
+    git(source, "commit", "-qm", "another base")
+    other = git(source, "rev-parse", "HEAD").decode().strip()
+    (source / "data.bin").write_bytes(b"a\x00" * 64)
+    git(source, "commit", "-qam", "the base")
+    folder, task = admit(case, "child", "parent")
+    (folder / "data.bin").write_bytes(b"b\x00" * 64)
+    published, manifest = publish_capture(data, task)
+    rows, recorded = file_output_changes(manifest, published), manifest["baseline_entries"]
+    base, gone = task["workspace_copy"]["baseline_sha"], "1" * len(other)
+    assert [row["path"] for row in rows] == ["data.bin"] == list(recorded)
+
+    def prepared(baseline, entries):
+        with prepare_file_outputs(rows, source, baseline_sha=baseline, baseline_entries=entries) as outputs:
+            return outputs.paths
+
+    assert prepared(base, recorded) == prepared(gone, recorded) == ["data.bin"]
+    with pytest.raises(ValueError, match="baseline mismatch"):
+        prepared(other, recorded)
+    for entries in (None, {}):
+        with pytest.raises(subprocess.CalledProcessError):
+            prepared(gone, entries)
+
+
 def test_nested_copy_sees_parent_work_and_bubbles_child_delta(case):
     _, source, _, _ = case
     child, child_task = admit(case, "child", "parent")

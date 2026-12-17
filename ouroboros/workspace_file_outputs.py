@@ -619,10 +619,13 @@ class PreparedFileOutputs:
                 basis = pair[0]
             elif row.get("git_checkout_preimage") is True:
                 raise ValueError(f"original file-result preimage unavailable; recapture the retained workspace: {relative}")
-            elif baseline_entries is not None and (relative in baseline_entries) == (row["before"] is not None):
-                basis = row["before"]  # the capture recorded both sides of its base; Git may have collected that commit
             else:
-                basis = _git_side(self.target, baseline_sha, relative) if baseline_sha else row["before"]
+                try:
+                    basis = _git_side(self.target, baseline_sha, relative) if baseline_sha else row["before"]
+                except subprocess.CalledProcessError:  # Git collected the base: the capture's record of it answers
+                    if baseline_entries is None or (relative in baseline_entries) != (row["before"] is not None):
+                        raise
+                    basis = row["before"]
             _validate_side(basis)
             if not _matches(basis, row["before"], exact_mode=exact):
                 raise ValueError(f"file-result baseline mismatch: {relative}")
