@@ -1,9 +1,8 @@
 """Compact public projections for ``GET /api/tasks`` list rows and queue snapshots.
 
 Full task envelopes live behind ``GET /api/tasks/{id}`` (``ouroboros tasks show``).
-The listing and ``?queue_only=1`` surfaces drop megabyte evidence, prompt/contract
-duplication, and raw pause custody so list reads stay small across Desktop, mobile,
-Telegram Mini App, and CLI consumers.
+List rows summarize swarm receipts before the public deep copy, then compact other
+known evidence and custody fields. Queue-only reads skip task results entirely.
 """
 from __future__ import annotations
 
@@ -108,8 +107,50 @@ def _compact_metadata(meta: Any) -> Dict[str, Any]:
     return out
 
 
-def compact_list_row(row: Dict[str, Any]) -> Dict[str, Any]:
-    """Compact ``GET /api/tasks`` list projection (detail endpoint keeps the full document)."""
+def _swarm_receipt_summary(receipt: Dict[str, Any], task_id: Any) -> Dict[str, Any]:
+    summary: Dict[str, Any] = {"summary_only": True}
+    if isinstance(task_id, str) and task_id:
+        summary["detail_task_id"] = task_id
+    if (state := receipt.get("state")) in ("closed", "provisional"):
+        summary["state"] = state
+    if type(revision := receipt.get("revision")) is int and revision >= 0:
+        summary["revision"] = revision
+    if isinstance(coverage := receipt.get("coverage"), dict):
+        measured: Dict[str, Any] = {}
+        if (tree := coverage.get("tree")) in ("complete", "unknown"):
+            measured["tree"] = tree
+        if type(actors := coverage.get("actors_observed")) is int and actors >= 0:
+            measured["actors_observed"] = actors
+        if measured:
+            summary["coverage"] = measured
+    if isinstance(refused := receipt.get("refused_starts"), list):
+        summary["refused_starts_count"] = len(refused)
+    return summary
+
+
+def _compact_swarm_fields(row: Dict[str, Any]) -> Dict[str, Any]:
+    receipt, comparison = row.get("swarm_receipt"), row.get("swarm_comparison")
+    if receipt is None and comparison is None and "swarm_comparison_omitted" not in row:
+        return row
+    out = dict(row)
+    out.pop("swarm_comparison_omitted", None)  # this marker belongs to the projection
+    if isinstance(receipt, dict):
+        out["swarm_receipt"] = _swarm_receipt_summary(receipt, row.get("task_id"))
+    elif receipt is not None:
+        out.pop("swarm_receipt")  # a malformed value is no receipt
+    if comparison is not None:
+        out.pop("swarm_comparison")
+        out["swarm_comparison_omitted"] = True  # the row's task_id opens the full text in detail
+    return out
+
+
+def compact_list_row(row: Dict[str, Any], *, project_public: bool = False) -> Dict[str, Any]:
+    """Compact a task row; on HTTP reads use the shared public adapter before the remaining cuts."""
+    row = _compact_swarm_fields(row)
+    if project_public:
+        from ouroboros.outcomes import public_task_result
+
+        row = public_task_result(row)
     out: Dict[str, Any] = {}
     for key, value in row.items():
         if key in LIST_ROW_DROPPED_FIELDS:
