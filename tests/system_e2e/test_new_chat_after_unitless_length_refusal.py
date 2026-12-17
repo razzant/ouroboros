@@ -500,10 +500,16 @@ def table(result: dict) -> str:
 
 def run_scenario(clone: pathlib.Path, root: pathlib.Path, scenario: str) -> dict:
     """The scenario's new rooms on one running server; each turn's wire read from the model's own record."""
+    from ouroboros import project_registry_recovery
+
     refuse_at = THRESHOLD[scenario]  # the scenario's fixed line, one and the same for baseline and candidate
     rooms_names = ROOMS[scenario]
     data = root / "server" / "data"
     data.mkdir(parents=True, exist_ok=True)
+    # The new chat IDs overlap the Project range. Establish an empty registry while the
+    # profile is still empty, before the story makes a missing registry ambiguous (#4387).
+    project_registry_recovery.initialize_new_root(data)
+    assert project_registry_recovery.registry_path(data).is_file()
     lay_authored_pages(data, STORY_ROOMS, STORY_TOKENS)  # the memory carrier, before the server's first boot
     with ZaiLikeModel(refuse_at=refuse_at) as model:
         # The loopback model shows no program: the owner's consent for its address lets Main send (as tests/_first_contact.py).
