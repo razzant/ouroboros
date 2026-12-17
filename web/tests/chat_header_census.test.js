@@ -413,8 +413,8 @@ test('the initial language change keeps Connecting until the chat observes an ou
     } finally { applyPayload({ language: 'en' }); fx.instance.destroy(); restoreDom(fx.prior); }
 });
 
-test('a room returned from Settings during an outage repaints reconnect chrome without an open or census', async () => {
-    const fx = makeInstance({ windowEvents: true, readState: false, retained: true, state: { serverAnswers: true } });
+test('a room returned from Settings during an outage repaints reconnect chrome without an open or census', async t => {
+    const fx = makeInstance({ windowEvents: true, readState: false, retained: true, state: { serverAnswers: true, history: [] } });
     const rooms = createRoomRetirement({ instances: new Map() });
     const en = { language: 'en' };
     const fr = { language: 'fr', entries: {
@@ -430,7 +430,8 @@ test('a room returned from Settings during an outage repaints reconnect chrome w
         const english = ['server answers', 'The server answers, but live updates cannot connect.', 'Reconnecting… · server answers'];
         const french = ['le serveur répond', 'Le serveur répond mais le direct est indisponible.', 'Reconnexion… · le serveur répond'];
         assert.deepEqual(labels(), english);
-        await fx.settle();
+        // Main defers its opening history read. Count requests only after that page has actually painted.
+        await t.waitFor(() => assert.ok(fx.instance.hasPaintedHistory()));
         const calls = fx.calls.slice();
         for (const [payload, before, after] of [[fr, english, french], [en, french, english]]) {
             rooms.suspend(fx.instance); // Same leave-then-pause as Main behind Settings.
