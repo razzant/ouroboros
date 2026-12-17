@@ -333,6 +333,8 @@ def setting_effect(key: str) -> str:
         return "now"
     if (key in ROUTE_SETTING_KEYS and key != MODEL_CONTEXT_WINDOWS_KEY) or key == LOCAL_FALLBACK_ONLY_KEY:  # it moves the chain
         return "next_call"
+    if key == "OUROBOROS_EXTRA_CA_BUNDLE":  # also a Claudexor's next own start (claudexor_ca), never a restart of ours
+        return "next_task_engine"
     return "next_task"
 
 

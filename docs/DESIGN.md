@@ -3536,14 +3536,12 @@ mark of its source and `Source · how it pays`, and a chevron; one line under th
 running work. The source's mark is its one picture: no tile, globe or glyph of its own stands beside the value. A
 role of a list (Other work) is a row: its name over what it does, its value at the end.
 
-**No page-wide Save, no page draft.** A switch (an entry's too), a strip and a choice act when pressed; a typed
-value is written when its field is left, and its line says `Saved`, the value it replaced and `Undo` (a
-secret: `Saved` alone). A change that waits says when in that line, as the server answers: from the next model
-call or wake, to new tasks, after restart, on the local model's restart; while a restart waits the row shows both
-values. A refusal keeps the typed text and says why. Raising Access, lowering a Safety level, opening to the
-network, turning automatic grants on, updating the local runtime past the version Ouroboros is verified with and a
-removal ask first. An editor of several fields and the owner's rules
-keep their own Save.
+**No page-wide Save, no page draft.** Switches (including entries'), strips and choices write on press; typed
+values write on leaving the field. The line shows `Saved`, the prior value and `Undo` (secrets: `Saved` only).
+It names delays from the server: next model call or wake, new tasks (and the next owned Claudexor start), app or
+local model restart. Pending restart shows both values. A refusal keeps the typed text and says why. Raising
+Access, lowering a Safety level, opening to the network, turning automatic grants on, updating the local runtime
+past the verified version and removal ask first. Multi-field editors and the owner's rules keep their own Save.
 
 **Claudexor engines** (a Settings page beside Accounts and keys): an engine runs Claude Code, Codex,
 Cursor and subscription models with its own computer's sign-ins; models paid by key use none and are called from this

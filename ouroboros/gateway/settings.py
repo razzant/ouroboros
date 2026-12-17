@@ -234,7 +234,7 @@ from ouroboros.settings_scales import (
 def _effect_buckets(all_changed: list) -> tuple:
     """Keep the legacy live/later flags; per-row timing comes from the same label function."""
     return ([key for key in all_changed if setting_effect(key) in {"now", "next_call"}],
-            [key for key in all_changed if setting_effect(key) in {"next_task", "next_wake"}])
+            [key for key in all_changed if setting_effect(key) in {"next_task", "next_task_engine", "next_wake"}])
 
 
 def _merge_settings_payload(current: Dict[str, Any], body: Dict[str, Any],

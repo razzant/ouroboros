@@ -33,7 +33,7 @@ EFFECTS = {"OUROBOROS_RUNTIME_MODE": "restart", "OUROBOROS_SERVER_HOST": "restar
            "OUROBOROS_UI_DIR": "restart", "OUROBOROS_TASK_REVIEW_MODE": "next_task",
            "OUROBOROS_REVIEW_MAX_CYCLES": "next_task", "OUROBOROS_SAFETY_MODE": "next_task",
            "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "next_task", "OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS": "now",
-           "OUROBOROS_NETWORK_PASSWORD": "now", "OUROBOROS_EXTRA_CA_BUNDLE": "next_task"}
+           "OUROBOROS_NETWORK_PASSWORD": "now", "OUROBOROS_EXTRA_CA_BUNDLE": "next_task_engine"}
 
 
 class FakeSettings:
