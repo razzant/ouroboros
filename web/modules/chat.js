@@ -5,7 +5,7 @@ import { clearReloadParams } from './layers.js';
 import { fluentIcon } from './page_icons.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { createRoomHeader, roomBarHtml } from './chat_header.js';
-import { createChatStatus } from './chat_status.js';
+import { createChatStatus, paintLatestButton, refreshLatestLabels } from './chat_status.js';
 import { placeRoomEdges, ROOM_EDGE_HTML, watchRoomEdges } from './page_header.js';
 import { pageLabel } from './pages.js';
 import { showToast } from './toast.js';
@@ -483,7 +483,7 @@ export function createChatInstance({
         }
     }
     let activeLiveGroupId = '';
-    const { mountTyping, seedStatus, syncChatStatus, updateRoomWork, withHistoryRoomUpdate, typingVisible,
+    const { mountTyping, seedStatus, syncChatStatus, retranslateStatus, updateRoomWork, withHistoryRoomUpdate, typingVisible,
         historyUpdating, noteHistoryActivity, measureTimelinePin,
         hideTypingIndicatorOnly } = createChatStatus({ statusBadge, ws, hostStart, workState: () => workState,
         liveCardRecords, pendingSubmissions, catchingUp: () => catchUp.active, isAway: () => leaving,
@@ -2512,20 +2512,13 @@ export function createChatInstance({
         requestAnimationFrame(() => { loadReflowQueued = false; if (!destroyed) reading.reflow(); });
     }, true);
 
-    // ↓: navigation, coalesced remote activity (not a live region), and busy/Retry for the present read (style.css).
     function updateScrollButton() {
         if (!scrollBottomBtn) return;
         _hasNewActivity &&= !reading.nearBottom(ACTUAL_BOTTOM_TOLERANCE_PX);
         const busy = reading.returning;
         const retry = historyWindow?.failed || catchUp.retry && !historyWindow?.waiting;
-        const label = busy ? 'Loading latest messages…' : retry ? 'Retry loading latest messages'
-            : _hasNewActivity ? 'New activity — scroll to latest message'
-            : 'Scroll to latest message';
-        scrollBottomBtn.setAttribute('aria-label', label);
-        scrollBottomBtn.title = label;
-        scrollBottomBtn.setAttribute('aria-busy', String(busy));
-        if (scrollActivityDot) scrollActivityDot.hidden = !_hasNewActivity;
-        scrollBottomBtn.classList.toggle('visible', isInstanceVisible() && (busy || retry || !reading.nearBottom() || (!reading.stick && historyWindow?.gaps)));
+        const visible = Boolean(isInstanceVisible() && (busy || retry || !reading.nearBottom() || (!reading.stick && historyWindow?.gaps)));
+        paintLatestButton(scrollBottomBtn, scrollActivityDot, { visible, busy, retry, newActivity: _hasNewActivity });
     }
     // Freshness gates reads, not retained movement.
     function presentHeld() {
@@ -2635,7 +2628,7 @@ export function createChatInstance({
     const syncComposerReserve = () => updateMessagesPadding();
     inputArea?.addEventListener('ouro:composer-reserve', syncComposerReserve);
     installChatResizeObservers();
-    const unwatchEdges = watchRoomEdges(globalThis.window, () => placeRoomEdges(pageHeader, inputArea));
+    const unwatchEdges = watchRoomEdges(window, () => placeRoomEdges(pageHeader, inputArea), () => refreshLatestLabels(scrollBottomBtn));
 
     // Open Project room's feed holds the keys (app.js focusProjectRoom), focus drawn as two corners
     // (style.css): a pointer in panel quiets them; any key restores them (Back to reading from the
@@ -2829,6 +2822,7 @@ export function createChatInstance({
         });
     }
     const handleHistoryLanguage = () => withStableViewport(() => {
+        retranslateStatus();
         syncLoadOlderControl();
         for (const record of liveCardRecords.values()) {
             renderLiveCardMeta(record);  // its line's own words (modelWords, clockLabel)
@@ -3354,6 +3348,7 @@ export function createChatInstance({
             installChatResizeObservers();
             reviewHydrator.resume(); drawOwedTimelines();
             if (outageAway) { const doubted = outageAway; outageAway = null; showOutage(doubted); }
+            else if ((ws.socket ?? ws).isConnected?.() === false) retranslateStatus(); // no open to repaint
             roomProfile.stayed();  // an opening's saved text owed since paints at once (chat_preview.js)
             holdHidden();
         },

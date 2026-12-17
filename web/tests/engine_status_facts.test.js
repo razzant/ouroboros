@@ -137,6 +137,20 @@ test('store failures retain existing facet and runtime diagnoses without promoti
     }
 });
 
+test('a store failure and an Extra CA refusal do not erase an unread roster', () => {
+    const snapshot = status();
+    snapshot.daemon.store.integrity = 'failed';
+    snapshot.daemon.extra_ca = { refused: 'file_unreadable' };
+    snapshot.reads.accounts = 'not_read';
+    const line = serviceBannerLine({ snapshot, reads: snapshot.reads, everSettled: true,
+        unavailableNote: (facet, { subject } = {}) => statusUnavailableNote(snapshot.reads[facet], { facet, subject }) });
+    assert.match(line.text, /Your agents and subscription limits were read normally/);
+    assert.match(line.text, /agent accounts were not read for this view/);
+    assert.equal(line.text.split('Store integrity failed').length, 2);
+    assert.equal(line.text.split('Extra certificate bundle not used at startup').length, 2);
+    assert.equal(line.tone, 'warn');
+});
+
 test('invalid partial values do not imply healthy zero or an unlimited default', () => {
     const payload = status();
     payload.daemon.loop = { windowMs: null, delay: null, utilization: 2 };

@@ -8,7 +8,7 @@ import test from 'node:test';
 
 import { SAFETY_LEVELS } from '../modules/consciousness_words.js';
 import { getNotifier } from '../modules/notifications.js';
-import { forgetSettingRows, readSettings, settingsRow } from '../modules/settings_controls.js';
+import { forgetSettingRows, outcomeLine, readSettings, settingsRow } from '../modules/settings_controls.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { policyValueLabel } from '../modules/settings_policy.js';
 import { HOME_ROWS, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
@@ -23,7 +23,7 @@ const deferred = () => { let resolve; const promise = new Promise((done) => { re
 const EFFECTS = { OUROBOROS_RUNTIME_MODE: 'restart', OUROBOROS_SERVER_HOST: 'restart', OUROBOROS_SAFETY_MODE: 'next_task',
     OUROBOROS_CONSCIOUSNESS_SAFETY_MODE: 'next_task', OUROBOROS_TASK_REVIEW_MODE: 'next_task', OUROBOROS_NETWORK_PASSWORD: 'now',
     OUROBOROS_SAFETY_OWNER_RULES: 'next_task', OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS: 'now', OUROBOROS_UI_DIR: 'restart',
-    OUROBOROS_MAX_WORKERS: 'now', OUROBOROS_EXTRA_CA_BUNDLE: 'next_task' };
+    OUROBOROS_MAX_WORKERS: 'now', OUROBOROS_EXTRA_CA_BUNDLE: 'next_task_engine' };
 
 /** A settings server: the document (the password masked, as the server masks it), the owner endpoints with their
  *  receipts (a secret's withheld), what a read derives from them, and Show's read of the stored password. */
@@ -818,8 +818,18 @@ test('Advanced holds what an installation rarely changes, and About the reset in
         await advanced.container.fire('change', { target: field });
         await settle();
     };
-    await type('OUROBOROS_EXTRA_CA_BUNDLE', '/etc/ssl/extra.pem');
-    assert.equal(advanced.line('OUROBOROS_EXTRA_CA_BUNDLE'), 'Saved · applies to new tasks · was none');
+    const bundle = 'OUROBOROS_EXTRA_CA_BUNDLE';
+    const path = '/etc/ssl/extra.pem';
+    const caMore = advanced.row(bundle).querySelector('.settings-row-more');
+    assert.equal(caMore?.tagName, 'details');
+    assert.ok(caMore.querySelector('.settings-row-copy')?.textContent.trim(), 'More contains the CA help');
+    await type(bundle, path);
+    assert.deepEqual(advanced.server.writes('/api/settings').at(-1), { [bundle]: path });
+    // The real row must forward the server effect through the save path, not fall back to the older next_task default.
+    const saveLine = (effect) => outcomeLine(rowById(bundle), { state: 'saved', old: '', effect }).text;
+    const caLine = advanced.line(bundle);
+    assert.equal(caLine, saveLine('next_task_engine'));
+    assert.notEqual(caLine, saveLine('next_task'), 'the engine start effect must remain visible');
     await type('OUROBOROS_UI_DIR', '/srv/ui');
     assert.equal(advanced.line('OUROBOROS_UI_DIR'), 'Saved · applies after restart');
     assert.equal(advanced.meta('OUROBOROS_UI_DIR'), 'Running: the built-in interface · after restart: /srv/ui');

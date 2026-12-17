@@ -154,20 +154,15 @@ test('unreachable is NOT stopped: only a genuinely stopped daemon gets the stopp
         assert.deepEqual(readsFor(payloadOf({ state })),
             { catalog: READ_NOT_READ, accounts: READ_NOT_READ, quota: READ_NOT_READ },
             `${state} genuinely means nobody was asked`);
-        // The CALM sentence, and it stops at what this state establishes:
-        // nobody asked. WHY nobody asked — a stopped daemon, a runtime awaiting
-        // repair, a foreign daemon on the stale port, an ownership problem — is
-        // the tab banner's job, because only the daemon state can tell those
-        // apart and `foreign_daemon` lands here with a daemon that IS running.
-        assert.match(statusUnavailableNote(READ_NOT_READ).text, /daemon was not asked/);
+        // The facet note names the missing observation; the service line explains why.
+        assert.match(statusUnavailableNote(READ_NOT_READ).text, /were not read for this view/);
         assert.doesNotMatch(statusUnavailableNote(READ_NOT_READ).text, /could not be read/);
     }
     // …and the WORDING per state, which is what the owner actually reads.
     const wording = (state) => statusUnavailableNote(
         facetReadState(payloadOf({ state }), FACET_ACCOUNTS), { facet: FACET_ACCOUNTS }).text;
-    // A stopped daemon is the calm branch — and it still names no diagnosis:
-    // "was not asked" is all this read state establishes.
-    assert.match(wording('stale'), /daemon was not asked/);
+    // A stopped daemon leaves a calm facet gap, not a failed request.
+    assert.match(wording('stale'), /were not read for this view/);
     assert.doesNotMatch(wording('stale'), /not running/);
     // A global refusal is the coarse state, not the calm one: a read that DID
     // happen and did not land must never be dressed as a read nobody
@@ -285,12 +280,9 @@ test('a surface renders more than one facet, and the note names the second gap t
 
 test('each unavailable read state has ONE shared sentence, and an ok read has none', () => {
     const down = statusUnavailableNote(READ_NOT_READ);
-    // NOT READ = never asked. It is NOT a diagnosis: a runtime that needs
-    // repair, a foreign daemon and an ownership problem all land here, and
-    // once the backend stamps `reads` per facet a RUNNING daemon can leave
-    // one facet unasked. Naming a cause here would be a lie in all four cases.
-    assert.match(down.text, /daemon was not asked/);
-    assert.doesNotMatch(down.text, /is not running/);
+    // Not read includes both unasked and superseded reads; do not name either cause.
+    assert.match(down.text, /were not read for this view/);
+    assert.doesNotMatch(down.text, /is not running|was not asked|never checked|could not be read/);
     assert.match(down.text, /saved choices are unchanged/);
     assert.doesNotMatch(down.text, /not in discovery/);
 
@@ -307,7 +299,7 @@ test('each unavailable read state has ONE shared sentence, and an ok read has no
     const coarse = statusUnavailableNote(READ_INDETERMINATE);
     assert.match(coarse.text, /did not finish answering/);
     assert.doesNotMatch(coarse.text, /not running/);
-    // All four are distinct: "nobody asked", "the request died", "this read
+    // All four are distinct: "no current reading", "the request died", "this read
     // refused", "the answer did not complete and we cannot say which read".
     assert.equal(new Set([down.text, dead.text, refused.text, coarse.text]).size, 4);
 
@@ -322,7 +314,7 @@ test('each unavailable read state has ONE shared sentence, and an ok read has no
     // The note names the facet it is about, so three surfaces can share it.
     // D-10: the subject is "agents", not "coding agents" — the same
     // subscriptions build presentations and run arbitrary tasks.
-    assert.match(statusUnavailableNote(READ_NOT_READ, { facet: FACET_CATALOG }).text, /your agents were never checked/);
+    assert.match(statusUnavailableNote(READ_NOT_READ, { facet: FACET_CATALOG }).text, /Your agents were not read for this view/);
     assert.doesNotMatch(statusUnavailableNote(READ_NOT_READ, { facet: FACET_CATALOG }).text, /coding/);
     assert.match(statusUnavailableNote(READ_NOT_READ, { facet: FACET_QUOTA }).text, /subscription limits/);
 
@@ -332,7 +324,7 @@ test('each unavailable read state has ONE shared sentence, and an ok read has no
     assert.ok('action' in down);
 });
 
-test('a store over a stopped daemon reports every facet as never-read', async () => {
+test('a store over a stopped daemon reports every facet as not read', async () => {
     const store = createClaudexorStatusStore({
         fetchImpl: async () => okResponse(STOPPED), doc: fakeDoc(),
     });
@@ -353,9 +345,9 @@ test('the store says the right sentence for EVERY daemon state it can be served'
     // and the panel announced a daemon that was not running.
     const cases = [
         ['running', READ_OK, null],
-        ['stale', READ_NOT_READ, /daemon was not asked/],
-        ['not_provisioned', READ_NOT_READ, /daemon was not asked/],
-        ['foreign_daemon', READ_NOT_READ, /daemon was not asked/],
+        ['stale', READ_NOT_READ, /were not read for this view/],
+        ['not_provisioned', READ_NOT_READ, /were not read for this view/],
+        ['foreign_daemon', READ_NOT_READ, /were not read for this view/],
         ['unreachable', READ_INDETERMINATE, /did not finish answering/],
         ['error', READ_INDETERMINATE, /did not finish answering/],
         ['', READ_INDETERMINATE, /did not finish answering/],
@@ -1667,7 +1659,7 @@ test('a passive answer that served nothing retires a Refresh reading even beside
     passive = passiveOf(NOT_RUNNING); // then it stops before the next lifecycle read
     await store.observe();
     assert.equal(store.resourceAction(target).resourceRead, false, 'the quiet answer hid a later failure from the reading');
-    assert.match(store.unavailableNote(FACET_ACCOUNTS).text, /daemon was not asked/, 'the lifecycle read\'s unread facet still speaks');
+    assert.match(store.unavailableNote(FACET_ACCOUNTS).text, /were not read for this view/, 'the lifecycle read\'s unread facet still speaks');
     store.dispose();
 });
 
@@ -1692,7 +1684,7 @@ test('a facet held as answered is not kept quiet: a later passive failure beside
     store.dispose();
 });
 
-test('an answer the host discarded keeps the held facet; a daemon nobody asked still says so', async () => {
+test('an answer the host discarded keeps the held facet; an actually unasked read still reports a gap', async () => {
     let passive = passiveOf(), full = loginPolicyStatus(['codex']);
     const store = createClaudexorStatusStore({ doc: null, fetchImpl: async url =>
         okResponse(url.includes('view=quota') ? passive : full) });
@@ -1709,7 +1701,7 @@ test('an answer the host discarded keeps the held facet; a daemon nobody asked s
     for (const name of [FACET_CATALOG, FACET_ACCOUNTS, FACET_QUOTA]) assert.equal(store.facet(name), READ_OK, name);
     full = STOPPED_STATUS; passive = passiveOf(NOT_RUNNING);
     await store.refresh(); await store.observe();
-    assert.match(store.unavailableNote(FACET_ACCOUNTS).text, /daemon was not asked/);
+    assert.match(store.unavailableNote(FACET_ACCOUNTS).text, /were not read for this view/);
     store.dispose();
 });
 

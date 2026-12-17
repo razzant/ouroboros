@@ -11,10 +11,11 @@ import {
     restartOffered,
     restartOutcomeNote,
 } from '../modules/claudexor_restart.js';
-import { RESTART_ENDPOINT, createClaudexorStatusStore } from '../modules/claudexor_status_store.js';
+import { RESTART_ENDPOINT, STATUS_ENDPOINT, WAKE_ENDPOINT, createClaudexorStatusStore } from '../modules/claudexor_status_store.js';
 import {
     destroyHarnessAccounts,
     initHarnessAccounts,
+    serviceBannerLine,
 } from '../modules/harness_accounts.js';
 
 const fakeResponse = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
@@ -187,6 +188,122 @@ test('a typed refusal says nothing was restarted; a lost answer does not claim t
         typed.store.dispose();
         lost.store.dispose();
     }
+});
+
+const statusWithCA = extra_ca => ({ ...STATUS_UP, daemon: { ...STATUS_UP.daemon, extra_ca } });
+const REFUSED_CA = { refused: 'file_unreadable', given: [], kept: [] };
+const GIVEN_CA = { given: ['NODE_EXTRA_CA_CERTS'], kept: [] };
+const certificateFact = (line) => (line.facts || []).find(([label]) => label === 'Extra certificates')?.[1];
+const STATUS_LOST = { error: 'ClaudexorUnavailable: Claudexor status failed' };
+
+for (const [name, oldCA, newCA, oldWords, newWords] of [
+    ['refusal', REFUSED_CA, GIVEN_CA, /Could not read the PEM file/, /Given as NODE_EXTRA_CA_CERTS/],
+    ['accepted bundle', GIVEN_CA, REFUSED_CA, /Given as NODE_EXTRA_CA_CERTS/, /Could not read the PEM file/],
+]) {
+    test(`a confirmed restart with missing status drops the old ${name} until a new status read`, async () => {
+        let nextFull, finishPassive;
+        let fullReads = 0;
+        const calls = [];
+        const store = createClaudexorStatusStore({ doc: null, fetchImpl: async (url, init = {}) => {
+            const method = init.method || 'GET';
+            calls.push([method, url]);
+            if (url === RESTART_ENDPOINT) return fakeResponse(200, { status: STATUS_LOST,
+                restart: { stop: 'stopped', serving: true, error: null, runs: { total: 3 } } });
+            if (url === `${STATUS_ENDPOINT}?view=quota`) return new Promise(resolve => { finishPassive = resolve; });
+            assert.equal(url, STATUS_ENDPOINT);
+            if (++fullReads === 1) return fakeResponse(200, statusWithCA(oldCA));
+            return new Promise(resolve => { nextFull = resolve; });
+        } });
+        const views = [[], []];
+        for (const events of views) store.subscribe(() => events.push(serviceBannerLine(store)));
+        const checkGap = () => {
+            for (const events of views) {
+                const gap = events.at(-1);
+                assert.match(gap.text, /Claudexor status failed/);
+                assert.doesNotMatch(gap.text, /Extra certificate bundle not used at startup/);
+                assert.equal(certificateFact(gap), undefined);
+            }
+        };
+        try {
+            await store.refresh();
+            assert.match(certificateFact(views[0].at(-1)), oldWords);
+            // A passive read already in flight can arrive after the stop; it is not a new lifecycle observation.
+            const passive = store.observe();
+            const note = await restartClaudexor({ store, fetchImpl: async () => fakeResponse(200, preview()), dialogImpl: async () => true,
+                onBusy: (busy) => { if (busy) assert.match(certificateFact(serviceBannerLine(store)), oldWords); } });
+            assert.deepEqual(note, { tone: 'ok', text: 'Claudexor restarted. 3 runs ended.' });
+            assert.equal(fullReads, 2, 'look for new status without waiting for another press or a poll');
+            checkGap(); // both surfaces are notified without waiting for either GET to land
+            finishPassive(fakeResponse(200, { view: 'quota', profiles: {}, quota: [], quota_absences: [],
+                reads: { accounts: 'ok', quota: 'ok' } }));
+            await passive;
+            checkGap();
+            assert.equal(store.snapshot.daemon.extra_ca, null);
+            const refresh = store.refresh(); // a second view joins the recovery GET
+            nextFull(fakeResponse(200, statusWithCA(newCA)));
+            await refresh;
+            for (const events of views) {
+                assert.match(certificateFact(events.at(-1)), newWords);
+                assert.doesNotMatch(events.at(-1).text, /Claudexor status failed/);
+            }
+            assert.deepEqual(calls, [['GET', STATUS_ENDPOINT], ['GET', `${STATUS_ENDPOINT}?view=quota`],
+                ['POST', RESTART_ENDPOINT], ['GET', STATUS_ENDPOINT]]);
+        } finally { store.dispose(); }
+    });
+}
+
+test('a confirmed stop retires the old CA even when the engine did not start again', async () => {
+    const calls = [];
+    let complete;
+    const store = createClaudexorStatusStore({ doc: null, fetchImpl: async (url, init = {}) => {
+        calls.push([init.method || 'GET', url]);
+        if (calls.length === 1) return fakeResponse(200, statusWithCA(GIVEN_CA));
+        if (url === RESTART_ENDPOINT) return fakeResponse(200, { status: STATUS_LOST,
+            restart: { stop: 'stopped', serving: false, error: 'daemon_spawn_failed' } });
+        return new Promise(resolve => { complete = resolve; });
+    } });
+    try {
+        await store.refresh();
+        const note = await restartClaudexor({ store, fetchImpl: async () => fakeResponse(200, preview()), dialogImpl: async () => true });
+        assert.match(note.text, /stopped and did not start again: daemon_spawn_failed/);
+        assert.equal(certificateFact(serviceBannerLine(store)), undefined);
+        assert.deepEqual(calls, [['GET', STATUS_ENDPOINT], ['POST', RESTART_ENDPOINT], ['GET', STATUS_ENDPOINT]]);
+        const failedRead = store.refresh();
+        complete(fakeResponse(503, { error: 'Status unavailable' }));
+        await failedRead;
+        assert.match(serviceBannerLine(store).text, /Status unavailable/);
+        assert.equal(certificateFact(serviceBannerLine(store)), undefined);
+        const read = store.refresh();
+        complete(fakeResponse(200, { ...statusWithCA(null), daemon: { state: 'stale', extra_ca: null },
+            reads: { catalog: 'not_read', accounts: 'not_read', quota: 'not_read' } }));
+        await read;
+        assert.match(serviceBannerLine(store).text, /daemon is not running/);
+        assert.equal(certificateFact(serviceBannerLine(store)), undefined);
+        assert.deepEqual(calls.slice(3), [['GET', STATUS_ENDPOINT]]);
+    } finally { store.dispose(); }
+});
+
+test('a refused restart, unconfirmed stop or ordinary wake refusal does not discard the held CA', async () => {
+    const calls = [];
+    const replies = [fakeResponse(200, statusWithCA(GIVEN_CA)), fakeResponse(409, { code: 'restart_in_progress', error: 'Busy' }),
+        fakeResponse(200, { status: STATUS_LOST, restart: { stop: 'unconfirmed', serving: true } }),
+        fakeResponse(503, { code: 'daemon_unreachable', error: 'Wake refused' })];
+    const store = createClaudexorStatusStore({ doc: null, fetchImpl: async (url, init = {}) => {
+        calls.push([init.method || 'GET', url]);
+        return replies.shift();
+    } });
+    try {
+        const held = await store.refresh();
+        const actions = [() => store.restart('token-a'), () => store.restart('token-b'), () => store.wake()];
+        for (const action of actions) {
+            assert.equal((await action()).ok, false);
+            assert.equal(store.snapshot, held);
+            assert.equal(store.error, '');
+            assert.match(certificateFact(serviceBannerLine(store)), /Given as NODE_EXTRA_CA_CERTS/);
+        }
+        assert.deepEqual(calls, [['GET', STATUS_ENDPOINT], ['POST', RESTART_ENDPOINT],
+            ['POST', RESTART_ENDPOINT], ['POST', WAKE_ENDPOINT]]);
+    } finally { store.dispose(); }
 });
 
 // ---- the button in the Accounts section ------------------------------------------------------

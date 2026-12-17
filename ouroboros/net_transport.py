@@ -13,11 +13,10 @@ httpx env-proxy mounts require it absent), the Anthropic-native ``requests`` lan
 every other platform, Windows included (``SO_KEEPALIVE`` only), keep their
 current behaviour — a disclosed residual.
 
-The same module owns the trust bundle: ``extra_ca_bundle`` merges the owner's
-``OUROBOROS_EXTRA_CA_BUNDLE`` PEM over certifi once and every first-party
-client (httpx transports here, the Anthropic ``requests`` lane, the GigaChat
-SDK, catalog and probe clients) verifies against that one path; remote MCP and
-its sign-in keep httpx's own trust and add the file to it (``extra_ca_context``).
+``OUROBOROS_EXTRA_CA_BUNDLE``: the model transports here, Anthropic via ``requests``, the GigaChat SDK,
+catalog and probe clients use ``extra_ca_bundle``'s merged path. Remote MCP, its sign-in and the app's pinned
+Node and Claudexor downloads add the file to httpx's own trust (``extra_ca_context``). A Claudexor we start
+reads the file itself (``claudexor_ca``).
 
 It also owns how an openai SDK client takes its target: ``openai_client_class`` gives a route
 the routing leaf declared keyless the SDK's keyless form, and a private compatible base URL with
@@ -37,6 +36,7 @@ import contextlib
 import contextvars
 import os
 import socket
+import stat
 import sys
 import threading
 import time
@@ -48,39 +48,44 @@ class ExtraCaBundleError(RuntimeError):
     """``OUROBOROS_EXTRA_CA_BUNDLE`` names a file that cannot serve as a trust anchor."""
 
 
+class ExtraCaBundleUnreadable(ExtraCaBundleError):
+    """The path cannot supply one stable, regular file to the certificate reader."""
+
+
 _EXTRA_CA_BUNDLE_KEY = "OUROBOROS_EXTRA_CA_BUNDLE"
 _merged_bundle_cache: Dict[Tuple[Any, ...], str] = {}
 _ssl_context_cache: Dict[str, Any] = {}
 
 
-def _extra_ca_path():
-    """The owner's file as a path, or None while the setting is empty."""
+def _extra_ca_path(value: Optional[str] = None):
+    """The owner's file as a path, or None while the setting is empty; ``value`` stands for the task's setting."""
     import pathlib
 
     from ouroboros.settings_integrity import runtime_setting
 
-    raw = str(runtime_setting(_EXTRA_CA_BUNDLE_KEY, "") or "").strip()
+    raw = str((runtime_setting(_EXTRA_CA_BUNDLE_KEY, "") if value is None else value) or "").strip()
     try:
         return pathlib.Path(raw).expanduser() if raw else None
     except RuntimeError as exc:  # a ``~user`` that names no account on this computer
-        raise ExtraCaBundleError(f"{_EXTRA_CA_BUNDLE_KEY} is not readable: {raw} ({exc})") from exc
+        raise ExtraCaBundleUnreadable(f"{_EXTRA_CA_BUNDLE_KEY} is not readable: {raw} ({exc})") from exc
 
 
 def _ca_file_identity(extra) -> Tuple[int, int, int, int, int]:
     """Identity and metadata for the loader and the merged-bundle cache; a read need not preserve atime."""
     try:
-        stat = extra.stat()
+        info = extra.stat()
     except (OSError, ValueError) as exc:  # ValueError: a path with a NUL byte
-        raise ExtraCaBundleError(f"{_EXTRA_CA_BUNDLE_KEY} is not readable: {extra} ({exc})") from exc
-    return (stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size)
+        raise ExtraCaBundleUnreadable(f"{_EXTRA_CA_BUNDLE_KEY} is not readable: {extra} ({exc})") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise ExtraCaBundleUnreadable(f"{_EXTRA_CA_BUNDLE_KEY} is not a regular file: {extra}")
+    return (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
 
 
-def _load_extra_ca(extra, context=None, *, identity=None) -> bytes:
+def load_extra_ca_file(extra, context=None, *, identity=None) -> bytes:
     """Validate the file's own certificates and add them to ``context`` when supplied, both with OpenSSL's
     ``cafile`` semantics. A bare revocation list loads but adds no certificate. Count in an unseeded context:
     a root already in the client's trust is also a valid file. This keeps ``TRUSTED CERTIFICATE`` auxiliary
-    trust and permits comments and a UTF-8 BOM. The returned bytes omit a leading BOM for the merged bundle."""
-    import os
+    trust and permits comments and a UTF-8 BOM. The bytes come back as stored, a byte-order mark included."""
     import re
     import ssl
 
@@ -100,29 +105,28 @@ def _load_extra_ca(extra, context=None, *, identity=None) -> bytes:
         raise ExtraCaBundleError(
             f"{_EXTRA_CA_BUNDLE_KEY} holds no loadable PEM certificate: {extra}{binary} ({exc})") from exc
     except (OSError, ValueError) as exc:  # ValueError: a path with a NUL byte
-        raise ExtraCaBundleError(f"{_EXTRA_CA_BUNDLE_KEY} is not readable: {extra} ({exc})") from exc
+        raise ExtraCaBundleUnreadable(f"{_EXTRA_CA_BUNDLE_KEY} is not readable: {extra} ({exc})") from exc
     # Both OpenSSL reads and the bytes for a merged bundle must belong to the same ordinary file revision.
     if _ca_file_identity(extra) != before:
-        raise ExtraCaBundleError(f"{_EXTRA_CA_BUNDLE_KEY} changed while it was read: {extra}; try again")
-    return extra_bytes.removeprefix(b"\xef\xbb\xbf")
+        raise ExtraCaBundleUnreadable(f"{_EXTRA_CA_BUNDLE_KEY} changed while it was read: {extra}; try again")
+    return extra_bytes
 
 
-def extra_ca_context():
+def extra_ca_context(value: Optional[str] = None):
     """httpx's own verifying context with the owner's file added, or None without the setting.
 
-    For clients that keep httpx's trust, remote MCP and its sign-in: the base is what an unconfigured httpx
-    client builds in this environment (``SSL_CERT_FILE`` or ``SSL_CERT_DIR`` when set, else certifi), with
-    certificate and hostname checks on, and the owner's certificates are loaded on top; proxies stay the
-    client's. Built from the file as it is at each call, never cached, so the next client trusts a replaced
-    file. Raises ``ExtraCaBundleError`` like ``extra_ca_bundle``.
+    Each call starts from httpx's default (``SSL_CERT_FILE`` or ``SSL_CERT_DIR`` when set, else certifi)
+    and rereads the file. Certificate and hostname checks stay on; the client chooses proxies as before.
+    ``value`` is the setting as the caller read it (app downloads, ``claudexor_ca``); otherwise use the
+    task's setting. Raises ``ExtraCaBundleError`` like ``extra_ca_bundle``.
     """
-    extra = _extra_ca_path()
+    extra = _extra_ca_path(value)
     if extra is None:
         return None
     import httpx
 
     context = httpx.create_ssl_context()
-    _load_extra_ca(extra, context)
+    load_extra_ca_file(extra, context)
     return context
 
 
@@ -149,7 +153,6 @@ def extra_ca_bundle() -> Optional[str]:
     extra = _extra_ca_path()
     if extra is None:
         return None
-    import os
     import pathlib
 
     from ouroboros.config import DATA_DIR
@@ -162,10 +165,9 @@ def extra_ca_bundle() -> Optional[str]:
         return cached
     import certifi
 
-    extra_bytes = _load_extra_ca(extra, identity=identity)
+    extra_bytes = load_extra_ca_file(extra, identity=identity).removeprefix(b"\xef\xbb\xbf")  # merged without a BOM
 
     import hashlib
-    import time
 
     from ouroboros.utils import write_bytes_atomic
 

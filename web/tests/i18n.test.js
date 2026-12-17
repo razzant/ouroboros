@@ -10,9 +10,11 @@ import * as acorn from './vendor/acorn.mjs';
 import { EXTERNAL_LINK_MARK } from '../modules/page_icons.js';
 import { externalLinkHtml } from '../modules/skill_presentation.js';
 import { mountSkillSignIn, signInEditorHtml } from '../modules/skill_sign_in.js';
+import { startFailureCause, startingStatus } from '../modules/host_starting_status.js';
 import {
     applyPayload, createTranslator, currentPayload, englishTag, entryText, flushMisses, fmt, fmtInto,
     localeDirection, lookupString, missKeyFor, pendingMisses, pluralSelectMap, setLanguage, setMissTransport, tr, translateString, tx,
+    patchChromeAttribute, patchChromeText,
     CODE_PREFIX, EXCLUDE_SELECTOR, SCOPE_SEPARATOR, SKIP_ROOTS, USER_CONTENT,
 } from '../modules/i18n.js';
 
@@ -362,6 +364,12 @@ class El {
 
     get textContent() { return this.childNodes.map((n) => (n.nodeType === 3 ? n.nodeValue : n.textContent)).join(''); }
 
+    get firstChild() { return this.childNodes[0] || null; }
+    get lastChild() { return this.childNodes.at(-1) || null; }
+    get title() { return this.getAttribute('title') ?? ''; }
+    set title(value) { this.setAttribute('title', value); }
+    hasAttribute(name) { return this.getAttribute(name) !== null; }
+
     getAttribute(name) {
         if (name.startsWith('data-')) {
             const key = name.slice(5).replace(/-([a-z])/g, (m, c) => c.toUpperCase());
@@ -592,13 +600,21 @@ function externalLinkFixture(html) {
 test('a Skills external link keeps the scoped pin saved with a typed arrow', (t) => {
     t.after(() => applyPayload(EN));
     const scope = '.skills-sheet';
+    const irrelevant = '.theme-sheet';
     applyPayload({ language: 'fr', english: false, entries: {
+        ['Light' + SCOPE_SEPARATOR + irrelevant]: { text: 'Clair', provenance: 'owner' },
         'Discussion': { text: 'Discussion ordinaire', provenance: 'owner' },
         'Discussion ↗': { text: 'Forum ↗', provenance: 'owner' },
         ['Discussion ↗' + SCOPE_SEPARATOR + scope]: { text: 'Espace de discussion ↗', provenance: 'owner' },
     } });
     const link = () => externalLinkFixture(externalLinkHtml('https://example.com/forum', 'Discussion'));
     const scoped = link();
+    const matched = [];
+    const closest = scoped.closest.bind(scoped);
+    scoped.closest = selector => {
+        if (selector === scope || selector === irrelevant) matched.push(selector);
+        return closest(selector);
+    };
     const ordinary = link();
     const bare = el('span', {}, 'Discussion');
     const mark = scoped.childNodes[1];
@@ -606,6 +622,7 @@ test('a Skills external link keeps the scoped pin saved with a typed arrow', (t)
     const translator = createTranslator();
     translator.applyTo(root);
     assert.deepEqual([text(scoped), text(ordinary), text(bare)], ['Espace de discussion ', 'Discussion ordinaire ', 'Discussion ordinaire']);
+    assert.deepEqual(matched, [scope], 'the earlier spelling is a candidate, the unrelated scope is not');
     assert.equal(scoped.childNodes[1], mark, 'the SVG-bearing mark is untouched; there is no typed arrow');
     translator.applyTo(root);
     assert.equal(text(scoped), 'Espace de discussion ');
@@ -1006,6 +1023,61 @@ test('re-applying the overlay to an unchanged inline composite writes nothing', 
     assert.equal(help.textContent, 'Введите код, например pt-BR, или название.');
     translator.restore(root);
     assert.equal(help.textContent, 'Type a code such as pt-BR or a name.');
+});
+
+test('equal producer paints keep the overlay text and labels; a new source can spell the old translation', (t) => {
+    t.after(() => applyPayload(RU));
+    applyPayload({ ...RU, entries: { Online: { text: 'Working' }, Working: { text: 'В работе' } } });
+    const button = el('button', { 'aria-label': 'Online' }, 'Online');
+    const translator = createTranslator();
+    translator.applyTo(button);
+    const text = button.firstChild;
+    const writes = [];
+    const set = button.setAttribute.bind(button);
+    button.setAttribute = (key, value) => { writes.push(value); set(key, value); };
+    patchChromeAttribute(button, 'aria-label', 'Online');
+    patchChromeText(button, 'Online');
+    assert.equal(button.firstChild, text, 'an equal app paint keeps the translated text node itself');
+    assert.equal(button.textContent, 'Working');
+    assert.deepEqual(writes, []);
+    patchChromeAttribute(button, 'aria-label', 'Working');
+    patchChromeText(button, 'Working');
+    translator.applyTo(button);
+    assert.equal(button.getAttribute('aria-label'), 'В работе');
+    assert.equal(button.textContent, 'В работе');
+    applyPayload({ ...RU, entries: { Working: { text: 'Travail' } } });
+    translator.applyTo(button);
+    assert.equal(button.getAttribute('aria-label'), 'Travail');
+    assert.equal(button.textContent, 'Travail');
+    translator.restore(button);
+    assert.equal(button.getAttribute('aria-label'), 'Working');
+    assert.equal(button.textContent, 'Working');
+});
+
+test('an equal failure badge paint keeps an opaque diagnostic out of translation and readable by Details', (t) => {
+    t.after(() => applyPayload(RU));
+    const error = 'Current facts store could not open';
+    const display = 'Хранилище не открылось';
+    applyPayload({ ...RU, entries: { [error]: { text: display } } });
+    const view = startingStatus({ phase: 'failed', error });
+    const badge = el('span', { class: 'status-badge failed', title: view.title }, view.text);
+    badge.dataset.tone = view.tone;
+    const translator = createTranslator();
+    patchChromeAttribute(badge, 'title', null, view.title);
+    translator.applyTo(badge);
+    patchChromeAttribute(badge, 'title', null, view.title);
+    assert.equal(badge.title, error);
+    // The badge can hold the failure even when no current snapshot supplies it to the Shade.
+    assert.equal(startFailureCause({ badge, ready: false, latest: null }), error);
+    patchChromeAttribute(badge, 'title', null, 'A newer boot failure');
+    translator.applyTo(badge);
+    assert.ok(!pendingMisses().includes('A newer boot failure'));
+    assert.equal(startFailureCause({ badge, ready: false, latest: null }), 'A newer boot failure');
+    badge.dataset.tone = 'online';
+    patchChromeAttribute(badge, 'title', null, '');
+    translator.restore(badge);
+    assert.equal(badge.title, '', 'a language restore cannot bring back the old failure');
+    assert.equal(startFailureCause({ badge, ready: true, latest: null }), null);
 });
 
 

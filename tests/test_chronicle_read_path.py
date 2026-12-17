@@ -7,6 +7,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -407,28 +408,55 @@ def _one_shot(store, terminal_only=False):
         return sorted(json.loads(db.execute(sql).fetchone()[0]))
 
 
-def _pages(monkeypatch, between=None):
-    """The rows of each tail page, as the index connection a reader is given answers it; ``between`` runs before
-    every page after the first, inside the reader's open read transaction."""
-    answers, real = [], ChronicleStore._index
+class _Answers(list):
+    """The rows each page answered; ``markers``: a weak reference to the marker of each page answered as bytes,
+    ``open``: whether a read transaction is."""
+
+
+class _Marker:
+    """Hangs on a page's buffer, which no weak reference reaches, and lives as long as the buffer does."""
+
+    def __init__(self, n):
+        self.n = n  # the page's place among the pages answered as bytes
+
+
+class _Buffer(bytes):
+    """A page's bytes as the reader is given them, with its marker."""
+
+
+def _pages(monkeypatch, between=None, statement="max(pos)"):
+    """The rows of each tail page (or each page of another ``statement``: the records'), as the index connection a
+    reader is given answers it; ``between`` runs before every page after the first, inside the reader's open read
+    transaction."""
+    answers, real = _Answers(), ChronicleStore._index
+    answers.markers, answers.open = [], False
 
     class Connection:
         def __init__(self, db):
             self.db = db
 
         def execute(self, sql, *args):
-            if "max(pos)" not in sql:
+            if statement not in sql:
                 return self.db.execute(sql, *args)
             if answers and between is not None:
                 between()
             row = self.db.execute(sql, *args).fetchone()
             answers.append(len(json.loads(row[0])))
+            if isinstance(row[0], bytes):  # kept by nothing here but its marker's weak reference
+                buffer = _Buffer(row[0])
+                buffer.marker = _Marker(len(answers.markers))
+                answers.markers.append(weakref.ref(buffer.marker))
+                row = (buffer, *row[1:])
             return SimpleNamespace(fetchone=lambda: row)
 
     @contextlib.contextmanager
-    def index(self):
-        with real(self) as db:
-            yield Connection(db)
+    def index(self, **kwargs):
+        with real(self, **kwargs) as db:
+            answers.open = True
+            try:
+                yield Connection(db)
+            finally:
+                answers.open = False
 
     monkeypatch.setattr(ChronicleStore, "_index", index)
     return answers
@@ -473,6 +501,66 @@ def test_a_writer_between_two_pages_waits_for_the_read_and_the_next_capture_hold
         assert store._pinned().tail_rows == whole + extra
 
 
+# --- the records in pages too: no answer the size of the chronicle, none parsed while the read is open ------------
+
+def _record_count(store):
+    import sqlite3
+
+    with contextlib.closing(sqlite3.connect(f"{store.index_path.as_uri()}?mode=ro", uri=True)) as db:
+        return db.execute("SELECT count(*) FROM records").fetchone()[0]
+
+
+@pytest.mark.parametrize("page", ["standard", "the count", "one less"])
+def test_a_capture_reads_the_records_in_pages_of_bytes_and_parses_them_after_its_read(tmp_path, monkeypatch, page):
+    """The records a page at a time by sequence, 2 000 a page as the store reads them, one statement a page answering
+    bytes (a whole answer as a string is four bytes a character for one astral character). A short page is the last:
+    ``count // size + 1`` statements, the empty one after an exact multiple's full last page included. Once the read
+    transaction closed the pages parse in turn, no buffer of a page before one alive when it does, and every reader
+    answers as the index does."""
+    store = ChronicleStore(tmp_path)
+    nested = _every_kind(store)
+    _note(store, "Ann \U0001F600")
+    outside, count = _readers(store, nested), _record_count(store)
+    assert chronicle_store._RECORD_PAGE == 2_000 and 2 < count < 2_000
+    size = {"standard": 2_000, "the count": count, "one less": count - 1}[page]
+    monkeypatch.setattr(chronicle_store, "_RECORD_PAGE", size)
+    answers, parsed, loads = _pages(monkeypatch, statement=chronicle_store._RECORD_PAGE_SQL), [], json.loads
+
+    def parse(text):
+        if isinstance(text, _Buffer):  # a records page: which, in a read still open or not, its earlier ones alive
+            n = text.marker.n
+            parsed.append((n, answers.open, sum(ref() is not None for ref in answers.markers[:n])))
+        return loads(text)
+
+    monkeypatch.setattr(chronicle_store, "json", SimpleNamespace(dumps=json.dumps, loads=parse))
+    with chronicle_store.capture(tmp_path):
+        inside = _readers(store, nested)
+    assert inside == outside and answers == [size] * (count // size) + [count % size], answers
+    assert parsed == [(n, False, 0) for n in range(count // size + 1)], parsed
+
+
+@pytest.mark.parametrize("locks", ["kernel", "name"])
+def test_a_writer_between_two_record_pages_waits_for_the_read(tmp_path, monkeypatch, locks):
+    """The record pages share the capture's one read transaction with its tables and tail pages: a zero-wait writer
+    between two of them is told busy, so all of them are one state of the index. Once the capture closed it stores."""
+    store = _tail_store(tmp_path)
+    notes = [_note(store, f"note {n}")["id"] for n in range(5)]
+    whole, state = _one_shot(store), store.tail_state()
+    extra, later = [[10, 110, "e" * 64, None, {"chat_id": 1}, None]], {**state, "upper": 111, "anchor": [110, "e" * 64]}
+    if locks == "name":
+        monkeypatch.setattr(chronicle_store, "kernel_file_locks_enforced", lambda *_a, **_k: False)
+    monkeypatch.setattr(chronicle_store, "_RECORD_PAGE", 2)
+    tried = []
+    answers = _pages(monkeypatch, lambda: tried.append(ChronicleStore(tmp_path).extend_tail(state, extra, later)),
+                     statement=chronicle_store._RECORD_PAGE_SQL)
+    with chronicle_store.capture(tmp_path):
+        assert [record["id"] for record in store.room_records("r")] == notes and store._pinned().tail_rows == whole
+    assert len(answers) > 2 and tried == [False] * (len(answers) - 1)  # refused before each page after the first
+    assert ChronicleStore(tmp_path).extend_tail(state, extra, later)
+    with chronicle_store.capture(tmp_path):
+        assert store._pinned().tail_rows == whole + extra
+
+
 # ---- one capture parses each record once; every reader takes its top level by copy, and nothing inside changes -------
 
 
@@ -506,6 +594,20 @@ def test_a_capture_parses_each_record_once(root):
         store.interpreted(kinds=("page",))
         work = section_spans()["work"]
     assert work["records_parsed"] and not work.get("records_parsed_again")
+
+
+def test_a_record_is_parsed_when_a_reader_first_asks_and_takes_the_place_of_its_stored_text(root):
+    """A capture parses no record before a reader asks for it and holds one form of each: the parsed record takes
+    the place of its stored text in the row, and the next reader parses nothing again."""
+    store = ChronicleStore(root)
+    with measured_sections(), capture(root):
+        rows = store._pinned().records
+        assert len(rows) > 1 and all(isinstance(row[5], str) for row in rows)
+        first, second = store.get(rows[-1][1]), store.get(rows[-1][1])
+        assert first == second == {**rows[-1][5], "sequence": rows[-1][0]} and first is not second
+        assert all(isinstance(row[5], str) for row in rows[:-1])  # the others wait for their readers
+        work = section_spans()["work"]
+    assert work["records_parsed"] == 1 and not work.get("records_parsed_again")
 
 
 def test_legacy_frontier_reuses_only_its_own_capture(tmp_path, monkeypatch):
@@ -631,12 +733,40 @@ def test_a_capture_s_readers_never_change_what_a_record_holds_inside(root, monke
     plain = chronicle_store._Snapshot.body
 
     def frozen(self, row):
-        known = row[0] in self.bodies
+        known = not isinstance(row[5], str)  # a parsed record has taken the place of the row's stored text
         parsed = plain(self, row)
         if not known:
-            parsed = self.bodies[row[0]] = _freeze(parsed)
+            parsed = row[5] = _freeze(parsed)
         return parsed
 
     monkeypatch.setattr(chronicle_store._Snapshot, "body", frozen)
     snapshot = mv.capture_memory_view(root, MAIN, mv.view_spec_for_task(MAIN, root))
     assert mv.render_story(snapshot) and mv.render_room(snapshot)
+
+
+class _FrozenList(list):
+    __setitem__ = __delitem__ = __iadd__ = __imul__ = append = extend = insert = pop = remove = clear = sort = \
+        reverse = _Frozen._refuse
+
+
+def _frozen_facts(value):
+    """Stored tail facts whose every list and dict refuses change: the rows and all their metas hold."""
+    if isinstance(value, list):
+        return _FrozenList(_frozen_facts(item) for item in value)
+    return _Frozen({key: _frozen_facts(item) for key, item in value.items()}) if isinstance(value, dict) else value
+
+
+def test_a_capture_s_tail_facts_are_its_readers_own_and_no_reader_changes_them(root, monkeypatch):
+    """A capture holds the stored tail facts once; a read copies each row (``tail_facts`` hands it out) and shares
+    what it holds: with every list and dict in them refusing change, a real view is drawn as the plain facts draw it,
+    and a stored ``source_keys`` becomes tuples on a copy."""
+    assert memory_inventory.fill_tail(root, lambda: False)["state"] == "done"
+    store = ChronicleStore(root)
+    assert any("source_keys" in fact[4] for fact in store.tail_facts(store.tail_state()["source"])[1])
+    spec, real = mv.view_spec_for_task(MAIN, root), chronicle_store._tail_rows
+    mv._STORIES.clear()
+    plain = mv.snapshot_json(mv.capture_memory_view(root, MAIN, spec))
+    monkeypatch.setattr(chronicle_store, "_tail_rows", lambda db, terminal_only: _frozen_facts(real(db, terminal_only)))
+    mv._STORIES.clear()
+    snapshot = mv.capture_memory_view(root, MAIN, spec)
+    assert mv.render_story(snapshot) and mv.render_room(snapshot) and mv.snapshot_json(snapshot) == plain

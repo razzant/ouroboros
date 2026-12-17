@@ -219,6 +219,40 @@ function initLogos() {
   });
 }
 
+/* The poster links directly to the small MP4 without JS. Set the player's URL only inside a play gesture:
+   visiting #film from the README should neither start the audio nor download the movie. */
+function initFilm() {
+  const video = document.querySelector("[data-film]");
+  const cover = document.querySelector("[data-film-cover]");
+  const status = document.querySelector("[data-film-status]");
+  if (!video || !cover || !status) return;
+  const description = status.textContent;
+  video.addEventListener("playing", () => { status.textContent = description; });
+  /* A failed download puts the poster back: it stays a link, so the next press asks for the film again. */
+  video.addEventListener("error", () => {
+    const focused = document.activeElement === video;
+    video.hidden = true;
+    cover.hidden = false;
+    status.textContent = "The film didn't load. Press the poster to retry, or try the original video.";
+    if (focused) cover.focus();
+  });
+  document.querySelectorAll("[data-film-play], [data-film-cover]").forEach((link) => {
+    link.addEventListener("click", (event) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      if (!video.src || video.error) video.src = cover.href;
+      cover.hidden = true;
+      video.hidden = false;
+      if (link !== cover) document.getElementById("film").scrollIntoView({ behavior: "instant" });
+      // Move keyboard focus without adding a focus ring on pointer activation in Safari.
+      if (event.detail === 0) video.focus({ preventScroll: true });
+      video.play().catch((error) => {
+        if (!video.error && error.name !== "AbortError") status.textContent = "The film didn't start. Press play in the player, or try the original video.";
+      });
+    });
+  });
+}
+
 /* The reveal runs first and every step is fenced: one failing step must not leave the page hidden. */
-const steps = [initReveal, splitWords, initHeroPower, initMotion, initTicker, initPlatformLabel, initHeroStack, initShotTilt, initLogos];
+const steps = [initReveal, splitWords, initHeroPower, initMotion, initTicker, initPlatformLabel, initHeroStack, initShotTilt, initLogos, initFilm];
 steps.forEach((step) => { try { step(); } catch (error) { console.error(step.name, error); } });

@@ -716,13 +716,22 @@ test('a shrinking terminal and initially hidden typing share the original anchor
     feed.appendChild = () => {};
     const card = { root: { isConnected: true }, finished: false };
     let badgePaints = 0, workPaints = 0;
-    const status = createChatStatus({ statusBadge: { dataset: {}, set textContent(_) { badgePaints++; } },
+    const badge = new ElementStub('span');
+    const words = Object.getOwnPropertyDescriptor(ElementStub.prototype, 'textContent');
+    Object.defineProperty(badge, 'textContent', {
+        get() { return words.get.call(this); }, set(value) { badgePaints++; words.set.call(this, value); },
+    });
+    const status = createChatStatus({ statusBadge: badge,
         ws: {}, hostStart: { ready: () => true, status: () => ({}) }, workState: () => ({ room: room('working') }),
         liveCardRecords: new Map([['ending', card]]), pendingSubmissions: new Set(), catchingUp: () => false,
         isAway: () => false, withStableViewport: (write, options) => reading.mutate(write, options),
         paintRoomWork: () => workPaints++ });
     status.mountTyping(feed, 'chat');
     status.syncChatStatus();
+    assert.equal(badge.textContent, 'Working');
+    badgePaints = workPaints = 0;
+    status.syncChatStatus();
+    assert.deepEqual([badgePaints, workPaints], [0, 1], 'an equal poll still refreshes work, without replacing the badge word');
     swipeBox(-24);
     assert.deepEqual([display, feed.scrollTop, box.scrollTop, passage()], ['none', 600, 411, 109]);
     samples.length = badgePaints = workPaints = 0;
@@ -739,7 +748,7 @@ test('a shrinking terminal and initially hidden typing share the original anchor
     assert.deepEqual([display, feed.scrollTop, box.scrollTop, passage()], ['', 600, 411, 109]);
     assert.deepEqual(samples, [[1016, 600]], 'the activity button never samples the clamped interim feed');
     assert.equal(active, true);
-    assert.deepEqual([badgePaints, workPaints], [1, 1]);
+    assert.deepEqual([badgePaints, workPaints], [0, 1], 'nested replay still paints work once, with no unchanged badge write');
 });
 
 test('a feed scrollbar drag follows where it leaves the feed and pages nothing', t => {

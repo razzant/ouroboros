@@ -270,7 +270,9 @@ test('the Starting… header follows the phase: starting, chat ready, failed', (
     assert.deepEqual(startingStatus(SERVING), { kind: 'starting', text: 'Starting…', step: '', title: '',
         detail: 'The chat opens once the data store is ready; a message sent before that is not saved.' });
     assert.deepEqual(startingStatus(CHAT_READY), { kind: 'starting', text: 'Chat ready', step: 'loading extensions',
-        title: 'loading extensions', detail: 'Messages are saved and answered once the start finishes. Now: loading extensions.' },
+        stepSource: 'loading extensions',
+        title: 'loading extensions', titleSource: 'loading extensions',
+        detail: 'Messages are saved and answered once the start finishes. Now: loading extensions.' },
         'the step is said beside the word, so a short bar drops it first and keeps Chat ready');
     assert.deepEqual(startingStatus(FAILED),  // the word stays whole; the cause is the step a short bar drops first
         { kind: 'failed', text: 'Start failed', tone: 'failed', step: 'current-facts store not published: failed',
@@ -279,7 +281,7 @@ test('the Starting… header follows the phase: starting, chat ready, failed', (
     assert.deepEqual(startingStatus({ ...SERVING, phase: 'failed' }),
         { kind: 'failed', text: 'Start failed', tone: 'failed', step: '', title: '', detail: '' });
     assert.deepEqual(startingStatus(SOFT_FAILED),
-        { kind: 'starting', text: 'Chat ready', step: 'finishing startup', title: 'extensions: ValueError: bad manifest',
+        { kind: 'starting', text: 'Chat ready', step: 'finishing startup', stepSource: 'finishing startup', title: 'extensions: ValueError: bad manifest',
           detail: 'Messages are saved and answered once the start finishes. A start step failed and the start goes on: extensions: ValueError: bad manifest' },
         'a fail-soft step shows its error while the start goes on');
     const idle = emptyWorkState();

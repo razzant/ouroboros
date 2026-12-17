@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import os
 import pathlib
-from typing import Any
+from typing import Any, Callable
 import uuid
 
 
@@ -73,9 +73,13 @@ def fetch_exact_file(
     timeout_sec: float,
     error_type: type[RuntimeError] = VerifiedDownloadError,
     progress: "dict | None" = None,
+    trust: "Callable[[], Any] | None" = None,
 ) -> pathlib.Path:
     """Atomically fetch one exact file; an existing verified cache wins. ``progress`` (optional)
-    receives the bytes written so far, for a caller reporting a download it does not wait out."""
+    receives the bytes written so far, for a caller reporting a download it does not wait out.
+    ``trust`` (optional) returns the SSL context to verify with, or None for httpx's default; it
+    is called only on a cache miss, so a cached file never depends on it, and its error fails
+    the download with its reason."""
     # Imported here so ``verify_exact_file`` needs only the standard library (a
     # Docker build stage verifies the pinned Chromium archive with this module alone).
     from ouroboros.utils import replace_atomic
@@ -90,8 +94,10 @@ def fetch_exact_file(
     try:
         import httpx
 
+        context = trust() if trust is not None else None
+        tls = {} if context is None else {"verify": context}  # httpx's own default otherwise
         written = 0
-        with httpx.Client(follow_redirects=True, timeout=timeout_sec) as client:
+        with httpx.Client(follow_redirects=True, timeout=timeout_sec, **tls) as client:
             with client.stream("GET", url) as response:
                 response.raise_for_status()
                 with temporary.open("xb") as sink:

@@ -90,7 +90,8 @@ export function createTaskResumeButton(taskId, { canResume, onSettled = () => {}
     return button;
 }
 
-export const deadlineExpiredWord = () => tr('task.status.deadline_expired', 'Deadline expired');
+const translateDeadline = tr;
+export const deadlineExpiredWord = (tr = translateDeadline) => tr('task.status.deadline_expired', 'Deadline expired');
 
 export function closeExpiredOffer(offer, target) {
     return offer?.action === 'close' && offer.target === target && /^[a-f0-9]{64}$/.test(offer.close_expired || '')
