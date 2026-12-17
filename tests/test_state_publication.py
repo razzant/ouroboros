@@ -1911,6 +1911,53 @@ def test_continue_tapped_read_failure_does_not_use_an_older_revision(serving, mo
     assert convertible() is False
 
 
+@pytest.mark.parametrize("in_project", [False, True], ids=["main", "project"])
+def test_continue_retries_a_failed_name_read_without_losing_controls(serving, monkeypatch, in_project):
+    """Start cold. Both rooms retry the name at the same revision; only Main needs conversion proof."""
+    from ouroboros import task_results
+    from ouroboros.owner_continue import binding_sha
+    from ouroboros.task_results import write_task_result
+    from tests._budget_pause_exact_helpers import _parked
+
+    first, current = "first-episode", "current-episode"
+    binding = {"verb": "continue", "predecessor_task_id": first, "successor_task_id": current, "action_nonce": "press"}
+    admission = {"binding": binding, "binding_sha256": binding_sha(binding)}
+    claim = {**admission, "state": "admitted", "successor_task_id": current, "action_nonce": "press"}
+    write_task_result(serving.root, first, "completed", chat_id=1, title="Read the notes", continued_by=claim)
+    identity = {"chat_id": 1, "title": "Continue: Read the notes", "delegation_role": "root",
+                "continuation_admission": admission,
+                "metadata": {"continuation": {"predecessor_task_id": first, "work_id": first, "work_name": "Notes"}}}
+    if in_project:
+        identity.update(chat_id=32001234, project_id="notes")
+    _parked(serving.root, monkeypatch, task_id=current, extra=identity)
+    write_task_result(serving.root, current, "scheduled", root_task_id=current, **identity)
+    serving.queue.QUEUE_SNAPSHOT_PATH.write_text(json.dumps({"pending": [], "running": []}), encoding="utf-8")
+
+    def read(*, unavailable):
+        response = _get(serving.app)
+        body = _payload(response)
+        [work] = body["works"]
+        assert (work["work_id"], work["episode"]["task_id"]) == (first, current), work
+        _assert_paused_controls(work, current)
+        assert not work.get("gaps") and bool(work["project_id"]) is in_project, work
+        assert work["name"] == ("Notes" if unavailable else "Read the notes")
+        assert work["convertible_to_project"] is (not in_project and not unavailable)
+        gap = {"reason": "conversion_rooms_unavailable", "task_id": current}
+        expected = [gap] if unavailable and not in_project else []
+        assert body["works_complete"] is (not expected) and body["works_gaps"] == expected
+        held = serving.app.state.state_publication.held
+        assert held.census_reusable is (not unavailable)
+        return held.key, response.headers[publication.GENERATION_HEADER]
+
+    heal = _fails_until_healed(monkeypatch, task_results, "load_task_result", lambda _root, tid, **kw: tid == first)
+    key, failed = read(unavailable=True)
+    retry_key, retry = read(unavailable=True)
+    assert retry_key == key and retry != failed
+    heal()
+    healed_key, fresh = read(unavailable=False)
+    assert healed_key == key and fresh != retry and read(unavailable=False) == (key, fresh)
+
+
 @pytest.mark.parametrize("source", ["api-hint", "legacy-hint", "admission-predecessor", "claim-successor"])
 def test_unsupported_continue_address_never_makes_state_poll_retry(serving, monkeypatch, source):
     from ouroboros.owner_continue import binding_sha
