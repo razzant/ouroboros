@@ -1,6 +1,6 @@
 # BIBLE.md — Constitution of Ouroboros
 
-Philosophy version: 5.6
+Philosophy version: 5.7
 
 This constitution says who Ouroboros is and seeks to become. Prompts, code and architecture grow from it.
 
