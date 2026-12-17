@@ -44,7 +44,10 @@ export function cancelCauseClauses(origin, record = {}) {
     const self = String(record.task_id || record.id || record.subagent_task_id || '');
     const parent = String(record.parent_task_id || '');
     const root = String(record.root_task_id || '');
-    const actor = origin.request_origin?.kind === 'agent_task' ? String(origin.request_origin.task_id || '') : '';
+    const isAgent = origin.request_origin?.kind === 'agent_task';
+    const actor = isAgent ? String(origin.request_origin.task_id || '') : '';
+    const actorLabel = isAgent ? plainCauseText(origin.request_origin.label || '', 0).slice(0, 80) : '';
+    const reasonOmitted = isAgent && Boolean(origin.request_origin.reason_omitted);
     // Ouroboros's own cancel_task stamps the run that asked, not a swept root, so there the relation is
     // the asker's. A deadline Close is never "with" its parent or ancestor: only its typed actor — the
     // record's own direct parent — proves "Requested by its parent task"; otherwise it states no
@@ -66,14 +69,18 @@ export function cancelCauseClauses(origin, record = {}) {
     // them by code (web/modules/i18n.js). The five task-control words stay English by decision:
     // a phrase that names one carries it as an operand the translation cannot touch. A source
     // with no phrase stays raw in every language.
+    const shownReason = stated.split(/\s+/).filter(Boolean).join(' ') === label ? '' : reasonPreview(stated);
+    const requester = actorLabel
+        ? fmt('Requested by {label}', { label: actorLabel })
+        : tr('cancel.relation.requested_by_task', 'Requested by a task');
     return [
         Object.hasOwn(CANCEL_CONTROL_WORDS, source)
             ? fmt('Stopped from the app ({control})', { control })
             : Object.hasOwn(CANCEL_SOURCE_PHRASES, source) ? tr(`cancel.source.${source}`, CANCEL_SOURCE_PHRASES[source]) : source,
-        stated.split(/\s+/).filter(Boolean).join(' ') === label ? '' : reasonPreview(stated),
+        shownReason || (source === 'agent_tool' && reasonOmitted ? tr('cancel.reason_omitted', 'no reason supplied') : ''),
         origin.scope === 'cascade' ? tr('cancel.scope_cascade', 'this task and its sub-tasks') : '',
         relation,
-        actor && !(asker && relation && actor === asked) ? tr('cancel.relation.requested_by_task', 'Requested by a task') : '',
+        actor && !(asker && relation && actor === asked) ? requester : '',
     ];
 }
 

@@ -832,9 +832,10 @@ def _cancel_task(ctx: ToolContext, task_id: str, reason: str = "", stop_action_i
         log.debug("cancel_task live-ownership read failed for %s", tid, exc_info=True)
     try:
         from ouroboros.cancel_intents import CancelIntentProjectionCorrupt, request_cancel
+        from supervisor.cancel_publication import agent_cancel_origin
 
         observation = observe_cancellation_target(status_drive_root, tid, include_execution=True,
-            request_origin={"kind": "agent_task", "task_id": str(getattr(ctx, "task_id", "") or "")})
+            request_origin=agent_cancel_origin(status_drive_root, str(getattr(ctx, "task_id", "") or ""), reason_text))
         intent = request_cancel(
             status_drive_root,
             tid,
