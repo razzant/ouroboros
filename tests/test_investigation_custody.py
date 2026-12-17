@@ -222,11 +222,18 @@ def test_directory_investigation_explicit_wait_retries_discard_in_same_generatio
     drive, target = tmp_path / "drive", tmp_path / "folder"
     target.mkdir()
     engine = DirectoryEngine(target)
+    engine.store_identity = "store-a"
+    foreign = DirectoryEngine(target, body=b"foreign file")
+    foreign.store_identity = "store-b"
+    foreign_closed = []
+    monkeypatch.setattr(foreign, "close", lambda: foreign_closed.append(True))
+    monkeypatch.setattr(foreign, "get_run", lambda *_a, **_kw: pytest.fail("read a foreign run"))
     entry = custody.RunCustody(
         run_id="dir-inv-1", task_id="task-inv", invocation_id="inv-dir-1", route_id="test",
         model="test", access="workspace_write", mode="agent", target_root=str(target),
         resource_ref={"workspace_kind": "directory", "strategy": "copy", "scopePaths": ["."]},
-        authority_source=INVESTIGATION_AUTHORITY, ledger_root=str(drive))
+        authority_source=INVESTIGATION_AUTHORITY, ledger_root=str(drive),
+        daemon_store_id="store-a", window_started_at="")
     answer = "directory investigation findings"
     detail = {"summary": {"runId": entry.run_id, "state": "succeeded", "spendUsd": 0.1,
                           "spendEstimated": False, "effectiveAccess": "workspace_write"},
@@ -260,9 +267,12 @@ def test_directory_investigation_explicit_wait_retries_discard_in_same_generatio
             opens.append(mode[0])
             if mode[0] == "offline":
                 raise ClaudexorUnavailable("daemon_unavailable", "daemon offline")
+            if mode[0] == "foreign":
+                return foreign
             return engine
 
         monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", attach_only)
+        monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda *_a, **_kw: pytest.fail("started a daemon"))
         # Passive retained reads and absent-gateway fallback deliver text without opening a gateway.
         passive = retained_terminal_result(ctx, entry.run_id)
         gap = retained_terminal_after_gap(ctx, entry.run_id, "daemon_unavailable")
@@ -270,14 +280,26 @@ def test_directory_investigation_explicit_wait_retries_discard_in_same_generatio
         assert gap["primary_output"]["text"] == answer and gap["collection"] == {"status": "pending"}
         assert opens == []
 
-        # 2. Same-generation explicit wait stays pending while gateway is unavailable or discard is unconfirmed.
-        for state in ("offline", "unconfirmed"):
+        # 2. Same-generation explicit wait delivers the saved answer while A is offline or B has replaced it.
+        for state in ("offline", "foreign", "unconfirmed"):
             mode[0] = state
             pending = json.loads(delegate._read_run(ctx, entry.run_id))
             fresh = current.run(drive, entry.run_id)
             assert pending["primary_output"]["text"] == answer and pending["collection"] == {"status": "pending"}
             assert not fresh.patch_disposed and current.collection_pending(fresh)
-        assert opens == ["offline", "unconfirmed"] and len(engine.decisions) == 1 and len(closes) == 1
+        assert not foreign.decisions and foreign_closed == [True] and not foreign.streamed
+        assert opens == ["offline", "foreign", "unconfirmed"] and len(engine.decisions) == 1 and len(closes) == 1
+
+        # An absent local manifest would otherwise fall through to reading B's colliding run.
+        manifest = custody.delegated_capture_dir(drive, entry.task_id, entry.run_id) / "workspace_patch.json"
+        saved = manifest.rename(manifest.with_suffix(".saved"))
+        try:
+            mode[0] = "foreign"
+            pending = json.loads(delegate._read_run(ctx, entry.run_id))
+            assert pending["primary_output"]["text"] == answer and pending["collection"] == {"status": "pending"}
+            assert not manifest.exists() and not foreign.decisions and foreign_closed == [True, True]
+        finally:
+            saved.rename(manifest)
 
         # 2b. A failed local read of a saved file (the task's container keeps it) blocks discard while still
         # returning retained terminal text.
@@ -318,7 +340,7 @@ def test_directory_investigation_explicit_wait_retries_discard_in_same_generatio
         assert len(disposed) == 1 and disposed[0]["engine_receipt"] == {"accepted": True, "status": "discarded"}
         # Once disposed, another explicit wait opens no gateway.
         assert json.loads(delegate._read_run(ctx, entry.run_id))["collection"] == {"status": "retained"}
-        assert opens == ["offline", "unconfirmed", "local_unreadable", "ok"]
+        assert opens == ["offline", "foreign", "unconfirmed", "foreign", "local_unreadable", "ok"]
     finally:
         custody._CUSTODY.clear()
 

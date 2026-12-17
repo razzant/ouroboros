@@ -295,7 +295,7 @@ def _reserved_address_only(ask: Mapping[str, Any], seat: Mapping[str, Any]) -> b
 
 
 def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str, Any], participant: Mapping[str, Any],
-                             *, usage_ctx: Any, unattended: bool = False) -> Optional[Dict[str, Any]]:
+                             *, usage_ctx: Any, unattended: bool = False, decide_claim: bool = False) -> Optional[Dict[str, Any]]:
     """Project a pending seat for collection without sending, using its original dispatch facts.
     An unreadable call leaves this seat owed, not its siblings; `StoreBusy` asks for another pass."""
     from types import SimpleNamespace
@@ -334,9 +334,19 @@ def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str,
            "usage": {key: participant[key] for key in ("review_controller", "pending_invocation_id", "delegated_run_id")
                      if participant.get(key)}}
     try:
+        decide_claim = decide_claim and slot.route == ReviewRouteKind.AGENT_SESSION
+        if decide_claim:
+            from ouroboros.delegate_engine_claims import first_handoff, opted_in
+            from ouroboros.delegate_invocation import invocation_record
+            from ouroboros.review_dispatch import recorded_invocation_tokens
+
+            # Only an exact checkpoint admits recovery of a prior handoff, not a fresh send.
+            tokens = recorded_invocation_tokens(row)
+            saved = invocation_record(root, next(iter(tokens))) if len(tokens) == 1 else None
+            decide_claim = opted_in(saved) and not first_handoff(saved)
         actor = collect_recorded_review_actor(root, task_id=task_id, surface="plan_review", row=row,
                                               retry_key=str(ask.get("retry_key") or ""), usage_ctx=usage_ctx,
-                                              unattended=unattended, raise_source_busy=True)
+                                              unattended=unattended, decide_claim=decide_claim, raise_source_busy=True)
     except PLAN_CALL_READ_ERRORS as exc:
         raise_review_read_contention(exc)
         actor = asdict(unread_outcome_actor(slot, str(participant["operation_id"]), row, exc))

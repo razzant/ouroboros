@@ -1369,6 +1369,7 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
             _work_order_source_request=work_order_source_request,
             _coordination_context=coordination_context,
             _initial_bootstrap=initial or (assignment and scheduled and first is True),
+            _after_initial_refusal=options.pop("_after_initial_refusal", "") if assignment and not initial else "",
             **({"_named_notes": named_selection} if named_selection[1] else {}),
             **{key: options.pop(key) for key in (
                 "directory_strategy", "scope_paths", "continue_from", "continue_carrier", "mode",
@@ -1472,18 +1473,21 @@ def _leaf_effort_choice(ctx: Any, snapshot: Any, request: Any, choice: Any, retr
     return effort_fact(requested, level, source)
 
 
-def _before_first_work_order_start(ctx: Any, bootstrap: dict) -> bool | None:
-    """Read assignment starts/claims, including this episode's uncustodied start, not independent runs."""
+def _before_first_work_order_start(ctx: Any, bootstrap: dict) -> tuple[bool | None, str]:
+    """Read first-start eligibility and the exact closed identity an explicit start would replace."""
     from ouroboros.delegate_bootstrap_identity import initial_receipt
     from ouroboros.store import StoreError
 
-    if bootstrap.get("initial_invocation_id") or bootstrap.get("assignment_started"):
-        return False
+    if bootstrap.get("assignment_started"):
+        return False, ""
     try:
-        # Observe custody, without changing the startup projection or claiming the automatic slot.
-        return not initial_receipt(ctx, dict(bootstrap))
+        observed = dict(bootstrap)
+        prior = initial_receipt(ctx, observed)
+        if prior.get("claim_resolution") and not observed.get("assignment_inputs_held_by"):
+            return True, prior["invocation_id"]
+        return not (prior or bootstrap.get("initial_invocation_id")), ""
     except (OSError, ValueError, StoreError):
-        return None
+        return None, ""
 
 
 def _mark_actor_physical_start(ctx: Any, result: "ToolResult", assignment: bool) -> None:
@@ -1511,6 +1515,7 @@ def _mark_actor_physical_start(ctx: Any, result: "ToolResult", assignment: bool)
 
 
 def delegate_start_entry(ctx: Any, prompt: str = "", _resolved_binding: Any = None, **params: Any) -> "ToolResult":
+    params.pop("_after_initial_refusal", None)  # only the host's custody read selects this identity
     for key in ("retry_of", "continue_from"):  # one spelling before assignment, placement and mode
         if selector := str(params.pop(key, "") or "").strip():
             params[key] = selector
@@ -1524,22 +1529,20 @@ def delegate_start_entry(ctx: Any, prompt: str = "", _resolved_binding: Any = No
                          "An omitted selector keeps the assigned resource; choose an explicit row for a new request.")
         from ouroboros.delegate_bootstrap_identity import assignment_inputs
         from ouroboros.delegate_documents import task_contract
-        from ouroboros.subagent_work_order import NAMED_NOTES
 
-        first, effort = False, dict(bootstrap.get("effort_fact") or {})
+        first = False
         if not params.get("continue_from"):
             inherited = assignment_inputs(bootstrap, params)
-            saved_notes = (getattr(ctx, "task_metadata", None) or {}).get(NAMED_NOTES) if params.get(NAMED_NOTES) is None else None
+            first, refused = _before_first_work_order_start(ctx, bootstrap)
             # An explicit [] also changes which addressed files the first start can stage.
-            saved_files = inherited.get("attachment_paths") or inherited.get("_prepared_inputs") or "inherited_attachment_paths" in task_contract(ctx)
-            if saved_files or saved_notes is not None or is_persistent(effort):
-                first = _before_first_work_order_start(ctx, bootstrap)
-            if first is None and saved_files:
+            if first is None and (inherited.get("attachment_paths") or inherited.get("_prepared_inputs")
+                                  or "inherited_attachment_paths" in task_contract(ctx)):
                 record_start_blocked(ctx, task_id, "initial_invocation_unknown")
                 return _fail("delegate_start", "initial_invocation_unknown", "The initial invocation could not be read, "
                              "so its saved file choices cannot be applied or omitted reliably. No new start was sent; reconcile custody.")
             if first is True:
                 params.update(inherited)
+                params["_after_initial_refusal"] = refused
         if not prompt and not params.get("_initial_bootstrap"):
             from ouroboros import delegate_custody as custody
             from ouroboros.delegate_recovery import unsettled_start_ids
@@ -1567,7 +1570,7 @@ def delegate_start_entry(ctx: Any, prompt: str = "", _resolved_binding: Any = No
             "work_order_fingerprint": str(bootstrap.get("work_order_fingerprint") or ""),
             "_coordination_context": str(prompt or ""),
             # One first-assignment decision for all selected inputs and Persistent, not the nanny's physical activity.
-            "_assignment_first": first, "effort_fact": effort,
+            "_assignment_first": first, "effort_fact": dict(bootstrap.get("effort_fact") or {}),
         })
         if _resolved_binding is not None:
             params["_resolved_binding"] = _resolved_binding

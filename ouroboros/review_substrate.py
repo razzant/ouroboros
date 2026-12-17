@@ -743,6 +743,7 @@ class ReviewCoordinator:
                 request, actor, call_id, base_call_type, {"message": msg, "usage": usage})
             return actor
         except Exception as exc:
+            from ouroboros.review_session_usage import claim_failure_details
             # Preserve the complete safe cause before any presentation bound.
             # A measurement after a long engine sentence must remain recoverable.
             error_msg = sanitize_tool_result_for_log(str(exc))
@@ -764,7 +765,8 @@ class ReviewCoordinator:
                 failure_code=failure_code,
                 reset_at=str(getattr(exc, "reset_at", "") or ""),
                 reported_cause=str(getattr(exc, "reported_cause", "") or ""),
-                failure_details=redact_projection(getattr(exc, "failure_details", {}) or {}).value,
+                failure_details={**redact_projection(getattr(exc, "failure_details", {}) or {}).value,
+                                 **claim_failure_details(failure_custody)},
                 http_status=http_status if isinstance(http_status, int) and http_status else None,
                 usage=failure_custody,
                 prompt_ref=prompt_ref,

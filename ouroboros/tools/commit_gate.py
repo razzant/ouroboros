@@ -1282,23 +1282,23 @@ def commit_readback_text(ctx, attempt, record, staged, result, lead):
     from ouroboros.review_waiting import publish_delivery, shown_outcomes
     from ouroboros.tools.git_plumbing import unstaged_drift_note
 
-    payload = {**result, **exhibit_handback(record), "review_reference": {
-        **reference_for(record, attempt), SHOWN_OUTCOMES: shown_outcomes(record, result.get("rows") or [])},
+    shown = {SHOWN_OUTCOMES: shown_outcomes(record, result.get("rows") or [])} if (durable := result.get("durable") is not False) else {}
+    payload = {**result, **exhibit_handback(record), "review_reference": {**reference_for(record, attempt), **shown},
         **allowance_field(ctx, resolve_root_task_id(ctx), attempt.tool_name, checkout=attempt.repo_key)}
     gap = str(result.get("collection_gap") or "")
     pending = payload.get("state") != "settled" or open_additional_seats(record)
     sent = ("the continuation choice concerns only the original wave over its recorded subject"
             if payload.get("continuation") else "no new reviewer was sent")
     try:  # what a continuation with paths omitted selects: only those staged entries are its to note
-        scope = reviewed_subject(ctx, attempt)
-        note = "" if "error" in scope else unstaged_drift_note(ctx.repo_dir, [*scope["paths"], *scope["returned"]])
+        scope = reviewed_subject(ctx, attempt) if durable else {}
+        note = unstaged_drift_note(ctx.repo_dir, [*scope["paths"], *scope["returned"]]) if scope and "error" not in scope else ""
     except Exception:
         note = ""
     text = (f"{lead}: {_read_only_why(ctx, attempt, record, staged)}, so nothing was staged, committed, tagged or "
             f"pushed, {sent}, and the files and index are unchanged. "
             + (f"{gap} " if gap else "Review outcomes are pending on the same wave; keep this review_reference. " if pending else "")
-            + _AUTHOR_CHOICE + _landing_advice(note) + "\n" + json.dumps(payload, ensure_ascii=False, indent=2, default=str))
-    return publish_delivery(ctx, text, record, rendered_rows=payload["rows"])
+            + (_AUTHOR_CHOICE + _landing_advice(note) if durable else "") + "\n" + json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+    return publish_delivery(ctx, text, record, rendered_rows=payload["rows"]) if durable else text
 
 
 def _landing_advice(note: str) -> str:

@@ -108,32 +108,43 @@ def _retain(root, entry, name, data, extension):
         source_id=f"delegated-{name}-{entry.run_id}", data=data, extension=extension), "task_id": entry.task_id}
 
 
+def _can_address_observed_questions(entry) -> bool:
+    """Only recovered, store-bound runs can address questions without a frozen plan digest."""
+    return bool(entry.daemon_store_id and entry.window_started_at is not None)
+
+
 def terminal_plan(entry, gateway, detail=None) -> dict:
-    """Read exact engine artifacts; missing/malformed sources remain unverified."""
+    """Keep observed questions even when their artifacts cannot be read from the bound store."""
+    from ouroboros.delegate_custody_usage import summary_of
+
     receipt = {"plan_run_id": entry.run_id, "thread_id": entry.thread_id,
                "readiness": "unverified", "questions": [], "source_gaps": []}
+    if isinstance(detail, dict) and summary_of(detail).get("contentWithheld"):
+        receipt["source_gaps"].append("plan_content_withheld")
+        return receipt
     if gateway is None or not entry.ledger_root:
         receipt["source_gaps"].append("plan_transport_unavailable")
-        return receipt
-    root = Path(entry.ledger_root)
-    for name, path, extension in (("plan", "final/plan.md", "md"),
-                                  ("questions", "final/questions.json", "json")):
-        try:
-            data = gateway.get_run_artifact(entry.run_id, path)
-            ref = _retain(root, entry, name, data, extension)
-            receipt[f"{name}_ref"] = ref
-            if name == "plan":
-                receipt["plan_sha256"] = hashlib.sha256(data).hexdigest()
-            else:
-                document = json.loads(data)
-                questions = document.get("questions")
-                if (not isinstance(questions, list) or not all(isinstance(q, dict)
-                        and isinstance(q.get("id"), str) and q["id"].strip() for q in questions)
-                        or len({q["id"] for q in questions}) != len(questions)
-                        or document.get("parse") not in ("found", "none_found")):
-                    raise ValueError("unverified questions contract")
-        except Exception as exc:
-            receipt["source_gaps"].append(f"{name}:{type(exc).__name__}")
+        if detail is None:
+            return receipt
+    else:
+        for name, path, extension in (("plan", "final/plan.md", "md"),
+                                      ("questions", "final/questions.json", "json")):
+            try:
+                data = gateway.get_run_artifact(entry.run_id, path)
+                ref = _retain(Path(entry.ledger_root), entry, name, data, extension)
+                receipt[f"{name}_ref"] = ref
+                if name == "plan":
+                    receipt["plan_sha256"] = hashlib.sha256(data).hexdigest()
+                else:
+                    document = json.loads(data)
+                    questions = document.get("questions")
+                    if (not isinstance(questions, list) or not all(isinstance(q, dict)
+                            and isinstance(q.get("id"), str) and q["id"].strip() for q in questions)
+                            or len({q["id"] for q in questions}) != len(questions)
+                            or document.get("parse") not in ("found", "none_found")):
+                        raise ValueError("unverified questions contract")
+            except Exception as exc:
+                receipt["source_gaps"].append(f"{name}:{type(exc).__name__}")
     try:
         # Claudexor 4.5.0 schema/plan.ts owns readiness; consume its run projection.
         projection = detail if detail is not None else gateway.get_run(entry.run_id)
@@ -150,21 +161,26 @@ def terminal_plan(entry, gateway, detail=None) -> dict:
         receipt["source_gaps"].append(f"projection:{type(exc).__name__}")
     if receipt["source_gaps"]:
         receipt["readiness"] = "unverified"
-    if receipt["questions"]:
+    note = "These are terminal plan results, not pending interactions. "
+    if receipt["questions"] and (receipt.get("plan_sha256") or _can_address_observed_questions(entry)):
         receipt["reply_to"] = {"starter_task_id": entry.task_id, "run_id": entry.run_id,
             "plan_run_id": entry.run_id, "question_ids": [q["id"] for q in receipt["questions"]]}
-    receipt["note"] = ("These are terminal plan artifacts, not pending interactions. The starter may answer "
-        "with delegate_answer, escalate this reply_to, clarify with mode=plan and continue_from, or explicitly "
-        "implement with mode=agent and continue_from within the recorded authority ceiling.")
+        note += "The starter may answer with delegate_answer or escalate this reply_to. "
+    receipt["note"] = (note + "The starter may clarify with mode=plan and continue_from. Implementation with "
+        "mode=agent and continue_from requires the frozen plan, readiness checks and the recorded authority ceiling.")
     return receipt
 
 
-def retained_plan(drive, entry, gateway=None):
+def retained_plan(drive, entry, gateway=None, *, for_answer=False):
+    """A recovered, store-bound plan can address saved questions without the frozen plan's digest."""
     from ouroboros.delegate_collection import retained_payload
 
     retained = retained_payload(drive, entry, require_complete=False) or {}
     plan = retained.get("plan")
-    return plan if isinstance(plan, dict) and plan.get("plan_sha256") else terminal_plan(entry, gateway)
+    addressed = for_answer and _can_address_observed_questions(entry)
+    if isinstance(plan, dict) and (plan.get("plan_sha256") or (addressed and plan.get("reply_to"))):
+        return plan
+    return terminal_plan(entry, gateway)
 
 
 def continuation(ctx, drive, entry, gateway, authority, actor, invocation_id, text, *,
@@ -189,17 +205,18 @@ def continuation(ctx, drive, entry, gateway, authority, actor, invocation_id, te
              held_run_names(gateway.get_run(entry.run_id), entry.run_id))
     if not head or head not in names:
         raise ClaudexorUnavailable("plan_thread_head_mismatch", "The addressed plan is not the thread's current head; no new turn was sent.")
-    plan = retained_plan(drive, entry, gateway)
     request = {"_thread_id": entry.thread_id}
     promotion = {}
     if authority.mode == "agent":
+        plan = retained_plan(drive, entry, gateway)
         if not plan.get("plan_sha256"):
             raise ClaudexorUnavailable("plan_artifact_unavailable", "The frozen plan could not be retained and hashed.")
         data = gateway.get_run_artifact(entry.run_id, "final/plan.md")
         if not data.strip() or hashlib.sha256(data).hexdigest() != plan["plan_sha256"]:
             raise ClaudexorUnavailable("plan_hash_mismatch", "The engine plan no longer matches the retained plan; no implementation was sent.")
         if plan.get("readiness") != "ready" and override is not True:
-            raise ClaudexorUnavailable("plan_readiness_required", "The plan has open or unverified questions; answer them or explicitly set override_plan_readiness=true.")
+            raise ClaudexorUnavailable("plan_readiness_required", "The plan has open or unverified questions. "
+                "Clarify with mode=plan and continue_from, or explicitly set override_plan_readiness=true.")
         # The server freezes and records planHash; no client hash field exists in 4.5.0.
         request.update(planRunId=head, overridePlanReadiness=override is True)
         promotion = {"from_run_id": entry.run_id, "from_mode": entry.mode, "to_mode": authority.mode,
@@ -248,7 +265,7 @@ def answer_plan(ctx, entry, answers, reply_to=None):
         return error
     try:
         address = normalize_reply_to(reply_to)
-        plan = retained_plan(custody.custody_root(ctx), entry)
+        plan = retained_plan(custody.custody_root(ctx), entry, for_answer=True)
         ids = {q["id"] for q in plan["questions"]}
         if (not wire or not ids or not {q["questionId"] for q in wire}.issubset(ids)
                 or len({q["questionId"] for q in wire}) != len(wire)
