@@ -23,6 +23,11 @@ Ouroboros sends no telemetry by default, and the official project operates no us
 
 > **Changing Ouroboros? Coding agents and people must read [CONTRIBUTING.md](CONTRIBUTING.md) before editing.** It defines the required project context, verification, and separate-agent review flow.
 
+<p align="center">
+  <a href="https://ouroboros-agent.ai/#film"><img src="docs/media/showreel.jpg" width="760" alt="Watch Ouroboros in 75 seconds"></a>
+</p>
+<p align="center"><a href="https://ouroboros-agent.ai/#film"><b>Watch Ouroboros in 75 seconds</b></a> · <a href="https://raw.githubusercontent.com/razzant/ouroboros/c1d2e5189bdd707dee528afd91e865dfd1841871/Ouroboros-1080p.mp4">Original video (1080p MP4, 35 MB)</a></p>
+
 ## Download Ouroboros
 
 > **Just want to use Ouroboros? Click the download for your platform below. You do not need to clone this repository or install Python or uv.**

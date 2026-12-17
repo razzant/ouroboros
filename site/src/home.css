@@ -223,6 +223,17 @@ html.motion-ready .ticker-track { animation: ticker 46s linear infinite; }
 .black .shot figcaption b { color: var(--white); }
 .white .shot figcaption b { color: var(--ink); }
 
+/* ---------- the showreel: one frame that waits for a press ---------- */
+.frame.film { padding-block: 88px 56px; }
+.film-shot { max-width: min(1280px, max(320px, (100svh - 170px) * 16 / 9)); margin: 0 auto; }
+.film-shot > :not([hidden]) { display: block; }
+/* The poster and the player share the frame's top corners; the caption continues below them. */
+.film-shot > :not(figcaption) { border-radius: var(--radius) var(--radius) 0 0; }
+.film-shot video { width: 100%; height: auto; aspect-ratio: 16 / 9; background: #000; }
+.film-shot > :focus-visible { outline: 3px solid var(--red); outline-offset: -4px; }
+.film-shot figcaption a { color: var(--red-text); font-weight: 700; text-underline-offset: 3px; }
+@media (max-width: 900px) { .frame.film { padding-block: 32px; } }
+
 .logos, .chips { display: flex; flex-wrap: wrap; gap: 10px; margin: clamp(22px, 2.6vw, 32px) 0 0; padding: 0; list-style: none; }
 .logos li, .chips li { display: inline-flex; align-items: center; gap: 10px; min-height: 42px; padding: 0 16px; border-radius: 999px; font-weight: 800; font-size: 15px; background: var(--night-soft); }
 .white .logos li, .white .chips li { background: var(--paper-soft); }
