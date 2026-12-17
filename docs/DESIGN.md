@@ -1320,7 +1320,7 @@ holding the owner's `notify_owner` grant speaks the same way in its own name: a
 per work, destination and level: when Ouroboros's identical re-issue goes ahead over a DANGEROUS
 reading or a flag marked as an act the owner would stop, a `safety_notice` System row
 signed `Safety Supervisor · not Ouroboros's words` names the call, the flag's reason and
-quote, the work and the owner's brakes, and claims no delivery. An external program's note
+quote with its host-verified source, the work and the owner's brakes, and claims no delivery. An external program's note
 signs its own name the same way: its row shows the program's literal words under
 `agent "<label>" (declared, not verified)` — an author the host recorded but never verified,
 never the owner's or Ouroboros's name (`agent_note_received`). The mind's own window keeps the

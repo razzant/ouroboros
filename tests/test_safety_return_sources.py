@@ -30,7 +30,7 @@ def test_a_return_names_what_its_reading_read_and_copies_the_note_it_answered(su
     h.replies.append({"status": status, "reason": "not the text the owner approved", "quote": SENT})
     ok, message = h.module.check_safety("remote_write", {"text": SENT, "to": "D1"}, ctx=h.ctx)
     head, _, copy = message.partition("\n\n")
-    assert not ok and f"Flagged words: {json.dumps(SENT, ensure_ascii=False)}" in head
+    assert not ok and f"Flagged words (from the call): {json.dumps(SENT, ensure_ascii=False)}" in head
     read = head.split("\nIt read this call ", 1)[1]
     assert read.startswith("and the host's facts about it; 1 owner message (")
     assert (f"with 1 reply target ({AUTHOR} at {NOTE}, {len(APPROVED):,} chars) they answered. "

@@ -18,7 +18,7 @@ import { bindLanguageSettings, languageBlockHtml } from './settings_language.js'
 import { registerSettingsPage } from './settings_pages.js';
 import { applyPolicyToRows } from './settings_policy.js';
 import { rowById, rowsOf } from './settings_rows.js';
-import { mountRulesPage, refreshSafetySkipCounter, safetyFacts } from './settings_safety.js';
+import { mountRulesPage, mountSecondCheckPage, refreshSafetySkipCounter, safetyFacts } from './settings_safety.js';
 import { bindSecretRows, secretRowHtml } from './settings_secrets.js';
 import { bindWindowsHosting, windowsHostingCardHtml } from './settings_win_hosting.js';
 import { getSpeech } from './speech_providers.js';
@@ -602,6 +602,7 @@ function mountAbout(container) {
 }
 
 registerSettingsPage('permissions', { title: 'Permissions and checks', mount: mountPermissions });
+registerSettingsPage('permissions/second-check', { title: 'Second check', mount: mountSecondCheckPage });
 registerSettingsPage('rules', { title: 'Your rules', mount: mountRulesPage });
 registerSettingsPage('appearance', { title: 'Appearance', mount: mountAppearance });
 registerSettingsPage('notifications', { title: 'Notifications', mount: mountNotifications });

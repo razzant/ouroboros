@@ -93,6 +93,9 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_MODEL_HEAVY | "" | Migration input only, outside `ACTIVE_MODEL_SETTING_KEYS` |
 | OUROBOROS_MODEL_LIGHT | openai/gpt-6-luna | Light model |
 | OUROBOROS_MODEL_SAFETY | (empty) | Safety checker (empty → Light → Main); outside Cyber Pro only owner writes (Safety endpoints, model-wait card) change it; provider re-proposal of unauthored slot saves (audited); deployment checker replaces |
+| OUROBOROS_MODEL_SAFETY_RECHECK | (empty) | Optional blind second Safety checker on flags (empty = Off; owner-only `/api/owner/safety-model`, local/key only, replaces first verdict, retires legacy `rechecks_flags` on save; disabled under deployment checker) |
+| OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT | (empty) | Optional managed-account pin for the dedicated blind second Safety checker (top-level for rollback safety; empty = Auto; owner-only `/api/owner/safety-model`) |
+| OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING | (empty) | Optional processing-tier preference for the dedicated blind second Safety checker (top-level for rollback safety; empty = Auto; owner-only `/api/owner/safety-model`) |
 | OUROBOROS_MODEL_ACCOUNTS | {} | Role managed-account pins (empty = Auto) |
 | OUROBOROS_PROCESSING_PREFERENCE | (retired) | Fills blank Main and independent roles on read (`model_slots`): in the saved map, else after the launch map until an explicit map write/unset; its env var falls below role inheritance |
 | OUROBOROS_MODEL_PROCESSING_PREFERENCES | {} | Role tiers (empty single-model roles follow `model_slots.ROLE_FOLLOWS` for ordinary tiers; only `main` accepts `ultrafast`, inherited by `safety` only) |
@@ -103,7 +106,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_IMAGE_INPUT_MODE | auto | Send-time image routing (`vision_routing.py`) |
 | OUROBOROS_VISION_CAPTION_TIMEOUT_SEC | 90 | Caption ceiling |
 | OUROBOROS_MODEL_CONSCIOUSNESS | "" | Consciousness model (empty inherits) |
-| OUROBOROS_MODEL_FALLBACKS | openai/gpt-6.1-terra | Fallback chain, Safety too on outage (not owner-guarded; `failure_classification.py`; blank = none) |
+| OUROBOROS_MODEL_FALLBACKS | openai/gpt-6.1-terra | Fallback chain, Safety too on outage or confirmed provider content denial (unmanaged owner work; not owner-guarded; `failure_classification.py`; blank = none) |
 | OUROBOROS_SERVED_MODEL_REDOS | 2 | Redos when another model answers (0-5) |
 | OUROBOROS_MODEL_MAX_CONCURRENCY | "" | Install-wide fair queue per model/credential/endpoint, a local engine's per server (awaited turns first, a background call on a local engine yields to one when every slot is taken, always with blank; blank: 1 for the built-in model, its count and Test, and an own server that stated itself a local engine (`model_concurrency.stated_local_engine`) and that this process reaches directly (`net_transport.reaches_directly`: only there can a send be cut), unlimited elsewhere; ≤0 off everywhere; live in Settings › Models › More; Claudexor owns its queue) |
 | OUROBOROS_PROJECT_NAMING_TIMEOUT_SEC | 60 | Project-naming ceiling |

@@ -16,7 +16,7 @@ import { forgetUnsavedRules, rulesSaveWords, spareWords } from '../modules/setti
 import { tunePermissionRows, voiceFacts } from '../modules/settings_ui.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 
-const MY_PAGES = ['permissions', 'rules', 'appearance', 'notifications', 'voice', 'computer', 'computer/advanced', 'computer/about'];
+const MY_PAGES = ['permissions', 'permissions/second-check', 'rules', 'appearance', 'notifications', 'voice', 'computer', 'computer/advanced', 'computer/about'];
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
 const settle = async (rounds = 10) => { for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
@@ -60,6 +60,7 @@ function fakeServer(routes, values = {}) {
     route('/api/owner/safety-mode', ({ mode, kind }) => ({ ok: true, safety_mode: mode,
         changes: write({ [kind === 'consciousness' ? 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE' : 'OUROBOROS_SAFETY_MODE']: mode }) }));
     route('/api/owner/safety-rules', ({ rules }) => ({ ok: true, rules, changes: write({ OUROBOROS_SAFETY_OWNER_RULES: rules }) }));
+    route('/api/owner/safety-model', ({ settings }) => ({ ok: true, changes: write(settings || {}) }));
     route('/api/owner/auto-grant', ({ enabled }) => ({ ok: true, enabled, changes: write({ OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS: String(enabled) }) }));
     server.revealed = [];
     routes.set('/api/settings/secret', async (_url, init) => {
@@ -360,7 +361,7 @@ test('Permissions and checks: three questions and what it is trusted with, doors
     assert.equal(page.container.querySelector('[data-safety-spares]').textContent,
         'No safety check went to a spare model in the last 24 h. 0 checks with a recorded verdict in the same span.',
         'the spare-model line is read from the same tail');
-    for (const [id, to] of [['permissions:rules', 'rules'], ['permissions:supervisor', 'models/role/safety'], ['permissions:second-check', 'agents'],
+    for (const [id, to] of [['permissions:rules', 'rules'], ['permissions:supervisor', 'models/role/safety'], ['permissions:second-check', 'permissions/second-check'],
         ['permissions:reviewers', 'agents']]) {
         await page.press(page.row(id));
         assert.equal(page.opened.at(-1), to, id);
@@ -396,21 +397,50 @@ test('Permissions and checks: three questions and what it is trusted with, doors
     assert.deepEqual(kept.server.writes('/api/settings'), [{ [CAP]: '5' }, { [CAP]: '4' }]);
 });
 
-test('Second check says its state in one phrase; what makes an agent ready and what no replay measured wait in the More under its door', async (t) => {
+test('Second check says its state in one phrase and opens the dedicated permissions/second-check page', async (t) => {
     const page = await open(t, 'permissions', { values: { OUROBOROS_SUBAGENTS: { enabled: true, items: [] } } });
     const door = page.row('permissions:second-check');
-    assert.equal(page.meta('permissions:second-check'), 'Off. No agent is ready to re-check flagged actions.');
+    assert.equal(page.meta('permissions:second-check'), 'Off');
     // A door row is one press, so its More is the element right after it, never inside the button.
     const more = door.nextElementSibling;
     assert.deepEqual([more?.tagName?.toLowerCase(), more?.classList?.contains('settings-row-more'), door.querySelector('details')],
         ['details', true, null]);
     assert.equal(more.querySelector('summary').textContent, 'More');
-    assert.equal(more.querySelector('.settings-row-copy').textContent, 'An agent is ready to re-check when it is enabled and runs '
-        + 'an API model with Packet delivery. Not measured yet: no replay of real checks exists.');
+    assert.equal(more.querySelector('.settings-row-copy').textContent,
+        'Runs blind on the same masked call only when the Safety Supervisor flags an action (zero cost on SAFE calls), and replaces the first verdict.');
     await page.press(door);
-    assert.equal(page.opened.at(-1), 'agents', 'the row still opens Agents, where an agent is made ready and marked');
+    assert.equal(page.opened.at(-1), 'permissions/second-check');
     // A door without a More draws none after it.
     assert.equal(page.row('permissions:supervisor').nextElementSibling, door);
+
+    // Mount the dedicated Second check page: saves through /api/owner/safety-model and Turn off clears it.
+    const recheckPage = await open(t, 'permissions/second-check', { values: { OUROBOROS_MODEL_SAFETY_RECHECK: '' } });
+    const modelInput = recheckPage.container.querySelector('[data-recheck-model]');
+    const procSelect = recheckPage.container.querySelector('[data-recheck-processing]');
+    modelInput.value = 'anthropic/claude-opus-5.5';
+    await modelInput.fire('input', { target: modelInput });
+    procSelect.value = 'standard';
+    await procSelect.fire('change', { target: procSelect });
+    const saveBtn = recheckPage.container.querySelector('[data-editor-save]');
+    const offBtn = recheckPage.container.querySelector('[data-recheck-off]');
+    await saveBtn.fire('click');
+    await settle();
+    assert.deepEqual(recheckPage.server.writes('/api/owner/safety-model').at(-1), {
+        settings: {
+            OUROBOROS_MODEL_SAFETY_RECHECK: 'anthropic/claude-opus-5.5',
+            OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: '',
+            OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: 'standard',
+        },
+    });
+    await offBtn.fire('click');
+    await settle();
+    assert.deepEqual(recheckPage.server.writes('/api/owner/safety-model').at(-1), {
+        settings: {
+            OUROBOROS_MODEL_SAFETY_RECHECK: '',
+            OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: '',
+            OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: '',
+        },
+    });
 });
 
 test('Second check\'s More waits for a read: none after a failed one, shown in place by a later one, none under an organization\'s Supervisor', async (t) => {
@@ -439,13 +469,13 @@ test('Second check\'s More waits for a read: none after a failed one, shown in p
     const drawn = door();
     assert.equal(skips.textContent, 'No safety checks let through in the last 24 h.');
     // A later read finds an ordinary install: the More is shown on the drawn page, which keeps its door and counters.
-    const words = 'An agent is ready to re-check when it is enabled and runs an API model with Packet delivery. '
-        + 'Not measured yet: no replay of real checks exists.';
+    const words = 'Runs blind on the same masked call only when the Safety Supervisor flags an action '
+        + '(zero cost on SAFE calls), and replaces the first verdict.';
     await read(200);
     assert.deepEqual([door() === drawn, container.querySelector('[data-safety-skips]') === skips, skips.textContent],
         [true, true, 'No safety checks let through in the last 24 h.']);
     assert.deepEqual([door().querySelector('[data-setting-meta]').textContent, more().hidden, more().querySelector('.settings-row-copy').textContent],
-        ['Off. No agent is ready to re-check flagged actions.', false, words]);
+        ['Off', false, words]);
     // Each read says its own words there: a paragraph drawn from an earlier read is replaced in place.
     more().querySelector('.settings-row-copy').textContent = 'From an earlier read.';
     await read(200);

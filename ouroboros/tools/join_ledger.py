@@ -833,7 +833,6 @@ def _cancel_task(ctx: ToolContext, task_id: str, reason: str = "", stop_action_i
     try:
         from ouroboros.cancel_intents import CancelIntentProjectionCorrupt, request_cancel
         from supervisor.cancel_publication import agent_cancel_origin
-
         observation = observe_cancellation_target(status_drive_root, tid, include_execution=True,
             request_origin=agent_cancel_origin(status_drive_root, str(getattr(ctx, "task_id", "") or ""), reason_text))
         intent = request_cancel(
