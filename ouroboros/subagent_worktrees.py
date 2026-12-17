@@ -47,16 +47,6 @@ from ouroboros import git_observation, owner_keep, work_domain, worktree_removal
 
 log = logging.getLogger(__name__)
 
-
-def __getattr__(name: str) -> Any:
-    """The two genesis names this module used to own; ``genesis_project`` owns them and imports this module."""
-    if name in ("provision_genesis_project", "remove_genesis_project"):
-        from ouroboros import genesis_project
-
-        return getattr(genesis_project, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 _RECORDS_NAME = "private_copies"
 _LEGACY_REGISTRY_NAME = "subagent_worktrees.json"
 _LOCK_TIMEOUT_SEC = 120.0
