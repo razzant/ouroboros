@@ -591,7 +591,8 @@ def file_output_states(rows, target):
 
 class PreparedFileOutputs:
     """Temporary verified bytes and exact preimages, owned by the caller's Git lock."""
-    def __init__(self, rows, target, temporary, baseline_sha, file_baseline=None, source_preimages=None):
+    def __init__(self, rows, target, temporary, baseline_sha, file_baseline=None, source_preimages=None,
+                 baseline_entries=None):
         from ouroboros.artifact_storage import sparse_file_sink
         from ouroboros.artifacts import copy_artifact_file, stream_artifact_file
         self.rows, self.target = rows, work_domain.settle(target)
@@ -618,6 +619,8 @@ class PreparedFileOutputs:
                 basis = pair[0]
             elif row.get("git_checkout_preimage") is True:
                 raise ValueError(f"original file-result preimage unavailable; recapture the retained workspace: {relative}")
+            elif baseline_entries is not None and (relative in baseline_entries) == (row["before"] is not None):
+                basis = row["before"]  # the capture recorded both sides of its base; Git may have collected that commit
             else:
                 basis = _git_side(self.target, baseline_sha, relative) if baseline_sha else row["before"]
             _validate_side(basis)
@@ -733,12 +736,12 @@ class PreparedFileOutputs:
 
 
 @contextmanager
-def prepare_file_outputs(rows, target, *, baseline_sha="", file_baseline=None, source_preimages=None):
+def prepare_file_outputs(rows, target, *, baseline_sha="", file_baseline=None, source_preimages=None, baseline_entries=None):
     """Prepare all bytes before apply. The caller owns Git staging and rollback; a failed restore keeps its local copies."""
     prepared = None
     temporary = tempfile.mkdtemp(prefix="ouroboros-file-results-")
     try:
-        prepared = PreparedFileOutputs(rows, target, temporary, baseline_sha, file_baseline, source_preimages)
+        prepared = PreparedFileOutputs(rows, target, temporary, baseline_sha, file_baseline, source_preimages, baseline_entries)
         yield prepared
     finally:
         try:

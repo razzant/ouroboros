@@ -276,8 +276,10 @@ def safe_git_diffs(path: pathlib.Path, *, git: Optional[Mapping[str, Any]] = Non
 
 def capture_git_commits(
     path: pathlib.Path, commit_base: str, tip: str, *, git: Optional[Mapping[str, Any]] = None,
+    bundle_base: Optional[str] = None,
 ) -> Tuple[bytes, bytes]:
-    """Capture unpushed commit patches and a verified bundle holding the tip (no ref may protect it)."""
+    """Capture unpushed commit patches and a verified bundle holding the tip (no ref may protect it). ``bundle_base``:
+    the commit the bundle leaves out instead of ``commit_base``, when removing the copy lets Git collect that one."""
     from ouroboros import work_domain
 
     if not commit_base:
@@ -297,11 +299,12 @@ def capture_git_commits(
         raise ResidualCaptureRefused("commits_unprotected", f"commit patches exceed size bound ({rev_spec})")
     if not tip:
         raise ResidualCaptureRefused("commits_unprotected", f"missing HEAD tip for bundle capture ({rev_spec})")
+    floor = commit_base if bundle_base is None else bundle_base
     is_anc = (
-        commit_base != "__root__"
-        and _git(path, "merge-base", "--is-ancestor", commit_base, "HEAD", env=op_env, check=False).returncode == 0
+        floor not in ("", "__root__")
+        and _git(path, "merge-base", "--is-ancestor", floor, "HEAD", env=op_env, check=False).returncode == 0
     )
-    bundle_args = [f"^{commit_base}", "HEAD"] if is_anc else ["HEAD"]
+    bundle_args = [f"^{floor}", "HEAD"] if is_anc else ["HEAD"]
     try:
         with _private_scratch(path, "obo-residual-bundle-") as private:
             tmp_bundle = private / "commits.bundle"
@@ -490,7 +493,7 @@ def _ignored_receipt_bytes(path: pathlib.Path, ignored: List[str]) -> bytes:
 def capture_workspace_to_container(
     data_root: pathlib.Path, task_id: str, path: pathlib.Path, work: Dict[str, Any], ignored: List[str],
     *, source_tag: str, record_receipt: bool = True, commit_base: str = "", git: Optional[Mapping[str, Any]] = None,
-    skip_untakeable: bool = False, saved: Optional[Dict[str, List[Any]]] = None,
+    skip_untakeable: bool = False, bundle_base: Optional[str] = None, saved: Optional[Dict[str, List[Any]]] = None,
 ) -> Dict[str, Any]:
     """Persist diffs, staged/working deltas, files, commits, and the receipt of released ignored entries into ``sources.sqlite``.
     ``skip_untakeable``: an entry it cannot take (a populated gitlink, a folder, a special entry, one it cannot read)
@@ -527,7 +530,7 @@ def capture_workspace_to_container(
                 entries[rel] = info
 
         patch_bytes, staged_bytes, working_bytes = safe_git_diffs(path, git=git)
-        commits_bytes, bundle_bytes = capture_git_commits(path, commit_base, str(work.get("tip") or ""), git=git)
+        commits_bytes, bundle_bytes = capture_git_commits(path, commit_base, str(work.get("tip") or ""), git=git, bundle_base=bundle_base)
         bundle_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/commits.bundle" if bundle_bytes else ""
         m_doc = {"schema": 1, "source_tag": source_tag, "path": str(path), "tip": work.get("tip"),
                  "commit_base": commit_base, **({"bundle": bundle_rel} if bundle_rel else {}), "files": entries}
@@ -660,6 +663,7 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
         c_base = "__root__" if (has_commits and not base) else (base if has_commits else "")
         capture = capture_workspace_to_container(
             resolved_data, str(row.get("task_id") or ""), path, work, ignored, source_tag=tag, commit_base=c_base,
+            bundle_base=None if kb else row.get("target_head"),  # the branch goes: Git may collect the copy's own base
             saved=retirement["saved"])
         return {"remove": True, "keep_branch": kb, "reason": "auto_captured_residual", "capture": capture, "retirement": retirement}
     except Exception as exc:

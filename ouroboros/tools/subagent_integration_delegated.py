@@ -662,7 +662,7 @@ def _locked_apply(
                 try:
                     prepared = temporary.enter_context(prepare_file_outputs(
                         file_changes, target, baseline_sha=baseline_sha, file_baseline=file_baseline,
-                        source_preimages=source_preimages))
+                        source_preimages=source_preimages, baseline_entries=baseline_entries))
                 except Exception as exc:
                     return {**result, "drift_error": f"file results could not be prepared: {type(exc).__name__}: {exc}"}
             try:

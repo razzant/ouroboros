@@ -1242,7 +1242,7 @@ def _apply_to_parent_repo(ctx: ToolContext, child_task_id: str, *, reason: str, 
         try:
             outcome = _locked_apply(
                 ctx, target, patch_path, touched, child_copy["baseline_sha"],
-                file_changes=file_rows, file_baseline=child_copy.get("file_baseline", {}),
+                file_changes=file_rows, file_baseline=child_copy.get("file_baseline", {}), baseline_entries=manifest.get("baseline_entries"),
                 source_preimages=file_return_sources(child_copy, (row["path"] for row in file_rows)),
                 clean_dispatch=child_copy.get("clean_dispatch") is True,
                 three_way=bool(child_copy.get("source_index_clean") and child_copy.get("target_head") == child_copy["baseline_sha"]),
