@@ -50,7 +50,7 @@ def _next_step() -> str:
         return ("Cyber Pro: whether and how to commit is your judgment; findings, missing evidence and pending "
                 "operations stay recorded, and this is not a PASS.")
     return ("When the edits are complete, run commit_reviewed(commit_message='...'): the deterministic checks, "
-            "the tests and the review panel run (the outcome returns before any commit); "
+            "applicable tests and panel precede the author decision. Choose test options per call; "
             "preflight_reviewer='<enabled row>' optionally buys one early look first, from the same paid "
             "allowance as the panel (a new panel wave keeps the last one; a matching earlier look is reused free).")
 
@@ -264,7 +264,7 @@ _PREFLIGHT_DESCRIPTION = (
     "worktree via review_change(subject=worktree, surface=preflight, reviewers=[reviewer]), also used by "
     "commit_reviewed(preflight_reviewer=...). Informational, never a gate or an answer for the commit panel; "
     "unchanged worktree reuses its settled record free; a new look spends the paid code-review allowance "
-    "review_change and the commit panel share. No tests here; commit_reviewed runs them. "
+    "review_change and the commit panel share. No tests here. Commit test choices apply per call. "
     "deterministic_only=True requires source=worktree|index and returns free release diagnostics plus a separately "
     "labelled worktree book balance instead. Returns a review record or the free diagnostic JSON."
 )
@@ -279,7 +279,7 @@ _REVIEW_STATUS_DESCRIPTION = (
     "only); beside the current task's code-review status in this checkout (no task_id, or its own), this work's paid "
     "code-review allowance (`code_review_allowance`: one count for its task tree and the Continue episodes it "
     "continues, across every checkout, copy and repository); "
-    "and a next_step. Pass include_raw=true for the targeted attempt's full per-actor evidence (triad_raw_results, "
+    "and next_step. Commit test choices apply per call. Use include_raw=true for the attempt's full per-actor evidence (triad_raw_results, "
     "scope_raw_result)."
 )
 

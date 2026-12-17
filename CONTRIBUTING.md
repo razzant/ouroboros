@@ -110,8 +110,10 @@ base-to-head range, never uncommitted edits.
 ## 4. Verify the Change
 
 Use [`README.md` → Run from Source](README.md#run-from-source) for setup. Run
-focused tests while developing — you choose the narrowest targets that exercise
-the change — then the full local battery when practical:
+the narrowest tests that exercise the change. Where work repeats or competes
+for a resource, consider what the next real use would cost and whether the
+fix just moves that cost. An existing check can suffice. Run the full local
+battery when practical:
 
 ```bash
 python scripts/run_tests.py            # or: make test

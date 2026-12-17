@@ -1341,13 +1341,15 @@ def test_the_handback_follows_the_waves_own_record(candidate, monkeypatch):
     replayed = commit_gate._recorded_review(candidate, "rl-replayed")
     assert "seat_verdicts" not in replayed
     assert replayed["tests_exhibit"] == {
+        "author_request": "unrecorded",
         "status": "not_run", "reason": "skipped by the author (skip_tests)", "observed_runs": 4,
         "tests_this_call": "skipped by the author", "gaps": [frozen["observed"][2]], "observed": [
             {"source": "host_test_run", "relation": "same_bytes", "outcome": "exited", "exit": 1},
             {"source": "host_test_runs", "outcome": "counted", "runs": 3, "nonzero_exit": 1, "no_exit": 1,
              "unrelated": 0, "unreadable": 1}]}
     assert commit_gate._recorded_review(candidate, "rl-legacy")["tests_exhibit"] == {
-        "status": "unobserved", "observed_runs": 0, "observed": [], "tests_this_call": "skipped by the author"}
+        "status": "unobserved", "author_request": "unrecorded", "observed_runs": 0, "observed": [],
+        "tests_this_call": "skipped by the author"}
     assert exhibit_handback(records["rl-replayed"])["tests_exhibit"]["tests_this_call"] == "not run in this call"
 
 
@@ -1371,8 +1373,33 @@ def _stored_exhibit_handbacks(candidate, monkeypatch, frozen):
     text = commit_gate.commit_readback_text(candidate, attempt, record, {}, {"state": "settled", "rows": []}, "Read")
     payload = json.loads(text[text.index("{"):])
     assert payload["review_reference"]["review_record_id"] == "rl-stored"
+    assert "skip_tests" in text.split("\n", 1)[0]
     candidate._commit_tests_this_call = "skipped by the author"
     return payload["tests_exhibit"], commit_gate._recorded_review(candidate, "rl-stored")["tests_exhibit"]
+
+
+def test_the_author_can_recover_the_waves_test_choices_on_both_returns(candidate, monkeypatch):
+    """A masked request is neither proof nor the current call's settings, even on a passing wave."""
+    from ouroboros.preflight_receipts import with_author_request
+
+    module = "tests/test_indirect.py"
+    private = str(candidate.repo_dir / "notes.txt")
+    candidate._commit_test_words = {"extra_tests": [module, private], "test_reason": "long rationale " * 800}
+    frozen = with_author_request({"status": "passed"}, candidate, skip_tests=True)
+    candidate._commit_test_words = {"full_tests": True}
+    frozen["author_request"]["future_key"] = "private detail"
+    for result in _stored_exhibit_handbacks(candidate, monkeypatch, frozen):
+        request = result["author_request"]
+        assert result["status"] == "passed" and request["skip_tests"] is True and request["full_tests"] is False
+        assert request["extra_tests"] == [module, "<repository>/notes.txt"]
+        assert request["test_reason_at"] == "preflight_execution.author_request.test_reason"
+        assert "long rationale" not in str(result) and "private detail" not in str(result)
+    full = with_author_request({"status": "not_run"}, candidate, skip_tests=False)
+    malformed = {"author_request": {"skip_tests": "false", "extra_tests": [None], "full_tests": True}}
+    for result in _stored_exhibit_handbacks(candidate, monkeypatch, full):
+        assert result["author_request"]["full_tests"] is True and result["author_request"]["skip_tests"] is False
+    for result in _stored_exhibit_handbacks(candidate, monkeypatch, malformed):
+        assert result["author_request"] == "unrecorded"
 
 
 @pytest.mark.parametrize("observed, runs", [(5, "unknown"), ("not a list", "unknown"), ([
@@ -1383,6 +1410,7 @@ def test_a_stored_exhibit_whose_observations_are_not_a_list_keeps_the_reference(
     frozen = {"status": "not_run", "reason": "skipped by the author (skip_tests)", "observed": observed}
     read, handed = _stored_exhibit_handbacks(candidate, monkeypatch, frozen)
     summary = {"status": "not_run", "reason": "skipped by the author (skip_tests)", "observed_runs": runs,
+               "author_request": "unrecorded",
                "observed": [] if runs == "unknown" else [
                    {"source": "host_test_run", "relation": "same_bytes", "outcome": "exited", "exit": 0}]}
     assert read == {**summary, "tests_this_call": "not run in this call"}

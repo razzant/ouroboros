@@ -1447,13 +1447,13 @@ def get_tools() -> List[ToolEntry]:
     from ouroboros.review_doctrine import AUTHOR_DISPOSITION_SCHEMA
     from ouroboros.review_waiting import wake_on_schema
     reviewed_commit_contract = (  # one contract, two leads: the older name keeps it whole for callers that see only that name
-        "free deterministic checks, the tests preflight, then the review panel (both questions). Every outcome, PASS and "
-        "pending included, returns before commit/tag/push and the commit is your explicit "
-        "continuation (review_reference + author_disposition). preflight_reviewer optionally buys ONE named row's early look at the worktree first (review_change surface=preflight): it informs, never "
-        "gates, and its record never answers the panel; it spends the same paid allowance as the panel, so a new look is not bought when only the new panel's wave is left (recorded not_performed with its reason). Without it the commit records preflight not_performed, "
-        "a fact rather than a bypass. Omitted reviewers mean the whole pool; outside Cyber Pro name at least one ticked reviewer "
-        "and give a reason when you name fewer than all; Cyber Pro composes freely. Unticked advisers never count. "
-        "Its review outcomes and read-only readbacks carry code_review_allowance: the work's one paid code-review count."
+        "free deterministic checks, tests preflight, then both panel questions. PASS and pending also return before "
+        "commit/tag/push. Commit with review_reference + author_disposition. Test options apply per call. "
+        "preflight_reviewer buys one named worktree look first (review_change surface=preflight). It informs, never "
+        "gates or answers the panel. Omitted: preflight not_performed. Only panel wave left: no new look (reason recorded). "
+        "Both share code_review_allowance, this work's paid count on outcomes and readbacks. Omit reviewers for "
+        "the whole pool. Outside Cyber Pro include a ticked reviewer and justify any narrowing. Cyber Pro chooses "
+        "freely. Unticked advisers never count."
     )
     reviewed_commit_description = "Commit already-changed files of Ouroboros's own body (system_repo) through the unified reviewed commit workflow: " + reviewed_commit_contract
     legacy_commit_description = "Older name of commit_reviewed: commit changes to Ouroboros's own body through the same reviewed workflow. It runs " + reviewed_commit_contract
