@@ -366,18 +366,19 @@ ESCALATE_TOOL_SCHEMA: Dict[str, Any] = {
             'Before asking: what did whoever set this work ask, in their words, and which condition, limit or '
             "doubt here is mine, a helper's or a reviewer's? What rests on a real fault, limit or boundary "
             'stays; the rest is mine to drop, and I act, naming the risk.\n\n'
-            'The card stands alone, later, outside the room: explain the work, the fork and its consequences in '
-            'ordinary words, never bare IDs or names. Quote available words verbatim, disclose missing wording '
-            'and label my interpretation. Offer 0-6 real alternatives (none for an open question): my working '
-            'proposal is one, a substantive position I or a helper set aside is one at its strongest with its '
-            'cost and why I set it aside, and I mark my recommendation. By default I state my assumption and '
-            'keep working; I wait only when the next step is irreversible, costly to redo or blocked without the '
-            'answer. A plain clarification ends this turn; a waited question keeps it live. One card frames a '
-            "shared cause for all affected works, named; answers in view apply, and another work's open card "
-            'may already ask this. Before finishing I close, with a reason, only my unanswered questions whose '
-            'answer can no longer matter. From Presence the card goes privately to Main: in a private chat with '
-            'my human I tell them there, before any wait, what I asked and where; in a shared place I judge '
-            'what suits that audience.'
+            'The card stands alone, later, outside the room: explain the work, the fork, who raised it and its '
+            'consequences in ordinary words, never bare IDs or names. Quote available words verbatim, disclose '
+            'missing wording and label my interpretation. Offer 0-6 real alternatives (none for an open '
+            'question): my working proposal is one, a substantive position I or a helper set aside is one at '
+            'its strongest with its cost and why I set it aside, and I mark my recommendation. By default I '
+            'state my assumption and keep working; I wait only when the next step is irreversible, costly to '
+            'redo or blocked without the answer. A plain clarification ends this turn; a waited question keeps '
+            'it live. One card frames a shared cause for all affected works, named. I use an applicable answer '
+            "already in view without asking again and keep my open cards consistent with it; another work's "
+            'open card may already ask this. Before finishing I close, with a reason, only my unanswered '
+            'questions whose answer can no longer matter. From Presence work in a place conversation the card '
+            'goes privately to Main: in a private chat with my human I tell them there, before any wait, what I '
+            'asked and where; in a shared place I judge what suits that audience.'
         )
     ),
     "parameters": {"type": "object", "properties": {

@@ -195,14 +195,14 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # Rolled for #5201 (static-prefix prose trim across built-in core schemas; d5662d98... before).
     # Rolled for repeat-only deduplication in core file tools (read_file.root stays SSOT for sibling root descriptions;
     # top-level repeats of root/max_lines/start_line/skill_payload removed; 0 structure drift; 6193b54b... before).
-    # Rolled for the escalate lead (2,470 -> 1,537 chars, first person): it opens with what the tool is for, then
+    # Rolled for the escalate lead (2,472 -> 1,661 chars, first person): it opens with what the tool is for, then
     # whose fork it is (what whoever set the work asked, what is mine), and keeps each rule only this text carries:
-    # the card for a reader who sees only it (owner 1D/2A), options with my proposal and a set-aside position at its
-    # strongest, when to wait, V13, one card for a shared cause (owner 15.11), the closing duty and the Presence line
-    # (#2811); action gains what ask and close do, wait_for_answer the wait mechanics and late answers. memory_mark's
-    # anchor says its words also ride the schema enable_tools opens; 0 structure drift (22e79504... before).
+    # the card for a reader who sees only it and who raised the fork (owner 1D/2A), options with my proposal and a
+    # set-aside position at its strongest, when to wait, V13, one card for a shared cause and an applicable answer
+    # already in view (owner 15.11), the closing duty and the Presence line (#2811); action gains what ask and close
+    # do, wait_for_answer the wait mechanics and late answers; 0 structure drift (22e79504... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "95f23796bbc4c06c62b09b2c02f80c8ec91054d3948bedb5f762e8791d263146"
+        "aa39f275fc69bc2bb30e8c74fd5da423a73ecfccce0c6ff08acfc3ed470a89b5"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

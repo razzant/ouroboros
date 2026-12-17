@@ -773,15 +773,15 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # Only Main Low/Max: commit test choices and, where available, pr_merge cost evidence.
 # Only Main's three Low/Max maps: the shorter escalate lead and memory_mark's anchor sentence.
 BASE_MAPS = {
-    "main": ("e9dfa611e45240ec9a48c52e5f349d27e2ba13701c77bf04bc146ab00e5bb0de",
+    "main": ("51bd57ebe5c5753dbdc6fc1246857ede1d16c86ef5fd84d9c75df7a8a80232b3",
              "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
     "helper": ("e3cbadb5a720b33688fa1ad1c01f6e73bd382b04170a99545dd34a1053b3438e",
                "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
-    "main without list_available_tools": ("f2064ab7c9d395e2d6106cce4af320a4c7087829e23d04bd687dffb565b42afb",
+    "main without list_available_tools": ("17552e386534c16607fe50e03365e3b198904f9a4b6b837ea4f29acbe30bc8cc",
                                           "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
     "helper without list_available_tools": ("8c376527c3882d423039008a7fe71da3e4253c9b35b90faedb10cce16f9e924c",
                                             "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
-    "main without enable_tools": ("ce4e2774d3cfd0441d666e2315fbda5c807b548e74f8b8a3a52b2ab842eb7371",
+    "main without enable_tools": ("5c005553ce75e4fb3ffdd147e277d99461a43e5a428de4ad196c026a610658d8",
                                   "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
     "helper without enable_tools": ("e0c723e7ab8283216ee120f77a6d69f17096f569c5f75747e1bd89b905faed7a",
                                     "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
