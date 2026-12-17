@@ -765,6 +765,19 @@ def test_a_copy_whose_identity_could_not_be_measured_is_neither_marked_nor_touch
     assert _sweep(copies) == [1, {}] and not path.exists()
 
 
+def test_the_copy_of_a_project_opened_under_another_letter_case_is_measured_too(copies):
+    """Git spells the repository as the volume holds it, the record as the owner opened it: one directory, so the copy is
+    marked and its interrupted removal finishes, its own Git link gone included."""
+    typed = copies[1].with_name("REPO")
+    if not typed.exists():
+        pytest.skip("this volume tells letter cases apart")
+    path = _working_copy((copies[0], typed, copies[2]))
+    _sweep(copies, ("a.txt", ".git"), dies=True)
+    first = _saved(copies)
+    assert sw._record_at(path, copies[0])["git_dir"] == str(typed.resolve() / ".git") and first
+    assert _sweep(copies) == [1, {}] and not path.exists() and _saved(copies) == first
+
+
 @pytest.mark.parametrize("cause", ["record_busy", "record_unreadable"])
 def test_a_record_taken_between_the_check_and_the_removal_holds_that_copy_alone(copies, monkeypatch, cause):
     """The removal takes the record lock again after the queue probe: busy or unreadable by then, the copy is held by

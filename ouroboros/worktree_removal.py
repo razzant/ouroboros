@@ -306,11 +306,11 @@ def checkout_identity(path: Path, common: Path, admin: str = "") -> list:
     if not stat.S_ISDIR(root.st_mode) or not root.st_ino or _junction(root):
         raise ValueError("not a measurable checkout directory")
     if admin:
-        if not worktree_registration_identity(common, path, recorded_admin=Path(admin)):
+        if not worktree_registration_identity(Path(admin).parents[1], path, recorded_admin=Path(admin)):
             raise ValueError("checkout registration does not match")
         return [root.st_dev, root.st_ino, 0, 0, admin]
     admin = worktree_gitdir(path).resolve(strict=True)
-    if admin.parent != common.resolve(strict=True) / "worktrees" or not (
+    if not admin.parent.samefile(common / "worktrees") or not (  # one directory, however its project was spelled
             admin / _worktree_field(admin / "gitdir")).samefile(path / ".git"):
         raise ValueError("checkout registration does not match")
     gitfile = (path / ".git").lstat()
@@ -346,10 +346,14 @@ def direct_ref_target(repo: Path, ref: str, **options) -> str:
 
 def candidate_subject(row: Dict[str, Any], path: Path, *, admin: str = "", run=None) -> Dict[str, Any]:
     """The checkout and Git state that must survive a removal retry, apart from deleted files. ``admin``: as in
-    ``checkout_identity``; Git is then told that directory, never left to discover an enclosing repository."""
+    ``checkout_identity``; Git is then told that directory, never left to discover an enclosing repository. Read with
+    the capture's own Git flags: what it can save (another user's copy included) can be measured too."""
+    from ouroboros import work_domain
     from ouroboros.subagent_worktrees import _git, _host_env
+    from ouroboros.workspace_residual import _SAFE_GIT_FLAGS
 
-    options = {"env": _host_env(**({"GIT_DIR": admin, "GIT_WORK_TREE": str(path)} if admin else {})), "run": run}
+    options = {"env": _host_env(**({"GIT_DIR": admin, "GIT_WORK_TREE": str(path)} if admin else {})),
+               "run": lambda cmd, **kwargs: (run or work_domain.run)([cmd[0], *_SAFE_GIT_FLAGS, *cmd[1:]], **kwargs)}
     common = row.get("git_dir") or path / _git(path, "rev-parse", "--git-common-dir", **options).stdout.strip()
     checkout = checkout_identity(path, Path(common), admin)
     head = _git(path, "symbolic-ref", "-q", "HEAD", check=False, **options)
