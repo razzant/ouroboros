@@ -85,7 +85,7 @@ def test_the_mark_tool_text_says_who_sees_a_mark_on_every_route():
     helpers = {role for role, spec in ROLE_DEFAULTS.items() if spec.marks == "room_and_global"}
     assert integrating == {"integrator", "consciousness", "presence"} and helpers == {"child", "nanny"}
     anchor = schema["parameters"]["properties"]["anchor"]["description"]
-    assert anchor.startswith("Optional action whose first result in a task also carries this mark's words:")
+    assert anchor.startswith("Optional action this mark is tied to:")
     assert "meets me at" not in anchor
     # The reach differs by scope, so the description names the scope a mark gets when none is given (`reach`
     # above), and that scope is the handler's own default.

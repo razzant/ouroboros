@@ -341,12 +341,12 @@ def objective_author_line(origin: Mapping[str, Any] | None) -> str:
         return f"a note from {origin.get('text_author') or 'a declared agent'}; not my human's words"
     if letter:
         return f"{letter}: its words, not my human's, and it grants no owner authority"
-    if origin.get("initiator") == "consciousness":
+    if origin.get("initiator") == "consciousness" and origin.get("task_type") != "presence":
         return "started by my consciousness"
     if origin.get("owner_ingress"):
         return "my human's message started this run; the host does not attest this text as their exact words"
     if origin.get("task_type") == "presence":
-        return f"a message from {origin.get('text_author') or 'a correspondent'} in a connected place"
+        return f"what {origin.get('text_author') or _mapping(origin.get('presence')).get('actor_id') or 'a correspondent'} wrote or changed in a connected place"
     if origin.get("schedule_id"):
         return f"the template of schedule {origin['schedule_id']}; the host does not attest this text as my human's words"
     if origin.get("origin_task_id"):

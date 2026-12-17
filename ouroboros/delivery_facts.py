@@ -427,6 +427,20 @@ def _work_words_lines(ctx: Any, page: int) -> list[str]:
             f"held as context): memory_read(owner_words=true), {len(rows)} row(s), {len(words):,} chars.", *gaps]
 
 
+def _set_by(ctx: Any) -> list[str]:
+    """The line naming who set this work, as the host records it (``objective_author_text``), printed beside the
+    ask outside its page allowance; none when it cannot be read, so the ask itself is still shown."""
+    try:
+        from ouroboros.owner_words import objective_author_text
+
+        phrase = objective_author_text(ctx).strip()
+    except Exception:
+        log.debug("ask as given: objective author unreadable", exc_info=True)
+        return []
+    stop = "" if phrase.endswith(".") else "."
+    return [f"Who set this work, as the host records it: {phrase}{stop}"] if phrase else []
+
+
 def ask_as_given_with_digest(ctx: Any, *, prev_ask_sha256: str = "") -> tuple[list[str], str]:
     """Re-read the ask beside the finish-door facts (owner 10.12, 3A) for every focus kind, returning
     ``(lines, digest)``. Deduplicates within one turn only when the ask digest is unchanged, so later
@@ -440,6 +454,7 @@ def ask_as_given_with_digest(ctx: Any, *, prev_ask_sha256: str = "") -> tuple[li
     task_id = str(getattr(ctx, "task_id", "") or "")
     lines = ["The ask this answer must meet, as given:"]
     is_child = False
+    set_by = _set_by(ctx)
     try:
         lineage = resolve_ctx_lineage(ctx)
         is_child = bool(lineage.get("parent_task_id")) and not lineage.get("is_root_task")
@@ -459,16 +474,18 @@ def ask_as_given_with_digest(ctx: Any, *, prev_ask_sha256: str = "") -> tuple[li
             body = objective + (f"\nExpected output: {expected}" if expected else "")
             body = body or init_txt
             if body:
-                lines.append(_bounded_ask_block("This child task's assignment (not my human's words):", body, page, task_id))
+                lines += [*set_by, _bounded_ask_block("This child task's assignment (not my human's words):", body,
+                                                      page, task_id)]
         elif init_txt:
-            lines.append(_bounded_ask_block(
+            lines += [*set_by, _bounded_ask_block(
                 "The work's opening text (verbatim; not recorded as my human's words):",
-                init_txt, page, task_id))
+                init_txt, page, task_id)]
             if expected:
                 lines.append(_bounded_ask_block("Expected output:", expected, page, task_id, source_note="task contract"))
         elif not has_own_owner_open and objective:
             body = objective + (f"\nExpected output: {expected}" if expected else "")
-            lines.append(_bounded_ask_block("This work's stated assignment (not recorded as my human's words):", body, page, task_id))
+            lines += [*set_by, _bounded_ask_block("This work's stated assignment (not recorded as my human's words):", body,
+                                                  page, task_id)]
     except Exception as exc:
         lines.append(f"The assignment could not be re-read here ({type(exc).__name__}); it opens this conversation.")
     audience = "child" if is_child else "root"
